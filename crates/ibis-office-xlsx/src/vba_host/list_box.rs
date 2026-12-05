@@ -8,9 +8,12 @@ use ibis_vba::{HostError, Value, VbaArray};
 use super::{form_point, range_geometry_argument};
 
 const MAX_ITEMS: usize = 4096;
+const MAX_UNBOUND_COLUMNS: usize = 10;
+const MAX_BOUND_COLUMNS: usize = 256;
+const MAX_LIST_CELLS: usize = 65_536;
 const MAX_LIST_BYTES: usize = 8 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum DropDownWidth {
     #[default]
     TextBox,
@@ -18,6 +21,7 @@ enum DropDownWidth {
     Points(f64),
 }
 
+#[derive(Clone)]
 struct MultiSelection {
     rows: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -32,13 +36,16 @@ pub(crate) enum ListSelectionGesture {
     Focus,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ListBox {
-    pub items: Vec<String>,
+    pub items: Vec<Vec<String>>,
     pub selected: Option<usize>,
     edit_text: Option<String>,
     row_source: String,
-    index_bound: bool,
+    bound_column: Option<i16>,
+    column_count: Option<i16>,
+    column_widths: Vec<Option<f64>>,
+    data_columns: usize,
     text_column: Option<i16>,
     drop_down_rows: Option<u32>,
     drop_down_width: DropDownWidth,
@@ -49,6 +56,7 @@ pub(crate) struct ListBox {
 
 impl ListBox {
     pub(crate) const MAX_SOURCE_ROWS: usize = MAX_ITEMS;
+    pub(crate) const MAX_SOURCE_COLUMNS: usize = MAX_BOUND_COLUMNS;
     pub(crate) const DEFAULT_DROP_DOWN_ROWS: u32 = 8;
 
     pub fn editable(value: String) -> Self {
@@ -63,10 +71,13 @@ impl ListBox {
         self.project_text(&self.items, self.selected)
     }
 
-    fn project_text<'a>(&'a self, items: &'a [String], row: Option<usize>) -> Cow<'a, str> {
+    fn project_text<'a>(&'a self, items: &'a [Vec<String>], row: Option<usize>) -> Cow<'a, str> {
         match row {
-            Some(row) if self.text_column() == 0 => Cow::Owned(row.to_string()),
-            Some(row) => Cow::Borrowed(items[row].as_str()),
+            Some(row) if self.text_index() == 0 => Cow::Owned(row.to_string()),
+            Some(row) => Cow::Borrowed(cell(
+                &items[row],
+                self.text_index().saturating_sub(1).max(0) as usize,
+            )),
             None => Cow::Borrowed(self.edit_text.as_deref().unwrap_or_default()),
         }
     }
@@ -75,20 +86,103 @@ impl ListBox {
         self.text_column.unwrap_or(-1)
     }
 
+    fn bound_column(&self) -> i16 {
+        self.bound_column.unwrap_or(1)
+    }
+
+    fn column_count(&self) -> i16 {
+        self.column_count.unwrap_or(1)
+    }
+
+    pub(crate) fn with_stored_column_widths(mut self, widths: Vec<Option<f64>>) -> Self {
+        self.column_widths = widths;
+        self
+    }
+
+    fn text_index(&self) -> i16 {
+        if self.text_column() >= 0 {
+            return self.text_column();
+        }
+        // TextColumn=-1 chooses the first visible column.
+        (0..self.display_columns())
+            .find(|&column| !self.column_hidden(column))
+            .map_or(1, |column| column as i16 + 1)
+    }
+
+    fn column_hidden(&self, column: usize) -> bool {
+        self.column_widths.get(column).copied().flatten() == Some(0.)
+    }
+
+    pub(crate) fn display_widths(&self, control_width: f64) -> Vec<(usize, f64)> {
+        let count = self.display_columns();
+        let equal = if count <= 1 {
+            control_width
+        } else {
+            (control_width / count as f64).max(72.)
+        };
+        (0..count)
+            .filter(|&column| !self.column_hidden(column))
+            .map(|column| {
+                (
+                    column,
+                    self.column_widths
+                        .get(column)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(equal),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn display_columns(&self) -> usize {
+        match self.column_count() {
+            -1 => self.data_columns,
+            columns => columns as usize,
+        }
+    }
+
+    fn available_columns(&self) -> usize {
+        self.data_columns.max(self.display_columns()).max(1)
+    }
+
+    pub(crate) fn row_cell(&self, row: usize, column: usize) -> &str {
+        cell(&self.items[row], column)
+    }
+
+    pub(crate) fn row_label(&self, row: usize) -> String {
+        (0..self.display_columns())
+            .filter(|&column| !self.column_hidden(column))
+            .map(|column| self.row_cell(row, column))
+            .collect::<Vec<_>>()
+            .join("  ")
+    }
+
+    fn comparison_column(&self, by_text: bool) -> i16 {
+        if by_text {
+            self.text_index()
+        } else {
+            self.bound_column()
+        }
+    }
+
     fn find_row(
         &self,
-        items: &[String],
+        items: &[Vec<String>],
         text: &str,
         by_text: bool,
         ignoring_case: bool,
     ) -> Option<usize> {
-        if by_text && self.text_column() == 0 {
+        let column = self.comparison_column(by_text);
+        if column == 0 {
             return text
                 .parse::<usize>()
                 .ok()
                 .filter(|&row| row < items.len() && row.to_string() == text);
         }
-        items.iter().position(|item| {
+        let column = column.saturating_sub(1).max(0) as usize;
+        items.iter().position(|row| {
+            let item = cell(row, column);
             if ignoring_case {
                 item.eq_ignore_ascii_case(text)
             } else {
@@ -106,8 +200,9 @@ impl ListBox {
         self
     }
 
-    pub(crate) fn with_index_binding(mut self, enabled: bool) -> Self {
-        self.index_bound = enabled;
+    pub(crate) fn with_columns(mut self, count: i16, bound: i16) -> Self {
+        self.column_count = Some(count);
+        self.bound_column = Some(bound);
         self
     }
 
@@ -245,16 +340,14 @@ impl ListBox {
         if saved.is_empty() {
             return Ok(());
         }
-        if self.index_bound {
+        if self.bound_column() == 0 {
             let row = saved
                 .parse::<usize>()
                 .ok()
                 .filter(|&row| row < self.items.len())
                 .ok_or("The persisted bound list index is unavailable")?;
             self.select(Some(row));
-        } else if self.text_column() == 0
-            && let Some(row) = self.find_row(&self.items, saved, false, false)
-        {
+        } else if let Some(row) = self.find_row(&self.items, saved, false, false) {
             self.select(Some(row));
         }
         Ok(())
@@ -265,23 +358,33 @@ impl ListBox {
         source: &str,
         rows: impl Iterator<Item = String>,
     ) -> Result<bool, HostError> {
+        self.load_source_matrix(source, rows.map(|text| vec![text]))
+    }
+
+    pub(super) fn load_source_matrix(
+        &mut self,
+        source: &str,
+        rows: impl Iterator<Item = Vec<String>>,
+    ) -> Result<bool, HostError> {
         self.replace_items(source, rows.map(Ok))
     }
 
     fn replace_items(
         &mut self,
         source: &str,
-        rows: impl Iterator<Item = Result<String, HostError>>,
+        rows: impl Iterator<Item = Result<Vec<String>, HostError>>,
     ) -> Result<bool, HostError> {
         let mut items = Vec::new();
         let mut bytes = 0;
-        for text in rows {
-            let text = text?;
-            bytes += text.len();
-            if items.len() == MAX_ITEMS || bytes > MAX_LIST_BYTES {
+        let mut cells = 0;
+        for row in rows {
+            let row = row?;
+            bytes += row.iter().map(String::len).sum::<usize>();
+            cells += row.len();
+            if items.len() == MAX_ITEMS || cells > MAX_LIST_CELLS || bytes > MAX_LIST_BYTES {
                 return Err(HostError::new(28, "UserForm list exceeds its size limit"));
             }
-            items.push(text);
+            items.push(row);
         }
         if self.row_source == source && self.items == items {
             return Ok(false);
@@ -296,9 +399,14 @@ impl ListBox {
         } else {
             self.selected != selected
                 || self.text() != self.project_text(&items, selected)
-                || (!self.index_bound
-                    && selected.is_some_and(|row| self.items.get(row) != items.get(row)))
+                || (self.bound_column() != 0
+                    && selected.is_some_and(|row| {
+                        let column = self.bound_column() as usize - 1;
+                        self.items.get(row).map(|row| cell(row, column))
+                            != items.get(row).map(|row| cell(row, column))
+                    }))
         };
+        self.data_columns = items.iter().map(Vec::len).max().unwrap_or(0);
         self.items = items;
         self.bytes = bytes;
         self.selected = selected;
@@ -311,15 +419,31 @@ impl ListBox {
     }
 
     fn items_array(&self, transpose: bool) -> Result<Value, HostError> {
+        let columns = self.available_columns();
+        if self.items.len().saturating_mul(columns) > MAX_LIST_CELLS {
+            return Err(HostError::new(
+                28,
+                "UserForm list array exceeds its size limit",
+            ));
+        }
         let row = (0, self.items.len() as i32 - 1);
-        let column = (0, 0);
+        let column = (0, columns as i32 - 1);
         let bounds = if transpose {
             vec![column, row]
         } else {
             vec![row, column]
         };
-        let items = self.items.iter().cloned().map(Value::Text).collect();
-        VbaArray::from_automation_values(bounds, items)
+        let cells = ibis_vba::array_indices(&bounds)
+            .map(|indices| {
+                let (row, column) = if transpose {
+                    (indices[1], indices[0])
+                } else {
+                    (indices[0], indices[1])
+                };
+                Value::Text(self.row_cell(row as usize, column as usize).to_owned())
+            })
+            .collect();
+        VbaArray::from_automation_values(bounds, cells)
             .map(|array| Value::Array(Box::new(array)))
             .ok_or_else(|| HostError::new(7, "The UserForm list array is unavailable"))
     }
@@ -338,44 +462,52 @@ impl ListBox {
         let Value::Array(array) = value else {
             return Err(mismatch());
         };
-        let ((lo, hi), column) = match array.bounds() {
+        let ((lo, hi), columns) = match array.bounds() {
             [rows] if transpose => (*rows, None),
-            [first, second] => {
-                let (rows, &(column, last_column)) = if transpose {
-                    (second, first)
-                } else {
-                    (first, second)
-                };
-                if column != last_column {
-                    return Err(HostError::new(
-                        380,
-                        "This UserForm list accepts a single column",
-                    ));
-                }
-                (*rows, Some(column))
-            }
+            [first, second] if transpose => (*second, Some(*first)),
+            [first, second] => (*first, Some(*second)),
             _ => return Err(mismatch()),
         };
+        let column_count =
+            columns.map_or(1, |(first, last)| i64::from(last) - i64::from(first) + 1);
+        if !(1..=MAX_UNBOUND_COLUMNS as i64).contains(&column_count) {
+            return Err(HostError::new(
+                380,
+                "An unbound UserForm list allows up to ten columns",
+            ));
+        }
         if i64::from(hi) - i64::from(lo) + 1 > MAX_ITEMS as i64 {
             return Err(HostError::new(28, "UserForm list exceeds its size limit"));
         }
         self.replace_items(
             "",
             (lo..=hi).map(|row| {
-                let value = match column {
-                    Some(column) if transpose => array.value_at(&[column, row]),
-                    Some(column) => array.value_at(&[row, column]),
-                    None => array.value_at(&[row]),
-                };
-                item_text(&value.ok_or_else(bad_index)?)
+                let (first, last) = columns.unwrap_or((0, 0));
+                (first..=last)
+                    .map(|column| {
+                        let value = match columns {
+                            Some(_) if transpose => array.value_at(&[column, row]),
+                            Some(_) => array.value_at(&[row, column]),
+                            None => array.value_at(&[row]),
+                        };
+                        item_text(&value.ok_or_else(bad_index)?)
+                    })
+                    .collect()
             }),
         )
     }
 
-    fn column_row(&self, column: &Value, row: Option<&Value>) -> Result<Option<usize>, HostError> {
-        if *column != Value::Missing {
-            require_column(column)?;
+    fn column(&self, column: &Value) -> Result<usize, HostError> {
+        if *column == Value::Missing {
+            return Ok(0);
         }
+        usize::try_from(position(column)?)
+            .ok()
+            .filter(|&column| column < self.available_columns())
+            .ok_or_else(bad_index)
+    }
+
+    fn column_row(&self, row: Option<&Value>) -> Result<Option<usize>, HostError> {
         match row {
             None | Some(Value::Missing) => Ok(self.selected),
             Some(row) => self.index(row, false).map(Some),
@@ -426,8 +558,16 @@ impl ListBox {
             ("listcount", []) => Value::Long(self.items.len() as i32),
             ("liststyle", []) => Value::Integer(i16::from(self.option_style)),
             ("multiselect", []) => Value::Integer(i16::from(self.selection_mode())),
-            ("boundcolumn", []) => Value::Integer(i16::from(!self.index_bound)),
+            ("boundcolumn", []) => Value::Integer(self.bound_column()),
             ("textcolumn", []) => Value::Integer(self.text_column()),
+            ("columncount", []) => Value::Long(i32::from(self.column_count())),
+            ("columnwidths", []) => Value::Text(
+                self.column_widths
+                    .iter()
+                    .map(|width| width.map_or_else(String::new, |points| points.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            ),
             ("listrows", []) if let Some(rows) = self.drop_down_rows => Value::Long(rows as i32),
             ("listrows", _) if self.drop_down_rows.is_some() => {
                 return Err(HostError::new(450, "ListRows does not take arguments"));
@@ -438,30 +578,35 @@ impl ListBox {
             }),
             ("listindex", []) => self.list_index(),
             ("value", []) if self.is_multi_select() => Value::Null,
-            ("value", []) if self.index_bound => self.list_index(),
+            ("value", []) if self.bound_column() == 0 => self.list_index(),
             ("value", []) => self.selected.map_or_else(
                 || {
                     self.edit_text
                         .as_ref()
                         .map_or(Value::Null, |text| Value::Text(text.clone()))
                 },
-                |index| Value::Text(self.items[index].clone()),
+                |index| {
+                    Value::Text(
+                        self.row_cell(index, self.bound_column() as usize - 1)
+                            .to_owned(),
+                    )
+                },
             ),
             ("text", []) => Value::Text(self.text().into_owned()),
             ("list" | "column", []) => self.items_array(name == "column")?,
             ("list", [row] | [row, Value::Missing]) => {
-                Value::Text(self.items[self.index(row, false)?].clone())
+                Value::Text(self.row_cell(self.index(row, false)?, 0).to_owned())
             }
-            ("list", [row, column]) => {
-                require_column(column)?;
-                Value::Text(self.items[self.index(row, false)?].clone())
+            ("list", [row, column]) => Value::Text(
+                self.row_cell(self.index(row, false)?, self.column(column)?)
+                    .to_owned(),
+            ),
+            ("column", [column] | [column, _]) => {
+                let column = self.column(column)?;
+                self.column_row(args.get(1))?.map_or(Value::Null, |row| {
+                    Value::Text(self.row_cell(row, column).to_owned())
+                })
             }
-            ("column", [column] | [column, Value::Missing]) => self
-                .column_row(column, None)?
-                .map_or(Value::Null, |index| Value::Text(self.items[index].clone())),
-            ("column", [column, row]) => self
-                .column_row(column, Some(row))?
-                .map_or(Value::Null, |index| Value::Text(self.items[index].clone())),
             ("selected", [row]) => Value::Boolean(self.row_is_selected(self.index(row, false)?)),
             ("additem", [] | [_] | [_, _]) => {
                 if self.items.len() >= MAX_ITEMS {
@@ -473,7 +618,8 @@ impl ListBox {
                 };
                 let text = item_text(args.first().unwrap_or(&Value::Empty))?;
                 self.update_bytes(0, text.len())?;
-                self.items.insert(index, text);
+                self.items.insert(index, vec![text]);
+                self.data_columns = self.data_columns.max(1);
                 if let Some(selection) = &mut self.multi_selection {
                     selection.rows = selection
                         .rows
@@ -489,7 +635,11 @@ impl ListBox {
             }
             ("removeitem", [row]) => {
                 let index = self.index(row, false)?;
-                self.bytes -= self.items.remove(index).len();
+                let removed = self.items.remove(index);
+                self.bytes -= removed.iter().map(String::len).sum::<usize>();
+                if removed.len() == self.data_columns {
+                    self.data_columns = self.items.iter().map(Vec::len).max().unwrap_or(0);
+                }
                 if let Some(selection) = &mut self.multi_selection {
                     changed = selection.rows.remove(&index);
                     selection.rows = selection
@@ -514,6 +664,7 @@ impl ListBox {
             ("clear", []) => {
                 self.items.clear();
                 self.bytes = 0;
+                self.data_columns = 0;
                 changed = self.select(None) && !self.is_multi_select();
                 if let Some(selection) = &mut self.multi_selection {
                     changed |= !selection.rows.is_empty();
@@ -524,8 +675,8 @@ impl ListBox {
             }
             (
                 "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
-                | "rowsource" | "boundcolumn" | "textcolumn" | "listwidth" | "liststyle"
-                | "multiselect" | "listindex" | "value" | "text",
+                | "rowsource" | "boundcolumn" | "textcolumn" | "columncount" | "columnwidths"
+                | "listwidth" | "liststyle" | "multiselect" | "listindex" | "value" | "text",
                 _,
             ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
             _ => return Ok(None),
@@ -543,17 +694,48 @@ impl ListBox {
             return Err(bound_list());
         }
         let changed = match (name, args) {
-            ("boundcolumn", []) => {
-                self.index_bound = match position(value)? {
-                    0 => true,
-                    1 => false,
-                    _ => return Err(HostError::new(380, "Invalid UserForm BoundColumn value")),
+            ("columnwidths", []) => {
+                let Value::Text(text) = value else {
+                    return Err(HostError::new(13, "ColumnWidths requires text"));
                 };
+                let widths = if text.is_empty() {
+                    Vec::new()
+                } else {
+                    text.split(';')
+                        .take(MAX_BOUND_COLUMNS + 1)
+                        .map(parse_column_width)
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                if widths.len() > MAX_BOUND_COLUMNS {
+                    return Err(HostError::new(380, "Too many column widths"));
+                }
+                self.column_widths = widths;
+                false
+            }
+            ("columncount", []) => {
+                let count = position(value)?;
+                let max = if self.row_source.is_empty() {
+                    MAX_UNBOUND_COLUMNS
+                } else {
+                    MAX_BOUND_COLUMNS
+                };
+                if !(-1..=max as i64).contains(&count) {
+                    return Err(HostError::new(380, "Invalid UserForm ColumnCount value"));
+                }
+                self.column_count = Some(count as i16);
+                false
+            }
+            ("boundcolumn", []) => {
+                let column = position(value)?;
+                if !(0..=self.available_columns() as i64).contains(&column) {
+                    return Err(HostError::new(380, "Invalid UserForm BoundColumn value"));
+                }
+                self.bound_column = Some(column as i16);
                 false
             }
             ("textcolumn", []) => {
                 let column = position(value)?;
-                if !(-1..=1).contains(&column) {
+                if !(-1..=self.available_columns() as i64).contains(&column) {
                     return Err(HostError::new(380, "Invalid UserForm TextColumn value"));
                 }
                 self.text_column = Some(column as i16);
@@ -616,7 +798,7 @@ impl ListBox {
                 }
                 false
             }
-            ("value", []) if self.index_bound => {
+            ("value", []) if self.bound_column() == 0 => {
                 if *value == Value::Null {
                     self.select(None)
                 } else {
@@ -665,22 +847,20 @@ impl ListBox {
             }
             ("list" | "column", []) => self.set_items_array(value, name == "column")?,
             ("list", [row] | [row, Value::Missing]) => {
-                self.replace_item(self.index(row, false)?, value)?
+                self.replace_item(self.index(row, false)?, 0, value)?
             }
             ("list", [row, column]) => {
-                require_column(column)?;
-                self.replace_item(self.index(row, false)?, value)?
+                self.replace_item(self.index(row, false)?, self.column(column)?, value)?
             }
-            ("column", [column] | [column, Value::Missing]) => {
-                self.replace_item(self.column_row(column, None)?.ok_or_else(bad_index)?, value)?
-            }
-            ("column", [column, row]) => self.replace_item(
-                self.column_row(column, Some(row))?.ok_or_else(bad_index)?,
+            ("column", [column] | [column, _]) => self.replace_item(
+                self.column_row(args.get(1))?.ok_or_else(bad_index)?,
+                self.column(column)?,
                 value,
             )?,
             (
-                "boundcolumn" | "textcolumn" | "listwidth" | "liststyle" | "multiselect"
-                | "listindex" | "selected" | "value" | "text" | "list" | "column",
+                "boundcolumn" | "textcolumn" | "columncount" | "columnwidths" | "listwidth"
+                | "liststyle" | "multiselect" | "listindex" | "selected" | "value" | "text"
+                | "list" | "column",
                 _,
             ) => {
                 return Err(HostError::new(450, "Invalid ListBox assignment arguments"));
@@ -714,14 +894,32 @@ impl ListBox {
             .ok_or_else(bad_index)
     }
 
-    fn replace_item(&mut self, index: usize, value: &Value) -> Result<bool, HostError> {
+    fn replace_item(
+        &mut self,
+        row: usize,
+        column: usize,
+        value: &Value,
+    ) -> Result<bool, HostError> {
         let item = item_text(value)?;
-        if self.items[index] == item {
+        let previous = self.row_cell(row, column);
+        if previous == item {
             return Ok(false);
         }
-        self.update_bytes(self.items[index].len(), item.len())?;
-        self.items[index] = item;
-        Ok(!self.is_multi_select() && self.selected == Some(index))
+        self.update_bytes(previous.len(), item.len())?;
+        let cells = &mut self.items[row];
+        if cells.len() <= column {
+            cells.resize_with(column + 1, String::new);
+        }
+        cells[column] = item;
+        self.data_columns = self.data_columns.max(column + 1);
+        let text_column = self.text_index().saturating_sub(1).max(0) as usize;
+        let value_column = self
+            .bound_column()
+            .checked_sub(1)
+            .map(|index| index as usize);
+        Ok(!self.is_multi_select()
+            && self.selected == Some(row)
+            && (Some(column) == value_column || self.text_index() != 0 && column == text_column))
     }
 
     fn update_bytes(&mut self, removed: usize, added: usize) -> Result<(), HostError> {
@@ -748,12 +946,29 @@ fn position(value: &Value) -> Result<i64, HostError> {
         .ok_or_else(bad_index)
 }
 
-fn require_column(column: &Value) -> Result<(), HostError> {
-    if position(column)? == 0 {
-        Ok(())
-    } else {
-        Err(bad_index())
+fn parse_column_width(text: &str) -> Result<Option<f64>, HostError> {
+    let text = text.trim().to_ascii_lowercase();
+    if text.is_empty() || text == "-1" {
+        return Ok(None);
     }
+    let (text, factor) = if let Some(inches) = text.strip_suffix("in") {
+        (inches, 72.)
+    } else if let Some(centimeters) = text.strip_suffix("cm") {
+        (centimeters, 72. / 2.54)
+    } else {
+        (text.strip_suffix("pt").unwrap_or(&text), 1.)
+    };
+    text.trim()
+        .parse::<f64>()
+        .ok()
+        .map(|width| width * factor)
+        .filter(|width| (0. ..=100_000.).contains(width))
+        .map(Some)
+        .ok_or_else(|| HostError::new(380, "Invalid UserForm ColumnWidths value"))
+}
+
+fn cell(row: &[String], column: usize) -> &str {
+    row.get(column).map_or("", String::as_str)
 }
 
 fn item_text(value: &Value) -> Result<String, HostError> {
@@ -806,6 +1021,46 @@ mod tests {
     }
 
     #[test]
+    fn vba_multicolumn_list_transposes_arrays_and_projects_text_and_value_independently() {
+        use ibis_vba::VbaArray;
+        let text = |value: &str| Value::Text(value.to_owned());
+        let mut list = ListBox::editable(String::new());
+        let values = ["100", "200", "East", "West", "One", "Two"]
+            .map(text)
+            .to_vec();
+        let array = VbaArray::from_automation_values(vec![(4, 5), (-7, -5)], values).unwrap();
+        list.set("list", &[], &Value::Array(Box::new(array)))
+            .unwrap();
+        list.set("columncount", &[], &Value::Long(-1)).unwrap();
+        list.set("boundcolumn", &[], &Value::Long(3)).unwrap();
+        list.set("columnwidths", &[], &text("0;1 in;")).unwrap();
+        assert_eq!(list.display_widths(90.), [(1, 72.), (2, 72.)]);
+        assert_eq!(list.row_label(0), "East  One");
+        list.set("listindex", &[], &Value::Long(1)).unwrap();
+        assert_eq!(list.text(), "West");
+        assert_eq!(list.call("value", &[]).unwrap(), Some((text("Two"), false)));
+        let Some((Value::Array(transposed), _)) = list.call("column", &[]).unwrap() else {
+            panic!("expected transposed list");
+        };
+        assert_eq!(transposed.bounds(), [(0, 2), (0, 1)]);
+        assert_eq!(transposed.value_at(&[2, 0]), Some(text("One")));
+        assert_eq!(transposed.value_at(&[1, 1]), Some(text("West")));
+        list.set("column", &[Value::Long(1)], &text("New West"))
+            .unwrap();
+        assert_eq!(list.text(), "New West");
+        list.set("column", &[Value::Long(2)], &text("New Two"))
+            .unwrap();
+        assert_eq!(
+            list.call("value", &[]).unwrap(),
+            Some((text("New Two"), false))
+        );
+        list.call("removeitem", &[Value::Long(0)]).unwrap();
+        assert_eq!(list.selected, Some(0));
+        assert!(list.set("columnwidths", &[], &text("38;-2")).is_err());
+        assert_eq!(list.display_widths(90.), [(1, 72.), (2, 72.)]);
+    }
+
+    #[test]
     fn userform_row_source_allows_selection_and_rejects_list_edits() {
         let mut list = ListBox::editable("February".into()).with_row_source("A1:A2");
         list.load_source_rows(
@@ -836,7 +1091,10 @@ mod tests {
             list.set("listindex", &[], &Value::Integer(0)).unwrap(),
             Some(true)
         );
-        assert_eq!(list.items, ["January", "February"]);
+        assert_eq!(
+            [list.row_cell(0, 0), list.row_cell(1, 0)],
+            ["January", "February"]
+        );
         assert_eq!(list.text(), "January");
     }
 }

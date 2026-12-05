@@ -288,6 +288,18 @@ pub(super) fn render(
             cx,
         ));
     }
+    if let Some((child, wrap)) = selected.and_then(|child| child.caption_wrap.map(|wrap| (child, wrap))) {
+        body = body.child(caption_wrap_action(
+            module,
+            ControlTarget::Nested {
+                container: site.name.clone(),
+                page_id,
+                child: child.name.to_owned(),
+            },
+            wrap,
+            cx,
+        ));
+    }
     if let Some((child, has_picture)) =
         selected.and_then(|child| child.picture.map(|value| (child, value)))
     {
@@ -475,5 +487,50 @@ pub(super) fn command_role_actions(
                 })),
         );
     }
-    actions
+    let module = module.to_owned();
+    let key = if keys.keep_focus_on_click {
+        "vba-form-focus-on-click-in-copy"
+    } else {
+        "vba-form-keep-focus-in-copy"
+    };
+    actions.child(
+        action_button(key)
+            .label(text(&format!("xlsx.{key}")))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.save_vba_project_copy(
+                    ProjectCopyEdit::EditFormControls(
+                        module.clone(),
+                        ControlEdit::CommandFocus {
+                            target: target.clone(),
+                            enabled: keys.keep_focus_on_click,
+                        },
+                    ),
+                    window,
+                    cx,
+                );
+            })),
+    )
+}
+
+
+pub(super) fn caption_wrap_action(
+    module: &str,
+    target: ControlTarget,
+    wrap: bool,
+    cx: &mut Context<crate::shell::editor::SlideEditor>,
+) -> impl IntoElement {
+    let module = module.to_owned();
+    let key = if wrap { "xlsx.vba-form-disable-caption-wrap" } else { "xlsx.vba-form-enable-caption-wrap" };
+    action_button(key)
+        .label(text(key))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.save_vba_project_copy(
+                ProjectCopyEdit::EditFormControls(
+                    module.clone(),
+                    ControlEdit::CaptionWrap { target: target.clone(), enabled: !wrap },
+                ),
+                window,
+                cx,
+            );
+        }))
 }

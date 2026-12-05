@@ -110,7 +110,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(438, "Unsupported chart area property"));
         }
         let (sheet, id) = self.ranges.charts[slot as usize];
-        self.require_chart_edit(sheet)?;
+        self.require_drawing_edit(sheet)?;
         let rgb = from_color_long(&value)?;
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
         if chart.ex.is_some() {
@@ -133,7 +133,7 @@ impl WorksheetHost<'_> {
         if updated == *chart {
             return Ok(());
         }
-        self.write_chart_command(Command::SetShapeKind {
+        self.write_drawing_command(Command::SetShapeKind {
             slide: sheet,
             shape: id,
             kind: Box::new(ShapeKind::Chart(Box::new(updated))),

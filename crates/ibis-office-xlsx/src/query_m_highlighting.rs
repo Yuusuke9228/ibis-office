@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use crate::code_highlighting::{Ink, Span};
+#[cfg(not(target_family = "wasm"))]
+use crate::vba_inspector::embedded_sql::{self, Dialect, SuggestionKind, TableSchema};
 
 fn word(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '.' | '#')
@@ -74,14 +76,21 @@ struct SqlLiterals<'a> {
 
 #[cfg(not(target_family = "wasm"))]
 impl<'a> SqlLiterals<'a> {
-    fn advance(&mut self, token: &'a str, ink: Option<Ink>) -> bool {
+    fn advance(&mut self, token: &'a str, ink: Option<Ink>) -> Option<Dialect> {
         if ink == Some(Ink::Comment) || token.chars().all(char::is_whitespace) {
-            return false;
+            return None;
         }
-        let sql = ink == Some(Ink::String)
-            && (self.query_field
-                || self.previous == ","
-                    && matches!(self.context.last(), Some(Context::NativeQuery(1))));
+        let sql = if ink != Some(Ink::String) {
+            None
+        } else if self.query_field {
+            Some(Dialect::SqlServer)
+        } else if self.previous == ","
+            && matches!(self.context.last(), Some(Context::NativeQuery(1)))
+        {
+            Some(Dialect::Generic)
+        } else {
+            None
+        };
         self.query_field = token == "="
             && matches!(self.previous, "Query" | "#\"Query\"")
             && matches!(self.context.last(), Some(Context::Record))
@@ -118,30 +127,19 @@ impl<'a> SqlLiterals<'a> {
 fn paint_sql_literal(spans: &mut Vec<Span>, start: usize, token: &str) {
     use crate::vba_inspector::embedded_sql::literal_highlights;
 
-    let contents = token[1..].strip_suffix('"').unwrap_or(&token[1..]);
-    let mut normalized = contents.as_bytes().to_vec();
-    // Replace the line and tab escapes in place so SQL tokens still address
-    // the corresponding bytes in the original M string.
-    let mut offset = 0;
-    while let Some(open) = contents[offset..].find("#(") {
-        let escape = offset + open;
-        let content = escape + 2;
-        let Some(close) = contents[content..].find(')') else {
-            break;
-        };
-        offset = content + close + 1;
-        let whitespace = match &contents[content..offset - 1] {
-            "cr" | "lf" | "cr,lf" => b'\n',
-            "tab" => b' ',
-            _ => continue,
-        };
-        normalized[escape..offset].fill(b' ');
-        normalized[escape] = whitespace;
-    }
-    let normalized = std::str::from_utf8(&normalized).unwrap_or(contents);
+    let Some((sql, mapping)) = decode_sql_literal(m_literal_contents(token)) else {
+        spans.push((start..start + token.len(), Ink::String));
+        return;
+    };
     let mut painted = start;
-    for (range, ink) in literal_highlights(normalized) {
-        let (low, high) = (start + 1 + range.start, start + 1 + range.end);
+    for (range, ink) in literal_highlights(&sql) {
+        let (Some(low), Some(high)) = (
+            sql_source_offset(&mapping, range.start),
+            sql_source_offset(&mapping, range.end),
+        ) else {
+            continue;
+        };
+        let (low, high) = (start + 1 + low, start + 1 + high);
         if painted < low {
             spans.push((painted..low, Ink::String));
         }
@@ -151,14 +149,189 @@ fn paint_sql_literal(spans: &mut Vec<Span>, start: usize, token: &str) {
     spans.push((painted..start + token.len(), Ink::String));
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn m_literal_contents(token: &str) -> &str {
+    let inner = &token[1..];
+    let quotes = inner.bytes().rev().take_while(|&byte| byte == b'"').count();
+    &inner[..inner.len() - quotes % 2]
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn sql_source_offset(mapping: &[(usize, usize)], position: usize) -> Option<usize> {
+    let index = mapping
+        .binary_search_by_key(&position, |&(_, cooked)| cooked)
+        .ok()?;
+    Some(mapping[index].0)
+}
+
 /// A permissive lexical pass for the query editor, including incomplete drafts.
 pub(crate) fn spans(source: &str) -> Vec<Span> {
     let mut spans = Vec::new();
     #[cfg(not(target_family = "wasm"))]
     let mut sql_literals = SqlLiterals::default();
+    for (range, ink) in lexemes(source) {
+        #[cfg(not(target_family = "wasm"))]
+        if let token = &source[range.clone()]
+            && sql_literals.advance(token, ink).is_some()
+        {
+            paint_sql_literal(&mut spans, range.start, token);
+            continue;
+        }
+        if let Some(ink) = ink {
+            spans.push((range, ink));
+        }
+    }
+    spans
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn parse_character_escape(escape: &str) -> Option<String> {
+    let mut cooked = String::new();
+    for code in escape.split(',') {
+        cooked.push(match code {
+            "cr" => '\r',
+            "lf" => '\n',
+            "tab" => '\t',
+            "#" => '#',
+            code if matches!(code.len(), 4 | 8) => {
+                char::from_u32(u32::from_str_radix(code, 16).ok()?)?
+            }
+            _ => return None,
+        });
+    }
+    Some(cooked)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn decode_sql_literal(contents: &str) -> Option<(String, Vec<(usize, usize)>)> {
+    let mut mapping = vec![(0, 0)];
+    let mut sql = String::new();
+    let mut raw = 0;
+    while raw < contents.len() {
+        let remaining = &contents[raw..];
+        if remaining.starts_with("\"\"") {
+            sql.push('"');
+            raw += 2;
+        } else if let Some(escape) = remaining.strip_prefix("#(") {
+            let (codes, _) = escape.split_once(')')?;
+            sql.push_str(&parse_character_escape(codes)?);
+            raw += codes.len() + 3;
+        } else {
+            let ch = remaining.chars().next()?;
+            sql.push(ch);
+            raw += ch.len_utf8();
+        }
+        mapping.push((raw, sql.len()));
+    }
+    Some((sql, mapping))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn m_sql_edits(
+    source: &str,
+    offset: usize,
+    schema: &TableSchema,
+) -> Option<(std::ops::Range<usize>, embedded_sql::Candidates)> {
+    let mut sql_literals = SqlLiterals::default();
+    for (range, ink) in lexemes(source).take_while(|(range, _)| range.start <= offset) {
+        let token = &source[range.clone()];
+        let Some(dialect) = sql_literals.advance(token, ink) else {
+            continue;
+        };
+        let contents_start = range.start + 1;
+        let contents = m_literal_contents(token);
+        let contents_end = contents_start + contents.len();
+        if !(contents_start..=contents_end).contains(&offset) {
+            continue;
+        }
+        let (sql, mapping) = decode_sql_literal(contents)?;
+        let original = offset - contents_start;
+        let caret = mapping[mapping
+            .binary_search_by_key(&original, |&(raw, _)| raw)
+            .ok()?]
+        .1;
+        let (edit, items) =
+            embedded_sql::raw_completion_edits(&sql, caret, 0..sql.len(), true, dialect, schema)?;
+        let offset_to_source =
+            |position: usize| Some(contents_start + sql_source_offset(&mapping, position)?);
+        return Some((
+            offset_to_source(edit.start)?..offset_to_source(edit.end)?,
+            items,
+        ));
+    }
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct SqlCompletions(pub(crate) std::sync::Arc<TableSchema>);
+
+#[cfg(not(target_family = "wasm"))]
+impl gpui_kit::component::input::CompletionProvider for SqlCompletions {
+    fn completions(
+        &self,
+        rope: &gpui_kit::component::input::Rope,
+        offset: usize,
+        _: lsp_types::CompletionContext,
+        _: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::App,
+    ) -> gpui_kit::Task<anyhow::Result<lsp_types::CompletionResponse>> {
+        use gpui_kit::{AppContext as _, component::input::RopeExt as _};
+        use lsp_types::{
+            CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit, TextEdit,
+        };
+
+        let rope = rope.clone();
+        let schema = self.0.clone();
+        cx.background_spawn(async move {
+            let Some((range, items)) = m_sql_edits(&rope.to_string(), offset, &schema) else {
+                return Ok(CompletionResponse::Array(Vec::new()));
+            };
+            let range = lsp_types::Range::new(
+                rope.offset_to_position(range.start),
+                rope.offset_to_position(range.end),
+            );
+            let items = items
+                .into_iter()
+                .take(80)
+                .map(|(label, kind)| {
+                    let replacement = label.replace("#(", "#(#)(").replace('"', "\"\"");
+                    let kind = match kind {
+                        SuggestionKind::Keyword => CompletionItemKind::KEYWORD,
+                        SuggestionKind::Function => CompletionItemKind::FUNCTION,
+                        SuggestionKind::Query => CompletionItemKind::REFERENCE,
+                        SuggestionKind::Column => CompletionItemKind::FIELD,
+                        SuggestionKind::Variable => CompletionItemKind::VARIABLE,
+                    };
+                    CompletionItem {
+                        label,
+                        kind: Some(kind),
+                        detail: Some("SQL".into()),
+                        text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                            range,
+                            new_text: replacement,
+                        })),
+                        ..CompletionItem::default()
+                    }
+                })
+                .collect();
+            Ok(CompletionResponse::Array(items))
+        })
+    }
+
+    fn is_completion_trigger(&self, _: usize, text: &str, _: &mut gpui_kit::App) -> bool {
+        let mut chars = text.chars();
+        chars
+            .next()
+            .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '@'))
+            && chars.next().is_none()
+    }
+}
+
+fn lexemes(source: &str) -> impl Iterator<Item = (std::ops::Range<usize>, Option<Ink>)> + '_ {
     let mut offset = 0;
-    while let Some(ch) = source[offset..].chars().next() {
+    std::iter::from_fn(move || {
         let rest = &source[offset..];
+        let ch = rest.chars().next()?;
         let (len, ink) = if rest.starts_with("//") {
             (
                 rest.find(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
@@ -186,23 +359,46 @@ pub(crate) fn spans(source: &str) -> Vec<Span> {
         } else {
             (ch.len_utf8(), None)
         };
-        #[cfg(not(target_family = "wasm"))]
-        if sql_literals.advance(&rest[..len], ink) {
-            paint_sql_literal(&mut spans, offset, &rest[..len]);
-            offset += len;
-            continue;
-        }
-        if let Some(ink) = ink {
-            spans.push((offset..offset + len, ink));
-        }
+        let start = offset;
         offset += len;
-    }
-    spans
+        Some((start..offset, ink))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn completes_sql_inside_m_literals_without_replacing_their_escapes() {
+        let schema = [(
+            "sales".into(),
+            ("Sales".into(), vec!["売上".into(), "Region".into()]),
+        )]
+        .into();
+        let source = r#"let q = Sql.Database("server", "book", [Query="SELECT s.[売]#(cr,lf)FROM Sales AS s"]) in q"#;
+        let start = source.find("[売]").unwrap();
+        let caret = start + "[売".len();
+        let (range, items) = m_sql_edits(source, caret, &schema).unwrap();
+        assert_eq!(&source[range], "[売]");
+        assert!(
+            items.contains(&("[売上]".into(), SuggestionKind::Column)),
+            "{items:?}"
+        );
+        let escaped = source.find("#(cr,lf)").unwrap();
+        assert!(m_sql_edits(source, escaped + 3, &schema).is_none());
+        assert!(m_sql_edits(source, source.find("server").unwrap() + 1, &schema).is_none());
+
+        let source = r#"Value.NativeQuery(Source, "SELECT s.""Re"" FROM Sales s")"#;
+        let start = source.find("\"\"Re\"\"").unwrap();
+        let (range, items) = m_sql_edits(source, start + "\"\"Re".len(), &schema).unwrap();
+        assert_eq!(&source[range], "\"\"Re\"\"");
+        assert!(
+            items.contains(&("\"Region\"".into(), SuggestionKind::Column)),
+            "{items:?}"
+        );
+    }
 
     #[test]
     fn distinguishes_m_code_from_strings_identifiers_and_comments() {

@@ -225,6 +225,7 @@ impl VbaArray {
             Type::Variant => "Variant",
             Type::Object => "Object",
             Type::Class(name) => name,
+            Type::Record(record) => &record.name,
             Type::Byte => "Byte",
             Type::Integer => "Integer",
             Type::Long => "Long",

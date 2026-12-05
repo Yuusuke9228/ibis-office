@@ -401,6 +401,9 @@ struct Args {
     out_file: Option<std::path::PathBuf>,
     width: Option<u32>,
     slides: Option<String>,
+    sheet_pdf_from: Option<usize>,
+    sheet_pdf_to: Option<usize>,
+    sheet_pdf_properties: bool,
     layout: bool,
     /// 印刷オプション: 背景の色とイメージを印刷する (DOCX-OPTIONS-010).
     print_backgrounds: bool,
@@ -453,6 +456,11 @@ fn parse_args_from(arguments: impl IntoIterator<Item = String>) -> Result<Args, 
             "--out-dir" => args.out_dir = Some(value()?.into()),
             "--width" => args.width = Some(value()?.parse().map_err(|_| "--width needs a width in pixels".to_string())?),
             "--range" => args.slides = Some(value()?),
+            "--sheet-pdf-from" => args.sheet_pdf_from = Some(value()?.parse::<usize>().ok()
+                .filter(|&page| page > 0).ok_or("The first PDF page must be positive")?),
+            "--sheet-pdf-to" => args.sheet_pdf_to = Some(value()?.parse::<usize>().ok()
+                .filter(|&page| page > 0).ok_or("The last PDF page must be positive")?),
+            "--sheet-pdf-properties" => args.sheet_pdf_properties = true,
             // K0038: the old names still work, with a warning (`--slides` is pages for a document, and a singular `--slide` opens at one slide).
             "--slides" => {
                 eprintln!("warning: --slides is the old name of --range");
@@ -606,7 +614,14 @@ fn run_export(args: &Args, format: &str) -> Result<(), String> {
         let presentation = ibis_odf::read(&data).map_err(|e| format!("{}: {e}", path.display()))?;
         let file_name = path.file_name().map(|s| s.to_string_lossy().into_owned());
         let options = export_options(args, format, out_dir, name, file_name, &data)?;
-        export::export(presentation, &options)
+        let first = args.sheet_pdf_from.unwrap_or(1);
+        let span = (args.sheet_pdf_from.is_some() || args.sheet_pdf_to.is_some())
+            .then_some((first, args.sheet_pdf_to));
+        if span.is_none() && !args.sheet_pdf_properties {
+            export::export(presentation, &options)
+        } else {
+            export::export_with_pdf_options(presentation, &options, span, args.sheet_pdf_properties)
+        }
     }
     #[cfg(not(headless_export))]
     {

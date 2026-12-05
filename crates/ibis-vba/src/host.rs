@@ -92,6 +92,56 @@ pub trait Host {
     /// Release host-owned project resources after a VBA End statement.
     fn end_project(&mut self) {}
 
+    /// Open designer state for a newly loaded project form instance.
+    fn load_project_form(&mut self, _instance: u64, _name: &str, _lifetime: &std::sync::Arc<()>) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    /// Discard designer state and invalidate its controls after Unload.
+    fn unload_project_form(&mut self, _instance: u64) {}
+
+    /// Read or invoke a member supplied by the form designer.
+    fn project_form_member(
+        &mut self, _instance: u64, _name: &str, _arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        Ok(None)
+    }
+
+    /// Write a property supplied by the form designer.
+    fn set_project_form_member(
+        &mut self, _instance: u64, _name: &str, _arguments: &[Value], _value: Value,
+    ) -> Result<bool, HostError> {
+        Ok(false)
+    }
+
+    /// Present a project's loaded form using the host's actual form window.
+    fn show_project_form(&mut self, _instance: u64, _modal: bool) -> Result<(), HostError> {
+        Err(HostError::new(5, "This host cannot display project UserForms"))
+    }
+
+    /// Query whether the form still has a visible window.
+    fn project_form_visible(&self, _instance: u64) -> bool {
+        false
+    }
+
+    /// Wait for one modal form action. True indicates a close-box request.
+    /// Other actions may enqueue HostEvents or hide the form.
+    fn wait_project_form_action(&mut self, _instance: u64) -> Result<bool, HostError> {
+        Err(HostError::new(5, "This host cannot run a modal UserForm"))
+    }
+
+    /// Resolve a callback to its loaded form rather than a standard module.
+    fn project_form_event(&self, _event: &HostEvent) -> Option<u64> {
+        None
+    }
+
+    /// Invoke a declared native entry point and return its value and system error code.
+    fn call_declared_procedure(
+        &mut self, _library: &str, _entry: &str, _arguments: &mut [Value], _by_ref: &[bool],
+    ) -> Result<(Value, i32), HostError> {
+        Err(HostError::new(48, "This host does not provide the declared native library"))
+    }
+
     /// Local days since 1899-12-30 and seconds elapsed since local midnight.
     /// Hosts may override the system clock for deterministic execution.
     fn local_clock(&self) -> (i32, f64) {
@@ -150,6 +200,46 @@ pub trait Host {
         Err(HostError::new(70, "Permission denied"))
     }
 
+    /// Read the VBA attribute flags for a path within the host's filesystem policy.
+    fn file_attributes(&mut self, _path: &str) -> Result<i16, HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
+    /// List the base names selected by a new VBA Dir search.
+    fn matching_files(&mut self, _pattern: &str, _attributes: i32) -> Result<Vec<String>, HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
+    /// Create a new output file according to the host's filesystem permission.
+    fn create_file_output(&mut self, _path: &str, _readable: bool) -> Result<std::fs::File, HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
+    /// Open a sequential output stream positioned at the end of an approved file.
+    fn append_file_output(&mut self, _path: &str) -> Result<std::fs::File, HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
+    /// Publish a complete copy to an approved destination and return its byte count.
+    fn copy_file(&mut self, _source: &str, _destination: &str, _limit: u32) -> Result<u32, HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
+    /// List the key names and text values in a VBA program settings section.
+    fn program_settings(&mut self, _app: &str, _section: &str) -> Result<Vec<(String, String)>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// Set a VBA program setting in the host's per-user storage.
+    fn save_program_setting(&mut self, _app: &str, _section: &str, _key: &str, _value: &str) -> Result<(), HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
+    /// Delete one key or the entire section for the named VBA program.
+    fn delete_program_settings(&mut self, _app: &str, _section: &str, _key: Option<&str>) -> Result<(), HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
     /// A localized description for a built-in VBA error. User-supplied and
     /// Automation descriptions do not pass through this hook.
     fn builtin_error_description(&self, _number: i32) -> Option<&str> {
@@ -166,11 +256,46 @@ pub trait Host {
         Ok(None)
     }
 
+    /// Receiver for an unqualified Excel Run call.
+    fn application_run_receiver(&self) -> Option<ObjectHandle> {
+        None
+    }
+
+    /// Look for an otherwise unresolved macro in an installed workbook add-in.
+    fn unresolved_project_call(
+        &mut self, _qualifier: Option<&str>, _name: &str, _arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        Ok(None)
+    }
+
+    /// Resolve a workbook-local named macro and its first positional argument.
+    fn named_project_call(
+        &mut self,
+        _object: ObjectHandle,
+        _member: &str,
+        _arguments: &[Value],
+    ) -> Result<Option<(String, usize)>, HostError> {
+        Ok(None)
+    }
+
     /// Procedures raised by the most recent host mutation, in dispatch order.
     /// The runtime executes these before advancing the caller.
     fn take_pending_events(&mut self) -> Vec<HostEvent> {
         Vec::new()
     }
+
+    /// Route a host callback through WithEvents subscribers of a COM-style object.
+    fn event_connection_point<'a>(&self, _event: &'a HostEvent) -> Option<(ObjectHandle, &'a str)> {
+        None
+    }
+
+    /// The writable argument index for a connection point, if its signature has one.
+    fn writable_connection_argument(&self, _event: &HostEvent) -> Option<usize> {
+        None
+    }
+
+    /// Copy back the final value of the writable connection point argument.
+    fn finish_connection_argument(&mut self, _event: &HostEvent, _value: Value) {}
 
     /// Install host bindings for a callback. False suppresses the callback.
     fn enter_event(&mut self, _event: &HostEvent) -> bool {

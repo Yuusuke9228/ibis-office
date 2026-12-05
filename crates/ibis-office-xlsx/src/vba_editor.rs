@@ -387,6 +387,25 @@ impl SlideEditor {
         }
     }
 
+    pub(crate) fn vba_record_auto_fit(
+        &mut self,
+        axis: ibis_doc_model::sheet_command::Axis,
+        first: u32,
+        last: u32,
+    ) {
+        let Some(recording) = self.sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+            .and_then(|panel| panel.recording.as_ref())
+            .filter(|recording| !recording.overflowed())
+        else {
+            return;
+        };
+        let captured = recording.capture_auto_fit(self.presentation(), self.current_slide, axis, first, last);
+        if let Some(recording) = self.wb_mut().panels.vba.as_mut().and_then(|panel| panel.recording.as_mut()) {
+            recording.append(captured);
+        }
+    }
+
     pub(crate) fn vba_record_capture(
         &self,
         commands: &[ibis_doc_model::Command],
@@ -404,6 +423,31 @@ impl SlideEditor {
                 recording.capture(commands, self.presentation()),
             )
         })
+    }
+
+    pub(crate) fn vba_remember_copied_sheet_cells(
+        &mut self,
+        copy: Option<(SlideId, ibis_doc_model::CellRange, std::sync::Arc<ibis_doc_model::Sheet>)>,
+    ) {
+        if let Some(recording) = self.wb_mut().panels.vba.as_mut().and_then(|panel| panel.recording.as_mut()) {
+            recording.remember_copy(copy);
+        }
+    }
+
+    pub(crate) fn vba_record_paste_special(
+        &self,
+        clip: &crate::clipboard::Clip,
+        target: ibis_doc_model::CellRange,
+        options: crate::clipboard::PasteSpecialOptions,
+    ) -> Option<(usize, recorder::Recording)> {
+        let recording = self.sheet_state()?.panels.vba.as_ref()?.recording.as_ref()?;
+        if recording.overflowed() {
+            return None;
+        }
+        let recorded = recording.capture_paste_special(
+            self.presentation(), clip, self.current_slide, target, options,
+        )?;
+        Some((self.document.undo_len(), recorded))
     }
 
     pub(crate) fn commit_vba_record_capture(
@@ -806,6 +850,10 @@ impl SlideEditor {
                                     rejected_line,
                                     &call_stack,
                                 ))
+                            }
+                            DebugMessage::UserForm { response, .. } => {
+                                let _ = response.send(crate::vba_inspector::live_form::ModalFormAction::Unavailable);
+                                return true;
                             }
                             DebugMessage::InputBox { request, select_range, response } => {
                                 panel.debug_input = Some(debug_input::Prompt::new(

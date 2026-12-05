@@ -3,7 +3,10 @@
 //! Resolve local form binding references without evaluating expressions or opening files.
 
 use ibis_calc::formula::{AreaRef, Expr, SheetRef, parse};
-use ibis_doc_model::{CellValue, Presentation, SlideId, Workbook, sheet_calc::sheet_of_slide};
+use ibis_doc_model::{
+    CellValue, Presentation, SlideId, Workbook,
+    sheet_calc::{sheet_of_slide, worksheet_by_id},
+};
 use ibis_vba::{HostError, Value};
 
 use super::ListBox;
@@ -33,29 +36,34 @@ pub(crate) fn populate_rows(
         .ok_or_else(|| HostError::new(380, "RowSource worksheet is unavailable"))?;
     let first = reference.start.row.min(reference.end.row);
     let last = reference.start.row.max(reference.end.row);
+    let first_column = reference.start.column.min(reference.end.column);
+    let last_column = reference.start.column.max(reference.end.column);
     if reference.whole_columns
         || reference.whole_rows
-        || reference.start.column != reference.end.column
         || last - first >= ListBox::MAX_SOURCE_ROWS as u32
+        || last_column - first_column >= ListBox::MAX_SOURCE_COLUMNS as u32
     {
         return Err(HostError::new(
             380,
-            "RowSource must be a single column within the form list limit",
+            "RowSource is outside the form list limits",
         ));
     }
-    list.load_source_rows(
+    list.load_source_matrix(
         source,
         (first..=last).map(|row| {
-            match sheet
-                .cell(row, reference.start.column)
-                .map(|cell| &cell.value)
-            {
-                None | Some(CellValue::Empty) => String::new(),
-                Some(CellValue::Text(text)) => text.clone(),
-                Some(CellValue::Number(number)) => number.to_string(),
-                Some(CellValue::Bool(value)) => if *value { "True" } else { "False" }.into(),
-                Some(CellValue::Error(error)) => error.to_string(),
-            }
+            (first_column..=last_column)
+                .map(
+                    |column| match sheet.cell(row, column).map(|cell| &cell.value) {
+                        None | Some(CellValue::Empty) => String::new(),
+                        Some(CellValue::Text(text)) => text.clone(),
+                        Some(CellValue::Number(number)) => number.to_string(),
+                        Some(CellValue::Bool(value)) => {
+                            if *value { "True" } else { "False" }.into()
+                        }
+                        Some(CellValue::Error(error)) => error.to_string(),
+                    },
+                )
+                .collect()
         }),
     )
 }
@@ -85,9 +93,10 @@ pub(crate) fn resolve_cell(
     {
         return Err("The binding requires a single cell".into());
     }
-    let id = workbook.sheets[index]
-        .slide
-        .filter(|id| presentation.slide(*id).and_then(sheet_of_slide).is_some())
+    let entry = &workbook.sheets[index];
+    let id = entry
+        .worksheet_id()
+        .filter(|&id| !entry.other && worksheet_by_id(presentation, id).is_some())
         .ok_or("The binding requires an available worksheet")?;
     Ok((id, reference.start.row, reference.start.column))
 }
@@ -104,7 +113,7 @@ fn local_reference<'a>(
     let context = workbook
         .sheets
         .iter()
-        .position(|sheet| sheet.slide == Some(worksheet))
+        .position(|sheet| !sheet.other && sheet.worksheet_id() == Some(worksheet))
         .ok_or("Worksheet is unavailable")?;
     let (reference, context) = resolve(workbook, context, source)?;
     let index = sheet_index(workbook, context, reference.sheet.as_ref())?;
@@ -166,4 +175,59 @@ fn sheet_index(
     workbook
         .sheet_index(&sheet.first)
         .ok_or_else(|| "The binding worksheet is unavailable".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibis_doc_model::Document;
+
+    #[test]
+    fn vba_form_control_source_resolves_hidden_worksheet_identity() {
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let anchor = document.presentation().slides[0].id;
+        let result = super::super::run_workbook_macro(
+            &mut document,
+            anchor,
+            r#"
+Sub Main()
+    Dim sheet As Worksheet
+    Dim allTabs As Excel.Sheets, entry As Object
+    Set allTabs = ThisWorkbook.Sheets
+    Set sheet = allTabs.Add(After:=Worksheets(1))
+    sheet.Name = "HiddenData"
+    sheet.Range("B2").Value = "hidden text"
+    Names.Add Name:="HiddenBinding", RefersTo:="=HiddenData!$B$2"
+    sheet.Visible = xlSheetVeryHidden
+    Debug.Print allTabs.Count, Sheets(Index:=2) Is sheet, allTabs.Item("hiddendata") Is sheet
+    For Each entry In Application.Sheets
+        Debug.Print entry.Name
+    Next
+End Sub
+"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["2\tTrue\tTrue", "Sheet1", "HiddenData"]
+        );
+        let presentation = document.presentation();
+        let (hidden, row, column) = resolve_cell(presentation, anchor, "HiddenBinding").unwrap();
+        assert!(presentation.slide(hidden).is_none());
+        assert_eq!((row, column), (1, 1));
+        assert_eq!(
+            resolve_cell(presentation, hidden, "B2").unwrap(),
+            (hidden, 1, 1)
+        );
+        assert_eq!(
+            worksheet_by_id(presentation, hidden)
+                .unwrap()
+                .cell(row, column)
+                .unwrap()
+                .value,
+            CellValue::Text("hidden text".into()),
+        );
+    }
 }

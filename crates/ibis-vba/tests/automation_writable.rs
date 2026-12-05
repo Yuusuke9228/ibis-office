@@ -17,6 +17,7 @@ impl Host for Outputs {
         Ok(match name {
             "alias" => vec![(0, 3, false), (1, 3, true)],
             "outputs" | "failure" | "invalid" => vec![(0, 3, false), (1, 12, true)],
+            "locked" => vec![(0, 3, false)],
             _ => vec![],
         })
     }
@@ -25,7 +26,7 @@ impl Host for Outputs {
         &mut self,
         _: ObjectHandle,
         name: &str,
-        _: &[Value],
+        arguments: &[Value],
         references: &[Option<usize>],
         inputs: &[&Value],
     ) -> Result<(Value, Vec<Value>), HostError> {
@@ -33,6 +34,12 @@ impl Host for Outputs {
             assert_eq!(references, [Some(0), Some(0)]);
             assert_eq!(inputs, [&Value::Long(5)]);
             return Ok((Value::Empty, vec![Value::Long(7)]));
+        }
+        if name == "locked" {
+            assert_eq!(references, [Some(0), None]);
+            assert_eq!(arguments[1], Value::Long(10));
+            assert_eq!(inputs, [&Value::Long(7)]);
+            return Ok((Value::Empty, vec![Value::Long(9)]));
         }
         assert_eq!(references, [Some(0), Some(1)]);
         match name {
@@ -78,4 +85,34 @@ End Sub"#,
         result.immediate_output,
         ["7", "12\tcomplete", "5\t12\tcomplete", "13\t12\tcomplete"]
     );
+}
+
+#[test]
+fn array_elements_remain_aliased_and_locked_during_later_argument_evaluation() {
+    let module = parse_module(
+        r#"
+Private values() As Long
+Private Function TryResize() As Long
+    On Error Resume Next
+    ReDim values(0 To 3)
+    TryResize = Err.Number
+End Function
+Sub Run()
+    ReDim values(0 To 1)
+    values(0) = 5
+    Probe.Alias values(0), values(0)
+    Probe.Locked values(0), TryResize()
+    Debug.Print values(0), UBound(values)
+    ReDim Preserve values(0 To 3)
+    Debug.Print values(0), UBound(values)
+End Sub
+"#,
+    )
+    .unwrap();
+    let run = module
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut Outputs)
+        .unwrap();
+    assert_eq!(run.immediate_output, ["9\t1", "9\t3"]);
 }

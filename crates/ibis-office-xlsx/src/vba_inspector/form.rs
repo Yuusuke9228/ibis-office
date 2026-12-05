@@ -18,7 +18,7 @@ pub(super) mod multi_page;
 mod tab_strip;
 mod text_options;
 pub(super) use tab_strip::{TabFlag, TabTextProperty};
-pub(super) use text_options::TextOptions;
+pub(super) use text_options::{LineOptions, TextOptions};
 
 const FORM_FIELDS: &[usize; 28] = &[
     0, 4, 4, 4, 0, 0, 4, 1, 1, 1, 0, 0, 0, 4, 0, 2, 1, 1, 4, 4, 2, 2, 4, 1, 0, 1, 4, 4,
@@ -165,6 +165,7 @@ impl<'a> Reader<'a> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Site {
     pub name: String,
     pub depth: u8,
@@ -186,6 +187,7 @@ pub(super) struct Site {
     position: Option<usize>,
 }
 
+#[derive(Clone)]
 pub(super) struct FormDesign {
     pub bytes: Vec<u8>,
     pub sites: Vec<Site>,
@@ -280,6 +282,7 @@ pub(super) enum ControlEdit {
         target: ControlTarget,
         bytes: Option<Vec<u8>>,
     },
+    CaptionWrap { target: ControlTarget, enabled: bool },
     TextOptions {
         target: ControlTarget,
         options: TextOptions,
@@ -324,6 +327,10 @@ pub(super) enum ControlEdit {
         target: ControlTarget,
         visible: Option<bool>,
         tab_stop: Option<bool>,
+    },
+    CommandFocus {
+        target: ControlTarget,
+        enabled: bool,
     },
     CommandRole {
         target: ControlTarget,
@@ -460,6 +467,7 @@ pub(super) struct ChildGeometry<'a> {
     pub tab_order: Option<(i16, bool, bool)>,
     pub text_options: Option<TextOptions>,
     pub command_keys: Option<CommandKeys>,
+    pub caption_wrap: Option<bool>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -503,6 +511,7 @@ impl NewControl {
     }
 }
 
+#[derive(Clone)]
 struct CaptionLayout {
     length_offset: usize,
     bytes: Range<usize>,
@@ -641,6 +650,7 @@ impl FormDesign {
                 command_keys: CommandKeys {
                     default: flags & SiteFlag::DefaultButton.mask() != 0,
                     cancel: flags & SiteFlag::CancelButton.mask() != 0,
+                    ..Default::default()
                 },
                 position,
             });
@@ -682,6 +692,7 @@ impl FormDesign {
             height: self.height,
             controls,
             close_requested: false,
+            visibility: Default::default(),
             abrupt_end: false,
             return_integer: None,
             focus: Default::default(),
@@ -696,28 +707,7 @@ impl FormDesign {
         worksheet: ibis_doc_model::SlideId,
     ) -> Result<RuntimeForm, String> {
         let mut model = self.instantiate(name, objects)?;
-        for control in &mut model.controls {
-            if let Some(source) = &mut control.editing.source {
-                source.cell = Some(
-                    form_binding::resolve_cell(workbook, worksheet, &source.address).map_err(
-                        |error| format!("UserForm {}.ControlSource: {error}", control.name),
-                    )?,
-                );
-            }
-            if let Some(list) = &mut control.list
-                && !list.row_source().is_empty()
-            {
-                let source = list.row_source().to_owned();
-                form_binding::populate_rows(workbook, worksheet, &source, list).map_err(
-                    |error| format!("UserForm {}.RowSource: {}", control.name, error.message),
-                )?;
-            }
-            if let Some(list) = &mut control.list {
-                list.restore_bound_value(&control.value)
-                    .map_err(|error| format!("UserForm {}.Value: {error}", control.name))?;
-            }
-        }
-        model.refresh_control_sources(workbook);
+        model.bind_workbook(workbook, worksheet)?;
         Ok(model)
     }
 
@@ -816,7 +806,9 @@ impl FormDesign {
             let mut tabs = None;
             let mut picture = None;
             let mut editing = TextEditing::default();
-            let mut index_bound = false;
+            let mut bound_column = 1;
+            let mut column_count = 1;
+            let mut column_widths = Vec::new();
             let mut text_column = -1;
             let mut drop_down_rows = None;
             let mut list_width = 0.;
@@ -838,17 +830,25 @@ impl FormDesign {
                     rendered
                 }
                 16 => read_numeric_control(&mut record, false)?,
-                17 => read_caption_control(
-                    &mut record,
-                    ControlKind::Button(site.command_keys),
-                    &COMMAND_FIELDS,
-                )?,
+                17 => {
+                    // MS-OFORMS fTakeFocusOnClick denotes the non-default Boolean.
+                    let mask = command_button_mask(bytes)?;
+                    editing.caption_wrap = Some(caption_wrap(bytes, false)?);
+                    let keys = CommandKeys {
+                        keep_focus_on_click: mask & COMMAND_KEEP_FOCUS != 0,
+                        ..site.command_keys
+                    };
+                    read_caption_control(&mut record, ControlKind::Button(keys), &COMMAND_FIELDS)?
+                }
                 18 => {
                     let (rendered, tab_strip) = tab_strip::read(bytes)?;
                     tabs = Some(tab_strip);
                     rendered
                 }
-                21 => read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?,
+                21 => {
+                    editing.caption_wrap = Some(caption_wrap(bytes, true)?);
+                    read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?
+                }
                 _ if site.refedit && site.streamed && site.control_source.is_empty() => {
                     let (rendered, settings) =
                         read_morph_control(&mut record, ControlKind::RefEdit)?;
@@ -856,7 +856,7 @@ impl FormDesign {
                     rendered
                 }
                 23..=28 => {
-                    if site.kind != 23 && !site.control_source.is_empty() {
+                    if !matches!(site.kind, 23 | 26 | 28) && !site.control_source.is_empty() {
                         return Err(format!(
                             "UserForm {}.ControlSource binding is unsupported",
                             site.name
@@ -872,7 +872,11 @@ impl FormDesign {
                     };
                     let (rendered, settings) = read_morph_control(&mut record, kind)?;
                     editing = settings.editing;
-                    index_bound = settings.index_bound;
+                    bound_column = settings.bound_column;
+                    column_count = settings.column_count;
+                    if settings.column_width_count > 0 {
+                        column_widths = read_morph_column_widths(bytes, settings.column_width_count)?;
+                    }
                     text_column = settings.text_column;
                     drop_down_rows = settings.drop_down_rows;
                     list_width = settings.list_width;
@@ -896,7 +900,7 @@ impl FormDesign {
             };
             let list = match kind {
                 ControlKind::ComboBox { editable: true } => {
-                    Some(ListBox::editable(if index_bound {
+                    Some(ListBox::editable(if bound_column == 0 {
                         String::new()
                     } else {
                         value.clone()
@@ -909,7 +913,8 @@ impl FormDesign {
             }
             .map(|list| {
                 list.with_row_source(&site.row_source)
-                    .with_index_binding(index_bound)
+                    .with_columns(column_count, bound_column)
+                    .with_stored_column_widths(column_widths)
                     .with_text_column(text_column)
                     .with_drop_down_rows(drop_down_rows)
                     .with_stored_list_width(list_width)
@@ -1158,6 +1163,7 @@ impl FormDesign {
         Some(CommandKeys {
             default: self.site_flag(index, SiteFlag::DefaultButton)?,
             cancel: self.site_flag(index, SiteFlag::CancelButton)?,
+            ..Default::default()
         })
     }
 
@@ -1465,7 +1471,8 @@ impl FormDesign {
                     visible: design.site_flag(index, SiteFlag::Visible),
                     tab_stop: design.site_flag(index, SiteFlag::TabStop),
                     tab_order,
-                    command_keys: design.command_keys(index),
+                    command_keys: design.control_command_keys(objects, index),
+                    caption_wrap: design.control_caption_wrap(objects, index),
                 })
             })
             .collect()
@@ -1542,6 +1549,58 @@ impl FormDesign {
                 return Err("The selected UserForm control is not an Image".into());
             }
             image_control::set_picture(bytes, picture)
+        })
+    }
+
+    pub(super) fn control_command_keys(&self, objects: &[u8], index: usize) -> Option<CommandKeys> {
+        let mut keys = self.command_keys(index)?;
+        let (range, _) = self.stored_object_with_size(objects, index).ok()?;
+        keys.keep_focus_on_click = command_button_mask(&objects[range]).ok()? & COMMAND_KEEP_FOCUS != 0;
+        Some(keys)
+    }
+
+    pub(super) fn edit_command_focus(
+        &self,
+        root_objects: &[u8],
+        target: &ControlTarget,
+        enabled: bool,
+    ) -> Result<ControlObjectChange, String> {
+        self.edit_target_object(root_objects, target, |kind, bytes| {
+            if kind != 17 {
+                return Err("The selected UserForm control is not a CommandButton".into());
+            }
+            let mut mask = command_button_mask(bytes)?;
+            if enabled {
+                mask &= !COMMAND_KEEP_FOCUS;
+            } else {
+                mask |= COMMAND_KEEP_FOCUS;
+            }
+            let mut edited = bytes.to_vec();
+            edited[4..8].copy_from_slice(&mask.to_le_bytes());
+            Ok(edited)
+        })
+    }
+
+    pub(super) fn control_caption_wrap(&self, objects: &[u8], index: usize) -> Option<bool> {
+        let kind = self.sites.get(index)?.kind;
+        if !matches!(kind, 17 | 21) {
+            return None;
+        }
+        let range = self.streamed_object(objects, index).ok()?;
+        caption_wrap(&objects[range], kind == 21).ok()
+    }
+
+    pub(super) fn edit_caption_wrap(
+        &self,
+        root_objects: &[u8],
+        target: &ControlTarget,
+        enabled: bool,
+    ) -> Result<ControlObjectChange, String> {
+        self.edit_target_object(root_objects, target, |kind, bytes| {
+            if !matches!(kind, 17 | 21) {
+                return Err("WordWrap requires a Label or CommandButton".into());
+            }
+            write_caption_wrap(bytes, kind == 21, enabled)
         })
     }
 
@@ -1631,7 +1690,7 @@ impl FormDesign {
         let site = self.sites.get(index)?;
         if site.depth == 0 && site.streamed {
             match site.kind {
-                23 if !site.refedit => {
+                23 | 26 | 28 if !site.refedit => {
                     return Some((SiteBinding::ControlSource, &site.control_source));
                 }
                 24 | 25 => return Some((SiteBinding::RowSource, &site.row_source)),
@@ -1655,7 +1714,7 @@ impl FormDesign {
         {
             return Err(match binding {
                 SiteBinding::ControlSource => {
-                    "This designer supports ControlSource for TextBox controls"
+                    "ControlSource is available on TextBox, CheckBox and ToggleButton controls"
                 }
                 SiteBinding::RowSource => "RowSource is available on ListBox and ComboBox controls",
             }
@@ -2731,7 +2790,7 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
             // MorphData uses the default text display style and empty value.
             // Editable must be set for TextBox but is not in the default flags.
             let mut body = (1u64 | (1 << 8) | (1 << 31)).to_le_bytes().to_vec();
-            body.extend((0x2c80_081bu32 | (1 << 14)).to_le_bytes());
+            body.extend(MORPH_TEXT_FLAGS.to_le_bytes());
             body.extend(size);
             body
         }
@@ -2752,7 +2811,7 @@ fn new_control_object(control: NewControl, name: &str) -> Result<Vec<u8>, String
             // visible drop button. BoundColumn and ColumnCount default to 1.
             let mask = 1u64 | (1 << 6) | (1 << 8) | (1 << 16) | (1 << 18) | (1 << 31);
             let mut body = mask.to_le_bytes().to_vec();
-            let flags = (0x2c80_081bu32 | (1 << 14)) & !(1 << 11);
+            let flags = MORPH_TEXT_FLAGS & !(1 << 11);
             body.extend(flags.to_le_bytes());
             body.extend([3, 1, 2, 0]);
             body.extend(size);
@@ -2855,6 +2914,62 @@ fn swap_record_ranges(bytes: &mut [u8], first: Range<usize>, second: Range<usize
     edited.extend_from_slice(&bytes[first.end..second.start]);
     edited.extend_from_slice(&bytes[first.clone()]);
     bytes[first.start..second.end].copy_from_slice(&edited);
+}
+
+const COMMAND_KEEP_FOCUS: u32 = 1 << 9;
+
+fn command_button_mask(bytes: &[u8]) -> Result<u32, String> {
+    Reader::new(bytes).record(0x0200)?.packed_word(4)
+}
+
+// Both Caption controls store VariousPropertyBits after their optional 32-bit colors.
+const CAPTION_FLAGS_PRESENT: u32 = 1 << 2;
+const CAPTION_WORD_WRAP: u32 = 1 << 23;
+
+fn caption_flag_slot(bytes: &[u8]) -> Result<(u32, usize, Option<u32>), String> {
+    let mut record = Reader::new(bytes).record(0x0200)?;
+    let mask = record.word(4)?;
+    record.take((mask & 3).count_ones() as usize * 4)?;
+    let offset = 4 + record.cursor;
+    let flags = if mask & CAPTION_FLAGS_PRESENT != 0 { Some(record.word(4)?) } else { None };
+    Ok((mask, offset, flags))
+}
+
+fn default_caption_flags(label: bool) -> u32 {
+    0x1b | if label { CAPTION_WORD_WRAP } else { 0 }
+}
+
+fn caption_wrap(bytes: &[u8], label: bool) -> Result<bool, String> {
+    let (_, _, flags) = caption_flag_slot(bytes)?;
+    Ok(flags.unwrap_or_else(|| default_caption_flags(label)) & CAPTION_WORD_WRAP != 0)
+}
+
+fn write_caption_wrap(bytes: &[u8], label: bool, enabled: bool) -> Result<Vec<u8>, String> {
+    let (mut mask, offset, flags) = caption_flag_slot(bytes)?;
+    let default = default_caption_flags(label);
+    let before = flags.unwrap_or(default);
+    let after = (before & !CAPTION_WORD_WRAP) | if enabled { CAPTION_WORD_WRAP } else { 0 };
+    let mut edited = bytes.to_vec();
+    if before == after {
+        return Ok(edited);
+    }
+    match flags {
+        Some(_) if after == default => {
+            edited.drain(offset..offset + 4);
+            mask &= !CAPTION_FLAGS_PRESENT;
+        }
+        Some(_) => edited[offset..offset + 4].copy_from_slice(&after.to_le_bytes()),
+        None => {
+            edited.splice(offset..offset, after.to_le_bytes());
+            mask |= CAPTION_FLAGS_PRESENT;
+        }
+    }
+    let old_size = i64::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+    let size = u16::try_from(old_size + edited.len() as i64 - bytes.len() as i64)
+        .map_err(|_| invalid())?;
+    edited[2..4].copy_from_slice(&size.to_le_bytes());
+    edited[4..8].copy_from_slice(&mask.to_le_bytes());
+    Ok(edited)
 }
 
 const COMMAND_FIELDS: [usize; 11] = [4, 4, 4, 4, 4, 0, 1, 2, 2, 0, 2];
@@ -2973,14 +3088,53 @@ fn read_site_class_id(mut record: Reader<'_>) -> Option<[u8; 16]> {
     record.take(16).ok()?.try_into().ok()
 }
 
+const MORPH_DEFAULT_FLAGS: u32 = 0x2c80_081b;
+const MORPH_TEXT_FLAGS: u32 = MORPH_DEFAULT_FLAGS | (1 << 14);
+const MORPH_ENTER_KEY: u32 = 1 << 20;
+const MORPH_TAB_KEY: u32 = 1 << 22;
+const MORPH_WORD_WRAP: u32 = 1 << 23;
+const MORPH_MULTI_LINE: u32 = 1 << 31;
+
 struct MorphSettings {
     editing: TextEditing,
-    index_bound: bool,
+    bound_column: i16,
+    column_count: i16,
+    column_width_count: usize,
     text_column: i16,
     drop_down_rows: Option<u32>,
     list_width: f64,
     option_style: bool,
     multi_selection: u8,
+}
+
+fn read_morph_column_widths(bytes: &[u8], count: usize) -> Result<Vec<Option<f64>>, String> {
+    if count > ListBox::MAX_SOURCE_COLUMNS {
+        return Err("Too many UserForm list column widths".into());
+    }
+    let mut stream = Reader::new(bytes);
+    let mut record = stream.record(0x0200)?;
+    let mask = record.word(4)?;
+    for bit in [27, 28] {
+        if mask & (1 << bit) != 0 {
+            stream.skip_picture()?;
+        }
+    }
+    stream.record(0x0200)?; // TextProps precedes the column records.
+    (0..count).map(|_| {
+        let mut column = stream.record(0x0200)?;
+        match column.word(4)? {
+            0 => Ok(None),
+            1 => {
+                let width = column.word(4)? as i32;
+                match width {
+                    -1 => Ok(None),
+                    0.. => Ok(Some(to_points(width as u32))),
+                    _ => Err(invalid()),
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }).collect()
 }
 
 fn read_morph_control(
@@ -3003,7 +3157,8 @@ fn read_morph_control(
     } else {
         false
     };
-    let index_bound = list && low & (1 << 11) != 0 && values[11] == 0;
+    let bound_column = if list && low & (1 << 11) != 0 { values[11] as u16 as i16 } else { 1 };
+    let column_count = if list && low & (1 << 13) != 0 { values[13] as u16 as i16 } else { 1 };
     let multi_selection = if kind == ControlKind::ListBox {
         values[21] as u8
     } else {
@@ -3014,18 +3169,14 @@ fn read_morph_control(
     } else {
         -1
     };
-    if list
-        && (low & (1 << 11) != 0 && values[11] > 1
-            || low & (1 << 13) != 0 && values[13] != 1
-            || values[21] > 2
-            || values[21] != 0 && multi_selection == 0)
+    let max_columns = ListBox::MAX_SOURCE_COLUMNS as i16;
+    if list && (!(0..=max_columns).contains(&bound_column)
+        || !(-1..=max_columns).contains(&column_count)
+        || !(-1..=max_columns).contains(&text_column)
+        || values[21] > 2
+        || values[21] != 0 && multi_selection == 0)
     {
-        return Err(
-            "This preview supports one column, BoundColumn 0 or 1 and valid ListBox selection modes".into(),
-        );
-    }
-    if !(-1..=1).contains(&text_column) {
-        return Err("This preview supports TextColumn -1, 0 or 1 on single-column lists".into());
+        return Err("Invalid UserForm list column or selection properties".into());
     }
     let kind = if matches!(kind, ControlKind::ComboBox { .. }) {
         match values[6] {
@@ -3056,12 +3207,6 @@ fn read_morph_control(
     if multi_selection != 0 && !value.is_empty() {
         return Err("A multi-select ListBox must have an empty saved Value".into());
     }
-    if matches!(kind, ControlKind::ComboBox { editable: false })
-        && !index_bound
-        && !value.is_empty()
-    {
-        return Err("A dropdown-list ComboBox requires its persisted value source".into());
-    }
     let caption = if low & (1 << 23) != 0 {
         record.string(values[23])?
     } else {
@@ -3072,8 +3217,14 @@ fn read_morph_control(
     } else {
         String::new()
     };
+    let flags = if low & 1 == 0 { MORPH_DEFAULT_FLAGS } else { values[0] };
     let editing = if kind.has_text_settings() {
+        let text_box = kind == ControlKind::TextBox;
         TextEditing {
+            caption_wrap: text_box.then_some(flags & MORPH_WORD_WRAP != 0),
+            multiline: text_box && flags & MORPH_MULTI_LINE != 0,
+            enter_key_behavior: text_box && flags & MORPH_ENTER_KEY != 0,
+            tab_key_behavior: text_box && flags & MORPH_TAB_KEY != 0,
             locked: values[0] & (1 << 2) != 0,
             match_required: matches!(kind, ControlKind::ComboBox { .. })
                 && values[0] & (1 << 12) != 0,
@@ -3095,7 +3246,9 @@ fn read_morph_control(
         ),
         MorphSettings {
             editing,
-            index_bound,
+            bound_column,
+            column_count,
+            column_width_count: if list { values[15] as usize } else { 0 },
             text_column,
             drop_down_rows,
             list_width,
@@ -3232,7 +3385,7 @@ mod tests {
             .unwrap();
         for control in &form.controls {
             let list = control.list.as_ref().unwrap();
-            assert_eq!(list.items, ["first", "", "42"]);
+            assert_eq!([list.row_cell(0, 0), list.row_cell(1, 0), list.row_cell(2, 0)], ["first", "", "42"]);
             assert_eq!(list.selected, None);
         }
         let mut runner = WorkbookMacro::load(
@@ -3255,7 +3408,7 @@ Sub RebindLists()
     ListBox1.RowSource = "[Other.xlsm]Sheet1!A1:A2"
     Debug.Print Err.Number
     Err.Clear
-    ComboBox1.RowSource = "A1:B2"
+    ComboBox1.RowSource = "A:B"
     Debug.Print Err.Number
     Err.Clear
     ListBox1.AddItem "blocked"
@@ -3281,7 +3434,7 @@ Sub CopyListArrays()
     Dim source(3 To 5, -2 To -2) As Variant
     Dim lists As Variant
     Dim columns As Variant
-    Dim invalid(0 To 1, 0 To 1) As Variant
+    Dim invalid(0 To 1, 0 To 10) As Variant
     Dim bad(0 To 1, 0 To 0) As Variant
     source(3, -2) = "alpha"
     source(4, -2) = 42
@@ -3882,11 +4035,11 @@ End Sub
             .dispatch(
                 &mut document,
                 sheet,
-                WorkbookExecution::BoundText {
+                WorkbookExecution::BoundControl {
                     runner: &mut runner,
                     form: &mut form,
                     index: 0,
-                    text: "user input".into(),
+                    input: crate::vba_host::BoundFormInput::Text("user input".into()),
                 },
                 &mut sheets,
                 None,
@@ -3943,6 +4096,68 @@ End Sub
             CellValue::Text("new bound value".into())
         );
         assert_eq!(value(&document, 0), CellValue::Text("from cell".into()));
+    }
+
+    #[test]
+    fn vba_binds_checkbox_and_toggle_button_values_to_boolean_cells() {
+        use crate::vba_host::{BoundFormInput, WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+        use ibis_doc_model::{CellValue, Document, sheet_calc::worksheet_by_id};
+
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let project = super::super::writer::create_workbook_project(
+            "Sub Main()\nEnd Sub", "ThisWorkbook", &[],
+        ).and_then(super::super::writer::append_blank_form).unwrap();
+        let mut design = super::super::inspect_project(project).unwrap().into_iter()
+            .find(|module| module.name == "UserForm1").unwrap().design.unwrap().unwrap();
+        let mut objects = Vec::new();
+        for (index, (kind, cell)) in [(NewControl::CheckBox, "B1"), (NewControl::ToggleButton, "C1")].into_iter().enumerate() {
+            let (updated, new_objects) = design.append_control(&objects, kind).unwrap();
+            objects = new_objects;
+            design = FormDesign::read(updated).unwrap();
+            let site = &design.sites[index];
+            let replacement = super::set_site_string(&design.bytes[site.record.clone()], 13, cell).unwrap();
+            design = FormDesign::read(design.replace_site_record(site, &replacement).unwrap()).unwrap();
+            assert_eq!(design.site_source(index), Some((SiteBinding::ControlSource, cell)));
+        }
+        let mut form = design.instantiate_for_workbook(
+            "UserForm1", &objects, document.presentation(), worksheet,
+        ).unwrap();
+        let source = r#"
+Sub Run()
+    CheckBox1.Value = True
+    ToggleButton1.Value = True
+    Debug.Print Range("B1").Value2, Range("C1").Value2
+    ToggleButton1.TripleState = True
+    ToggleButton1.Value = Null
+    Debug.Print IsNull(ToggleButton1.Value), IsEmpty(Range("C1").Value2)
+End Sub
+
+Private Sub CheckBox1_Change()
+    Debug.Print "change", CheckBox1.Value
+End Sub
+Private Sub CheckBox1_Click()
+    Debug.Print "click", CheckBox1.Value
+End Sub
+"#;
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        let output = runner.invoke_form(&mut document, worksheet, "Run", &mut form, &mut true).unwrap();
+        assert_eq!(output.immediate_output, ["change\tTrue", "True\tTrue", "True\tTrue"]);
+        let mut runtime = WorkbookEventRuntime::for_runner(&runner);
+        let clicked = runtime.dispatch(
+            &mut document, worksheet,
+            WorkbookExecution::BoundControl {
+                runner: &mut runner, form: &mut form, index: 0,
+                input: BoundFormInput::Toggle(Some(false)),
+            },
+            &mut Default::default(), None, &mut true,
+        ).unwrap();
+        assert_eq!(clicked.immediate_output, ["change\tFalse", "click\tFalse"]);
+        let sheet = worksheet_by_id(document.presentation(), worksheet).unwrap();
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Bool(false));
+        assert!(document.undo());
+        let sheet = worksheet_by_id(document.presentation(), worksheet).unwrap();
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Bool(true));
     }
 
     #[test]
@@ -4202,8 +4417,28 @@ End Sub
         )
         .unwrap();
         assert_eq!(list.items.len(), 12);
-        assert_eq!(&list.items[..3], ["January", "February", "March"]);
-        assert_eq!(list.items[11], "December");
+        assert_eq!([list.row_cell(0, 0), list.row_cell(1, 0), list.row_cell(2, 0)], ["January", "February", "March"]);
+        assert_eq!(list.row_cell(11, 0), "December");
+    }
+
+    #[test]
+    fn vba_command_button_focus_edit_preserves_every_other_stream_byte() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let form = FormDesign::read(blank).unwrap();
+        let (design, objects) = form.append_control(&[], NewControl::CommandButton).unwrap();
+        let form = FormDesign::read(design.clone()).unwrap();
+        let target = super::ControlTarget::Root("CommandButton1".into());
+        assert!(!form.control_command_keys(&objects, 0).unwrap().keep_focus_on_click);
+        let changed = form.edit_command_focus(&objects, &target, false).unwrap();
+        assert_eq!(changed.design, design);
+        assert_eq!(objects.len(), changed.objects.len());
+        assert_eq!(objects.iter().zip(&changed.objects).enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some((i, a ^ b)))
+            .collect::<Vec<_>>(), [(5, 2)]);
+        assert!(form.control_command_keys(&changed.objects, 0).unwrap().keep_focus_on_click);
+        let restored = form.edit_command_focus(&changed.objects, &target, true).unwrap();
+        assert_eq!(restored.objects, objects);
     }
 
     #[test]
@@ -6783,6 +7018,34 @@ End Sub
     }
 
     #[test]
+    fn vba_label_and_command_word_wrap_round_trip_without_changing_other_control_bytes() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let design = FormDesign::read(blank).unwrap();
+        let (bytes, objects) = design.append_control(&[], NewControl::Label).unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        let (bytes, objects) = design.append_control(&objects, NewControl::CommandButton).unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        for (index, enabled) in [(0, false), (1, true)] {
+            let site = &design.sites[index];
+            let target = super::ControlTarget::Root(site.name.clone());
+            let expected_wrap = !enabled;
+            assert_eq!(design.control_caption_wrap(&objects, index), Some(expected_wrap));
+            let untouched = design.streamed_object(&objects, 1 - index).unwrap();
+            let change = design.edit_caption_wrap(&objects, &target, enabled).unwrap();
+            let edited = FormDesign::read(change.design).unwrap();
+            assert_eq!(edited.control_caption_wrap(&change.objects, index), Some(enabled));
+            let untouched_after = edited.streamed_object(&change.objects, 1 - index).unwrap();
+            assert_eq!(change.objects[untouched_after], objects[untouched]);
+            let instance = edited.instantiate("Probe", &change.objects).unwrap();
+            assert_eq!(instance.controls[index].editing.caption_wrap, Some(enabled));
+            let restored = edited.edit_caption_wrap(&change.objects, &target, expected_wrap).unwrap();
+            assert_eq!(restored.design, design.bytes);
+            assert_eq!(restored.objects, objects);
+        }
+    }
+
+    #[test]
     fn edits_label_caption_without_changing_the_size_or_text_properties() {
         let mut blank = vec![0, 4, 4, 0];
         blank.extend([0; 14]);
@@ -7375,7 +7638,10 @@ End Sub
                 read_morph_control(&mut Reader::new(&multi), ControlKind::ListBox).unwrap();
             assert_eq!(settings.multi_selection, mode);
         }
-        for unsupported in [record(2, 0), record(1, 3)] {
+        let columns = record(3, 0);
+        let (_, settings) = read_morph_control(&mut Reader::new(&columns), ControlKind::ListBox).unwrap();
+        assert_eq!(settings.column_count, 3);
+        for unsupported in [record(257, 0), record(1, 3)] {
             assert!(
                 read_morph_control(&mut Reader::new(&unsupported), ControlKind::ListBox).is_err()
             );

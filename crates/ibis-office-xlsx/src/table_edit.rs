@@ -263,6 +263,7 @@ impl SlideEditor {
         };
         let table = SheetTable {
             name,
+            object_name: None,
             range,
             header_rows: 1,
             totals_rows: 0,

@@ -140,6 +140,10 @@ impl SlideEditor {
             }
         };
         let parameters = self.presentation().workbook.as_ref().map(|w| w.query_parameters.clone()).unwrap_or_default();
+        #[cfg(not(target_family = "wasm"))]
+        let completion = std::rc::Rc::new(crate::query_m_highlighting::SqlCompletions(
+            crate::vba_inspector::embedded_sql::workbook_table_schema(self.presentation()).into(),
+        ));
         let name = input(&query.name, "", window, cx);
         let editor = QueryEditor {
             slide: self.current_slide,
@@ -164,6 +168,10 @@ impl SlideEditor {
                     crate::code_highlighting::factory("power-query-m", crate::query_m_highlighting::spans),
                     cx,
                 );
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    editor.lsp_mut().completion_provider = Some(completion);
+                }
                 editor
             }),
             steps_scroll: ScrollHandle::new(),

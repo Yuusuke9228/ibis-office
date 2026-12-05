@@ -3,21 +3,25 @@
 //! Preview a UserForm with an independent VBA session and live procedure handlers.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::Disableable as _;
-use gpui_kit::component::input::{Escape as InputEscape, Input, InputEvent, InputState};
+use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::input::{
+    AnyInputState, Escape as InputEscape, Input, InputEvent, InputState, Textarea, TextareaState,
+};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::v_flex;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::WorkbookEvents;
 use crate::ext::*;
-use crate::shell::chrome::dropdown::ListWidth;
+use crate::shell::chrome::dropdown::{ItemContent, ListWidth};
 use crate::shell::chrome::{
     ActionButtonKind, ActionDefinition, Checkbox, Dropdown, DropdownItem, Shown, SidebarPanel,
     action_bar, action_button, primary_button,
@@ -27,7 +31,7 @@ use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
 use crate::shell::icons::Material;
 use crate::vba_host::{
-    ControlKind, FormControlState, FormPicture, ListSelectionGesture, RuntimeForm,
+    BoundFormInput, ControlKind, FormControlState, FormPicture, ListSelectionGesture, RuntimeForm,
     WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, form_tab_accelerator,
 };
 
@@ -35,7 +39,7 @@ pub(crate) struct LiveForm {
     model: RuntimeForm,
     runner: WorkbookMacro,
     worksheet: ibis_doc_model::SlideId,
-    inputs: Vec<Option<Entity<InputState>>>,
+    inputs: Vec<Option<FormInput>>,
     scrollbars: Vec<Option<Entity<SliderState>>>,
     step_repeat: Option<Task<()>>,
     scroll_drag: Option<(usize, i32)>,
@@ -48,7 +52,41 @@ pub(crate) struct LiveForm {
     command_release: Option<(i16, Option<usize>)>,
 }
 
-enum ControlAction {
+struct FormInput {
+    single: Entity<InputState>,
+    multiline: Option<Entity<TextareaState>>,
+    wraps: Cell<bool>,
+}
+
+impl FormInput {
+    fn active(&self, multiline: bool) -> AnyInputState {
+        if multiline && let Some(input) = &self.multiline {
+            return input.clone().into();
+        }
+        self.single.clone().into()
+    }
+}
+
+fn normalized_lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn replace_form_input(input: &AnyInputState, character: char, window: &mut Window, cx: &mut App) {
+    use gpui_kit::EntityInputHandler as _;
+    let mut buffer = [0; 4];
+    let text = character.encode_utf8(&mut buffer);
+    if let Some(input) = input.as_input() {
+        input.update(cx, |state, cx| {
+            state.replace_text_in_range(None, text, window, cx)
+        });
+    } else if let Some(input) = input.as_textarea() {
+        input.update(cx, |state, cx| {
+            state.replace_text_in_range(None, text, window, cx)
+        });
+    }
+}
+
+pub(crate) enum ControlAction {
     Click,
     Text(String),
     CancelEdit,
@@ -68,6 +106,23 @@ enum ControlAction {
     },
     Scroll(f32),
     ReleaseScroll,
+}
+
+pub(crate) enum ModalFormAction {
+    Close,
+    Unavailable,
+    QueueOverflow,
+    Control(usize, ControlAction),
+    FocusedControl {
+        index: usize,
+        action: ControlAction,
+        focus: Option<usize>,
+    },
+    Pointer {
+        procedure: String,
+        arguments: PointerArguments,
+        moving: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +290,143 @@ enum KeyAction {
     Insert(char),
 }
 
+fn route_pointer(
+    capture: &mut Option<(PointerTarget, i16)>,
+    hovered: Option<PointerTarget>,
+    phase: PointerPhase,
+) -> Option<(PointerTarget, &'static str, i16)> {
+    match phase {
+        PointerPhase::Down(button) => {
+            let (target, held) = (*capture)
+                .or_else(|| hovered.map(|target| (target, 0)))?;
+            *capture = Some((target, held | button));
+            Some((target, "MouseDown", button))
+        }
+        PointerPhase::Up(button) => {
+            let (target, held) = (*capture)?;
+            if held & button == 0 {
+                return None;
+            }
+            let remaining = held & !button;
+            *capture = (remaining != 0).then_some((target, remaining));
+            Some((target, "MouseUp", button))
+        }
+        PointerPhase::Move => {
+            let (target, held) = (*capture)
+                .or_else(|| hovered.map(|target| (target, 0)))?;
+            Some((target, "MouseMove", held))
+        }
+    }
+}
+
+fn pointer_procedure(model: &RuntimeForm, target: PointerTarget, suffix: &str) -> Option<String> {
+    let name = if let Some(index) = target.control {
+        let control = model.controls.get(index)?;
+        if !model.control_enabled(index) || control.kind == ControlKind::Page {
+            return None;
+        }
+        control.name.as_str()
+    } else {
+        "UserForm"
+    };
+    Some(format!("{name}_{suffix}"))
+}
+
+#[derive(Debug)]
+pub(crate) struct PointerArguments {
+    pub(super) tab: Option<i32>,
+    pub(super) button: i16,
+    pub(super) shift: i16,
+    pub(super) x: f32,
+    pub(super) y: f32,
+}
+
+impl PointerArguments {
+    pub(crate) fn into_values(self) -> Vec<ibis_vba::Value> {
+        use ibis_vba::Value;
+        let mut arguments: Vec<_> = self.tab.map(Value::Long).into_iter().collect();
+        arguments.extend([
+            Value::Integer(self.button),
+            Value::Integer(self.shift),
+            Value::Single(self.x),
+            Value::Single(self.y),
+        ]);
+        arguments
+    }
+}
+
+fn pointer_arguments(target: PointerTarget, button: i16, input: PointerInput) -> PointerArguments {
+    let local = input.position - target.origin;
+    PointerArguments {
+        tab: target.tab,
+        button,
+        shift: forms_shift_state(input.modifiers),
+        x: f32::from(local.x) * 0.75,
+        y: f32::from(local.y) * 0.75,
+    }
+}
+
+fn form_tab_target(model: &RuntimeForm, focused: Option<usize>, backwards: bool) -> Option<usize> {
+    let mut order: Vec<_> = model
+        .controls
+        .iter()
+        .enumerate()
+        .filter(|(index, control)| {
+            control.tab_index >= 0
+                && control.kind.can_take_focus()
+                && control.kind != ControlKind::Frame
+                && model.control_enabled(*index)
+        })
+        .map(|(index, _)| {
+            let mut path = Vec::new();
+            let mut next = Some(index);
+            while let Some(index) = next {
+                let control = &model.controls[index];
+                path.push((control.tab_index < 0, control.tab_index, index));
+                next = control.parent;
+            }
+            path.reverse();
+            (path, index)
+        })
+        .collect();
+    order.sort_unstable();
+    if backwards {
+        order.reverse();
+    }
+    let start = focused
+        .and_then(|focus| order.iter().position(|(_, index)| *index == focus))
+        .map_or(0, |position| position + 1);
+    order[start..]
+        .iter()
+        .chain(&order[..start])
+        .find_map(|(_, index)| model.controls[*index].tab_stop.then_some(*index))
+}
+
+fn form_command_button(model: &RuntimeForm, key: &str, focused: Option<usize>) -> Option<usize> {
+    if key == "enter"
+        && let Some(index) = focused
+        && model.control_enabled(index)
+        && matches!(model.controls[index].kind, ControlKind::Button(_))
+    {
+        return Some(index);
+    }
+    model
+        .controls
+        .iter()
+        .enumerate()
+        .find_map(|(index, control)| {
+            let ControlKind::Button(keys) = control.kind else {
+                return None;
+            };
+            let assigned = match key {
+                "enter" => keys.default,
+                "escape" => keys.cancel,
+                _ => false,
+            };
+            (assigned && model.control_enabled(index)).then_some(index)
+        })
+}
+
 impl LiveForm {
     fn sync_control_focus(&mut self, cx: &App) {
         for control in &self.model.controls[self.control_focus.len()..] {
@@ -247,70 +439,16 @@ impl LiveForm {
 
     fn sync_control_widgets(&mut self, window: &mut Window, cx: &mut Context<SlideEditor>) {
         self.sync_control_focus(cx);
-        for index in self.inputs.len()..self.model.controls.len() {
-            let control = &self.model.controls[index];
-            let input = control.input_text().map(|initial| {
-                let input = cx.new(|cx| {
-                    let mut state = InputState::new(window, cx);
-                    state.set_value(initial.as_ref(), window, cx);
-                    state
-                });
-                self._subscriptions.push(cx.subscribe_in(
-                    &input,
-                    window,
-                    move |editor, input, event: &InputEvent, window, cx| match event {
-                        InputEvent::Change if !editor.is_sheet_range_pick_target(&input) => {
-                            editor.inspected_vba_form_action(
-                                index,
-                                ControlAction::Text(input.read(cx).value().to_string()),
-                                window,
-                                cx,
-                            )
-                        }
-                        InputEvent::Focus => {
-                            editor.inspected_vba_form_input_focus(index, true, window, cx)
-                        }
-                        InputEvent::Blur => {
-                            editor.inspected_vba_form_input_focus(index, false, window, cx)
-                        }
-                        InputEvent::Change | InputEvent::PressEnter { .. } => {}
-                    },
-                ));
-                input
-            });
-            self.inputs.push(input);
-            let scrollbar = match control.kind {
-                ControlKind::Numeric(settings) if settings.large_change.is_some() => {
-                    let fraction = settings.fraction(control.numeric_value());
-                    let slider = cx.new(|_| {
-                        SliderState::new()
-                            .min(0.)
-                            .max(1.)
-                            .step(0.000_001)
-                            .default_value(fraction)
-                    });
-                    self._subscriptions.push(cx.subscribe_in(
-                        &slider,
-                        window,
-                        move |editor, _, event: &SliderEvent, window, cx| {
-                            let action = match event {
-                                SliderEvent::Change(value) => ControlAction::Scroll(value.start()),
-                                SliderEvent::Release(_) => ControlAction::ReleaseScroll,
-                            };
-                            editor.inspected_vba_form_action(index, action, window, cx);
-                        },
-                    ));
-                    Some(slider)
-                }
-                _ => None,
-            };
-            self.scrollbars.push(scrollbar);
-        }
+        append_control_widgets(&self.model, &mut self.inputs, &mut self.scrollbars, &mut self._subscriptions, window, cx);
     }
 
     fn control_focus_at(&self, index: usize, cx: &App) -> Option<FocusHandle> {
         if let Some(Some(input)) = self.inputs.get(index) {
-            return Some(input.read(cx).focus_handle(cx));
+            return Some(
+                input
+                    .active(self.model.controls[index].editing.multiline)
+                    .focus_handle(cx),
+            );
         }
         self.control_focus.get(index).and_then(Clone::clone)
     }
@@ -333,95 +471,17 @@ impl LiveForm {
     }
 
     fn tab_target(&self, focused: Option<usize>, backwards: bool) -> Option<usize> {
-        let mut order: Vec<_> = self
-            .model
-            .controls
-            .iter()
-            .enumerate()
-            .filter(|(index, control)| {
-                control.tab_index >= 0
-                    && control.kind.can_take_focus()
-                    && control.kind != ControlKind::Frame
-                    && self.model.control_enabled(*index)
-            })
-            .map(|(index, _)| {
-                let mut path = Vec::new();
-                let mut next = Some(index);
-                while let Some(index) = next {
-                    let control = &self.model.controls[index];
-                    path.push((control.tab_index < 0, control.tab_index, index));
-                    next = control.parent;
-                }
-                path.reverse();
-                (path, index)
-            })
-            .collect();
-        order.sort_unstable();
-        if backwards {
-            order.reverse();
-        }
-        let start = focused
-            .and_then(|focus| order.iter().position(|(_, index)| *index == focus))
-            .map_or(0, |position| position + 1);
-        order[start..]
-            .iter()
-            .chain(&order[..start])
-            .find_map(|(_, index)| self.model.controls[*index].tab_stop.then_some(*index))
+        form_tab_target(&self.model, focused, backwards)
     }
 
     fn command_for_key(&self, key: &str, focused: Option<usize>) -> Option<usize> {
-        if key == "enter"
-            && let Some(index) = focused
-            && self.model.control_enabled(index)
-            && matches!(self.model.controls[index].kind, ControlKind::Button(_))
-        {
-            return Some(index);
-        }
-        self.model
-            .controls
-            .iter()
-            .enumerate()
-            .find_map(|(index, control)| {
-                let ControlKind::Button(keys) = control.kind else {
-                    return None;
-                };
-                let assigned = match key {
-                    "enter" => keys.default,
-                    "escape" => keys.cancel,
-                    _ => false,
-                };
-                (assigned && self.model.control_enabled(index)).then_some(index)
-            })
+        form_command_button(&self.model, key, focused)
     }
+
     fn route_pointer(
-        &mut self,
-        hovered: Option<PointerTarget>,
-        phase: PointerPhase,
+        &mut self, hovered: Option<PointerTarget>, phase: PointerPhase,
     ) -> Option<(PointerTarget, &'static str, i16)> {
-        match phase {
-            PointerPhase::Down(button) => {
-                let (target, held) = self
-                    .pointer_capture
-                    .or_else(|| hovered.map(|target| (target, 0)))?;
-                self.pointer_capture = Some((target, held | button));
-                Some((target, "MouseDown", button))
-            }
-            PointerPhase::Up(button) => {
-                let (target, held) = self.pointer_capture?;
-                if held & button == 0 {
-                    return None;
-                }
-                let remaining = held & !button;
-                self.pointer_capture = (remaining != 0).then_some((target, remaining));
-                Some((target, "MouseUp", button))
-            }
-            PointerPhase::Move => {
-                let (target, held) = self
-                    .pointer_capture
-                    .or_else(|| hovered.map(|target| (target, 0)))?;
-                Some((target, "MouseMove", held))
-            }
-        }
+        route_pointer(&mut self.pointer_capture, hovered, phase)
     }
 
     fn tab_accelerator_target(&self, key: &Keystroke) -> Option<(usize, usize)> {
@@ -458,17 +518,7 @@ impl LiveForm {
     }
 
     fn pointer_procedure(&self, target: PointerTarget, suffix: &str) -> Option<String> {
-        let name = if let Some(index) = target.control {
-            let control = self.model.controls.get(index)?;
-            if !self.model.control_enabled(index) || control.kind == ControlKind::Page {
-                return None;
-            }
-            control.name.as_str()
-        } else {
-            "UserForm"
-        };
-        let name = format!("{name}_{suffix}");
-        self.runner.has_procedure(&name).then_some(name)
+        pointer_procedure(&self.model, target, suffix).filter(|name| self.runner.has_procedure(name))
     }
 
     fn fire_pointer(
@@ -480,20 +530,7 @@ impl LiveForm {
         input: PointerInput,
         events: &mut Option<WorkbookEvents>,
     ) -> Result<bool, String> {
-        use ibis_vba::Value;
-        let PointerInput {
-            position,
-            modifiers,
-        } = input;
-        let shift = forms_shift_state(modifiers);
-        let local = position - target.origin;
-        let mut arguments: Vec<_> = target.tab.map(Value::Long).into_iter().collect();
-        arguments.extend([
-            Value::Integer(button),
-            Value::Integer(shift),
-            Value::Single(f32::from(local.x) * 0.75),
-            Value::Single(f32::from(local.y) * 0.75),
-        ]);
+        let mut arguments = pointer_arguments(target, button, input).into_values();
         self.event_with_arguments(document, procedure, &mut arguments, events)?;
         if self.model.close_requested {
             self.close(document, 1, events)
@@ -711,6 +748,7 @@ impl LiveForm {
                 return Ok(false);
             }
         }
+        self.model.visibility.active = false;
         self.event(document, "UserForm_Terminate", events)?;
         Ok(true)
     }
@@ -724,12 +762,48 @@ impl LiveForm {
         if self.model.close_requested && self.close(document, 1, events)? {
             return Ok(true);
         }
+        if self.model.visibility.hide_requested {
+            return Ok(false);
+        }
+        self.activate(document, events)
+    }
+
+    fn activate(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        events: &mut Option<WorkbookEvents>,
+    ) -> Result<bool, String> {
+        self.model.visibility.hide_requested = false;
+        self.model.visibility.active = true;
         if self.model.active_control(None).is_none()
             && let Some(first) = self.tab_target(None, false)
         {
             self.model.request_control_focus(first);
+        } else if let Some(active) = self.model.active_control(None) {
+            self.model.request_control_focus(active);
         }
         self.event(document, "UserForm_Activate", events)?;
+        if self.model.close_requested {
+            self.close(document, 1, events)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn deactivate_for_hide(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        events: &mut Option<WorkbookEvents>,
+    ) -> Result<bool, String> {
+        self.step_repeat = None;
+        self.scroll_drag = None;
+        self.pointer_capture = None;
+        self.command_release = None;
+        self.model.visibility.page_transitions.clear();
+        if !std::mem::take(&mut self.model.visibility.active) {
+            return Ok(false);
+        }
+        self.event(document, "UserForm_Deactivate", events)?;
         if self.model.close_requested {
             self.close(document, 1, events)
         } else {
@@ -741,7 +815,7 @@ impl LiveForm {
         &mut self,
         document: &mut ibis_doc_model::Document,
         index: usize,
-        action: ControlAction,
+        mut action: ControlAction,
         events: &mut Option<WorkbookEvents>,
     ) -> Result<bool, String> {
         if index >= self.model.controls.len() || !self.model.control_enabled(index) {
@@ -758,18 +832,29 @@ impl LiveForm {
         {
             return Ok(false);
         }
-        if control.editing.source.is_some()
-            && let ControlAction::Text(mut text) = action
-        {
-            control.editing.limit_user_input(&mut text);
+        let bound_input = if control.editing.source.is_some() {
+            match &mut action {
+                ControlAction::Text(text) if control.kind.has_text_value() => {
+                    control.editing.limit_user_input(text);
+                    Some(BoundFormInput::Text(std::mem::take(text)))
+                }
+                ControlAction::Click if control.kind.toggles() => {
+                    Some(BoundFormInput::Toggle(control.toggle_click_value()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(input) = bound_input {
             let standalone = events
                 .is_none()
                 .then(|| WorkbookEventRuntime::for_runner(&self.runner));
-            let execution = WorkbookExecution::BoundText {
+            let execution = WorkbookExecution::BoundControl {
                 runner: &mut self.runner,
                 form: &mut self.model,
                 index,
-                text,
+                input,
             };
             let result = match events {
                 Some(events) => events.runtime.dispatch(
@@ -799,147 +884,11 @@ impl LiveForm {
                 Ok(false)
             };
         }
-        let action = if let ControlAction::SelectFocusedListRow(gesture) = action {
-            let Some(list) = control.list.as_ref().filter(|list| list.is_multi_select()) else {
-                return Ok(false);
-            };
-            ControlAction::SelectListRow(list.selected.unwrap_or(0), gesture)
-        } else {
-            action
-        };
-        let name = control.name.clone();
-        let mut click_index = None;
-        let (changed, action_event) = match action {
-            ControlAction::Text(mut value) if control.kind.has_text_value() => {
-                control.editing.limit_user_input(&mut value);
-                let changed = control.value != value;
-                control.value = value;
-                (if changed { vec![index] } else { Vec::new() }, None)
-            }
-            ControlAction::Text(mut value)
-                if matches!(control.kind, ControlKind::ComboBox { editable: true }) =>
-            {
-                let Some(list) = &mut control.list else {
-                    return Ok(false);
-                };
-                control.editing.limit_user_input(&mut value);
-                let changed = list.enter_text(value).map_err(|error| error.message)?;
-                (if changed { vec![index] } else { Vec::new() }, None)
-            }
-            ControlAction::Text(_) => return Ok(false),
-            ControlAction::CancelEdit => {
-                let (Some((_, initial)), Some(list)) = (&self.combo_edit, &mut control.list) else {
-                    return Ok(false);
-                };
-                let changed = list
-                    .enter_text(initial.clone())
-                    .map_err(|error| error.message)?;
-                (if changed { vec![index] } else { Vec::new() }, None)
-            }
-            ControlAction::SelectListRow(row, gesture) => {
-                let Some(list) = &mut control.list else {
-                    return Ok(false);
-                };
-                if row >= list.items.len() {
-                    return Ok(false);
-                }
-                let changed = list.choose_row(row, gesture);
-                (
-                    if changed { vec![index] } else { Vec::new() },
-                    Some("Click"),
-                )
-            }
-            ControlAction::MoveListFocus { forward, gesture } => {
-                let changed = control
-                    .list
-                    .as_mut()
-                    .is_some_and(|list| list.move_row_focus(forward, gesture));
-                (if changed { vec![index] } else { Vec::new() }, None)
-            }
-            ControlAction::SelectFocusedListRow(_) => {
-                unreachable!("focused list row action was resolved")
-            }
-            ControlAction::SelectTab { row, .. } => {
-                let Some(tabs) = &mut control.tabs else {
-                    return Ok(false);
-                };
-                if tabs.style == 2
-                    || tabs.selected == row as i32
-                    || tabs
-                        .items
-                        .get(row)
-                        .is_none_or(|tab| !tab.enabled || !tab.visible)
-                {
-                    return Ok(false);
-                }
-                tabs.selected = row as i32;
-                click_index = Some(ibis_vba::Value::Long(row as i32));
-                (vec![index], Some("Click"))
-            }
-            ControlAction::Scroll(fraction) => {
-                let ControlKind::Numeric(settings) = control.kind else {
-                    return Ok(false);
-                };
-                if settings.large_change.is_none() || !fraction.is_finite() {
-                    return Ok(false);
-                }
-                let next = settings.position(fraction);
-                if next == control.numeric_value() {
-                    return Ok(false);
-                }
-                self.scroll_drag.get_or_insert((index, control.numeric_value()));
-                control.value = next.to_string();
-                (Vec::new(), Some("Scroll"))
-            }
-            ControlAction::ReleaseScroll => {
-                let Some((dragged, initial)) = self.scroll_drag.take() else {
-                    return Ok(false);
-                };
-                if dragged != index || control.numeric_value() == initial {
-                    return Ok(false);
-                }
-                (vec![index], None)
-            }
-            ControlAction::Step { forward, page } => {
-                let ControlKind::Numeric(settings) = control.kind else {
-                    return Ok(false);
-                };
-                let amount = if page {
-                    settings.large_change.unwrap_or(settings.small_change)
-                } else {
-                    settings.small_change
-                };
-                let current = control.numeric_value();
-                let next = settings.offset(current, amount, forward);
-                if next == current {
-                    return Ok(false);
-                }
-                control.value = next.to_string();
-                let event = if settings.large_change.is_none() {
-                    Some(if forward { "SpinUp" } else { "SpinDown" })
-                } else {
-                    None
-                };
-                (vec![index], event)
-            }
-            ControlAction::Click if control.kind == ControlKind::OptionButton => {
-                if control.selected() == Some(true) {
-                    return Ok(false);
-                }
-                (self.model.select_control(index, Some(true)), Some("Click"))
-            }
-            ControlAction::Click if control.kind.toggles() => {
-                let selected = match (control.selected(), control.triple_state) {
-                    (Some(false), _) | (None, false) => Some(true),
-                    (Some(true), true) => None,
-                    (Some(true), false) | (None, true) => Some(false),
-                };
-                (
-                    self.model.select_control(index, selected),
-                    selected.map(|_| "Click"),
-                )
-            }
-            ControlAction::Click => (Vec::new(), Some("Click")),
+        let Some(FormControlEvents { changed, control: name, action: action_event, index: mut click_index }) =
+            apply_control_action(&mut self.model, index, action, &mut self.scroll_drag, &self.combo_edit)
+                .map_err(|error| error.message)?
+        else {
+            return Ok(false);
         };
         for changed in changed {
             let control = &self.model.controls[changed];
@@ -966,8 +915,656 @@ impl LiveForm {
     }
 }
 
+fn append_control_widgets(
+    model: &RuntimeForm,
+    inputs: &mut Vec<Option<FormInput>>,
+    scrollbars: &mut Vec<Option<Entity<SliderState>>>,
+    subscriptions: &mut Vec<Subscription>,
+    window: &mut Window,
+    cx: &mut Context<SlideEditor>,
+) {
+    for index in inputs.len()..model.controls.len() {
+        let control = &model.controls[index];
+        let input = control.input_text().map(|initial| {
+            let input = cx.new(|cx| {
+                let mut state = InputState::new(window, cx);
+                state.set_value(initial.as_ref(), window, cx);
+                state
+            });
+            subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |editor, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change
+                        if !editor.is_sheet_range_pick_target(&input)
+                            && editor.inspected_vba_active_text_mode(index, false) =>
+                    {
+                        editor.inspected_vba_form_action(
+                            index,
+                            ControlAction::Text(input.read(cx).value().to_string()),
+                            window,
+                            cx,
+                        )
+                    }
+                    InputEvent::Focus if editor.inspected_vba_active_text_mode(index, false) => {
+                        editor.inspected_vba_form_input_focus(index, true, window, cx)
+                    }
+                    InputEvent::Blur if editor.inspected_vba_active_text_mode(index, false) => {
+                        editor.inspected_vba_form_input_focus(index, false, window, cx)
+                    }
+                    _ => {}
+                },
+            ));
+            let multiline = (control.kind == ControlKind::TextBox).then(|| {
+                let textarea = cx.new(|cx| {
+                    let mut field = TextareaState::new(window, cx)
+                        .soft_wrap(control.editing.caption_wrap.unwrap_or(true));
+                    field.set_value(normalized_lines(&initial), window, cx);
+                    field
+                });
+                subscriptions.push(cx.subscribe_in(
+                    &textarea,
+                    window,
+                    move |editor, textarea, event: &InputEvent, window, cx| {
+                        if !editor.inspected_vba_active_text_mode(index, true) {
+                            return;
+                        }
+                        match event {
+                            InputEvent::Change => editor.inspected_vba_form_action(
+                                index,
+                                ControlAction::Text(
+                                    textarea.read(cx).value().replace('\n', "\r\n"),
+                                ),
+                                window,
+                                cx,
+                            ),
+                            InputEvent::Focus => {
+                                editor.inspected_vba_form_input_focus(index, true, window, cx)
+                            }
+                            InputEvent::Blur => {
+                                editor.inspected_vba_form_input_focus(index, false, window, cx)
+                            }
+                            InputEvent::PressEnter { .. } => {}
+                        }
+                    },
+                ));
+                textarea
+            });
+            FormInput {
+                single: input,
+                multiline,
+                wraps: Cell::new(control.editing.caption_wrap.unwrap_or(true)),
+            }
+        });
+        inputs.push(input);
+        let scrollbar = match control.kind {
+            ControlKind::Numeric(settings) if settings.large_change.is_some() => {
+                let fraction = settings.fraction(control.numeric_value());
+                let slider = cx.new(|_| {
+                    SliderState::new()
+                        .min(0.)
+                        .max(1.)
+                        .step(0.000_001)
+                        .default_value(fraction)
+                });
+                subscriptions.push(cx.subscribe_in(
+                    &slider,
+                    window,
+                    move |editor, _, event: &SliderEvent, window, cx| {
+                        let action = match event {
+                            SliderEvent::Change(value) => ControlAction::Scroll(value.start()),
+                            SliderEvent::Release(_) => ControlAction::ReleaseScroll,
+                        };
+                        editor.inspected_vba_form_action(index, action, window, cx);
+                    },
+                ));
+                Some(slider)
+            }
+            _ => None,
+        };
+        scrollbars.push(scrollbar);
+    }
+}
+
+pub(super) struct ModalFormPrompt {
+    pub(super) instance: u64,
+    model: RuntimeForm,
+    inputs: Vec<Option<FormInput>>,
+    scrollbars: Vec<Option<Entity<SliderState>>>,
+    subscriptions: Vec<Subscription>,
+    control_focus: Vec<Option<FocusHandle>>,
+    response: Option<std::sync::mpsc::Sender<ModalFormAction>>,
+    focus: FocusHandle,
+    pointer_capture: Option<(PointerTarget, i16)>,
+    pending: VecDeque<ModalFormAction>,
+    waiting_for_worker: bool,
+}
+
+impl ModalFormPrompt {
+    pub(super) fn new(
+        instance: u64,
+        model: RuntimeForm,
+        response: Option<std::sync::mpsc::Sender<ModalFormAction>>,
+        window: &mut Window,
+        cx: &mut Context<SlideEditor>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        if response.is_some() {
+            focus.focus(window, cx);
+        }
+        let mut prompt = Self {
+            instance,
+            model,
+            inputs: Vec::new(),
+            scrollbars: Vec::new(),
+            subscriptions: Vec::new(),
+            control_focus: Vec::new(),
+            response: None,
+            focus,
+            pointer_capture: None,
+            pending: VecDeque::new(),
+            waiting_for_worker: false,
+        };
+        prompt.sync_widgets(window, cx);
+        prompt.response = response;
+        prompt
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        model: RuntimeForm,
+        response: Option<std::sync::mpsc::Sender<ModalFormAction>>,
+        window: &mut Window,
+        cx: &mut Context<SlideEditor>,
+    ) {
+        self.response = None;
+        if model.name != self.model.name
+            || model.controls.len() < self.model.controls.len()
+            || model
+                .controls
+                .iter()
+                .zip(&self.model.controls)
+                .any(|(new, old)| new.kind != old.kind)
+        {
+            self.inputs.clear();
+            self.scrollbars.clear();
+            self.subscriptions.clear();
+            self.control_focus.clear();
+        }
+        self.model = model;
+        self.sync_widgets(window, cx);
+        self.waiting_for_worker = false;
+        self.response = response;
+        if let Some(action) = self.pending.pop_front() {
+            self.respond(action);
+        }
+    }
+
+    fn sync_widgets(&mut self, window: &mut Window, cx: &mut Context<SlideEditor>) {
+        append_control_widgets(
+            &self.model,
+            &mut self.inputs,
+            &mut self.scrollbars,
+            &mut self.subscriptions,
+            window,
+            cx,
+        );
+        for control in &self.model.controls[self.control_focus.len()..] {
+            self.control_focus.push(
+                (control.input_text().is_none() && control.kind.can_take_focus())
+                    .then(|| cx.focus_handle()),
+            );
+        }
+        for (index, control) in self.model.controls.iter().enumerate() {
+            if self.pending.iter().any(|action| {
+                matches!(action, ModalFormAction::FocusedControl {
+                    index: pending, action: ControlAction::Text(_), ..
+                } if *pending == index)
+            }) {
+                continue;
+            }
+            if let Some(input) = &self.inputs[index]
+                && let Some(text) = control.input_text()
+            {
+                let state = input.active(control.editing.multiline);
+                if let Some(area) = state.as_textarea() {
+                    let value = normalized_lines(&text);
+                    let wrap = control.editing.caption_wrap.unwrap_or(true);
+                    let wrap_changed = input.wraps.replace(wrap) != wrap;
+                    area.update(cx, |area, cx| {
+                        if wrap_changed {
+                            area.set_soft_wrap(wrap, window, cx);
+                        }
+                        if area.value().as_str() != value {
+                            area.set_value(value, window, cx);
+                        }
+                    });
+                } else if input.single.read(cx).value().as_str() != text.as_ref() {
+                    input
+                        .single
+                        .update(cx, |state, cx| state.set_value(text.as_ref(), window, cx));
+                }
+            }
+            if let (ControlKind::Numeric(settings), Some(slider)) =
+                (control.kind, &self.scrollbars[index])
+            {
+                let value = settings.fraction(control.numeric_value());
+                if slider.read(cx).value().start() != value {
+                    slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+                }
+            }
+        }
+        if let Some(index) = self.model.take_requested_focus() {
+            if let Some(input) = self.inputs.get(index).and_then(Option::as_ref) {
+                input
+                    .active(self.model.controls[index].editing.multiline)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            } else if let Some(focus) = self.control_focus.get(index).and_then(Option::as_ref) {
+                focus.focus(window, cx);
+            }
+        }
+    }
+
+    fn control_focus_at(&self, index: usize, cx: &App) -> Option<FocusHandle> {
+        if let Some(input) = self.inputs.get(index).and_then(Option::as_ref) {
+            return Some(
+                input
+                    .active(self.model.controls[index].editing.multiline)
+                    .focus_handle(cx),
+            );
+        }
+        self.control_focus.get(index).and_then(Clone::clone)
+    }
+
+    fn focused_control(&self, window: &Window, cx: &App) -> Option<usize> {
+        (0..self.model.controls.len()).find(|&index| {
+            self.control_focus_at(index, cx)
+                .is_some_and(|handle| handle.is_focused(window))
+        })
+    }
+
+    fn action(
+        &self,
+        index: usize,
+        action: ControlAction,
+        window: &Window,
+        cx: &App,
+    ) -> ModalFormAction {
+        ModalFormAction::FocusedControl {
+            index,
+            action,
+            focus: self.focused_control(window, cx),
+        }
+    }
+
+    fn respond(&mut self, action: ModalFormAction) {
+        if let Some(response) = self.response.take() {
+            self.waiting_for_worker = response.send(action).is_ok();
+            return;
+        }
+        if !self.waiting_for_worker {
+            return;
+        }
+        if let ModalFormAction::Pointer {
+            moving: true,
+            procedure,
+            arguments,
+        } = &action
+            && let Some(ModalFormAction::Pointer {
+                moving: true,
+                procedure: previous,
+                arguments: input,
+            }) = self.pending.back()
+            && procedure == previous
+            && arguments.tab == input.tab
+            && arguments.button == input.button
+        {
+            self.pending.pop_back();
+        }
+        if self.pending.len() >= 256 {
+            if !matches!(action, ModalFormAction::Pointer { moving: true, .. }) {
+                self.pending.clear();
+                self.pending.push_back(ModalFormAction::QueueOverflow);
+            }
+            return;
+        }
+        self.pending.push_back(action);
+    }
+
+    fn pointer_action(
+        &mut self,
+        phase: PointerPhase,
+        input: PointerInput,
+        hovered: Option<PointerTarget>,
+    ) -> Option<ModalFormAction> {
+        let (target, suffix, button) = route_pointer(&mut self.pointer_capture, hovered, phase)?;
+        let procedure = pointer_procedure(&self.model, target, suffix)?;
+        if !self
+            .model
+            .visibility
+            .pointer_procedures
+            .contains(&procedure.to_ascii_lowercase())
+        {
+            return None;
+        }
+        Some(ModalFormAction::Pointer {
+            procedure,
+            arguments: pointer_arguments(target, button, input),
+            moving: matches!(phase, PointerPhase::Move),
+        })
+    }
+
+    pub(super) fn panel(
+        &self,
+        modeless: Option<(u64, &std::collections::BTreeMap<u64, Self>)>,
+        cx: &mut Context<SlideEditor>,
+    ) -> SidebarPanel {
+        let view = FormView {
+            model: &self.model,
+            inputs: &self.inputs,
+            scrollbars: &self.scrollbars,
+            control_focus: &self.control_focus,
+        };
+        let pointer = Rc::new(PointerLayout::default());
+        let surface = pointer_surface(
+            view.model,
+            &pointer,
+            SlideEditor::inspected_program_form_pointer,
+            cx,
+        );
+        let choices = modeless
+            .filter(|(_, forms)| forms.len() > 1)
+            .map(|(current, forms)| {
+                let buttons = forms
+                    .iter()
+                    .map(|(&id, form)| {
+                        let label = form.model.caption.clone();
+                        let button =
+                            action_button(SharedString::from(format!("vba-modeless-{id}")))
+                                .label(label)
+                                .on_click(cx.listener(move |editor, _, _, cx| {
+                                    if let Some(panel) =
+                                        editor.wb_mut().panels.vba_inspector.as_mut()
+                                    {
+                                        panel.active_modeless_form = Some(id);
+                                        cx.notify();
+                                    }
+                                }));
+                        if current == id {
+                            button.primary()
+                        } else {
+                            button
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                h_flex().gap_2().children(buttons)
+            });
+        let body = v_flex()
+            .children(choices)
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
+                if editor.program_form_command_key(&event.keystroke, window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(render_controls(&view, None, surface, &pointer, cx));
+        let panel = SidebarPanel::with_footer(
+            view.model.caption.clone(),
+            body.into_any_element(),
+            action_bar().action(
+                ActionDefinition::new("vba-close-program-form", "", ActionButtonKind::Normal)
+                    .label(text("_shell.close"))
+                    .no_submit()
+                    .on_click(cx.listener(|editor, _, window, cx| {
+                        editor.close_inspected_vba_form(window, cx);
+                    })),
+            ),
+        )
+        .submit_type(SubmitType::None);
+        if modeless.is_some() {
+            panel.modeless_named("vba_program_modeless_userform")
+        } else {
+            panel.modal_named("vba_program_userform")
+        }
+    }
+}
+
+pub(crate) struct FormControlEvents {
+    pub(crate) changed: Vec<usize>,
+    pub(crate) control: String,
+    pub(crate) action: Option<&'static str>,
+    pub(crate) index: Option<ibis_vba::Value>,
+}
+
+pub(crate) fn apply_control_action(
+    model: &mut RuntimeForm,
+    index: usize,
+    action: ControlAction,
+    scroll_drag: &mut Option<(usize, i32)>,
+    combo_edit: &Option<(usize, String)>,
+) -> Result<Option<FormControlEvents>, ibis_vba::HostError> {
+    if index >= model.controls.len() || !model.control_enabled(index) {
+        return Ok(None);
+    }
+    let control = &mut model.controls[index];
+    if control.editing.locked && matches!(action,
+        ControlAction::Text(_) | ControlAction::SelectListRow(..) | ControlAction::SelectFocusedListRow(_))
+    {
+        return Ok(None);
+    }
+        let action = if let ControlAction::SelectFocusedListRow(gesture) = action {
+            let Some(list) = control.list.as_ref().filter(|list| list.is_multi_select()) else {
+                return Ok(None);
+            };
+            ControlAction::SelectListRow(list.selected.unwrap_or(0), gesture)
+        } else {
+            action
+        };
+        let name = control.name.clone();
+        let mut click_index = None;
+        let (changed, action_event) = match action {
+            ControlAction::Text(mut value) if control.kind.has_text_value() => {
+                control.editing.limit_user_input(&mut value);
+                let changed = control.value != value;
+                control.value = value;
+                (if changed { vec![index] } else { Vec::new() }, None)
+            }
+            ControlAction::Text(mut value)
+                if matches!(control.kind, ControlKind::ComboBox { editable: true }) =>
+            {
+                let Some(list) = &mut control.list else {
+                    return Ok(None);
+                };
+                control.editing.limit_user_input(&mut value);
+                let changed = list.enter_text(value)?;
+                (if changed { vec![index] } else { Vec::new() }, None)
+            }
+            ControlAction::Text(_) => return Ok(None),
+            ControlAction::CancelEdit => {
+                let (Some((_, initial)), Some(list)) = (combo_edit, &mut control.list) else {
+                    return Ok(None);
+                };
+                let changed = list
+                    .enter_text(initial.clone())
+                    ?;
+                (if changed { vec![index] } else { Vec::new() }, None)
+            }
+            ControlAction::SelectListRow(row, gesture) => {
+                let Some(list) = &mut control.list else {
+                    return Ok(None);
+                };
+                if row >= list.items.len() {
+                    return Ok(None);
+                }
+                let changed = list.choose_row(row, gesture);
+                (
+                    if changed { vec![index] } else { Vec::new() },
+                    Some("Click"),
+                )
+            }
+            ControlAction::MoveListFocus { forward, gesture } => {
+                let changed = control
+                    .list
+                    .as_mut()
+                    .is_some_and(|list| list.move_row_focus(forward, gesture));
+                (if changed { vec![index] } else { Vec::new() }, None)
+            }
+            ControlAction::SelectFocusedListRow(_) => {
+                unreachable!("focused list row action was resolved")
+            }
+            ControlAction::SelectTab { row, .. } => {
+                let Some(tabs) = &mut control.tabs else {
+                    return Ok(None);
+                };
+                if tabs.style == 2
+                    || tabs.selected == row as i32
+                    || tabs
+                        .items
+                        .get(row)
+                        .is_none_or(|tab| !tab.enabled || !tab.visible)
+                {
+                    return Ok(None);
+                }
+                model.visibility.select_tab(index, tabs, row as i32);
+                click_index = Some(ibis_vba::Value::Long(row as i32));
+                (vec![index], Some("Click"))
+            }
+            ControlAction::Scroll(fraction) => {
+                let ControlKind::Numeric(settings) = control.kind else {
+                    return Ok(None);
+                };
+                if settings.large_change.is_none() || !fraction.is_finite() {
+                    return Ok(None);
+                }
+                let next = settings.position(fraction);
+                if next == control.numeric_value() {
+                    return Ok(None);
+                }
+                scroll_drag.get_or_insert((index, control.numeric_value()));
+                control.value = next.to_string();
+                (Vec::new(), Some("Scroll"))
+            }
+            ControlAction::ReleaseScroll => {
+                let Some((dragged, initial)) = scroll_drag.take() else {
+                    return Ok(None);
+                };
+                if dragged != index || control.numeric_value() == initial {
+                    return Ok(None);
+                }
+                (vec![index], None)
+            }
+            ControlAction::Step { forward, page } => {
+                let ControlKind::Numeric(settings) = control.kind else {
+                    return Ok(None);
+                };
+                let amount = if page {
+                    settings.large_change.unwrap_or(settings.small_change)
+                } else {
+                    settings.small_change
+                };
+                let current = control.numeric_value();
+                let next = settings.offset(current, amount, forward);
+                if next == current {
+                    return Ok(None);
+                }
+                control.value = next.to_string();
+                let event = if settings.large_change.is_none() {
+                    Some(if forward { "SpinUp" } else { "SpinDown" })
+                } else {
+                    None
+                };
+                (vec![index], event)
+            }
+            ControlAction::Click if control.kind == ControlKind::OptionButton => {
+                if control.selected() == Some(true) {
+                    return Ok(None);
+                }
+                (model.select_control(index, Some(true)), Some("Click"))
+            }
+            ControlAction::Click if control.kind.toggles() => {
+                let selected = control.toggle_click_value();
+                (
+                    model.select_control(index, selected),
+                    selected.map(|_| "Click"),
+                )
+            }
+            ControlAction::Click => (Vec::new(), Some("Click")),
+        };
+    Ok(Some(FormControlEvents { changed, control: name, action: action_event, index: click_index }))
+}
+
 #[ibis_office_macros::editor_ext(LiveFormExt)]
 impl SlideEditor {
+    pub(crate) fn refresh_modeless_vba_forms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return; };
+        let mut snapshots = panel.loaded.as_ref().map_or_else(Vec::new, |(_, runner, _)| runner.modeless_forms());
+        for (_, form) in &mut snapshots {
+            form.refresh_control_sources(self.document.presentation());
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return; };
+        panel.modeless_forms.retain(|id, _| snapshots.iter().any(|(current, _)| id == current));
+        for (id, model) in snapshots {
+            if let Some(form) = panel.modeless_forms.get_mut(&id) {
+                form.refresh(model, None, window, cx);
+            } else {
+                panel.modeless_forms.insert(id, ModalFormPrompt::new(id, model, None, window, cx));
+                panel.active_modeless_form = Some(id);
+            }
+        }
+        if panel.active_modeless_form.is_none_or(|current| !panel.modeless_forms.contains_key(&current)) {
+            panel.active_modeless_form = panel.modeless_forms.last_key_value().map(|(&id, _)| id);
+        }
+    }
+
+    fn modeless_vba_form_action(
+        &mut self, instance: u64, action: ModalFormAction, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.is_read_only() {
+            return;
+        }
+        let selection = self.vba_current_selection();
+        let worksheet = self.current_slide;
+        let Some(mut cached) = self.wb_mut().panels.vba_inspector.as_mut().and_then(|panel| panel.loaded.take()) else {
+            return;
+        };
+        let runner = &mut cached.1;
+        let mut events = self.wb_mut().panels.vba_events.take();
+        let standalone = WorkbookEventRuntime::for_runner(runner);
+        runner.allow_modeless_forms(true);
+        runner.set_selection(selection.clone());
+        let execution = WorkbookExecution::ProjectFormAction { runner, instance, action };
+        let output = match &mut events {
+            Some(events) => {
+                events.runtime.set_selection(selection);
+                events.runtime.dispatch(&mut self.document, worksheet, execution,
+                    &mut events.sheets, events.workbook.as_mut(), &mut events.enabled)
+            }
+            None => {
+                let mut runtime = standalone;
+                runtime.dispatch(&mut self.document, worksheet, execution, &mut Default::default(), None, &mut true)
+            }
+        };
+        runner.allow_modeless_forms(false);
+        self.apply_vba_selection(events.as_ref().map_or_else(|| runner.selection(), |events| events.runtime.selection()));
+        self.wb_mut().panels.vba_events = events;
+        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+            let message = match output {
+                Ok(evaluation) => evaluation.immediate_output.join("\n"),
+                Err(error) => error.to_string(),
+            };
+            if !message.is_empty() {
+                panel.output.update(cx, |output, cx| output.set_value(message, window, cx));
+            }
+            panel.loaded = Some(cached);
+        }
+        self.refresh_modeless_vba_forms(window, cx);
+        self.sync_shape_formulas(cx);
+        self.sync_peers(cx);
+        cx.notify();
+    }
+
     pub(crate) fn show_inspected_vba_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() {
             return;
@@ -984,6 +1581,15 @@ impl SlideEditor {
             return;
         };
         panel.store_draft(cx);
+        let selected_form = panel.modules[panel.selected].name.to_lowercase();
+        if let Some(live) = panel.hidden_forms.remove(&selected_form) {
+            live.runner.set_selection(selection.clone());
+            if let Some(events) = &self.wb().panels.vba_events {
+                events.runtime.set_selection(selection);
+            }
+            self.display_inspected_form(live, false, window, cx);
+            return;
+        }
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
         };
@@ -1014,7 +1620,7 @@ impl SlideEditor {
         };
         panel.event_runtime.bind(&mut runner);
         runner.set_selection(selection.clone());
-        let mut live = LiveForm {
+        let live = LiveForm {
             model,
             runner,
             worksheet,
@@ -1030,38 +1636,50 @@ impl SlideEditor {
             control_focus: Vec::new(),
             command_release: None,
         };
-        let mut events = self.wb_mut().panels.vba_events.take();
-        if let Some(events) = &events {
+        if let Some(events) = &self.wb().panels.vba_events {
             events.runtime.set_selection(selection);
         }
-        let shown = live.show(&mut self.document, &mut events);
+        self.display_inspected_form(live, true, window, cx);
+    }
+
+    fn display_inspected_form(
+        &mut self,
+        mut live: LiveForm,
+        initialize: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = self.wb_mut().panels.vba_events.take();
+        let shown = if initialize {
+            live.show(&mut self.document, &mut events)
+        } else {
+            live.activate(&mut self.document, &mut events)
+        };
         self.apply_vba_selection(events.as_ref().map_or_else(
             || live.runner.selection(),
             |events| events.runtime.selection(),
         ));
         self.wb_mut().panels.vba_events = events;
-        match shown {
-            Ok(true) => {
-                self.return_form(live, true, window, cx);
-                return;
-            }
-            Ok(false) => {}
+        let close = match shown {
+            Ok(close) => close,
             Err(error) => {
-                output.update(cx, |output, cx| output.set_value(error, window, cx));
-                self.sync_shape_formulas(cx);
-                self.sync_peers(cx);
-                return;
+                live.message = error;
+                true
             }
-        }
-        live.sync_control_widgets(window, cx);
-        let requested_focus = live.take_requested_focus(cx);
-        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
-            panel.live = Some(live);
-        }
-        self.schedule_vba_form_focus(requested_focus, window, cx);
-        self.sync_shape_formulas(cx);
-        self.sync_peers(cx);
-        cx.notify();
+        };
+        self.return_form(live, close, window, cx);
+    }
+
+    fn inspected_vba_active_text_mode(&self, index: usize, multiline: bool) -> bool {
+        self.wb()
+            .panels
+            .vba_inspector
+            .as_ref()
+            .and_then(|panel| panel.debug_form.as_ref().map(|form| &form.model)
+                .or_else(|| panel.live.as_ref().map(|form| &form.model))
+                .or_else(|| panel.active_modeless_form.and_then(|id| panel.modeless_forms.get(&id)).map(|form| &form.model)))
+            .and_then(|model| model.controls.get(index))
+            .is_some_and(|control| control.editing.multiline == multiline)
     }
 
     pub(crate) fn inspected_vba_form_command_key(
@@ -1092,11 +1710,27 @@ impl SlideEditor {
         else {
             return false;
         };
-        if form.inputs.iter().flatten().any(|input| {
-            input.read(cx).focus_handle(cx).is_focused(window)
-                && input.update(cx, |state, cx| {
+        let focused = form.focused_control(window, cx);
+        let focused_input = focused.and_then(|index| {
+            Some(
+                form.inputs
+                    .get(index)?
+                    .as_ref()?
+                    .active(form.model.controls[index].editing.multiline),
+            )
+        });
+        if focused_input.as_ref().is_some_and(|input| {
+            if let Some(input) = input.as_input() {
+                input.update(cx, |state, cx| {
                     state.marked_text_range(window, cx).is_some()
                 })
+            } else if let Some(input) = input.as_textarea() {
+                input.update(cx, |state, cx| {
+                    state.marked_text_range(window, cx).is_some()
+                })
+            } else {
+                false
+            }
         }) {
             return false;
         }
@@ -1113,8 +1747,40 @@ impl SlideEditor {
             window.prevent_default();
             return true;
         }
-        let focused = form.focused_control(window, cx);
-        if key.key == "tab" {
+        if let Some(index) = focused {
+            let control = &form.model.controls[index];
+            if control.editing.multiline {
+                if key.key == "enter" && control.editing.enter_key_behavior {
+                    return false;
+                }
+                if key.key == "tab"
+                    && !key.modifiers.shift
+                    && control.editing.tab_key_behavior
+                    && let Some(input) = focused_input.as_ref()
+                {
+                    let editable = !control.editing.locked && form.model.control_enabled(index);
+                    let action = self.inspected_vba_form_key(index, key, false, window, cx);
+                    if editable && action == KeyAction::Continue {
+                        replace_form_input(input, '\t', window, cx);
+                    }
+                    if let Some(form) = self
+                        .wb_mut()
+                        .panels
+                        .vba_inspector
+                        .as_mut()
+                        .and_then(|panel| panel.live.as_mut())
+                    {
+                        form.command_release = Some((9, Some(index)));
+                    }
+                    window.prevent_default();
+                    return true;
+                }
+            }
+        }
+        let enter_moves = key.key == "enter"
+            && focused.is_some_and(|index| form.model.controls[index].kind == ControlKind::TextBox)
+            && form.command_for_key("enter", focused).is_none();
+        if key.key == "tab" || enter_moves {
             if form.tab_target(focused, key.modifiers.shift).is_none() {
                 return false;
             }
@@ -1128,7 +1794,7 @@ impl SlideEditor {
                 .as_mut()
                 .and_then(|panel| panel.live.as_mut())
             {
-                form.command_release = Some((9, focused));
+                form.command_release = Some((if enter_moves { 13 } else { 9 }, focused));
                 if move_focus
                     && let Some(target) = form.tab_target(focused, key.modifiers.shift)
                     && let Some(handle) = form.control_focus_at(target, cx)
@@ -1221,6 +1887,26 @@ impl SlideEditor {
         }
     }
 
+    fn inspected_program_form_pointer(
+        &mut self, phase: PointerPhase, input: PointerInput, hovered: Option<PointerTarget>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        if let Some(form) = panel.debug_form.as_mut() {
+            if let Some(action) = form.pointer_action(phase, input, hovered) {
+                form.respond(action);
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(id) = panel.active_modeless_form
+            && let Some(form) = panel.modeless_forms.get_mut(&id)
+            && let Some(action) = form.pointer_action(phase, input, hovered)
+        {
+            self.modeless_vba_form_action(id, action, window, cx);
+        }
+    }
+
     fn inspected_vba_form_pointer(
         &mut self,
         phase: PointerPhase,
@@ -1237,6 +1923,14 @@ impl SlideEditor {
         };
         if matches!(phase, PointerPhase::Up(1)) {
             form.step_repeat = None;
+        }
+        if matches!(phase, PointerPhase::Down(1))
+            && let Some(index) = hovered.and_then(|target| target.control)
+            && form.model.control_enabled(index)
+            && matches!(form.model.controls[index].kind, ControlKind::Button(keys) if !keys.keep_focus_on_click)
+            && let Some(focus) = form.control_focus_at(index, cx)
+        {
+            focus.focus(window, cx);
         }
         let Some((target, suffix, button)) = form.route_pointer(hovered, phase) else {
             return;
@@ -1395,6 +2089,58 @@ impl SlideEditor {
         }));
     }
 
+    fn program_form_command_key(
+        &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_kit::EntityInputHandler as _;
+
+        if key.modifiers.control || key.modifiers.platform || key.modifiers.alt
+            || !matches!(key.key.as_str(), "tab" | "enter" | "escape")
+            || (key.modifiers.shift && key.key != "tab")
+        {
+            return false;
+        }
+        let Some(form) = self.wb().panels.vba_inspector.as_ref().and_then(|panel| {
+            panel.debug_form.as_ref().or_else(|| {
+                panel.active_modeless_form.and_then(|id| panel.modeless_forms.get(&id))
+            })
+        }) else { return false };
+        let focused = form.focused_control(window, cx);
+        if let Some(index) = focused {
+            let control = &form.model.controls[index];
+            if let Some(input) = form.inputs.get(index).and_then(Option::as_ref) {
+                let marked = if let Some(area) = input.active(control.editing.multiline).as_textarea() {
+                    area.update(cx, |state, cx| state.marked_text_range(window, cx).is_some())
+                } else {
+                    input.single.update(cx, |state, cx| state.marked_text_range(window, cx).is_some())
+                };
+                if marked { return false; }
+            }
+            if control.editing.multiline && match key.key.as_str() {
+                "enter" => control.editing.enter_key_behavior,
+                "tab" => control.editing.tab_key_behavior && !key.modifiers.shift,
+                _ => false,
+            } {
+                return false;
+            }
+        }
+        if let Some(index) = form_command_button(&form.model, key.key.as_str(), focused) {
+            self.inspected_vba_form_action(index, ControlAction::Click, window, cx);
+            return true;
+        }
+        if key.key == "tab" || (key.key == "enter" && focused.is_some_and(|index| {
+            form.model.controls[index].kind == ControlKind::TextBox
+        })) {
+            let target = form_tab_target(&form.model, focused, key.modifiers.shift);
+            if let Some(handle) = target.and_then(|index| form.control_focus_at(index, cx)) {
+                handle.focus(window, cx);
+                return true;
+            }
+        }
+        // Prevent the surrounding dialog's cancel key from implicitly unloading a UserForm.
+        key.key == "escape"
+    }
+
     fn inspected_vba_form_action(
         &mut self,
         index: usize,
@@ -1402,6 +2148,23 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(form) = self.wb_mut().panels.vba_inspector.as_mut()
+            .and_then(|panel| panel.debug_form.as_mut())
+        {
+            form.respond(form.action(index, action, window, cx));
+            cx.notify();
+            return;
+        }
+        if let Some((id, form)) = self.wb().panels.vba_inspector.as_ref()
+            .filter(|panel| panel.live.is_none()).and_then(|panel| {
+                let id = panel.active_modeless_form?;
+                Some((id, panel.modeless_forms.get(&id)?))
+            })
+        {
+            let action = form.action(index, action, window, cx);
+            self.modeless_vba_form_action(id, action, window, cx);
+            return;
+        }
         let focus_row = match action {
             ControlAction::SelectTab { row, focus: true } => Some(row),
             _ => None,
@@ -1461,6 +2224,19 @@ impl SlideEditor {
     }
 
     pub(crate) fn close_inspected_vba_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = self.wb_mut().panels.vba_inspector.as_mut()
+            .and_then(|panel| panel.debug_form.as_mut())
+        {
+            form.respond(ModalFormAction::Close);
+            cx.notify();
+            return;
+        }
+        if let Some(id) = self.wb().panels.vba_inspector.as_ref()
+            .filter(|panel| panel.live.is_none()).and_then(|panel| panel.active_modeless_form)
+        {
+            self.modeless_vba_form_action(id, ModalFormAction::Close, window, cx);
+            return;
+        }
         let selection = self.vba_current_selection();
         let Some(mut form) = self
             .wb_mut()
@@ -1498,6 +2274,39 @@ impl SlideEditor {
         self.return_form(form, close, window, cx);
     }
 
+    pub(crate) fn unload_hidden_vba_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selection = self.vba_current_selection();
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let name = panel.modules[panel.selected].name.to_lowercase();
+        let Some(mut form) = panel.hidden_forms.remove(&name) else {
+            return;
+        };
+        form.runner.set_selection(selection.clone());
+        let mut events = self.wb_mut().panels.vba_events.take();
+        if let Some(events) = &events {
+            events.runtime.set_selection(selection);
+        }
+        form.model.visibility.hide_requested = false;
+        let close = match form.close(&mut self.document, 1, &mut events) {
+            Ok(close) => close,
+            Err(error) => {
+                form.message = error;
+                false
+            }
+        };
+        self.apply_vba_selection(events.as_ref().map_or_else(
+            || form.runner.selection(),
+            |events| events.runtime.selection(),
+        ));
+        self.wb_mut().panels.vba_events = events;
+        if !close {
+            form.model.visibility.hide_requested = true;
+        }
+        self.return_form(form, close, window, cx);
+    }
+
     fn return_form(
         &mut self,
         mut form: LiveForm,
@@ -1505,20 +2314,69 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut close = close;
+        if !close && form.model.visibility.hide_requested {
+            let mut events = self.wb_mut().panels.vba_events.take();
+            match form.deactivate_for_hide(&mut self.document, &mut events) {
+                Ok(unloaded) => close = unloaded,
+                Err(error) => form.message = error,
+            }
+            self.apply_vba_selection(events.as_ref().map_or_else(
+                || form.runner.selection(),
+                |events| events.runtime.selection(),
+            ));
+            self.wb_mut().panels.vba_events = events;
+        }
         let mut requested_focus = None;
         if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
             if close {
+                if form.model.abrupt_end {
+                    panel.hidden_forms.clear();
+                }
                 panel
                     .output
                     .update(cx, |output, cx| output.set_value(form.message, window, cx));
+            } else if form.model.visibility.hide_requested {
+                panel.output.update(cx, |output, cx| {
+                    output.set_value(form.message.clone(), window, cx)
+                });
+                panel
+                    .hidden_forms
+                    .insert(form.model.name.to_lowercase(), form);
             } else {
                 form.sync_control_widgets(window, cx);
-                for (control, input) in form.model.controls.iter().zip(&form.inputs) {
-                    if let Some(input) = input
-                        && let Some(text) = control.input_text()
-                        && input.read(cx).value().as_str() != text.as_ref()
+                let mut switched_focus = None;
+                for (index, (control, input)) in
+                    form.model.controls.iter().zip(&form.inputs).enumerate()
+                {
+                    let (Some(input), Some(text)) = (input, control.input_text()) else {
+                        continue;
+                    };
+                    let active = input.active(control.editing.multiline);
+                    if input.multiline.is_some()
+                        && input
+                            .active(!control.editing.multiline)
+                            .focus_handle(cx)
+                            .is_focused(window)
                     {
-                        input.update(cx, |input, cx| input.set_value(text.as_ref(), window, cx));
+                        switched_focus = Some((index, active.focus_handle(cx)));
+                    }
+                    if let Some(textarea) = active.as_textarea() {
+                        let value = normalized_lines(&text);
+                        let wraps = control.editing.caption_wrap.unwrap_or(true);
+                        let changed = input.wraps.replace(wraps) != wraps;
+                        textarea.update(cx, |state, cx| {
+                            if changed {
+                                state.set_soft_wrap(wraps, window, cx);
+                            }
+                            if state.value().as_str() != value {
+                                state.set_value(value, window, cx);
+                            }
+                        });
+                    } else if input.single.read(cx).value().as_str() != text.as_ref() {
+                        input
+                            .single
+                            .update(cx, |state, cx| state.set_value(text.as_ref(), window, cx));
                     }
                 }
                 for (control, slider) in form.model.controls.iter().zip(&form.scrollbars) {
@@ -1529,7 +2387,7 @@ impl SlideEditor {
                         }
                     }
                 }
-                requested_focus = form.take_requested_focus(cx);
+                requested_focus = form.take_requested_focus(cx).or(switched_focus);
                 panel.live = Some(form);
             }
         }
@@ -1572,7 +2430,7 @@ impl SlideEditor {
 
 fn refocus_combo_input(form: &LiveForm, index: usize, window: &mut Window, cx: &mut App) {
     if let Some(Some(input)) = form.inputs.get(index) {
-        let focus = input.read(cx).focus_handle(cx);
+        let focus = input.single.read(cx).focus_handle(cx);
         window.defer(cx, move |window, cx| focus.focus(window, cx));
     }
 }
@@ -1767,8 +2625,89 @@ fn tiled_image(picture: &FormPicture, placement: (f64, f64, f64, f64)) -> Option
     )
 }
 
+fn list_column_row(columns: impl IntoIterator<Item = (SharedString, f64)>) -> Div {
+    gpui_kit::component::h_flex()
+        .min_w_0()
+        .children(columns.into_iter().map(|(text, width)| {
+            div()
+                .flex_none()
+                .w(points(width))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(text)
+        }))
+}
+
+struct FormView<'a> {
+    model: &'a RuntimeForm,
+    inputs: &'a [Option<FormInput>],
+    scrollbars: &'a [Option<Entity<SliderState>>],
+    control_focus: &'a [Option<FocusHandle>],
+}
+
+fn render_form_page(
+    form: &FormView<'_>,
+    index: usize,
+    page: usize,
+    surface: Div,
+    pointer: &Rc<PointerLayout>,
+    cx: &mut Context<SlideEditor>,
+) -> Div {
+    let Some(transition) =
+        form.model
+            .visibility
+            .page_transitions
+            .get(&index)
+            .filter(|transition| {
+                transition.incoming == page && transition.started.elapsed() < transition.duration
+            })
+    else {
+        return render_controls(form, Some(page), surface, pointer, cx);
+    };
+    let direction = transition.direction;
+    let duration = transition.duration;
+    let generation = transition.generation;
+    let background = cx.theme().background;
+    let outgoing = render_controls(
+        form,
+        Some(transition.outgoing),
+        div().absolute().size_full().bg(background),
+        &Rc::new(PointerLayout::default()),
+        cx,
+    );
+    let incoming = render_controls(
+        form,
+        Some(page),
+        div().absolute().size_full().bg(background),
+        pointer,
+        cx,
+    );
+    let outgoing = if transition.push {
+        outgoing
+            .with_animation(
+                SharedString::from(format!("vba-page-out-{index}-{generation}")),
+                Animation::new(duration),
+                move |page, progress| {
+                    page.left(relative(-f32::from(direction.0) * progress))
+                        .top(relative(-f32::from(direction.1) * progress))
+                },
+            )
+            .into_any_element()
+    } else {
+        outgoing.into_any_element()
+    };
+    surface.child(outgoing).child(incoming.with_animation(
+        SharedString::from(format!("vba-page-in-{index}-{generation}")),
+        Animation::new(duration),
+        move |page, progress| {
+            page.left(relative(f32::from(direction.0) * (1. - progress)))
+                .top(relative(f32::from(direction.1) * (1. - progress)))
+        },
+    ))
+}
+
 fn render_controls(
-    form: &LiveForm,
+    form: &FormView<'_>,
     parent: Option<usize>,
     mut surface: Div,
     pointer: &Rc<PointerLayout>,
@@ -1806,6 +2745,10 @@ fn render_controls(
             ControlKind::Label => div()
                 .id(("vba-form-label", index))
                 .size_full()
+                .overflow_hidden()
+                .when(control.editing.caption_wrap == Some(false), |label| {
+                    label.whitespace_nowrap()
+                })
                 .child(control.caption.clone())
                 .when(!disabled, |element| {
                     element.on_click(cx.listener(move |editor, _, window, cx| {
@@ -1860,7 +2803,16 @@ fn render_controls(
                     .into_any_element()
             }
             ControlKind::Button(_) => action_button(("vba-form-command", index))
-                .label(control.caption.clone())
+                .accessibility_label(control.caption.clone())
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .when(control.editing.caption_wrap != Some(true), |label| {
+                            label.whitespace_nowrap()
+                        })
+                        .child(control.caption.clone()),
+                )
                 .disabled(disabled)
                 .w_full()
                 .h_full()
@@ -1872,26 +2824,41 @@ fn render_controls(
                 let Some(input) = form.inputs[index].as_ref() else {
                     continue;
                 };
-                let field = Input::new(input)
-                    .disabled(disabled)
-                    .readonly(control.editing.locked)
-                    .aria_label(control.name.clone());
-                if control.kind == ControlKind::RefEdit {
-                    let target = input.clone();
-                    gpui_kit::component::h_flex()
-                        .size_full()
-                        .child(div().min_w_0().flex_1().child(field))
-                        .child(
-                            action_button(("vba-form-refedit-pick", index))
-                                .label("…")
-                                .disabled(disabled || control.editing.locked)
-                                .on_click(cx.listener(move |editor, _, window, cx| {
-                                    editor.start_local_sheet_range_pick(target.clone(), window, cx);
-                                })),
-                        )
+                if control.editing.multiline
+                    && let Some(textarea) = input.multiline.as_ref()
+                {
+                    Textarea::new(textarea)
+                        .h(points(control.height))
+                        .disabled(disabled)
+                        .readonly(control.editing.locked)
+                        .aria_label(control.name.clone())
                         .into_any_element()
                 } else {
-                    field.into_any_element()
+                    let field = Input::new(&input.single)
+                        .disabled(disabled)
+                        .readonly(control.editing.locked)
+                        .aria_label(control.name.clone());
+                    if control.kind == ControlKind::RefEdit {
+                        let target = input.single.clone();
+                        gpui_kit::component::h_flex()
+                            .size_full()
+                            .child(div().min_w_0().flex_1().child(field))
+                            .child(
+                                action_button(("vba-form-refedit-pick", index))
+                                    .label("…")
+                                    .disabled(disabled || control.editing.locked)
+                                    .on_click(cx.listener(move |editor, _, window, cx| {
+                                        editor.start_local_sheet_range_pick(
+                                            target.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .into_any_element()
+                    } else {
+                        field.into_any_element()
+                    }
                 }
             }
             ControlKind::ListBox => {
@@ -1900,11 +2867,12 @@ fn render_controls(
                     .id(("vba-form-list", index))
                     .flex()
                     .flex_col()
-                    .overflow_y_scroll()
+                    .overflow_scroll()
                     .size_full()
                     .border_1()
                     .border_color(rgb(0x929292));
-                for (row, text) in list.items.iter().enumerate() {
+                let widths = list.display_widths(control.width);
+                for row in 0..list.items.len() {
                     let id = SharedString::from(format!("vba-form-list-{index}-row-{row}"));
                     let selected = list.row_is_selected(row);
                     let multi = list.is_multi_select();
@@ -1922,14 +2890,21 @@ fn render_controls(
                     };
                     items = items.child(
                         button
-                            .label(text.clone())
+                            .accessibility_label(list.row_label(row))
+                            .child(list_column_row(widths.iter().map(|&(column, width)| {
+                                (
+                                    SharedString::from(list.row_cell(row, column).to_owned()),
+                                    width,
+                                )
+                            })))
                             .when(list.show_option_buttons(), |button| {
                                 button.icon(Material(list_option_icon(selected, multi)))
                             })
                             .when(focused, |button| {
                                 button.border_1().border_color(rgb(0x7293c8))
                             })
-                            .w_full()
+                            .min_w_full()
+                            .flex_none()
                             .disabled(disabled)
                             .on_click(cx.listener(
                                 move |editor, event: &ClickEvent, window, cx| {
@@ -1961,22 +2936,34 @@ fn render_controls(
                 } else {
                     list.text().into_owned()
                 };
-                let items = list
-                    .items
-                    .iter()
-                    .enumerate()
-                    .map(|(row, text)| {
+                let widths = list.display_widths(list_width);
+                let items = (0..list.items.len())
+                    .map(|row| {
                         let selected = list.selected == Some(row);
-                        let mut item = DropdownItem::new(text.clone()).checked(selected).on_select(
-                            std::rc::Rc::new(move |editor, window, cx| {
+                        let mut item = DropdownItem::new(list.row_label(row))
+                            .checked(selected)
+                            .on_select(std::rc::Rc::new(move |editor, window, cx| {
                                 editor.inspected_vba_form_action(
                                     index,
                                     ControlAction::SelectListRow(row, ListSelectionGesture::Select),
                                     window,
                                     cx,
                                 );
-                            }),
-                        );
+                            }));
+                        if list.display_columns() != 1 || widths.len() != 1 {
+                            let columns = widths
+                                .iter()
+                                .map(|&(column, width)| {
+                                    (
+                                        SharedString::from(list.row_cell(row, column).to_owned()),
+                                        width,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            item.content = Some(ItemContent::Custom(Rc::new(move || {
+                                list_column_row(columns.iter().cloned()).into_any_element()
+                            })));
+                        }
                         item.icon = list
                             .show_option_buttons()
                             .then(|| list_option_icon(selected, false));
@@ -2012,7 +2999,7 @@ fn render_controls(
                                     ))
                                 })
                                 .child(
-                                    Input::new(input)
+                                    Input::new(&input.single)
                                         .disabled(disabled)
                                         .readonly(control.editing.locked)
                                         .aria_label(control.name.clone()),
@@ -2125,11 +3112,15 @@ fn render_controls(
                         .min_h_0()
                         .min_w_0()
                         .overflow_hidden();
-                    match tabs.items.get(tabs.selected as usize) {
-                        Some(tab) if tab.visible && tab.page.is_some() => {
-                            render_controls(form, tab.page, surface, pointer, cx)
-                        }
-                        _ => surface,
+                    if let Some(page) = tabs
+                        .items
+                        .get(tabs.selected as usize)
+                        .filter(|tab| tab.visible)
+                        .and_then(|tab| tab.page)
+                    {
+                        render_form_page(form, index, page, surface, pointer, cx)
+                    } else {
+                        surface
                     }
                 });
                 let surface = div()
@@ -2332,7 +3323,10 @@ fn render_controls(
                     },
                 )
                 .when_some(
-                    form.inputs.get(index).and_then(Option::as_ref).cloned(),
+                    form.inputs
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .map(|input| input.active(control.editing.multiline)),
                     |element, input| {
                         element
                             .capture_key_down(cx.listener(
@@ -2349,16 +3343,7 @@ fn render_controls(
                                         cx.stop_propagation();
                                     }
                                     if let KeyAction::Insert(character) = action {
-                                        input.update(cx, |state, cx| {
-                                            use gpui_kit::EntityInputHandler as _;
-                                            let mut utf8 = [0; 4];
-                                            state.replace_text_in_range(
-                                                None,
-                                                character.encode_utf8(&mut utf8),
-                                                window,
-                                                cx,
-                                            );
-                                        });
+                                        replace_form_input(&input, character, window, cx);
                                     }
                                 },
                             ))
@@ -2393,12 +3378,24 @@ fn render_controls(
     surface
 }
 
-pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPanel {
-    let pointer = Rc::new(PointerLayout::default());
+fn pointer_surface(
+    model: &RuntimeForm,
+    pointer: &Rc<PointerLayout>,
+    handler: fn(
+        &mut SlideEditor,
+        PointerPhase,
+        PointerInput,
+        Option<PointerTarget>,
+        &mut Window,
+        &mut Context<SlideEditor>,
+    ),
+    cx: &mut Context<SlideEditor>,
+) -> Div {
     let handle_move = cx.listener({
-        let pointer = Rc::clone(&pointer);
+        let pointer = Rc::clone(pointer);
         move |editor, event: &MouseMoveEvent, window, cx| {
-            editor.inspected_vba_form_pointer(
+            handler(
+                editor,
                 PointerPhase::Move,
                 PointerInput {
                     position: event.position,
@@ -2410,20 +3407,21 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
             );
         }
     });
-    let surface = div()
+    div()
         .relative()
         .overflow_hidden()
-        .w(points(form.model.width.clamp(60., 720.)))
-        .h(points(form.model.height.clamp(30., 800.)))
+        .w(points(model.width.clamp(60., 720.)))
+        .h(points(model.height.clamp(30., 800.)))
         .on_prepaint({
-            let pointer = Rc::clone(&pointer);
+            let pointer = Rc::clone(pointer);
             move |bounds, _, _| pointer.surface.set(Some(bounds))
         })
         .capture_any_mouse_down(cx.listener({
-            let pointer = Rc::clone(&pointer);
+            let pointer = Rc::clone(pointer);
             move |editor, event: &MouseDownEvent, window, cx| {
                 if let Some(button) = forms_mouse_button(event.button) {
-                    editor.inspected_vba_form_pointer(
+                    handler(
+                        editor,
                         PointerPhase::Down(button),
                         PointerInput {
                             position: event.position,
@@ -2439,12 +3437,13 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
         .child(
             canvas(|_, _, _| {}, {
                 let handle_captured_down = cx.listener({
-                    let pointer = Rc::clone(&pointer);
+                    let pointer = Rc::clone(pointer);
                     move |editor, event: &MouseDownEvent, window, cx| {
                         if pointer.target(event.position).is_none()
                             && let Some(button) = forms_mouse_button(event.button)
                         {
-                            editor.inspected_vba_form_pointer(
+                            handler(
+                                editor,
                                 PointerPhase::Down(button),
                                 PointerInput {
                                     position: event.position,
@@ -2457,9 +3456,10 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                         }
                     }
                 });
-                let handle_up = cx.listener(|editor, event: &MouseUpEvent, window, cx| {
+                let handle_up = cx.listener(move |editor, event: &MouseUpEvent, window, cx| {
                     if let Some(button) = forms_mouse_button(event.button) {
-                        editor.inspected_vba_form_pointer(
+                        handler(
+                            editor,
                             PointerPhase::Up(button),
                             PointerInput {
                                 position: event.position,
@@ -2473,8 +3473,9 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                 });
                 // Captured buttons continue to receive movement and release outside the form.
                 let handle_captured_move =
-                    cx.listener(|editor, event: &MouseMoveEvent, window, cx| {
-                        editor.inspected_vba_form_pointer(
+                    cx.listener(move |editor, event: &MouseMoveEvent, window, cx| {
+                        handler(
+                            editor,
                             PointerPhase::Move,
                             PointerInput {
                                 position: event.position,
@@ -2514,11 +3515,19 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
                     handle_move(event, window, cx);
                 }
             }
-        });
+        })
+}
+
+pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPanel {
+    let pointer = Rc::new(PointerLayout::default());
+    let surface = pointer_surface(&form.model, &pointer, SlideEditor::inspected_vba_form_pointer, cx);
     let body = v_flex()
         .gap_2()
         .capture_key_up(cx.listener(SlideEditor::inspected_vba_form_command_key_up))
-        .child(render_controls(form, None, surface, &pointer, cx))
+        .child(render_controls(&FormView {
+            model: &form.model, inputs: &form.inputs, scrollbars: &form.scrollbars,
+            control_focus: &form.control_focus,
+        }, None, surface, &pointer, cx))
         .children(crate::shell::chrome::panel_message(&form.message));
     SidebarPanel::with_footer(
         form.model.caption.clone(),
@@ -2544,6 +3553,85 @@ mod tests {
     use crate::vba_host::{NumericControl, RuntimeControl};
     use gpui_kit::Modifiers;
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+
+    #[test]
+    fn vba_hidden_form_retains_variables_and_reactivates_without_loading_again() {
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let runner = WorkbookMacro::load(
+            r#"
+Dim loaded As Long
+Dim activated As Long
+
+Private Sub UserForm_Initialize()
+    loaded = loaded + 1
+End Sub
+
+Private Sub UserForm_Activate()
+    activated = activated + 1
+    Range("A1") = loaded
+    Range("B1") = activated
+End Sub
+
+Private Sub HideWithState()
+    Me.Tag = "persisted"
+    Me.Hide
+    Range("C1") = Me.Visible
+End Sub
+
+Private Sub UserForm_Deactivate()
+    Range("D1") = Me.Tag
+End Sub
+
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    Range("E1") = CloseMode
+End Sub
+"#,
+        )
+        .unwrap();
+        let mut form = LiveForm {
+            model: RuntimeForm {
+                tag: String::new(),
+                name: "KeepState".into(),
+                caption: "Keep State".into(),
+                width: 100.,
+                height: 100.,
+                controls: Vec::new(),
+                close_requested: false,
+                visibility: Default::default(),
+                abrupt_end: false,
+                return_integer: None,
+                focus: Default::default(),
+            },
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            scrollbars: Vec::new(),
+            step_repeat: None,
+            scroll_drag: None,
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            combo_edit: None,
+            workbook_events_enabled: true,
+            pointer_capture: None,
+            control_focus: Vec::new(),
+            command_release: None,
+        };
+        assert!(!form.show(&mut document, &mut None).unwrap());
+        form.event(&mut document, "HideWithState", &mut None)
+            .unwrap();
+        assert!(form.model.visibility.hide_requested);
+        assert!(!form.deactivate_for_hide(&mut document, &mut None).unwrap());
+        assert!(!form.activate(&mut document, &mut None).unwrap());
+        assert_eq!(form.model.tag, "persisted");
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        let value = |col| sheet.cell(0, col).map(|cell| &cell.value);
+        assert_eq!(value(0), Some(&CellValue::Number(1.)));
+        assert_eq!(value(1), Some(&CellValue::Number(2.)));
+        assert_eq!(value(2), Some(&CellValue::Bool(false)));
+        assert_eq!(value(3), Some(&CellValue::Text("persisted".into())));
+        assert_eq!(value(4), None);
+    }
     use ibis_formats::{Kind, blank};
 
     #[test]
@@ -2733,6 +3821,7 @@ End Sub
                 height: 100.,
                 controls: Vec::new(),
                 close_requested: false,
+                visibility: Default::default(),
                 abrupt_end: false,
                 return_integer: None,
                 focus: Default::default(),
@@ -2837,6 +3926,7 @@ End Sub
                 CommandKeys {
                     default: true,
                     cancel: false,
+                    ..Default::default()
                 },
             ),
             button(
@@ -2844,6 +3934,7 @@ End Sub
                 CommandKeys {
                     default: false,
                     cancel: true,
+                    ..Default::default()
                 },
             ),
         ];
@@ -2942,6 +4033,7 @@ End Sub
                     tabs: None,
                 }],
                 close_requested: false,
+                visibility: Default::default(),
                 abrupt_end: false,
                 return_integer: None,
                 focus: Default::default(),
@@ -3140,6 +4232,7 @@ End Sub
                     control("Scroll", 10, -10, Some(6)),
                 ],
                 close_requested: false,
+                visibility: Default::default(),
                 abrupt_end: false,
                 return_integer: None,
                 focus: Default::default(),
@@ -3297,6 +4390,7 @@ End Sub
                     enabled: true,
                 }],
                 close_requested: false,
+                visibility: Default::default(),
                 abrupt_end: false,
                 return_integer: None,
                 focus: Default::default(),
@@ -3553,6 +4647,7 @@ End Sub
                     enabled: true,
                 }],
                 close_requested: false,
+                visibility: Default::default(),
                 abrupt_end: false,
                 return_integer: None,
                 focus: Default::default(),
@@ -3849,6 +4944,7 @@ End Sub
                     control("Label1", ControlKind::Label),
                 ],
                 close_requested: false,
+                visibility: Default::default(),
                 abrupt_end: false,
                 return_integer: None,
                 focus: Default::default(),
@@ -4169,6 +5265,7 @@ End Sub
                     enabled: true,
                 }],
                 close_requested: false,
+                visibility: Default::default(),
                 abrupt_end: false,
                 return_integer: None,
                 focus: Default::default(),
@@ -4370,6 +5467,7 @@ End Sub
                     height: 100.,
                     controls: Vec::new(),
                     close_requested: false,
+                    visibility: Default::default(),
                     abrupt_end: false,
                     return_integer: None,
                     focus: Default::default(),
@@ -4439,6 +5537,7 @@ End Sub
         .unwrap();
         let mut events = Some(super::WorkbookEvents {
             enabled: true,
+            scheduler: None,
             grid_selection_before: None,
             runtime: crate::vba_host::WorkbookEventRuntime::default(),
             sheets: [(worksheet, handler)].into(),
@@ -4453,6 +5552,7 @@ End Sub
                 height: 100.,
                 controls: Vec::new(),
                 close_requested: true,
+                visibility: Default::default(),
                 abrupt_end: false,
                 return_integer: None,
                 focus: Default::default(),

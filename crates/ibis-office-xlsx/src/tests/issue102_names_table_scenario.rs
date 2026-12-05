@@ -19,7 +19,7 @@ fn with_many(count: usize) -> Scenario {
         let mut wb = e.presentation().workbook.as_deref().cloned().unwrap();
         for i in 0..count {
             let formula = if i % 5 == 0 { format!("1+{i}") } else { format!("{i}") };
-            wb.names.push(ibis_doc_model::DefinedName { name: format!("N{i:05}"), sheet: None, formula, hidden: false });
+            wb.names.push(ibis_doc_model::DefinedName { source_index: None, name: format!("N{i:05}"), sheet: None, formula, hidden: false });
         }
         e.document.ids().workbook = Some(std::sync::Arc::new(wb));
     });

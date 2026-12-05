@@ -522,6 +522,11 @@ pub(crate) fn rewrite_formulas(presentation: &mut Presentation, f: &dyn Fn(usize
     for (index, ws) in workbook.sheets.iter().enumerate() {
         let mut apply = |sheet: &mut Sheet| {
             rewrite_conditional(sheet, &|text| f(index, text));
+            for total in sheet.tables.iter_mut().flat_map(|table| &mut table.totals) {
+                if let Some(formula) = &mut total.formula {
+                    *formula = f(index, formula);
+                }
+            }
             for cell in sheet.cells.iter_mut() {
                 if let Some(text) = &cell.formula {
                     let new = f(index, text);

@@ -944,21 +944,7 @@ impl SlideEditor {
         let media = self.document.ids().add_media(format, data.clone());
         self.resources.add_picture(media, format, &data);
         let id = self.document.ids().new_shape_id();
-        let picture = ibis_doc_model::Picture {
-            media,
-            crop: Default::default(),
-            stroke: None,
-            corner: 0,
-            duotone: None,
-            clear: None,
-            luminance: None,
-            clip: None,
-            alt_text: Default::default(),
-            decorative: false,
-            name: String::new(),
-            shadow: None,
-            reflection: None,
-            soft_edge: None, geometry: None, effects: Default::default(), tile: None, fill_rect: None, artistic_effect: None };
+        let picture = ibis_doc_model::Picture::plain(media);
         let mut shape = Shape::new(id, frame, ShapeKind::Picture(picture));
         if paste{self.position_sheet_paste(std::slice::from_mut(&mut shape),stamp);}
         let slide = self.current_slide;
@@ -1696,6 +1682,16 @@ impl SlideEditor {
 
     /// ワークシート上の全図形の連動式（shape_formulas）を最新のセル値と同期する。
     pub(crate) fn sync_shape_formulas(&mut self, cx: &mut Context<Self>) {
+        for media in &self.document.presentation().media {
+            if !self.resources.has_picture(media.id)
+                && matches!(media.format, ibis_doc_model::MediaFormat::Png | ibis_doc_model::MediaFormat::Jpeg
+                    | ibis_doc_model::MediaFormat::Gif | ibis_doc_model::MediaFormat::Bmp
+                    | ibis_doc_model::MediaFormat::Tiff | ibis_doc_model::MediaFormat::Webp
+                    | ibis_doc_model::MediaFormat::Svg | ibis_doc_model::MediaFormat::Emf | ibis_doc_model::MediaFormat::Wmf)
+            {
+                self.resources.add_picture(media.id, media.format, &media.data);
+            }
+        }
         let slide_id = self.current_slide;
         let (text_updates, picture_updates) = {
             let p = self.presentation();

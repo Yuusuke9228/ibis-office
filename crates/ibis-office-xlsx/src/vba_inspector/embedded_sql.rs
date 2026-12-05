@@ -93,7 +93,7 @@ const FUNCTIONS: &[&str] = &[
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Dialect {
+pub(crate) enum Dialect {
     Generic,
     SqlServer,
     PostgreSql,
@@ -453,7 +453,7 @@ pub(super) fn fragments(source: &str) -> Vec<Fragment> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SuggestionKind {
+pub(crate) enum SuggestionKind {
     Keyword,
     Function,
     Query,
@@ -461,9 +461,18 @@ pub(super) enum SuggestionKind {
     Variable,
 }
 
-type Candidates = Vec<(String, SuggestionKind)>;
+pub(crate) type Candidates = Vec<(String, SuggestionKind)>;
 
-pub(super) type TableSchema = std::collections::BTreeMap<String, (String, Vec<String>)>;
+pub(crate) type TableSchema = std::collections::BTreeMap<String, (String, Vec<String>)>;
+
+pub(crate) fn workbook_table_schema(presentation: &ibis_doc_model::Presentation) -> TableSchema {
+    presentation.slides.iter()
+        .filter_map(ibis_doc_model::sheet_calc::sheet_of_slide)
+        .chain(presentation.workbook.iter().flat_map(|book| book.sheets.iter().filter_map(|entry| entry.hidden.as_ref())))
+        .flat_map(|sheet| &sheet.tables)
+        .map(|table| (table.name.to_lowercase(), (table.name.clone(), table.columns.clone())))
+        .collect()
+}
 
 fn append_vba_whitespace(sql: &mut String, gap: &str) {
     let start = sql.len();
@@ -578,35 +587,51 @@ pub(super) fn completion_edits(
         .iter()
         .position(|fragment| (fragment.contents.start..=fragment.contents.end).contains(&offset))?;
     let fragment = &fragments[index];
-    let before = source.get(fragment.contents.start..offset)?;
-    let suffix = &source[offset..fragment.contents.end];
-    let start = before.rfind(|ch| !word_char(ch)).map_or(0, |start| {
-        start + before[start..].chars().next().unwrap().len_utf8()
-    });
-    let prefix = &before[start..];
-    let range = fragment.contents.start + start
-        ..offset + suffix.find(|ch| !word_char(ch)).unwrap_or(suffix.len());
     let statement = &fragments[fragment.statement_start..];
     let end = statement.partition_point(|part| part.statement_start == fragment.statement_start);
     let current = index - fragment.statement_start;
     let (full_sql, ranges) = joined_sql(source, &statement[..end], Some(current));
     let (_, fragment_range) = ranges.iter().find(|(index, _)| *index == current)?;
-    let caret = fragment_range.start + before.len();
-    let batch = &full_sql[..caret];
-    let statement = sql_statement(&full_sql, caret);
+    let caret = fragment_range.start + offset.checked_sub(fragment.contents.start)?;
     let dialect = Dialect::from_connections(source, &fragments, offset);
+    let (edit, candidates) = raw_completion_edits(
+        &full_sql, caret, fragment_range.clone(), fragment.sql, dialect, tables,
+    )?;
+    let offset_in_source = |position: usize| fragment.contents.start + (position - fragment_range.start);
+    Some((offset_in_source(edit.start)..offset_in_source(edit.end), candidates))
+}
+
+pub(crate) fn raw_completion_edits(
+    full_sql: &str,
+    caret: usize,
+    editable: Range<usize>,
+    known_sql: bool,
+    dialect: Dialect,
+    tables: &TableSchema,
+) -> Option<(Range<usize>, Candidates)> {
+    let before = full_sql.get(editable.start..caret)?;
+    let suffix = full_sql.get(caret..editable.end)?;
+    let start = before.rfind(|ch| !word_char(ch)).map_or(0, |start| {
+        start + before[start..].chars().next().unwrap().len_utf8()
+    });
+    let prefix = &before[start..];
+    let range = editable.start + start
+        ..caret + suffix.find(|ch| !word_char(ch)).unwrap_or(suffix.len());
+    let batch = &full_sql[..caret];
+    let statement = sql_statement(full_sql, caret);
     let batch_tables = batch_table_schema(&full_sql[..statement.start], tables, dialect);
     let tables = batch_tables.as_ref();
     let context = &full_sql[statement.start..caret];
+    let batch_sql = full_sql;
     let full_sql = &full_sql[statement];
     let head = context[..context.len() - prefix.len()].trim_end();
     let (penultimate, previous) =
         sql_words(head).fold((None, None), |(_, last), (_, word)| (last, Some(word)));
-    let starters = !fragment.sql && sql_tokens(head).all(|(_, token)| is_comment(token));
-    if starters && (prefix.len() < 2 || !STATEMENTS.iter().any(|item| begins(item, prefix))) {
+    let starters = sql_tokens(head).all(|(_, token)| is_comment(token));
+    if !known_sql && starters && (prefix.len() < 2 || !STATEMENTS.iter().any(|item| begins(item, prefix))) {
         return None;
     }
-    if !fragment.sql && !starters {
+    if !known_sql && !starters {
         return None;
     }
     if inside_sql_literal(context, dialect) {
@@ -622,8 +647,8 @@ pub(super) fn completion_edits(
             } else {
                 Vec::new()
             };
-            let source_start = offset - (context.len() - start);
-            let field = &source[source_start..fragment.contents.end];
+            let source_start = caret - (context.len() - start);
+            let field = batch_sql.get(source_start..editable.end)?;
             let end = delimited_end(field, open, close).map_or(range.end, |len| source_start + len);
             let escaped_close = close.repeat(2);
             let close_char = close.chars().next().unwrap();
@@ -833,10 +858,41 @@ fn sql_statement(sql: &str, caret: usize) -> Range<usize> {
     start..sql.len()
 }
 
-/// Apply literal table declarations from completed statements in this SQL batch.
-fn batch_table_schema<'a>(sql: &str, catalog: &'a TableSchema, dialect: Dialect) -> Cow<'a, TableSchema> {
+/// Read CREATE TABLE definitions from a schema export.
+pub(super) fn imported_table_schema(sql: &str) -> TableSchema {
+    batch_table_schema(
+        sql.trim_start_matches('\u{feff}'),
+        &TableSchema::new(),
+        Dialect::Generic,
+    )
+    .into_owned()
+}
+
+fn batch_table_schema<'a>(
+    sql: &str,
+    catalog: &'a TableSchema,
+    dialect: Dialect,
+) -> Cow<'a, TableSchema> {
     let mut tables = Cow::Borrowed(catalog);
-    let tokens = query_tokens(sql);
+    let tokens: Vec<_> = sql_tokens(sql)
+        .filter_map(|(offset, token)| {
+            if is_comment(token) {
+                return None;
+            }
+            if dialect == Dialect::Generic && token.eq_ignore_ascii_case("GO") {
+                let start = sql[..offset.start].rfind('\n').map_or(0, |index| index + 1);
+                let end = sql[offset.end..]
+                    .find('\n')
+                    .map_or(sql.len(), |index| offset.end + index);
+                if sql[start..offset.start].trim().is_empty()
+                    && sql[offset.end..end].trim().is_empty()
+                {
+                    return Some(";");
+                }
+            }
+            Some(token)
+        })
+        .collect();
     for statement in tokens.split(|token| *token == ";") {
         let Some((&verb, mut rest)) = statement.split_first() else {
             continue;
@@ -871,13 +927,21 @@ fn batch_table_schema<'a>(sql: &str, catalog: &'a TableSchema, dialect: Dialect)
         if guarded {
             rest = &rest[guard.len()..];
         }
-        let Some((&name, rest)) = rest.split_first() else {
+        let Some((&name, mut rest)) = rest.split_first() else {
             continue;
         };
         if !is_source_name(name) {
             continue;
         }
-        let name = identifier_text(name);
+        let mut name = identifier_text(name).into_owned();
+        while let [".", part, tail @ ..] = rest {
+            if !is_source_name(part) {
+                break;
+            }
+            name.push('.');
+            name.push_str(&identifier_text(part));
+            rest = tail;
+        }
         let key = name.to_lowercase();
         if !create {
             if rest.is_empty() && tables.contains_key(&key) {
@@ -890,13 +954,16 @@ fn batch_table_schema<'a>(sql: &str, catalog: &'a TableSchema, dialect: Dialect)
         }
         if let [as_word, query @ ..] = rest
             && as_word.eq_ignore_ascii_case("AS")
-            && matches!(dialect, Dialect::Generic | Dialect::Sqlite | Dialect::PostgreSql | Dialect::MySql)
+            && matches!(
+                dialect,
+                Dialect::Generic | Dialect::Sqlite | Dialect::PostgreSql | Dialect::MySql
+            )
         {
             let mut ctes = TableSchema::new();
             cte_schema(query, &tables, &mut ctes);
             let columns = projection_names(query, &tables, &ctes, 0);
             if !columns.is_empty() {
-                tables.to_mut().insert(key, (name.into_owned(), columns));
+                tables.to_mut().insert(key, (name, columns));
             }
             continue;
         }
@@ -926,7 +993,7 @@ fn batch_table_schema<'a>(sql: &str, catalog: &'a TableSchema, dialect: Dialect)
             .map(|name| identifier_text(name).into_owned())
             .collect();
         if !columns.is_empty() {
-            tables.to_mut().insert(key, (name.into_owned(), columns));
+            tables.to_mut().insert(key, (name, columns));
         }
     }
     tables
@@ -1521,25 +1588,15 @@ fn query_sources<'q, 't>(
             let Some((alias, aliases)) = take_source_alias(rest) else {
                 continue;
             };
-            let mut derived = Vec::new();
             let projection = if depth < MAX_QUERY_DEPTH {
                 projection_names(body, tables, local, depth + 1)
             } else {
                 Vec::new()
             };
-            let mut names = parenthesized(aliases)
-                .map(|(names, _)| names.iter().filter(|token| is_source_name(token)).copied())
-                .into_iter()
-                .flatten()
-                .map(identifier_text);
-            // An explicit alias for a column takes precedence over its projection name.
-            derived.extend(projection.iter().map(|projected| {
-                names
-                    .next()
-                    .map_or_else(|| projected.clone(), Cow::into_owned)
-            }));
-            derived.extend(names.map(Cow::into_owned));
-            (alias, Cow::Owned(derived))
+            (
+                alias,
+                rename_source_columns(Cow::Owned(projection), aliases),
+            )
         } else {
             let Some((&first, mut next)) = rest.split_first() else {
                 break;
@@ -1564,13 +1621,36 @@ fn query_sources<'q, 't>(
             } else {
                 tables.get(&names.join(".")).or_else(|| tables.get(lookup))
             };
-            let alias = take_source_alias(rest).map(|(alias, _)| alias);
             let columns = table.map_or(&[][..], |(_, columns)| columns.as_slice());
-            (alias.unwrap_or(last), Cow::Borrowed(columns))
+            match take_source_alias(rest) {
+                Some((alias, aliases)) => (
+                    alias,
+                    rename_source_columns(Cow::Borrowed(columns), aliases),
+                ),
+                None => (last, Cow::Borrowed(columns)),
+            }
         };
         sources.push((name, columns));
     }
     sources
+}
+
+fn rename_source_columns<'a>(columns: Cow<'a, [String]>, tokens: &[&str]) -> Cow<'a, [String]> {
+    let Some((aliases, _)) = parenthesized(tokens) else {
+        return columns;
+    };
+    let Some(mut names) = aliases
+        .split(|token| *token == ",")
+        .map(|alias| match alias {
+            [name] if is_source_name(name) => Some(identifier_text(name).into_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return columns;
+    };
+    names.extend(columns.iter().skip(names.len()).cloned());
+    Cow::Owned(names)
 }
 
 fn take_source_alias<'a, 's>(tokens: &'a [&'s str]) -> Option<(Cow<'s, str>, &'a [&'s str])> {
@@ -2691,13 +2771,17 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             complete(&source, cursor).unwrap().1
         };
         assert_eq!(
-            candidates("CREATE TEMP TABLE scratch (sku INT, [Net Price] DECIMAL(10,2), note TEXT DEFAULT 'a;b', CONSTRAINT u UNIQUE(sku,note)); SELECT x. FROM scratch x"),
+            candidates(
+                "CREATE TEMP TABLE scratch (sku INT, [Net Price] DECIMAL(10,2), note TEXT DEFAULT 'a;b', CONSTRAINT u UNIQUE(sku,note)); SELECT x. FROM scratch x"
+            ),
             ["[Net Price]", "note", "sku"].map(|name| (name.into(), SuggestionKind::Column)),
         );
         assert!(candidates("SELECT x. FROM scratch x; CREATE TABLE scratch(a INT)").is_empty());
         assert!(candidates("CREATE TABLE scratch(a INT); DROP TABLE IF EXISTS scratch; SELECT x. FROM scratch x").is_empty());
         assert_eq!(
-            candidates("CREATE TABLE scratch(a INT); CREATE TABLE IF NOT EXISTS scratch(b INT); SELECT x. FROM scratch x"),
+            candidates(
+                "CREATE TABLE scratch(a INT); CREATE TABLE IF NOT EXISTS scratch(b INT); SELECT x. FROM scratch x"
+            ),
             [("a".into(), SuggestionKind::Column)],
         );
     }
@@ -2710,11 +2794,25 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             complete(&source, caret).unwrap().1
         };
         let sql = "CREATE TABLE origin (sku INT, cost INT); CREATE TEMP TABLE stage AS WITH items AS (SELECT sku, cost AS price FROM origin) SELECT items.*, 42 AS tag FROM items; SELECT x. FROM stage x";
-        assert_eq!(columns(sql, "SQLite3"), ["price", "sku", "tag"]
-            .map(|name| (name.into(), SuggestionKind::Column)));
+        assert_eq!(
+            columns(sql, "SQLite3"),
+            ["price", "sku", "tag"].map(|name| (name.into(), SuggestionKind::Column))
+        );
         assert!(columns(sql, "SQL Server").is_empty());
-        assert!(columns("CREATE TABLE stage AS SELECT 1 AS total; DROP TABLE stage; SELECT x. FROM stage x", "SQLite3").is_empty());
-        assert!(columns("SELECT x. FROM stage x; CREATE TABLE stage AS SELECT 1 AS total", "SQLite3").is_empty());
+        assert!(
+            columns(
+                "CREATE TABLE stage AS SELECT 1 AS total; DROP TABLE stage; SELECT x. FROM stage x",
+                "SQLite3"
+            )
+            .is_empty()
+        );
+        assert!(
+            columns(
+                "SELECT x. FROM stage x; CREATE TABLE stage AS SELECT 1 AS total",
+                "SQLite3"
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -2762,6 +2860,33 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
                 .1
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn completes_explicit_column_aliases_on_portable_table_references() {
+        let tables = TableSchema::from([(
+            "orders".into(),
+            (
+                "Orders".into(),
+                vec!["order_id".into(), "customer_id".into()],
+            ),
+        )]);
+        for (prefix, expected) in [
+            ("o.n", Some("new_id")),
+            ("o.c", Some("customer_id")),
+            ("o.order", None),
+            ("Orders.n", None),
+        ] {
+            let source = format!(r#"q = "SELECT {prefix} FROM Orders AS o(new_id)""#);
+            let cursor = source.find(prefix).unwrap() + prefix.len();
+            assert_eq!(
+                complete_with_schema(&source, cursor, &tables).unwrap().1,
+                expected
+                    .into_iter()
+                    .map(|name| (name.into(), SuggestionKind::Column))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -2971,10 +3096,18 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             " q = \"SELECT LE\"\nEnd Function\n",
             "Private Property Get Draft() As String\n c = \"Provider=SQLOLEDB\"\n q = \"SELECT LE"
         );
-        for ((start, query), sql_server) in source.match_indices("SELECT LE").zip([true, false, true]) {
+        for ((start, query), sql_server) in
+            source.match_indices("SELECT LE").zip([true, false, true])
+        {
             let items = complete(source, start + query.len()).unwrap().1;
-            assert_eq!(items.contains(&("LEN".into(), SuggestionKind::Function)), sql_server);
-            assert_eq!(items.contains(&("LENGTH".into(), SuggestionKind::Function)), !sql_server);
+            assert_eq!(
+                items.contains(&("LEN".into(), SuggestionKind::Function)),
+                sql_server
+            );
+            assert_eq!(
+                items.contains(&("LENGTH".into(), SuggestionKind::Function)),
+                !sql_server
+            );
         }
     }
 

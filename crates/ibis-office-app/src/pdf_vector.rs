@@ -118,6 +118,33 @@ pub struct PdfWriter {
 }
 
 impl PdfWriter {
+    pub(crate) fn keep_page_span(&mut self, first: usize, last: Option<usize>) -> Result<(), String> {
+        let end = last.unwrap_or(self.pages.len()).min(self.pages.len());
+        if first == 0 || first > end {
+            return Err("The requested PDF page range is empty".into());
+        }
+        self.pages.truncate(end);
+        self.pages.drain(..first - 1);
+        Ok(())
+    }
+
+    pub(crate) fn set_workbook_properties(&mut self, properties: ibis_doc_model::flow::DocProperties) {
+        let mut metadata = krilla::metadata::Metadata::new();
+        if let Some(title) = properties.title {
+            metadata = metadata.title(title);
+        }
+        if let Some(description) = properties.description.or(properties.subject) {
+            metadata = metadata.description(description);
+        }
+        if let Some(author) = properties.creator {
+            metadata = metadata.authors(vec![author]);
+        }
+        if let Some(keywords) = properties.keywords {
+            metadata = metadata.keywords(vec![keywords]);
+        }
+        self.document.set_metadata(metadata);
+    }
+
     pub fn new(text_system: Arc<TextSystem>) -> Self {
         crate::render::glyph_text::set_recording(true);
         Self { pages: Vec::new(), document: Document::new(), fonts: HashMap::new(), images: HashMap::new(), images_by_content: HashMap::new(), missing_glyphs: 0, text_system, given_fonts: HashMap::new(), print_color: crate::export_print::PrintColor::Color }

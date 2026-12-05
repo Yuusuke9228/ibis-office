@@ -555,6 +555,7 @@ mod tests {
         ]);
 
         s.tables.push(SheetTable {
+            object_name: None,
             name: "Table1".into(),
             range: CellRange { first_row: 0, last_row: 3, first_column: 1, last_column: 2 },
             header_rows: 1,

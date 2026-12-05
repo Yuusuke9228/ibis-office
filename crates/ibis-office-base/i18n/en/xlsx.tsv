@@ -566,6 +566,7 @@ xlsx.vba-source	Source code
 xlsx.vba-procedure	Procedure
 xlsx.vba-go-to-procedure	Go to Procedure
 xlsx.vba-go-to-definition	Go to Definition (F12)
+xlsx.vba-debug-form-waiting	Waiting for the VBA UserForm
 xlsx.vba-debug-input-waiting	Waiting for InputBox.
 xlsx.vba-debug-message-waiting	Waiting for a MsgBox response.
 xlsx.vba-message-abort	Abort
@@ -625,6 +626,13 @@ xlsx.vba-output	Output
 xlsx.vba-ran	Execution finished.
 xlsx.vba-read-only	Macros cannot run in a read-only workbook.
 xlsx.vba-draft	Drafts in this window are kept in memory.
+xlsx.vba-addins	Excel add-ins
+xlsx.vba-addin-choose	Add workbook add-in…
+xlsx.vba-addin-registered	Add-in added to the Developer menu. Select it there to install it.
+xlsx.vba-addin-installed	Add-in installed
+xlsx.vba-addin-uninstalled	Add-in uninstalled
+xlsx.vba-addin-approve	Approve and install add-in
+xlsx.vba-addin-approve-detail	Allow macros in this saved file to run when the add-in loads? {file}
 xlsx.vba-record-start	Start Recording Macro
 xlsx.vba-record-relative	Record Macro with Relative References
 xlsx.vba-record-select-origin	Select the starting cell before recording with relative references.
@@ -3196,12 +3204,20 @@ xlsx.vba-form-caption	Form caption
 xlsx.vba-form-rename-caption	Apply form caption
 xlsx.vba-form-caption-changed	Form caption updated. Save an XLSM copy to keep it.
 xlsx.vba-show-form	Show UserForm
+xlsx.vba-unload-hidden-form	Unload Hidden UserForm
 xlsx.vba-references	Show project references
 xlsx.vba-references-empty	No project references
 xlsx.vba-reference-name	Reference name
 xlsx.vba-reference-libid	Type library identifier (LIBID)
 xlsx.vba-reference-select	All references
 xlsx.vba-reference-add	Add reference to workbook copy
+xlsx.vba-reference-check-resolution	Check reference resolution
+xlsx.vba-reference-status-builtin	ibisOffice provides compatible members
+xlsx.vba-reference-status-registered	Local type library is registered
+xlsx.vba-reference-status-unavailable	No usable local registration for this version
+xlsx.vba-reference-status-platform	Windows type library resolution is unavailable here
+xlsx.vba-reference-status-invalid	Type library identity unavailable
+xlsx.vba-reference-status-external	External VBA project binding unavailable
 xlsx.vba-apply-event-drafts	Apply drafts to events
 xlsx.vba-event-drafts-applied	Applied the drafts and reset VBA variables for this event session.
 xlsx.vba-reference-remove	Remove reference from workbook copy
@@ -3216,6 +3232,10 @@ xlsx.vba-trace-return	Return
 xlsx.vba-trace-error	Error {number}
 xlsx.vba-trace-truncated	Trace limit reached
 xlsx.vba-debug-copy	Debug in a copy
+xlsx.vba-debug-apply	Debug and apply workbook edits
+xlsx.vba-debug-applied	Workbook edits applied
+xlsx.vba-debug-apply-conflict	The workbook changed while debugging. The debug edits were discarded.
+xlsx.vba-debug-apply-disabled	Enable macros for this workbook to apply debug edits.
 xlsx.vba-debug-starting	Starting debugger
 xlsx.vba-debug-finished	Debug run finished
 xlsx.vba-debug-ended	Debug run ended
@@ -3242,3 +3262,19 @@ xlsx.vba-project-check-passed	The supported VBA syntax and type checks passed.
 xlsx.vba-format-code	Format VBA code
 xlsx.vba-wrap-lines	Wrap long lines
 xlsx.vba-unwrap-lines	Turn off line wrapping
+xlsx.vba-import-sql-schema	Load SQL schema…
+xlsx.vba-clear-sql-schema	Clear SQL schema
+xlsx.vba-sql-schema-loaded	Loaded {count} tables for SQL completion.
+xlsx.vba-sql-schema-invalid	Select a UTF-8 SQL file up to 1 MB.
+xlsx.vba-sql-schema-empty	The SQL file contains no supported table definitions.
+xlsx.vba-form-enable-caption-wrap	Enable caption wrapping in copy
+xlsx.vba-form-disable-caption-wrap	Disable caption wrapping in copy
+xlsx.vba-form-focus-on-click-in-copy	Focus button on click in copy
+xlsx.vba-form-keep-focus-in-copy	Keep current focus on click in copy
+xlsx.vba-debug-change-on-copy	Debug Change event on copy
+xlsx.vba-debug-change-and-apply	Replay Change and apply workbook edits
+xlsx.vba-debug-no-change-handler	The selected sheet has no Change handler.
+xlsx.vba-form-input-multiline	Multiple lines
+xlsx.vba-form-input-word-wrap	Wrap text
+xlsx.vba-form-input-enter-key	Enter inserts a new line
+xlsx.vba-form-input-tab-key	Tab inserts a tab character

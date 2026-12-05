@@ -589,6 +589,33 @@ pub struct Picture {
     pub artistic_effect: Option<ArtisticEffect>,
 }
 
+impl Picture {
+    /// A rectangular picture with its original colors and no extra effects.
+    pub fn plain(media: MediaId) -> Self {
+        Self {
+            media,
+            crop: Default::default(),
+            stroke: None,
+            corner: 0,
+            duotone: None,
+            clear: None,
+            luminance: None,
+            clip: None,
+            shadow: None,
+            reflection: None,
+            soft_edge: None,
+            alt_text: Default::default(),
+            decorative: false,
+            name: String::new(),
+            geometry: None,
+            effects: Default::default(),
+            tile: None,
+            fill_rect: None,
+            artistic_effect: None,
+        }
+    }
+}
+
 /// Artistic effect applied to a picture (Office Drawing2010 `a14:imgEffect`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArtisticEffect {
@@ -2523,6 +2550,10 @@ impl Presentation {
         self.layouts.iter().find(|l| l.id == id)
     }
 
+    pub fn reserve_allocated_ids(&mut self, other: &Self) {
+        self.next_id = self.next_id.max(other.next_id);
+    }
+
     fn next_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -2531,9 +2562,13 @@ impl Presentation {
 
     /// Store a picture file and return its id.
     pub fn add_media(&mut self, format: MediaFormat, data: impl Into<Arc<[u8]>>) -> MediaId {
-        let id = MediaId(self.next_id());
+        let id = self.new_media_id();
         self.media.push(Media { id, format, data: data.into() });
         id
+    }
+
+    pub fn new_media_id(&mut self) -> MediaId {
+        MediaId(self.next_id())
     }
 
     pub fn media(&self, id: MediaId) -> Option<&Media> {

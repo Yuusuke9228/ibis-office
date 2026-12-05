@@ -458,6 +458,8 @@ impl SlideEditor {
         };
 
         let spill_ghosts = spill_ghosts_in(sheet, &cells);
+        let recordable = self.vba_is_recording() && !cut && unique_ranges.len() == 1;
+        let recorder_copy = recordable.then(|| (self.current_slide, clip_range, std::sync::Arc::clone(sheet)));
         // Off Windows the text goes first and the HTML table beside it; on Windows all go together below (one opening).
         if !cfg!(windows) {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
@@ -496,6 +498,7 @@ impl SlideEditor {
             SHARED_CLIP.with(|c| *c.borrow_mut() = Some((owner, clip.clone())));
             state.clip = Some(clip);
             state.copy_outline = true;
+            self.vba_remember_copied_sheet_cells(recorder_copy);
             cx.notify();
         } else if cfg!(windows) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -1306,6 +1309,10 @@ impl SlideEditor {
 
         use PasteType as T;
         let mut commands = Vec::new();
+        let recording = match dest_ranges.as_slice() {
+            [target] if self.sheet_group().is_empty() => self.vba_record_paste_special(&clip, *target, options),
+            _ => None,
+        };
 
         if options.paste_type == T::ColumnWidths {
             let Some(commands) = plan_paste_widths(&clip, sheet, slide, &dest_ranges, options.transpose) else {
@@ -1316,6 +1323,8 @@ impl SlideEditor {
                 if let Err(err) = self.document.execute(commands) {
                     log::warn!("paste column widths rejected: {err}");
                     self.status = Some(crate::shell::i18n::text("_xlsx.can-t-paste-here").into());
+                } else {
+                    self.commit_vba_record_capture(recording);
                 }
                 cx.notify();
             }
@@ -1329,20 +1338,24 @@ impl SlideEditor {
         if plan.is_empty() {
             return;
         }
-        if let Some(brought) = brought {
+        let recording = if let Some(brought) = brought {
             for c in &mut plan.cells {
                 if let CellInput::Formula(f) = &mut c.input {
                     *f = super::paste_names::rename_in_formula(f, &brought.renames);
                 }
             }
             commands = self.brought_commands(brought);
-        }
+            None
+        } else {
+            recording
+        };
         let carries_contents = plan.carries_contents;
         commands.extend(plan.into_commands(slide));
         let result = if carries_contents {
-            self.execute_vba_observed_edit(commands, cx)
+            let recording = recording.or_else(|| self.vba_record_capture(&commands));
+            self.execute_vba_edit_with_recording(commands, recording, cx)
         } else {
-            self.document.execute(commands)
+            self.document.execute(commands).map(|()| self.commit_vba_record_capture(recording))
         };
         if let Err(err) = result {
             log::warn!("paste special rejected: {err}");

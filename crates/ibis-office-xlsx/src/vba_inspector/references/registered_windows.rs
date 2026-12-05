@@ -40,32 +40,10 @@ pub(super) fn inspect_matching(
     type_name: &str,
     priority: usize,
 ) -> Result<Option<BrowserResult>, String> {
-    let guid =
-        GUID::try_from(library.guid.trim_matches(['{', '}'])).map_err(|error| error.to_string())?;
     let _apartment = Apartment::enter().map_err(|error| error.to_string())?;
-    // Resolve by registered GUID, version, and LCID. Workbook-provided paths
-    // are never passed to OLE.
-    let path = unsafe { QueryPathOfRegTypeLib(&guid, library.major, library.minor, library.lcid) }
-        .map_err(|error| format!("Type library registration: {error}"))?;
-    let path = path.to_string();
-    let path_bytes = path.as_bytes();
-    if !matches!(path_bytes, [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
-        return Err("The registered type library needs a local Windows path".into());
-    }
-
-    // Loading registered type metadata does not instantiate its COM classes.
-    let library = unsafe { LoadRegTypeLib(&guid, library.major, library.minor, library.lcid) }
-        .map_err(|error| format!("Type library load: {error}"))?;
+    let (library, path) = load_library(library)?;
     let id = library_identity(&library)?;
-    let documentation_name = |index| {
-        let mut name = BSTR::new();
-        // The library writes a BSTR into the out parameter. BSTR frees it.
-        unsafe {
-            library.GetDocumentation(index, Some(&mut name), None, std::ptr::null_mut(), None)
-        }
-        .map_err(|error| error.to_string())?;
-        Ok::<_, String>(name.to_string())
-    };
+    let documentation_name = |index| library_documentation_name(&library, index);
     let library_name = documentation_name(-1)?;
     if expected_library_name.is_some_and(|expected| !expected.eq_ignore_ascii_case(&library_name)) {
         return Ok(None);
@@ -113,6 +91,101 @@ pub(super) fn inspect_matching(
         message: result,
         catalog_type: None,
     }))
+}
+
+pub(super) fn registered_path(library: &LibraryId<'_>) -> Result<(GUID, String), String> {
+    let guid =
+        GUID::try_from(library.guid.trim_matches(['{', '}'])).map_err(|error| error.to_string())?;
+    // Resolve by registered GUID, version, and LCID. Workbook-provided paths
+    // are never passed to OLE.
+    let path = unsafe { QueryPathOfRegTypeLib(&guid, library.major, library.minor, library.lcid) }
+        .map_err(|error| format!("Type library registration: {error}"))?;
+    let path = path.to_string();
+    let path_bytes = path.as_bytes();
+    if !matches!(path_bytes, [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return Err("The registered type library needs a local Windows path".into());
+    }
+
+    Ok((guid, path))
+}
+
+fn load_library(library: LibraryId<'_>) -> Result<(ITypeLib, String), String> {
+    let (guid, path) = registered_path(&library)?;
+    // Loading registered type metadata does not instantiate its COM classes.
+    let library = unsafe { LoadRegTypeLib(&guid, library.major, library.minor, library.lcid) }
+        .map_err(|error| format!("Type library load: {error}"))?;
+    Ok((library, path))
+}
+
+fn library_documentation_name(library: &ITypeLib, index: i32) -> Result<String, String> {
+    let mut name = BSTR::new();
+    // OLE writes an owned BSTR into the supplied slot.
+    unsafe { library.GetDocumentation(index, Some(&mut name), None, std::ptr::null_mut(), None) }
+        .map_err(|error| error.to_string())?;
+    Ok(name.to_string())
+}
+
+pub(super) fn enum_catalog(
+    library: LibraryId<'_>,
+    alias: Option<&str>,
+    priority: usize,
+) -> Result<Vec<CatalogType>, String> {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    type CacheKey = (String, u16, u16, u32);
+    static CACHE: Mutex<BTreeMap<CacheKey, Vec<CatalogType>>> = Mutex::new(BTreeMap::new());
+    let key = (
+        library.guid.to_ascii_lowercase(),
+        library.major,
+        library.minor,
+        library.lcid,
+    );
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    if !cache.contains_key(&key) {
+        let _apartment = Apartment::enter().map_err(|error| error.to_string())?;
+        let (registered, _) = load_library(library)?;
+        let id = library_identity(&registered)?;
+        let library_name = library_documentation_name(&registered, -1)?;
+        let mut all = Vec::new();
+        for index in 0..unsafe { registered.GetTypeInfoCount() }.min(4096) {
+            if unsafe { registered.GetTypeInfoType(index) }.ok() != Some(TKIND_ENUM) {
+                continue;
+            }
+            let Ok(name) = library_documentation_name(&registered, index as i32) else {
+                continue;
+            };
+            let Ok(info) = (unsafe { registered.GetTypeInfo(index) }) else {
+                continue;
+            };
+            let mut members = Vec::new();
+            if inspect_members(&info, 0, &mut members).is_err() || members.is_empty() {
+                continue;
+            }
+            all.push(CatalogType {
+                library: library_name.clone(),
+                library_id: id,
+                name,
+                members,
+                priority: 0,
+                enumeration: true,
+            });
+        }
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key.clone(), all);
+    }
+    Ok(cache[&key]
+        .iter()
+        .cloned()
+        .map(|mut ty| {
+            if let Some(alias) = alias.filter(|alias| !alias.is_empty()) {
+                ty.library = alias.to_owned();
+            }
+            ty.priority = priority;
+            ty
+        })
+        .collect())
 }
 
 fn library_identity(library: &ITypeLib) -> Result<CatalogLibraryId, String> {
@@ -817,9 +890,18 @@ mod tests {
         };
         let metadata = super::inspect(library, "WorksheetFunction").unwrap();
         let mut matched = 0;
-        for line in metadata.lines().filter_map(|line| line.strip_prefix("Method ")) {
-            let Some((name, signature)) = line.split_once('(') else { continue };
-            let Some(kind) = crate::vba_host::worksheet_function_vartype(&name.to_ascii_lowercase()) else { continue };
+        for line in metadata
+            .lines()
+            .filter_map(|line| line.strip_prefix("Method "))
+        {
+            let Some((name, signature)) = line.split_once('(') else {
+                continue;
+            };
+            let Some(kind) =
+                crate::vba_host::worksheet_function_vartype(&name.to_ascii_lowercase())
+            else {
+                continue;
+            };
             let result = signature.rsplit_once(") As ").unwrap().1;
             let expected = match kind {
                 5 => "Double",
@@ -831,7 +913,10 @@ mod tests {
             assert_eq!(result, expected, "{name}");
             matched += 1;
         }
-        assert!(matched >= 75, "Only {matched} mapped methods in the installed Excel library");
+        assert!(
+            matched >= 75,
+            "Only {matched} mapped methods in the installed Excel library"
+        );
     }
 
     #[test]

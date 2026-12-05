@@ -91,11 +91,17 @@ fn measure(font: &str, pt: f64, dpi: f64) -> Option<u32> {
 /// when it cannot be measured. (`bold` is the font's weight 700.)
 pub fn text_width_pt(font: &str, pt: f64, bold: bool, text: &str) -> Option<f64> {
     // (A measure that failed is asked again: GDI can fail for a moment when threads use it together.)
-    (0..3).find_map(|_| measure_text(font, pt, bold, text))
+    text_width_at_dpi(font, pt, bold, text, 600.0)
+}
+
+/// Measure text on a device with the supplied DPI.
+pub fn text_width_at_dpi(font: &str, pt: f64, bold: bool, text: &str, dpi: f64) -> Option<f64> {
+    if !dpi.is_finite() || dpi <= 0.0 { return None; }
+    (0..3).find_map(|_| measure_text(font, pt, bold, text, dpi))
 }
 
 #[cfg(windows)]
-fn measure_text(font: &str, pt: f64, bold: bool, text: &str) -> Option<f64> {
+fn measure_text(font: &str, pt: f64, bold: bool, text: &str, dpi: f64) -> Option<f64> {
     let _turn = GDI.lock().unwrap_or_else(|e| e.into_inner());
     use std::ffi::c_void;
     #[repr(C)]
@@ -112,7 +118,6 @@ fn measure_text(font: &str, pt: f64, bold: bool, text: &str) -> Option<f64> {
         fn DeleteObject(object: *mut c_void) -> i32;
         fn DeleteDC(dc: *mut c_void) -> i32;
     }
-    const DPI: f64 = 600.0;
     let name: Vec<u16> = font.encode_utf16().chain(std::iter::once(0)).collect();
     if font.is_empty() || pt <= 0.0 || name.len() > 32 {
         return None;
@@ -121,7 +126,7 @@ fn measure_text(font: &str, pt: f64, bold: bool, text: &str) -> Option<f64> {
     if wide.is_empty() {
         return Some(0.0);
     }
-    let height = -((pt * DPI / 72.0).round() as i32);
+    let height = -((pt * dpi / 72.0).round() as i32);
     // SAFETY: plain GDI calls on objects made and freed here.
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
@@ -134,7 +139,7 @@ fn measure_text(font: &str, pt: f64, bold: bool, text: &str) -> Option<f64> {
             let old = SelectObject(dc, object);
             let mut size = Size { cx: 0, cy: 0 };
             if GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut size) != 0 {
-                result = Some(size.cx as f64 * 72.0 / DPI);
+                result = Some(size.cx as f64 * 72.0 / dpi);
             }
             SelectObject(dc, old);
             DeleteObject(object);
@@ -212,7 +217,7 @@ fn measure_char(_font: &str, _pt: f64, _bold: bool, _italic: bool, _c: char) -> 
 }
 
 #[cfg(not(windows))]
-fn measure_text(_font: &str, _pt: f64, _bold: bool, _text: &str) -> Option<f64> {
+fn measure_text(_font: &str, _pt: f64, _bold: bool, _text: &str, _dpi: f64) -> Option<f64> {
     None
 }
 

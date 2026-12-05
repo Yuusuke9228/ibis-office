@@ -98,6 +98,7 @@ fn new_layout(
     Ok(layout)
 }
 
+#[derive(Clone)]
 pub(super) struct Design {
     pages: Vec<Page>,
     outer_design: FormDesign,
@@ -109,6 +110,7 @@ pub(super) struct Design {
     enabled: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct Page {
     pub id: u32,
     pub design: FormDesign,

@@ -286,6 +286,7 @@ fn workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: CATEGORIES.len() as u32, last_column: SERIES.len() as u32 },
         header_rows: 1,
@@ -305,6 +306,7 @@ fn pie_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: PIE_CATEGORIES.len() as u32, last_column: PIE_SERIES.len() as u32 },
         header_rows: 1,
@@ -324,6 +326,7 @@ fn scatter_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 1 },
         header_rows: 1,
@@ -343,6 +346,7 @@ fn bubble_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 2 },
         header_rows: 1,
@@ -362,6 +366,7 @@ fn stock_hlc_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 3 },
         header_rows: 1,
@@ -381,6 +386,7 @@ fn stock_ohlc_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 4 },
         header_rows: 1,
@@ -400,6 +406,7 @@ fn stock_vhlc_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 4 },
         header_rows: 1,
@@ -419,6 +426,7 @@ fn stock_vohlc_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 5 },
         header_rows: 1,
@@ -473,6 +481,7 @@ fn ex_workbook(kind: NewChartKind) -> Result<Vec<u8>, Error> {
     let last_column = if cats.is_empty() { 0 } else { 1 };
     let range = CellRange { first_row: 0, first_column: 0, last_row: values.len() as u32, last_column };
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range,
         header_rows: 1,

@@ -2,7 +2,8 @@
 
 use ibis_calc::formula::{Expr, parse};
 use ibis_doc_model::{
-    Command, EMU_PER_POINT, Emu, SheetCommand, SheetHeaderFooter, SheetPrint, SlideId,
+    Command, EMU_PER_POINT, Emu, Media, MediaFormat, SheetCommand, SheetHeaderFooter, SheetPrint,
+    SlideId, sheet::SheetHeaderFooterPicture,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
@@ -15,6 +16,9 @@ use super::{
 };
 
 const BASE: u64 = 1 << 60;
+const GRAPHIC_BASE: u64 = BASE | (1 << 55);
+const GRAPHIC_SHEET_BITS: u32 = 52;
+const GRAPHIC_SHEET_MASK: u64 = (1 << GRAPHIC_SHEET_BITS) - 1;
 const SHEET_INDEX_BITS: u32 = 56;
 const SHEET_INDEX_MASK: u64 = (1 << SHEET_INDEX_BITS) - 1;
 const XL_AUTOMATIC: i32 = -4105;
@@ -153,6 +157,11 @@ fn header_footer_section(name: &str) -> Option<(bool, usize)> {
         .iter()
         .position(|&known| section == known)
         .map(|index| (footer, index))
+}
+
+pub(super) fn picture_position(name: &str) -> Option<usize> {
+    let (footer, section) = header_footer_section(name.strip_suffix("picture")?)?;
+    Some(usize::from(footer) * 3 + section)
 }
 
 fn header_footer_text(code: &Option<String>, section: usize) -> String {
@@ -322,6 +331,212 @@ impl WorksheetHost<'_> {
             return None;
         }
         self.bound_worksheet(ObjectHandle(WORKSHEET_HANDLE_MASK | index))
+    }
+
+    fn header_footer_picture_handle(&mut self, worksheet: SlideId, position: usize) -> Value {
+        let index = self.worksheet_object(worksheet).0 ^ WORKSHEET_HANDLE_MASK;
+        Value::Object(ObjectHandle(
+            GRAPHIC_BASE | ((position as u64) << GRAPHIC_SHEET_BITS) | index,
+        ))
+    }
+
+    pub(super) fn header_footer_picture_object(
+        &self,
+        object: ObjectHandle,
+    ) -> Option<(SlideId, usize)> {
+        let index = object.0.checked_sub(GRAPHIC_BASE)?;
+        let position = (index >> GRAPHIC_SHEET_BITS) as usize;
+        if position >= 6 {
+            return None;
+        }
+        let worksheet = self.bound_worksheet(ObjectHandle(
+            WORKSHEET_HANDLE_MASK | (index & GRAPHIC_SHEET_MASK),
+        ))?;
+        Some((worksheet, position))
+    }
+
+    pub(super) fn header_footer_picture_member(
+        &mut self,
+        worksheet: SlideId,
+        position: usize,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Graphic properties take no arguments"));
+        }
+        let settings = &self.sheet(worksheet)?.print.header_footer;
+        let graphic = settings.pictures[position].as_ref();
+        let value = match name {
+            "filename" => Value::Text(
+                graphic
+                    .and_then(|graphic| graphic.filename.clone())
+                    .unwrap_or_default(),
+            ),
+            "width" => Value::Single(
+                graphic.map_or(0., |graphic| graphic.width as f32 / EMU_PER_POINT as f32),
+            ),
+            "height" => Value::Single(
+                graphic.map_or(0., |graphic| graphic.height as f32 / EMU_PER_POINT as f32),
+            ),
+            "lockaspectratio" => Value::Long(
+                if graphic.is_some_and(|graphic| graphic.lock_aspect_ratio) {
+                    -1
+                } else {
+                    0
+                },
+            ),
+            "application" => Value::Object(APPLICATION_OBJECT),
+            "creator" => Value::Long(XL_CREATOR_CODE),
+            "parent" => self.page_setup(worksheet),
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    pub(super) fn set_header_footer_picture_member(
+        &mut self,
+        worksheet: SlideId,
+        position: usize,
+        name: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Graphic properties take no arguments"));
+        }
+        let previous = self.sheet(worksheet)?.print.clone();
+        let mut print = previous.clone();
+        let graphic = &mut print.header_footer.pictures[position];
+        let mut commands = Vec::new();
+        let mut written = self.drawing_media_bytes;
+        match name {
+            "filename" => {
+                let Value::Text(filename) = value else {
+                    return Err(HostError::new(13, "Graphic.FileName requires a String"));
+                };
+                if filename.is_empty() {
+                    *graphic = None;
+                } else {
+                    const LIMIT: u64 = 8 * 1024 * 1024;
+                    let (_, bytes) = super::workbook_input::read_sibling(
+                        self.book_path.as_deref(),
+                        &filename,
+                        LIMIT,
+                    )?;
+                    written += bytes.len();
+                    if written > 4 * LIMIT as usize {
+                        return Err(HostError::new(28, "VBA embedded picture budget exceeded"));
+                    }
+                    let format = MediaFormat::sniff(&bytes)
+                        .unwrap_or_else(|| MediaFormat::from_path(&filename));
+                    if !matches!(
+                        format,
+                        MediaFormat::Png
+                            | MediaFormat::Jpeg
+                            | MediaFormat::Gif
+                            | MediaFormat::Bmp
+                            | MediaFormat::Tiff
+                    ) {
+                        return Err(HostError::new(
+                            481,
+                            "Unsupported header/footer image format",
+                        ));
+                    }
+                    let (width, height) =
+                        crate::shell::shape_items::validated_picture_size(format, &bytes)
+                            .filter(|&(width, height)| {
+                                u64::from(width) * u64::from(height) <= 16 * 1024 * 1024
+                            })
+                            .ok_or_else(|| HostError::new(481, "Invalid header/footer image"))?;
+                    let id = self.document.ids().new_media_id();
+                    commands.push(Command::InsertMedia(Media {
+                        id,
+                        format,
+                        data: bytes.into(),
+                    }));
+                    *graphic = Some(SheetHeaderFooterPicture {
+                        media: id,
+                        width: i64::from(width) * EMU_PER_POINT * 3 / 4,
+                        height: i64::from(height) * EMU_PER_POINT * 3 / 4,
+                        lock_aspect_ratio: false,
+                        filename: Some(filename),
+                    });
+                }
+            }
+            "width" | "height" | "lockaspectratio" => {
+                let graphic = graphic
+                    .as_mut()
+                    .ok_or_else(|| HostError::new(1004, "The header/footer picture is empty"))?;
+                if name == "lockaspectratio" {
+                    graphic.lock_aspect_ratio = address_flag(Some(&value), false)?;
+                } else {
+                    let size = margin(&value, i64::from(i32::MAX))?;
+                    let change_width = name == "width";
+                    if graphic.lock_aspect_ratio {
+                        let media =
+                            self.staged
+                                .presentation()
+                                .media(graphic.media)
+                                .ok_or_else(|| {
+                                    HostError::new(91, "The graphic's media is unavailable")
+                                })?;
+                        let (width, height) = crate::shell::shape_items::validated_picture_size(
+                            media.format,
+                            &media.data,
+                        )
+                        .filter(|&(width, height)| width != 0 && height != 0)
+                        .ok_or_else(|| {
+                            HostError::new(481, "The graphic's proportions are unavailable")
+                        })?;
+                        let (before, after) = if change_width {
+                            (width, height)
+                        } else {
+                            (height, width)
+                        };
+                        let other =
+                            (size * i64::from(after) + i64::from(before / 2)) / i64::from(before);
+                        if other > i64::from(i32::MAX) {
+                            return Err(HostError::new(
+                                1004,
+                                "The scaled graphic exceeds the print dimension limit",
+                            ));
+                        }
+                        if change_width {
+                            graphic.height = other;
+                        } else {
+                            graphic.width = other;
+                        }
+                    }
+                    if change_width {
+                        graphic.width = size;
+                    } else {
+                        graphic.height = size;
+                    }
+                }
+            }
+            _ => {
+                return Err(HostError::new(
+                    438,
+                    "Graphic property unavailable for assignment",
+                ));
+            }
+        }
+        if print == previous {
+            return Ok(());
+        }
+        commands.push(Command::Sheet(SheetCommand::SetPrint {
+            sheet: worksheet,
+            print,
+            area: None,
+        }));
+        let command = Command::Batch(commands);
+        self.staged
+            .execute(vec![command.clone()])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.push(command);
+        self.drawing_media_bytes = written;
+        Ok(())
     }
 
     fn print_page_handle(
@@ -605,6 +820,9 @@ impl WorksheetHost<'_> {
                     .address(name == "printtitlerows")
                     .unwrap_or_default(),
             ),
+            _ if let Some(position) = picture_position(name) => {
+                self.header_footer_picture_handle(worksheet, position)
+            }
             _ if let Some((footer, section)) = header_footer_section(name) => {
                 let code = if footer {
                     &print.header_footer.odd_footer
@@ -799,6 +1017,78 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_header_footer_picture_is_saved_with_its_media_and_print_dimensions() {
+        use crate::vba_host::run_workbook_macro;
+        use ibis_doc_model::Document;
+        use ibis_formats::{Kind, blank_file, open};
+        use std::io::Cursor;
+
+        let directory = tempfile::tempdir().unwrap();
+        let filename = directory.path().join("Book.xlsx");
+        let original_bytes = blank_file(Kind::Workbook).unwrap();
+        std::fs::write(&filename, &original_bytes).unwrap();
+        let original = open(original_bytes).unwrap();
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            20,
+            10,
+            image::Rgba([129, 42, 21, 255]),
+        ))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+        let graphic = bytes.into_inner();
+        std::fs::write(directory.path().join("logo.png"), &graphic).unwrap();
+        let mut document = Document::new(original.presentation);
+        document.set_file(Some(filename.to_str().unwrap().to_owned()));
+        let id = document.presentation().slides[0].id;
+        let macro_source = r#"
+Sub Probe()
+    Dim setup As PageSetup, logo As Graphic
+    Set setup = Worksheets(1).PageSetup
+    Set logo = setup.LeftHeaderPicture
+    logo.FileName = "logo.png"
+    logo.LockAspectRatio = msoTrue
+    logo.Width = 24
+    setup.LeftHeader = "&G"
+    Debug.Print TypeName(logo), logo.Width, logo.Height
+    Debug.Print logo Is setup.LeftHeaderPicture, logo.FileName
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, id, macro_source, "Probe", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["Graphic\t24\t12", "True\tlogo.png"]
+        );
+        let saved = original
+            .source
+            .save(
+                document.presentation(),
+                ibis_formats::SaveOptions::default(),
+            )
+            .unwrap();
+        let reopened = open(saved).unwrap();
+        let id = reopened.presentation.slides[0].id;
+        let sheet =
+            ibis_doc_model::sheet_calc::worksheet_by_id(&reopened.presentation, id).unwrap();
+        let picture = sheet.print.header_footer.pictures[0].as_ref().unwrap();
+        assert_eq!(picture.width, 24 * ibis_doc_model::EMU_PER_POINT);
+        assert_eq!(picture.height, 12 * ibis_doc_model::EMU_PER_POINT);
+        assert!(picture.lock_aspect_ratio);
+        assert_eq!(
+            &*reopened.presentation.media(picture.media).unwrap().data,
+            graphic.as_slice()
+        );
+        let marks = crate::header_footer::page_graphics(&sheet.print, 1., 1);
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].bounds.2, 24.);
+        assert!(document.undo());
+        let id = document.presentation().slides[0].id;
+        let sheet =
+            ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), id).unwrap();
+        assert!(sheet.print.header_footer.pictures[0].is_none());
+    }
 
     #[test]
     fn vba_page_break_writes_persist_and_manual_reset_preserves_print_settings() {

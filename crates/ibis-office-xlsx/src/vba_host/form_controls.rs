@@ -357,6 +357,46 @@ fn default_tabs(prefix: &str, first_page: Option<usize>) -> FormTabStrip {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn vba_multipage_transitions_use_the_new_page_and_never_delay_selection() {
+    let mut tabs = default_tabs("Page", Some(4));
+    let mut visibility = super::FormVisibility::default();
+    visibility.active = true;
+    let directions = [
+        (0, 1),
+        (-1, 1),
+        (-1, 0),
+        (-1, -1),
+        (0, -1),
+        (1, -1),
+        (1, 0),
+        (1, 1),
+        (0, 1),
+        (-1, 0),
+        (0, -1),
+        (1, 0),
+    ];
+    for (index, direction) in directions.into_iter().enumerate() {
+        let effect = index as u8 + 1;
+        tabs.items[1].transition_effect = effect;
+        tabs.items[1].transition_period = 250;
+        assert!(visibility.select_tab(3, &mut tabs, 1));
+        assert_eq!(tabs.selected, 1);
+        let transition = visibility.page_transitions[&3];
+        assert_eq!(transition.direction, direction);
+        assert_eq!((transition.outgoing, transition.incoming), (4, 5));
+        assert_eq!(transition.push, effect >= 9);
+        assert_eq!(transition.duration.as_millis(), 250);
+        assert!(!visibility.select_tab(3, &mut tabs, 1));
+        assert!(visibility.select_tab(3, &mut tabs, 0));
+        assert!(visibility.page_transitions.is_empty());
+    }
+    visibility.hide_requested = true;
+    assert!(visibility.select_tab(3, &mut tabs, 1));
+    assert!(visibility.page_transitions.is_empty());
+}
+
 fn control_event(
     form: &RuntimeForm,
     parent: Option<usize>,
@@ -446,6 +486,7 @@ mod tests {
             width: 240.,
             height: 200.,
             close_requested: false,
+            visibility: Default::default(),
             abrupt_end: false,
             return_integer: None,
             focus: Default::default(),
@@ -510,6 +551,7 @@ End Sub
             width: 240.,
             height: 200.,
             close_requested: false,
+            visibility: Default::default(),
             abrupt_end: false,
             return_integer: None,
             focus: Default::default(),

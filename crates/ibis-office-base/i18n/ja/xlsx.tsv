@@ -170,6 +170,7 @@ xlsx.vba-source	ソースコード
 xlsx.vba-procedure	プロシージャ
 xlsx.vba-go-to-procedure	プロシージャに移動
 xlsx.vba-go-to-definition	定義に移動 (F12)
+xlsx.vba-debug-form-waiting	VBA UserForm の操作を待っています
 xlsx.vba-debug-input-waiting	InputBox への入力を待っています。
 xlsx.vba-debug-message-waiting	MsgBox への応答を待っています。
 xlsx.vba-message-abort	中止
@@ -229,6 +230,13 @@ xlsx.vba-output	出力
 xlsx.vba-ran	実行しました。
 xlsx.vba-read-only	読み取り専用のブックではマクロを実行できません。
 xlsx.vba-draft	このウィンドウの下書きはブックに保存されません。
+xlsx.vba-addins	Excel アドイン
+xlsx.vba-addin-choose	ブック アドインを追加…
+xlsx.vba-addin-registered	開発メニューにアドインを追加しました。メニューから選んでインストールしてください。
+xlsx.vba-addin-installed	アドインをインストールしました
+xlsx.vba-addin-uninstalled	アドインをアンインストールしました
+xlsx.vba-addin-approve	アドインを許可してインストール
+xlsx.vba-addin-approve-detail	この保存済みファイルを読み込むときにマクロの実行を許可しますか？ {file}
 xlsx.vba-record-start	マクロの記録を開始
 xlsx.vba-record-relative	相対参照でマクロを記録
 xlsx.vba-record-select-origin	開始セルを選択してから相対参照で記録してください。
@@ -3193,12 +3201,20 @@ xlsx.vba-form-caption	フォームのタイトル
 xlsx.vba-form-rename-caption	フォームのタイトルを適用
 xlsx.vba-form-caption-changed	フォームのタイトルを変更しました。XLSM のコピーに保存できます。
 xlsx.vba-show-form	UserForm を表示
+xlsx.vba-unload-hidden-form	非表示の UserForm をアンロード
 xlsx.vba-references	プロジェクトの参照設定を表示
 xlsx.vba-references-empty	プロジェクトに参照設定がありません
 xlsx.vba-reference-name	参照名
 xlsx.vba-reference-libid	タイプ ライブラリ識別子 (LIBID)
 xlsx.vba-reference-select	すべての参照
 xlsx.vba-reference-add	ブックのコピーに参照を追加
+xlsx.vba-reference-check-resolution	参照の解決状況を確認
+xlsx.vba-reference-status-builtin	ibisOffice互換メンバーあり
+xlsx.vba-reference-status-registered	ローカル型ライブラリ登録あり
+xlsx.vba-reference-status-unavailable	指定バージョンの有効なローカル登録なし
+xlsx.vba-reference-status-platform	この環境ではWindows用型ライブラリを解決できません
+xlsx.vba-reference-status-invalid	型ライブラリの識別子を取得できません
+xlsx.vba-reference-status-external	外部VBAプロジェクトのバインディング未対応
 xlsx.vba-apply-event-drafts	イベントに下書きを反映
 xlsx.vba-event-drafts-applied	下書きを反映し、イベントセッションの VBA 変数を初期化しました。
 xlsx.vba-reference-remove	ブックのコピーから参照を削除
@@ -3213,6 +3229,10 @@ xlsx.vba-trace-return	復帰
 xlsx.vba-trace-error	エラー {number}
 xlsx.vba-trace-truncated	トレースの記録上限に達しました
 xlsx.vba-debug-copy	コピーでデバッグ
+xlsx.vba-debug-apply	デバッグしてブックに反映
+xlsx.vba-debug-applied	ブックに編集結果を反映しました
+xlsx.vba-debug-apply-conflict	デバッグ中にブックが変更されたため、デバッグ時の編集結果を破棄しました。
+xlsx.vba-debug-apply-disabled	デバッグ時の編集結果を反映するには、このブックのマクロを有効にしてください。
 xlsx.vba-debug-starting	デバッガーを起動中
 xlsx.vba-debug-finished	デバッグ実行が終了しました
 xlsx.vba-debug-ended	デバッグ実行が中断されました
@@ -3239,3 +3259,19 @@ xlsx.vba-project-check-passed	対応範囲のVBA構文と型検査を通過し�
 xlsx.vba-format-code	VBAコードを整形
 xlsx.vba-wrap-lines	長い行を折り返す
 xlsx.vba-unwrap-lines	行の折り返しを解除
+xlsx.vba-import-sql-schema	SQLスキーマを読み込む…
+xlsx.vba-clear-sql-schema	SQLスキーマをクリア
+xlsx.vba-sql-schema-loaded	SQL補完にテーブル{count}件を読み込みました。
+xlsx.vba-sql-schema-invalid	1 MB以下のUTF-8のSQLファイルを選んでください。
+xlsx.vba-sql-schema-empty	SQLファイルに対応するテーブル定義がありません。
+xlsx.vba-form-enable-caption-wrap	コピーでキャプションを折り返す
+xlsx.vba-form-disable-caption-wrap	コピーでキャプションの折り返しを解除
+xlsx.vba-form-focus-on-click-in-copy	コピーではクリック時にボタンにフォーカス
+xlsx.vba-form-keep-focus-in-copy	コピーではクリック時にフォーカスを維持
+xlsx.vba-debug-change-on-copy	コピーでChangeイベントをデバッグ
+xlsx.vba-debug-change-and-apply	Changeを再現してブックに反映
+xlsx.vba-debug-no-change-handler	選択したシートにChangeイベントハンドラーがありません。
+xlsx.vba-form-input-multiline	複数行を入力
+xlsx.vba-form-input-word-wrap	文字列を折り返す
+xlsx.vba-form-input-enter-key	Enter キーで改行を挿入
+xlsx.vba-form-input-tab-key	Tab キーでタブ文字を挿入

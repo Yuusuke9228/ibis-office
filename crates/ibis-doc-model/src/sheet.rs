@@ -697,6 +697,8 @@ impl WorkbookSheet {
 /// A defined name (`definedName`): a name for a range, a constant or a formula.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefinedName {
+    /// Original workbook XML record, used to retain attributes when changing a name or its scope.
+    pub source_index: Option<usize>,
     pub name: String,
     /// The sheet (index in [`Workbook::sheets`]) it belongs to, if it is local.
     pub sheet: Option<usize>,
@@ -1716,6 +1718,8 @@ impl Default for SparklineGroup {
 pub struct SheetTable {
     /// The name formulas use (`displayName`).
     pub name: String,
+    /// Distinct object-model name (`name`) when it differs from the display name.
+    pub object_name: Option<String>,
     pub range: CellRange,
     pub header_rows: u32,
     pub totals_rows: u32,
@@ -1730,6 +1734,12 @@ pub struct SheetTable {
     pub totals: Vec<TableTotal>,
 }
 
+impl SheetTable {
+    pub fn object_name(&self) -> &str {
+        self.object_name.as_deref().unwrap_or(&self.name)
+    }
+}
+
 /// A column's cell of a table's 集計行: its function (`sum`, `average`,
 /// `count`, `countNums`, `max`, `min`, `stdDev`, `var`, `custom`) or its
 /// label.
@@ -1737,6 +1747,8 @@ pub struct SheetTable {
 pub struct TableTotal {
     pub function: Option<String>,
     pub label: Option<String>,
+    /// The table column's custom totals formula, including while the row is hidden.
+    pub formula: Option<String>,
 }
 
 /// A table's style (`tableStyleInfo`): the style's name and which of its
@@ -1974,6 +1986,7 @@ pub enum CfKind {
     /// Colours at two or three points.
     ColorScale(Vec<(CfValue, crate::drawing::Rgb)>),
     DataBar {
+        show_value: bool,
         min: CfValue,
         max: CfValue,
         color: crate::drawing::Rgb,
@@ -2024,7 +2037,7 @@ impl CfIcon {
 
     /// Whether this icon slot represents "no icon".
     pub fn is_no_icon(&self) -> bool {
-        self.id < 0 || self.set == "NoIcon"
+        self.id < 0 || matches!(self.set.as_str(), "NoIcon" | "NoIcons")
     }
 }
 
@@ -2054,6 +2067,7 @@ impl CfKind {
     /// Create a standard data bar rule with default settings.
     pub fn data_bar(min: CfValue, max: CfValue, color: crate::drawing::Rgb, gradient: bool) -> Self {
         Self::DataBar {
+            show_value: true,
             min,
             max,
             color,
@@ -2109,6 +2123,17 @@ pub struct CfStyle {
     pub number_format: Option<String>,
 }
 
+/// Embedded image for an Excel header or footer position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetHeaderFooterPicture {
+    pub media: crate::model::MediaId,
+    pub width: Emu,
+    pub height: Emu,
+    pub lock_aspect_ratio: bool,
+    /// File name used to insert the picture during this editing session.
+    pub filename: Option<String>,
+}
+
 /// Header and footer settings for printing a sheet (`<headerFooter>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetHeaderFooter {
@@ -2126,6 +2151,9 @@ pub struct SheetHeaderFooter {
     pub even_footer: Option<String>,
     pub first_header: Option<String>,
     pub first_footer: Option<String>,
+    /// Left, centre and right positions of the default header, then the footer.
+    pub pictures: [Option<SheetHeaderFooterPicture>; 6],
+
 }
 
 impl SheetHeaderFooter {
@@ -2156,6 +2184,7 @@ impl Default for SheetHeaderFooter {
             even_footer: None,
             first_header: None,
             first_footer: None,
+            pictures: Default::default(),
         }
     }
 }

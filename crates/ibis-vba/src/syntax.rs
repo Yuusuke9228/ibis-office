@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::source::input_function_name;
 use crate::value::literal;
@@ -20,6 +21,7 @@ pub(crate) enum Type {
     Variant,
     Object,
     Class(String),
+    Record(Arc<RecordType>),
     Byte,
     Integer,
     Long,
@@ -32,6 +34,27 @@ pub(crate) enum Type {
     String,
     FixedString(usize),
     Array(Box<Type>, Vec<(i32, i32)>),
+}
+
+#[derive(Debug)]
+pub(crate) struct RecordType {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<(String, Type)>,
+    depth: usize,
+}
+
+impl PartialEq for RecordType {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for RecordType {}
+
+impl RecordType {
+    pub(crate) fn field(&self, name: &str) -> Option<(usize, &Type)> {
+        self.fields.iter().enumerate().find_map(|(index, (field, kind))| (field == name).then_some((index, kind)))
+    }
 }
 
 impl Type {
@@ -102,22 +125,29 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
     match (library, name) {
         (None | Some("stdole"), "stdpicture" | "ipicturedisp" | "picture") => Some("picture"),
         (None | Some("vba"), "collection") => Some(name),
+        (None | Some("vba"), "errobject") => Some("errobject"),
         (None | Some("office"), "documentproperties" | "documentproperty") => Some(name),
+        (None | Some("office"), "fillformat" | "lineformat" | "colorformat") => Some(name),
         (Some("excel"), "page") => Some("excel.page"),
         (Some("excel"), "tab") => Some("excel.tab"),
         (Some("msforms"), "tab") => Some("msforms.tab"),
         (Some("msforms"), "page") => Some("msforms.page"),
         (
             None | Some("excel"),
-            "range" | "application" | "worksheet" | "workbook" | "worksheets" | "areas" | "names"
-            | "name" | "font" | "interior" | "border" | "borders" | "validation" | "comment"
-            | "comments" | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter"
+            "range" | "application" | "worksheet" | "workbook" | "workbooks" | "addins" | "addin" | "worksheets" | "sheets" | "window" | "windows" | "areas" | "names"
+            | "name" | "font" | "interior" | "border" | "borders" | "displayformat" | "formatconditions" | "formatcondition" | "top10" | "uniquevalues" | "aboveaverage"
+            | "colorscale" | "colorscalecriteria" | "colorscalecriterion" | "formatcolor" | "databar" | "conditionvalue"
+            | "iconsetcondition" | "iconcriteria" | "iconcriterion" | "iconsets" | "iconset" | "icon"
+            | "validation" | "comment"
+            | "comments" | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter" | "graphic"
             | "commentthreaded" | "commentsthreaded" | "author"
-            | "chartobjects" | "chartobject" | "chart" | "charttitle" | "legend" | "series"
+            | "chartobjects" | "chartobject" | "chart" | "charttitle" | "legend" | "series" | "points" | "point" | "chartformat" | "datalabels" | "datalabel"
             | "seriescollection" | "axes" | "axis" | "axistitle" | "gridlines" | "ticklabels"
             | "chartarea" | "plotarea" | "autofilter" | "filters" | "filter" | "hyperlink"
             | "hyperlinks" | "listobject" | "listobjects" | "listcolumns" | "listcolumn"
-            | "listrows" | "listrow" | "protection" | "alloweditranges" | "alloweditrange",
+            | "listrows" | "listrow" | "pivottable" | "pivottables" | "pivotfield" | "pivotfields"
+            | "pivotcache" | "pivotcaches" | "shape" | "shapes" | "shaperange" | "textframe" | "characters"
+            | "protection" | "alloweditranges" | "alloweditrange",
         ) => Some(name),
         (
             None | Some("msforms"),
@@ -139,8 +169,10 @@ fn library_enum(name: &str) -> bool {
         (
             None | Some("excel"),
             "xlcalculation"
+                | "xltotalscalculation"
                 | "xlenableselection"
                 | "xlreferencestyle"
+                | "xlreferencetype"
                 | "xldirection"
                 | "xldeleteshiftdirection"
                 | "xlinsertshiftdirection"
@@ -149,6 +181,17 @@ fn library_enum(name: &str) -> bool {
                 | "xlsortorientation"
                 | "xlyesnoguess"
                 | "xllistobjectsourcetype"
+                | "xlpivotfieldorientation"
+                | "xlpivottablesourcetype"
+                | "xlpivottableversionlist"
+                | "xlconsolidationfunction"
+                | "xlformatconditiontype"
+                | "xldatabaraxisposition"
+                | "xldatabarfilltype"
+                | "xliconset"
+                | "xlicon"
+                | "xlreadingorder"
+                | "xlconditionvaluetypes"
                 | "xlsortdataoption"
                 | "xlsearchdirection"
                 | "xlsearchorder"
@@ -202,6 +245,9 @@ fn library_enum(name: &str) -> bool {
                 | "fmbutton"
                 | "fmshiftstate"
         ) | (
+            None | Some("office"),
+            "msoautoshapetype" | "msoshapetype" | "msoflipcmd" | "msozordercmd" | "msotextorientation" | "msofilltype" | "msolinedashstyle"
+        ) | (
             None | Some("vba"),
             "formshowconstants"
                 | "vbappwinstyle"
@@ -230,6 +276,7 @@ pub(crate) struct Declaration {
     pub public: bool,
     pub constant: Option<Value>,
     pub auto_new: bool,
+    pub with_events: bool,
 }
 
 #[derive(Debug)]
@@ -240,8 +287,15 @@ pub(crate) struct Parameter {
 }
 
 #[derive(Debug)]
+pub(crate) struct ExternalProcedure {
+    pub library: String,
+    pub entry: String,
+}
+
+#[derive(Debug)]
 pub(crate) struct Procedure {
     pub name: String,
+    pub external: Option<ExternalProcedure>,
     pub returns: Option<Type>,
     pub return_range: SourceRange,
     pub private: bool,
@@ -261,6 +315,17 @@ impl Procedure {
                 .as_ref()
                 .is_none_or(|kind| self.returns.as_ref() == Some(kind))
     }
+
+    pub(crate) fn matches_event_signature(&self, parameters: &[Parameter]) -> bool {
+        self.external.is_none() && self.returns.is_none() && self.property.is_none() && self.param_array.is_none()
+            && self.parameters.len() == parameters.len()
+            && self.parameters.iter().zip(parameters).all(|(handler, event)| {
+                handler.by_value == event.by_value
+                    && handler.declaration.kind == event.declaration.kind
+                    && handler.default.is_none()
+            })
+    }
+
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -285,6 +350,19 @@ pub(crate) enum PrintItem {
     Semicolon,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum InputMode {
+    Sequential,
+    Output,
+    Append,
+    Binary,
+    BinaryOutput,
+    BinaryReadWrite,
+    Random,
+    RandomOutput,
+    RandomReadWrite,
+}
+
 #[derive(Debug)]
 pub(crate) enum Instruction {
     Declare {
@@ -307,9 +385,21 @@ pub(crate) enum Instruction {
     Evaluate(Expression),
     Print(Vec<PrintItem>),
     Assert(Expression),
+    RaiseEvent(String, Vec<Expression>),
     OpenInput {
         path: Expression,
         number: Expression,
+        mode: InputMode,
+        record_length: Option<Expression>,
+    },
+    WriteOutput { number: Expression, values: Vec<Expression> },
+    PrintOutput { number: Expression, items: Vec<PrintItem> },
+    OutputWidth { number: Expression, width: Expression },
+    PutOutput { number: Expression, position: Option<Expression>, source: Expression },
+    GetInput {
+        number: Expression,
+        position: Option<Expression>,
+        target: Expression,
     },
     CloseFiles(Vec<Expression>),
     SeekFile {
@@ -478,9 +568,16 @@ pub struct Module {
     pub(crate) code: Rc<ModuleCode>,
     pub(crate) project_code_page: Option<u16>,
     pub(crate) designer_types: Rc<BTreeSet<String>>,
+    pub(crate) user_form: bool,
 }
 
 impl Module {
+    /// Mark this project component as a UserForm class with a default instance.
+    pub fn as_user_form(mut self) -> Self {
+        self.user_form = true;
+        self
+    }
+
     /// Check project-qualified object tests against the linked declarations visible to the editor.
     pub fn validate_project_operands<'a>(
         &self,
@@ -490,7 +587,9 @@ impl Module {
         self.code.check_linked_type_of(
             |name| classes(name).map(|m| m.code.as_ref()),
             |name| standards(name).map(|m| m.code.as_ref()),
-        )
+        )?;
+        self.code.check_linked_interfaces(|name| classes(name).map(|m| m.code.as_ref()), false)?;
+        self.code.check_linked_events(|name| classes(name).map(|m| m.code.as_ref()))
     }
 
     /// Set the encoding used by the project to store and bind identifiers.
@@ -510,14 +609,19 @@ impl Module {
 pub(crate) struct ModuleCode {
     pub(crate) name: Option<String>,
     pub(crate) predeclared_id: bool,
+    pub(crate) private_module: bool,
     pub(crate) explicit: bool,
     pub(crate) compare_text: bool,
     pub(crate) array_base: i32,
     pub(crate) default_types: DefaultTypes,
     pub(crate) enums: BTreeMap<String, BTreeMap<String, Value>>,
     pub(crate) public_enums: BTreeSet<String>,
+    records: BTreeMap<String, Arc<RecordType>>,
+    public_records: BTreeSet<String>,
     pub(crate) declarations: Vec<Declaration>,
     pub(crate) procedures: Vec<Procedure>,
+    pub(crate) events: BTreeMap<String, Vec<Parameter>>,
+    pub(crate) implements: BTreeMap<String, SourceRange>,
     external_type_of_operands: Vec<(TypeOfReceiver, TypeOfOperand)>,
 }
 
@@ -549,6 +653,89 @@ impl ModuleCode {
         Ok(())
     }
 
+    pub(crate) fn check_linked_events<'a>(
+        &self, resolve_class: impl Fn(&str) -> Option<&'a Self>,
+    ) -> Result<(), SourceError> {
+        for field in self.declarations.iter().filter(|field| field.with_events) {
+            let Type::Class(class) = &field.kind else { continue };
+            let Some(source) = resolve_class(class) else { continue };
+            if source.events.is_empty() {
+                return Err(SourceError {
+                    range: field.range,
+                    message: format!("The class {class} does not expose events"),
+                });
+            }
+            for (name, parameters) in &source.events {
+                let linked = format!("{}_{name}", field.name);
+                if let Some(handler) = self.procedures.iter().find(|procedure| procedure.name == linked)
+                    && !handler.matches_event_signature(parameters)
+                {
+                    return Err(SourceError {
+                        range: handler.return_range,
+                        message: format!("Event handler signature does not match: {linked}"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_linked_interfaces<'a>(
+        &self,
+        resolve_class: impl Fn(&str) -> Option<&'a Self>,
+        complete: bool,
+    ) -> Result<(), SourceError> {
+        for (name, &range) in &self.implements {
+            let Some(contract) = resolve_class(name) else {
+                if complete {
+                    return Err(SourceError { range, message: format!("Unsupported or unknown VBA interface {name}") });
+                }
+                continue;
+            };
+            if std::ptr::eq(contract, self) {
+                return Err(SourceError { range, message: format!("A class cannot implement itself: {name}") });
+            }
+            let find = |member: &str, property| {
+                let implementation = format!("{}_{member}", name.rsplit('.').next().unwrap_or(name));
+                self.procedures.iter().find(|procedure| procedure.name == implementation && procedure.property == property)
+            };
+            for prototype in contract.procedures.iter().filter(|procedure| !procedure.private) {
+                if !find(&prototype.name, prototype.property).is_some_and(|implementation| {
+                    implementation.returns == prototype.returns
+                        && interface_parameters_match(&implementation.parameters, &prototype.parameters)
+                        && implementation.param_array.as_ref().map(|p| &p.kind)
+                            == prototype.param_array.as_ref().map(|p| &p.kind)
+                }) {
+                    return Err(SourceError {
+                        range,
+                        message: format!("Missing or incompatible implementation of {name}.{}", prototype.name),
+                    });
+                }
+            }
+            for field in contract.declarations.iter().filter(|field| field.public && field.constant.is_none()) {
+                let getter = find(&field.name, Some(PropertyKind::Get));
+                let setter = find(&field.name, Some(if matches!(field.kind, Type::Object | Type::Class(_)) {
+                    PropertyKind::Set
+                } else {
+                    PropertyKind::Let
+                }));
+                let getter_matches = getter.is_some_and(|procedure| {
+                    procedure.returns.as_ref() == Some(&field.kind)
+                        && procedure.parameters.is_empty() && procedure.param_array.is_none()
+                });
+                let setter_matches = setter.is_some_and(|procedure| {
+                    procedure.param_array.is_none()
+                        && matches!(procedure.parameters.as_slice(), [parameter]
+                            if parameter.declaration.kind == field.kind && parameter.default.is_none())
+                });
+                if !getter_matches || !setter_matches {
+                    return Err(SourceError { range, message: format!("Missing or incompatible implementation of {name}.{}", field.name) });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn default_member(&self) -> Option<&str> {
         self.procedures
             .iter()
@@ -562,6 +749,14 @@ impl ModuleCode {
             procedure.name == name && !procedure.private && procedure.returns.is_some()
         })
     }
+}
+
+fn interface_parameters_match(implementation: &[Parameter], prototype: &[Parameter]) -> bool {
+    implementation.len() == prototype.len() && implementation.iter().zip(prototype).all(|(actual, expected)| {
+        actual.by_value == expected.by_value
+            && actual.declaration.kind == expected.declaration.kind
+            && actual.default.is_some() == expected.default.is_some()
+    })
 }
 
 #[derive(Default, Debug)]
@@ -758,12 +953,15 @@ struct Parser<'a> {
     enums: BTreeMap<String, BTreeMap<String, Value>>,
     public_enums: BTreeSet<String>,
     enum_types: BTreeSet<String>,
+    record_types: BTreeMap<String, Arc<RecordType>>,
+    public_records: BTreeSet<String>,
     local_constants: Option<BTreeMap<String, ConstantValue>>,
     with_depth: u8,
     operands: ProcedureOperands,
     loops: Vec<ParserLoop>,
     procedure_end: &'static str,
     static_procedure: bool,
+    any_parameter_type: bool,
 }
 
 /// Return the number of tokens in a leading VBA label, excluding its optional colon.
@@ -801,12 +999,15 @@ impl<'a> Parser<'a> {
             enums: BTreeMap::new(),
             public_enums: BTreeSet::new(),
             enum_types: BTreeSet::new(),
+            record_types: BTreeMap::new(),
+            public_records: BTreeSet::new(),
             local_constants: None,
             with_depth: 0,
             operands: ProcedureOperands::default(),
             loops: Vec::new(),
             procedure_end: "Sub",
             static_procedure: false,
+            any_parameter_type: false,
         }
     }
 
@@ -935,19 +1136,23 @@ impl<'a> Parser<'a> {
 
     fn module(mut self, declarations_only: bool) -> Result<Module, SourceError> {
         let mut compare_seen = false;
-        let mut private_module_seen = false;
         let mut procedure_operands = Vec::new();
         let mut module = ModuleCode {
             name: None,
             predeclared_id: false,
+            private_module: false,
             explicit: false,
             compare_text: false,
             array_base: 0,
             default_types: DefaultTypes::default(),
             enums: BTreeMap::new(),
             public_enums: BTreeSet::new(),
+            records: BTreeMap::new(),
+            public_records: BTreeSet::new(),
             declarations: Vec::new(),
             procedures: Vec::new(),
+            events: BTreeMap::new(),
+            implements: BTreeMap::new(),
             external_type_of_operands: Vec::new(),
         };
         self.skip_separators();
@@ -984,15 +1189,15 @@ impl<'a> Parser<'a> {
                 self.offset += 1;
                 self.end_statement()?;
             } else if self.eat_word("Option") {
-                if !module.procedures.is_empty() || !module.declarations.is_empty() {
+                if !module.procedures.is_empty() || !module.declarations.is_empty() || !module.events.is_empty() {
                     return Err(self.error("VBA Options must precede declarations"));
                 }
                 if self.eat_word("Private") {
                     self.word("Module")?;
-                    if private_module_seen {
+                    if module.private_module {
                         return Err(self.error("Duplicate Option Private Module"));
                     }
-                    private_module_seen = true;
+                    module.private_module = true;
                 } else if self.eat_word("Compare") {
                     if compare_seen {
                         return Err(self.error("Duplicate Option Compare"));
@@ -1037,16 +1242,20 @@ impl<'a> Parser<'a> {
                 let public = global || self.eat_word("Public");
                 let private = !public && self.eat_word("Private");
                 let static_procedure = self.eat_word("Static");
-                if self.word_is("Sub") || self.word_is("Function") || self.word_is("Property") {
-                    if declarations_only {
+                let declare = self.eat_word("Declare");
+                if declare || self.word_is("Sub") || self.word_is("Function") || self.word_is("Property") {
+                    if declarations_only && !declare {
                         break;
                     }
                     if global {
                         return Err(self.error("Global cannot precede a procedure"));
                     }
+                    if declare && (static_procedure || module.procedures.iter().any(|prior| prior.external.is_none())) {
+                        return Err(self.error("Declare statements must precede procedure bodies"));
+                    }
                     self.static_procedure = static_procedure;
                     let range = self.token().range;
-                    let procedure = self.procedure(private, &module.declarations)?;
+                    let procedure = self.procedure(private, &module.declarations, declare)?;
                     self.static_procedure = false;
                     if module.procedures.iter().any(|prior| {
                         prior.name == procedure.name
@@ -1086,23 +1295,59 @@ impl<'a> Parser<'a> {
                         self.error("Static must precede Sub, Function or Property at module level")
                     );
                 } else if self.eat_word("Enum") {
-                    if !module.procedures.is_empty() {
+                    if module.procedures.iter().any(|procedure| procedure.external.is_none()) {
                         return Err(self.error("Module declarations must precede procedures"));
                     }
                     self.enumeration(!private)?;
+                } else if self.eat_word("Type") {
+                    if module.procedures.iter().any(|procedure| procedure.external.is_none()) {
+                        return Err(self.error("Module declarations must precede procedures"));
+                    }
+                    self.record_declaration(!private)?;
+                } else if self.eat_word("Implements") {
+                    if public || private || module.procedures.iter().any(|procedure| procedure.external.is_none()) {
+                        return Err(self.error("Implements must precede the class procedures"));
+                    }
+                    let range = self.token().range;
+                    let Type::Class(interface) = self.type_spec()? else {
+                        return Err(SourceError { range, message: "Implements requires a named interface".into() });
+                    };
+                    if module.implements.insert(interface.clone(), range).is_some() {
+                        return Err(SourceError { range, message: format!("Duplicate Implements {interface}") });
+                    }
+                    self.end_statement()?;
+                } else if self.eat_word("Event") {
+                    if private || global || module.procedures.iter().any(|procedure| procedure.external.is_none()) {
+                        return Err(self.error("Event declarations must be public and precede procedures"));
+                    }
+                    let name = self.event_name()?;
+                    if module.events.contains_key(&name) {
+                        return Err(self.error(format!("Duplicate VBA event {name}")));
+                    }
+                    let parameters = self.event_parameters()?;
+                    self.end_statement()?;
+                    module.events.insert(name, parameters);
                 } else if self.eat_word("Const") {
-                    if !module.procedures.is_empty() {
+                    if module.procedures.iter().any(|procedure| procedure.external.is_none()) {
                         return Err(self.error("Module declarations must precede procedures"));
                     }
                     module.declarations.extend(self.constants(public)?);
                     self.end_statement()?;
                 } else if self.eat_word("Dim") || public || private {
-                    if !module.procedures.is_empty() {
+                    if module.procedures.iter().any(|procedure| procedure.external.is_none()) {
                         return Err(self.error("Module declarations must precede procedures"));
                     }
+                    let with_events = self.eat_word("WithEvents");
                     let mut declarations = self.declarations()?;
                     for declaration in &mut declarations {
+                        if with_events && (global || declaration.auto_new || !matches!(declaration.kind, Type::Class(_))) {
+                            return Err(SourceError {
+                                range: declaration.range,
+                                message: "WithEvents requires an explicitly typed object variable without As New".into(),
+                            });
+                        }
                         declaration.public = public;
+                        declaration.with_events = with_events;
                     }
                     module.declarations.extend(declarations);
                     self.end_statement()?;
@@ -1128,7 +1373,19 @@ impl<'a> Parser<'a> {
                 });
             }
         }
+        if let Some(declaration) = module.declarations.iter().find(|declaration| {
+            module.procedures.iter().any(|procedure| procedure.external.is_some()
+                && procedure.name == declaration.name)
+        }) {
+            return Err(SourceError {
+                range: declaration.range,
+                message: format!("Ambiguous name detected: {}", declaration.name),
+            });
+        }
         let mut external_operands = Vec::new();
+        for procedure in &module.procedures {
+            validate_event_calls(&procedure.body, &module.events)?;
+        }
         for (procedure, operands) in module.procedures.iter().zip(procedure_operands) {
             validate_procedure_bindings(
                 procedure,
@@ -1148,10 +1405,13 @@ impl<'a> Parser<'a> {
         module.compare_text = self.compare_text;
         module.enums = self.enums;
         module.public_enums = self.public_enums;
+        module.records = self.record_types;
+        module.public_records = self.public_records;
         Ok(Module {
             code: Rc::new(module),
             project_code_page: None,
             designer_types: Rc::default(),
+            user_form: false,
         })
     }
 
@@ -1226,7 +1486,14 @@ impl<'a> Parser<'a> {
         &mut self,
         private: bool,
         module_declarations: &[Declaration],
+        declare: bool,
     ) -> Result<Procedure, SourceError> {
+        if declare && !self.eat_word("PtrSafe") && cfg!(target_pointer_width = "64") {
+            return Err(self.error("Declare requires PtrSafe on a 64-bit VBA host"));
+        }
+        if declare && !self.word_is("Sub") && !self.word_is("Function") {
+            return Err(self.error("Declare requires Sub or Function"));
+        }
         let property = if self.eat_word("Property") {
             Some(if self.eat_word("Get") {
                 PropertyKind::Get
@@ -1248,7 +1515,21 @@ impl<'a> Parser<'a> {
             "Sub"
         };
         let name_range = self.token().range;
+        let original_name = if let TokenKind::Word(name) = self.token().kind { Some(name) } else { None };
         let (name, suffix_type) = self.declared_name()?;
+        let external = if declare {
+            self.word("Lib")?;
+            let library = self.external_name()?;
+            let entry = if self.eat_word("Alias") {
+                self.external_name()?
+            } else {
+                let original_name = original_name.unwrap_or(&name);
+                Type::identifier_suffix(original_name).0.to_owned()
+            };
+            Some(ExternalProcedure { library, entry })
+        } else {
+            None
+        };
         if module_declarations
             .iter()
             .any(|declaration| declaration.name == name)
@@ -1301,8 +1582,10 @@ impl<'a> Parser<'a> {
                 let by_value = self.eat_word("ByVal");
                 let has_mechanism = by_value || self.eat_word("ByRef");
                 let optional = optional_first || has_mechanism && self.eat_word("Optional");
-                let (declaration, inferred_type) =
-                    self.declaration_with_type_source(false, true)?;
+                self.any_parameter_type = declare;
+                let declaration = self.declaration_with_type_source(false, true);
+                self.any_parameter_type = false;
+                let (declaration, inferred_type) = declaration?;
                 if matches!(declaration.kind, Type::FixedString(_)) {
                     return Err(self.error("Fixed-length strings cannot be formal parameters"));
                 }
@@ -1419,6 +1702,13 @@ impl<'a> Parser<'a> {
         if returns.is_some() {
             return_range.end = self.tokens[self.offset - 1].range.end.max(return_range.end);
         }
+        if declare {
+            self.end_statement()?;
+            return Ok(Procedure {
+                name, external, returns, return_range, private, default_member: false,
+                property, parameters, param_array, body: Vec::new(), numbered_lines: Vec::new(),
+            });
+        }
         let static_range = self.token().range;
         if self.eat_word("Static") {
             if self.static_procedure {
@@ -1484,6 +1774,7 @@ impl<'a> Parser<'a> {
         self.end_statement()?;
         Ok(Procedure {
             name,
+            external,
             returns,
             return_range,
             private,
@@ -1494,6 +1785,56 @@ impl<'a> Parser<'a> {
             body,
             numbered_lines,
         })
+    }
+
+    fn external_name(&mut self) -> Result<String, SourceError> {
+        let TokenKind::Text(name) = &self.token().kind else {
+            return Err(self.error("Expected a quoted library or entry point name"));
+        };
+        let name = name.clone();
+        self.offset += 1;
+        Ok(name)
+    }
+
+    fn event_name(&mut self) -> Result<String, SourceError> {
+        let range = self.token().range;
+        let (name, suffix) = self.declared_name()?;
+        if name.contains('_') || suffix.is_some() {
+            return Err(SourceError { range, message: "Invalid VBA event name".into() });
+        }
+        Ok(name)
+    }
+
+    fn event_parameters(&mut self) -> Result<Vec<Parameter>, SourceError> {
+        let mut parameters: Vec<Parameter> = Vec::new();
+        if !self.eat_punctuation('(') || self.eat_punctuation(')') {
+            return Ok(parameters);
+        }
+        loop {
+            let by_value = self.eat_word("ByVal");
+            if !by_value {
+                self.eat_word("ByRef");
+            }
+            if self.word_is("Optional") || self.word_is("ParamArray") {
+                return Err(self.error("An Event requires positional parameters"));
+            }
+            let declaration = self.declaration(false, true)?;
+            match &declaration.kind {
+                Type::Array(_, bounds) if by_value || !bounds.is_empty() => {
+                    return Err(self.error("Event array parameters must be unbounded and passed ByRef"));
+                }
+                Type::FixedString(_) => return Err(self.error("An Event cannot declare fixed-length string parameters")),
+                _ => {}
+            }
+            if parameters.iter().any(|prior| prior.declaration.name == declaration.name) {
+                return Err(self.error(format!("Duplicate event parameter {}", declaration.name)));
+            }
+            parameters.push(Parameter { declaration, by_value, default: None });
+            if self.eat_punctuation(')') {
+                return Ok(parameters);
+            }
+            self.punctuation(',')?;
+        }
     }
 
     fn declaration(
@@ -1573,6 +1914,7 @@ impl<'a> Parser<'a> {
                 public: false,
                 constant: None,
                 auto_new,
+                with_events: false,
             },
             inferred_type,
         ))
@@ -1643,7 +1985,7 @@ impl<'a> Parser<'a> {
             };
             if matches!(
                 declared_type,
-                Some(Type::Class(_) | Type::Object | Type::FixedString(_) | Type::Array(..))
+                Some(Type::Class(_) | Type::Object | Type::Record(_) | Type::FixedString(_) | Type::Array(..))
             ) {
                 return Err(self.error("A VBA constant requires a scalar type"));
             }
@@ -1683,6 +2025,7 @@ impl<'a> Parser<'a> {
                 public,
                 constant: Some(value),
                 auto_new: false,
+                with_events: false,
             });
             if !self.eat_punctuation(',') {
                 return Ok(declarations);
@@ -1817,11 +2160,83 @@ impl<'a> Parser<'a> {
         self.type_spec()
     }
 
+    fn record_declaration(&mut self, public: bool) -> Result<(), SourceError> {
+        let TokenKind::Word(display_name) = self.token().kind else {
+            return Err(self.error("Expected the name of a user-defined type"));
+        };
+        let name = self.name()?;
+        if self.record_types.contains_key(&name) || self.enum_types.contains(&name) {
+            return Err(self.error(format!("Duplicate VBA type {name}")));
+        }
+        self.end_statement()?;
+        let mut fields = Vec::new();
+        let mut names = BTreeSet::new();
+        let mut depth = 1;
+        loop {
+            self.skip_separators();
+            if self.eat_word("End") {
+                self.word("Type")?;
+                self.end_statement()?;
+                break;
+            }
+            if fields.len() == 1024 {
+                return Err(self.error("VBA user-defined type field limit exceeded"));
+            }
+            let field = self.name()?;
+            let bounds = if self.eat_punctuation('(') {
+                Some(if self.eat_punctuation(')') { Vec::new() } else {
+                    let bounds = self.array_bounds()?;
+                    let base = self.array_base.unwrap_or(0);
+                    bounds.into_iter().map(|(first, last)| {
+                        let first = first.as_ref().map(|expression| self.record_array_bound(expression)).transpose()?.unwrap_or(base);
+                        let last = self.record_array_bound(&last)?;
+                        if first > last { return Err(self.error("Reversed user-defined type array bounds")); }
+                        Ok((first, last))
+                    }).collect::<Result<Vec<_>, SourceError>>()?
+                })
+            } else { None };
+            self.word("As")?;
+            let kind = self.type_spec()?;
+            if matches!(&kind, Type::Class(class) if host_type(class).is_none()) {
+                return Err(self.error("This record field type must be declared before use"));
+            }
+            if let Type::Record(record) = &kind {
+                depth = depth.max(record.depth + 1);
+                if depth > 32 {
+                    return Err(self.error("VBA user-defined type nesting limit exceeded"));
+                }
+            }
+            let kind = if let Some(bounds) = bounds { Type::Array(Box::new(kind), bounds) } else { kind };
+            if !names.insert(field.clone()) {
+                return Err(self.error(format!("Duplicate user-defined type field {field}")));
+            }
+            fields.push((field, kind));
+            self.end_statement()?;
+        }
+        if fields.is_empty() { return Err(self.error("A VBA user-defined type must have at least one field")); }
+        let record = self.project_constants.own_record(&name).filter(|record| record.fields == fields)
+            .unwrap_or_else(|| Arc::new(RecordType { name: display_name.to_owned(), fields, depth }));
+        if public { self.public_records.insert(name.clone()); }
+        self.record_types.insert(name, record);
+        Ok(())
+    }
+
+    fn record_array_bound(&self, expression: &Expression) -> Result<i32, SourceError> {
+        self.constant_value(expression, true).and_then(|value| value.into_long().map_err(|(_, message)| message))
+            .map_err(|message| self.error(message))
+    }
+
     fn type_spec(&mut self) -> Result<Type, SourceError> {
+        if self.any_parameter_type && self.eat_word("Any") {
+            return Ok(Type::Variant);
+        }
         let mut name = self.name()?;
         if self.eat_punctuation('.') {
             name.push('.');
             name.push_str(&self.name()?);
+            if let Some(record) = self.project_constants.lookup_record(&name).map_err(|message| self.error(message))? {
+                return Ok(Type::Record(record));
+            }
             let host_type = host_type(&name);
             if library_enum(&name)
                 || host_type.is_none() && self.project_constants.is_library_enum(&name)
@@ -1860,6 +2275,7 @@ impl<'a> Parser<'a> {
             }
             "string" => Ok(Type::String),
             "object" => Ok(Type::Object),
+            name if let Some(record) = self.record_types.get(name) => Ok(Type::Record(Arc::clone(record))),
             name if self.enum_types.contains(name) || self.enums.contains_key(name) => {
                 Ok(Type::Long)
             }
@@ -1868,7 +2284,8 @@ impl<'a> Parser<'a> {
             {
                 Ok(Type::Long)
             }
-            name => Ok(Type::Class(name.to_string())),
+            name => Ok(self.project_constants.lookup_record(name).map_err(|message| self.error(message))?
+                .map_or_else(|| Type::Class(name.to_string()), Type::Record)),
         }
     }
 
@@ -2058,6 +2475,14 @@ impl<'a> Parser<'a> {
                 targets.push(self.array_target()?);
             }
             Instruction::Erase(targets)
+        } else if self.eat_word("RaiseEvent") {
+            let name = self.event_name()?;
+            let arguments = if self.eat_punctuation('(') {
+                self.arguments(')', 0, false)?
+            } else {
+                Vec::new()
+            };
+            Instruction::RaiseEvent(name, arguments)
         } else if self.eat_word("Randomize") {
             let seed = if self.separator() || self.word_is("Else") {
                 None
@@ -2079,19 +2504,102 @@ impl<'a> Parser<'a> {
             }
         } else if self.eat_word("Open") {
             let path = self.expression(0, 0)?;
-            self.word("For")?;
-            self.word("Input")?;
-            if self.eat_word("Access") && (!self.eat_word("Read") || self.word_is("Write")) {
-                return Err(self.error("Open For Input only supports Access Read"));
+            let specified = self.eat_word("For");
+            let mut mode = if !specified {
+                InputMode::Random
+            } else if self.eat_word("Input") {
+                InputMode::Sequential
+            } else if self.eat_word("Output") {
+                InputMode::Output
+            } else if self.eat_word("Append") {
+                InputMode::Append
+            } else if self.eat_word("Binary") {
+                InputMode::Binary
+            } else {
+                self.word("Random")?;
+                InputMode::Random
+            };
+            if self.eat_word("Access") {
+                let read = self.eat_word("Read");
+                let write = self.eat_word("Write");
+                mode = match (mode, read, write) {
+                    (InputMode::Output | InputMode::Append, false, true) => mode,
+                    (InputMode::Append, true, true) => mode,
+                    (InputMode::Binary, false, true) => InputMode::BinaryOutput,
+                    (InputMode::Random, false, true) => InputMode::RandomOutput,
+                    (InputMode::Binary, true, true) => InputMode::BinaryReadWrite,
+                    (InputMode::Random, true, true) => InputMode::RandomReadWrite,
+                    (InputMode::Binary | InputMode::Random | InputMode::Sequential, true, false) => mode,
+                    (InputMode::Sequential, _, _) => {
+                        return Err(self.error("Open For Input only supports Access Read"));
+                    }
+                    _ => return Err(self.error("Unsupported access for this file mode")),
+                };
             }
             self.eat_word("Shared");
             if self.word_is("Lock") {
-                return Err(self.error("Open For Input lock modes are not supported"));
+                return Err(self.error(if matches!(mode, InputMode::Sequential) {
+                    "Open For Input lock modes are not supported"
+                } else {
+                    "VBA file lock modes are not supported"
+                }));
             }
             self.word("As")?;
             self.eat_punctuation('#');
             let number = self.expression(0, 0)?;
-            Instruction::OpenInput { path, number }
+            let record_length = if self.eat_word("Len") {
+                if !self.eat_operator("=") {
+                    return Err(self.error("Expected = after the record length keyword"));
+                }
+                Some(self.expression(0, 0)?)
+            } else {
+                None
+            };
+            Instruction::OpenInput { path, number, mode, record_length }
+        } else if self.word_is("Print") && self.tokens.get(self.offset + 1).is_some_and(|token| matches!(token.kind, TokenKind::Punctuation('#'))) {
+            self.offset += 2;
+            let number = self.expression(0, 0)?;
+            self.punctuation(',')?;
+            Instruction::PrintOutput { number, items: self.output_arguments()? }
+        } else if self.word_is("Width") && self.tokens.get(self.offset + 1).is_some_and(|token| matches!(token.kind, TokenKind::Punctuation('#'))) {
+            self.offset += 2;
+            let number = self.expression(0, 0)?;
+            self.punctuation(',')?;
+            Instruction::OutputWidth { number, width: self.expression(0, 0)? }
+        } else if self.word_is("Write") && self.tokens.get(self.offset + 1).is_some_and(|token| matches!(token.kind, TokenKind::Punctuation('#'))) {
+            self.offset += 2;
+            let number = self.expression(0, 0)?;
+            let mut values = Vec::new();
+            if self.eat_punctuation(',') && !self.separator() && !self.word_is("Else") {
+                loop {
+                    values.push(self.expression(0, 0)?);
+                    if !self.eat_punctuation(',') {
+                        break;
+                    }
+                }
+            }
+            Instruction::WriteOutput { number, values }
+        } else if self.word_is("Get") || self.word_is("Put") {
+            let put = self.eat_word("Put");
+            if !put {
+                self.word("Get")?;
+            }
+            self.eat_punctuation('#');
+            let number = self.expression(0, 0)?;
+            self.punctuation(',')?;
+            let position = if self.eat_punctuation(',') {
+                None
+            } else {
+                let position = self.expression(0, 0)?;
+                self.punctuation(',')?;
+                Some(position)
+            };
+            if put {
+                Instruction::PutOutput { number, position, source: self.expression(0, 0)? }
+            } else {
+                let target = self.input_variable()?;
+                Instruction::GetInput { number, position, target }
+            }
         } else if self.word_is("Reset")
             && self.tokens.get(self.offset + 1).is_some_and(|token| {
                 matches!(
@@ -3133,6 +3641,28 @@ fn matching_property_signatures(first: &Procedure, second: &Procedure) -> bool {
 }
 
 /// Nested blocks with runtime support for label entry.
+fn validate_event_calls(
+    statements: &[Statement],
+    events: &BTreeMap<String, Vec<Parameter>>,
+) -> Result<(), SourceError> {
+    for statement in statements {
+        if let Instruction::RaiseEvent(name, arguments) = &statement.kind {
+            let error = |message| SourceError { range: statement.range, message };
+            let parameters = events.get(name)
+                .ok_or_else(|| error(format!("Event is not declared: {name}")))?;
+            if parameters.len() != arguments.len() || arguments.iter().any(|argument| {
+                matches!(argument, Expression::NamedArgument(..) | Expression::Omitted)
+            }) {
+                return Err(error(format!("Wrong positional arguments for event {name}")));
+            }
+        }
+        for body in branch_bodies(&statement.kind) {
+            validate_event_calls(body, events)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &[Statement]> {
     let (arms, cases, otherwise) = match instruction {
         Instruction::Branch { arms, otherwise } => (arms.as_slice(), &[][..], Some(otherwise)),

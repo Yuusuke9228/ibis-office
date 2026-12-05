@@ -3,7 +3,6 @@
 //! The built-in VBA engine's worksheet host.
 
 use ibis_calc::formula::parser::{MAX_COLUMN, MAX_ROW, column_index, parse_cell};
-use ibis_doc_model::sheet_calc::sheet_of_slide;
 use ibis_doc_model::sheet_command::Axis;
 use ibis_doc_model::{
     CalcMode, CellAlign, CellEdit, CellError, CellInput, CellRange, CellStyle, CellValue, Command,
@@ -52,6 +51,12 @@ mod range_goal_seek;
 mod range_text_columns;
 #[path = "vba_host/range_format.rs"]
 mod range_format;
+mod format_conditions;
+#[path = "vba_host/pivot_tables.rs"]
+mod pivot_tables;
+#[path = "vba_host/shapes.rs"]
+mod shapes;
+use format_conditions::ConditionObject;
 use range_format::{
     RangeFormat, RangeStyleProperty, XL_COLOR_INDEX_NONE, XL_THEME_COLORS, XL_UNDERLINES,
 };
@@ -65,7 +70,7 @@ pub(crate) mod axis_visibility;
 #[path = "vba_host/find_format.rs"]
 mod find_format;
 #[path = "vba_host/list_objects.rs"]
-mod list_objects;
+pub(crate) mod list_objects;
 #[path = "vba_host/outline.rs"]
 mod outline;
 #[path = "vba_host/page_setup.rs"]
@@ -75,7 +80,7 @@ mod protection;
 #[path = "vba_host/range_autofill.rs"]
 mod range_autofill;
 #[path = "vba_host/range_clipboard.rs"]
-mod range_clipboard;
+pub(crate) mod range_clipboard;
 #[path = "vba_host/range_delete.rs"]
 pub(crate) mod range_delete;
 #[path = "vba_host/range_dependencies.rs"]
@@ -103,12 +108,26 @@ pub(crate) use validation::validation_source;
 #[cfg(not(target_family = "wasm"))]
 #[path = "vba_host/workbook_input.rs"]
 mod workbook_input;
+#[cfg(not(target_family = "wasm"))]
+#[path = "vba_host/fixed_format.rs"]
+mod fixed_format;
+#[cfg(not(target_family = "wasm"))]
+mod program_settings;
+#[cfg(windows)]
+mod recordset;
+#[path = "vba_host/worksheet_function_catalog.rs"]
+pub(crate) mod worksheet_function_catalog;
 #[path = "vba_host/worksheet_functions.rs"]
 mod worksheet_functions;
 
 pub(crate) fn worksheet_function_vartype(name: &str) -> Option<i16> {
     worksheet_functions::signature(name)?.1
 }
+
+mod convert_formula;
+#[cfg(windows)]
+mod native_declare;
+pub(crate) mod addins;
 
 #[path = "vba_host/worksheet_tab.rs"]
 mod worksheet_tab;
@@ -120,6 +139,12 @@ const WORKSHEET_HANDLE_MASK: u64 = 1 << 63;
 const APPLICATION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX);
 const WORKBOOK_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 2);
 const WORKSHEETS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 3);
+const WINDOW_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 12);
+const WINDOWS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 13);
+const WORKBOOKS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 14);
+const SHEETS_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 15);
+#[path = "vba_host/window.rs"]
+mod workbook_window;
 const WORKBOOK_NAMES: ObjectHandle = ObjectHandle(u64::MAX - 4);
 const WORKSHEET_FUNCTION_OBJECT: ObjectHandle = ObjectHandle(u64::MAX - 5);
 const RETURN_INTEGER_BASE: u64 = 1 << 51;
@@ -226,15 +251,43 @@ pub(crate) enum ControlKind {
 pub(crate) struct CommandKeys {
     pub default: bool,
     pub cancel: bool,
+    pub keep_focus_on_click: bool,
 }
 
 impl ControlKind {
+    fn class_name(self) -> &'static str {
+        match self {
+                    ControlKind::Label => "Label",
+                    ControlKind::Image => "Image",
+                    ControlKind::Frame => "Frame",
+                    ControlKind::Button(_) => "CommandButton",
+                    ControlKind::TextBox => "TextBox",
+                    ControlKind::RefEdit => "RefEdit",
+                    ControlKind::ListBox => "ListBox",
+                    ControlKind::ComboBox { .. } => "ComboBox",
+                    ControlKind::CheckBox => "CheckBox",
+                    ControlKind::OptionButton => "OptionButton",
+                    ControlKind::ToggleButton => "ToggleButton",
+                    ControlKind::TabStrip => "TabStrip",
+                    ControlKind::MultiPage => "MultiPage",
+                    ControlKind::Page => "Page",
+                    ControlKind::Numeric(settings) if settings.large_change.is_some() => {
+                        "ScrollBar"
+                    }
+                    ControlKind::Numeric(_) => "SpinButton",
+                        }
+    }
+
     pub(crate) fn has_text_settings(self) -> bool {
         self.has_text_value() || matches!(self, Self::ComboBox { .. })
     }
 
     pub(crate) fn has_text_value(self) -> bool {
         matches!(self, Self::TextBox | Self::RefEdit)
+    }
+
+    pub(crate) fn accepts_control_source(self) -> bool {
+        matches!(self, Self::TextBox | Self::CheckBox | Self::ToggleButton)
     }
 
     pub(crate) fn can_take_focus(self) -> bool {
@@ -311,18 +364,26 @@ impl NumericControl {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct TextEditing {
+    pub caption_wrap: Option<bool>,
+    pub multiline: bool,
+    pub enter_key_behavior: bool,
+    pub tab_key_behavior: bool,
     pub locked: bool,
     pub match_required: bool,
     pub max_length: i32,
     pub source: Option<ControlSource>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ControlSource {
     pub address: String,
     pub cell: Option<(SlideId, u32, u32)>,
 }
+
+#[path = "vba_host/program_forms.rs"]
+mod program_forms;
 
 #[path = "vba_host/form_binding.rs"]
 pub(crate) mod form_binding;
@@ -336,6 +397,21 @@ impl ControlSource {
             Some(CellValue::Bool(value)) => if *value { "True" } else { "False" }.into(),
             Some(CellValue::Error(error)) => error.to_string(),
         }
+    }
+
+    fn bound_value(control: &RuntimeControl, sheet: &Sheet, row: u32, column: u32) -> String {
+        if control.kind == ControlKind::TextBox {
+            return Self::text_from(sheet, row, column);
+        }
+        let checked = match sheet.cell(row, column).map(|cell| &cell.value) {
+            None | Some(CellValue::Empty) => (!control.triple_state).then_some(false),
+            Some(CellValue::Bool(value)) => Some(*value),
+            Some(CellValue::Number(value)) => Some(*value != 0.),
+            Some(CellValue::Text(value)) if value.eq_ignore_ascii_case("true") || value == "1" => Some(true),
+            Some(CellValue::Text(value)) if value.eq_ignore_ascii_case("false") || value == "0" => Some(false),
+            _ => None,
+        };
+        RuntimeControl::selected_text(checked).into()
     }
 }
 
@@ -363,6 +439,7 @@ pub(crate) enum FormControlState {
     Detached,
 }
 
+#[derive(Clone)]
 pub(crate) struct RuntimeControl {
     pub state: FormControlState,
     pub parent: Option<usize>,
@@ -388,6 +465,7 @@ pub(crate) struct RuntimeControl {
     pub enabled: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct FormPicture {
     pub(crate) empty_handle: Option<ObjectHandle>,
     pub metrics: Option<PictureMetrics>,
@@ -531,6 +609,7 @@ pub(crate) struct FormTab {
     pub visible: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct RuntimeForm {
     pub tag: String,
     pub name: String,
@@ -539,18 +618,111 @@ pub(crate) struct RuntimeForm {
     pub height: f64,
     pub controls: Vec<RuntimeControl>,
     pub close_requested: bool,
+    pub(crate) visibility: FormVisibility,
     pub abrupt_end: bool,
     pub return_integer: Option<(ObjectHandle, i16)>,
     pub(crate) focus: FormControlFocus,
 }
 
-#[derive(Default)]
+impl fmt::Debug for RuntimeForm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("RuntimeForm").field("name", &self.name)
+            .field("controls", &self.controls.len()).finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FormVisibility {
+    pub(crate) active: bool,
+    pub(crate) hide_requested: bool,
+    pub(crate) pointer_procedures: BTreeSet<String>,
+    pub(crate) page_transitions: BTreeMap<usize, FormPageTransition>,
+    transition_generation: u64,
+    modal_drag: Option<(usize, i32)>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FormPageTransition {
+    pub(crate) outgoing: usize,
+    pub(crate) incoming: usize,
+    pub(crate) direction: (i8, i8),
+    pub(crate) push: bool,
+    pub(crate) duration: std::time::Duration,
+    pub(crate) started: std::time::Instant,
+    pub(crate) generation: u64,
+}
+
+impl FormVisibility {
+    fn visible(&self) -> bool {
+        self.active && !self.hide_requested
+    }
+
+    pub(crate) fn select_tab(&mut self, control: usize, tabs: &mut FormTabStrip, next: i32) -> bool {
+        if tabs.selected == next { return false; }
+        let previous = std::mem::replace(&mut tabs.selected, next);
+        self.page_transitions.remove(&control);
+        if !self.visible() { return true; }
+        let Some(outgoing) = tabs.items.get(previous as usize).and_then(|tab| tab.page) else { return true; };
+        let Some((tab, incoming)) = tabs.items.get(next as usize).filter(|tab| tab.visible).and_then(|tab| Some((tab, tab.page?))) else { return true; };
+        if tab.transition_period == 0 { return true; }
+        let direction = match tab.transition_effect {
+            1 | 9 => (0, 1),
+            2 => (-1, 1),
+            3 | 10 => (-1, 0),
+            4 => (-1, -1),
+            5 | 11 => (0, -1),
+            6 => (1, -1),
+            7 | 12 => (1, 0),
+            8 => (1, 1),
+            _ => return true,
+        };
+        self.transition_generation = self.transition_generation.wrapping_add(1);
+        self.page_transitions.insert(control, FormPageTransition {
+            outgoing,
+            incoming,
+            direction,
+            push: tab.transition_effect >= 9,
+            started: std::time::Instant::now(),
+            duration: std::time::Duration::from_millis(u64::from(tab.transition_period)),
+            generation: self.transition_generation,
+        });
+        true
+    }
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct FormControlFocus {
     active: Option<usize>,
     requested: Option<usize>,
 }
 
 impl RuntimeForm {
+    pub(crate) fn bind_workbook(
+        &mut self, workbook: &ibis_doc_model::Presentation, worksheet: SlideId,
+    ) -> Result<(), String> {
+        for control in &mut self.controls {
+            if let Some(source) = &mut control.editing.source {
+                source.cell = Some(
+                    form_binding::resolve_cell(workbook, worksheet, &source.address).map_err(
+                        |error| format!("UserForm {}.ControlSource: {error}", control.name),
+                    )?,
+                );
+            }
+            if let Some(list) = &mut control.list {
+                if !list.row_source().is_empty() {
+                    let source = list.row_source().to_owned();
+                    form_binding::populate_rows(workbook, worksheet, &source, list).map_err(
+                        |error| format!("UserForm {}.RowSource: {}", control.name, error.message),
+                    )?;
+                }
+                list.restore_bound_value(&control.value)
+                    .map_err(|error| format!("UserForm {}.Value: {error}", control.name))?;
+            }
+        }
+        self.refresh_control_sources(workbook);
+        Ok(())
+    }
+
     pub(crate) fn take_requested_focus(&mut self) -> Option<usize> {
         self.focus
             .requested
@@ -594,9 +766,9 @@ impl RuntimeForm {
                 .source
                 .as_ref()
                 .and_then(|source| source.cell)
-                && let Some(sheet) = presentation.slide(worksheet).and_then(sheet_of_slide)
+                && let Some(sheet) = ibis_doc_model::sheet_calc::worksheet_by_id(presentation, worksheet)
             {
-                control.value = ControlSource::text_from(sheet, row, column);
+                control.value = ControlSource::bound_value(control, sheet, row, column);
             }
         }
     }
@@ -781,13 +953,24 @@ impl RuntimeControl {
         }
     }
 
+    pub(crate) fn toggle_click_value(&self) -> Option<bool> {
+        match (self.selected(), self.triple_state) {
+            (Some(false), _) | (None, false) => Some(true),
+            (Some(true), true) => None,
+            (Some(true), false) | (None, true) => Some(false),
+        }
+    }
+
     pub fn select(&mut self, selected: Option<bool>) {
-        self.value = match selected {
+        self.value = Self::selected_text(selected).into();
+    }
+
+    fn selected_text(selected: Option<bool>) -> &'static str {
+        match selected {
             Some(true) => "1",
             Some(false) => "0",
             None => "Null",
         }
-        .into();
     }
 }
 
@@ -804,6 +987,18 @@ pub(crate) struct WorkbookMacro {
 }
 
 impl WorkbookMacro {
+    pub(crate) fn allow_modeless_forms(&self, allow: bool) {
+        self.ranges.borrow_mut().allow_modeless_forms = allow;
+    }
+
+    pub(crate) fn modeless_forms(&self) -> Vec<(u64, RuntimeForm)> {
+        self.ranges.borrow_mut().program_forms.snapshots()
+    }
+
+    pub(crate) fn set_form_designs(&self, designs: program_forms::Designs) {
+        self.ranges.borrow_mut().program_forms.designs = Some(Arc::new(designs));
+    }
+
     pub(crate) fn set_reference_constants(&mut self, constants: ReferenceConstants) {
         self.reference_constants = constants;
     }
@@ -915,6 +1110,11 @@ impl WorkbookMacro {
         self.project_trace
             .as_ref()
             .or_else(|| self.session.execution_trace())
+    }
+
+    pub(crate) fn may_handle_application_events(&self) -> bool {
+        self.session.may_handle_connection_point("Application")
+            || self.project.values().any(|session| session.may_handle_connection_point("Application"))
     }
 
     pub(crate) fn has_procedure(&self, name: &str) -> bool {
@@ -1031,6 +1231,7 @@ impl WorkbookMacro {
         let active_worksheet = selection.as_ref().map_or(worksheet, |s| s.worksheet);
         let previous_selections = ranges.previous_selections.borrow().clone();
         let mut host = WorksheetHost {
+            caller: None,
             staged: Document::new(document.presentation().clone()),
             reference_constants: self.reference_constants.clone(),
             book_name: document.file_name().unwrap_or("Book1").into(),
@@ -1039,12 +1240,14 @@ impl WorkbookMacro {
             active_worksheet,
             commands: Vec::new(),
             pending_charts: Vec::new(),
+            drawing_media_bytes: 0,
             note_changes: BTreeMap::new(),
             edit_range_changes: Default::default(),
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
             previous_selections,
+            scheduled_macros: ranges.scheduled_macros.clone(),
             clipboard: ranges.clipboard.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
@@ -1052,14 +1255,17 @@ impl WorkbookMacro {
             text_bytes: 0,
             range_combination_checks: 0,
             geometry_work: 0,
+            pivot_source_cells: 0,
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled,
             display_alerts: true,
             me: None,
-            form,
+            form: form.map(program_forms::Access::Borrowed),
             debugger,
             dialogs,
             pending_events: Vec::new(),
+            application_cancel: None,
+            application_events: self.may_handle_application_events(),
             removed_control_events: Vec::new(),
             change_routes: BTreeMap::new(),
             calculate_routes: BTreeMap::new(),
@@ -1108,6 +1314,58 @@ impl WorkbookMacro {
     }
 }
 
+fn append_event_line(history: &mut std::collections::VecDeque<String>, line: &str) {
+    if history.len() == 128 {
+        history.pop_front();
+    }
+    let end = line.floor_char_boundary(line.len().min(4096));
+    history.push_back(line[..end].to_owned());
+}
+
+fn scheduler_clock() -> i64 {
+    struct Clock;
+    impl Host for Clock {}
+    let (day, seconds) = Clock.local_clock();
+    i64::from(day) * 86_400 + seconds as i64
+}
+
+pub(crate) fn application_workbook_event(procedure: &str) -> Option<&'static str> {
+    match procedure {
+        "Workbook_BeforeClose" => Some("WorkbookBeforeClose"),
+        "Workbook_BeforeSave" => Some("WorkbookBeforeSave"),
+        "Workbook_AfterSave" => Some("WorkbookAfterSave"),
+        "Workbook_Activate" => Some("WorkbookActivate"),
+        "Workbook_Deactivate" => Some("WorkbookDeactivate"),
+        "Workbook_AddinInstall" => Some("WorkbookAddinInstall"),
+        "Workbook_AddinUninstall" => Some("WorkbookAddinUninstall"),
+        _ => None,
+    }
+}
+
+fn application_sheet_event(workbook: &str) -> Option<&'static str> {
+    Some(match workbook {
+        "Workbook_Open" => "WorkbookOpen",
+        "Workbook_NewSheet" => "WorkbookNewSheet",
+        "Workbook_SheetChange" => "SheetChange",
+        "Workbook_SheetCalculate" => "SheetCalculate",
+        "Workbook_SheetSelectionChange" => "SheetSelectionChange",
+        "Workbook_SheetActivate" => "SheetActivate",
+        "Workbook_SheetDeactivate" => "SheetDeactivate",
+        "Workbook_SheetBeforeRightClick" => "SheetBeforeRightClick",
+        "Workbook_SheetBeforeDoubleClick" => "SheetBeforeDoubleClick",
+        "Workbook_SheetBeforeDelete" => "SheetBeforeDelete",
+        _ => return None,
+    })
+}
+
+fn schedule_seconds(value: &Value, now: i64) -> Result<i64, HostError> {
+    let Some(serial) = value.worksheet_number().filter(|days| (0.0..2_958_466.).contains(days)) else {
+        return Err(HostError::new(13, "OnTime requires a date or time"));
+    };
+    let seconds = (serial * 86_400.).round_ties_even() as i64;
+    Ok(if serial < 1. { now.div_euclid(86_400) * 86_400 + seconds } else { seconds })
+}
+
 const WORKBOOK_EVENT_ROUTE: u64 = 0;
 const MANUAL_MACRO_ROUTE: u64 = u64::MAX;
 const SWITCH_WORKSHEET: &str = "\0switch_worksheet";
@@ -1115,11 +1373,37 @@ const GOTO_SELECTION: &str = "\0goto_selection";
 const DELETE_WORKSHEET: &str = "\0delete_worksheet";
 pub(crate) const BEFORE_DELETE: (&str, &str) =
     ("Worksheet_BeforeDelete", "Workbook_SheetBeforeDelete");
+const APPLICATION_BEFORE_DELETE: &str = "Application_SheetBeforeDelete";
+
+fn is_before_delete(procedure: &str) -> bool {
+    matches!(procedure, APPLICATION_BEFORE_DELETE)
+        || procedure == BEFORE_DELETE.0
+        || procedure == BEFORE_DELETE.1
+}
+
+fn boolean_control_value(value: Value) -> Result<Option<bool>, HostError> {
+    Ok(match value {
+        Value::Boolean(selected) => Some(selected),
+        Value::Byte(value) => Some(value != 0),
+        Value::Integer(value) => Some(value != 0),
+        Value::Long(value) => Some(value != 0),
+        Value::LongLong(value) => Some(value != 0),
+        Value::Single(value) => Some(value != 0.),
+        Value::Double(value) => Some(value != 0.),
+        Value::Empty => Some(false),
+        Value::Null => None,
+        _ => return Err(HostError::new(13, "Invalid Boolean control value")),
+    })
+}
 
 pub(crate) enum WorkbookExecution<'a> {
     ConfirmedSheetDelete,
-    AutoOpen {
+    UnloadProject { manual_runner: Option<&'a mut WorkbookMacro> },
+    StandardEntry {
         module: String,
+        procedure: String,
+        arguments: Vec<Value>,
+        caller: Option<addins::CallerContext<'a>>,
     },
     Event {
         procedures: (&'a str, &'a str),
@@ -1142,12 +1426,22 @@ pub(crate) enum WorkbookExecution<'a> {
         form: Option<&'a mut RuntimeForm>,
         arguments: &'a mut [Value],
     },
-    BoundText {
+    ProjectFormAction {
+        runner: &'a mut WorkbookMacro,
+        instance: u64,
+        action: crate::vba_inspector::live_form::ModalFormAction,
+    },
+    BoundControl {
         runner: &'a mut WorkbookMacro,
         form: &'a mut RuntimeForm,
         index: usize,
-        text: String,
+        input: BoundFormInput,
     },
+}
+
+pub(crate) enum BoundFormInput {
+    Text(String),
+    Toggle(Option<bool>),
 }
 
 #[derive(Clone, Default)]
@@ -1179,6 +1473,14 @@ impl WorkbookEventRuntime {
 
     pub(crate) fn selection(&self) -> Option<WorkbookSelection> {
         self.ranges.borrow().selection.clone()
+    }
+
+    pub(crate) fn capture_debug_edits(&self) {
+        self.ranges.borrow_mut().debug_edits = Some(Vec::new());
+    }
+
+    pub(crate) fn take_debug_edits(&self) -> Vec<Command> {
+        self.ranges.borrow_mut().debug_edits.take().unwrap_or_default()
     }
 
     pub(crate) fn set_workbook_source(&self, source: Option<Arc<ibis_formats::Source>>) {
@@ -1214,6 +1516,10 @@ impl WorkbookEventRuntime {
         })
     }
 
+    pub(crate) fn mark_isolated_addin(&self) {
+        self.ranges.borrow_mut().isolated_addin = true;
+    }
+
     pub(crate) fn set_code_names(
         &self,
         workbook: Option<String>,
@@ -1227,12 +1533,34 @@ impl WorkbookEventRuntime {
             .collect();
     }
 
+    pub(crate) fn may_handle_application_events(&self) -> bool {
+        self.standards.as_ref().is_some_and(|standards| {
+            standards.borrow().sessions.values().any(|session| session.may_handle_connection_point("Application"))
+        })
+    }
+
+    pub(crate) fn set_form_designs(&self, designs: program_forms::Designs) {
+        self.ranges.borrow_mut().program_forms.designs = Some(Arc::new(designs));
+    }
+
     pub(crate) fn share_objects_from(&mut self, other: &Self) {
-        self.ranges = Rc::clone(&other.ranges);
+        if !Rc::ptr_eq(&self.ranges, &other.ranges) {
+            let designs = self.ranges.borrow().program_forms.designs.clone();
+            self.ranges = Rc::clone(&other.ranges);
+            if designs.is_some() {
+                self.ranges.borrow_mut().program_forms.designs = designs;
+            }
+        }
     }
 
     pub(crate) fn bind(&self, runner: &mut WorkbookMacro) {
-        runner.ranges = Rc::clone(&self.ranges);
+        if !Rc::ptr_eq(&runner.ranges, &self.ranges) {
+            let designs = runner.ranges.borrow().program_forms.designs.clone();
+            if designs.is_some() {
+                self.ranges.borrow_mut().program_forms.designs = designs;
+            }
+            runner.ranges = Rc::clone(&self.ranges);
+        }
     }
 
     pub(crate) fn set_selection(&self, selection: Option<WorkbookSelection>) {
@@ -1245,6 +1573,67 @@ impl WorkbookEventRuntime {
 
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
         self.ranges.borrow_mut().previous_selections = history;
+    }
+
+    pub(crate) fn enable_scheduler(&self) {
+        self.ranges.borrow_mut().scheduler_active = true;
+    }
+
+    pub(crate) fn disable_scheduler(&self) {
+        let mut ranges = self.ranges.borrow_mut();
+        ranges.scheduler_active = false;
+        ranges.scheduled_macros.clear();
+    }
+
+    pub(crate) fn next_scheduled_macro(&self) -> Result<Option<(String, String)>, WorkbookMacroError> {
+        self.next_scheduled_macro_at(scheduler_clock())
+    }
+
+    pub(crate) fn next_scheduled_macro_at(&self, now: i64) -> Result<Option<(String, String)>, WorkbookMacroError> {
+        let mut ranges = self.ranges.borrow_mut();
+        let scheduled = &mut ranges.scheduled_macros;
+        scheduled.retain(|_, latest| latest.is_none_or(|latest| latest >= now));
+        let Some((key, _)) = scheduled.first_key_value().filter(|(key, _)| key.0 <= now) else {
+            return Ok(None);
+        };
+        let key = key.clone();
+        scheduled.remove(&key);
+        let (_, name) = key;
+        let (module, procedure) = name.rsplit_once('.').map_or((None, name.as_str()), |(m, p)| (Some(m), p));
+        let mut found = None;
+        if let Some(standards) = &self.standards {
+            for (name, session) in &standards.borrow().sessions {
+                if module.is_none_or(|module| name.eq_ignore_ascii_case(module))
+                    && session.has_public_parameterless_sub(procedure)
+                {
+                    if found.is_some() {
+                        return Err(WorkbookMacroError::Runtime(RuntimeError::new(1004, None, "Ambiguous OnTime procedure")));
+                    }
+                    found = Some((name.to_owned(), procedure.to_owned()));
+                }
+            }
+        }
+        found.map(Some).ok_or_else(|| WorkbookMacroError::Runtime(RuntimeError::new(1004, None, "The OnTime procedure could not run")))
+    }
+
+    pub(crate) fn public_standard_module(
+        &self, procedure: &str, requested: Option<&str>, parameterless: bool,
+    ) -> Result<Option<String>, WorkbookMacroError> {
+        let Some(project) = &self.standards else { return Ok(None); };
+        let state = project.borrow();
+        let mut modules = state.sessions.iter().filter(|(name, session)| {
+            requested.is_none_or(|requested| name.eq_ignore_ascii_case(requested)) && if parameterless {
+                session.has_public_parameterless_sub(procedure)
+            } else {
+                session.has_public_callable(procedure)
+            }
+        });
+        let first = modules.next().map(|(name, _)| name.clone());
+        if modules.next().is_some() {
+            return Err(WorkbookMacroError::Runtime(RuntimeError::new(1004, None,
+                format!("Ambiguous VBA macro: {procedure}"))));
+        }
+        Ok(first)
     }
 
     pub(crate) fn auto_open_module(&self) -> Result<Option<String>, WorkbookMacroError> {
@@ -1267,6 +1656,13 @@ impl WorkbookEventRuntime {
         Ok(first)
     }
 
+    pub(crate) fn keep_event_output(&self, lines: &[String]) {
+        let mut ranges = self.ranges.borrow_mut();
+        for line in lines {
+            append_event_line(&mut ranges.event_output, line);
+        }
+    }
+
     pub(crate) fn event_output(&self) -> String {
         self.ranges.borrow().event_output.iter().cloned().collect::<Vec<_>>().join("\n")
     }
@@ -1280,17 +1676,44 @@ impl WorkbookEventRuntime {
         workbook: Option<&mut WorkbookMacro>,
         enabled: &mut bool,
     ) -> Result<Evaluation, WorkbookMacroError> {
+        self.dispatch_inner(document, worksheet, execution, sheets, workbook, enabled, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_inner(
+        &mut self,
+        document: &mut Document,
+        worksheet: SlideId,
+        mut execution: WorkbookExecution<'_>,
+        sheets: &mut BTreeMap<SlideId, WorkbookMacro>,
+        workbook: Option<&mut WorkbookMacro>,
+        enabled: &mut bool,
+        debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
+        dialogs: Option<&mut (dyn DebugDialogs + 'static)>,
+    ) -> Result<Evaluation, WorkbookMacroError> {
         let record_output = matches!(&execution, WorkbookExecution::Event { .. }
             | WorkbookExecution::CancellableEvent { .. } | WorkbookExecution::WorkbookCallback { .. }
-            | WorkbookExecution::ConfirmedSheetDelete);
+            | WorkbookExecution::ConfirmedSheetDelete | WorkbookExecution::UnloadProject { .. });
+        let application_events = self.may_handle_application_events()
+            || sheets.values().any(WorkbookMacro::may_handle_application_events)
+            || workbook.as_ref().is_some_and(|runner| runner.may_handle_application_events())
+            || match &execution {
+                WorkbookExecution::Procedure { runner, .. }
+                | WorkbookExecution::BoundControl { runner, .. }
+                | WorkbookExecution::ProjectFormAction { runner, .. } =>
+                    runner.may_handle_application_events(),
+                _ => false,
+            };
         let events = match &execution {
             WorkbookExecution::Event { procedures, .. }
             | WorkbookExecution::CancellableEvent { procedures, .. } => *procedures,
             WorkbookExecution::WorkbookCallback { procedure, .. } => ("", *procedure),
             WorkbookExecution::ConfirmedSheetDelete
-            | WorkbookExecution::AutoOpen { .. }
+            | WorkbookExecution::UnloadProject { .. }
+            | WorkbookExecution::StandardEntry { .. }
             | WorkbookExecution::Procedure { .. }
-            | WorkbookExecution::BoundText { .. } => ("", ""),
+            | WorkbookExecution::ProjectFormAction { .. }
+            | WorkbookExecution::BoundControl { .. } => ("", ""),
         };
         let mut routes = BTreeMap::new();
         let mut change_routes = BTreeMap::new();
@@ -1353,10 +1776,19 @@ impl WorkbookEventRuntime {
         let previous_selections = ranges.previous_selections.borrow().clone();
         let reference_constants = match &execution {
             WorkbookExecution::Procedure { runner, .. }
-            | WorkbookExecution::BoundText { runner, .. } => runner.reference_constants.clone(),
+            | WorkbookExecution::BoundControl { runner, .. } => runner.reference_constants.clone(),
             _ => self.reference_constants.clone(),
         };
+        let mut caller = match &mut execution {
+            WorkbookExecution::StandardEntry { caller, .. } => caller.take(),
+            _ => None,
+        };
         let mut host = WorksheetHost {
+            caller: caller.as_mut().map(|context| {
+                ranges.addin_callers.bind(&context.lifetime, &mut *context.host)
+            }).transpose().map_err(|error| WorkbookMacroError::Runtime(
+                RuntimeError::new(i32::from(error.number), None, error.message)
+            ))?,
             staged: Document::new(document.presentation().clone()),
             reference_constants,
             book_name: document.file_name().unwrap_or("Book1").into(),
@@ -1365,12 +1797,14 @@ impl WorkbookEventRuntime {
             active_worksheet,
             commands: Vec::new(),
             pending_charts: Vec::new(),
+            drawing_media_bytes: 0,
             note_changes: BTreeMap::new(),
             edit_range_changes: Default::default(),
             selection,
             sheet_selections: ranges.sheet_selections.clone(),
             last_goto: ranges.last_goto,
             previous_selections,
+            scheduled_macros: ranges.scheduled_macros.clone(),
             clipboard: ranges.clipboard.clone(),
             selection_permissions: ranges.selection_permissions.clone(),
             ranges: &mut ranges,
@@ -1378,14 +1812,17 @@ impl WorkbookEventRuntime {
             text_bytes: 0,
             range_combination_checks: 0,
             geometry_work: 0,
+            pivot_source_cells: 0,
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled: enabled,
             display_alerts: true,
             me: None,
             form: None,
-            debugger: None,
-            dialogs: None,
+            debugger,
+            dialogs,
             pending_events: Vec::new(),
+            application_cancel: None,
+            application_events,
             removed_control_events: Vec::new(),
             change_routes,
             calculate_routes,
@@ -1425,24 +1862,31 @@ impl WorkbookEventRuntime {
                     ))
                 })?;
         }
-        if let WorkbookExecution::WorkbookCallback {
-            procedure,
-            arguments,
-            ..
-        } = &execution
-            && workbook_entry
+        if let WorkbookExecution::WorkbookCallback { procedure, arguments, .. } = &execution
             && *host.events_enabled
         {
-            host.pending_events.push(HostEvent {
-                route: Some(WORKBOOK_EVENT_ROUTE),
-                context: Some(active_worksheet.0),
-                procedure: (*procedure).into(),
-                arguments: arguments.clone(),
-            });
+            if workbook_entry {
+                host.pending_events.push(HostEvent {
+                    route: Some(WORKBOOK_EVENT_ROUTE),
+                    context: Some(active_worksheet.0),
+                    procedure: (*procedure).into(),
+                    arguments: arguments.clone(),
+                });
+            }
+            if application_events && let Some(name) = application_workbook_event(procedure) {
+                let arguments = std::iter::once(Value::Object(WORKBOOK_OBJECT))
+                    .chain(arguments.iter().cloned()).collect();
+                host.pending_events.push(HostEvent {
+                    route: None,
+                    context: Some(active_worksheet.0),
+                    procedure: format!("Application_{name}"),
+                    arguments,
+                });
+            }
         }
         let amend_event = matches!(execution, WorkbookExecution::Event { amend: true, .. });
         let (evaluation, amend) = match execution {
-            WorkbookExecution::AutoOpen { module } => {
+            WorkbookExecution::StandardEntry { module, procedure, mut arguments, .. } => {
                 let project = standards.as_deref_mut().ok_or_else(|| {
                     WorkbookMacroError::Runtime(RuntimeError::new(35, None, "Missing VBA project"))
                 })?;
@@ -1450,27 +1894,49 @@ impl WorkbookEventRuntime {
                     WorkbookMacroError::Runtime(RuntimeError::new(
                         35,
                         None,
-                        "Missing Auto_Open module",
+                        "Missing scheduled VBA module",
                     ))
                 })?;
                 routes.insert(MANUAL_MACRO_ROUTE, &mut session);
                 let result = Session::dispatch_routed_with_project(
                     routes,
-                    Some((MANUAL_MACRO_ROUTE, "Auto_Open", &mut [])),
+                    Some((MANUAL_MACRO_ROUTE, procedure.as_str(), &mut arguments)),
                     &mut project.sessions,
                     &mut host,
                 );
                 project.sessions.insert(module, session);
                 (result, false)
             }
-            WorkbookExecution::BoundText {
+            WorkbookExecution::ProjectFormAction { runner, instance, action } => {
+                host.apply_program_form_action(instance, action).map_err(|error| {
+                    WorkbookMacroError::Runtime(RuntimeError::new(i32::from(error.number), None, error.message))
+                })?;
+                let saved = standards.as_deref_mut().and_then(|state| {
+                    let (name, source) = runner.entry_source.as_ref()?;
+                    if state.sources.get(name) != Some(source) { return None; }
+                    state.sessions.remove(name).map(|session| (name.clone(), session))
+                });
+                let project = standards.as_deref_mut().map_or(&mut runner.project, |state| &mut state.sessions);
+                let result = if let Some((name, mut session)) = saved {
+                    routes.insert(MANUAL_MACRO_ROUTE, &mut session);
+                    let evaluation = Session::dispatch_routed_with_project(routes, None, project, &mut host);
+                    project.insert(name, session);
+                    evaluation
+                } else {
+                    routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
+                    Session::dispatch_routed_with_project(routes, None, project, &mut host)
+                };
+                (result, false)
+            }
+            WorkbookExecution::BoundControl {
                 runner,
                 form,
                 index,
-                text,
+                input,
             } => {
-                host.form = Some(form);
-                let changed = host.set_bound_text(index, text).map_err(|error| {
+                host.form = Some(program_forms::Access::Borrowed(form));
+                let click = matches!(input, BoundFormInput::Toggle(Some(_)));
+                let changed = host.set_bound_control(index, input).map_err(|error| {
                     WorkbookMacroError::Runtime(RuntimeError::new(
                         i32::from(error.number),
                         None,
@@ -1478,17 +1944,14 @@ impl WorkbookEventRuntime {
                     ))
                 })?;
                 if changed {
-                    let procedure = format!(
-                        "{}_Change",
-                        host.form.as_ref().unwrap().controls[index].name
-                    );
-                    if runner.has_procedure(&procedure) {
-                        host.pending_events.push(HostEvent {
-                            procedure,
-                            route: Some(MANUAL_MACRO_ROUTE),
-                            arguments: Vec::new(),
-                            context: None,
-                        });
+                    for suffix in ["Change", "Click"].into_iter().take(if click { 2 } else { 1 }) {
+                        let procedure = format!("{}_{suffix}", host.form.as_ref().unwrap().controls[index].name);
+                        if runner.has_procedure(&procedure) {
+                            host.pending_events.push(HostEvent {
+                                procedure, route: Some(MANUAL_MACRO_ROUTE),
+                                arguments: Vec::new(), context: None,
+                            });
+                        }
                     }
                 }
                 routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
@@ -1509,6 +1972,17 @@ impl WorkbookEventRuntime {
                     Session::dispatch_routed_with_project(routes, None, project, &mut host),
                     amend_event,
                 )
+            }
+            WorkbookExecution::UnloadProject { manual_runner } => {
+                let mut empty = BTreeMap::new();
+                let project = match manual_runner {
+                    Some(runner) => {
+                        routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
+                        standards.as_deref_mut().map_or(&mut runner.project, |state| &mut state.sessions)
+                    }
+                    None => standards.as_deref_mut().map_or(&mut empty, |state| &mut state.sessions),
+                };
+                (Ok(Session::unload_project(routes, project, &mut host)), false)
             }
             WorkbookExecution::CancellableEvent { cancel, .. } => {
                 let mut empty = BTreeMap::new();
@@ -1538,7 +2012,7 @@ impl WorkbookEventRuntime {
                 form,
                 arguments,
             } => {
-                host.form = form;
+                host.form = form.map(program_forms::Access::Borrowed);
                 let entry = Some((MANUAL_MACRO_ROUTE, procedure, arguments));
                 runner.project_trace = None;
                 let evaluation = if let Some(state) = standards.as_deref_mut() {
@@ -1583,14 +2057,13 @@ impl WorkbookEventRuntime {
             }
         };
         let evaluation = evaluation.map_err(WorkbookMacroError::Runtime)?;
+        if host.debugger.as_deref().is_some_and(ibis_vba::Debugger::stop_requested) {
+            return Err(WorkbookMacroError::Runtime(RuntimeError::new(18, None, "User interrupt occurred")));
+        }
+
         if record_output {
             for line in &evaluation.immediate_output {
-                let history = &mut host.ranges.event_output;
-                if history.len() == 128 {
-                    history.pop_front();
-                }
-                let end = line.floor_char_boundary(line.len().min(4096));
-                history.push_back(line[..end].to_owned());
+                append_event_line(&mut host.ranges.event_output, line);
             }
         }
         host.commit(amend)?;
@@ -1600,10 +2073,19 @@ impl WorkbookEventRuntime {
 
 #[derive(Default)]
 struct RangeObjects {
+    addin_caller_lifetime: Rc<()>,
+    addin_callers: addins::CallerRegistry,
+    custom_property_handles: document_properties::CustomHandles,
+    allow_modeless_forms: bool,
+    isolated_addin: bool,
+    program_forms: program_forms::Registry,
+    debug_edits: Option<Vec<Command>>,
     pictures: BTreeMap<u64, PictureObject>,
     picture_pixels: u64,
     event_output: std::collections::VecDeque<String>,
     skip_legacy_auto_close: bool,
+    scheduler_active: bool,
+    scheduled_macros: BTreeMap<(i64, String), Option<i64>>,
     #[cfg(test)]
     regional_test_profile: Option<(&'static str, bool)>,
     entries: Vec<RangeObject>,
@@ -1620,10 +2102,14 @@ struct RangeObjects {
     name_handles: BTreeMap<NameKey, ObjectHandle>,
     charts: Vec<(SlideId, ShapeId)>,
     chart_handles: BTreeMap<(SlideId, ShapeId), ObjectHandle>,
+    chart_points: charts::points::Registry,
     notes: range_notes::NoteObjects,
+    conditions: format_conditions::ConditionHandles,
     threads: threaded_comments::ThreadObjects,
     edit_ranges: protection::EditRangeObjects,
     tables: list_objects::TableObjects,
+    pivots: pivot_tables::Objects,
+    shapes: shapes::Objects,
     last_find: Option<RangeSearch>,
     find_format: find_format::CellFormat,
     replace_format: find_format::CellFormat,
@@ -1792,6 +2278,14 @@ pub(crate) trait DebugDialogs {
         select_range: bool,
     ) -> Result<Option<String>, HostError>;
 
+    fn supports_modal_form(&self) -> bool { false }
+
+    fn modal_form_action(
+        &mut self, _instance: u64, _form: RuntimeForm,
+    ) -> Result<crate::vba_inspector::live_form::ModalFormAction, HostError> {
+        Err(HostError::new(5, "VBA UserForm presentation is unavailable"))
+    }
+
     fn message_box(
         &mut self,
         request: ibis_vba::MessageBoxRequest,
@@ -1799,14 +2293,17 @@ pub(crate) trait DebugDialogs {
 }
 
 struct WorksheetHost<'a> {
+    caller: Option<addins::Caller<'a>>,
     staged: Document,
     reference_constants: ReferenceConstants,
     book_name: String,
+    scheduled_macros: BTreeMap<(i64, String), Option<i64>>,
     book_path: Option<String>,
     worksheet: SlideId,
     active_worksheet: SlideId,
     commands: Vec<Command>,
     pending_charts: Vec<charts::PendingChart>,
+    drawing_media_bytes: usize,
     note_changes: BTreeMap<range_notes::NoteKey, Option<ObjectHandle>>,
     edit_range_changes: protection::EditRangeChanges,
     selection: Option<WorkbookSelection>,
@@ -1820,14 +2317,17 @@ struct WorksheetHost<'a> {
     text_bytes: usize,
     range_combination_checks: usize,
     geometry_work: usize,
+    pivot_source_cells: u64,
     find_work: usize,
     events_enabled: &'a mut bool,
     display_alerts: bool,
     me: Option<ObjectHandle>,
-    form: Option<&'a mut RuntimeForm>,
+    form: Option<program_forms::Access<'a>>,
     debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
     dialogs: Option<&'a mut (dyn DebugDialogs + 'static)>,
     pending_events: Vec<HostEvent>,
+    application_cancel: Option<bool>,
+    application_events: bool,
     removed_control_events: Vec<usize>,
     change_routes: BTreeMap<SlideId, u64>,
     calculate_routes: BTreeMap<SlideId, u64>,
@@ -1928,27 +2428,34 @@ impl WorksheetHost<'_> {
     ) -> Result<Evaluation, RuntimeError> {
         let mut immediate_output = Vec::new();
         let mut ended = false;
-        for event in std::mem::take(&mut self.pending_events) {
-            let Some(route) = event.route else { continue };
-            if !self.enter_event(&event) {
+        for mut event in std::mem::take(&mut self.pending_events) {
+            let result = if let Some(route) = event.route {
+                if !self.enter_event(&event) {
+                    continue;
+                }
+                let mut args = event.arguments.clone();
+                args.push(Value::Boolean(*cancel));
+                let sessions = routes.iter_mut().map(|(&route, session)| (route, &mut **session)).collect();
+                let result = Session::dispatch_routed_with_project(
+                    sessions, Some((route, &event.procedure, &mut args)), project, self,
+                );
+                self.leave_event(&event);
+                *cancel = args.pop() == Some(Value::Boolean(true));
+                result
+            } else if self.event_connection_point(&event).is_some() {
+                self.application_cancel = None;
+                event.arguments.push(Value::Boolean(*cancel));
+                self.pending_events.push(event);
+                let sessions = routes.iter_mut().map(|(&route, session)| (route, &mut **session)).collect();
+                let result = Session::dispatch_routed_with_project(sessions, None, project, self);
+                if let Some(updated) = self.application_cancel.take() {
+                    *cancel = updated;
+                }
+                result
+            } else {
                 continue;
-            }
-            let mut args = event.arguments.clone();
-            args.push(Value::Boolean(*cancel));
-            let sessions = routes
-                .iter_mut()
-                .map(|(&route, session)| (route, &mut **session))
-                .collect();
-            let result = Session::dispatch_routed_with_project(
-                sessions,
-                Some((route, &event.procedure, &mut args)),
-                project,
-                self,
-            );
-            self.leave_event(&event);
-            let result = result?;
+            }?;
             immediate_output.extend(result.immediate_output);
-            *cancel = args.pop() == Some(Value::Boolean(true));
             if result.ended {
                 ended = true;
                 break;
@@ -1967,15 +2474,56 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn save_workbook_copy(&self, arguments: &[Value]) -> Result<Value, HostError> {
+        let [filename] = arguments else {
+            return Err(HostError::new(
+                if arguments.is_empty() { 449 } else { 450 },
+                "Workbook.SaveCopyAs requires one FileName",
+            ));
+        };
+        if matches!(filename, Value::Missing) {
+            return Err(HostError::new(449, "Workbook.SaveCopyAs requires FileName"));
+        }
+        let Value::Text(filename) = filename else {
+            return Err(HostError::new(13, "FileName must be a string"));
+        };
+        if self.debugger.is_some() {
+            return Err(HostError::new(70, "Workbook copy debugging does not create output files"));
+        }
+        let path = self.book_path.as_deref().ok_or_else(|| {
+            HostError::new(1004, "Save the open workbook before creating a copy")
+        })?;
+        let extension = std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str)
+            .map(str::to_ascii_lowercase);
+        if !matches!(extension.as_deref(), Some("xlsx" | "xlsm" | "xlam" | "xltx" | "xltm"))
+            || !std::path::Path::new(filename).extension().and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|requested| extension.as_ref().is_some_and(|expected| requested.eq_ignore_ascii_case(expected)))
+        {
+            return Err(HostError::new(1004, "The copy must use the open workbook's OOXML extension"));
+        }
+        let source = self.ranges.workbook_source.as_ref().ok_or_else(|| {
+            HostError::new(1004, "The open workbook has no OOXML source")
+        })?;
+        let bytes = source.save(self.staged.presentation(), ibis_formats::SaveOptions::default())
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        workbook_input::save_copy(Some(path), filename, &bytes)?;
+        Ok(Value::Empty)
+    }
+
     fn commit(mut self, amend: bool) -> Result<(), WorkbookMacroError> {
         if !self.commands.is_empty() {
             let commands = std::mem::take(&mut self.commands);
+            let captured = self.ranges.debug_edits.as_ref().map(|_| commands.clone());
             let result = if amend {
                 self.document.amend_last(commands)
             } else {
                 self.document.execute(commands)
             };
             result.map_err(|error| WorkbookMacroError::Commit(error.to_string()))?;
+            if let (Some(edits), Some(captured)) = (&mut self.ranges.debug_edits, captured) {
+                edits.extend(captured);
+            }
         }
         if let Some(form) = self.form.as_deref_mut() {
             form.refresh_control_sources(self.document.presentation());
@@ -1985,6 +2533,7 @@ impl WorksheetHost<'_> {
             self.ranges.created_chart |= chart.retain_if_present(self.staged.presentation());
         }
         self.ranges.clipboard = self.committed_clipboard();
+        self.ranges.scheduled_macros = self.scheduled_macros;
         self.ranges.selection = self.selection;
         self.ranges.sheet_selections = self.sheet_selections;
         self.ranges.last_goto = self.last_goto;
@@ -2082,6 +2631,15 @@ impl WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if object == FORM_OBJECT && name == "hide" {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "UserForm.Hide takes no arguments"));
+            }
+            if let Some(form) = self.form.as_deref_mut() {
+                form.visibility.hide_requested = true;
+                return Ok(Some(Value::Empty));
+            }
+        }
         let parent = self.form_control_index(object);
         let attached = parent.filter(|&index| self.form.as_ref().unwrap().contains_control(index));
         if name == "setfocus"
@@ -2204,6 +2762,7 @@ impl WorksheetHost<'_> {
         }
         if object == FORM_OBJECT {
             match name {
+                "visible" => return Ok(Some(Value::Boolean(form.visibility.visible()))),
                 "tag" => return Ok(Some(Value::Text(form.tag.clone()))),
                 "caption" => return Ok(Some(Value::Text(form.caption.clone()))),
                 "name" => return Ok(Some(Value::Text(form.name.clone()))),
@@ -2231,7 +2790,7 @@ impl WorksheetHost<'_> {
         if name == "parent" {
             return Self::form_container_value(form, control.parent).map(Some);
         }
-        if control.kind == ControlKind::TextBox && name == "controlsource" {
+        if control.kind.accepts_control_source() && name == "controlsource" {
             return Ok(Some(Value::Text(
                 control
                     .editing
@@ -2247,7 +2806,14 @@ impl WorksheetHost<'_> {
                 .as_ref()
                 .and_then(|source| source.cell)
         {
-            let text = ControlSource::text_from(self.sheet(worksheet)?, row, column);
+            let text = ControlSource::bound_value(control, self.sheet(worksheet)?, row, column);
+            if control.kind != ControlKind::TextBox {
+                return Ok((name == "value").then(|| match text.as_str() {
+                    "0" => Value::Boolean(false),
+                    "1" => Value::Boolean(true),
+                    _ => Value::Null,
+                }));
+            }
             return Ok(Some(if name == "textlength" {
                 Value::Long(text.encode_utf16().count() as i32)
             } else {
@@ -2290,6 +2856,18 @@ impl WorksheetHost<'_> {
             }
             "specialeffect" if let Some(picture) = &control.picture => {
                 Some(Value::Long(i32::from(picture.special_effect)))
+            }
+            "multiline" if control.kind == ControlKind::TextBox => {
+                return Ok(Some(Value::Boolean(control.editing.multiline)));
+            }
+            "enterkeybehavior" if control.kind == ControlKind::TextBox => {
+                return Ok(Some(Value::Boolean(control.editing.enter_key_behavior)));
+            }
+            "tabkeybehavior" if control.kind == ControlKind::TextBox => {
+                return Ok(Some(Value::Boolean(control.editing.tab_key_behavior)));
+            }
+            "wordwrap" if matches!(control.kind, ControlKind::Label | ControlKind::Button(_) | ControlKind::TextBox) => {
+                Some(Value::Boolean(control.editing.caption_wrap.unwrap_or(!matches!(control.kind, ControlKind::Button(_)))))
             }
             "caption" if control.kind.exposes_caption() => {
                 Some(Value::Text(control.caption.clone()))
@@ -2338,6 +2916,9 @@ impl WorksheetHost<'_> {
                 } else {
                     keys.cancel
                 }))
+            }
+            "takefocusonclick" if let ControlKind::Button(keys) = control.kind => {
+                Some(Value::Boolean(!keys.keep_focus_on_click))
             }
             "name" => Some(Value::Text(control.name.clone())),
             "tag" => Some(Value::Text(control.tag.clone())),
@@ -2433,10 +3014,10 @@ impl WorksheetHost<'_> {
             && self
                 .form
                 .as_ref()
-                .is_some_and(|form| form.controls[index].kind == ControlKind::TextBox)
+                .is_some_and(|form| form.controls[index].kind.accepts_control_source())
         {
             let address = form_binding::source_address(value, "ControlSource")?;
-            if self.set_textbox_source(index, address)? {
+            if self.set_control_source(index, address)? {
                 self.queue_form_change(index);
             }
             return Ok(());
@@ -2449,19 +3030,21 @@ impl WorksheetHost<'_> {
                 .and_then(|form| form.controls.get(index))
             && control.editing.source.is_some()
         {
-            let value = match value {
-                Value::Text(text) => text,
-                Value::Empty | Value::Null => String::new(),
-                _ => return Err(HostError::new(13, "Expected text for a bound TextBox")),
+            let input = match (control.kind, name, value) {
+                (ControlKind::TextBox, _, Value::Text(text)) => BoundFormInput::Text(text),
+                (ControlKind::TextBox, _, Value::Empty | Value::Null) => BoundFormInput::Text(String::new()),
+                (ControlKind::TextBox, _, _) => return Err(HostError::new(13, "Expected text for a bound TextBox")),
+                (_, "value", value) => BoundFormInput::Toggle(boolean_control_value(value)?),
+                _ => return Err(HostError::new(438, "The bound control does not expose Text")),
             };
-            if self.set_bound_text(index, value)? {
+            if self.set_bound_control(index, input)? {
                 self.queue_form_change(index);
             }
             return Ok(());
         }
         let form = self
             .form
-            .as_mut()
+            .as_deref_mut()
             .ok_or_else(|| HostError::new(91, "UserForm is unavailable"))?;
         if object == FORM_OBJECT && matches!(name, "caption" | "tag") {
             if let Value::Text(caption) = value {
@@ -2481,6 +3064,13 @@ impl WorksheetHost<'_> {
             } else {
                 form.height = dimension;
             }
+            return Ok(());
+        }
+        if let Some(index) = index
+            && name == "takefocusonclick"
+            && let ControlKind::Button(keys) = &mut form.controls[index].kind
+        {
+            keys.keep_focus_on_click = !address_flag(Some(&value), false)?;
             return Ok(());
         }
         if let Some(index) = index
@@ -2660,6 +3250,22 @@ impl WorksheetHost<'_> {
                 ("tag" | "controltiptext", _) => {
                     return Err(HostError::new(13, "Control property requires text"));
                 }
+                ("multiline", value) if control.kind == ControlKind::TextBox => {
+                    control.editing.multiline = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("enterkeybehavior", value) if control.kind == ControlKind::TextBox => {
+                    control.editing.enter_key_behavior = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("tabkeybehavior", value) if control.kind == ControlKind::TextBox => {
+                    control.editing.tab_key_behavior = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("wordwrap", value) if matches!(control.kind, ControlKind::Label | ControlKind::Button(_) | ControlKind::TextBox) => {
+                    control.editing.caption_wrap = Some(address_flag(Some(&value), false)?);
+                    Vec::new()
+                }
                 ("caption", Value::Text(value)) if control.kind.exposes_caption() => {
                     control.caption = value;
                     Vec::new()
@@ -2673,18 +3279,7 @@ impl WorksheetHost<'_> {
                     }
                 }
                 ("value", value) if control.kind.toggles() => {
-                    let selected = match value {
-                        Value::Boolean(selected) => Some(selected),
-                        Value::Byte(value) => Some(value != 0),
-                        Value::Integer(value) => Some(value != 0),
-                        Value::Long(value) => Some(value != 0),
-                        Value::LongLong(value) => Some(value != 0),
-                        Value::Single(value) => Some(value != 0.),
-                        Value::Double(value) => Some(value != 0.),
-                        Value::Empty => Some(false),
-                        Value::Null => None,
-                        _ => return Err(HostError::new(13, "Invalid Boolean control value")),
-                    };
+                    let selected = boolean_control_value(value)?;
                     form.select_control(index, selected)
                 }
                 ("groupname", Value::Text(group)) if control.kind == ControlKind::OptionButton => {
@@ -2701,11 +3296,10 @@ impl WorksheetHost<'_> {
                         .and_then(|index| i32::try_from(index).ok())
                         .filter(|&index| index >= -1 && i64::from(index) < tabs.items.len() as i64)
                         .ok_or_else(|| HostError::new(380, "Invalid TabStrip value"))?;
-                    if next == tabs.selected {
-                        Vec::new()
-                    } else {
-                        tabs.selected = next;
+                    if form.visibility.select_tab(index, tabs, next) {
                         vec![index]
+                    } else {
+                        Vec::new()
                     }
                 }
                 ("enabled", Value::Boolean(value)) => {
@@ -2745,11 +3339,11 @@ impl WorksheetHost<'_> {
         Err(HostError::new(438, "Unsupported UserForm assignment"))
     }
 
-    fn set_textbox_source(&mut self, index: usize, address: String) -> Result<bool, HostError> {
+    fn set_control_source(&mut self, index: usize, address: String) -> Result<bool, HostError> {
         let control = &self
             .form
             .as_ref()
-            .expect("TextBox belongs to a form")
+            .expect("A bound control belongs to a form")
             .controls[index];
         let previous = match control
             .editing
@@ -2760,7 +3354,7 @@ impl WorksheetHost<'_> {
             Some((worksheet, row, column)) => self
                 .sheet(worksheet)
                 .ok()
-                .map(|sheet| ControlSource::text_from(sheet, row, column)),
+                .map(|sheet| ControlSource::bound_value(control, sheet, row, column)),
             None => None,
         }
         .unwrap_or_else(|| control.value.clone());
@@ -2773,9 +3367,9 @@ impl WorksheetHost<'_> {
                 &address,
             )
             .map_err(|error| {
-                HostError::new(380, format!("Invalid TextBox ControlSource: {error}"))
+                HostError::new(380, format!("Invalid ControlSource: {error}"))
             })?;
-            let next = ControlSource::text_from(self.sheet(worksheet)?, row, column);
+            let next = ControlSource::bound_value(control, self.sheet(worksheet)?, row, column);
             (
                 Some(ControlSource {
                     address,
@@ -2788,30 +3382,37 @@ impl WorksheetHost<'_> {
         let control = &mut self
             .form
             .as_mut()
-            .expect("TextBox belongs to a form")
+            .expect("A bound control belongs to a form")
             .controls[index];
         control.editing.source = source;
         control.value = next;
         Ok(changed)
     }
 
-    fn set_bound_text(&mut self, index: usize, text: String) -> Result<bool, HostError> {
-        let (worksheet, row, column) = self
+    fn set_bound_control(&mut self, index: usize, input: BoundFormInput) -> Result<bool, HostError> {
+        let control = self
             .form
             .as_deref()
             .and_then(|form| form.controls.get(index))
-            .and_then(|control| control.editing.source.as_ref())
+            .ok_or_else(|| HostError::new(380, "The bound control is unavailable"))?;
+        let (worksheet, row, column) = control.editing.source.as_ref()
             .and_then(|source| source.cell)
-            .ok_or_else(|| HostError::new(380, "The TextBox ControlSource is unavailable"))?;
+            .ok_or_else(|| HostError::new(380, "The ControlSource is unavailable"))?;
         let sheet = self.sheet(worksheet)?;
-        if ControlSource::text_from(sheet, row, column) == text {
+        let current = ControlSource::bound_value(control, sheet, row, column);
+        let (next, input) = match input {
+            BoundFormInput::Text(text) => {
+                let input = if text.is_empty() { CellInput::Clear } else { CellInput::Value(CellValue::Text(text.clone())) };
+                (text, input)
+            }
+            BoundFormInput::Toggle(checked) => {
+                let input = checked.map_or(CellInput::Clear, |value| CellInput::Value(CellValue::Bool(value)));
+                (RuntimeControl::selected_text(checked).to_owned(), input)
+            }
+        };
+        if current == next {
             return Ok(false);
         }
-        let input = if text.is_empty() {
-            CellInput::Clear
-        } else {
-            CellInput::Value(CellValue::Text(text))
-        };
         self.write_range(
             worksheet,
             &[corners(row, column, row, column)],
@@ -2927,7 +3528,8 @@ impl WorksheetHost<'_> {
         procedures: (&str, &str),
         areas: &[CellRange],
     ) -> Result<(), HostError> {
-        if !*self.events_enabled || (sheet_route.is_none() && !workbook_event) {
+        let application_event = self.application_events.then(|| application_sheet_event(procedures.1)).flatten();
+        if !*self.events_enabled || (sheet_route.is_none() && !workbook_event && application_event.is_none()) {
             return Ok(());
         }
         let mut arguments = if areas.is_empty() {
@@ -2945,16 +3547,29 @@ impl WorksheetHost<'_> {
                 arguments: arguments.clone(),
             });
         }
-        if workbook_event {
+        if workbook_event || application_event.is_some() {
             if procedures.1 != "Workbook_Open" {
                 arguments.insert(0, Value::Object(self.worksheet_object(worksheet)));
             }
-            self.pending_events.push(HostEvent {
-                route: Some(WORKBOOK_EVENT_ROUTE),
-                context: Some(worksheet.0),
-                procedure: procedures.1.into(),
-                arguments,
-            });
+            if workbook_event {
+                self.pending_events.push(HostEvent {
+                    route: Some(WORKBOOK_EVENT_ROUTE),
+                    context: Some(worksheet.0),
+                    procedure: procedures.1.into(),
+                    arguments: arguments.clone(),
+                });
+            }
+            if let Some(application_event) = application_event {
+                if matches!(application_event, "WorkbookOpen" | "WorkbookNewSheet") {
+                    arguments.insert(0, Value::Object(WORKBOOK_OBJECT));
+                }
+                self.pending_events.push(HostEvent {
+                    route: None,
+                    context: Some(worksheet.0),
+                    procedure: format!("Application_{application_event}"),
+                    arguments,
+                });
+            }
         }
         Ok(())
     }
@@ -3248,6 +3863,25 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Object(self.worksheet_object(sheet))))
     }
 
+    fn sheet_tabs(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if arguments.is_empty() {
+            return Ok(Some(Value::Object(SHEETS_OBJECT)));
+        }
+        let workbook = self.staged.presentation().workbook.as_ref()
+            .ok_or_else(|| HostError::new(1004, "The workbook is unavailable"))?;
+        let entry = match arguments {
+            [Value::Missing] => return Err(HostError::new(449, "Sheets.Item requires Index")),
+            [Value::Text(name)] => workbook.sheet_index(name).and_then(|index| workbook.sheets.get(index)),
+            [index] => workbook.sheets.get(excel_index(index, MAX_ROW).map_err(|error| {
+                if error.number == 1004 { HostError::new(9, "Sheet index is out of range") } else { error }
+            })? as usize),
+            _ => return Err(HostError::new(450, "Sheets.Item requires one Index")),
+        }.ok_or_else(|| HostError::new(9, "Sheet was not found"))?;
+        let sheet = entry.worksheet_id().filter(|_| !entry.other)
+            .ok_or_else(|| HostError::new(438, "This sheet type is unavailable to VBA"))?;
+        Ok(Some(Value::Object(self.worksheet_object(sheet))))
+    }
+
     fn create_automation_object(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         let (class, server) = match arguments {
             [] | [Value::Missing] | [Value::Missing, _] => {
@@ -3269,7 +3903,74 @@ impl WorksheetHost<'_> {
             _ => return Err(HostError::new(13, "CreateObject requires a server name")),
         }
         #[cfg(windows)]
-        return self.ranges.automation.create(class).map(Some);
+        {
+            if self.debugger.is_some() && class.to_ascii_lowercase().starts_with("adodb.") {
+                return Err(HostError::new(70, "Workbook copy debugging cannot access external ADO providers"));
+            }
+            return self.ranges.automation.create(class).map(Some);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = class;
+            Err(HostError::new(429, "Windows COM is unavailable"))
+        }
+    }
+
+    fn get_automation_object(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let [path, class] = arguments else {
+            return Err(HostError::new(450, "GetObject takes PathName and Class"));
+        };
+        let optional_text = |value: &Value| match value {
+            Value::Missing => Ok(None),
+            Value::Empty => Ok(Some(String::new())),
+            Value::Text(text) => Ok(Some(text.clone())),
+            Value::Null => Err(HostError::new(94, "Invalid use of Null")),
+            _ => Err(HostError::new(13, "GetObject requires a text path or class")),
+        };
+        let path = optional_text(path)?;
+        let class = optional_text(class)?;
+        let app = class.as_deref().is_some_and(|class| class.eq_ignore_ascii_case("Excel.Application"));
+        if path.as_deref() == Some("") {
+            let class = class.ok_or_else(|| HostError::new(449, "GetObject requires Class with an empty PathName"))?;
+            return self.create_automation_object(&[Value::Text(class)]);
+        }
+        if let Some(path) = path {
+            let own_workbook = self.book_path.as_deref().is_some_and(|current| {
+                let current = std::path::Path::new(current);
+                let path = std::path::Path::new(&path);
+                let expected = if path.is_absolute() { Some(current.as_os_str()) } else { current.file_name() };
+                expected.is_some_and(|expected| {
+                    if cfg!(windows) {
+                        path.as_os_str().to_string_lossy().eq_ignore_ascii_case(&expected.to_string_lossy())
+                    } else {
+                        path.as_os_str() == expected
+                    }
+                })
+            });
+            if !own_workbook {
+                return Err(HostError::new(432, "The requested workbook object is not loaded in this session"));
+            }
+            let workbook = class.as_deref().is_none_or(|class| {
+                ["Excel.Sheet", "Excel.Sheet.8", "Excel.Sheet.12", "Excel.SheetMacroEnabled.12", "Excel.Workbook"]
+                    .iter().any(|name| class.eq_ignore_ascii_case(name))
+            });
+            return match (app, workbook) {
+                (true, _) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+                (_, true) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
+                _ => Err(HostError::new(429, "The loaded workbook does not provide this Automation class")),
+            };
+        }
+        if app {
+            return Ok(Some(Value::Object(APPLICATION_OBJECT)));
+        }
+        let class = class.ok_or_else(|| HostError::new(449, "GetObject requires PathName or Class"))?;
+        #[cfg(windows)]
+        {
+            if self.debugger.is_some() && class.to_ascii_lowercase().starts_with("adodb.") {
+                return Err(HostError::new(70, "Workbook copy debugging cannot access external ADO providers"));
+            }
+            return self.ranges.automation.active(&class).map(Some);
+        }
         #[cfg(not(windows))]
         {
             let _ = class;
@@ -3288,6 +3989,78 @@ impl WorksheetHost<'_> {
                     .position(|sheet| sheet.worksheet_id() == Some(worksheet))
             })
             .ok_or_else(|| HostError::new(1004, "Sheet insertion reference is unavailable"))
+    }
+
+    fn local_macro_name<'b>(&self, specification: &'b str) -> Result<&'b str, HostError> {
+        let unavailable = || HostError::new(1004, "Cannot run the specified VBA macro");
+        let target = if let Some((workbook, target)) = specification.rsplit_once('!') {
+            let workbook = workbook.trim();
+            let workbook = workbook.strip_prefix('\'').and_then(|name| name.strip_suffix('\''))
+                .map_or_else(|| workbook.to_owned(), |name| name.replace("''", "'"));
+            let workbook = workbook.strip_prefix('[').and_then(|name| name.strip_suffix(']')).unwrap_or(&workbook);
+            if !workbook.eq_ignore_ascii_case(&self.book_name) {
+                return Err(unavailable());
+            }
+            target
+        } else {
+            specification
+        };
+        let target = target.trim();
+        if target.is_empty() || target.len() > 512 {
+            return Err(unavailable());
+        }
+        Ok(target)
+    }
+
+    fn schedule_macro(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if !self.ranges.scheduler_active || self.debugger.is_some() {
+            return Err(HostError::new(1004, "OnTime is unavailable for this workbook session"));
+        }
+        if arguments.len() > 4 {
+            return Err(HostError::new(450, "OnTime takes four arguments"));
+        }
+        let Some(earliest) = arguments.first().filter(|value| **value != Value::Missing) else {
+            return Err(HostError::new(449, "OnTime requires EarliestTime"));
+        };
+        let Some(Value::Text(procedure)) = arguments.get(1) else {
+            return Err(HostError::new(449, "OnTime requires a VBA procedure name"));
+        };
+        let name = self.local_macro_name(procedure)?.to_lowercase();
+        let now = scheduler_clock();
+        let earliest = schedule_seconds(earliest, now)?;
+        let key = (earliest, name);
+        if !address_flag(arguments.get(3), true)? {
+            return self.scheduled_macros.remove(&key)
+                .map(|_| Some(Value::Empty)).ok_or_else(|| HostError::new(1004, "The OnTime procedure is not scheduled"));
+        }
+        let latest = arguments.get(2).filter(|value| **value != Value::Missing)
+            .map(|value| schedule_seconds(value, now)).transpose()?;
+        if latest.is_some_and(|latest| latest < earliest) {
+            return Err(HostError::new(1004, "LatestTime precedes EarliestTime"));
+        }
+        if self.scheduled_macros.len() >= 256 && !self.scheduled_macros.contains_key(&key) {
+            return Err(HostError::new(28, "VBA scheduled procedure limit exceeded"));
+        }
+        self.scheduled_macros.insert(key, latest);
+        Ok(Some(Value::Empty))
+    }
+
+    fn workbooks(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        match arguments {
+            [] => Ok(Some(Value::Object(WORKBOOKS_OBJECT))),
+            [Value::Missing] => Err(HostError::new(449, "Workbooks.Item requires Index")),
+            [Value::Text(name)] if name.to_lowercase() == self.book_name.to_lowercase() => {
+                Ok(Some(Value::Object(WORKBOOK_OBJECT)))
+            }
+            [_] if self.caller.is_some() => self.caller.as_mut().unwrap().global("workbooks", arguments),
+            [Value::Text(_)] => Err(HostError::new(9, "Workbook is not open")),
+            [_] if self.ranges.isolated_addin => Err(HostError::new(9, "Workbook is not open")),
+            [index] => {
+                excel_index(index, 0)?;
+                Ok(Some(Value::Object(WORKBOOK_OBJECT)))
+            }
+            _ => Err(HostError::new(450, "Workbooks.Item takes one argument")),
+        }
     }
 
     fn adjacent_worksheet(
@@ -3363,6 +4136,111 @@ impl WorksheetHost<'_> {
             }
         }
         Ok(Some(Value::Empty))
+    }
+
+    fn copy_worksheet(&mut self, worksheet: SlideId, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 2 {
+            return Err(HostError::new(450, "Worksheet.Copy takes two arguments"));
+        }
+        let (anchor, after) = self.sheet_insertion_reference(arguments)?.ok_or_else(|| {
+            HostError::new(1004, "Copy to a new workbook is unavailable")
+        })?;
+        if self.added_sheets >= 255 {
+            return Err(HostError::new(28, "VBA worksheet creation limit exceeded"));
+        }
+
+        let presentation = self.staged.presentation();
+        let original = presentation.slide(worksheet)
+            .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+        if self.ranges.worksheet_code_names.get(&worksheet).is_some_and(|code_name| {
+            self.ranges.workbook_source.as_ref().is_some_and(|source| {
+                crate::vba_inspector::workbook_module_has_source(source, code_name).unwrap_or(true)
+            })
+        }) {
+            return Err(HostError::new(1004, "Worksheet.Copy cannot preserve the sheet code module"));
+        }
+        let base = original.name.as_deref().ok_or_else(|| HostError::new(1004, "Worksheet has no name"))?;
+        let name = ibis_doc_model::sheet_ops::copy_sheet_name(presentation, base);
+        let source = self.workbook_sheet_index(worksheet)?;
+        let target = self.workbook_sheet_index(anchor)? + usize::from(after);
+        let copy = self.document.ids().new_slide_id();
+        let shape = self.document.ids().new_shape_id();
+        let mut commands = vec![Command::Sheet(SheetCommand::CopySheet {
+            sheet: worksheet, name, new_slide: copy, shape,
+        })];
+        commands.extend(Self::copy_worksheet_drawings(self.document.ids(), original, copy)?);
+        if target != source + 1 {
+            commands.push(Command::Sheet(SheetCommand::MoveSheet { sheet: copy, to: target }));
+        }
+        let (execution, recalculated) = ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
+            self.staged.execute(commands.clone())
+        });
+        execution.map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.extend(commands);
+        self.added_sheets += 1;
+        for sheet in recalculated {
+            self.queue_calculation(sheet)?;
+        }
+        self.activate_worksheet(copy)?;
+        self.queue_sheet_event(copy, None, self.workbook_new_sheet, ("", "Workbook_NewSheet"), &[])?;
+        Ok(Some(Value::Empty))
+    }
+
+    fn copy_worksheet_drawings(ids: &mut ibis_doc_model::Presentation, original: &ibis_doc_model::Slide, destination: SlideId) -> Result<Vec<Command>, HostError> {
+        use ibis_doc_model::ShapeKind;
+
+        let unsupported = || HostError::new(1004, "Worksheet.Copy cannot preserve the sheet drawings");
+        if !original.groups.is_empty() || !original.shape_glues.is_empty() {
+            return Err(unsupported());
+        }
+        let drawings = original.shapes.iter().filter(|shape| !matches!(shape.kind, ShapeKind::Sheet(_)));
+        let mut commands = Vec::new();
+        let mut shapes = Vec::new();
+        for (index, shape) in drawings.enumerate() {
+            if index >= MAX_RANGE_OBJECTS || !matches!(shape.kind, ShapeKind::TextBox(_) | ShapeKind::Auto(_) | ShapeKind::Line(_) | ShapeKind::Picture(_)) {
+                return Err(unsupported());
+            }
+            let previous = shape.id;
+            let mut clone = shape.clone();
+            clone.id = ids.new_shape_id();
+            let shape = clone.id;
+            let slide = destination;
+            shapes.push((index + 1, clone));
+            if let Some(name) = original.shape_names.get(&previous) {
+                commands.push(Command::SetShapeName { slide, shape, name: name.clone() });
+            }
+            if let Some(alt_text) = original.shape_alt_texts.get(&previous) {
+                commands.push(Command::SetShapeAltText { slide, shape, alt_text: alt_text.clone() });
+            }
+            if let Some(&placement) = original.shape_placements.get(&previous) {
+                commands.push(Command::SetShapePlacement { slide, shape, placement });
+            }
+            if let Some(&print) = original.shape_prints.get(&previous) {
+                commands.push(Command::SetShapePrint { slide, shape, print });
+            }
+            if let Some(link) = original.shape_links.get(&previous) {
+                commands.push(Command::SetShapeLink { slide, shape, link: Some(link.clone()) });
+            }
+            if let Some(tooltip) = original.shape_link_tooltips.get(&previous) {
+                commands.push(Command::SetShapeLinkTooltip { slide, shape, tooltip: Some(tooltip.clone()) });
+            }
+            if let Some(formula) = original.shape_formulas.get(&previous) {
+                commands.push(Command::SetShapeFormula { slide, shape, formula: Some(formula.clone()) });
+            }
+            if original.hidden_shapes.contains(&previous) {
+                commands.push(Command::SetShapeHidden { slide, shape, hidden: true });
+            }
+            if original.aspect_locked.contains(&previous) {
+                commands.push(Command::SetAspectLocked { slide, shape, locked: true });
+            }
+            if original.decorative_shapes.contains(&previous) {
+                commands.push(Command::SetShapeDecorative { slide, shape, decorative: true });
+            }
+        }
+        if !shapes.is_empty() {
+            commands.insert(0, Command::InsertShape { slide: destination, shapes });
+        }
+        Ok(commands)
     }
 
     fn worksheet_delete_replacement(&self, sheet: SlideId) -> Result<SlideId, HostError> {
@@ -3533,6 +4411,8 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         self.sheet(sheet)?;
         match (name, arguments) {
+            #[cfg(not(target_family = "wasm"))]
+            ("exportasfixedformat", _) => self.export_as_fixed_format(Some(sheet), None, arguments),
             ("autofiltermode", []) => Ok(Some(Value::Boolean(
                 self.sheet(sheet)?.auto_filter.is_some(),
             ))),
@@ -3554,10 +4434,13 @@ impl WorksheetHost<'_> {
                 "Worksheet.PageSetup takes no arguments",
             )),
             ("move", arguments) => self.move_worksheet(sheet, arguments),
+            ("copy", arguments) => self.copy_worksheet(sheet, arguments),
             ("delete", []) => self.delete_worksheet(sheet, false),
             ("paste", arguments) => self.paste_worksheet(sheet, arguments),
             ("evaluate", arguments) => self.evaluate(sheet, arguments),
             ("chartobjects", arguments) => self.chart_objects(sheet, arguments),
+            ("pivottables", arguments) => self.worksheet_pivot_tables(sheet, arguments),
+            ("shapes", arguments) => self.worksheet_shapes(sheet, arguments),
             ("comments", arguments) => self.worksheet_comments(sheet, arguments),
             ("commentsthreaded", arguments) => self.worksheet_threaded_comments(sheet, arguments),
             ("listobjects", arguments) => self.worksheet_list_objects(sheet, arguments),
@@ -5333,7 +6216,7 @@ impl WorksheetHost<'_> {
     ) -> Result<(), HostError> {
         let event_targets = event_targets.filter(|_| *self.events_enabled);
         if let Some(targets) = event_targets
-            && (self.workbook_change || self.change_routes.contains_key(&worksheet))
+            && (self.application_events || self.workbook_change || self.change_routes.contains_key(&worksheet))
         {
             for areas in targets.events() {
                 self.register_range(worksheet, Arc::from(areas), RangeView::Cells)?;
@@ -5351,7 +6234,7 @@ impl WorksheetHost<'_> {
         let changes_first = changes_before_calculation(&commands);
         let mut execute = || self.staged.execute(commands.clone());
         let (result, calculated) = if event_targets.is_some()
-            && (self.workbook_calculate || !self.calculate_routes.is_empty())
+            && (self.application_events || self.workbook_calculate || !self.calculate_routes.is_empty())
         {
             ibis_doc_model::sheet_command::observe_sheet_calculations(execute)
         } else {
@@ -5639,19 +6522,55 @@ fn formatted_range_text(
         })
         .sum::<i64>() as f32
         / EMU_PER_POINT as f32;
-    let padding = match ibis_formats::EXCEL_METRICS {
-        ibis_formats::ExcelMetrics::Windows => 3.75,
-        ibis_formats::ExcelMetrics::Mac => 4.0,
+    #[cfg(target_os = "macos")]
+    let font = range_autofit::screen_font(style, default_style);
+    #[cfg(windows)]
+    let dpi = f64::from(picture_screen_dpi().0);
+    let glyph_width = |text: &str| {
+        #[cfg(target_os = "macos")]
+        if let Some(width) = font.as_ref().and_then(|font| range_autofit::numeric_screen_width(font, text)) {
+            return width;
+        }
+        #[cfg(windows)]
+        if let Some(width) = ibis_formats::font_digit::text_width_at_dpi(
+            style.font.as_deref().or(default_style.font.as_deref()).unwrap_or("Calibri"),
+            f64::from(style.font_size.max(100)) / 100., style.bold, text, dpi,
+        ) {
+            return width as f32;
+        }
+        range_autofit::measure_text_pt(text, style, default_style)
     };
-    let room = (column_width - padding - style.indent as f32 * 9.0).clamp(0.0, 32_767.0);
-    let measure = |text: &str| range_autofit::measure_text_pt(text, style, default_style);
+    let digit = glyph_width("0");
+    let mut room = column_width;
+    #[cfg(target_os = "macos")]
+    {
+        // The workbook model stores Windows layout points. Express that column
+        // in Normal-font characters before fitting against Mac screen advances.
+        let family = default_style.font.as_deref();
+        let pt = f64::from(default_style.font_size) / 100.;
+        let model_digit = ibis_formats::EXCEL_METRICS.digit_pt(family, pt) as f32;
+        let mac_digit = ibis_formats::ExcelMetrics::Mac.digit_pt(family, pt) as f32;
+        room = ((room - 3.75) / model_digit * mac_digit + 5.).round();
+    }
+    let grid = if cfg!(target_os = "macos") { 1. } else { 0.75 };
+    let padding = if numeric { digit / 2. + grid } else { 5. * grid };
+    room = (room - padding - style.indent as f32 * 9.).clamp(0., 32_767.);
+    // On the Mac an exact boundary leaves the last screen pixel for the grid.
+    if cfg!(target_os = "macos") && numeric { room = (room.ceil() - 1.).max(0.); }
     let general = match cell.value {
         CellValue::Number(n) if style.number_format.eq_ignore_ascii_case("General") => Some(n),
         _ => None,
     };
+    let measure = |text: &str| {
+        if general.is_some() && text.bytes().all(|ch| ch.is_ascii_digit() || ch == b'.') {
+            return digit * text.len() as f32;
+        }
+        glyph_width(text)
+    };
     let mut text = cell.text.clone();
     let mut width = measure(&text);
     ibis_calc::numfmt::fit_display_number(&mut text, &mut width, room, numeric, general, measure);
+    if text.is_empty() && general.is_some() { text.push('#'); }
     text
 }
 
@@ -6156,8 +7075,8 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
         _ => return Err(HostError::new(13, "Expected a worksheet index")),
     };
     let value = value.round_ties_even();
-    if (1.0..=f64::from(maximum + 1)).contains(&value) {
-        Ok(value as u32 - 1)
+    if (1.0..=f64::from(maximum) + 1.0).contains(&value) {
+        Ok((value - 1.0) as u32)
     } else {
         Err(HostError::new(1004, "Cell index is outside the worksheet"))
     }
@@ -6260,7 +7179,7 @@ fn localized_vba_error(
 }
 
 fn workbook_library_constant(name: &str) -> Option<Value> {
-    if let Some(value) = charts::constant(name) {
+    if let Some(value) = charts::constant(name).or_else(|| charts::labels::constant(name)).or_else(|| format_conditions::constant(name)).or_else(|| shapes::constant(name)).or_else(|| list_objects::totals::constant(name)) {
         return Some(Value::Long(value));
     }
     if let Some((_, code, _)) = CELL_ERRORS.iter().find(|(symbol, _, _)| *symbol == name) {
@@ -6277,6 +7196,10 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlautodeactivate" => Value::Long(4),
         "xla1" => Value::Long(1),
         "xlr1c1" => Value::Long(-4150),
+        "xlabsolute" => Value::Long(1),
+        "xlabsrowrelcolumn" => Value::Long(2),
+        "xlrelrowabscolumn" => Value::Long(3),
+        "xlrelative" => Value::Long(4),
         "xldown" | "xlshiftdown" => Value::Long(XL_DOWN as i32),
         "xlup" | "xlshiftup" => Value::Long(XL_UP as i32),
         "xltoleft" | "xlshifttoleft" => Value::Long(XL_TO_LEFT as i32),
@@ -6293,11 +7216,37 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlsrcmodel" => Value::Long(4),
         "xlcalculationautomatic" => Value::Long(XL_CALC_AUTOMATIC),
         "xlcalculationmanual" => Value::Long(XL_CALC_MANUAL),
+        "xlnormalview" => Value::Long(workbook_window::NORMAL_VIEW),
+        "xlpagebreakpreview" => Value::Long(workbook_window::PAGE_BREAK_PREVIEW),
+        "xlpagelayoutview" => Value::Long(workbook_window::PAGE_LAYOUT_VIEW),
+        "xltypepdf" | "xlqualitystandard" => Value::Long(0),
+        "xltypexps" | "xlqualityminimum" => Value::Long(1),
         "xlcalculationsemiautomatic" => Value::Long(XL_CALC_SEMIAUTOMATIC),
         "xlnorestrictions" => Value::Long(protection::XL_NO_RESTRICTIONS),
         "xlunlockedcells" => Value::Long(protection::XL_UNLOCKED_CELLS),
         "xlnoselection" => Value::Long(protection::XL_NO_SELECTION),
         "xlrangevaluedefault" => Value::Long(10),
+        "xlhidden" => Value::Long(0),
+        "xlrowfield" => Value::Long(1),
+        "xlcolumnfield" => Value::Long(2),
+        "xlpagefield" => Value::Long(3),
+        "xlaverage" => Value::Long(-4106),
+        "xlcount" => Value::Long(-4112),
+        "xlcountnums" => Value::Long(-4113),
+        "xlmax" => Value::Long(-4136),
+        "xlmin" => Value::Long(-4139),
+        "xlproduct" => Value::Long(-4149),
+        "xlstdev" => Value::Long(-4155),
+        "xlstdevp" => Value::Long(-4156),
+        "xlsum" => Value::Long(-4157),
+        "xlvar" => Value::Long(-4164),
+        "xlvarp" => Value::Long(-4165),
+        "xldistinctcount" => Value::Long(11),
+        "xlunknown" => Value::Long(1000),
+        "xldatabase" => Value::Long(1),
+        "xlpivottableversion12" => Value::Long(3),
+        "xlpivottableversioncurrent" => Value::Long(-1),
+        "xldatafield" => Value::Long(4),
         "xlformulas" => Value::Long(-4123),
         "xlvalues" => Value::Long(-4163),
         "xlcomments" | "xlnotes" => Value::Long(-4144),
@@ -6375,6 +7324,7 @@ fn qualified_library_constant(library: &str, name: &str) -> Option<Value> {
         "excel" if name.starts_with("xl") => workbook_library_constant(name),
         "msforms" if name.starts_with("fm") => workbook_library_constant(name),
         "office" if name.starts_with("msopropertytype") => workbook_library_constant(name),
+        "office" => shapes::constant(name).map(Value::Long),
         _ => None,
     }
 }
@@ -6390,6 +7340,13 @@ pub(crate) fn workbook_compile_bindings() -> ProjectConstants {
 }
 
 impl Host for WorksheetHost<'_> {
+    #[cfg(windows)]
+    fn call_declared_procedure(
+        &mut self, library: &str, entry: &str, arguments: &mut [Value], by_ref: &[bool],
+    ) -> Result<(Value, i32), HostError> {
+        native_declare::invoke(library, entry, arguments, by_ref)
+    }
+
     #[cfg(test)]
     fn comparison_locale(&self) -> Option<&str> {
         self.ranges.regional_test_profile.map(|(locale, _)| locale)
@@ -6413,6 +7370,61 @@ impl Host for WorksheetHost<'_> {
     #[cfg(not(target_family = "wasm"))]
     fn file_modified_time(&mut self, path: &str) -> Result<std::time::SystemTime, HostError> {
         workbook_input::modified_time(self.book_path.as_deref(), path)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn create_file_output(&mut self, path: &str, readable: bool) -> Result<std::fs::File, HostError> {
+        if self.debugger.is_some() {
+            return Err(HostError::new(70, "Workbook copy debugging does not create output files"));
+        }
+        workbook_input::create_output(self.book_path.as_deref(), path, readable)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn append_file_output(&mut self, path: &str) -> Result<std::fs::File, HostError> {
+        if self.debugger.is_some() {
+            return Err(HostError::new(70, "Workbook copy debugging does not change output files"));
+        }
+        workbook_input::append_output(self.book_path.as_deref(), path)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn copy_file(&mut self, source: &str, destination: &str, limit: u32) -> Result<u32, HostError> {
+        if self.debugger.is_some() {
+            return Err(HostError::new(70, "Workbook copy debugging does not copy output files"));
+        }
+        workbook_input::copy_file(self.book_path.as_deref(), source, destination, limit)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn program_settings(&mut self, app: &str, section: &str) -> Result<Vec<(String, String)>, HostError> {
+        program_settings::Store::user()?.read(app, section)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn save_program_setting(&mut self, app: &str, section: &str, key: &str, value: &str) -> Result<(), HostError> {
+        if self.debugger.is_some() {
+            return Err(HostError::new(70, "Workbook copy debugging does not change program settings"));
+        }
+        program_settings::Store::user()?.save(app, section, key, value)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn delete_program_settings(&mut self, app: &str, section: &str, key: Option<&str>) -> Result<(), HostError> {
+        if self.debugger.is_some() {
+            return Err(HostError::new(70, "Workbook copy debugging does not change program settings"));
+        }
+        program_settings::Store::user()?.delete(app, section, key)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn file_attributes(&mut self, path: &str) -> Result<i16, HostError> {
+        workbook_input::attributes(self.book_path.as_deref(), path)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn matching_files(&mut self, pattern: &str, attributes: i32) -> Result<Vec<String>, HostError> {
+        workbook_input::matching_files(self.book_path.as_deref(), pattern, attributes)
     }
 
     fn builtin_error_description(&self, number: i32) -> Option<&str> {
@@ -6442,8 +7454,68 @@ impl Host for WorksheetHost<'_> {
             .map(|debugger| &mut **debugger as &mut dyn ibis_vba::Debugger)
     }
 
+    fn load_project_form(&mut self, instance: u64, name: &str, lifetime: &Arc<()>) -> Result<(), HostError> {
+        self.ranges.program_forms.load(instance, name, lifetime, self.staged.presentation(), self.active_worksheet)
+    }
+
+    fn unload_project_form(&mut self, instance: u64) {
+        self.ranges.program_forms.unload(instance);
+    }
+
+    fn project_form_member(
+        &mut self, instance: u64, name: &str, arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        self.with_program_form(instance, |host| {
+            if name != "hide" && name != "controls" && !arguments.is_empty() {
+                return Ok(None);
+            }
+            host.form_member(FORM_OBJECT, name, arguments)
+        }).and_then(|value| self.ranges.program_forms.wrap(instance, value))
+    }
+
+    fn set_project_form_member(
+        &mut self, instance: u64, name: &str, arguments: &[Value], value: Value,
+    ) -> Result<bool, HostError> {
+        if !matches!(name, "caption" | "tag" | "width" | "height") {
+            return Ok(false);
+        }
+        self.with_program_form(instance, |host| {
+            host.set_form_member(FORM_OBJECT, name, arguments, value)
+        }).map(|()| true)
+    }
+
+    fn show_project_form(&mut self, instance: u64, modal: bool) -> Result<(), HostError> {
+        let supported = if modal {
+            self.dialogs.as_deref().is_some_and(DebugDialogs::supports_modal_form)
+        } else {
+            self.ranges.allow_modeless_forms && self.debugger.is_none()
+        };
+        if !supported {
+            return Err(HostError::new(5, "This macro execution does not have a compatible form window"));
+        }
+        self.with_program_form(instance, |host| {
+            let form = host.form.as_deref_mut().ok_or_else(|| HostError::new(91, "The UserForm is unloaded"))?;
+            form.visibility.hide_requested = false;
+            form.visibility.active = true;
+            Ok(())
+        })
+    }
+
+    fn project_form_visible(&self, instance: u64) -> bool {
+        self.ranges.program_forms.visible(instance)
+    }
+
+    fn wait_project_form_action(&mut self, instance: u64) -> Result<bool, HostError> {
+        self.modal_program_form_action(instance)
+    }
+
+    fn project_form_event(&self, event: &HostEvent) -> Option<u64> {
+        program_forms::Registry::event_instance(event)
+    }
+
     fn end_project(&mut self) {
         self.pending_events.clear();
+        self.ranges.program_forms.clear_instances();
         self.ranges.pictures.clear();
         self.ranges.picture_pixels = 0;
         if let Some(form) = self.form.as_mut() {
@@ -6454,6 +7526,36 @@ impl Host for WorksheetHost<'_> {
 
     fn take_pending_events(&mut self) -> Vec<HostEvent> {
         std::mem::take(&mut self.pending_events)
+    }
+
+    fn application_run_receiver(&self) -> Option<ObjectHandle> {
+        Some(APPLICATION_OBJECT)
+    }
+
+    fn unresolved_project_call(
+        &mut self, qualifier: Option<&str>, name: &str, arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        self.invoke_unqualified_addin(qualifier, name, arguments)
+    }
+
+    fn named_project_call(
+        &mut self, object: ObjectHandle, member: &str, arguments: &[Value],
+    ) -> Result<Option<(String, usize)>, HostError> {
+        if object != APPLICATION_OBJECT || member != "run" {
+            return Ok(None);
+        }
+        if arguments.len() > 31 {
+            return Err(HostError::new(450, "Application.Run takes a macro and up to 30 arguments"));
+        }
+        let Some(Value::Text(specification)) = arguments.first() else {
+            return Err(HostError::new(1004, "Cannot run the specified VBA macro"));
+        };
+        if let Some((book, _)) = addins::split_macro(specification)
+            && !book.eq_ignore_ascii_case(&self.book_name)
+        {
+            return Ok(None);
+        }
+        self.local_macro_name(specification).map(|target| Some((target.to_owned(), 1)))
     }
 
     fn project_entry_for_member(
@@ -6497,7 +7599,36 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    fn event_connection_point<'a>(&self, event: &'a HostEvent) -> Option<(ObjectHandle, &'a str)> {
+        if event.route.is_some() {
+            return None;
+        }
+        event.procedure.strip_prefix("Application_").map(|name| (APPLICATION_OBJECT, name))
+    }
+
+    fn writable_connection_argument(&self, event: &HostEvent) -> Option<usize> {
+        match event.procedure.as_str() {
+            "Application_WorkbookBeforeClose" => Some(1),
+            "Application_WorkbookBeforeSave" | "Application_SheetBeforeRightClick"
+            | "Application_SheetBeforeDoubleClick" => Some(2),
+            _ => None,
+        }
+    }
+
+    fn finish_connection_argument(&mut self, _: &HostEvent, value: Value) {
+        if let Value::Boolean(cancel) = value {
+            self.application_cancel = Some(cancel);
+        }
+    }
+
     fn prepare_event(&mut self, event: &HostEvent) -> Result<bool, HostError> {
+        if event.route == Some(MANUAL_MACRO_ROUTE)
+            && event.context.is_none()
+            && event.procedure.ends_with("_Click")
+            && self.form.as_ref().is_some_and(|form| form.close_requested)
+        {
+            return Ok(false);
+        }
         if let Some(index) = form_controls::detached_event_index(event) {
             // RemoveControl receives the detached control as a read-only argument.
             self.removed_control_events.push(index);
@@ -6550,20 +7681,22 @@ impl Host for WorksheetHost<'_> {
         if !*self.events_enabled && !queued_selection {
             return false;
         }
-        if event.procedure == BEFORE_DELETE.0 || event.procedure == BEFORE_DELETE.1 {
+        if is_before_delete(&event.procedure) {
             self.deleting.insert(worksheet);
         }
         self.event_scopes.push((self.worksheet, self.me));
-        self.worksheet = if event.route == Some(WORKBOOK_EVENT_ROUTE) {
+        self.worksheet = if event.route == Some(WORKBOOK_EVENT_ROUTE) || self.event_connection_point(event).is_some() {
             self.active_worksheet
         } else {
             worksheet
         };
-        self.me = Some(if event.route == Some(WORKBOOK_EVENT_ROUTE) {
-            WORKBOOK_OBJECT
+        self.me = if self.event_connection_point(event).is_some() {
+            None
+        } else if event.route == Some(WORKBOOK_EVENT_ROUTE) {
+            Some(WORKBOOK_OBJECT)
         } else {
-            self.worksheet_object(worksheet)
-        });
+            Some(self.worksheet_object(worksheet))
+        };
         true
     }
 
@@ -6582,7 +7715,7 @@ impl Host for WorksheetHost<'_> {
             };
             self.me = me;
         }
-        if (event.procedure == BEFORE_DELETE.0 || event.procedure == BEFORE_DELETE.1)
+        if is_before_delete(&event.procedure)
             && let Some(worksheet) = event.context.map(SlideId)
         {
             self.deleting.remove(&worksheet);
@@ -6590,6 +7723,23 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if self.header_footer_picture_object(object).is_some() {
+            return Some("Graphic");
+        }
+        if let Some(caller) = self.caller.as_ref()
+            && let Some(target) = caller.target(object)
+        {
+            return caller.host.object_type(target);
+        }
+        if object == addins::COLLECTION {
+            return Some("AddIns");
+        }
+        if addins::index(object).is_some() {
+            return Some("AddIn");
+        }
+        if let Ok(Some(target)) = self.ranges.program_forms.target(object) {
+            return self.ranges.program_forms.object_type(target);
+        }
         if self.ranges.pictures.contains_key(&object.0) {
             return Some("Picture");
         }
@@ -6600,13 +7750,20 @@ impl Host for WorksheetHost<'_> {
                 auto_filter::FilterObject::Field(_) => "Filter",
             });
         }
+        if let Some(pivot) = self.ranges.pivots.get(object) {
+            return Some(pivot.class());
+        }
+        if let Some(shape) = self.ranges.shapes.get(object) {
+            return Some(shape.class());
+        }
         if let Some(class) = find_format::object_type(object) {
             return Some(class);
         }
-        if object == document_properties::COLLECTION {
+        if matches!(object, document_properties::COLLECTION | document_properties::BUILTINS) {
             return Some("DocumentProperties");
         }
-        if document_properties::property_index(object).is_some() {
+        if document_properties::property_index(object).is_some()
+            || document_properties::builtin_index(object).is_some() {
             return Some("DocumentProperty");
         }
         if is_return_integer(object) {
@@ -6638,26 +7795,7 @@ impl Host for WorksheetHost<'_> {
         } else if let Some(index) = self.form_control_index(object) {
             self.form
                 .as_ref()
-                .map(|form| match form.controls[index].kind {
-                    ControlKind::Label => "Label",
-                    ControlKind::Image => "Image",
-                    ControlKind::Frame => "Frame",
-                    ControlKind::Button(_) => "CommandButton",
-                    ControlKind::TextBox => "TextBox",
-                    ControlKind::RefEdit => "RefEdit",
-                    ControlKind::ListBox => "ListBox",
-                    ControlKind::ComboBox { .. } => "ComboBox",
-                    ControlKind::CheckBox => "CheckBox",
-                    ControlKind::OptionButton => "OptionButton",
-                    ControlKind::ToggleButton => "ToggleButton",
-                    ControlKind::TabStrip => "TabStrip",
-                    ControlKind::MultiPage => "MultiPage",
-                    ControlKind::Page => "Page",
-                    ControlKind::Numeric(settings) if settings.large_change.is_some() => {
-                        "ScrollBar"
-                    }
-                    ControlKind::Numeric(_) => "SpinButton",
-                })
+                .map(|form| form.controls[index].kind.class_name())
         } else if self.control_collection_parent(object).is_some() {
             Some("Controls")
         } else if object == APPLICATION_OBJECT {
@@ -6666,8 +7804,16 @@ impl Host for WorksheetHost<'_> {
             Some("WorksheetFunction")
         } else if object == WORKBOOK_OBJECT {
             Some("Workbook")
+        } else if object == WORKBOOKS_OBJECT {
+            Some("Workbooks")
+        } else if object == WINDOWS_OBJECT {
+            Some("Windows")
+        } else if object == WINDOW_OBJECT {
+            Some("Window")
         } else if object == WORKSHEETS_OBJECT {
             Some("Worksheets")
+        } else if object == SHEETS_OBJECT {
+            Some("Sheets")
         } else if self.names_scope(object).is_some() {
             Some("Names")
         } else if self.name_key(object).is_some() {
@@ -6690,7 +7836,11 @@ impl Host for WorksheetHost<'_> {
             Some(part.kind.class())
         } else if let Some(kind) = self.chart_type(object) {
             Some(kind)
-        } else if let Some((kind, _)) = RangeFormat::from_object(object) {
+        } else if let Some(condition) = ConditionObject::decode(object) {
+            Some(self.condition_class(condition))
+        } else if range_format::display_format_range(object).is_some() {
+            Some("DisplayFormat")
+        } else if let Some((kind, _, _)) = RangeFormat::from_object(object) {
             Some(kind.name())
         } else if let Some(borders) = Borders::from_object(object) {
             Some(borders.name())
@@ -6733,6 +7883,10 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_supports_type(&self, object: ObjectHandle, class: &str) -> bool {
+        #[cfg(windows)]
+        if self.ranges.automation.supports_xml_type(object, class) {
+            return true;
+        }
         if object == FORM_OBJECT && self.form.as_ref().is_some_and(|form| form.name.eq_ignore_ascii_case(class)) {
             return true;
         }
@@ -6782,14 +7936,17 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
+        if name == "run" { return self.member_parameters(APPLICATION_OBJECT, name); }
+
         match name {
             "loadpicture" => &LOAD_PICTURE_PARAMETERS,
             "inchestopoints" => &["inches"],
             "centimeterstopoints" => &["centimeters"],
             "range" => &["cell1", "cell2"],
             "cells" => &["rowindex", "columnindex"],
-            "worksheets" => &["index"],
+            "worksheets" | "sheets" | "workbooks" | "windows" | "addins" => &["index"],
             "names" => &["index"],
+            "convertformula" => convert_formula::PARAMETERS,
             "evaluate" => &["name"],
             "intersect" | "union" => &RANGE_COMBINATION_PARAMETERS,
             "goto" => &["reference", "scroll"],
@@ -6805,9 +7962,21 @@ impl Host for WorksheetHost<'_> {
         {
             return Ok(Some(value));
         }
+        if let Some(caller) = &mut self.caller
+            && addins::uses_caller(name)
+        {
+            return caller.global(name, arguments);
+        }
+        if self.ranges.isolated_addin && matches!(name,
+            "activeworkbook" | "activesheet" | "range" | "cells" | "rows" | "columns"
+            | "selection" | "activecell" | "worksheets" | "sheets" | "names"
+        ) {
+            return Err(HostError::new(1004, "The caller workbook is unavailable to an isolated add-in"));
+        }
         match (name, arguments) {
             ("loadpicture", args) => self.load_picture(args),
             ("createobject", arguments) => self.create_automation_object(arguments),
+            ("getobject", arguments) => self.get_automation_object(arguments),
             ("calculate" | "calculatefull" | "calculatefullrebuild", []) => {
                 let command = if name == "calculatefullrebuild" {
                     SheetCommand::CalculateFullRebuild
@@ -6829,7 +7998,13 @@ impl Host for WorksheetHost<'_> {
             ("activecell" | "selection", []) => self.active_selection(name == "activecell"),
             ("thisworkbook" | "activeworkbook", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
             ("worksheets", arguments) => self.worksheets(arguments),
+            ("sheets", arguments) => self.sheet_tabs(arguments),
+            ("workbooks", arguments) => self.workbooks(arguments),
+            ("addins", arguments) => self.addin_collection(arguments),
+            ("windows", arguments) => self.windows(arguments),
+            ("activewindow", []) => self.active_workbook_window(),
             ("names", arguments) => self.names(None, arguments),
+            ("convertformula", arguments) => self.convert_formula(arguments).map(Some),
             ("evaluate", arguments) => self.evaluate(self.worksheet, arguments),
             ("intersect", arguments) => self.intersect(arguments),
             ("union", arguments) => self.union(arguments),
@@ -6837,6 +8012,7 @@ impl Host for WorksheetHost<'_> {
             ("previousselections", arguments) => self.previous_selections(arguments),
             ("me", []) if self.me.is_some() => Ok(self.me.map(Value::Object)),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
+            ("hide", arguments) if self.form.is_some() => self.form_member(FORM_OBJECT, name, arguments),
             ("unload", [Value::Object(FORM_OBJECT)])
                 if self.event_scopes.is_empty() && self.form.is_some() =>
             {
@@ -6913,10 +8089,16 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_returns_variant(&self, class: &str, name: &str) -> bool {
+        if class == "application" && name == "convertformula" {
+            return true;
+        }
         if class.eq_ignore_ascii_case("documentproperty")
             || class.eq_ignore_ascii_case("office.documentproperty")
         {
             return name == "value";
+        }
+        if class == "displayformat" {
+            return matches!(name, "numberformat" | "horizontalalignment" | "verticalalignment" | "wraptext" | "indentlevel" | "orientation" | "shrinktofit" | "locked" | "formulahidden" | "mergecells");
         }
         if class.eq_ignore_ascii_case("excel.tab") {
             return matches!(name, "color" | "colorindex");
@@ -7006,6 +8188,11 @@ impl Host for WorksheetHost<'_> {
     fn member_result_vartype(&self, class: &str, name: &str) -> Option<i16> {
         match (class, name) {
             ("worksheetfunction", function) => worksheet_function_vartype(function),
+            ("pivottables" | "pivotfields", "count")
+            | ("pivotfield", "position" | "orientation" | "function")
+            | ("pivotcache", "sourcetype") => Some(3),
+            ("pivottable", "name") | ("pivotfield", "name" | "caption" | "sourcename") => Some(8),
+            ("pivottable", "refreshtable") => Some(11),
             ("range", "row" | "column" | "count") | ("worksheet", "index") => Some(3),
             ("workbook" | "worksheet", "name") | ("workbook", "path" | "fullname") => Some(8),
             _ => self.member_returns_variant(class, name).then_some(12),
@@ -7042,6 +8229,49 @@ impl Host for WorksheetHost<'_> {
             (None | Some("application"), "previousselections") if indexed => Some("range"),
             (Some("range"), "areas") if indexed => Some("range"),
             (Some("range"), "areas") => Some("areas"),
+            (Some("worksheet"), "shapes") => Some(if indexed { "shape" } else { "shapes" }),
+            (Some("shapes"), "addshape" | "addtextbox" | "addline" | "addpicture" | "item") => Some("shape"),
+            (Some("shapes"), "range") => Some("shaperange"),
+            (Some("shaperange"), "item") => Some("shape"),
+            (Some("shape"), "textframe") => Some("textframe"),
+            (Some("shape"), "fill") => Some("fillformat"),
+            (Some("shape"), "line") => Some("lineformat"),
+            (Some("fillformat" | "lineformat"), "forecolor") => Some("colorformat"),
+            (Some("fillformat" | "lineformat"), "parent") => Some("shape"),
+            (Some("textframe"), "characters") => Some("characters"),
+            (Some("shape"), "chart") => Some("chart"),
+            (Some("shape" | "shapes"), "parent") => Some("worksheet"),
+            (Some("worksheet"), "pivottables") => Some(if indexed { "pivottable" } else { "pivottables" }),
+            (Some("range"), "pivottable") | (Some("pivottables"), "item") => Some("pivottable"),
+            (Some("workbook"), "pivotcaches") => Some("pivotcaches"),
+            (Some("pivotcaches"), "create" | "add" | "item") => Some("pivotcache"),
+            (Some("pivottable"), "pivotcache") => Some("pivotcache"),
+            (Some("pivotcache"), "createpivottable") => Some("pivottable"),
+            (Some("pivottable"), "adddatafield") => Some("pivotfield"),
+            (Some("pivottable"), "pivotfields" | "datafields") => Some(if indexed { "pivotfield" } else { "pivotfields" }),
+            (Some("pivotfields"), "item") => Some("pivotfield"),
+            (Some("pivotfield" | "pivotfields"), "parent") => Some("pivottable"),
+            (Some("pivottable"), "tablerange1" | "tablerange2" | "databodyrange" | "getpivotdata") => Some("range"),
+            (Some("pivottable" | "pivottables"), "parent") => Some("worksheet"),
+            (Some("pivottable" | "pivottables"), "application") => Some("application"),
+            (Some("formatconditions"), "addcolorscale") => Some("colorscale"),
+            (Some("formatconditions"), "adddatabar") => Some("databar"),
+            (Some("formatconditions"), "addiconsetcondition") => Some("iconsetcondition"),
+            (Some("workbook"), "iconsets") => Some(if indexed { "iconset" } else { "iconsets" }),
+            (Some("iconsets"), "item") | (Some("iconsetcondition"), "iconset") => Some("iconset"),
+            (Some("iconset"), "item") => Some("icon"),
+            (Some("series"), "points") => Some(if indexed { "point" } else { "points" }),
+            (Some("points"), "item") => Some("point"),
+            (Some("point"), "format") => Some("chartformat"),
+            (Some("chartformat"), "fill") => Some("fillformat"),
+            (Some("iconsetcondition"), "iconcriteria") => Some(if indexed { "iconcriterion" } else { "iconcriteria" }),
+            (Some("iconcriteria"), "item") => Some("iconcriterion"),
+            (Some("databar"), "barcolor") => Some("formatcolor"),
+            (Some("databar"), "minpoint" | "maxpoint") => Some("conditionvalue"),
+            (Some("colorscale"), "colorscalecriteria") if indexed => Some("colorscalecriterion"),
+            (Some("colorscale"), "colorscalecriteria") => Some("colorscalecriteria"),
+            (Some("colorscalecriteria"), "item") => Some("colorscalecriterion"),
+            (Some("colorscalecriterion"), "formatcolor") => Some("formatcolor"),
             (Some("range"), "font") => Some("font"),
             (Some("range"), "interior") => Some("interior"),
             (Some("application"), "findformat" | "replaceformat") => Some("cellformat"),
@@ -7057,7 +8287,7 @@ impl Host for WorksheetHost<'_> {
                 Some(if indexed { "hyperlink" } else { "hyperlinks" })
             }
             (Some("hyperlinks"), "item" | "add") => Some("hyperlink"),
-            (Some("workbook"), "customdocumentproperties") => Some(if indexed {
+            (Some("workbook"), "customdocumentproperties" | "builtindocumentproperties") => Some(if indexed {
                 "documentproperty"
             } else {
                 "documentproperties"
@@ -7065,6 +8295,8 @@ impl Host for WorksheetHost<'_> {
             (Some("documentproperties" | "office.documentproperties"), "item" | "add") => {
                 Some("documentproperty")
             }
+            (Some("documentproperty" | "office.documentproperty"), "parent") => Some("documentproperties"),
+            (Some("documentproperty" | "office.documentproperty"), "application") => Some("application"),
             (Some("documentproperties" | "office.documentproperties"), "parent") => Some("workbook"),
             (Some("documentproperties" | "office.documentproperties"), "application") => {
                 Some("application")
@@ -7081,9 +8313,9 @@ impl Host for WorksheetHost<'_> {
                 Some(if indexed { "listcolumn" } else { "listcolumns" })
             }
             (Some("listobject"), "listrows") => Some(if indexed { "listrow" } else { "listrows" }),
-            (Some("listcolumns"), "item") => Some("listcolumn"),
-            (Some("listrows"), "item") => Some("listrow"),
-            (Some("listcolumn" | "listrow"), "range") | (Some("listcolumn"), "databodyrange") => {
+            (Some("listcolumns"), "item" | "add") => Some("listcolumn"),
+            (Some("listrows"), "item" | "add") => Some("listrow"),
+            (Some("listcolumn" | "listrow"), "range") | (Some("listcolumn"), "databodyrange" | "total") => {
                 Some("range")
             }
             (Some("listcolumn" | "listcolumns" | "listrow" | "listrows"), "parent") => {
@@ -7149,12 +8381,44 @@ impl Host for WorksheetHost<'_> {
             (Some("chart"), "parent") => Some("chartobject"),
             (Some("chart"), "charttitle") => Some("charttitle"),
             (Some("chart"), "legend") => Some("legend"),
+            (Some("series"), "datalabels") => Some(if indexed { "datalabel" } else { "datalabels" }),
+            (Some("datalabels"), "parent") => Some("series"),
+            (Some("datalabels"), "item") | (Some("point"), "datalabel") => Some("datalabel"),
+            (Some("datalabel"), "parent") => Some("point"),
+            (Some("datalabels"), "application") => Some("application"),
             (Some("chartobject" | "chartobjects"), "parent") => Some("worksheet"),
             (None | Some("application" | "workbook"), "activesheet")
             | (Some("worksheets"), "item" | "add") => Some("object"),
             (None, "thisworkbook" | "activeworkbook")
             | (Some("application"), "activeworkbook")
             | (Some("worksheets" | "worksheet"), "parent") => Some("workbook"),
+            (None | Some("application"), "workbooks") => Some(if indexed { "workbook" } else { "workbooks" }),
+            (Some("workbooks"), "item") => Some("workbook"),
+            (None | Some("application"), "activewindow") => Some("window"),
+            (None | Some("application" | "workbook"), "windows") => Some(if indexed { "window" } else { "windows" }),
+            (Some("windows"), "item") => Some("window"),
+            (Some("window"), "activecell" | "selection" | "rangeselection") => Some("range"),
+            (Some("window"), "activesheet") => Some("worksheet"),
+            (Some("window"), "application") | (Some("windows"), "application") => Some("application"),
+            (Some("window"), "parent") => Some("workbook"),
+            (None | Some("application" | "workbook"), "sheets") => Some(if indexed { "object" } else { "sheets" }),
+            (Some("sheets"), "item" | "add") => Some("object"),
+            (Some("sheets"), "parent") => Some("workbook"),
+            (Some("sheets"), "application") => Some("application"),
+            (Some("workbooks"), "application" | "parent") | (Some("workbook"), "parent") => Some("application"),
+            (Some("range"), "formatconditions") => Some(if indexed { "formatcondition" } else { "formatconditions" }),
+            (Some("formatconditions"), "add" | "item") => Some("formatcondition"),
+            (Some("formatconditions"), "addtop10") => Some("top10"),
+            (Some("formatconditions"), "adduniquevalues") => Some("uniquevalues"),
+            (Some("formatconditions"), "addaboveaverage") => Some("aboveaverage"),
+            (Some("formatcondition" | "top10" | "uniquevalues" | "aboveaverage"), "font") => Some("font"),
+            (Some("formatcondition" | "top10" | "uniquevalues" | "aboveaverage"), "interior") => Some("interior"),
+            (Some("formatcondition" | "top10" | "uniquevalues" | "aboveaverage"), "appliesto") => Some("range"),
+            (Some("range"), "displayformat") => Some("displayformat"),
+            (Some("displayformat"), "font") => Some("font"),
+            (Some("displayformat"), "interior") => Some("interior"),
+            (Some("displayformat"), "borders") => Some(if indexed { "border" } else { "borders" }),
+            (Some("displayformat"), "parent") => Some("range"),
             (Some("range"), "parent") => Some("object"),
             (Some("range"), "worksheet") | (Some("pagesetup"), "parent") => {
                 Some("worksheet")
@@ -7172,6 +8436,9 @@ impl Host for WorksheetHost<'_> {
             (Some("autofilter"), "range") => Some("range"),
             (Some("autofilter"), "filters") => Some(if indexed { "filter" } else { "filters" }),
             (Some("filters"), "item") => Some("filter"),
+            (Some("pagesetup"), member) if page_setup::picture_position(member).is_some() => Some("graphic"),
+            (Some("graphic"), "parent") => Some("pagesetup"),
+            (Some("graphic"), "application") => Some("application"),
             (Some("pagesetup"), "firstpage" | "evenpage") => Some("excel.page"),
             (
                 Some("excel.page" | "page"),
@@ -7179,6 +8446,8 @@ impl Host for WorksheetHost<'_> {
                 | "rightfooter",
             ) => Some("headerfooter"),
             (None | Some("application"), "worksheetfunction") => Some("worksheetfunction"),
+            (None | Some("application"), "addins") => Some(if indexed { "addin" } else { "addins" }),
+            (Some("addins"), "item" | "add") => Some("addin"),
             (
                 None
                 | Some("workbook" | "worksheet" | "worksheets" | "range" | "areas" | "pagesetup"),
@@ -7202,8 +8471,19 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
+        if let Some(caller) = self.caller.as_ref()
+            && let Some(target) = caller.target(object)
+        {
+            return caller.host.member_parameters(target, name);
+        }
+        if let Ok(Some(target)) = self.ranges.program_forms.target(object) {
+            return self.member_parameters(target.local, name);
+        }
         if name == "move" && self.form_control_index(object).is_some() {
             return &["left", "top", "width", "height", "layout"];
+        }
+        if object == APPLICATION_OBJECT && name == "convertformula" {
+            return convert_formula::PARAMETERS;
         }
         let object_type = self.object_type(object);
         if matches!(object_type, Some("WorksheetFunction" | "Application"))
@@ -7211,8 +8491,23 @@ impl Host for WorksheetHost<'_> {
         {
             return worksheet_functions::function_parameters(function);
         }
+        if object == addins::COLLECTION {
+            return match name {
+                "add" => &["filename", "copyfile"],
+                "item" => &["index"],
+                _ => &[],
+            };
+        }
+        if object == APPLICATION_OBJECT && name == "addins" {
+            return &["index"];
+        }
         match (name, object_type) {
             ("runautomacros", Some("Workbook")) => &["which"],
+            #[cfg(not(target_family = "wasm"))]
+            ("exportasfixedformat", Some("Workbook" | "Worksheet" | "Range")) => fixed_format::PARAMETERS,
+            ("applydatalabels", Some("Series")) => charts::labels::APPLY_PARAMETERS,
+            ("datalabels", Some("Series")) | ("item", Some("DataLabels")) => &["index"],
+            ("savecopyas", Some("Workbook")) => &["filename"],
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("add", Some("Controls")) => &["progid", "name", "visible"],
             ("move", Some("Controls")) => &["x", "y"],
@@ -7230,9 +8525,38 @@ impl Host for WorksheetHost<'_> {
                 self.global_parameters(name)
             }
             ("alloweditranges", Some("Protection")) | ("item", Some("AllowEditRanges")) => &["index"],
-            ("customdocumentproperties", Some("Workbook"))
+            ("customdocumentproperties" | "builtindocumentproperties", Some("Workbook"))
             | ("item", Some("DocumentProperties")) => &["index"],
             ("add", Some("DocumentProperties")) => document_properties::ADD_PARAMETERS,
+            ("addcolorscale", Some("FormatConditions")) => &["colorscaletype"],
+            ("modify", Some("ConditionValue")) => &["newtype", "newvalue"],
+            ("item", Some("ColorScaleCriteria")) | ("colorscalecriteria", Some("ColorScale")) => &["index"],
+            ("item", Some("IconSets" | "IconSet" | "IconCriteria")) | ("iconsets", Some("Workbook")) | ("iconcriteria", Some("IconSetCondition")) => &["index"],
+            ("points", Some("Series")) | ("item", Some("Points")) => &["index"],
+            ("add", Some("FormatConditions")) | ("modify", Some("FormatCondition")) => format_conditions::PARAMETERS,
+            ("create", Some("PivotCaches")) => &["sourcetype", "sourcedata", "version"],
+            ("item", Some("PivotCaches")) => &["index"],
+            ("add", Some("PivotCaches")) => &["sourcetype", "sourcedata"],
+            ("createpivottable", Some("PivotCache")) => &["tabledestination", "tablename", "readdata", "defaultversion"],
+            ("adddatafield", Some("PivotTable")) => &["field", "caption", "function"],
+            ("getpivotdata", Some("PivotTable")) => pivot_tables::GET_DATA_PARAMETERS,
+            ("addtextbox", Some("Shapes")) => &["orientation", "left", "top", "width", "height"],
+            ("addline", Some("Shapes")) => &["beginx", "beginy", "endx", "endy"],
+            ("addpicture", Some("Shapes")) => &["filename", "linktofile", "savewithdocument", "left", "top", "width", "height"],
+            ("zorder", Some("Shape")) => &["zordercmd"],
+            ("characters", Some("TextFrame")) => &["start", "length"],
+            ("addshape", Some("Shapes")) => &["type", "left", "top", "width", "height"],
+            ("flip", Some("Shape")) => &["flipcmd"],
+            ("shapes", Some("Worksheet")) | ("item", Some("Shapes" | "ShapeRange"))
+            | ("range", Some("Shapes")) => &["index"],
+            ("pivottables", Some("Worksheet")) | ("item", Some("PivotTables" | "PivotFields"))
+            | ("pivotfields" | "datafields", Some("PivotTable")) => &["index"],
+            ("item", Some("FormatConditions")) | ("formatconditions", Some("Range")) => &["index"],
+            ("modifyappliestorange", Some("FormatCondition" | "Top10" | "UniqueValues" | "AboveAverage" | "ColorScale" | "Databar")) => &["range"],
+            ("ontime", Some("Application")) => &["earliesttime", "procedure", "latesttime", "schedule"],
+            ("workbooks", Some("Application")) | ("item", Some("Workbooks")) => &["index"],
+            ("windows", Some("Application" | "Workbook")) | ("item", Some("Windows")) => &["index"],
+            ("sheets", Some("Application" | "Workbook")) | ("item", Some("Sheets")) => &["index"],
             ("add", Some("AllowEditRanges")) => &["title", "range", "password"],
             ("changepassword", Some("AllowEditRange")) => &["password"],
             ("item", Some("Worksheets" | "Areas" | "Names"))
@@ -7240,11 +8564,11 @@ impl Host for WorksheetHost<'_> {
             | ("chartobjects", Some("Worksheet"))
             | ("seriescollection", Some("Chart"))
             | ("areas", Some("Range")) => &["index"],
-            ("add", Some("Worksheets")) => &["before", "after", "count", "type"],
+            ("add", Some("Sheets" | "Worksheets")) => &["before", "after", "count", "type"],
             ("add", Some("ChartObjects")) => &["left", "top", "width", "height"],
             ("setsourcedata", Some("Chart")) => &["source", "plotby"],
             ("axes", Some("Chart")) | ("item", Some("Axes")) => &["type", "axisgroup"],
-            ("move", Some("Worksheet")) => &["before", "after"],
+            ("move" | "copy", Some("Worksheet")) => &["before", "after"],
             ("paste", Some("Worksheet")) => &["destination", "link"],
             ("add", Some("Names")) => &[
                 "name",
@@ -7274,6 +8598,8 @@ impl Host for WorksheetHost<'_> {
             ("merge", Some("Range")) => &["across"],
             ("cut", Some("Range")) => &["destination"],
             ("copy", Some("Range")) => &["destination"],
+            #[cfg(windows)]
+            ("copyfromrecordset", Some("Range")) => recordset::PARAMETERS,
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("autofill", Some("Range")) => &["destination", "type"],
             ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
@@ -7295,6 +8621,8 @@ impl Host for WorksheetHost<'_> {
             ("listobjects", Some("Worksheet")) | ("item", Some("ListObjects")) => &["index"],
             ("add", Some("ListObjects")) => list_objects::ADD_PARAMETERS,
             ("resize", Some("ListObject")) => &["range"],
+            ("add", Some("ListRows")) => &["position", "alwaysinsert"],
+            ("add", Some("ListColumns")) => &["position"],
             ("listcolumns" | "listrows", Some("ListObject"))
             | ("item", Some("ListColumns" | "ListRows")) => &["index"],
             ("filters", Some("AutoFilter")) | ("item", Some("Filters")) => &["index"],
@@ -7406,6 +8734,23 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if addins::is_caller_object(object) {
+            return self.caller.as_mut().ok_or_else(addins::caller_closed)?
+                .member(object, name, arguments);
+        }
+        if object == addins::COLLECTION || addins::index(object).is_some() {
+            return self.addin_member(object, name, arguments);
+        }
+        if let Some(target) = self.ranges.program_forms.target(object)? {
+            return self.with_program_form(target.instance, |host| host.member(target.local, name, arguments))
+                .and_then(|value| self.ranges.program_forms.wrap(target.instance, value));
+        }
+        if let Some(pivot) = self.ranges.pivots.get(object).cloned() {
+            return self.pivot_member(pivot, name, arguments);
+        }
+        if let Some(shape) = self.ranges.shapes.get(object) {
+            return self.shape_member(shape, name, arguments);
+        }
         if let Some(picture) = self.ranges.pictures.get(&object.0) {
             if !arguments.is_empty() {
                 return Err(HostError::new(450, "Picture properties take no arguments"));
@@ -7416,6 +8761,15 @@ impl Host for WorksheetHost<'_> {
                 "height" => Some(Value::Long(picture.metrics.height)),
                 _ => None,
             });
+        }
+        if let Some((worksheet, position)) = self.header_footer_picture_object(object) {
+            return self.header_footer_picture_member(worksheet, position, name, arguments);
+        }
+        if object == document_properties::BUILTINS {
+            return self.builtin_properties_member(name, arguments);
+        }
+        if let Some(index) = document_properties::builtin_index(object) {
+            return self.builtin_property_member(index, name, arguments);
         }
         if object == document_properties::COLLECTION {
             return self.custom_properties_member(name, arguments);
@@ -7489,8 +8843,29 @@ impl Host for WorksheetHost<'_> {
             };
         }
         if object == APPLICATION_OBJECT {
+            if let Some(caller) = &mut self.caller {
+                if matches!(name, "enableevents" | "displayalerts") {
+                    return caller.host.member(object, name, arguments);
+                }
+                if arguments.iter().any(|argument| {
+                    matches!(argument, Value::Object(value) if addins::is_caller_object(*value))
+                }) && matches!(name, "intersect" | "union" | "goto") {
+                    return caller.global(name, arguments);
+                }
+            }
             if let Some(function) = worksheet_functions::function(name) {
                 return self.call_worksheet_function(function, arguments, false);
+            }
+            if name == "run" {
+                if let Some((book, procedure)) = arguments.first().and_then(|value| {
+                    if let Value::Text(specification) = value { addins::split_macro(specification) } else { None }
+                }) {
+                    return self.invoke_addin(&book, procedure, &arguments[1..]);
+                }
+                return Err(HostError::new(1004, "The named VBA macro could not be resolved"));
+            }
+            if name == "addins" {
+                return self.addin_collection(arguments);
             }
             return match (name, arguments) {
                 ("pathseparator", []) => Ok(Some(Value::Text(std::path::MAIN_SEPARATOR_STR.into()))),
@@ -7502,18 +8877,28 @@ impl Host for WorksheetHost<'_> {
                     "CellFormat properties take no arguments",
                 )),
                 ("worksheetfunction", []) => self.global(name, arguments),
+                ("convertformula", arguments) => self.convert_formula(arguments).map(Some),
                 ("evaluate", arguments) => self.evaluate(self.active_worksheet, arguments),
                 ("inchestopoints" | "centimeterstopoints", _) => self.global(name, arguments),
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
                 ("goto", _) => self.goto_selection(arguments),
+                ("ontime", _) => self.schedule_macro(arguments),
                 ("inputbox", _) => self.application_input_box(arguments),
                 ("previousselections", _) => self.previous_selections(arguments),
                 ("range" | "cells" | "rows" | "columns", _) => {
-                    self.worksheet_member(self.active_worksheet, name, arguments)
+                    if self.ranges.isolated_addin {
+                        self.global(name, arguments)
+                    } else {
+                        self.worksheet_member(self.active_worksheet, name, arguments)
+                    }
                 }
                 (
                     "worksheets"
+                    | "sheets"
+                    | "workbooks"
+                    | "windows"
+                    | "activewindow"
                     | "activesheet"
                     | "activeworkbook"
                     | "calculate"
@@ -7547,10 +8932,40 @@ impl Host for WorksheetHost<'_> {
                 _ => Ok(None),
             };
         }
+        if object == WORKBOOKS_OBJECT {
+            return match (name, arguments) {
+                ("item", []) => Err(HostError::new(449, "Workbooks.Item requires Index")),
+                ("item", _) => self.workbooks(arguments),
+                ("count", []) => {
+                    if let Some(caller) = &mut self.caller {
+                        return caller.host.member(WORKBOOKS_OBJECT, "count", &[]);
+                    }
+                    Ok(Some(Value::Long(i32::from(!self.ranges.isolated_addin))))
+                }
+                ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+                ("application" | "parent", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+                ("count" | "creator" | "application" | "parent", _) => Err(HostError::new(450, "Workbooks properties take no arguments")),
+                _ => Ok(None),
+            };
+        }
+        if object == WINDOW_OBJECT || object == WINDOWS_OBJECT {
+            return self.window_member(object, name, arguments);
+        }
         if object == WORKBOOK_OBJECT {
             return match (name, arguments) {
                 ("runautomacros", _) => Ok(Some(Value::Empty)),
+                #[cfg(not(target_family = "wasm"))]
+                ("savecopyas", arguments) => self.save_workbook_copy(arguments).map(Some),
+                #[cfg(not(target_family = "wasm"))]
+                ("exportasfixedformat", _) => self.export_as_fixed_format(None, None, arguments),
+                ("pivotcaches", arguments) => self.workbook_pivot_caches(arguments),
+                ("iconsets", []) => Ok(Some(ConditionObject::IconSets.value())),
+                ("iconsets", arguments) => self.condition_member(ConditionObject::IconSets, "item", arguments),
+                ("parent", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+                ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
                 ("worksheets", _) => self.worksheets(arguments),
+                ("sheets", _) => self.sheet_tabs(arguments),
+                ("windows", _) => self.windows(arguments),
                 ("names", _) => self.names(None, arguments),
                 ("colors", _) => self.workbook_palette_colors(arguments),
                 ("protect" | "unprotect" | "protectstructure" | "protectwindows", _) => {
@@ -7575,6 +8990,7 @@ impl Host for WorksheetHost<'_> {
                 ))),
                 ("name", []) => Ok(Some(Value::Text(self.book_name.clone()))),
                 ("customdocumentproperties", arguments) => self.custom_document_properties(arguments),
+                ("builtindocumentproperties", arguments) => self.builtin_document_properties(arguments),
                 ("codename", []) => Ok(Some(Value::Text(
                     self.ranges
                         .workbook_code_name
@@ -7593,6 +9009,9 @@ impl Host for WorksheetHost<'_> {
                         .unwrap_or_default();
                     Ok(Some(Value::Text(parent.into())))
                 }
+                ("activesheet", []) if self.ranges.isolated_addin => Ok(Some(Value::Object(
+                    self.worksheet_object(self.active_worksheet),
+                ))),
                 ("activesheet", []) => self.global(name, arguments),
                 ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
                 _ => Ok(None),
@@ -7611,6 +9030,19 @@ impl Host for WorksheetHost<'_> {
                 ("count", []) => Ok(Some(Value::Long(
                     ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation()).count() as i32,
                 ))),
+                _ => Ok(None),
+            };
+        }
+        if object == SHEETS_OBJECT {
+            return match (name, arguments) {
+                ("item", []) => Err(HostError::new(449, "Sheets.Item requires Index")),
+                ("item", _) => self.sheet_tabs(arguments),
+                ("add", _) => self.add_worksheets(arguments),
+                ("parent", []) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
+                ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+                ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+                ("count", []) => Ok(Some(Value::Long(self.staged.presentation().workbook
+                    .as_ref().map_or(0, |book| book.sheets.len() as i32)))),
                 _ => Ok(None),
             };
         }
@@ -7647,8 +9079,14 @@ impl Host for WorksheetHost<'_> {
         if self.chart_type(object).is_some() {
             return self.chart_member(object, name, arguments);
         }
-        if let Some((kind, range)) = RangeFormat::from_object(object) {
-            return self.range_format_member(kind, range, name, arguments);
+        if let Some(condition) = ConditionObject::decode(object) {
+            return self.condition_member(condition, name, arguments);
+        }
+        if let Some(range) = range_format::display_format_range(object) {
+            return self.display_format_member(range, name, arguments);
+        }
+        if let Some((kind, range, display)) = RangeFormat::from_object(object) {
+            return self.range_format_member(kind, range, name, display, arguments);
         }
         if let Some(borders) = Borders::from_object(object) {
             return self.border_member(borders, name, arguments);
@@ -7710,6 +9148,12 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "hyperlinks" && range.view != RangeView::Areas {
             return self.hyperlinks(range_hyperlinks::Scope::Range(object), arguments);
+        }
+        if name == "pivottable" && range.view != RangeView::Areas {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "Range.PivotTable takes no arguments"));
+            }
+            return self.range_pivot_table(&range).map(Some);
         }
         if name == "listobject" && range.view != RangeView::Areas {
             if !arguments.is_empty() {
@@ -7855,10 +9299,19 @@ impl Host for WorksheetHost<'_> {
             (false, "autofit", _) => {
                 return self.autofit_range(&RangeObject { areas, ..range }, arguments);
             }
+            #[cfg(not(target_family = "wasm"))]
+            (false, "exportasfixedformat", _) => {
+                let [area] = areas.as_ref() else {
+                    return Err(HostError::new(1004, "Publishing requires a contiguous range"));
+                };
+                return self.export_as_fixed_format(Some(worksheet), Some(*area), arguments);
+            }
             (false, "cut", [] | [_]) => {
                 self.cut_to_range(worksheet, &areas, arguments.first())?;
                 return Ok(Some(Value::Empty));
             }
+            #[cfg(windows)]
+            (false, "copyfromrecordset", arguments) => return self.copy_from_recordset(object, arguments),
             (false, "copy", [] | [_]) => {
                 return self.copy_range(worksheet, &areas, arguments.first());
             }
@@ -8183,6 +9636,10 @@ impl Host for WorksheetHost<'_> {
                 )?;
                 return Ok(Some(Value::Empty));
             }
+            "formatconditions" if arguments.is_empty() => return Ok(Some(ConditionObject::Collection(object).value())),
+            "formatconditions" => return self.condition_member(ConditionObject::Collection(object), "item", arguments),
+            "displayformat" if arguments.is_empty() => return Ok(Some(range_format::display_format_object(object))),
+            "displayformat" => return Err(HostError::new(450, "DisplayFormat takes no arguments")),
             "font" => return Ok(Some(RangeFormat::Font.object(object))),
             "interior" => return Ok(Some(RangeFormat::Interior.object(object))),
             "validation" => return Ok(Some(validation::object(object))),
@@ -8341,12 +9798,75 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn collection_items(&mut self, object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
+        if addins::is_caller_object(object) {
+            return self.caller.as_mut().ok_or_else(addins::caller_closed)?
+                .collection_items(object);
+        }
+        if object == addins::COLLECTION {
+            return Ok(Some(self.enumerate_addins()));
+        }
+        if let Some(target) = self.ranges.program_forms.target(object)? {
+            return self.with_program_form(target.instance, |host| host.collection_items(target.local))?
+                .map(|values| values.into_iter().map(|value| {
+                    self.ranges.program_forms.wrap(target.instance, Some(value)).map(Option::unwrap)
+                }).collect())
+                .transpose();
+        }
+        if self.point_object_type(object) == Some("Points") {
+            return self.enumerate_chart_points(object);
+        }
+        if let Some(labels) = self.enumerate_data_labels(object)? {
+            return Ok(Some(labels));
+        }
+        if let Some(pivot) = self.ranges.pivots.get(object).cloned() {
+            return self.enumerate_pivot(pivot);
+        }
+        match self.ranges.shapes.get(object) {
+            Some(shapes::Object::Collection(sheet)) => return self.enumerate_shapes(sheet).map(Some),
+            Some(shapes::Object::Range(sheet, index)) => return self.enumerate_shape_range(sheet, index).map(Some),
+            _ => {}
+        }
+        match ConditionObject::decode(object) {
+            Some(ConditionObject::ScaleCriteria(index)) => return self.enumerate_color_scale_criteria(index).map(Some),
+            Some(ConditionObject::Collection(range)) => return self.enumerate_conditions(range).map(Some),
+            Some(ConditionObject::IconSets) => return self.enumerate_icon_sets(None).map(Some),
+            Some(ConditionObject::IconSet(index)) => return Ok(Some(Self::enumerate_icons(index))),
+            Some(ConditionObject::IconCriteria(index)) => return self.enumerate_icon_sets(Some(index)).map(Some),
+            _ => {}
+        }
+        if object == document_properties::BUILTINS {
+            return Ok(Some(self.enumerate_builtin_properties()));
+        }
         if object == document_properties::COLLECTION {
             return self.enumerate_document_properties();
         }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
             return self.ranges.automation.collection_items(object);
+        }
+        if object == WORKBOOKS_OBJECT {
+            if let Some(caller) = &mut self.caller {
+                return caller.enumerate_workbooks();
+            }
+            return Ok(Some(if self.ranges.isolated_addin { Vec::new() } else {
+                vec![Value::Object(WORKBOOK_OBJECT)]
+            }));
+        }
+        if object == WINDOWS_OBJECT {
+            return Ok(Some(vec![Value::Object(WINDOW_OBJECT)]));
+        }
+        if object == SHEETS_OBJECT {
+            let Some(book) = &self.staged.presentation().workbook else {
+                return Ok(Some(Vec::new()));
+            };
+            if book.sheets.len() > MAX_RANGE_OBJECTS {
+                return Err(HostError::new(28, "Too many sheets to enumerate"));
+            }
+            let ids = book.sheets.iter().map(|entry| {
+                entry.worksheet_id().filter(|_| !entry.other)
+                    .ok_or_else(|| HostError::new(438, "This sheet type is unavailable to VBA"))
+            }).collect::<Result<Vec<_>, _>>()?;
+            return Ok(Some(ids.into_iter().map(|id| Value::Object(self.worksheet_object(id))).collect()));
         }
         if object == WORKSHEETS_OBJECT {
             let sheets: Vec<_> = ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation())
@@ -8460,15 +9980,38 @@ impl Host for WorksheetHost<'_> {
         object: ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if addins::is_caller_object(object) {
+            return self.caller.as_mut().ok_or_else(addins::caller_closed)?
+                .default_member(object, arguments);
+        }
+        if object == addins::COLLECTION {
+            return self.addin_member(object, "item", arguments);
+        }
+        if let Some(target) = self.ranges.program_forms.target(object)? {
+            return self.with_program_form(target.instance, |host| host.default_member(target.local, arguments))
+                .and_then(|value| self.ranges.program_forms.wrap(target.instance, value));
+        }
+        if self.point_object_type(object) == Some("Points")
+            || self.labels_identity(object).is_some()
+        {
+            return self.chart_member(object, "item", arguments);
+        }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
             return self.ranges.automation.member(object, "item", arguments);
+        }
+        if let Some(condition @ (ConditionObject::Collection(_) | ConditionObject::ScaleCriteria(_) | ConditionObject::IconCriteria(_) | ConditionObject::IconSets | ConditionObject::IconSet(_))) = ConditionObject::decode(object) {
+            return self.condition_member(condition, "item", arguments);
         }
         if object == FORM_OBJECT && matches!(arguments, [Value::Text(_)]) {
             return self.form_member(object, "controls", arguments);
         }
         if object == WORKSHEETS_OBJECT
+            || object == SHEETS_OBJECT
+            || object == WORKBOOKS_OBJECT
+            || object == WINDOWS_OBJECT
             || object == document_properties::COLLECTION
+            || object == document_properties::BUILTINS
             || self.control_collection_parent(object).is_some()
             || self.names_scope(object).is_some()
             || self.edit_ranges_sheet(object).is_some()
@@ -8476,6 +10019,8 @@ impl Host for WorksheetHost<'_> {
             || matches!(self.ranges.threads.get(object), Some(threaded_comments::ThreadObject::Collection(_)))
             || self.hyperlinks_scope(object).is_some()
             || self.list_objects_sheet(object).is_some()
+            || self.ranges.pivots.get(object).is_some_and(pivot_tables::Object::is_collection)
+            || self.ranges.shapes.get(object).is_some_and(shapes::Object::is_collection)
             || self
                 .ranges
                 .tables
@@ -8537,6 +10082,18 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn member_takes_string(&self, object: ObjectHandle, name: &str) -> bool {
+        if self.point_object_type(object) == Some("DataLabel") && matches!(name, "text" | "caption") {
+            return true;
+        }
+        if let Ok(Some(target)) = self.ranges.program_forms.target(object) {
+            return self.ranges.program_forms.takes_string(target, name);
+        }
+        if self.name_key(object).is_some() && matches!(name, "name" | "namelocal") {
+            return true;
+        }
+        if self.ranges.tables.key(object).is_some() && matches!(name, "name" | "displayname") {
+            return true;
+        }
         if object == FORM_OBJECT {
             return matches!(name, "tag" | "caption");
         }
@@ -8548,10 +10105,13 @@ impl Host for WorksheetHost<'_> {
 
     fn handles_reference_member_assignment(&self, object: ObjectHandle, name: &str) -> bool {
         #[cfg(windows)]
-        if name == "item" && self.ranges.automation.type_name(object) == Some("Dictionary") {
+        if self.ranges.automation.accepts_object_assignment(object, name) {
             return true;
         }
         if name == "picture" && self.object_type(object) == Some("Image") {
+            return true;
+        }
+        if name == "iconset" && self.object_type(object) == Some("IconSetCondition") {
             return true;
         }
         name == "activecontrol"
@@ -8565,6 +10125,34 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if addins::is_caller_object(object) {
+            return self.caller.as_mut().ok_or_else(addins::caller_closed)?
+                .set_member(object, name, arguments, value);
+        }
+        if let Some((worksheet, position)) = self.header_footer_picture_object(object) {
+            return self.set_header_footer_picture_member(worksheet, position, name, arguments, value);
+        }
+        if let Some(index) = document_properties::builtin_index(object) {
+            return self.set_builtin_property(index, name, arguments, value);
+        }
+        if let Some(index) = document_properties::property_index(object) {
+            return self.set_custom_property(index, name, arguments, value);
+        }
+        if let Some(index) = addins::index(object) {
+            return self.set_addin_member(index, name, arguments, value);
+        }
+        if let Some(target) = self.ranges.program_forms.target(object)? {
+            return self.with_program_form(target.instance, |host| host.set_member(target.local, name, arguments, value));
+        }
+        if object == WINDOW_OBJECT {
+            return self.set_window_member(name, arguments, value);
+        }
+        if let Some(pivot) = self.ranges.pivots.get(object).cloned() {
+            return self.set_pivot_member(pivot, name, arguments, value);
+        }
+        if let Some(shape) = self.ranges.shapes.get(object) {
+            return self.set_shape_member(shape, name, arguments, value);
+        }
         if object == WORKBOOK_OBJECT && name == "date1904" && arguments.is_empty() {
             let date1904 = address_flag(Some(&value), false)?;
             if self
@@ -8598,16 +10186,31 @@ impl Host for WorksheetHost<'_> {
         if self.name_key(object).is_some() {
             return self.set_name_member(object, name, arguments, value);
         }
+        if let Some(part) = self.ranges.tables.parts.part(object) {
+            return self.set_list_part_member(part, name, arguments, value);
+        }
         if self.ranges.tables.key(object).is_some() {
             return self.set_list_object_member(object, name, arguments, value);
         }
         if self.chart_type(object).is_some() {
             return self.set_chart_member(object, name, arguments, value);
         }
-        if let Some((kind, range)) = RangeFormat::from_object(object) {
+        if let Some(condition) = ConditionObject::decode(object) {
+            return self.set_condition_member(condition, name, arguments, value);
+        }
+        if range_format::display_format_range(object).is_some() {
+            return Err(HostError::new(438, "DisplayFormat is read-only"));
+        }
+        if let Some((kind, range, display)) = RangeFormat::from_object(object) {
+            if display {
+                return Err(HostError::new(438, "DisplayFormat is read-only"));
+            }
             return self.set_range_format_member(kind, range, name, arguments, value);
         }
         if let Some(borders) = Borders::from_object(object) {
+            if borders.display {
+                return Err(HostError::new(438, "DisplayFormat is read-only"));
+            }
             return self.set_border_member(borders, name, arguments, value);
         }
         if let Some(range) = validation::from_object(object) {
@@ -8697,6 +10300,12 @@ impl Host for WorksheetHost<'_> {
             return Err(HostError::new(438, "Worksheet range is unavailable"));
         }
         if object == APPLICATION_OBJECT {
+            if let Some(caller) = &mut self.caller
+                && matches!(name, "enableevents" | "displayalerts")
+                && arguments.is_empty()
+            {
+                caller.host.set_member(object, name, arguments, value.clone())?;
+            }
             if name == "cutcopymode" && arguments.is_empty() {
                 if !address_flag(Some(&value), false)? {
                     self.clipboard = None;
@@ -8920,6 +10529,32 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     #[test]
+    fn vba_get_object_binds_the_loaded_workbook_and_application() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Customer.xlsm");
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(path.to_string_lossy().into_owned()));
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, worksheet, r#"
+Sub BindObjects()
+    Dim book As Object, instance As Object
+    Set instance = VBA.Interaction.GetObject(Class:="Excel.Application")
+    Set book = GetObject(Class:="Excel.SheetMacroEnabled.12", PathName:=ThisWorkbook.FullName)
+    Debug.Print instance Is Application, book Is ThisWorkbook
+    Range("A1").Value2 = 15
+    Debug.Print book.Worksheets(1).Range("A1").Value2
+    On Error Resume Next
+    Set book = GetObject("Another.xlsm")
+    Debug.Print Err.Number, book Is ThisWorkbook
+    Err.Clear
+    Set instance = GetObject(Class:="Unavailable.TestClass")
+    Debug.Print Err.Number, instance Is Application
+End Sub
+"#, "BindObjects", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue", "15", "432\tTrue", "429\tTrue"]);
+    }
+
+    #[test]
     fn vba_moves_form_controls_and_dispatches_parent_layout() {
         use super::{ControlKind, FormTab, FormTabStrip, RuntimeControl, RuntimeForm};
         let mut document = Document::new(blank(Kind::Workbook));
@@ -8979,6 +10614,7 @@ mod tests {
             width: 200.,
             height: 100.,
             close_requested: false,
+            visibility: Default::default(),
             abrupt_end: false,
             return_integer: None,
             focus: Default::default(),
@@ -9539,7 +11175,7 @@ End Sub
             worksheet,
             r#"Sub Probe()
 Dim d As Object
-Set d = CreateObject("Scripting.Dictionary")
+Set d = CreateObject("Unavailable.UnknownClass")
 End Sub"#,
             "Probe",
             &[],
@@ -11924,6 +13560,48 @@ End Sub
             ]
         );
         assert_eq!(document.undo_len(), 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn vba_workbook_save_copy_as_preserves_original_and_saves_staged_cells() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("Original.xlsx");
+        let bytes = ibis_formats::blank_file(Kind::Workbook).unwrap();
+        std::fs::write(&original, &bytes).unwrap();
+        let workbook = ibis_formats::open(bytes.clone()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        document.set_file(Some(original.to_str().unwrap().to_owned()));
+        let worksheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(r#"
+Sub Main()
+    Range("A1").Value2 = 42
+    ThisWorkbook.SaveCopyAs FileName:="Copy.xlsx"
+    Range("A1").Value2 = 17
+    On Error Resume Next
+    ThisWorkbook.SaveCopyAs "Copy.xlsx"
+    Debug.Print Err.Number
+    ThisWorkbook.SaveCopyAs "Original.xlsx"
+    Debug.Print Err.Number
+    ThisWorkbook.SaveCopyAs "../outside.xlsx"
+    Debug.Print Err.Number
+    ThisWorkbook.SaveCopyAs "Wrong.xlsm"
+    Debug.Print Err.Number
+    Debug.Print ThisWorkbook.Name, Range("A1").Value2
+End Sub
+"#).unwrap();
+        runner.set_workbook_source(Some(workbook.source.into()));
+        let result = runner.invoke(&mut document, worksheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["58", "70", "70", "1004", "Original.xlsx\t17"]);
+        let output = std::fs::read(directory.path().join("Copy.xlsx")).unwrap();
+        let copied = ibis_formats::open(output).unwrap();
+        let mut copy = Document::new(copied.presentation);
+        let copy_sheet = copy.presentation().slides[0].id;
+        let readback = WorkbookMacro::load("Sub Main()\n Debug.Print Range(\"A1\").Value2\nEnd Sub")
+            .unwrap().invoke(&mut copy, copy_sheet, "Main", &[]).unwrap();
+        assert_eq!(readback.immediate_output, ["42"]);
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
+        assert_eq!(document.undo_len(), 1);
     }
 
     #[test]
@@ -14511,6 +16189,100 @@ End Sub
         assert_eq!(sheet.columns[0], expected.0);
         assert!(!sheet.custom_columns.contains(&0));
         assert!(sheet.custom_columns.contains(&1));
+    }
+
+    #[test]
+    fn vba_application_run_resolves_the_current_workbook_and_passes_argument_values() {
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some("/tmp/Sale's.xlsm".into()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim x As Long, book As Workbook, collection As Workbooks
+    x = 5
+    Set collection = Application.Workbooks
+    Set book = collection.Item(Index:="sale's.xlsm")
+    Debug.Print book Is ThisWorkbook, collection.Count, Workbooks(1) Is book
+    Debug.Print Application.Run("'Sale''s.xlsm'!Twice", x, 3), x
+    For Each book In Workbooks
+        Debug.Print book.Name
+    Next
+    On Error Resume Next
+    Application.Run "'other.xlsm'!Twice", 8
+    Debug.Print Err.Number
+End Sub
+Public Function Twice(ByRef x As Long, Optional multiplier As Long = 2) As Long
+    x = x * multiplier
+    Twice = x
+End Function
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\t1\tTrue", "15\t5", "Sale's.xlsm", "1004"]);
+    }
+
+    #[test]
+    fn vba_worksheet_copy_supports_named_placement_without_aliasing_cells() {
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Prepare()
+    Range("A1").Value2 = 40
+    Range("B1").Formula = "=A1+2"
+    Worksheets.Add After:=Worksheets(1)
+End Sub
+Sub CopySheet()
+    Worksheets(1).Copy After:=Worksheets(2)
+    Debug.Print ActiveSheet.Index, Worksheets.Count, Range("B1").Value2
+    Range("A1").Value2 = 100
+    Debug.Print Worksheets(1).Range("A1").Value2, Range("B1").Value2
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "Prepare", &[]).unwrap();
+        let output = run_workbook_macro(&mut document, sheet, source, "CopySheet", &[])
+            .unwrap().immediate_output;
+        assert_eq!(output, ["3\t3\t42", "40\t102"]);
+        assert!(document.undo());
+        assert_eq!(document.presentation().slides.len(), 2);
+    }
+
+    #[test]
+    fn vba_worksheet_copy_keeps_independent_drawings_and_alternative_text() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Prepare()
+    Dim item As Shape
+    Set item = ActiveSheet.Shapes.AddShape(msoShapeRectangle, 10, 20, 30, 40)
+    item.Name = "Badge"
+    item.AlternativeText = "Original drawing"
+    item.Fill.ForeColor.RGB = RGB(10, 23, 123)
+End Sub
+Sub CopyDrawing()
+    Worksheets(1).Copy After:=Worksheets(1)
+    Dim original As Shape, duplicate As Shape
+    Set original = Worksheets(1).Shapes("Badge")
+    Set duplicate = Worksheets(2).Shapes("Badge")
+    Debug.Print original Is duplicate, duplicate.AlternativeText
+    duplicate.Left = 50
+    Debug.Print original.Left, duplicate.Left
+End Sub
+Sub CheckDrawing()
+    Debug.Print Worksheets(1).Shapes("Badge").Left, Worksheets(2).Shapes("Badge").Left
+    Debug.Print Worksheets(2).Shapes("Badge").AlternativeText
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "Prepare", &[]).unwrap();
+        let result = run_workbook_macro(&mut document, sheet, source, "CopyDrawing", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False\tOriginal drawing", "10\t50"]);
+        assert!(document.undo());
+        assert_eq!(document.presentation().slides.len(), 1);
+        assert!(document.redo());
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let mut document = Document::new(ibis_formats::open(bytes).unwrap().presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, sheet, source, "CheckDrawing", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["10\t50", "Original drawing"]);
     }
 
     #[test]

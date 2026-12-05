@@ -1,0 +1,1433 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use ibis_doc_model::{
+    CellRange, Command, PivotAxis, PivotSource, PivotTable, SheetCommand, SlideId,
+};
+use ibis_vba::{HostError, ObjectHandle, Value};
+
+use super::{
+    APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, RangeObject, RangeView,
+    WORKBOOK_OBJECT, WorksheetHost, XL_CREATOR_CODE, excel_index, range_count,
+};
+
+pub(super) const GET_DATA_PARAMETERS: &[&str] = &[
+    "datafield",
+    "field1",
+    "item1",
+    "field2",
+    "item2",
+    "field3",
+    "item3",
+    "field4",
+    "item4",
+    "field5",
+    "item5",
+    "field6",
+    "item6",
+    "field7",
+    "item7",
+    "field8",
+    "item8",
+    "field9",
+    "item9",
+    "field10",
+    "item10",
+    "field11",
+    "item11",
+    "field12",
+    "item12",
+    "field13",
+    "item13",
+    "field14",
+    "item14",
+];
+
+const BASE: u64 = 1 << 46;
+const MAX_SOURCE_CELLS: u64 = 1_000_000;
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Object {
+    Collection(SlideId),
+    Caches,
+    Cache(usize),
+    Table(SlideId, String),
+    Fields(SlideId, String),
+    Field(SlideId, String, usize),
+    DataFields(SlideId, String),
+    DataField(SlideId, String, String),
+}
+
+impl Object {
+    pub(super) fn class(&self) -> &'static str {
+        match self {
+            Self::Collection(_) => "PivotTables",
+            Self::Caches => "PivotCaches",
+            Self::Cache(_) => "PivotCache",
+            Self::Table(_, _) => "PivotTable",
+            Self::Fields(..) | Self::DataFields(..) => "PivotFields",
+            Self::Field(..) | Self::DataField(..) => "PivotField",
+        }
+    }
+
+    pub(super) fn is_collection(&self) -> bool {
+        matches!(
+            self,
+            Self::Collection(_) | Self::Caches | Self::Fields(..) | Self::DataFields(..)
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Objects {
+    objects: Vec<Object>,
+    handles: BTreeMap<Object, ObjectHandle>,
+    caches: Vec<Option<WorksheetCache>>,
+    attached: BTreeMap<(SlideId, String), usize>,
+    imported_parts: BTreeMap<String, usize>,
+}
+
+#[derive(Clone)]
+struct WorksheetCache {
+    worksheet: SlideId,
+    area: CellRange,
+    name: Option<String>,
+    pending: Option<String>,
+}
+
+impl Objects {
+    pub(super) fn get(&self, handle: ObjectHandle) -> Option<&Object> {
+        let index = usize::try_from(handle.0.checked_sub(BASE)?).ok()?;
+        self.objects.get(index)
+    }
+
+    fn register(&mut self, object: Object) -> Result<Value, HostError> {
+        if let Some(handle) = self.handles.get(&object) {
+            return Ok(Value::Object(*handle));
+        }
+        if self.objects.len() >= MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "VBA PivotTable object limit exceeded"));
+        }
+        let handle = ObjectHandle(BASE + self.objects.len() as u64);
+        self.objects.push(object.clone());
+        self.handles.insert(object, handle);
+        Ok(Value::Object(handle))
+    }
+
+    fn table(&mut self, sheet: SlideId, name: &str) -> Result<Value, HostError> {
+        self.register(Object::Table(sheet, name.to_lowercase()))
+    }
+}
+
+fn missing_table() -> HostError {
+    HostError::new(1004, "PivotTable is unavailable")
+}
+
+impl WorksheetHost<'_> {
+    pub(super) fn workbook_pivot_caches(
+        &mut self,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "PivotCaches takes no arguments"));
+        }
+        self.ranges.pivots.register(Object::Caches).map(Some)
+    }
+
+    fn sync_pivot_caches(&mut self) -> Result<(), HostError> {
+        let presentation = self.staged.presentation();
+        let mut discovered = Vec::new();
+        for slide in &presentation.slides {
+            let Some(worksheet) = ibis_doc_model::sheet_calc::sheet_of_slide(slide) else {
+                continue;
+            };
+            for pivot in &worksheet.pivots {
+                let key = (slide.id, pivot.name.to_lowercase());
+                if self.ranges.pivots.attached.contains_key(&key) {
+                    continue;
+                }
+                if discovered.len() == MAX_RANGE_OBJECTS {
+                    return Err(HostError::new(28, "Too many worksheet PivotCaches"));
+                }
+                let source = ibis_formats::pivot_source_range(presentation, worksheet, pivot)
+                    .and_then(|(source, area)| {
+                        let slide = presentation.slides.iter().find(|slide| {
+                            ibis_doc_model::sheet_calc::sheet_of_slide(slide)
+                                .is_some_and(|sheet| std::ptr::eq(sheet.as_ref(), source))
+                        })?;
+                        Some(WorksheetCache {
+                            worksheet: slide.id,
+                            area,
+                            name: pivot.source.name.clone(),
+                            pending: pivot.pending_cache.clone(),
+                        })
+                    });
+                let saved_or_pending = pivot
+                    .cache_part
+                    .clone()
+                    .or_else(|| pivot.pending_cache.clone());
+                discovered.push((key, saved_or_pending, source));
+            }
+        }
+        for (key, part, source) in discovered {
+            let objects = &mut self.ranges.pivots;
+            let index = if let Some(index) = part
+                .as_ref()
+                .and_then(|part| objects.imported_parts.get(part))
+                .copied()
+            {
+                index
+            } else {
+                let index = objects.caches.len();
+                if index == MAX_RANGE_OBJECTS {
+                    return Err(HostError::new(28, "Too many worksheet PivotCaches"));
+                }
+                objects.caches.push(source);
+                if let Some(part) = part {
+                    objects.imported_parts.insert(part, index);
+                }
+                index
+            };
+            objects.attached.insert(key, index);
+        }
+        Ok(())
+    }
+
+    fn report_cache(&mut self, sheet: SlideId, key: String) -> Result<Value, HostError> {
+        self.sync_pivot_caches()?;
+        let index = *self
+            .ranges
+            .pivots
+            .attached
+            .get(&(sheet, key))
+            .ok_or_else(missing_table)?;
+        self.ranges.pivots.register(Object::Cache(index))
+    }
+
+    fn cache_source(&self, index: usize) -> Result<&WorksheetCache, HostError> {
+        self.ranges
+            .pivots
+            .caches
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| HostError::new(1004, "This PivotCache has no local worksheet source"))
+    }
+
+    fn cache_reference(
+        &self,
+        value: &Value,
+        source: bool,
+    ) -> Result<(SlideId, CellRange, Option<String>), HostError> {
+        let invalid = || {
+            HostError::new(
+                1004,
+                "PivotTable requires one contiguous area in this workbook",
+            )
+        };
+        let start_sheet = self.active_worksheet;
+        let (sheet, areas, name) = match value {
+            Value::Object(handle) => {
+                let range = self.range(*handle)?;
+                (range.worksheet, range.areas.to_vec(), None)
+            }
+            Value::Text(text) => {
+                if source {
+                    let presentation = self.staged.presentation();
+                    for slide in &presentation.slides {
+                        if let Some(table) = ibis_doc_model::sheet_calc::sheet_of_slide(slide)
+                            .and_then(|sheet| {
+                                sheet
+                                    .tables
+                                    .iter()
+                                    .find(|table| table.name.eq_ignore_ascii_case(text))
+                            })
+                        {
+                            let mut area = table.range;
+                            area.last_row = area.last_row.saturating_sub(table.totals_rows);
+                            return Ok((slide.id, area, Some(table.name.clone())));
+                        }
+                    }
+                }
+                if let Some((sheet, areas)) = self.defined_range_on(start_sheet, text)? {
+                    let name = self
+                        .staged
+                        .presentation()
+                        .workbook
+                        .as_ref()
+                        .and_then(|book| {
+                            book.names
+                                .iter()
+                                .find(|name| name.name.eq_ignore_ascii_case(text))
+                                .map(|name| name.name.clone())
+                        });
+                    (sheet, areas, source.then_some(name).flatten())
+                } else {
+                    use ibis_calc::formula::{Expr, parse, r1c1_reference_to_a1};
+                    let source = text.trim().trim_start_matches('=');
+                    let a1 = r1c1_reference_to_a1(source, None);
+                    let expr = parse(a1.as_deref().unwrap_or(source)).map_err(|_| invalid())?;
+                    let Expr::Ref(reference) = expr else {
+                        return Err(invalid());
+                    };
+                    let (sheet, area) = self
+                        .local_reference_area(start_sheet, reference)
+                        .ok_or_else(invalid)?;
+                    (sheet, vec![area], None)
+                }
+            }
+            Value::Missing => return Err(HostError::new(449, "PivotTable requires a range")),
+            _ => return Err(HostError::new(13, "Invalid PivotTable range")),
+        };
+        let [area] = areas.as_slice() else {
+            return Err(invalid());
+        };
+        Ok((sheet, *area, name))
+    }
+
+    fn pivot_cache_member(
+        &mut self,
+        object: Object,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if object == Object::Caches {
+            self.sync_pivot_caches()?;
+        }
+        let value = match (object, name, arguments) {
+            (_, "parent", []) => Value::Object(WORKBOOK_OBJECT),
+            (_, "application", []) => Value::Object(APPLICATION_OBJECT),
+            (_, "creator", []) => Value::Long(XL_CREATOR_CODE),
+            (Object::Caches, "count", []) => Value::Long(self.ranges.pivots.caches.len() as i32),
+            (Object::Caches, "item", [] | [Value::Missing]) => {
+                return Err(HostError::new(449, "PivotCaches.Item requires Index"));
+            }
+            (Object::Caches, "item", [value]) => {
+                let index = excel_index(value, u32::MAX)? as usize;
+                if index >= self.ranges.pivots.caches.len() {
+                    return Err(HostError::new(9, "PivotCache index is out of range"));
+                }
+                self.ranges.pivots.register(Object::Cache(index))?
+            }
+            (Object::Cache(index), "index", []) => Value::Long(index as i32 + 1),
+            (Object::Cache(index), "sourcetype", []) => {
+                self.cache_source(index)?;
+                Value::Long(1)
+            }
+            (Object::Cache(index), "sourcedata", []) => {
+                let source = self.cache_source(index)?;
+                match &source.name {
+                    Some(name) => Value::Text(name.clone()),
+                    None => {
+                        let sheet = self
+                            .staged
+                            .presentation()
+                            .slide(source.worksheet)
+                            .and_then(|slide| slide.name.as_deref())
+                            .ok_or_else(missing_table)?;
+                        let area = source.area;
+                        Value::Text(format!(
+                            "{}!R{}C{}:R{}C{}",
+                            ibis_formats::quote_sheet(sheet),
+                            area.first_row + 1,
+                            area.first_column + 1,
+                            area.last_row + 1,
+                            area.last_column + 1
+                        ))
+                    }
+                }
+            }
+            (Object::Caches, "create" | "add", arguments) => {
+                if arguments.len() > if name == "add" { 2 } else { 3 } {
+                    return Err(HostError::new(450, "Wrong number of PivotCaches arguments"));
+                }
+                if required_long(arguments.first())? != 1 {
+                    return Err(HostError::new(
+                        1004,
+                        "PivotCaches requires a worksheet source (xlDatabase)",
+                    ));
+                }
+                check_version(arguments.get(2))?;
+                let (worksheet, area, name) =
+                    self.cache_reference(arguments.get(1).unwrap_or(&Value::Missing), true)?;
+                self.validate_pivot_source(area)?;
+                let index = self.ranges.pivots.caches.len();
+                let result = self.ranges.pivots.register(Object::Cache(index))?;
+                self.ranges.pivots.caches.push(Some(WorksheetCache {
+                    worksheet,
+                    area,
+                    name,
+                    pending: Some(uuid::Uuid::new_v4().to_string()),
+                }));
+                result
+            }
+            (Object::Cache(index), "createpivottable", arguments) => {
+                return self.create_pivot_table(index, arguments).map(Some);
+            }
+            _ => return unrecognized(name, &["sourcetype"]),
+        };
+        Ok(Some(value))
+    }
+
+    fn validate_pivot_source(&self, area: CellRange) -> Result<(), HostError> {
+        if area.first_row == area.last_row {
+            return Err(HostError::new(
+                1004,
+                "PivotTable source requires data and column headers",
+            ));
+        }
+        if range_count(area) > MAX_SOURCE_CELLS.saturating_sub(self.pivot_source_cells) {
+            return Err(HostError::new(28, "VBA PivotTable source limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn create_pivot_table(
+        &mut self,
+        cache: usize,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        if arguments.len() > 4 {
+            return Err(HostError::new(
+                450,
+                "Wrong number of CreatePivotTable arguments",
+            ));
+        }
+        check_version(arguments.get(3))?;
+        if let Some(value) = arguments.get(2).filter(|value| **value != Value::Missing) {
+            if !matches!(value, Value::Boolean(_)) {
+                return Err(HostError::new(
+                    13,
+                    "CreatePivotTable ReadData requires a Boolean",
+                ));
+            }
+        }
+        let (sheet, destination, _) =
+            self.cache_reference(arguments.first().unwrap_or(&Value::Missing), false)?;
+        let mut source = self.cache_source(cache)?.clone();
+        if let Some(name) = source.name.as_ref()
+            && let Ok((worksheet, area, _)) = self.cache_reference(&Value::Text(name.clone()), true)
+        {
+            source.worksheet = worksheet;
+            source.area = area;
+        }
+        self.validate_pivot_source(source.area)?;
+        let presentation = self.staged.presentation();
+        let exists = |name: &str| {
+            presentation
+                .slides
+                .iter()
+                .filter_map(ibis_doc_model::sheet_calc::sheet_of_slide)
+                .flat_map(|sheet| &sheet.pivots)
+                .any(|pivot| pivot.name.eq_ignore_ascii_case(name))
+        };
+        let name = match arguments.get(1) {
+            Some(Value::Text(name)) if !name.is_empty() && !exists(name) => name.clone(),
+            Some(Value::Text(name)) if !name.is_empty() => {
+                return Err(HostError::new(1004, "PivotTable name already exists"));
+            }
+            None | Some(Value::Empty | Value::Missing | Value::Text(_)) => (1..)
+                .map(|i| format!("PivotTable{i}"))
+                .find(|name| !exists(name))
+                .ok_or_else(missing_table)?,
+            _ => {
+                return Err(HostError::new(
+                    13,
+                    "CreatePivotTable TableName requires text",
+                ));
+            }
+        };
+        let data = ibis_doc_model::pivot::source_data(self.sheet(source.worksheet)?, source.area);
+        let mut headings = std::collections::BTreeSet::new();
+        if data
+            .headings
+            .iter()
+            .any(|heading| heading.trim().is_empty() || !headings.insert(heading.to_lowercase()))
+        {
+            return Err(HostError::new(
+                1004,
+                "PivotTable source has invalid column headers",
+            ));
+        }
+        self.pivot_source_cells += range_count(source.area);
+        let sheet_name = presentation
+            .slide(source.worksheet)
+            .and_then(|slide| slide.name.clone())
+            .ok_or_else(missing_table)?;
+        let mut pivot = PivotTable::new(
+            &name,
+            PivotSource {
+                range: Some(source.area),
+                sheet: Some(sheet_name),
+                name: source.name,
+            },
+            &data,
+            destination.first_row,
+            destination.first_column,
+        );
+        pivot.pending_cache = source.pending;
+        let index = self.sheet(sheet)?.pivots.len();
+        let object = Object::Table(sheet, name.to_lowercase());
+        if !self.ranges.pivots.handles.contains_key(&object)
+            && self.ranges.pivots.objects.len() >= MAX_RANGE_OBJECTS
+        {
+            return Err(HostError::new(28, "VBA PivotTable object limit exceeded"));
+        }
+        self.rebuild_pivot_table(sheet, index, Some(pivot))?;
+        self.ranges
+            .pivots
+            .attached
+            .insert((sheet, name.to_lowercase()), cache);
+        self.ranges.pivots.register(object)
+    }
+
+    pub(super) fn worksheet_pivot_tables(
+        &mut self,
+        sheet: SlideId,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if matches!(arguments, [] | [Value::Missing]) {
+            self.ranges
+                .pivots
+                .register(Object::Collection(sheet))
+                .map(Some)
+        } else {
+            self.pivot_member(Object::Collection(sheet), "item", arguments)
+        }
+    }
+
+    pub(super) fn enumerate_pivot(
+        &mut self,
+        object: Object,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        match object {
+            Object::Caches => {
+                self.sync_pivot_caches()?;
+                (0..self.ranges.pivots.caches.len())
+                    .map(|index| self.ranges.pivots.register(Object::Cache(index)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some)
+            }
+            Object::Collection(sheet) => self.enumerate_pivot_tables(sheet).map(Some),
+            Object::Fields(sheet, key) => {
+                let count = self.table(sheet, &key)?.1.fields.len();
+                if count > MAX_RANGE_OBJECTS {
+                    return Err(HostError::new(28, "Too many PivotFields to enumerate"));
+                }
+                (0..count)
+                    .map(|field| {
+                        self.ranges
+                            .pivots
+                            .register(Object::Field(sheet, key.clone(), field))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some)
+            }
+            Object::DataFields(sheet, key) => {
+                let fields = &self.table(sheet, &key)?.1.data_fields;
+                if fields.len() > MAX_RANGE_OBJECTS {
+                    return Err(HostError::new(28, "Too many data fields to enumerate"));
+                }
+                let captions: Vec<_> = fields
+                    .iter()
+                    .map(|field| field.name.to_lowercase())
+                    .collect();
+                captions
+                    .into_iter()
+                    .map(|caption| {
+                        self.ranges
+                            .pivots
+                            .register(Object::DataField(sheet, key.clone(), caption))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn table(&self, sheet: SlideId, key: &str) -> Result<(usize, &PivotTable), HostError> {
+        self.sheet(sheet)?
+            .pivots
+            .iter()
+            .enumerate()
+            .find(|(_, pivot)| pivot.name.to_lowercase() == key)
+            .ok_or_else(missing_table)
+    }
+
+    fn enumerate_pivot_tables(&mut self, sheet: SlideId) -> Result<Vec<Value>, HostError> {
+        let pivots = &self.sheet(sheet)?.pivots;
+        if pivots.len() > MAX_RANGE_OBJECTS {
+            return Err(HostError::new(28, "Too many PivotTables to enumerate"));
+        }
+        let names: Vec<_> = pivots.iter().map(|pivot| pivot.name.clone()).collect();
+        names
+            .iter()
+            .map(|name| self.ranges.pivots.table(sheet, name))
+            .collect()
+    }
+
+    pub(super) fn range_pivot_table(&mut self, range: &RangeObject) -> Result<Value, HostError> {
+        let top_left = range.areas.first().ok_or_else(missing_table)?;
+        let contains = |area: CellRange| {
+            (area.first_row..=area.last_row).contains(&top_left.first_row)
+                && (area.first_column..=area.last_column).contains(&top_left.first_column)
+        };
+        let name = self
+            .sheet(range.worksheet)?
+            .pivots
+            .iter()
+            .find(|pivot| {
+                contains(pivot.location)
+                    || crate::pivot_protect::page_block(pivot).is_some_and(contains)
+            })
+            .ok_or_else(missing_table)?
+            .name
+            .clone();
+        self.ranges.pivots.table(range.worksheet, &name)
+    }
+
+    pub(super) fn pivot_member(
+        &mut self,
+        object: Object,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        match object {
+            Object::Caches | Object::Cache(_) => {
+                return self.pivot_cache_member(object, name, arguments);
+            }
+            Object::Fields(sheet, key) => {
+                return self.pivot_fields_member(sheet, key, name, arguments);
+            }
+            Object::DataFields(sheet, key) => {
+                return self.data_fields_member(sheet, key, name, arguments);
+            }
+            Object::DataField(sheet, key, caption) => {
+                return self.data_field_member(sheet, &key, &caption, name, arguments);
+            }
+            Object::Field(sheet, key, field) => {
+                return self.pivot_field_member(sheet, &key, field, name, arguments);
+            }
+            _ => {}
+        }
+        let sheet = match &object {
+            Object::Collection(sheet) | Object::Table(sheet, _) => *sheet,
+            _ => unreachable!(),
+        };
+        let pivots = &self.sheet(sheet)?.pivots;
+        let value = match (name, arguments) {
+            ("parent", []) => Value::Object(self.worksheet_object(sheet)),
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            _ => match object {
+                Object::Collection(_) => match (name, arguments) {
+                    ("count", []) => Value::Long(pivots.len() as i32),
+                    ("item", [] | [Value::Missing]) => {
+                        return Err(HostError::new(449, "PivotTables.Item requires Index"));
+                    }
+                    ("item", [index]) => {
+                        let pivot = match index {
+                            Value::Text(name) => {
+                                let name = name.to_lowercase();
+                                pivots
+                                    .iter()
+                                    .find(|pivot| pivot.name.to_lowercase() == name)
+                            }
+                            index => pivots.get(excel_index(index, i32::MAX as u32)? as usize),
+                        }
+                        .ok_or_else(missing_table)?;
+                        let name = pivot.name.clone();
+                        self.ranges.pivots.table(sheet, &name)?
+                    }
+                    _ => return unrecognized(name, &["count", "item"]),
+                },
+                Object::Table(_, key) => {
+                    let (index, pivot) = self.table(sheet, &key)?;
+                    match (name, arguments) {
+                        ("name", []) => Value::Text(pivot.name.clone()),
+                        ("pivotcache", []) => self.report_cache(sheet, key)?,
+                        ("pivotfields", [] | [Value::Missing]) => {
+                            self.ranges.pivots.register(Object::Fields(sheet, key))?
+                        }
+                        ("pivotfields", arguments) => {
+                            return self.pivot_fields_member(sheet, key, "item", arguments);
+                        }
+                        ("datafields", [] | [Value::Missing]) => self
+                            .ranges
+                            .pivots
+                            .register(Object::DataFields(sheet, key))?,
+                        ("datafields", arguments) => {
+                            return self.data_fields_member(sheet, key, "item", arguments);
+                        }
+                        ("adddatafield", arguments) => {
+                            self.add_pivot_data_field(sheet, key, arguments)?
+                        }
+                        ("getpivotdata", arguments) => {
+                            let (row, column) =
+                                self.get_pivot_data_address(sheet, pivot, arguments)?;
+                            let area = super::corners(row, column, row, column);
+                            return self.register_range(sheet, Arc::from([area]), RangeView::Cells);
+                        }
+                        ("refreshtable", []) => {
+                            self.rebuild_pivot_table(sheet, index, None)?;
+                            Value::Boolean(true)
+                        }
+                        ("tablerange1" | "tablerange2" | "databodyrange", []) => {
+                            let mut area = pivot.location;
+                            match name {
+                                "tablerange2" => {
+                                    if let Some(filters) = crate::pivot_protect::page_block(pivot) {
+                                        area.first_row = filters.first_row;
+                                        area.last_column =
+                                            area.last_column.max(filters.last_column);
+                                    }
+                                }
+                                "databodyrange" => {
+                                    area.first_row += pivot.first_data_row;
+                                    area.first_column += pivot.first_data_col;
+                                    if area.first_row > area.last_row
+                                        || area.first_column > area.last_column
+                                    {
+                                        return Ok(Some(Value::Nothing));
+                                    }
+                                }
+                                _ => {}
+                            }
+                            return self.register_range(sheet, Arc::from([area]), RangeView::Cells);
+                        }
+                        _ => {
+                            return unrecognized(
+                                name,
+                                &[
+                                    "name",
+                                    "pivotfields",
+                                    "datafields",
+                                    "refreshtable",
+                                    "tablerange1",
+                                    "tablerange2",
+                                    "databodyrange",
+                                ],
+                            );
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            },
+        };
+        Ok(Some(value))
+    }
+
+    fn add_pivot_data_field(
+        &mut self,
+        sheet: SlideId,
+        key: String,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        if arguments.len() > 3 {
+            return Err(HostError::new(
+                450,
+                "Wrong number of AddDataField arguments",
+            ));
+        }
+        let Some(field) = arguments.first() else {
+            return Err(HostError::new(449, "AddDataField requires Field"));
+        };
+        let Value::Object(handle) = field else {
+            return Err(HostError::new(
+                if matches!(field, Value::Missing) {
+                    449
+                } else {
+                    424
+                },
+                "AddDataField requires a PivotField",
+            ));
+        };
+        let Some(Object::Field(owner, report, field)) = self.ranges.pivots.get(*handle) else {
+            return Err(HostError::new(
+                1004,
+                "AddDataField requires a source PivotField",
+            ));
+        };
+        if *owner != sheet || *report != key {
+            return Err(missing_field());
+        }
+        let field = *field;
+        let (index, pivot) = self.table(sheet, &key)?;
+        let source = pivot.fields.get(field).ok_or_else(missing_field)?;
+        let caption = match arguments.get(1) {
+            None | Some(Value::Missing) => String::new(),
+            Some(Value::Text(caption)) => caption.clone(),
+            Some(Value::Empty) => String::new(),
+            Some(Value::Null) => return Err(HostError::new(94, "Invalid use of Null")),
+            Some(Value::Boolean(value)) => if *value { "True" } else { "False" }.into(),
+            Some(value) => value
+                .worksheet_number()
+                .ok_or_else(|| HostError::new(13, "Invalid PivotField caption"))?
+                .to_string(),
+        };
+        let function = match arguments.get(2) {
+            None | Some(Value::Missing) => {
+                use ibis_doc_model::CellValue;
+                if source
+                    .shared
+                    .iter()
+                    .any(|value| !matches!(value, CellValue::Number(_) | CellValue::Empty))
+                {
+                    "count"
+                } else {
+                    "sum"
+                }
+            }
+            Some(value) => data_function(value.clone())?,
+        };
+        let mut replacement = pivot.clone();
+        replacement.add_data_field(field, &caption, function);
+        let caption = replacement.data_fields.last().unwrap().name.to_lowercase();
+        if pivot
+            .data_fields
+            .iter()
+            .any(|field| field.name.to_lowercase() == caption)
+            || (0..pivot.fields.len())
+                .any(|index| pivot_field_name(pivot, index).to_lowercase() == caption)
+        {
+            return Err(HostError::new(1004, "PivotTable field name already exists"));
+        }
+        let object = Object::DataField(sheet, key, caption);
+        if !self.ranges.pivots.handles.contains_key(&object)
+            && self.ranges.pivots.objects.len() >= MAX_RANGE_OBJECTS
+        {
+            return Err(HostError::new(28, "VBA PivotTable object limit exceeded"));
+        }
+        self.rebuild_pivot_table(sheet, index, Some(replacement))?;
+        self.ranges.pivots.register(object)
+    }
+
+    fn data_fields_member(
+        &mut self,
+        sheet: SlideId,
+        key: String,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let fields = &self.table(sheet, &key)?.1.data_fields;
+        let value = match (name, arguments) {
+            ("count", []) => Value::Long(fields.len() as i32),
+            ("parent", []) => self.ranges.pivots.register(Object::Table(sheet, key))?,
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            ("item", [] | [Value::Missing]) => {
+                return Err(HostError::new(449, "DataFields.Item requires Index"));
+            }
+            ("item", [index]) => {
+                let field = match index {
+                    Value::Text(caption) => {
+                        let caption = caption.to_lowercase();
+                        fields
+                            .iter()
+                            .find(|field| field.name.to_lowercase() == caption)
+                    }
+                    index => fields.get(excel_index(index, i32::MAX as u32)? as usize),
+                }
+                .ok_or_else(missing_field)?;
+                self.ranges.pivots.register(Object::DataField(
+                    sheet,
+                    key,
+                    field.name.to_lowercase(),
+                ))?
+            }
+            _ => return unrecognized(name, &["count", "item"]),
+        };
+        Ok(Some(value))
+    }
+
+    fn data_field_member(
+        &mut self,
+        sheet: SlideId,
+        key: &str,
+        caption: &str,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let (_, pivot) = self.table(sheet, key)?;
+        let (index, field) = pivot
+            .data_fields
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.name.to_lowercase() == caption)
+            .ok_or_else(missing_field)?;
+        let value = match (name, arguments) {
+            ("name" | "caption", []) => Value::Text(field.name.clone()),
+            ("sourcename", []) => Value::Text(
+                pivot
+                    .fields
+                    .get(field.field as usize)
+                    .ok_or_else(missing_field)?
+                    .name
+                    .clone(),
+            ),
+            ("orientation", []) => Value::Long(4),
+            ("position", []) => Value::Long(index as i32 + 1),
+            ("function", []) => Value::Long(
+                DATA_FUNCTIONS
+                    .iter()
+                    .find(|(_, name)| *name == field.function)
+                    .map_or(1000, |(number, _)| *number),
+            ),
+            ("parent", []) => self
+                .ranges
+                .pivots
+                .register(Object::Table(sheet, key.to_owned()))?,
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            _ => {
+                return unrecognized(
+                    name,
+                    &[
+                        "name",
+                        "caption",
+                        "sourcename",
+                        "orientation",
+                        "position",
+                        "function",
+                    ],
+                );
+            }
+        };
+        Ok(Some(value))
+    }
+
+    fn get_pivot_data_address(
+        &self,
+        slide: SlideId,
+        pivot: &PivotTable,
+        arguments: &[Value],
+    ) -> Result<(u32, u32), HostError> {
+        let (data_field, filters) = arguments.split_first().unwrap_or((&Value::Missing, &[]));
+        if filters.len() > GET_DATA_PARAMETERS.len() - 1 {
+            return Err(HostError::new(450, "Too many GetPivotData arguments"));
+        }
+        let field = match data_field {
+            Value::Missing => "",
+            Value::Text(name) => name.as_str(),
+            _ => return Err(HostError::new(13, "GetPivotData DataField requires text")),
+        };
+        let mut pairs = Vec::new();
+        for pair in filters.chunks(2) {
+            match pair {
+                [Value::Missing] | [Value::Missing, Value::Missing] => {}
+                [Value::Text(name), Value::Text(item)] => pairs.push((name.as_str(), item.clone())),
+                [Value::Text(name), Value::Boolean(item)] => {
+                    pairs.push((name.as_str(), if *item { "TRUE" } else { "FALSE" }.into()));
+                }
+                [Value::Text(name), item] if item.worksheet_number().is_some() => {
+                    pairs.push((name.as_str(), item.worksheet_number().unwrap().to_string()));
+                }
+                _ => {
+                    return Err(HostError::new(
+                        1004,
+                        "GetPivotData requires complete field and item pairs",
+                    ));
+                }
+            }
+        }
+        let pairs: Vec<_> = pairs
+            .iter()
+            .map(|(name, item)| (*name, item.as_str()))
+            .collect();
+        pivot
+            .get_pivot_data_address(self.sheet(slide)?, field, &pairs)
+            .ok_or_else(|| HostError::new(1004, "GetPivotData found no matching data cell"))
+    }
+
+    fn pivot_fields_member(
+        &mut self,
+        sheet: SlideId,
+        key: String,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let pivot = self.table(sheet, &key)?.1;
+        let value = match (name, arguments) {
+            ("count", []) => Value::Long(pivot.fields.len() as i32),
+            ("parent", []) => self.ranges.pivots.register(Object::Table(sheet, key))?,
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            ("item", [] | [Value::Missing]) => {
+                return Err(HostError::new(449, "PivotFields.Item requires Index"));
+            }
+            ("item", [index]) => {
+                let field = match index {
+                    Value::Text(name) => {
+                        let name = name.to_lowercase();
+                        (0..pivot.fields.len())
+                            .find(|&index| pivot_field_name(pivot, index).to_lowercase() == name)
+                            .ok_or_else(missing_field)?
+                    }
+                    index => excel_index(index, i32::MAX as u32)? as usize,
+                };
+                if field >= pivot.fields.len() {
+                    return Err(missing_field());
+                }
+                self.ranges
+                    .pivots
+                    .register(Object::Field(sheet, key, field))?
+            }
+            _ => return unrecognized(name, &["count", "item"]),
+        };
+        Ok(Some(value))
+    }
+
+    fn pivot_field_member(
+        &mut self,
+        sheet: SlideId,
+        key: &str,
+        index: usize,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let pivot = self.table(sheet, key)?.1;
+        let field = pivot.fields.get(index).ok_or_else(missing_field)?;
+        let value = match (name, arguments) {
+            ("name" | "caption", []) => Value::Text(pivot_field_name(pivot, index).to_string()),
+            ("sourcename", []) => Value::Text(field.name.clone()),
+            ("orientation", []) => Value::Long(match pivot.place_of(index).map(|(axis, _)| axis) {
+                None => 0,
+                Some(PivotAxis::Row) => 1,
+                Some(PivotAxis::Column) => 2,
+                Some(PivotAxis::Page) => 3,
+                Some(PivotAxis::Values) => 4,
+            }),
+            ("position", []) => {
+                Value::Long(pivot.place_of(index).ok_or_else(missing_field)?.1 as i32 + 1)
+            }
+            ("parent", []) => self
+                .ranges
+                .pivots
+                .register(Object::Table(sheet, key.to_string()))?,
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            _ => {
+                return unrecognized(
+                    name,
+                    &["name", "caption", "sourcename", "orientation", "position"],
+                );
+            }
+        };
+        Ok(Some(value))
+    }
+
+    pub(super) fn set_pivot_member(
+        &mut self,
+        object: Object,
+        name: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        let Object::Field(sheet, key, field) = object else {
+            return Err(HostError::new(
+                438,
+                "PivotTable property is read-only or unsupported",
+            ));
+        };
+        if !matches!(name, "orientation" | "position") {
+            return Err(HostError::new(
+                438,
+                "PivotField property is read-only or unsupported",
+            ));
+        }
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Wrong number of PivotField arguments"));
+        }
+        let (index, pivot) = self.table(sheet, &key)?;
+        if field >= pivot.fields.len() {
+            return Err(missing_field());
+        }
+        let place = pivot.place_of(field);
+        let (axis, position) = if name == "orientation" {
+            let orientation = value
+                .into_long()
+                .map_err(|(number, message)| HostError::new(number, message))?;
+            let axis = match orientation {
+                0 => None,
+                1 => Some(PivotAxis::Row),
+                2 => Some(PivotAxis::Column),
+                3 => Some(PivotAxis::Page),
+                4 => Some(PivotAxis::Values),
+                _ => return Err(HostError::new(1004, "Invalid PivotField orientation")),
+            };
+            if place.map(|(axis, _)| axis) == axis {
+                return Ok(());
+            }
+            (axis, usize::MAX)
+        } else {
+            let (axis, current) = place.ok_or_else(missing_field)?;
+            let position = excel_index(&value, i32::MAX as u32)? as usize;
+            if position == current {
+                return Ok(());
+            }
+            (Some(axis), position)
+        };
+        let mut replacement = pivot.clone();
+        replacement.place(field, axis, position);
+        self.rebuild_pivot_table(sheet, index, Some(replacement))
+    }
+
+    fn rebuild_pivot_table(
+        &mut self,
+        slide: SlideId,
+        index: usize,
+        replacement: Option<PivotTable>,
+    ) -> Result<(), HostError> {
+        let sheet = self.sheet(slide)?;
+        if sheet
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !protection.allowed.pivot_tables)
+        {
+            return Err(HostError::new(1004, "PivotTable is protected"));
+        }
+        let current = sheet.pivots.get(index);
+        let pivot = replacement.as_ref().or(current).ok_or_else(missing_table)?;
+        let presentation = self.staged.presentation();
+        let (source_sheet, source) =
+            ibis_formats::pivot_source_range(presentation, sheet, pivot)
+                .ok_or_else(|| HostError::new(1004, "PivotTable source is unavailable"))?;
+        let same_source_sheet = std::ptr::eq(sheet, source_sheet);
+        let work = range_count(source);
+        if work > MAX_SOURCE_CELLS.saturating_sub(self.pivot_source_cells) {
+            return Err(HostError::new(28, "VBA PivotTable source limit exceeded"));
+        }
+        self.pivot_source_cells += work;
+        let sheet = self.sheet(slide)?;
+        let presentation = self.staged.presentation();
+        let refreshed = ibis_formats::rebuilt_pivot_with_limit(
+            presentation,
+            slide,
+            index,
+            replacement,
+            MAX_CELL_WRITES - self.writes,
+        )
+        .ok_or_else(|| {
+            HostError::new(
+                1004,
+                "PivotTable cannot be rebuilt within the output budget",
+            )
+        })?;
+        if crate::pivot::covers_others(sheet, &refreshed, index) {
+            return Err(HostError::new(
+                1004,
+                "PivotTable output would overlap existing cells",
+            ));
+        }
+        let new_location = refreshed.pivots[index].location;
+        if same_source_sheet && new_location.intersection(source).is_some() {
+            return Err(HostError::new(
+                1004,
+                "PivotTable output would overlap source data",
+            ));
+        }
+        let writes = sheet
+            .pivots
+            .get(index)
+            .map_or(0, |pivot| range_count(pivot.location))
+            .max(range_count(new_location));
+        if writes > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA PivotTable output limit exceeded"));
+        }
+        let charts = crate::pivot::pivot_chart_commands(
+            presentation,
+            slide,
+            &refreshed,
+            &refreshed.pivots[index],
+        );
+        let mut commands = vec![Command::Sheet(SheetCommand::ReplaceSheet {
+            sheet: slide,
+            replacement: Box::new(refreshed),
+        })];
+        commands.extend(charts);
+        let (result, calculated) =
+            ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
+                self.staged.execute(commands.clone())
+            });
+        result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.extend(commands);
+        self.writes += writes as usize;
+        for sheet in calculated {
+            self.queue_calculation(sheet)?;
+        }
+        Ok(())
+    }
+}
+
+fn required_long(value: Option<&Value>) -> Result<i32, HostError> {
+    match value {
+        None | Some(Value::Missing) => Err(HostError::new(
+            449,
+            "Required PivotTable argument is missing",
+        )),
+        Some(value) => value
+            .clone()
+            .into_long()
+            .map_err(|(number, message)| HostError::new(number, message)),
+    }
+}
+
+fn check_version(value: Option<&Value>) -> Result<(), HostError> {
+    if !matches!(value, None | Some(Value::Missing)) && required_long(value)? != 3 {
+        return Err(HostError::new(
+            1004,
+            "Only the default worksheet PivotTable version is supported",
+        ));
+    }
+    Ok(())
+}
+
+const DATA_FUNCTIONS: &[(i32, &str)] = &[
+    (-4106, "average"),
+    (-4112, "count"),
+    (-4113, "countNums"),
+    (-4136, "max"),
+    (-4139, "min"),
+    (-4149, "product"),
+    (-4155, "stdDev"),
+    (-4156, "stdDevp"),
+    (-4157, "sum"),
+    (-4164, "var"),
+    (-4165, "varp"),
+];
+
+fn data_function(value: Value) -> Result<&'static str, HostError> {
+    let number = value
+        .into_long()
+        .map_err(|(number, message)| HostError::new(number, message))?;
+    DATA_FUNCTIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == number)
+        .map(|(_, name)| *name)
+        .ok_or_else(|| HostError::new(1004, "Unsupported PivotTable consolidation function"))
+}
+
+fn unrecognized(name: &str, members: &[&str]) -> Result<Option<Value>, HostError> {
+    if members.contains(&name) || matches!(name, "parent" | "application" | "creator") {
+        Err(HostError::new(450, "Wrong number of PivotTable arguments"))
+    } else {
+        Ok(None)
+    }
+}
+
+fn missing_field() -> HostError {
+    HostError::new(1004, "PivotField is unavailable")
+}
+
+fn pivot_field_name(pivot: &PivotTable, index: usize) -> &str {
+    pivot
+        .aliases
+        .field(index)
+        .unwrap_or(&pivot.fields[index].name)
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::{Document, PivotSource, SheetCommand, sheet_calc::sheet_of_slide};
+
+    use super::*;
+
+    #[test]
+    fn vba_pivot_cache_creates_a_report_that_survives_xlsx_save() {
+        let kind = ibis_formats::Kind::Workbook;
+        let opened = ibis_formats::open(ibis_formats::blank_file(kind).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let evaluation = super::super::run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"Sub CreateReport()
+    Dim cache As PivotCache
+    Dim report As PivotTable
+    Range("A1").Value = "Region"
+    Range("B1").Value = "Sales"
+    Range("A2").Value = "East"
+    Range("B2").Value = 21
+    Range("A3").Value = "West"
+    Range("B3").Value = 15
+    Set cache = ThisWorkbook.PivotCaches.Create(SourceData:=Range("A1:B3"), SourceType:=xlDatabase)
+    Set report = cache.CreatePivotTable(TableName:="Revenue", TableDestination:=Range("E5"))
+    Debug.Print ThisWorkbook.PivotCaches.Count, ThisWorkbook.PivotCaches.Item(1) Is cache, report.PivotCache Is cache
+    report.PivotFields("Region").Orientation = xlRowField
+    report.AddDataField report.PivotFields("Sales"), "Total", xlSum
+    Debug.Print cache.SourceType, ActiveSheet.PivotTables.Count, report.Name
+    Debug.Print report.GetPivotData("Total", "Region", "West").Value
+    Set report = cache.CreatePivotTable(Range("J5"), "RevenueDetail")
+    Debug.Print ThisWorkbook.PivotCaches.Count, ActiveSheet.PivotTables.Count, report.PivotCache Is cache
+    On Error Resume Next
+    Set report = cache.CreatePivotTable(Range("B3"), "Collision")
+    Debug.Print Err.Number, ActiveSheet.PivotTables.Count, Range("B3").Value
+End Sub"#,
+            "CreateReport",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            evaluation.immediate_output,
+            [
+                "1\tTrue\tTrue",
+                "1\t1\tRevenue",
+                "15",
+                "1\t2\tTrue",
+                "1004\t2\t15"
+            ]
+        );
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let reopened = ibis_formats::open(bytes).unwrap();
+        let worksheet = sheet_of_slide(&reopened.presentation.slides[0]).unwrap();
+        let report = &worksheet.pivots[0];
+        assert_eq!(&report.name, "Revenue");
+        assert!(report.cache_part.is_some());
+        assert_eq!(worksheet.pivots[1].cache_part, report.cache_part);
+        assert_eq!(report.data_fields[0].name, "Total");
+        let (row, column) = report
+            .get_pivot_data_address(worksheet, "Total", &[("Region", "West")])
+            .unwrap();
+        assert_eq!(
+            worksheet.cell(row, column).unwrap().value,
+            ibis_doc_model::CellValue::Number(15.0)
+        );
+        let sheet = reopened.presentation.slides[0].id;
+        let mut document = Document::new(reopened.presentation);
+        let evaluation = super::super::run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"Sub ReadCaches()
+    Dim cache As PivotCache
+    For Each cache In ThisWorkbook.PivotCaches
+        Debug.Print cache.Index, ActiveSheet.PivotTables(1).PivotCache Is cache, ActiveSheet.PivotTables(2).PivotCache Is cache
+    Next
+End Sub"#,
+            "ReadCaches",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(evaluation.immediate_output, ["1\tTrue\tTrue"]);
+    }
+
+    #[test]
+    fn vba_pivot_tables_refresh_and_edit_existing_report() {
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let invoke = super::super::run_workbook_macro;
+        invoke(
+            &mut document,
+            sheet,
+            r#"Sub Seed()
+    Range("A1").Value = "Category"
+    Range("B1").Value = "Amount"
+    Range("A2").Value = "North"
+    Range("B2").Value = 5
+    Range("A3").Value = "South"
+    Range("B3").Value = 7
+End Sub"#,
+            "Seed",
+            &[],
+        )
+        .unwrap();
+        let presentation = document.presentation();
+        let worksheet = sheet_of_slide(&presentation.slides[0]).unwrap();
+        let source = CellRange {
+            first_row: 0,
+            last_row: 2,
+            first_column: 0,
+            last_column: 1,
+        };
+        let data = ibis_doc_model::pivot::source_data(worksheet, source);
+        let mut pivot = PivotTable::new(
+            "Sales",
+            PivotSource {
+                range: Some(source),
+                ..Default::default()
+            },
+            &data,
+            4,
+            4,
+        );
+        pivot.place(0, Some(PivotAxis::Row), 0);
+        pivot.place(1, Some(PivotAxis::Values), 0);
+        let replacement = ibis_formats::rebuilt_pivot(presentation, sheet, 0, Some(pivot)).unwrap();
+        document
+            .execute(vec![Command::Sheet(SheetCommand::ReplaceSheet {
+                sheet,
+                replacement: Box::new(replacement),
+            })])
+            .unwrap();
+        let evaluation = invoke(
+            &mut document,
+            sheet,
+            r#"Sub Update()
+    Dim report As PivotTable
+    Dim field As PivotField
+    Set report = ActiveSheet.PivotTables(Index:="sAlEs")
+    Debug.Print ActiveSheet.PivotTables.Count, Range("E5").PivotTable.Name, report.TableRange1.Address
+    Set field = report.PivotFields("Category")
+    Debug.Print report.PivotFields.Count, field.SourceName, field.Orientation
+    Debug.Print report.GetPivotData(Item1:="North", DataField:="Amount", Field1:="Category").Value
+    field.Orientation = xlPageField
+    Debug.Print field.Orientation, field.Position
+    Range("B2").Value = 15
+    Debug.Print report.RefreshTable
+    Debug.Print report.DataBodyRange.Cells(1, 1).Value
+End Sub"#,
+            "Update",
+            &[],
+        ).unwrap();
+        assert_eq!(
+            evaluation.immediate_output,
+            [
+                "1\tSales\t$E$5:$F$8",
+                "2\tCategory\t1",
+                "5",
+                "3\t1",
+                "True",
+                "22",
+            ]
+        );
+        let worksheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(worksheet.pivots[0].page_fields[0].field, 0);
+        assert!(document.undo());
+        let worksheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(worksheet.pivots[0].row_fields, [0]);
+
+        let evaluation = invoke(
+            &mut document,
+            sheet,
+            r#"Sub AddMeasure()
+    Dim report As PivotTable
+    Dim measure As PivotField
+    Set report = ActiveSheet.PivotTables("Sales")
+    Set measure = report.AddDataField(Function:=xlAverage, Field:=report.PivotFields("Amount"), Caption:="Mean amount")
+    Debug.Print report.DataFields.Count, measure.Name, measure.SourceName, measure.Function
+    Debug.Print report.DataFields.Item("mean amount").Position
+    On Error Resume Next
+    Set measure = report.AddDataField(report.PivotFields("Amount"), "Mean amount", xlAverage)
+    Debug.Print Err.Number, report.DataFields.Count
+End Sub"#,
+            "AddMeasure",
+            &[],
+        ).unwrap();
+        assert_eq!(
+            evaluation.immediate_output,
+            ["2\tMean amount\tAmount\t-4106", "2", "1004\t2",]
+        );
+        let worksheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        let measures = &worksheet.pivots[0].data_fields;
+        assert_eq!(
+            (measures[1].field, measures[1].function.as_str()),
+            (1, "average")
+        );
+        assert!(document.undo());
+        let worksheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(worksheet.pivots[0].data_fields.len(), 1);
+    }
+}

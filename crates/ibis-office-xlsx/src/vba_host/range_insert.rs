@@ -8,7 +8,7 @@ use ibis_vba::{HostError, Value};
 
 use super::{
     MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeObject, WorksheetHost, XL_DOWN, XL_TO_RIGHT,
-    range_count, range_geometry_argument, range_remove_duplicates::has_unmovable_content,
+    range_count, range_geometry_argument, range_remove_duplicates::has_unmovable_content_except_table,
 };
 
 // An omitted Shift moves along the shorter dimension. Equal sides shift vertically.
@@ -77,7 +77,7 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        let (commands, writes) = self.prepare_partial_insert(range.worksheet, area, down, after)?;
+        let (commands, writes) = self.prepare_partial_insert(range.worksheet, area, down, after, None)?;
         self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, commands)?;
         self.writes += writes;
         Ok(Some(Value::Empty))
@@ -89,6 +89,7 @@ impl WorksheetHost<'_> {
         area: CellRange,
         down: bool,
         after: bool,
+        table: Option<usize>,
     ) -> Result<(Vec<Command>, usize), HostError> {
         let sheet = self.sheet(worksheet)?;
         let (band, count, axis_limit, first) = if down {
@@ -112,7 +113,7 @@ impl WorksheetHost<'_> {
                 area.first_column,
             )
         };
-        if has_unmovable_content(sheet, band) {
+        if has_unmovable_content_except_table(sheet, band, table) {
             return Err(HostError::new(
                 1004,
                 "Range.Insert cannot shift this worksheet content",

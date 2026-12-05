@@ -25,7 +25,9 @@ pub(crate) fn general_number(value: &Value, windows_formats: bool) -> Result<Str
         .expect("finite scientific notation");
     let exponent: i32 = exponent.parse().expect("scientific exponent");
     let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
-    let fractional_digits = mantissa.split_once('.').map_or(0, |(_, digits)| digits.len());
+    let fractional_digits = mantissa
+        .split_once('.')
+        .map_or(0, |(_, digits)| digits.len());
     let small_scientific = if windows_formats {
         exponent < 0 && fractional_digits as i32 - exponent > precision as i32
     } else {
@@ -43,7 +45,7 @@ pub(crate) fn general_number(value: &Value, windows_formats: bool) -> Result<Str
     Ok(rounded)
 }
 
-enum Token<'a> {
+enum Token {
     Digit(bool),
     Decimal,
     Group,
@@ -55,11 +57,11 @@ enum Token<'a> {
         plus: bool,
         digits: usize,
     },
-    Literal(&'a str),
+    Literal(Vec<u16>),
 }
 
-pub(crate) struct NumericPicture<'a> {
-    sections: Vec<Vec<Token<'a>>>,
+pub(crate) struct NumericPicture {
+    sections: Vec<Vec<Token>>,
     trailing_zeroes: usize,
 }
 
@@ -69,86 +71,99 @@ pub(crate) fn only_bracket_directives(mut picture: &str) -> bool {
         return false;
     }
     while let Some(directive) = picture.strip_prefix('[') {
-        let Some((_, tail)) = directive.split_once(']') else { return false };
+        let Some((_, tail)) = directive.split_once(']') else {
+            return false;
+        };
         picture = tail;
     }
     picture.is_empty()
 }
 
-impl<'a> NumericPicture<'a> {
-    pub(crate) fn parse(full: &'a str) -> Option<Self> {
-        // A fixed decimal zero run has an eight-bit rounding precision but displays
-        // every required digit. Avoid allocating a token per trailing zero.
-        let places = full.strip_prefix("0.").filter(|run| run.bytes().all(|b| b == b'0')).map_or(0, str::len);
+impl NumericPicture {
+    #[cfg(test)]
+    pub(crate) fn parse(picture: &str) -> Option<Self> {
+        Self::parse_units(&picture.encode_utf16().collect::<Vec<_>>())
+    }
+
+    pub(crate) fn parse_units(full: &[u16]) -> Option<Self> {
+        // Required decimal places preserve their width when the precision wraps.
+        let places = full
+            .strip_prefix(&[b'0' as u16, b'.' as u16])
+            .filter(|run| run.iter().all(|&unit| unit == b'0' as u16))
+            .map_or(0, <[u16]>::len);
         let trailing_zeroes = places - places % 256;
-        let mut picture = if trailing_zeroes > 0 {
-            &full[..full.len() - trailing_zeroes]
+        let mut picture = &full[..if trailing_zeroes > 0 {
+            full.len() - trailing_zeroes
         } else {
-            &full[..full.char_indices().nth(257).map_or(full.len(), |(i, _)| i)]
-        };
+            full.len().min(257)
+        }];
         let mut sections = vec![Vec::new()];
-        while let Some(ch) = picture.chars().next() {
-            let (token, consumed) = match ch {
-                '0' | '#' => (Token::Digit(ch == '0'), 1),
-                '.' => (Token::Decimal, 1),
-                ',' => (Token::Group, 1),
-                '%' => (Token::Percent, 1),
-                '/' => (Token::DateSeparator, 1),
-                ':' => (Token::TimeSeparator, 1),
-                'E' | 'e' => {
-                    let sign = picture.as_bytes().get(1).copied();
+        while let Some(&unit) = picture.first() {
+            let (token, consumed) = match u8::try_from(unit).ok() {
+                Some(ch @ (b'0' | b'#')) => (Token::Digit(ch == b'0'), 1),
+                Some(b'.') => (Token::Decimal, 1),
+                Some(b',') => (Token::Group, 1),
+                Some(b'%') => (Token::Percent, 1),
+                Some(b'/') => (Token::DateSeparator, 1),
+                Some(b':') => (Token::TimeSeparator, 1),
+                Some(ch @ (b'E' | b'e')) => {
+                    let sign = picture.get(1).and_then(|&unit| u8::try_from(unit).ok());
                     if !matches!(sign, Some(b'+' | b'-')) {
-                        if sections.last()?.iter().any(|token| matches!(token, Token::Digit(_))) {
+                        if sections
+                            .last()?
+                            .iter()
+                            .any(|token| matches!(token, Token::Digit(_)))
+                        {
                             picture = &picture[1..];
                             continue;
                         }
                         return None;
                     }
-                    let placeholders = picture.as_bytes()[2..]
+                    let placeholders = picture[2..]
                         .iter()
-                        .take_while(|&&digit| matches!(digit, b'0' | b'#'));
+                        .copied()
+                        .take_while(|&unit| unit == b'0' as u16 || unit == b'#' as u16);
                     let count = placeholders.clone().count();
                     let digits = placeholders
                         .enumerate()
-                        .find(|&(_, digit)| *digit == b'0')
+                        .find(|&(_, digit)| digit == b'0' as u16)
                         .map_or(1, |(first_required, _)| count - first_required);
                     (
                         Token::Exponent {
-                            marker: ch,
+                            marker: char::from(ch),
                             plus: sign == Some(b'+'),
                             digits,
                         },
                         2 + count,
                     )
                 }
-                ';' if sections.len() < 4 => {
+                Some(b';') if sections.len() < 4 => {
                     sections.push(Vec::new());
                     picture = &picture[1..];
                     continue;
                 }
-                '"' => {
-                    let (literal, _) = picture[1..].split_once('"')?;
-                    (Token::Literal(literal), literal.len() + 2)
+                Some(b'"') => {
+                    let end = 1 + picture[1..].iter().position(|&next| next == unit)?;
+                    (Token::Literal(picture[1..end].to_vec()), end + 1)
                 }
-                '\\' => {
-                    let escaped = picture.get(1..)?.chars().next()?;
-                    let len = 1 + escaped.len_utf8();
-                    (Token::Literal(&picture[1..len]), len)
+                Some(b'\\') => {
+                    let len = escaped_literal_length(&picture[1..])? + 1;
+                    (Token::Literal(picture[1..len].to_vec()), len)
                 }
-                '[' => {
-                    let (_, tail) = picture[1..].split_once(']')?;
-                    picture = tail;
+                Some(b'[') => {
+                    let end = picture[1..].iter().position(|&unit| unit == b']' as u16)?;
+                    picture = &picture[end + 2..];
                     continue;
                 }
-                '*' => {
+                Some(b'*') => {
                     let rest = &picture[1..];
-                    picture = rest.chars().next().map_or(rest, |fill| &rest[fill.len_utf8()..]);
+                    picture = &rest[escaped_literal_length(rest).unwrap_or(0)..];
                     continue;
                 }
-                '-' | '+' | '$' | '(' | ')' | ' ' | '_' | '=' | '~' | '^' | '|' => {
-                    (Token::Literal(&picture[..1]), 1)
-                }
-                ch if !ch.is_ascii() => (Token::Literal(&picture[..ch.len_utf8()]), ch.len_utf8()),
+                Some(
+                    b'-' | b'+' | b'$' | b'(' | b')' | b' ' | b'_' | b'=' | b'~' | b'^' | b'|',
+                ) => (Token::Literal(vec![unit]), 1),
+                _ if unit > 0x7f => (Token::Literal(vec![unit]), 1),
                 _ => return None,
             };
             sections.last_mut()?.push(token);
@@ -159,19 +174,37 @@ impl<'a> NumericPicture<'a> {
                 .iter()
                 .flatten()
                 .any(|token| !matches!(token, Token::Exponent { .. })))
-        .then_some(Self { sections, trailing_zeroes })
+        .then_some(Self {
+            sections,
+            trailing_zeroes,
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn format(
         &self,
         value: &Value,
         regional: &Regional,
     ) -> Result<Option<String>, Fault> {
+        self.format_units(value, regional)?
+            .map(|value| match value {
+                Value::Text(text) => Ok(text),
+                _ => Err((5, "Format output contains isolated UTF-16 code units")),
+            })
+            .transpose()
+    }
+
+    pub(crate) fn format_units(
+        &self,
+        value: &Value,
+        regional: &Regional,
+    ) -> Result<Option<Value>, Fault> {
         let number = if matches!(value, Value::Null) {
             let Some(null_section) = self.sections.get(3) else {
                 return Ok(None);
             };
-            return literal_section(null_section, regional).map(Some);
+            return literal_section(null_section, regional)
+                .map(|units| Some(Value::from_utf16(units)));
         } else {
             value.number()?
         };
@@ -186,12 +219,14 @@ impl<'a> NumericPicture<'a> {
             .sections
             .get(selected)
             .filter(|section| !section.is_empty())
-            .map_or((&self.sections[0], false), |section| (section, selected != 0));
+            .map_or((&self.sections[0], false), |section| {
+                (section, selected != 0)
+            });
         let Some(start) = section
             .iter()
             .position(|token| matches!(token, Token::Digit(_) | Token::Decimal))
         else {
-            return literal_section(section, regional).map(Some);
+            return literal_section(section, regional).map(|units| Some(Value::from_utf16(units)));
         };
         let exponent_start = section[start..]
             .iter()
@@ -270,7 +305,7 @@ impl<'a> NumericPicture<'a> {
         };
         let magnitude = rendered.strip_prefix('-').unwrap_or(&rendered);
         if number != 0. && magnitude.bytes().all(|byte| matches!(byte, b'0' | b'.')) {
-            return self.format(&Value::Integer(0), regional);
+            return self.format_units(&Value::Integer(0), regional);
         }
         let (digits, fractional_digits) = magnitude.split_once('.').unwrap_or((magnitude, ""));
         let digits = if digits == "0" { "" } else { digits };
@@ -278,11 +313,11 @@ impl<'a> NumericPicture<'a> {
             .trim_end_matches('0')
             .len()
             .max(min_fraction);
-        let mut result = String::new();
+        let mut result = Vec::new();
         if number < 0. && !dedicated {
-            result.push('-');
+            result.push(b'-' as u16);
         }
-        result.push_str(&literal_section(prefix, regional)?);
+        result.extend(literal_section(prefix, regional)?);
         render_digit_side(
             &mut result,
             &whole[..whole.len() - scale],
@@ -292,7 +327,11 @@ impl<'a> NumericPicture<'a> {
             regional,
         )?;
         if decimal.is_some() {
-            result.push(regional.number_decimal_separator());
+            result.extend_from_slice(
+                regional
+                    .number_decimal_separator()
+                    .encode_utf16(&mut [0; 2]),
+            );
         }
         render_digit_side(
             &mut result,
@@ -303,14 +342,22 @@ impl<'a> NumericPicture<'a> {
             regional,
         )?;
         if let (Some(index), Some(exponent)) = (scientific, exponent) {
-            result.push_str(&literal_section(&after_mantissa[..index], regional)?);
+            result.extend(literal_section(&after_mantissa[..index], regional)?);
             let mut suffix = after_mantissa[index..].iter().peekable();
             while let Some(token) = suffix.next() {
                 let width = match *token {
-                    Token::Exponent { marker, plus, digits } => {
-                        result.push(marker);
+                    Token::Exponent {
+                        marker,
+                        plus,
+                        digits,
+                    } => {
+                        result.push(marker as u16);
                         if exponent < 0 || plus {
-                            result.push(if exponent < 0 { '-' } else { '+' });
+                            result.push(if exponent < 0 {
+                                b'-' as u16
+                            } else {
+                                b'+' as u16
+                            });
                         }
                         digits
                     }
@@ -329,13 +376,13 @@ impl<'a> NumericPicture<'a> {
                 };
                 // Excel pads the scientific exponent to at most three digits.
                 let width = width.min(3);
-                result.push_str(&format!("{:0width$}", exponent.unsigned_abs()));
+                result.extend(format!("{:0width$}", exponent.unsigned_abs()).encode_utf16());
             }
         } else {
-            result.push_str(&literal_section(after_mantissa, regional)?);
+            result.extend(literal_section(after_mantissa, regional)?);
         }
-        result.extend(std::iter::repeat_n('0', self.trailing_zeroes));
-        Ok(Some(result))
+        result.extend(std::iter::repeat_n(b'0' as u16, self.trailing_zeroes));
+        Ok(Some(Value::from_utf16(result)))
     }
 }
 
@@ -435,37 +482,41 @@ fn round_decimal_digits(digits: &[u8], places: usize) -> Vec<u8> {
     rounded
 }
 
-fn numeric_token(token: &Token<'_>) -> bool {
+fn numeric_token(token: &Token) -> bool {
     matches!(token, Token::Digit(_) | Token::Decimal | Token::Group)
 }
 
-fn is_literal(token: &Token<'_>) -> bool {
+fn is_literal(token: &Token) -> bool {
     matches!(
         token,
         Token::Literal(_) | Token::Percent | Token::DateSeparator | Token::TimeSeparator
     )
 }
 
-fn append_literal(
-    result: &mut String,
-    token: &Token<'_>,
-    regional: &Regional,
-) -> Result<(), Fault> {
+fn append_literal(result: &mut Vec<u16>, token: &Token, regional: &Regional) -> Result<(), Fault> {
     match token {
-        Token::Literal(literal) => result.push_str(literal),
-        Token::Percent => result.push('%'),
-        Token::Group => result.push(','),
-        Token::Decimal => result.push(regional.number_decimal_separator()),
-        Token::DateSeparator => result.push(regional.date_separator()),
-        Token::TimeSeparator => result.push(regional.time_separator()),
+        Token::Literal(literal) => result.extend_from_slice(literal),
+        Token::Percent => result.push(b'%' as u16),
+        Token::Group => result.push(b',' as u16),
+        Token::Decimal => result.extend_from_slice(
+            regional
+                .number_decimal_separator()
+                .encode_utf16(&mut [0; 2]),
+        ),
+        Token::DateSeparator => {
+            result.extend_from_slice(regional.date_separator().encode_utf16(&mut [0; 2]))
+        }
+        Token::TimeSeparator => {
+            result.extend_from_slice(regional.time_separator().encode_utf16(&mut [0; 2]))
+        }
         _ => return Err((5, "Unsupported literals in VBA Format picture")),
     }
     Ok(())
 }
 
 fn render_digit_side(
-    result: &mut String,
-    tokens: &[Token<'_>],
+    result: &mut Vec<u16>,
+    tokens: &[Token],
     digits: &str,
     right_aligned: bool,
     grouping: bool,
@@ -494,11 +545,13 @@ fn render_digit_side(
         .count();
     let mut remaining = digits.len() + leading_zeros;
     let total = remaining;
-    let mut push_digit = |result: &mut String, digit| {
+    let mut push_digit = |result: &mut Vec<u16>, digit| {
         if grouping && remaining != total {
-            result.extend(regional.number_group_separator(remaining));
+            if let Some(separator) = regional.number_group_separator(remaining) {
+                result.extend_from_slice(separator.encode_utf16(&mut [0; 2]));
+            }
         }
-        result.push(digit);
+        result.push(digit as u16);
         remaining -= 1;
     };
     let (prefix, digits) = digits.split_at(extra);
@@ -523,12 +576,21 @@ fn render_digit_side(
     Ok(())
 }
 
-fn literal_section(tokens: &[Token<'_>], regional: &Regional) -> Result<String, Fault> {
-    let mut result = String::new();
+fn literal_section(tokens: &[Token], regional: &Regional) -> Result<Vec<u16>, Fault> {
+    let mut result = Vec::new();
     for token in tokens {
         append_literal(&mut result, token, regional)?;
     }
     Ok(result)
+}
+
+pub(crate) fn escaped_literal_length(units: &[u16]) -> Option<usize> {
+    let &first = units.first()?;
+    let pair = (0xd800..=0xdbff).contains(&first)
+        && units
+            .get(1)
+            .is_some_and(|low| (0xdc00..=0xdfff).contains(low));
+    Some(1 + usize::from(pair))
 }
 
 enum TextToken<'a> {
@@ -536,7 +598,7 @@ enum TextToken<'a> {
     FillFromLeft,
     Upper,
     Lower,
-    Literal(&'a str),
+    Literal(&'a [u16]),
 }
 
 pub(crate) struct TextPicture<'a> {
@@ -545,44 +607,61 @@ pub(crate) struct TextPicture<'a> {
 }
 
 impl<'a> TextPicture<'a> {
-    pub(crate) fn parse(mut picture: &'a str) -> Option<Self> {
+    pub(crate) fn parse(mut picture: &'a [u16]) -> Option<Self> {
         let mut sections = vec![Vec::new()];
         let mut offset = 0;
         let mut invalid_literal = false;
-        while let Some(ch) = picture.chars().next() {
-            let (token, consumed) = match ch {
-                '@' | '&' => {
-                    let count = picture.bytes().take_while(|&byte| byte == ch as u8).count();
-                    (TextToken::Character { pad: ch == '@', count }, count)
+        const SPECIAL: &[u16] = &[
+            b'@' as u16,
+            b'&' as u16,
+            b'!' as u16,
+            b'<' as u16,
+            b'>' as u16,
+            b';' as u16,
+            b'"' as u16,
+            b'\\' as u16,
+        ];
+        while let Some(&unit) = picture.first() {
+            let (token, consumed) = match u8::try_from(unit).ok() {
+                Some(ch @ (b'@' | b'&')) => {
+                    let count = picture.iter().take_while(|&&next| next == unit).count();
+                    (
+                        TextToken::Character {
+                            pad: ch == b'@',
+                            count,
+                        },
+                        count,
+                    )
                 }
-                '!' => (TextToken::FillFromLeft, 1),
-                '<' => (TextToken::Lower, 1),
-                '>' => (TextToken::Upper, 1),
-                ';' if sections.len() == 1 => {
+                Some(b'!') => (TextToken::FillFromLeft, 1),
+                Some(b'<') => (TextToken::Lower, 1),
+                Some(b'>') => (TextToken::Upper, 1),
+                Some(b';') if sections.len() == 1 => {
                     sections.push(Vec::new());
                     offset += 1;
                     picture = &picture[1..];
                     continue;
                 }
-                '"' => {
-                    let (literal, _) = picture[1..].split_once('"')?;
-                    (TextToken::Literal(literal), literal.len() + 2)
+                Some(b'"') => {
+                    let end = 1 + picture[1..].iter().position(|&next| next == unit)?;
+                    (TextToken::Literal(&picture[1..end]), end + 1)
                 }
-                '\\' => {
-                    let escaped = picture.get(1..)?.chars().next()?;
-                    let len = 1 + escaped.len_utf8();
+                Some(b'\\') => {
+                    let len = 1 + escaped_literal_length(&picture[1..])?;
                     (TextToken::Literal(&picture[1..len]), len)
                 }
                 _ => {
-                    let end = picture.find(['@', '&', '!', '<', '>', ';', '"', '\\'])
-                        .unwrap_or(picture.len()).max(ch.len_utf8());
+                    let end = picture[1..]
+                        .iter()
+                        .position(|next| SPECIAL.contains(next))
+                        .map_or(picture.len(), |position| position + 1);
                     (TextToken::Literal(&picture[..end]), end)
-                },
+                }
             };
             if matches!(token, TextToken::Literal(_)) && offset >= 255 {
                 invalid_literal = true;
             }
-            offset += picture[..consumed].encode_utf16().count();
+            offset += consumed;
             sections.last_mut()?.push(token);
             picture = &picture[consumed..];
         }
@@ -590,7 +669,10 @@ impl<'a> TextPicture<'a> {
             .first()?
             .iter()
             .any(|token| !matches!(token, TextToken::Literal(_)))
-            .then_some(Self { sections, invalid_literal })
+            .then_some(Self {
+                sections,
+                invalid_literal,
+            })
     }
 
     pub(crate) fn format(&self, value: &Value, windows_formats: bool) -> Result<Value, Fault> {
@@ -620,10 +702,13 @@ impl<'a> TextPicture<'a> {
         } else {
             input
         };
-        let placeholders: usize = section.iter().map(|token| match token {
-            TextToken::Character { count, .. } => *count,
-            _ => 0,
-        }).sum();
+        let placeholders: usize = section
+            .iter()
+            .map(|token| match token {
+                TextToken::Character { count, .. } => *count,
+                _ => 0,
+            })
+            .sum();
         // Alignment uses an eight-bit placeholder count even for longer text pictures.
         let placeholders = placeholders & 0xff;
         let mut spaces = if left {
@@ -632,7 +717,11 @@ impl<'a> TextPicture<'a> {
             placeholders.saturating_sub(input.len())
         };
         // With ! Excel retains the rightmost code units when the input exceeds the mask.
-        let start = if left { input.len().saturating_sub(placeholders) } else { 0 };
+        let start = if left {
+            input.len().saturating_sub(placeholders)
+        } else {
+            0
+        };
         let mut remaining = input[start..].iter().copied();
         let mut result = Vec::with_capacity(input.len());
         for token in section {
@@ -646,10 +735,13 @@ impl<'a> TextPicture<'a> {
                     let copied = (count - leading).min(remaining.len());
                     result.extend(remaining.by_ref().take(copied));
                     if *pad {
-                        result.extend(std::iter::repeat_n(u16::from(b' '), count - leading - copied));
+                        result.extend(std::iter::repeat_n(
+                            u16::from(b' '),
+                            count - leading - copied,
+                        ));
                     }
                 }
-                TextToken::Literal(literal) => result.extend(literal.encode_utf16()),
+                TextToken::Literal(literal) => result.extend_from_slice(literal),
                 TextToken::Upper | TextToken::Lower | TextToken::FillFromLeft => {}
             }
         }
@@ -714,6 +806,63 @@ End Sub
     }
 
     #[test]
+    fn text_picture_preserves_surrogate_code_units_in_its_literals() {
+        let evaluation = crate::parse_module(
+            r#"
+Sub Probe()
+    Dim high As String, low As String, pictured As String
+    high = ChrW(&HD800)
+    low = ChrW(&HDC00)
+    pictured = Format$("v", "@" & high & "!")
+    Debug.Print Len(pictured), AscW(Mid$(pictured, 2, 1))
+    pictured = Format$("v", "@" & Chr$(34) & low & Chr$(34))
+    Debug.Print Len(pictured), AscW(Mid$(pictured, 2, 1))
+    pictured = Format$("v", "@" & Chr$(92) & high & low)
+    Debug.Print Len(pictured), AscW(Mid$(pictured, 2, 1)), AscW(Mid$(pictured, 3, 1))
+    Debug.Print AscW(Format(Null, "@;" & high))
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Probe", &[])
+        .unwrap();
+        assert_eq!(
+            evaluation.immediate_output,
+            ["2\t-10240", "2\t-9216", "3\t-10240\t-9216", "-10240"]
+        );
+    }
+
+    #[test]
+    fn numeric_and_date_pictures_preserve_non_scalar_literals() {
+        let result = crate::parse_module(
+            r#"
+Sub Probe()
+    Dim high As String, low As String, actual As String
+    high = ChrW(&HD800)
+    low = ChrW(&HDC00)
+    actual = Format$(7, "00" & Chr$(34) & high & Chr$(34))
+    Debug.Print Len(actual), Left$(actual, 2), AscW(Mid$(actual, 3, 1))
+    actual = Format$(#1/19/2024#, "yyyy" & Chr$(92) & low & "dd")
+    Debug.Print Len(actual), Left$(actual, 4), AscW(Mid$(actual, 5, 1)), Right$(actual, 2)
+    actual = Format(Null, "0;0;0;" & high)
+    Debug.Print Len(actual), AscW(actual)
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke("Probe", &[])
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["3\t07\t-10240", "7\t2024\t-9216\t19", "1\t-10240",]
+        );
+    }
+
+    #[test]
     fn integer_digit_placeholders_keep_their_positions_without_literals() {
         for (locale, value, picture, expected) in [
             ("en-US", 7., "0#", "07"),
@@ -765,9 +914,19 @@ End Sub
     fn long_required_decimal_runs_keep_width_and_wrap_rounding_precision() {
         let regional = Regional::from_locale(Some(&"en-US".parse().unwrap()));
         for value in [Value::Currency(125000), Value::Double(12.5)] {
-            for (places, head) in [(100, "12.5"), (255, "12.5"), (256, "13."), (257, "12.5"), (512, "13.")] {
+            for (places, head) in [
+                (100, "12.5"),
+                (255, "12.5"),
+                (256, "13."),
+                (257, "12.5"),
+                (512, "13."),
+            ] {
                 let mask = format!("0.{}", "0".repeat(places));
-                let text = NumericPicture::parse(&mask).unwrap().format(&value, &regional).unwrap().unwrap();
+                let text = NumericPicture::parse(&mask)
+                    .unwrap()
+                    .format(&value, &regional)
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(text.len(), 3 + places);
                 assert!(text.starts_with(head));
                 assert!(text[head.len()..].bytes().all(|b| b == b'0'));

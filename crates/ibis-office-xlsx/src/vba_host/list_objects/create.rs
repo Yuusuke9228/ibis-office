@@ -120,7 +120,7 @@ impl WorksheetHost<'_> {
                     "ListObjects.Add cannot move anchored worksheet drawings",
                 ));
             }
-            self.prepare_partial_insert(worksheet, header_row, true, false)?
+            self.prepare_partial_insert(worksheet, header_row, true, false, None)?
         };
         let mut text_bytes = 0;
         let headings = (range.first_column..=range.last_column)
@@ -177,6 +177,7 @@ impl WorksheetHost<'_> {
         let object = self.ranges.tables.object(worksheet, name.clone())?;
         let table = SheetTable {
             name,
+            object_name: None,
             range,
             header_rows: 1,
             totals_rows: 0,

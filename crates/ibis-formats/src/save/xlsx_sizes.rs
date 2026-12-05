@@ -1243,6 +1243,141 @@ pub(crate) fn conditional_origins(old: &[ibis_doc_model::ConditionalFormat], new
     }).collect()
 }
 
+const CONDITIONAL_FORMATS_EXTENSION: &str = "{78C0D931-6437-407D-A8EE-F0AAD7539E65}";
+const CONDITIONAL_RULE_ID_EXTENSION: &str = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}";
+const X14_NAMESPACE: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+
+fn append_xml(doc: &mut XmlDocument, parent: NodeId, name: &str) -> NodeId {
+    let node = detached(doc, name);
+    doc.insert(parent, doc.children(parent).len(), node);
+    node
+}
+
+fn detach_icon_set_rule(doc: &mut XmlDocument, root: NodeId, rule: NodeId) -> Result<(), Error> {
+    const STANDARD: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let old = doc.child(rule, "iconSet").filter(|&node| doc.namespace(node) == Some(STANDARD))
+        .ok_or_else(|| Error::new("元のアイコンセットがありません"))?;
+    let links: Vec<_> = doc.child(rule, "extLst").into_iter()
+        .flat_map(|list| doc.children_named(list, "ext"))
+        .filter(|&external| doc.attr(external, "uri") == Some(CONDITIONAL_RULE_ID_EXTENSION))
+        .filter_map(|external| doc.child(external, "id").filter(|&node| doc.namespace(node) == Some(X14_NAMESPACE))
+            .map(|node| (external, doc.text(node))))
+        .collect();
+    if let [(link, id)] = links.as_slice() {
+        let linked: Vec<_> = doc.child(root, "extLst").into_iter()
+            .flat_map(|list| doc.descendants(list))
+            .filter(|&node| doc.local_name(node) == "cfRule" && doc.namespace(node) == Some(X14_NAMESPACE))
+            .filter(|&node| doc.attr(node, "id").is_some_and(|current| current.eq_ignore_ascii_case(id.trim())))
+            .collect();
+        let [mate] = linked.as_slice() else { return Err(Error::new("拡張アイコンセットのIDが一意ではありません")); };
+        if doc.attr(*mate, "type") != Some("iconSet") {
+            return Err(Error::new("別形式の規則を参照するアイコンセットは更新できません"));
+        }
+        let group = doc.parent(*mate);
+        doc.detach(*mate);
+        if let Some(group) = group.filter(|&node| doc.children_named(node, "cfRule").next().is_none()) {
+            doc.detach(group);
+        }
+        doc.detach(*link);
+    } else if !links.is_empty() {
+        return Err(Error::new("複数の拡張を参照するアイコンセットは更新できません"));
+    }
+    doc.detach(old);
+    Ok(())
+}
+
+fn write_icon_set_rule(doc: &mut XmlDocument, root: NodeId, rule: NodeId, prefix: &str, sqref: &str, kind: &ibis_doc_model::CfKind) -> Result<(), Error> {
+    let ibis_doc_model::CfKind::IconSet { set, values, show_value, reverse, custom, icons } = kind else {
+        return Err(Error::new("アイコンセットの規則が必要です"));
+    };
+    let fallback = match set.as_str() {
+        "3Stars" => "3Symbols2",
+        "3Triangles" => "3Arrows",
+        "5Boxes" => "5Rating",
+        set => set,
+    };
+    let attributes = |doc: &mut XmlDocument, node, set: &str| {
+        doc.set_attr(node, "iconSet", set);
+        if *reverse { doc.set_attr(node, "reverse", "1"); }
+        if !show_value { doc.set_attr(node, "showValue", "0"); }
+    };
+    let standard = detached(doc, &format!("{prefix}iconSet"));
+    if let Some(extensions) = doc.child(rule, "extLst") {
+        doc.insert_before(extensions, standard);
+    } else {
+        doc.insert(rule, doc.children(rule).len(), standard);
+    }
+    attributes(doc, standard, fallback);
+    for value in values {
+        let threshold = append_xml(doc, standard, &format!("{prefix}cfvo"));
+        doc.set_attr(threshold, "type", &value.kind);
+        if let Some(text) = &value.value {
+            doc.set_attr(threshold, "val", &ibis_calc::formula::to_file(text));
+        }
+        if !value.gte { doc.set_attr(threshold, "gte", "0"); }
+    }
+    if !custom && icons.is_empty() && set == fallback {
+        return Ok(());
+    }
+    let extensions = doc.child(root, "extLst")
+        .unwrap_or_else(|| append_xml(doc, root, &format!("{prefix}extLst")));
+    let formats = doc.children_named(extensions, "ext")
+        .find_map(|extension| doc.child(extension, "conditionalFormattings")
+            .filter(|&node| doc.namespace(node) == Some(X14_NAMESPACE)));
+    let formats = formats.unwrap_or_else(|| {
+        let extension = append_xml(doc, extensions, &format!("{prefix}ext"));
+        doc.set_attr(extension, "uri", CONDITIONAL_FORMATS_EXTENSION);
+        let formats = append_xml(doc, extension, "x14:conditionalFormattings");
+        doc.set_attr(formats, "xmlns:x14", X14_NAMESPACE);
+        formats
+    });
+    let used: std::collections::HashSet<_> = doc.children_named(formats, "conditionalFormatting")
+        .flat_map(|group| doc.children_named(group, "cfRule"))
+        .filter_map(|rule| doc.attr(rule, "id").map(str::to_ascii_uppercase))
+        .collect();
+    let id = (1..=used.len() + 1).map(|index| format!("{{43DDE43C-78AC-42EB-9DC6-{index:012X}}}"))
+        .find(|candidate| !used.contains(candidate))
+        .expect("there are more ID candidates than used IDs");
+    let group = append_xml(doc, formats, "x14:conditionalFormatting");
+    doc.set_attr(group, "xmlns:x14", X14_NAMESPACE);
+    doc.set_attr(group, "xmlns:xm", "http://schemas.microsoft.com/office/excel/2006/main");
+    let extended_rule = append_xml(doc, group, "x14:cfRule");
+    doc.set_attr(extended_rule, "id", &id);
+    doc.set_attr(extended_rule, "type", "iconSet");
+    let extended = append_xml(doc, extended_rule, "x14:iconSet");
+    attributes(doc, extended, set);
+    if *custom { doc.set_attr(extended, "custom", "1"); }
+    for value in values {
+        let threshold = append_xml(doc, extended, "x14:cfvo");
+        doc.set_attr(threshold, "type", &value.kind);
+        if !value.gte { doc.set_attr(threshold, "gte", "0"); }
+        if let Some(text) = &value.value {
+            let formula = append_xml(doc, threshold, "xm:f");
+            doc.set_text(formula, &ibis_calc::formula::to_file(text));
+        }
+    }
+    for point in 0..values.len() {
+        if !custom && icons.is_empty() { break; }
+        let (name, id) = match icons.get(point).and_then(Option::as_ref) {
+            Some(icon) if !icon.is_no_icon() => (icon.set.as_str(), icon.id as usize),
+            Some(_) => ("NoIcons", 0),
+            None => (set.as_str(), point),
+        };
+        let icon = append_xml(doc, extended, "x14:cfIcon");
+        doc.set_attr(icon, "iconSet", name);
+        doc.set_attr(icon, "iconId", &id.to_string());
+    }
+    let ranges = append_xml(doc, group, "xm:sqref");
+    doc.set_text(ranges, sqref);
+    let list = doc.child(rule, "extLst").unwrap_or_else(|| append_xml(doc, rule, &format!("{prefix}extLst")));
+    let extension = append_xml(doc, list, &format!("{prefix}ext"));
+    doc.set_attr(extension, "uri", CONDITIONAL_RULE_ID_EXTENSION);
+    let link = append_xml(doc, extension, "x14:id");
+    doc.set_attr(link, "xmlns:x14", X14_NAMESPACE);
+    doc.set_text(link, &id);
+    Ok(())
+}
+
 /// `conditionalFormatting` elements written again (after `mergeCells`),
 /// each rule with its `dxfId` from `ids`.
 pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_model::ConditionalFormat], formats: &[ibis_doc_model::ConditionalFormat], ids: &[Vec<Option<u32>>]) -> Result<(), Error> {
@@ -1289,6 +1424,16 @@ pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_m
             if rules.len()!=f.rules.len() || rules.len()!=old_formats[i].rules.len() { return Err(Error::new("条件付き書式の元規則数が異なります")); }
             doc.set_attr(cf,"sqref",&f.ranges.iter().map(text).collect::<Vec<_>>().join(" "));
             for (((node,old),new),id) in rules.into_iter().zip(&old_formats[i].rules).zip(&f.rules).zip(rule_ids) {
+                if matches!((&old.kind, &new.kind), (CfKind::IconSet { .. }, CfKind::IconSet { .. })) {
+                    let sqref = f.ranges.iter().map(text).collect::<Vec<_>>().join(" ");
+                    if old.kind != new.kind || old_formats[i].ranges != f.ranges {
+                        detach_icon_set_rule(doc, root, node)?;
+                        write_icon_set_rule(doc, root, node, &prefix, &sqref, &new.kind)?;
+                    }
+                    doc.set_attr(node, "priority", &new.priority.max(1).to_string());
+                    if new.stop { doc.set_attr(node, "stopIfTrue", "1"); } else { doc.remove_attr(node, "stopIfTrue"); }
+                    continue;
+                }
                 let expected=match old.kind {CfKind::Expression(_)=>"expression",CfKind::CellIs {..}=>"cellIs",_=>return Err(Error::new("この種類の条件付き書式更新は未対応です"))};
                 if doc.attr(node,"type")!=Some(expected) {return Err(Error::new("元の種類を変換する条件付き書式更新は未対応です"));}
                 let (kind,operator,formulas)=match &new.kind {CfKind::Expression(s)=>("expression",None,vec![s.as_str()]),CfKind::CellIs {operator,formulas}=>("cellIs",Some(operator.as_str()),formulas.iter().map(String::as_str).collect()),_=>return Err(Error::new("この種類の条件付き書式更新は未対応です"))};
@@ -1392,8 +1537,11 @@ pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_m
                         doc.set_attr(x, "rgb", &rgb(*c));
                     }
                 }
-                CfKind::DataBar { min, max, color, gradient, negative_color, axis_color, axis_position, min_length, max_length, border_color, negative_border_color, direction } => {
+                CfKind::DataBar { show_value, min, max, color, gradient, negative_color, axis_color, axis_position, min_length, max_length, border_color, negative_border_color, direction } => {
                     let db = add(doc, e, "dataBar");
+                    if !show_value {
+                        doc.set_attr(db, "showValue", "0");
+                    }
                     if let Some(min_l) = min_length {
                         doc.set_attr(db, "minLength", &min_l.to_string());
                     }
@@ -1407,6 +1555,9 @@ pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_m
 
                     if !gradient || negative_color.is_some() || axis_color.is_some() || axis_position.is_some() || border_color.is_some() || *direction != ibis_doc_model::DataBarDirection::Context {
                         let mut x14_attrs = String::new();
+                        if !show_value {
+                            x14_attrs.push_str(r#" showValue="0""#);
+                        }
                         if !gradient {
                             x14_attrs.push_str(r#" gradient="0""#);
                         }
@@ -1458,64 +1609,9 @@ pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_m
                         }
                     }
                 }
-                CfKind::IconSet { set, values, reverse, show_value, custom, icons } => {
-                    let is = add(doc, e, "iconSet");
-                    doc.set_attr(is, "iconSet", set);
-                    if *reverse {
-                        doc.set_attr(is, "reverse", "1");
-                    }
-                    if !show_value {
-                        doc.set_attr(is, "showValue", "0");
-                    }
-                    if *custom {
-                        doc.set_attr(is, "custom", "1");
-                    }
-                    for v in values {
-                        cfvo(doc, is, v);
-                    }
-
-                    if *custom || !icons.is_empty() {
-                        let ext_lst = add(doc, e, "extLst");
-                        let ext = add(doc, ext_lst, "ext");
-                        doc.set_attr(ext, "uri", "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}");
-                        let x14_is = add(doc, ext, "x14:iconSet");
-                        doc.set_attr(x14_is, "xmlns:x14", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main");
-                        doc.set_attr(x14_is, "xmlns:xm", "http://schemas.microsoft.com/office/excel/2006/main");
-                        doc.set_attr(x14_is, "iconSet", set);
-                        if *custom {
-                            doc.set_attr(x14_is, "custom", "1");
-                        }
-                        if *reverse {
-                            doc.set_attr(x14_is, "reverse", "1");
-                        }
-                        if !show_value {
-                            doc.set_attr(x14_is, "showValue", "0");
-                        }
-                        for v in values {
-                            let x14_cfvo = add(doc, x14_is, "x14:cfvo");
-                            let k = if v.kind == "min" { "autoMin" } else if v.kind == "max" { "autoMax" } else { &v.kind };
-                            doc.set_attr(x14_cfvo, "type", k);
-                            if let Some(val) = &v.value {
-                                let xm_f = add(doc, x14_cfvo, "xm:f");
-                                doc.set_text(xm_f, val);
-                            }
-                        }
-                        for opt_icon in icons {
-                            let cf_icon = add(doc, x14_is, "x14:cfIcon");
-                            if let Some(icon) = opt_icon {
-                                if icon.is_no_icon() {
-                                    doc.set_attr(cf_icon, "iconSet", "NoIcon");
-                                    doc.set_attr(cf_icon, "iconId", "-1");
-                                } else {
-                                    doc.set_attr(cf_icon, "iconSet", &icon.set);
-                                    doc.set_attr(cf_icon, "iconId", &icon.id.to_string());
-                                }
-                            } else {
-                                doc.set_attr(cf_icon, "iconSet", "NoIcon");
-                                doc.set_attr(cf_icon, "iconId", "-1");
-                            }
-                        }
-                    }
+                CfKind::IconSet { .. } => {
+                    let sqref = f.ranges.iter().map(text).collect::<Vec<_>>().join(" ");
+                    write_icon_set_rule(doc, root, e, &prefix, &sqref, &r.kind)?;
                 }
                 _ => {}
             }

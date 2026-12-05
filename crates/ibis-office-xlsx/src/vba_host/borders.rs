@@ -17,6 +17,7 @@ use super::{
 
 const BASE: u64 = 1 << 55;
 const SLOTS: u64 = 9;
+const DISPLAY_OFFSET: u64 = MAX_RANGE_OBJECTS as u64 * SLOTS;
 const NONE: i32 = -4142;
 const MEDIUM: i32 = -4138;
 pub(super) const AROUND_PARAMETERS: &[&str] =
@@ -63,19 +64,25 @@ pub(super) fn constant(name: &str) -> Option<i32> {
 pub(super) struct Borders {
     pub range: ObjectHandle,
     index: Option<i32>,
+    pub display: bool,
 }
 
 impl Borders {
     pub(super) fn new(range: ObjectHandle) -> Self {
-        Self { range, index: None }
+        Self { range, index: None, display: false }
+    }
+
+    pub(super) fn display(range: ObjectHandle) -> Self {
+        Self { display: true, ..Self::new(range) }
     }
 
     pub(super) fn from_object(object: ObjectHandle) -> Option<Self> {
-        let offset = object.0.checked_sub(BASE)?;
-        let range = offset / SLOTS;
-        (range < MAX_RANGE_OBJECTS as u64).then_some(Self {
-            range: ObjectHandle(range),
+        let absolute = object.0.checked_sub(BASE)?;
+        let offset = absolute % DISPLAY_OFFSET;
+        (absolute < 2 * DISPLAY_OFFSET).then_some(Self {
+            range: ObjectHandle(offset / SLOTS),
             index: (offset % SLOTS != 0).then_some((offset % SLOTS) as i32 + 4),
+            display: absolute >= DISPLAY_OFFSET,
         })
     }
 
@@ -93,7 +100,7 @@ impl Borders {
 
     fn value(self) -> Value {
         let slot = self.index.map_or(0, |index| (index - 4) as u64);
-        Value::Object(ObjectHandle(BASE + self.range.0 * SLOTS + slot))
+        Value::Object(ObjectHandle(BASE + u64::from(self.display) * DISPLAY_OFFSET + self.range.0 * SLOTS + slot))
     }
 
     pub(super) fn indexed(self, args: &[Value]) -> Result<Value, HostError> {
@@ -371,6 +378,7 @@ impl WorksheetHost<'_> {
                 return Err(HostError::new(449, "Borders.Item requires an index"));
             }
             ("count", []) if borders.is_collection() => return Ok(Some(Value::Long(4))),
+            ("parent", []) if borders.display => return Ok(Some(super::range_format::display_format_object(borders.range))),
             ("parent", []) => return Ok(Some(Value::Object(borders.range))),
             ("application", []) => return Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("linestyle" | "color" | "weight", []) => {}
@@ -383,7 +391,9 @@ impl WorksheetHost<'_> {
         if count > MAX_RANGE_INSPECT_CELLS {
             return Err(HostError::new(28, "VBA border inspection limit exceeded"));
         }
-        let sheet = self.sheet(range.worksheet)?;
+        let base = self.sheet(range.worksheet)?;
+        let formatted = if borders.display { self.effective_format(base)? } else { None };
+        let sheet = formatted.as_ref().map_or(base, |(sheet, _)| sheet);
         let property = |border: Option<Border>| match name {
             "linestyle" => Value::Long(border.map_or(NONE, |border| line_style(border.line))),
             "weight" => Value::Long(border.map_or(2, |border| line_weight(border.line))),

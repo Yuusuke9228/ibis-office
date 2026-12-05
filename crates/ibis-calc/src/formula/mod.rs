@@ -1652,6 +1652,96 @@ pub fn rewrite_name_uses(formula: &str, name: &str, mut f: impl FnMut(Option<&st
     out
 }
 
+/// Rename workbook name references while preserving local formula bindings and written sheet qualifiers.
+/// Returns `None` when a LET or LAMBDA binding would capture a rewritten reference.
+pub fn rename_name_uses(
+    formula: &str,
+    old: &str,
+    new: &str,
+    mut reaches: impl FnMut(Option<&str>) -> bool,
+) -> Option<String> {
+    use parser::function_name;
+
+    let Ok(tokens) = tokenize(formula) else { return Some(formula.to_owned()); };
+    let (old_key, new_key) = (old.to_lowercase(), new.to_lowercase());
+    let mut scope_stack = Vec::new();
+    let mut declaration = vec![false; tokens.len()];
+    let mut captures = vec![0i32; tokens.len() + 1];
+    let mut local = vec![0i32; tokens.len() + 1];
+    for (index, token) in tokens.iter().enumerate() {
+        match token.token {
+            Token::LParen | Token::LBrace => {
+                let kind = tokens.get(index.wrapping_sub(1)).and_then(|previous| match &previous.token {
+                    Token::Word(word) if token.token == Token::LParen => {
+                        let builtin = function_name(word);
+                        (builtin == "LAMBDA" || builtin == "LET").then_some(builtin == "LAMBDA")
+                    }
+                    _ => None,
+                });
+                scope_stack.push(kind.map(|is_lambda| (is_lambda, vec![index + 1])));
+            }
+            Token::Comma => {
+                if let Some(Some((_, arguments))) = scope_stack.last_mut() {
+                    arguments.push(index + 1);
+                }
+            }
+            Token::RParen | Token::RBrace => {
+                let Some(Some((is_lambda, mut arguments))) = scope_stack.pop() else { continue; };
+                arguments.push(index + 1);
+                let result = arguments.len() - 2;
+                for (argument, &first) in arguments.iter().enumerate().take(result) {
+                    if first + 2 != arguments[argument + 1] || (!is_lambda && argument % 2 != 0) {
+                        continue;
+                    }
+                    let binding = match &tokens[first].token {
+                        Token::Word(word) => strip_prefixes(word),
+                        Token::Brackets(raw) if is_lambda => &raw[1..raw.len() - 1],
+                        _ => continue,
+                    }.to_lowercase();
+                    let active = arguments[if is_lambda { result } else { argument + 2 }];
+                    if binding == old_key {
+                        declaration[first] = true;
+                        local[active] += 1;
+                        local[index] -= 1;
+                    }
+                    if binding == new_key {
+                        captures[active] += 1;
+                        captures[index] -= 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut output = String::with_capacity(formula.len());
+    let (mut at, mut local_depth, mut capture_depth) = (0, 0, 0);
+    for (index, token) in tokens.iter().enumerate() {
+        local_depth += local[index];
+        capture_depth += captures[index];
+        let Token::Word(word) = &token.token else { continue; };
+        if word.to_lowercase() != old_key || declaration[index] { continue; }
+        let written = match tokens.get(index.wrapping_sub(1)).map(|token| &token.token) {
+            Some(Token::Sheet { first, last: None, book: None, path: None }) => Some(first.as_str()),
+            Some(Token::Sheet { .. }) => continue,
+            _ if local_depth > 0 => continue,
+            _ => None,
+        };
+        if !reaches(written) { continue; }
+        if written.is_none() {
+            if capture_depth > 0 { return None; }
+            if tokens.get(index + 1).is_some_and(|token| token.token == Token::LParen) {
+                if crate::functions::table::function_info(&function_name(word)).is_some() { continue; }
+                if crate::functions::table::function_info(&function_name(new)).is_some() { return None; }
+            }
+        }
+        output.push_str(&formula[at..token.start]);
+        output.push_str(new);
+        at = token.end;
+    }
+    output.push_str(&formula[at..]);
+    Some(output)
+}
+
 #[cfg(test)]
 mod name_scope_tests {
     use super::*;
@@ -1662,6 +1752,18 @@ mod name_scope_tests {
         assert_eq!(rewrite_name_uses("Rate*2+Other", "rate", to_sheet), "'Data 2'!Rate*2+Other");
         let to_book = |s: Option<&str>| s.map(|_| None);
         assert_eq!(rewrite_name_uses("Sheet1!Rate+Rate+SUM(Sheet1!A1)", "Rate", to_book), "Rate+Rate+SUM(Sheet1!A1)");
+    }
+
+    #[test]
+    fn rename_rewrites_only_workbook_uses_unless_captured_by_a_new_local() {
+        let rename = |source| rename_name_uses(source, "Price", "Cost", |_| true);
+        assert_eq!(
+            rename("Price+LET(Price,Price*2,Price)+LAMBDA(Price,Price+'Data'!Price)(1)+\"Price\""),
+            Some("Cost+LET(Price,Cost*2,Price)+LAMBDA(Price,Price+'Data'!Cost)(1)+\"Price\"".into())
+        );
+        assert_eq!(rename("LET(Cost,1,Price+Cost)"), None);
+        assert_eq!(rename("LET(Cost,Price,Cost)"), Some("LET(Cost,Cost,Cost)".into()));
+        assert_eq!(rename_name_uses("SUM(A1:A3)+SUM", "SUM", "Total", |_| true), Some("SUM(A1:A3)+Total".into()));
     }
 }
 

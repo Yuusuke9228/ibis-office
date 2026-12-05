@@ -283,6 +283,124 @@ pub fn page_marks(print: &SheetPrint, default_style: &CellStyle, scale: f32, pag
     out
 }
 
+/// Image marks in header and footer positions, in points from the page origin.
+#[derive(Clone, Copy, Debug)]
+pub struct GraphicMark {
+    pub media: ibis_doc_model::MediaId,
+    pub bounds: (f32, f32, f32, f32),
+}
+
+fn has_graphic_field(code: &str) -> bool {
+    let mut chars = code.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '&' {
+            continue;
+        }
+        match chars.next() {
+            Some('G' | 'g') => return true,
+            Some('"') => {
+                for ch in chars.by_ref() {
+                    if ch == '"' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn page_graphics(print: &SheetPrint, scale: f32, page: u32) -> Vec<GraphicMark> {
+    let header_footer = &print.header_footer;
+    if (header_footer.different_first && page == 1)
+        || (header_footer.different_odd_even && page % 2 == 0)
+    {
+        // Default graphics belong to the odd/default header and footer.
+        return Vec::new();
+    }
+    let pt = ibis_doc_model::EMU_PER_POINT as f32;
+    let (page_width, page_height) = print.page_size();
+    let (page_width, page_height) = (page_width as f32 / pt, page_height as f32 / pt);
+    let scale = if header_footer.scale_with_doc {
+        scale
+    } else {
+        1.
+    };
+    let edges = if header_footer.align_with_margins {
+        (
+            print.margins[0] as f32 / pt,
+            page_width - print.margins[1] as f32 / pt,
+        )
+    } else {
+        (54., page_width - 54.)
+    };
+    let mut pictures = Vec::new();
+    for (footer, code) in [
+        header_footer.odd_header.as_deref(),
+        header_footer.odd_footer.as_deref(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(code) = code else {
+            continue;
+        };
+        let (left, center, right) = split_sections(code);
+        for (index, section) in [left, center, right].into_iter().enumerate() {
+            let Some(graphic) = header_footer.pictures[3 * footer + index].as_ref() else {
+                continue;
+            };
+            if !has_graphic_field(&section) {
+                continue;
+            }
+            let width = graphic.width as f32 / pt * scale;
+            let height = graphic.height as f32 / pt * scale;
+            let x = match index {
+                0 => edges.0,
+                1 => (page_width - width) / 2.,
+                _ => edges.1 - width,
+            };
+            let y = if footer == 0 {
+                print.header_margin as f32 / pt
+            } else {
+                page_height - print.footer_margin as f32 / pt - height
+            };
+            pictures.push(GraphicMark {
+                media: graphic.media,
+                bounds: (x, y, width, height),
+            });
+        }
+    }
+    pictures
+}
+
+pub fn graphic_elements(
+    graphics: &[GraphicMark],
+    point_px: f32,
+    resources: &Resources,
+) -> Vec<gpui_kit::AnyElement> {
+    use gpui_kit::{IntoElement, ObjectFit, Styled, StyledImage, img, px};
+    graphics
+        .iter()
+        .filter_map(|mark| {
+            let (x, y, width, height) = mark.bounds;
+            let image =
+                resources.picture_at_size(mark.media, width * point_px, height * point_px)?;
+            Some(
+                img(image)
+                    .object_fit(ObjectFit::Fill)
+                    .absolute()
+                    .left(px(x * point_px))
+                    .top(px(y * point_px))
+                    .w(px(width * point_px))
+                    .h(px(height * point_px))
+                    .into_any_element(),
+            )
+        })
+        .collect()
+}
+
 /// The size (points, unscaled) of printed headings (`printOptions/@headings`):
 /// the row numbers' column as wide as the last row's number and a margin
 /// (23 pt for 2 digits of 11 pt 游ゴシック in Excel for Mac's PDF of

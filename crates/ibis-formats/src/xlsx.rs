@@ -931,7 +931,7 @@ fn read_conditional_x14_only(root: Node, colors: &SheetColors) -> Vec<ibis_doc_m
         let ranges: Vec<CellRange> = child(group, "sqref").and_then(|s| s.text()).unwrap_or("").split_whitespace().filter_map(parse_range).collect();
         let mut rules = Vec::new();
         for r in children(group, "cfRule") {
-            if r.attribute("id").is_some_and(|id| named.contains(id.trim())) {
+            if r.attribute("id").is_some_and(|id| named.contains(id.trim()) || r.attribute("priority").is_none()) {
                 continue;
             }
             let formulas: Vec<String> = children(r, "f")
@@ -1015,6 +1015,7 @@ fn read_conditional_x14_only(root: Node, colors: &SheetColors) -> Vec<ibis_doc_m
                         })
                     };
                     CfKind::DataBar {
+                        show_value: attr_bool(db, "showValue").unwrap_or(true),
                         min: at(0),
                         max: at(1),
                         color,
@@ -1037,7 +1038,7 @@ fn read_conditional_x14_only(root: Node, colors: &SheetColors) -> Vec<ibis_doc_m
                         .map(|ci| {
                             let s = attr(ci, "iconSet").unwrap_or("NoIcon").to_string();
                             let id = attr_i64(ci, "iconId").unwrap_or(-1) as i32;
-                            Some(if id < 0 || s == "NoIcon" {
+                            Some(if id < 0 || matches!(s.as_str(), "NoIcon" | "NoIcons") {
                                 ibis_doc_model::CfIcon::no_icon()
                             } else {
                                 ibis_doc_model::CfIcon::new(s, id)
@@ -1173,6 +1174,8 @@ fn read_conditional(root: Node, styles: &Styles, colors: &SheetColors) -> Vec<ib
 
                                 let at = |i: usize| points.get(i).cloned().unwrap_or(CfValue { kind: if i == 0 { "min".into() } else { "max".into() }, value: None, gte: true });
                                 CfKind::DataBar {
+                                    show_value: x14_db.and_then(|node| attr_bool(node, "showValue"))
+                                        .or_else(|| attr_bool(db, "showValue")).unwrap_or(true),
                                     min: at(0),
                                     max: at(1),
                                     color,
@@ -1202,7 +1205,7 @@ fn read_conditional(root: Node, styles: &Styles, colors: &SheetColors) -> Vec<ib
                                         .map(|ci| {
                                             let s = attr(ci, "iconSet").unwrap_or("NoIcon").to_string();
                                             let id = attr_i64(ci, "iconId").unwrap_or(-1) as i32;
-                                            if id < 0 || s == "NoIcon" {
+                                            if id < 0 || matches!(s.as_str(), "NoIcon" | "NoIcons") {
                                                 Some(ibis_doc_model::CfIcon::no_icon())
                                             } else {
                                                 Some(ibis_doc_model::CfIcon::new(s, id))
@@ -1215,7 +1218,9 @@ fn read_conditional(root: Node, styles: &Styles, colors: &SheetColors) -> Vec<ib
                                 };
                                 CfKind::IconSet {
                                     set,
-                                    values: children(is, "cfvo").map(cfvo).collect(),
+                                    values: x14_is.map(|node| children(node, "cfvo").map(cfvo).collect::<Vec<_>>())
+                                        .filter(|values| !values.is_empty())
+                                        .unwrap_or_else(|| children(is, "cfvo").map(cfvo).collect()),
                                     reverse,
                                     show_value,
                                     custom,
@@ -2743,8 +2748,10 @@ pub(crate) fn apply_tables(sheet: &mut Sheet, table_xmls: &[&str], dxfs: &[ibis_
             .unwrap_or_else(|| if attr(root, "totalsRowShown") == Some("1") { 1 } else { 0 });
 
         // Its name and columns, for structured references (`Table1[Column]`).
+        let display_name = attr(root, "displayName").or_else(|| attr(root, "name")).unwrap_or_default();
         sheet.tables.push(ibis_doc_model::SheetTable {
-            name: attr(root, "displayName").or_else(|| attr(root, "name")).unwrap_or_default().to_string(),
+            object_name: attr(root, "name").filter(|&name| name != display_name).map(str::to_owned),
+            name: display_name.to_owned(),
             range,
             header_rows: header_row_count,
             totals_rows: totals_row_count,
@@ -2757,7 +2764,11 @@ pub(crate) fn apply_tables(sheet: &mut Sheet, table_xmls: &[&str], dxfs: &[ibis_
                 let totals: Vec<ibis_doc_model::TableTotal> = child(root, "tableColumns")
                     .into_iter()
                     .flat_map(|tc| children(tc, "tableColumn"))
-                    .map(|col| ibis_doc_model::TableTotal { function: attr(col, "totalsRowFunction").filter(|f| *f != "none").map(str::to_string), label: attr(col, "totalsRowLabel").map(str::to_string) })
+                    .map(|col| ibis_doc_model::TableTotal {
+                        function: attr(col, "totalsRowFunction").map(str::to_string),
+                        label: attr(col, "totalsRowLabel").map(str::to_string),
+                        formula: child(col, "totalsRowFormula").and_then(|formula| formula.text()).map(str::to_string),
+                    })
                     .collect();
                 if totals.iter().all(|t| *t == Default::default()) { Vec::new() } else { totals }
             },

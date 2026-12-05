@@ -139,6 +139,10 @@ fn key_columns(area: CellRange, columns: Option<&Value>) -> Result<Vec<u32>, Hos
 }
 
 pub(super) fn has_unmovable_content(sheet: &Sheet, area: CellRange) -> bool {
+    has_unmovable_content_except_table(sheet, area, None)
+}
+
+pub(super) fn has_unmovable_content_except_table(sheet: &Sheet, area: CellRange, table: Option<usize>) -> bool {
     let overlaps = |other: CellRange| area.intersection(other).is_some();
     sheet.merges.iter().copied().any(overlaps)
         || sheet.legacy_array_regions.values().copied().any(overlaps)
@@ -150,7 +154,7 @@ pub(super) fn has_unmovable_content(sheet: &Sheet, area: CellRange) -> bool {
             .auto_filter
             .as_ref()
             .is_some_and(|filter| overlaps(filter.range))
-        || sheet.tables.iter().any(|table| overlaps(table.range))
+        || sheet.tables.iter().enumerate().any(|(index, entry)| Some(index) != table && overlaps(entry.range))
         || sheet.pivots.iter().any(|pivot| {
             overlaps(pivot.location)
                 || crate::pivot_protect::page_block(pivot).is_some_and(overlaps)

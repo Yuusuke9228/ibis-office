@@ -295,7 +295,7 @@ impl SlideEditor {
         if n == 0 {
             return;
         }
-        if let Err(err) = self.document.execute(commands) {
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             log::warn!("deleting the names with errors rejected: {err}");
             return;
         }
@@ -520,12 +520,12 @@ impl SlideEditor {
                     commands.push(Command::Sheet(SheetCommand::MoveName { name: old_name.clone(), from: *old_sheet, to: sheet }));
                 }
                 if old_name != name {
-                    commands.push(Command::Sheet(SheetCommand::SetName { name: old_name, sheet, formula: None }));
+                    commands.push(Command::Sheet(SheetCommand::RenameName { name: old_name, sheet, new: name.clone() }));
                 }
             }
         }
         commands.push(Command::Sheet(SheetCommand::SetName { name: name.clone(), sheet, formula: Some(target) }));
-        if let Err(err) = self.document.execute(commands) {
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             log::warn!("defining a name rejected: {err}");
             return;
         }

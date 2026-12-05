@@ -354,7 +354,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(450, "Axis properties take no arguments"));
         }
         let (sheet, id) = self.ranges.charts[slot as usize];
-        self.require_chart_edit(sheet)?;
+        self.require_drawing_edit(sheet)?;
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
         let (_, _, group) = axes(chart)
             .find(|&(axis, _, _)| axis == index)
@@ -484,7 +484,7 @@ impl WorksheetHost<'_> {
         if updated == *chart {
             return Ok(());
         }
-        self.write_chart_command(Command::SetShapeKind {
+        self.write_drawing_command(Command::SetShapeKind {
             slide: sheet,
             shape: id,
             kind: Box::new(ShapeKind::Chart(Box::new(updated))),

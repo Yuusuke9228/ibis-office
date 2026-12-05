@@ -19,6 +19,10 @@ use super::{
 mod areas;
 #[path = "charts/axes.rs"]
 mod axes;
+#[path = "charts/points.rs"]
+pub(super) mod points;
+#[path = "charts/labels.rs"]
+pub(super) mod labels;
 
 const COLLECTION_BASE: u64 = 1 << 49;
 const OBJECT_BASE: u64 = 1 << 50;
@@ -176,7 +180,7 @@ fn points(length: i64) -> Value {
     Value::Double(length as f64 / EMU_PER_POINT as f64)
 }
 
-fn worksheet_origin(slide: &Slide) -> EmuRect {
+pub(super) fn worksheet_origin(slide: &Slide) -> EmuRect {
     slide
         .shapes
         .iter()
@@ -184,7 +188,7 @@ fn worksheet_origin(slide: &Slide) -> EmuRect {
         .map_or(Default::default(), |shape| shape.frame)
 }
 
-fn chart_frame(
+pub(super) fn drawing_frame(
     name: &str,
     mut frame: EmuRect,
     origin: EmuRect,
@@ -217,7 +221,7 @@ fn chart_frame(
 }
 
 impl WorksheetHost<'_> {
-    fn require_chart_edit(&self, sheet: SlideId) -> Result<(), HostError> {
+    pub(super) fn require_drawing_edit(&self, sheet: SlideId) -> Result<(), HostError> {
         if self
             .sheet(sheet)?
             .protection
@@ -261,6 +265,12 @@ impl WorksheetHost<'_> {
         }
         if self.series_identity(object).is_some() {
             return Some("Series");
+        }
+        if let Some(kind) = self.point_object_type(object) {
+            return Some(kind);
+        }
+        if self.labels_identity(object).is_some() {
+            return Some("DataLabels");
         }
         if self.axis_collection(object).is_some() {
             return Some("Axes");
@@ -384,7 +394,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(450, "NewSeries takes no arguments"));
         }
         let (sheet, id) = self.ranges.charts[slot as usize];
-        self.require_chart_edit(sheet)?;
+        self.require_drawing_edit(sheet)?;
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
         let [group] = chart.groups.as_slice() else {
             return Err(HostError::new(
@@ -419,7 +429,7 @@ impl WorksheetHost<'_> {
                 index,
             ));
         updated.cell_refs.resize_with(index + 1, Default::default);
-        self.write_chart_command(Command::SetShapeKind {
+        self.write_drawing_command(Command::SetShapeKind {
             slide: sheet,
             shape: id,
             kind: Box::new(ShapeKind::Chart(Box::new(updated))),
@@ -453,6 +463,7 @@ impl WorksheetHost<'_> {
             "creator" => Value::Long(XL_CREATOR_CODE),
             "name" => Value::Text(series.name.clone()),
             "plotorder" => Value::Long(order as i32 + 1),
+            "hasdatalabels" => Value::Boolean(series.labels.is_some()),
             "values" => series_array(series.values.iter().map(number).collect())?,
             "xvalues" if !series.x_values.is_empty() => {
                 series_array(series.x_values.iter().map(number).collect())?
@@ -469,6 +480,11 @@ impl WorksheetHost<'_> {
             _ => return Ok(None),
         };
         Ok(Some(value))
+    }
+
+    pub(super) fn shape_chart(&mut self, slide: SlideId, shape: ShapeId) -> Result<Value, HostError> {
+        let Value::Object(object) = self.embedded_chart(slide, shape)? else { unreachable!() };
+        Ok(Value::Object(ObjectHandle(object.0 + 1)))
     }
 
     fn embedded_chart(&mut self, sheet: SlideId, shape: ShapeId) -> Result<Value, HostError> {
@@ -544,6 +560,9 @@ impl WorksheetHost<'_> {
     }
 
     fn add_embedded_chart(&mut self, sheet: SlideId, args: &[Value]) -> Result<Value, HostError> {
+        if self.debugger.is_some() {
+            return Err(HostError::new(70, "Workbook copy debugging cannot register new chart parts"));
+        }
         if args.len() > 4 {
             return Err(HostError::new(
                 450,
@@ -556,7 +575,7 @@ impl WorksheetHost<'_> {
                 "ChartObjects.Add requires Left, Top, Width and Height",
             ));
         }
-        self.require_chart_edit(sheet)?;
+        self.require_drawing_edit(sheet)?;
         if self.writes == MAX_CELL_WRITES || self.ranges.charts.len() == MAX_RANGE_OBJECTS {
             return Err(HostError::new(28, "VBA chart object limit exceeded"));
         }
@@ -570,7 +589,7 @@ impl WorksheetHost<'_> {
             .into_iter()
             .zip(args)
             .try_fold(EmuRect::default(), |frame, (name, value)| {
-                chart_frame(name, frame, origin, value.clone())
+                drawing_frame(name, frame, origin, value.clone())
             })?;
         let occupied: HashSet<_> = chart_shapes(slide)
             .enumerate()
@@ -642,7 +661,7 @@ impl WorksheetHost<'_> {
         if !args.is_empty() {
             return Err(HostError::new(450, "Delete takes no arguments"));
         }
-        self.require_chart_edit(sheet)?;
+        self.require_drawing_edit(sheet)?;
         let slide = self
             .staged
             .presentation()
@@ -666,7 +685,7 @@ impl WorksheetHost<'_> {
         {
             return Err(HostError::new(1004, "This chart is inside a drawing group"));
         }
-        self.write_chart_command(Command::DeleteShape {
+        self.write_drawing_command(Command::DeleteShape {
             slide: sheet,
             shapes: charts,
             with_attached: false,
@@ -684,7 +703,22 @@ impl WorksheetHost<'_> {
             return self.series_collection_member(slot, name, args);
         }
         if let Some((slot, index)) = self.series_identity(object) {
+            if name == "points" {
+                return self.chart_points(slot, index, args);
+            }
+            if name == "datalabels" {
+                return self.series_labels(slot, index, args);
+            }
+            if name == "applydatalabels" {
+                return self.apply_series_labels(slot, index, args);
+            }
             return self.series_member(slot, index, name, args);
+        }
+        if let Some((slot, index)) = self.labels_identity(object) {
+            return self.label_property(slot, index, name, args);
+        }
+        if self.point_object_type(object).is_some() {
+            return self.chart_point_member(object, name, args);
         }
         if let Some(slot) = self.axis_collection(object) {
             return self.axis_collection_member(slot, name, args);
@@ -830,7 +864,7 @@ impl WorksheetHost<'_> {
             }
             _ => return Err(HostError::new(13, "SetSourceData requires a Range")),
         };
-        self.require_chart_edit(sheet)?;
+        self.require_drawing_edit(sheet)?;
         let range = self.range(object)?;
         let ([area], false) = (range.areas.as_ref(), range.view == RangeView::Areas) else {
             return Err(HostError::new(
@@ -917,7 +951,7 @@ impl WorksheetHost<'_> {
             ));
         }
         if updated != **chart {
-            self.write_chart_command(Command::SetShapeKind {
+            self.write_drawing_command(Command::SetShapeKind {
                 slide: sheet,
                 shape: id,
                 kind: Box::new(ShapeKind::Chart(Box::new(updated))),
@@ -934,7 +968,16 @@ impl WorksheetHost<'_> {
         value: Value,
     ) -> Result<(), HostError> {
         if let Some((slot, index)) = self.series_identity(object) {
+            if name == "hasdatalabels" && args.is_empty() {
+                return self.set_series_has_labels(slot, index, value);
+            }
             return self.set_chart_series_member(slot, index, name, args, value);
+        }
+        if let Some((slot, index)) = self.labels_identity(object) {
+            return self.set_label_property(slot, index, name, args, value);
+        }
+        if self.point_object_type(object).is_some() {
+            return self.set_chart_point_member(object, name, args, value);
         }
         if let Some(axis) = self.axis_identity(object) {
             return self.set_axis_member(axis, name, args, value);
@@ -946,7 +989,7 @@ impl WorksheetHost<'_> {
         if !args.is_empty() {
             return Err(HostError::new(450, "Chart properties take no arguments"));
         }
-        self.require_chart_edit(sheet)?;
+        self.require_drawing_edit(sheet)?;
         let slide = self
             .staged
             .presentation()
@@ -958,7 +1001,7 @@ impl WorksheetHost<'_> {
         };
         let command = match (kind, name) {
             (Kind::Embedded, "left" | "top" | "width" | "height") => {
-                let frame = chart_frame(name, shape.frame, worksheet_origin(slide), value)?;
+                let frame = drawing_frame(name, shape.frame, worksheet_origin(slide), value)?;
                 if frame == shape.frame {
                     return Ok(());
                 }
@@ -1115,7 +1158,7 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        self.write_chart_command(command)
+        self.write_drawing_command(command)
     }
 
     fn set_chart_series_member(
@@ -1130,7 +1173,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(450, "Series properties take no arguments"));
         }
         let (sheet, id) = self.ranges.charts[slot as usize];
-        self.require_chart_edit(sheet)?;
+        self.require_drawing_edit(sheet)?;
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
         if chart.ex.is_some()
             || chart.is_pivot_chart()
@@ -1224,7 +1267,7 @@ impl WorksheetHost<'_> {
         if updated == *chart {
             return Ok(());
         }
-        self.write_chart_command(Command::SetShapeKind {
+        self.write_drawing_command(Command::SetShapeKind {
             slide: sheet,
             shape: id,
             kind: Box::new(ShapeKind::Chart(Box::new(updated))),
@@ -1259,7 +1302,7 @@ impl WorksheetHost<'_> {
         ))
     }
 
-    fn write_chart_command(&mut self, command: Command) -> Result<(), HostError> {
+    pub(super) fn write_drawing_command(&mut self, command: Command) -> Result<(), HostError> {
         if self.writes == MAX_CELL_WRITES {
             return Err(HostError::new(28, "VBA write limit exceeded"));
         }
@@ -1435,6 +1478,127 @@ mod tests {
             .source
             .save(workbook.presentation(), Default::default())
             .unwrap()
+    }
+
+    #[test]
+    fn vba_chart_points_style_changes_persist_and_do_not_restyle_the_series() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Highlight()
+    Dim item As Series, points As Points, target As Point
+    Range("A1") = 5
+    Range("A2") = 12
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Set points = item.Points
+    Set target = points.Item(Index:=2)
+    Debug.Print points.Count, target Is item.Points(2), target.Parent Is item
+    target.Format.Fill.Solid
+    target.Format.Fill.ForeColor.RGB = RGB(12, 34, 56)
+    target.Format.Fill.Transparency = 0.25
+    On Error Resume Next
+    Set target = points(3)
+    Debug.Print Err.Number
+End Sub
+Sub CheckHighlight()
+    Dim item As Series
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Debug.Print item.Points(2).Format.Fill.ForeColor.RGB = RGB(12, 34, 56)
+    Debug.Print Abs(item.Points(2).Format.Fill.Transparency - 0.25) < 0.01
+    Debug.Print item.Points(1).Format.Fill.ForeColor.RGB <> RGB(12, 34, 56)
+End Sub
+"#;
+        let run = crate::vba_host::run_workbook_macro(&mut workbook, sheet, code, "Highlight", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["2\tTrue\tTrue", "1004"]);
+        assert_eq!(workbook.undo_len(), 1);
+        let bytes = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut document = Document::new(open(bytes).unwrap().presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = crate::vba_host::run_workbook_macro(&mut document, sheet, code, "CheckHighlight", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True", "True", "True"]);
+    }
+
+    #[test]
+    fn vba_individual_chart_data_labels_share_identity_and_round_trip() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Edit()
+    Dim ser As Series, labels As DataLabels, label As DataLabel
+    Range("A1").Value2 = 5
+    Range("A2").Value2 = 12
+    Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    ser.Points(2).HasDataLabel = True
+    Set labels = ser.DataLabels
+    Set label = labels.Item(Index:=1)
+    Debug.Print labels.Count, label Is ser.Points(2).DataLabel
+    Debug.Print label Is ser.DataLabels(Index:=1), label.Parent Is ser.Points(2)
+    label.Text = "調整済み"
+    label.Position = xlLabelPositionCenter
+    On Error Resume Next
+    Set label = labels(2)
+    Debug.Print Err.Number
+End Sub
+Sub ReadBack()
+    Dim ser As Series, label As DataLabel, count As Long
+    Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    For Each label In ser.DataLabels
+        Debug.Print label.Caption, label.AutoText, label.Position
+        count = count + 1
+    Next
+    Debug.Print count, ser.Points(1).HasDataLabel
+    ser.Points(2).DataLabel.Delete
+    Debug.Print ser.Points(2).HasDataLabel, ser.DataLabels.Count
+End Sub
+"#;
+        let result = crate::vba_host::run_workbook_macro(&mut workbook, sheet, code, "Edit", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\tTrue", "True\tTrue", "1004"]);
+        let bytes = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut restored = Document::new(open(bytes).unwrap().presentation);
+        let sheet = restored.presentation().slides[0].id;
+        let read = crate::vba_host::run_workbook_macro(&mut restored, sheet, code, "ReadBack", &[]).unwrap();
+        assert_eq!(read.immediate_output, ["調整済み\tFalse\t-4108", "1\tFalse", "False\t0"]);
+        assert!(restored.undo());
+    }
+
+    #[test]
+    fn vba_series_data_labels_persist_flags_separator_and_unlinked_number_format() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Edit()
+    Dim ser As Series, labels As DataLabels
+    Range("A1") = 5
+    Range("A2") = 12
+    Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    ser.ApplyDataLabels Type:=xlDataLabelsShowValue, ShowCategoryName:=True, Separator:=" / "
+    Set labels = ser.DataLabels
+    labels.ShowSeriesName = True
+    labels.NumberFormat = "0.00"
+    labels.Position = xlLabelPositionCenter
+    Debug.Print labels.Count, labels.Parent Is ser
+End Sub
+Sub ReadBack()
+    Dim ser As Series, labels As DataLabels
+    Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Set labels = ser.DataLabels
+    Debug.Print ser.HasDataLabels, labels.ShowValue, labels.ShowCategoryName, labels.ShowSeriesName
+    Debug.Print Len(labels.Separator), labels.NumberFormat, labels.NumberFormatIsLinked, labels.Position
+    labels.Delete
+    Debug.Print ser.HasDataLabels
+End Sub
+"#;
+        let edited = crate::vba_host::run_workbook_macro(&mut workbook, sheet, code, "Edit", &[]).unwrap();
+        assert_eq!(edited.immediate_output, ["2\tTrue"]);
+        let bytes = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut restored = Document::new(open(bytes).unwrap().presentation);
+        let sheet = restored.presentation().slides[0].id;
+        let read = crate::vba_host::run_workbook_macro(&mut restored, sheet, code, "ReadBack", &[]).unwrap();
+        assert_eq!(read.immediate_output, ["True\tTrue\tTrue\tTrue", "3\t0.00\tFalse\t-4108", "False"]);
+        assert!(restored.undo());
     }
 
     #[test]

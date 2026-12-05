@@ -17,6 +17,8 @@ const TABLE_BASE: u64 = COLLECTION_BASE + MAX_RANGE_OBJECTS as u64;
 mod create;
 #[path = "list_objects/parts.rs"]
 mod parts;
+#[path = "list_objects/totals.rs"]
+pub(crate) mod totals;
 #[path = "list_objects/style.rs"]
 mod style;
 pub(super) use create::PARAMETERS as ADD_PARAMETERS;
@@ -95,7 +97,8 @@ impl WorksheetHost<'_> {
                         let name = name.to_lowercase();
                         tables
                             .iter()
-                            .find(|table| table.name.to_lowercase() == name)
+                            .find(|table| table.object_name().to_lowercase() == name)
+                            .or_else(|| tables.iter().find(|table| table.name.to_lowercase() == name))
                     }
                     value => {
                         let index = excel_index(value, i32::MAX as u32).map_err(|error| {
@@ -180,7 +183,8 @@ impl WorksheetHost<'_> {
             };
         }
         match (member, arguments) {
-            ("name" | "displayname", []) => Ok(Some(Value::Text(table.name.clone()))),
+            ("name", []) => Ok(Some(Value::Text(table.object_name().to_owned()))),
+            ("displayname", []) => Ok(Some(Value::Text(table.name.clone()))),
             ("listcolumns", args) => self.list_part_collection(object, parts::Kind::Columns, args),
             ("listrows", args) => self.list_part_collection(object, parts::Kind::Rows, args),
             ("showheaders", []) => Ok(Some(Value::Boolean(table.header_rows != 0))),
@@ -223,6 +227,53 @@ impl WorksheetHost<'_> {
             )),
             _ => Ok(None),
         }
+    }
+
+    fn rename_list_object(&mut self, object: ObjectHandle, member: &str, value: Value) -> Result<(), HostError> {
+        let Value::Text(name) = value else { return Err(HostError::new(13, "A ListObject name requires a string")); };
+        if !crate::table_design::valid_table_name(&name) || !ibis_doc_model::sheet::valid_defined_name(&name) {
+            return Err(HostError::new(1004, "A ListObject name is invalid"));
+        }
+        let (worksheet, index, table) = self.table_from_handle(object)?;
+        if self.sheet(worksheet)?.protection.is_some() {
+            return Err(HostError::new(1004, "Worksheet protection restricts renaming tables"));
+        }
+        let mut replacement = table.clone();
+        if member == "name" && table.object_name.is_some() {
+            replacement.object_name = (table.name != name).then_some(name);
+        } else {
+            replacement.name = name;
+            if replacement.object_name.as_deref() == Some(&replacement.name) {
+                replacement.object_name = None;
+            }
+        }
+        if replacement == *table { return Ok(()); }
+        let folded = replacement.name.to_lowercase();
+        let object_name = replacement.object_name().to_lowercase();
+        let presentation = self.staged.presentation();
+        let workbook = presentation.workbook.as_deref().ok_or_else(|| HostError::new(1004, "Workbook is unavailable"))?;
+        let collides = workbook.sheets.iter().filter_map(|sheet| sheet.slide.and_then(|id| presentation.slide(id))
+                .and_then(ibis_doc_model::sheet_calc::sheet_of_slide).or(sheet.hidden.as_ref()))
+            .flat_map(|sheet| &sheet.tables).filter(|other| !std::ptr::eq(*other, table))
+            .any(|other| [other.name.to_lowercase(), other.object_name().to_lowercase()].iter().any(|name| *name == folded || *name == object_name));
+        if collides || workbook.names.iter().any(|name| {
+            let name = name.name.to_lowercase();
+            name == folded || name == object_name
+        }) {
+            return Err(HostError::new(1004, "That table name is already in use"));
+        }
+        if self.writes >= super::MAX_CELL_WRITES {
+            return Err(HostError::new(28, "VBA write limit exceeded"));
+        }
+        let slot = (object.0 - TABLE_BASE) as usize;
+        let old_key = self.ranges.tables.names[slot].clone();
+        self.execute_recalculating(SheetCommand::SetTable { sheet: worksheet, index, table: Some(replacement), cells: Vec::new() })?;
+        self.writes += 1;
+        let key = (worksheet, folded);
+        self.ranges.tables.handles.remove(&old_key);
+        self.ranges.tables.names[slot] = key.clone();
+        self.ranges.tables.handles.insert(key, object);
+        Ok(())
     }
 
     fn resize_list_object(
@@ -423,6 +474,7 @@ End Sub
                 sheet: worksheet,
                 index: 0,
                 table: Some(SheetTable {
+                    object_name: None,
                     name: "Sales".into(),
                     range: CellRange {
                         first_row: 1,
@@ -508,6 +560,7 @@ End Sub
         run_workbook_macro(&mut document, worksheet, source, "Seed", &[]).unwrap();
         let records = [
             SheetTable {
+                object_name: None,
                 name: "Sales_Data".into(),
                 range: CellRange {
                     first_row: 1,
@@ -523,6 +576,7 @@ End Sub
                 totals: Vec::new(),
             },
             SheetTable {
+                object_name: None,
                 name: "Empty_Records".into(),
                 range: CellRange {
                     first_row: 1,
@@ -649,6 +703,7 @@ End Sub
                     sheet: worksheet,
                     index: 0,
                     table: Some(SheetTable {
+                        object_name: None,
                         name: "Sales".into(),
                         range: CellRange {
                             first_row: 1,

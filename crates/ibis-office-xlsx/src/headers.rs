@@ -439,8 +439,12 @@ impl SlideEditor {
         if commands.is_empty() {
             return;
         }
-        if let Err(err) = self.document.execute(commands) {
-            log::warn!("fitting rejected: {err}");
+        match self.document.execute(commands) {
+            Ok(()) => self.vba_record_auto_fit(Axis::Columns, first, last),
+            Err(err) => {
+                log::warn!("fitting rejected: {err}");
+                return;
+            }
         }
         // The rows not fixed by hand fit again to the new widths, in the same step.
         self.fit_wrapped_rows(CellRange { first_row: 0, last_row: u32::MAX, first_column: first, last_column: last }, cx);
@@ -454,10 +458,11 @@ impl SlideEditor {
         let (first, last) = self.selected_lines(Axis::Rows).filter(|(a, b)| (*a..=*b).contains(&index)).unwrap_or((index, index));
         let ts = window.text_system().clone();
         let commands = self.fit_rows_commands(first, last, &ts);
-        if !commands.is_empty()
-            && let Err(err) = self.document.execute(commands)
-        {
-            log::warn!("fitting rows rejected: {err}");
+        if !commands.is_empty() {
+            match self.document.execute(commands) {
+                Ok(()) => self.vba_record_auto_fit(Axis::Rows, first, last),
+                Err(err) => log::warn!("fitting rows rejected: {err}"),
+            }
         }
         cx.notify();
     }
@@ -677,10 +682,11 @@ impl SlideEditor {
             Axis::Rows => {
                 let ts = window.text_system().clone();
                 let commands = self.fit_rows_commands(r.first_row, r.last_row, &ts);
-                if !commands.is_empty()
-                    && let Err(err) = self.document.execute(commands)
-                {
-                    log::warn!("sizing rejected: {err}");
+                if !commands.is_empty() {
+                    match self.document.execute(commands) {
+                        Ok(()) => self.vba_record_auto_fit(Axis::Rows, r.first_row, r.last_row),
+                        Err(err) => log::warn!("sizing rejected: {err}"),
+                    }
                 }
                 cx.notify();
             }

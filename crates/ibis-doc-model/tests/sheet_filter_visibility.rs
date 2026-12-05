@@ -101,6 +101,7 @@ fn refilter_preserves_independent_row_hiding_and_subtotals() {
                     sheet,
                     index: 0,
                     table: Some(SheetTable {
+                        object_name: None,
                         name: "Table1".into(),
                         range,
                         header_rows: 1,

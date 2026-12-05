@@ -65,6 +65,12 @@ const PASTE_OPERATIONS: &[(&str, i32, PasteOp)] = &[
     ("xlpastespecialoperationdivide", 5, PasteOp::Divide),
 ];
 
+pub(crate) fn recorded_options(options: PasteSpecialOptions) -> Option<(&'static str, &'static str)> {
+    let paste = PASTE_TYPES.iter().find(|(_, _, kind)| *kind == options.paste_type)?.0;
+    let operation = PASTE_OPERATIONS.iter().find(|(_, _, operation)| *operation == options.operation)?.0;
+    Some((paste, operation))
+}
+
 pub(super) fn constant(name: &str) -> Option<i32> {
     match name {
         "xlcopy" => return Some(1),

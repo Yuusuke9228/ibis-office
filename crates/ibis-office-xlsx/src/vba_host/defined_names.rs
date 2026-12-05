@@ -356,8 +356,10 @@ impl WorksheetHost<'_> {
         args: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
-        if !matches!(property, "refersto" | "referstor1c1" | "value" | "visible")
-            || !args.is_empty()
+        if !matches!(
+            property,
+            "name" | "namelocal" | "refersto" | "referstor1c1" | "value" | "visible"
+        ) || !args.is_empty()
         {
             return Err(HostError::new(
                 438,
@@ -368,6 +370,18 @@ impl WorksheetHost<'_> {
             .name_key(object)
             .and_then(|key| key.entry(self.name_book().ok()?))
             .ok_or_else(unknown_name)?;
+        if matches!(property, "name" | "namelocal") {
+            let Value::Text(new) = value else {
+                return Err(HostError::new(13, "Name.Name requires a string"));
+            };
+            let book = self.name_book()?;
+            let (_, new) = scoped_name(book, entry.sheet, new.trim())
+                .filter(|(sheet, _)| *sheet == entry.sheet)
+                .ok_or_else(|| {
+                    HostError::new(1004, "A rename must retain the name's existing scope")
+                })?;
+            return self.rename_defined_name(object, entry.name.clone(), entry.sheet, new);
+        }
         if property == "visible" {
             let visible = address_flag(Some(&value), true)?;
             return self.write_name(
@@ -389,6 +403,34 @@ impl WorksheetHost<'_> {
             formula
         };
         self.write_name(entry.name.clone(), entry.sheet, Some(formula), None)
+    }
+
+    fn rename_defined_name(
+        &mut self,
+        object: ObjectHandle,
+        name: String,
+        sheet: Option<usize>,
+        new: &str,
+    ) -> Result<(), HostError> {
+        if self.writes >= super::MAX_CELL_WRITES {
+            return Err(HostError::new(28, "VBA write limit exceeded"));
+        }
+        let index = (object.0 - NAME_BASE) as usize;
+        let old_key = self.ranges.names[index].clone();
+        self.execute_recalculating(SheetCommand::RenameName {
+            name,
+            sheet,
+            new: new.to_owned(),
+        })?;
+        self.writes += 1;
+        let key = NameKey {
+            sheet: old_key.sheet.clone(),
+            name: new.to_lowercase(),
+        };
+        self.ranges.name_handles.remove(&old_key);
+        self.ranges.names[index] = key.clone();
+        self.ranges.name_handles.insert(key, object);
+        Ok(())
     }
 
     fn write_name(
@@ -516,6 +558,67 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_renaming_a_defined_name_preserves_its_handle_and_the_formulas_using_it() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Prepare()
+    Dim price As Name
+    Set price = ThisWorkbook.Names.Add("UnitPrice", "=6", False)
+    ThisWorkbook.Names.Add "Occupied", "=99"
+    Range("A1").Formula = "=UnitPrice*7"
+    Range("A2").Formula = "=LET(UnitPrice,5,UnitPrice)+UnitPrice"
+End Sub
+Sub RenameValues()
+    Dim price As Name
+    Set price = ThisWorkbook.Names("UnitPrice")
+    price.Name = "UnitCost"
+    Debug.Print price Is ThisWorkbook.Names("UnitCost"), price.Visible
+    On Error Resume Next
+    price.NameLocal = "Occupied"
+    Debug.Print Err.Number, price.Name, Range("A1").Value2, Range("A2").Value2
+End Sub
+Sub ReadBack()
+    Debug.Print ThisWorkbook.Names("UnitCost").Visible, Range("A1").Formula, Range("A1").Value2
+End Sub
+"#;
+        run_workbook_macro(&mut workbook, sheet, source, "Prepare", &[]).unwrap();
+        let saved = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(saved).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "RenameValues", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True\tFalse", "1004\tUnitCost\t42\t11"]
+        );
+        assert!(workbook.undo());
+        assert!(
+            workbook
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .names
+                .iter()
+                .any(|name| name.name == "UnitPrice")
+        );
+        assert!(workbook.redo());
+        let bytes = reopened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let mut workbook = Document::new(open(bytes).unwrap().presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False\t=UnitCost*7\t42"]);
+    }
 
     #[test]
     fn vba_defined_names_accept_absolute_r1c1_formulas_across_save_and_reload() {

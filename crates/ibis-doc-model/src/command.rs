@@ -23,6 +23,10 @@ use crate::text::{TextBody, TextStyle};
 pub enum Command {
     InsertSlide { index: usize, slide: Slide },
     DeleteSlide { slide: SlideId },
+    /// Store the bytes of a new image before inserting its drawing.
+    InsertMedia(crate::model::Media),
+    /// Undo the insertion of a media resource after removing its new drawing.
+    RemoveInsertedMedia(crate::model::MediaId),
     /// Insert shapes at indices, in ascending order (each index is where the shape is once the ones before it are in). Exactly: nothing else
     /// changes. The inverse of [`Command::DeleteShape`].
     InsertShape { slide: SlideId, shapes: Vec<(usize, Shape)> },
@@ -323,6 +327,18 @@ impl Presentation {
 
     fn apply_primitive(&mut self, command: Command) -> Result<Command, EditError> {
         match command {
+            Command::InsertMedia(media) => {
+                if self.media(media.id).is_some() {
+                    return Err(EditError::DuplicateId);
+                }
+                let id = media.id;
+                self.media.push(media);
+                Ok(Command::RemoveInsertedMedia(id))
+            }
+            Command::RemoveInsertedMedia(id) => {
+                let index = self.media.iter().position(|media| media.id == id).ok_or(EditError::NotFound)?;
+                Ok(Command::InsertMedia(self.media.remove(index)))
+            }
             Command::ShapeStructure {slide,command,groups} => {
                 let target=match &*command {Command::InsertShape {slide,..}|Command::DeleteShape {slide,..}=>Some(*slide),_=>None};
                 if target!=Some(slide) {return Err(EditError::InvalidShapeGroups);}

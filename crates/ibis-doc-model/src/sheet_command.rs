@@ -320,6 +320,8 @@ pub enum SheetCommand {
     /// stands for, or (`None`) delete it; formulas are calculated again.
     SetName { name: String, sheet: Option<usize>, formula: Option<String> },
     SetNameWithVisibility { name: String, sheet: Option<usize>, formula: String, visible: bool },
+    /// Change a defined name within its current scope and update its references.
+    RenameName { name: String, sheet: Option<usize>, new: String },
     /// Change the scope of the name `name` from `from` (`None`: the workbook, `Some(i)`: the sheet with that index) to
     /// `to`. The formulas that use the name are written so that they still stand for it (`Sheet1!Name` for a name of
     /// another sheet's scope, `Name` for a name of the workbook). Refused when `to` has the name already.
@@ -381,6 +383,8 @@ pub enum SheetCommand {
     /// formats staying); `cells` put with it (headings, the formats of its
     /// style, a calculated column's formulas).
     SetTable { sheet: SlideId, index: usize, table: Option<crate::sheet::SheetTable>, cells: Vec<PutCell> },
+    /// Rename a table column, its header cell and references to that column together.
+    RenameTableColumn { sheet: SlideId, index: usize, column: usize, name: String },
     /// Change visual table options without recalculating its data or dependencies.
     SetTableStyle { sheet: SlideId, table: String, expected: crate::sheet::TableStyleInfo, style: crate::sheet::TableStyleInfo },
     /// A table's filter: its ▼ and what they keep (`None`: none).
@@ -399,6 +403,8 @@ pub enum SheetCommand {
     DeleteConditionalRule { sheet: SlideId, index: usize, rule: usize },
     /// Move one rule ahead of or behind the adjacent rule in priority order.
     MoveConditionalRule { sheet: SlideId, index: usize, rule: usize, up: bool },
+    /// Move a conditional formatting rule to a one-based priority within its worksheet.
+    PrioritizeConditionalRule { sheet: SlideId, index: usize, rule: usize, priority: usize },
     /// Set stopIfTrue without changing a rule's type, formula or style.
     SetConditionalStop { sheet: SlideId, index: usize, rule: usize, stop: bool },
     /// The conditional formats whose ranges lie within `ranges` taken off.
@@ -836,7 +842,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
                 if let Some(r) = area {
                     let a = |c: u32, row: u32| format!("${}${}", crate::sheet::cell_name(c, 0).trim_end_matches('1'), row + 1);
                     let formula = format!("{}!{}:{}", ibis_calc::formula::quote_sheet(&name), a(r.first_column, r.first_row), a(r.last_column, r.last_row));
-                    wb.names.push(crate::sheet::DefinedName { name: "_xlnm.Print_Area".into(), sheet: Some(index), formula, hidden: false });
+                    wb.names.push(crate::sheet::DefinedName { source_index: None, name: "_xlnm.Print_Area".into(), sheet: Some(index), formula, hidden: false });
                 }
             }
             Ok(inverse)
@@ -871,6 +877,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         SheetCommand::SetNameWithVisibility { name, sheet, formula, visible } => {
             set_name(presentation, name, sheet, Some(formula), Some(!visible))
         }
+        SheetCommand::RenameName { name, sheet, new } => rename_name(presentation, &name, sheet, &new),
         SheetCommand::MoveName { name, from, to } => move_name(presentation, name, from, to),
         SheetCommand::SetCalculationCompatibilityVersion { version } => {
             let inverse = snapshot(presentation);
@@ -1212,6 +1219,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         SheetCommand::SortColumnsByKeys { sheet: slide, range, keys, header, match_case } => sort_range(presentation, slide, range, keys, header, match_case, true),
         SheetCommand::RemoveDuplicates { sheet: slide, range, columns, header } => remove_duplicates(presentation, slide, range, columns, header),
         SheetCommand::SetTable { sheet: slide, index, table, cells } => set_table(presentation, slide, index, table, cells),
+        SheetCommand::RenameTableColumn { sheet, index, column, name } => rename_table_column(presentation, sheet, index, column, name),
         SheetCommand::SetTableStyle { sheet: slide, table, expected, style } => {
             let inverse = snapshot(presentation);
             let sheet = sheet_mut(presentation, slide)?;
@@ -1464,6 +1472,15 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             order.swap(at, to);
             for (priority, (_, i, j)) in order.into_iter().enumerate() {
                 sheet.conditional[i].rules[j].priority = priority as u32 + 1;
+            }
+            Ok(inverse)
+        }
+        SheetCommand::PrioritizeConditionalRule { sheet: slide, index, rule, priority } => {
+            let inverse = snapshot(presentation);
+            let sheet = sheet_mut(presentation, slide)?;
+            let order = conditional_priority_order(sheet, index, rule, priority)?;
+            for (priority, (_, group, rule)) in order.into_iter().enumerate() {
+                sheet.conditional[group].rules[rule].priority = priority as u32 + 1;
             }
             Ok(inverse)
         }
@@ -2830,7 +2847,90 @@ fn remove_duplicates(presentation: &mut Presentation, slide: SlideId, range: Cel
     Ok(inverse)
 }
 
-fn set_table(presentation: &mut Presentation, slide: SlideId, index: usize, table: Option<crate::sheet::SheetTable>, cells: Vec<PutCell>) -> Result<Command, EditError> {
+fn rename_table_column(
+    presentation: &mut Presentation,
+    slide: SlideId,
+    index: usize,
+    column: usize,
+    name: String,
+) -> Result<Command, EditError> {
+    let workbook = presentation.workbook.clone().ok_or(EditError::IndexOutOfRange)?;
+    let owner = workbook_index(presentation, slide)?;
+    let mut replacement = presentation.clone();
+    let sheet = sheet_mut(&mut replacement, slide)?;
+    if sheet.protection.is_some() {
+        return Err(EditError::WorksheetProtected);
+    }
+    let mut table = sheet.tables.get(index).cloned().ok_or(EditError::IndexOutOfRange)?;
+    let old = table.columns.get(column).cloned().ok_or(EditError::IndexOutOfRange)?;
+    let folded = name.to_lowercase();
+    if table.columns.iter().enumerate().any(|(other, current)| other != column && current.to_lowercase() == folded) {
+        return Err(EditError::DuplicateId);
+    }
+    let rewrite = |formula: &str, inside_table: bool| {
+        ibis_calc::formula::rewrite_structured(formula, |table_name, spec| {
+            if !(if table_name.is_empty() { inside_table } else { table_name.to_lowercase() == table.name.to_lowercase() }) {
+                return None;
+            }
+            ibis_calc::eval::structured::rename_column(spec, &old, &name)
+                .map(|rewritten| format!("{table_name}{rewritten}"))
+        })
+    };
+    for (sheet_index, entry) in workbook.sheets.iter().enumerate() {
+        let sheet = match entry.slide {
+            Some(slide) => sheet_mut(&mut replacement, slide).ok(),
+            None => replacement.workbook.as_mut()
+                .and_then(|book| Arc::make_mut(book).sheets[sheet_index].hidden.as_mut())
+                .map(Arc::make_mut),
+        };
+        let Some(sheet) = sheet else { continue };
+        for (other, candidate) in sheet.tables.iter_mut().enumerate() {
+            if sheet_index == owner && other == index {
+                continue;
+            }
+            for total in &mut candidate.totals {
+                if let Some(formula) = &mut total.formula {
+                    *formula = rewrite(formula, false);
+                }
+            }
+        }
+        for cell in &mut sheet.cells {
+            if let Some(formula) = &mut cell.formula
+                && formula.contains('[')
+            {
+                *formula = rewrite(formula, sheet_index == owner && table.range.contains_cell(cell.row, cell.column));
+            }
+        }
+    }
+    if let Some(book) = replacement.workbook.as_mut() {
+        for entry in &mut Arc::make_mut(book).names {
+            if entry.formula.contains('[') {
+                entry.formula = rewrite(&entry.formula, false);
+            }
+        }
+    }
+    for total in &mut table.totals {
+        if let Some(formula) = &mut total.formula {
+            *formula = rewrite(formula, true);
+        }
+    }
+    table.columns[column] = name.clone();
+    let mut cells = Vec::new();
+    if table.header_rows != 0 {
+        cells.push(PutCell {
+            row: table.range.first_row,
+            column: table.range.first_column + column as u32,
+            input: CellInput::Value(CellValue::Text(name)),
+            style: None,
+        });
+    }
+    set_table(&mut replacement, slide, index, Some(table), cells)?;
+    let inverse = snapshot(presentation);
+    *presentation = replacement;
+    Ok(inverse)
+}
+
+fn set_table(presentation: &mut Presentation, slide: SlideId, index: usize, mut table: Option<crate::sheet::SheetTable>, cells: Vec<PutCell>) -> Result<Command, EditError> {
     let inverse = snapshot(presentation);
     // 範囲に変換: the formulas' references to it become cell references.
     if table.is_none() {
@@ -2844,29 +2944,16 @@ fn set_table(presentation: &mut Presentation, slide: SlideId, index: usize, tabl
         _ => None,
     };
     if let Some((old, new)) = renamed {
-        let rename = |f: &str| ibis_calc::formula::rewrite_structured(f, |table, spec| table.eq_ignore_ascii_case(&old).then(|| format!("{new}{spec}")));
-        for s in presentation.slides.iter_mut() {
-            for sh in s.shapes.iter_mut() {
-                if let crate::model::ShapeKind::Sheet(sheet) = &mut sh.kind {
-                    if !sheet.cells.iter().any(|c| c.formula.as_deref().is_some_and(|f| f.to_lowercase().contains(&old.to_lowercase()))) {
-                        continue;
-                    }
-                    let sheet = Arc::make_mut(sheet);
-                    for c in sheet.cells.iter_mut() {
-                        if let Some(f) = &c.formula {
-                            let g = rename(f);
-                            if &g != f {
-                                c.formula = Some(g);
-                            }
-                        }
-                    }
+        let old = old.to_lowercase();
+        let rewrite = |formula: &str| ibis_calc::formula::rewrite_structured(formula, |table, spec| {
+            (table.to_lowercase() == old).then(|| format!("{new}{spec}"))
+        });
+        crate::sheet_ops::rewrite_formulas(presentation, &|_, formula| rewrite(formula));
+        if let Some(table) = &mut table {
+            for total in &mut table.totals {
+                if let Some(formula) = &mut total.formula {
+                    *formula = rewrite(formula);
                 }
-            }
-        }
-        if let Some(w) = presentation.workbook.as_mut() {
-            let w = Arc::make_mut(w);
-            for n in w.names.iter_mut() {
-                n.formula = rename(&n.formula);
             }
         }
     }
@@ -4265,6 +4352,7 @@ fn advanced_filter(
             !(n.name.eq_ignore_ascii_case("_FilterDatabase") && n.sheet == Some(index))
         });
         names.push(crate::sheet::DefinedName {
+            source_index: None,
             name: "_FilterDatabase".into(),
             sheet: Some(index),
             formula: filter_db,
@@ -4273,6 +4361,7 @@ fn advanced_filter(
         if let Some(criteria_f) = criteria_f {
             names.retain(|n| !(n.name.eq_ignore_ascii_case("Criteria") && n.sheet == Some(index)));
             names.push(crate::sheet::DefinedName {
+                source_index: None,
                 name: "Criteria".into(),
                 sheet: Some(index),
                 formula: criteria_f,
@@ -4282,6 +4371,7 @@ fn advanced_filter(
         if let Some(extract_f) = extract_f {
             names.retain(|n| !(n.name.eq_ignore_ascii_case("Extract") && n.sheet == Some(index)));
             names.push(crate::sheet::DefinedName {
+                source_index: None,
                 name: "Extract".into(),
                 sheet: Some(index),
                 formula: extract_f,
@@ -5155,7 +5245,7 @@ fn apply_set_solver_names(presentation: &mut Presentation, slide: SlideId, names
     };
     wb.names.retain(|n| !(n.sheet == Some(index) && is_solver(&n.name) && (numbered(&n.name) || names.iter().any(|(k, _)| k.eq_ignore_ascii_case(&n.name)))));
     for (name, formula) in names {
-        wb.names.push(crate::sheet::DefinedName { name, sheet: Some(index), formula, hidden: true });
+        wb.names.push(crate::sheet::DefinedName { source_index: None, name, sheet: Some(index), formula, hidden: true });
     }
     invalidate_calc_index(presentation);
     Ok(inverse)
@@ -5904,7 +5994,7 @@ fn copy_sheet_names(presentation: &mut Presentation, from: usize, to: usize, cop
         .names
         .iter()
         .filter(|n| !is_internal(n) && (n.sheet == Some(from) || (n.sheet.is_none() && depend.contains(&n.name.to_lowercase()))))
-        .map(|n| crate::sheet::DefinedName { name: n.name.clone(), sheet: Some(to), formula: ibis_calc::formula::rename_sheet(&n.formula, &from_name, copy_name), hidden: n.hidden })
+        .map(|n| crate::sheet::DefinedName { source_index: None, name: n.name.clone(), sheet: Some(to), formula: ibis_calc::formula::rename_sheet(&n.formula, &from_name, copy_name), hidden: n.hidden })
         .filter(|n| !wb.names.iter().any(|o| o.sheet == n.sheet && o.name.eq_ignore_ascii_case(&n.name)))
         .collect();
     if made.is_empty() {
@@ -5929,7 +6019,7 @@ fn set_name(presentation: &mut Presentation, name: String, sheet: Option<usize>,
                 wb.names[i].hidden = hidden;
             }
         }
-        (None, Some(f)) => wb.names.push(crate::sheet::DefinedName { name, sheet, formula: f, hidden: hidden.unwrap_or(false) }),
+        (None, Some(f)) => wb.names.push(crate::sheet::DefinedName { source_index: None, name, sheet, formula: f, hidden: hidden.unwrap_or(false) }),
         (Some(i), None) => {
             wb.names.remove(i);
         }
@@ -5939,6 +6029,57 @@ fn set_name(presentation: &mut Presentation, name: String, sheet: Option<usize>,
     let all = crate::sheet_calc::BookView::new(presentation).formula_cells();
     invalidate_calc_index(presentation);
     recalculate_cells(presentation, &all)?;
+    Ok(inverse)
+}
+
+fn rename_name(presentation: &mut Presentation, old: &str, scope: Option<usize>, new: &str) -> Result<Command, EditError> {
+    use crate::sheet::valid_defined_name;
+
+    if !valid_defined_name(new) || old.starts_with("_xlnm.") || new.to_ascii_lowercase().starts_with("_xlnm.") {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let workbook = presentation.workbook.as_ref().ok_or(EditError::NotFound)?;
+    let old_key = old.to_lowercase();
+    let new_key = new.to_lowercase();
+    let (position, entry) = workbook.names.iter().enumerate()
+        .find(|(_, entry)| entry.sheet == scope && entry.name.to_lowercase() == old_key)
+        .ok_or(EditError::NotFound)?;
+    if workbook.names.iter().enumerate().any(|(index, entry)| {
+        index != position && entry.name.to_lowercase() == new_key
+            && (entry.sheet == scope || old_key != new_key && (entry.sheet.is_none() || scope.is_none()))
+    }) {
+        return Err(EditError::DuplicateId);
+    }
+    let old = entry.name.clone();
+    let inverse = snapshot(presentation);
+    let mut updated = presentation.clone();
+    let updated_book = Arc::make_mut(updated.workbook.as_mut().ok_or(EditError::NotFound)?);
+    updated_book.names[position].name = new.to_owned();
+    let local: std::collections::BTreeSet<_> = workbook.names.iter()
+        .filter(|entry| entry.name.to_lowercase() == old_key).filter_map(|entry| entry.sheet).collect();
+    let captured = std::cell::Cell::new(false);
+    crate::sheet_ops::rewrite_formulas(&mut updated, &|index, formula| {
+        ibis_calc::formula::rename_name_uses(formula, &old, new, |written| {
+            let written_sheet = match written {
+                Some(name) => match workbook.sheet_index(name) {
+                    Some(index) => index,
+                    None => return false,
+                },
+                None => index,
+            };
+            scope.map_or_else(|| !local.contains(&written_sheet), |scope| written_sheet == scope)
+        }).unwrap_or_else(|| {
+            captured.set(true);
+            formula.to_owned()
+        })
+    });
+    if captured.get() {
+        return Err(EditError::DuplicateId);
+    }
+    invalidate_calc_index(&mut updated);
+    let all = crate::sheet_calc::BookView::new(&updated).formula_cells();
+    recalculate_cells(&mut updated, &all)?;
+    *presentation = updated;
     Ok(inverse)
 }
 
@@ -6124,6 +6265,32 @@ fn clear_formats(presentation: &mut Presentation, slide: SlideId, ranges: Vec<Ce
     }
     undo.styles_if_grown(slide, styles_before, sheet);
     Ok(undo.command())
+}
+
+/// Return the rule identities in evaluation order after a one-based priority change.
+pub fn conditional_priority_order(
+    sheet: &crate::sheet::Sheet,
+    group: usize,
+    rule: usize,
+    priority: usize,
+) -> Result<Vec<(u32, usize, usize)>, EditError> {
+    let mut order: Vec<_> = sheet.conditional.iter().enumerate()
+        .flat_map(|(i, format)| format.rules.iter().enumerate().map(move |(j, rule)| (rule.priority, i, j)))
+        .collect();
+    if priority == 0 || priority > order.len() || order.len() > u32::MAX as usize
+        || !sheet.conditional_x14.is_empty()
+    {
+        return Err(EditError::IndexOutOfRange);
+    }
+    order.sort_by_key(|&(value, _, _)| value);
+    if order.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let current = order.iter().position(|&(_, i, j)| (i, j) == (group, rule))
+        .ok_or(EditError::IndexOutOfRange)?;
+    let selected = order.remove(current);
+    order.insert(priority - 1, selected);
+    Ok(order)
 }
 
 fn clear_conditional_in_ranges(
@@ -7023,7 +7190,7 @@ mod tests {
         p.slides.push(slide);
         let mut wb = (**p.workbook.as_ref().unwrap()).clone();
         wb.sheets.push(crate::sheet::WorkbookSheet { name: "Pictures".into(), state: Default::default(), slide: Some(s2), hidden: None, other: false });
-        wb.names.push(crate::sheet::DefinedName { name: "Pic".into(), sheet: None, formula: "Pictures!$A$2".into(), hidden: false });
+        wb.names.push(crate::sheet::DefinedName { source_index: None, name: "Pic".into(), sheet: None, formula: "Pictures!$A$2".into(), hidden: false });
         let mut ext = crate::sheet::ExternalSheet { name: "S".into(), ..Default::default() };
         ext.cells.insert((0, 0), CellValue::Text("https://x.test/ext.png".into()));
         wb.external_books.push(crate::sheet::ExternalBook { name: "ext.xlsx".into(), path: "ext.xlsx".into(), sheets: vec![ext], broken: false });
@@ -9617,6 +9784,7 @@ mod tests {
         // 7. Test Table Exclusion (XLSX-VIEW-018)
         let mut p_with_table = d.presentation().clone();
         sheet_mut(&mut p_with_table, s).unwrap().tables.push(SheetTable {
+            object_name: None,
             name: "Table1".into(),
             range: CellRange { first_row: 0, first_column: 0, last_row: 5, last_column: 5 },
             header_rows: 1,

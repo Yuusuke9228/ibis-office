@@ -182,7 +182,7 @@ mod tests {
     use super::*;
 
     fn name(name: &str, sheet: Option<usize>, formula: &str) -> DefinedName {
-        DefinedName { name: name.into(), sheet, formula: formula.into(), hidden: false }
+        DefinedName { source_index: None, name: name.into(), sheet, formula: formula.into(), hidden: false }
     }
 
     fn source() -> NameSource {

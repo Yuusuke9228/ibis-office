@@ -1454,8 +1454,14 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::Picture { target, bytes } => {
             Some(original.edit_picture(objects, target, bytes.as_deref())?)
         }
+        super::form::ControlEdit::CaptionWrap { target, enabled } => {
+            Some(original.edit_caption_wrap(objects, target, *enabled)?)
+        }
         super::form::ControlEdit::TextOptions { target, options } => {
             Some(original.edit_text_options(objects, target, *options)?)
+        }
+        super::form::ControlEdit::CommandFocus { target, enabled } => {
+            Some(original.edit_command_focus(objects, target, *enabled)?)
         }
         _ => None,
     };
@@ -1643,6 +1649,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::RemoveNested { .. }
         | super::form::ControlEdit::NestedText { .. }
         | super::form::ControlEdit::Picture { .. }
+        | super::form::ControlEdit::CaptionWrap { .. }
         | super::form::ControlEdit::TextOptions { .. }
         | super::form::ControlEdit::TabProperty { .. }
         | super::form::ControlEdit::AppendPage { .. }
@@ -1652,6 +1659,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::SiteText { .. }
         | super::form::ControlEdit::SiteSource { .. }
         | super::form::ControlEdit::SiteFlags { .. }
+        | super::form::ControlEdit::CommandFocus { .. }
         | super::form::ControlEdit::CommandRole { .. }
         | super::form::ControlEdit::SiteTabOrder { .. }
         | super::form::ControlEdit::RenameControl { .. } => unreachable!(),

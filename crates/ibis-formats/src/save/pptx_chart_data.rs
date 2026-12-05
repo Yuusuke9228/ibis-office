@@ -163,6 +163,7 @@ pub(crate) fn workbook_from_chart(chart: &Chart) -> Result<ChartData, Error> {
         let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
         let range = CellRange { first_row: 0, first_column: 0, last_row: last, last_column: series.len() as u32 };
         let table = SheetTable {
+            object_name: None,
             name: "テーブル1".into(),
             range,
             header_rows: 1,

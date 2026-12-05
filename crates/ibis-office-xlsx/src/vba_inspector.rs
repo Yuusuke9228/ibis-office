@@ -2,6 +2,7 @@
 
 pub(crate) mod completion;
 mod debugging;
+use debugging::VbaInspectorDebugExtCrate as _;
 pub(crate) mod embedded_sql;
 pub(crate) mod form;
 mod form_canvas;
@@ -18,7 +19,7 @@ mod references;
 pub(crate) mod scenarios;
 mod site_text;
 mod tab_properties;
-mod trust;
+pub(crate) mod trust;
 #[cfg(test)]
 mod auto_macros_probe;
 mod workspace;
@@ -175,6 +176,9 @@ pub(crate) struct VbaInspector {
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
     debug_input: Option<crate::vba_editor::debug_input::Prompt>,
     debug_message: Option<crate::vba_editor::debug_input::MessagePrompt>,
+    debug_form: Option<live_form::ModalFormPrompt>,
+    modeless_forms: std::collections::BTreeMap<u64, live_form::ModalFormPrompt>,
+    active_modeless_form: Option<u64>,
     debug_expression: Option<crate::vba_editor::debug_expression::ExpressionInput>,
     breakpoints: crate::vba_editor::debugger::Breakpoints,
     debug_marks: debugging::InspectorMarks,
@@ -199,6 +203,7 @@ pub(crate) struct VbaInspector {
     control_height: Entity<InputState>,
     form_canvas: form_canvas::Designer,
     live: Option<live_form::LiveForm>,
+    hidden_forms: std::collections::BTreeMap<String, live_form::LiveForm>,
     reference_choices: Option<Vec<references::ReferenceChoice>>,
     selected_reference: Option<usize>,
     reference_name: Entity<InputState>,
@@ -250,9 +255,7 @@ impl SlideEditor {
             .unwrap_or_default();
         let completions = std::rc::Rc::new(completion::EditorCompletions::default());
         if let Ok(Some(bytes)) = &inspected {
-            for catalog in references::office_enum_catalog(bytes) {
-                completions.add_reference_type(catalog);
-            }
+            completions.set_reference_types(references::startup_reference_enums(bytes));
         }
         let inspected = inspected.and_then(|bytes| bytes.map(inspect_project).transpose());
         let (modules, status) = match inspected {
@@ -412,6 +415,9 @@ impl SlideEditor {
             debug_run: None,
             debug_input: None,
             debug_message: None,
+            debug_form: None,
+            modeless_forms: Default::default(),
+            active_modeless_form: None,
             debug_expression: None,
             breakpoints: Default::default(),
             debug_marks,
@@ -436,6 +442,7 @@ impl SlideEditor {
             control_height,
             form_canvas: form_canvas::Designer::new(cx),
             live: None,
+            hidden_forms: std::collections::BTreeMap::new(),
             reference_choices: None,
             selected_reference: None,
             reference_name,
@@ -801,6 +808,71 @@ impl SlideEditor {
         .detach();
     }
 
+    pub(crate) fn choose_workbook_addin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            extensions: vec!["xlam".into()],
+            multiple: false,
+            prompt: Some(text("xlsx.vba-addin-choose")),
+        });
+        cx.spawn_in(window, async move |editor, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return; };
+            let Some(path) = paths.into_iter().next() else { return; };
+            editor.update_in(cx, |editor, _, cx| {
+                editor.status = match crate::vba_host::addins::register_selected(&path) {
+                    Ok(_) => Some(text("xlsx.vba-addin-registered")),
+                    Err(error) => Some(error.message.into()),
+                };
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    pub(crate) fn toggle_workbook_addin(&mut self, index: usize, installed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if installed {
+            match crate::vba_host::addins::saved_approval(index) {
+                Ok(Some((path, source))) => {
+                    let path_display = path.to_string_lossy();
+                    let detail = format("xlsx.vba-addin-approve-detail", &[("file", &path_display)]);
+                    let buttons = [gpui_kit::PromptButton::ok(text("xlsx.vba-addin-approve")),
+                        gpui_kit::PromptButton::cancel(text("action.cancel"))];
+                    let selected = window.prompt(gpui_kit::PromptLevel::Warning,
+                        &text("xlsx.vba-addin-approve"), Some(&detail), &buttons, cx);
+                    cx.spawn_in(window, async move |editor, cx| {
+                        if !matches!(selected.await, Ok(0)) { return; }
+                        editor.update_in(cx, |editor, _, cx| {
+                            if trust::remember(&path, &source) {
+                                editor.set_workbook_addin_installed(index, true, cx);
+                            } else {
+                                editor.status = Some(text("xlsx.vba-trust-store-error"));
+                                cx.notify();
+                            }
+                        }).ok();
+                    }).detach();
+                    return;
+                }
+                Err(error) => {
+                    self.status = Some(error.message.into());
+                    cx.notify();
+                    return;
+                }
+                Ok(None) => {}
+            }
+        }
+        self.set_workbook_addin_installed(index, installed, cx);
+    }
+
+    fn set_workbook_addin_installed(&mut self, index: usize, installed: bool, cx: &mut Context<Self>) {
+        let enabled = self.wb().panels.vba_events.as_ref().is_none_or(|events| events.enabled);
+        self.status = match crate::vba_host::addins::set_installed(index, installed, enabled) {
+            Ok(()) if installed => Some(text("xlsx.vba-addin-installed")),
+            Ok(()) => Some(text("xlsx.vba-addin-uninstalled")),
+            Err(error) => Some(error.message.into()),
+        };
+        cx.notify();
+    }
+
     fn import_vba_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
@@ -826,6 +898,39 @@ impl SlideEditor {
                 }) {
                     editor.save_vba_project_copy(ProjectCopyEdit::ImportModule(path), window, cx);
                 }
+            }).ok();
+        }).detach();
+    }
+
+    fn import_vba_sql_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return };
+        let panel_identity = panel.output.entity_id();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            extensions: vec!["sql".into()],
+            multiple: false,
+            prompt: Some(text("xlsx.vba-import-sql-schema")),
+        });
+        cx.spawn_in(window, async move |editor, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let parsed = cx.background_executor().spawn(async move { read_sql_schema(&path) }).await;
+            editor.update_in(cx, |editor, window, cx| {
+                let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut()
+                    .filter(|panel| panel.output.entity_id() == panel_identity) else { return };
+                let message = match &parsed {
+                    Ok(tables) => {
+                        let count = tables.len().to_string();
+                        format("xlsx.vba-sql-schema-loaded", &[("count", &count)]).to_string()
+                    }
+                    Err(key) => text(key).to_string(),
+                };
+                if let Ok(tables) = parsed {
+                    panel.completions.set_external_sql_schema(tables);
+                }
+                panel.output.update(cx, |output, cx| output.set_value(message, window, cx));
+                cx.notify();
             }).ok();
         }).detach();
     }
@@ -924,6 +1029,7 @@ impl SlideEditor {
             }
             runner.set_tracing(tracing);
             event_runtime.bind(&mut runner);
+            runner.allow_modeless_forms(true);
             let mut events = self.wb_mut().panels.vba_events.take();
             let result = match &mut events {
                 Some(events) => {
@@ -944,6 +1050,7 @@ impl SlideEditor {
                 }
                 None => runner.invoke(&mut self.document, self.current_slide, name.trim(), &[]),
             };
+            runner.allow_modeless_forms(false);
             let selected = events
                 .as_ref()
                 .map_or_else(|| runner.selection(), |events| events.runtime.selection());
@@ -955,6 +1062,7 @@ impl SlideEditor {
             if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
                 if result.as_ref().is_ok_and(|evaluation| evaluation.ended) {
                     panel.live.take();
+                    panel.hidden_forms.clear();
                 }
                 panel.loaded = Some((index, runner, reference_enums));
             }
@@ -972,6 +1080,7 @@ impl SlideEditor {
             }
             Err(error) => error,
         };
+        self.refresh_modeless_vba_forms(window, cx);
         if !trace_text.is_empty() {
             message.push_str("\n\n");
             message.push_str(&trace_text);
@@ -1034,8 +1143,18 @@ impl SlideEditor {
         events.runtime.share_search_options(self.wb().panels.find_options.clone());
         events.runtime.set_workbook_source(self.source.clone());
         events.runtime.set_selection(self.vba_current_selection());
+        events.runtime.enable_scheduler();
         let result = events.run_open(&mut self.document, self.current_slide);
         self.apply_vba_selection(events.runtime.selection());
+        events.scheduler = Some(cx.spawn(async move |editor, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                let active = editor.update(cx, |editor, cx| editor.check_vba_schedule(cx)).unwrap_or(false);
+                if !active {
+                    break;
+                }
+            }
+        }));
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
@@ -1047,7 +1166,54 @@ impl SlideEditor {
         }
     }
 
+    fn check_vba_schedule(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.is_read_only() {
+            return false;
+        }
+        let state = self.wb();
+        if state.panels.vba_events.is_none() {
+            return false;
+        }
+        if state.cell_edit.is_some() || self.panel_message.is_some() || self.save_confirm_dialog_open
+            || state.panels.vba_inspector.as_ref().is_some_and(|inspector| {
+                inspector.debug_run.is_some() || inspector.live.is_some()
+            })
+        {
+            return true;
+        }
+        let selection = self.vba_current_selection();
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else { return false };
+        let due = events.runtime.next_scheduled_macro();
+        let result = due.and_then(|due| {
+            let Some((module, procedure)) = due else { return Ok(None) };
+            events.runtime.set_selection(selection);
+            events.runtime.dispatch(
+                &mut self.document, self.current_slide,
+                WorkbookExecution::StandardEntry { module, procedure, arguments: Vec::new(), caller: None },
+                &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
+            ).map(Some)
+        });
+        let ran = !matches!(result, Ok(None));
+        match result {
+            Ok(Some(evaluation)) => events.runtime.keep_event_output(&evaluation.immediate_output),
+            Err(error) => self.status = Some(error.to_string().into()),
+            Ok(None) => {}
+        }
+        if ran {
+            self.apply_vba_selection(events.runtime.selection());
+        }
+        self.wb_mut().panels.vba_events = Some(events);
+        if ran {
+            self.sync_shape_formulas(cx);
+            self.sync_peers(cx);
+            cx.notify();
+        }
+        true
+    }
+
     pub(crate) fn prepare_workbook_vba(&mut self, cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        crate::vba_host::addins::initialize_installed_addins();
         self.wb_mut().panels.vba_project_available = self.source.as_ref().is_some_and(|source| {
             source.workbook_has_vba_project().unwrap_or(false)
         });
@@ -1487,10 +1653,10 @@ impl SlideEditor {
         }
         if !self.wb().panels.vba_events.as_ref().is_some_and(|events| {
             events.enabled
-                && events
+                && (events.has_application_events() || events
                     .workbook
                     .as_ref()
-                    .is_some_and(|book| book.has_procedure("Workbook_NewSheet"))
+                    .is_some_and(|book| book.has_procedure("Workbook_NewSheet")))
         }) {
             return;
         }
@@ -1517,7 +1683,7 @@ impl SlideEditor {
             || !self.sheet_group().is_empty()
             || !self.wb().panels.vba_events.as_ref().is_some_and(|events| {
                 events.enabled
-                    && (events
+                    && (events.has_application_events() || events
                         .sheets
                         .get(&worksheet)
                         .is_some_and(|sheet| sheet.has_procedure(BEFORE_DELETE.0))
@@ -1549,6 +1715,21 @@ impl SlideEditor {
         }
         cx.notify();
         true
+    }
+
+    pub(crate) fn close_vba_workbook(&mut self, active: bool) {
+        let selection = self.vba_current_selection();
+        let sheet = self.current_slide;
+        let active = active && !self.is_read_only();
+        let panels = &mut self.wb_mut().panels;
+        let Some(events) = panels.vba_events.take() else {
+            return;
+        };
+        let mut manual = panels.vba_inspector.as_mut().and_then(|panel| panel.loaded.take());
+        let runner = manual.as_mut().map(|(_, runner, _)| runner);
+        if let Err(error) = events.close(&mut self.document, sheet, selection, active, runner) {
+            log::warn!("Workbook close event: {error}");
+        }
     }
 
     pub(crate) fn dispatch_vba_workbook_callback(
@@ -1819,6 +2000,34 @@ impl SlideEditor {
         self.save_vba_project_copy(ProjectCopyEdit::Reference(edit), window, cx);
     }
 
+    fn check_vba_reference_resolution(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        let output = panel.output.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let result = cx.background_executor().spawn(async move {
+                let bytes = source.workbook_vba_project(MAX_PROJECT_BYTES)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("The workbook has no embedded VBA project")?;
+                references::resolution_report(&bytes)
+            }).await;
+            let _ = cx.update(|window, cx| {
+                let message = match result {
+                    Ok(entries) if entries.is_empty() => text("xlsx.vba-references-empty").to_string(),
+                    Ok(entries) => entries.into_iter().map(|(name, status)| {
+                        format!("{name} — {}", text(status))
+                    }).collect::<Vec<_>>().join("\n"),
+                    Err(error) => format("xlsx.vba-inspect-error", &[("error", &error)]).to_string(),
+                };
+                let _ = output.update(cx, |field, cx| field.set_value(message, window, cx));
+            });
+        }).detach();
+    }
+
     #[cfg(windows)]
     fn browse_vba_reference_types(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
@@ -1869,8 +2078,16 @@ impl SlideEditor {
         if !panel.open {
             return None;
         }
+        if let Some(form) = &panel.debug_form {
+            return Some(form.panel(None, cx));
+        }
         if let Some(form) = &panel.live {
             return Some(live_form::panel(form, cx));
+        }
+        if let Some(current) = panel.active_modeless_form
+            && let Some(form) = panel.modeless_forms.get(&current)
+        {
+            return Some(form.panel(Some((current, &panel.modeless_forms)), cx));
         }
         let mut body = v_flex().gap_2();
         body = body.children(
@@ -2033,6 +2250,44 @@ impl SlideEditor {
                                     this.import_vba_module(window, cx);
                                 })),
                         )
+                        .when(panel.modules[panel.selected].kind == ModuleKind::Document, |row| {
+                            row.child(
+                                crate::shell::chrome::action_button("vba-debug-change-on-copy")
+                                    .label(text("xlsx.vba-debug-change-on-copy"))
+                                    .disabled(self.is_read_only() || panel.debug_run.is_some() || panel.live.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.debug_inspected_change_on_copy(window, cx);
+                                    })),
+                            )
+                            .child(
+                                crate::shell::chrome::action_button("vba-debug-change-and-apply")
+                                    .label(text("xlsx.vba-debug-change-and-apply"))
+                                    .disabled(self.is_read_only() || panel.debug_run.is_some()
+                                        || panel.live.is_some() || self.wb().panels.vba_events.is_none())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.debug_inspected_change_and_apply(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            crate::shell::chrome::action_button("vba-import-sql-schema")
+                                .label(text("xlsx.vba-import-sql-schema"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_vba_sql_schema(window, cx);
+                                })),
+                        )
+                        .when(panel.completions.has_external_sql_schema(), |row| {
+                            row.child(
+                                crate::shell::chrome::action_button("vba-clear-sql-schema")
+                                    .label(text("xlsx.vba-clear-sql-schema"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_ref() {
+                                            panel.completions.set_external_sql_schema(Default::default());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        })
                         .when(panel.modules[panel.selected].kind.source_extension().is_some(), |row| {
                             row.child(
                                 crate::shell::chrome::action_button("vba-export-source-module")
@@ -2189,6 +2444,13 @@ impl SlideEditor {
                         &cx.entity().downgrade(),
                     )
                     .fill_width(),
+                )
+                .child(
+                    crate::shell::chrome::action_button("vba-reference-check-resolution")
+                        .label(text("xlsx.vba-reference-check-resolution"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.check_vba_reference_resolution(window, cx)
+                        })),
                 );
             let edits: [(_, fn(usize) -> references::Edit, _); 3] = [
                 (
@@ -2279,6 +2541,16 @@ impl SlideEditor {
                             this.show_inspected_vba_form(window, cx)
                         })),
                 );
+                if panel.hidden_forms.contains_key(&module.name.to_lowercase()) {
+                    body = body.child(
+                        crate::shell::chrome::action_button("vba-unload-hidden-form")
+                            .label(text("xlsx.vba-unload-hidden-form"))
+                            .disabled(self.is_read_only())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.unload_hidden_vba_form(window, cx)
+                            })),
+                    );
+                }
                 body = body.child(
                     crate::shell::chrome::action_button("vba-form-toolbox")
                         .label(text("xlsx.vba-form-toolbox"))
@@ -2913,12 +3185,25 @@ impl SlideEditor {
                     }
                     if !self.is_read_only()
                         && !module.read_only
-                        && let Some(keys) = design.command_keys(panel.form_site)
+                        && let Some(objects) = module.form_objects.as_deref()
+                        && let Some(keys) = design.control_command_keys(objects, panel.form_site)
                     {
                         body = body.child(nested_geometry::command_role_actions(
                             &module.name,
                             form::ControlTarget::Root(site.name.clone()),
                             keys,
+                            cx,
+                        ));
+                    }
+                    if !self.is_read_only()
+                        && !module.read_only
+                        && let Some(objects) = module.form_objects.as_deref()
+                        && let Some(wrap) = design.control_caption_wrap(objects, panel.form_site)
+                    {
+                        body = body.child(nested_geometry::caption_wrap_action(
+                            &module.name,
+                            form::ControlTarget::Root(site.name.clone()),
+                            wrap,
                             cx,
                         ));
                     }
@@ -3168,6 +3453,9 @@ impl VbaInspector {
         self.debug_run = None;
         self.debug_input = None;
         self.debug_message = None;
+        self.debug_form = None;
+        self.modeless_forms.clear();
+        self.active_modeless_form = None;
         self.debug_expression = None;
         self.live = None;
     }
@@ -3547,7 +3835,7 @@ fn parse_project_module(
         module_source(module),
         &module.compiler_constants,
         enums,
-        constants,
+        &constants.in_module(&module.name),
     ).map(|parsed| parsed.with_project_code_page(module.code_page).with_designer_types(
         modules.iter().filter(|module| module.kind == ModuleKind::Form).map(|module| module.name.as_str())
     ))
@@ -3619,7 +3907,7 @@ fn project_diagnostic_report(
         Ok(parsed)
     }).collect();
     let catalog = |kind| modules.iter().zip(&parsed)
-        .filter(|(module, _)| module.kind == kind)
+        .filter(|(module, _)| module.kind == kind || kind == ModuleKind::Class && module.kind == ModuleKind::Form)
         .filter_map(|(module, result)| Some((module.name.to_lowercase(), result.as_ref().ok()?)))
         .collect::<std::collections::BTreeMap<_, _>>();
     let classes = catalog(ModuleKind::Class);
@@ -3655,17 +3943,36 @@ fn diagnose_module(
     module.validate_declarations(types)
 }
 
+fn project_form_designs(modules: &[Module]) -> std::collections::BTreeMap<String, Arc<crate::vba_host::RuntimeForm>> {
+    modules.iter().filter_map(|module| {
+        let design = module.design.as_ref()?.as_ref().ok()?;
+        let mut form = design.instantiate(&module.name, module.form_objects.as_deref().unwrap_or_default()).ok()?;
+        form.visibility.pointer_procedures = completion::procedure_outline(module_source(module))
+            .into_iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .filter(|name| name.ends_with("_mousedown") || name.ends_with("_mouseup") || name.ends_with("_mousemove"))
+            .collect();
+        Some((module.name.to_lowercase(), Arc::new(form)))
+    }).collect()
+}
+
 fn compile_workbook_classes<'a>(
     modules: &'a [Module],
     enums: &[String],
     constants: &ibis_vba::ProjectConstants,
+    preview_form: Option<&str>,
 ) -> Result<Vec<(&'a str, ibis_vba::Module)>, String> {
     modules
         .iter()
-        .filter(|module| module.kind == ModuleKind::Class)
+        .filter(|module| module.kind == ModuleKind::Class
+            || module.kind == ModuleKind::Form && preview_form != Some(module.name.as_str()))
         .map(|module| {
             parse_project_module(modules, module, enums, constants)
-                .map(|class| (module.name.as_str(), class))
+                .map(|class| (module.name.as_str(), if module.kind == ModuleKind::Form {
+                    class.as_user_form()
+                } else {
+                    class
+                }))
                 .map_err(|error| format!("{}: {error}", module.name))
         })
         .collect()
@@ -3696,13 +4003,15 @@ fn compile_workbook_module_with_references(
         &project_types(modules, automation),
         references,
     );
-    let classes = compile_workbook_classes(modules, &enums, &constants)?;
     let module = &modules[index];
+    let preview_form = (module.kind == ModuleKind::Form).then_some(module.name.as_str());
+    let classes = compile_workbook_classes(modules, &enums, &constants, preview_form)?;
     let parsed = parse_project_module(modules, module, &enums, &constants)
         .map_err(|error| format!("{}: {error}", module.name))?;
     let mut runner = WorkbookMacro::load_parsed_with_bindings(&parsed, &classes, automation)
         .map_err(|error| format!("{}: {error}", module.name))?;
     runner.set_reference_constants(reference_longs);
+    runner.set_form_designs(project_form_designs(modules));
     if module.kind == ModuleKind::Standard {
         runner.allow_legacy_auto_macros();
     }
@@ -3732,6 +4041,7 @@ fn compile_workbook_module_with_references(
 
 pub(crate) struct WorkbookEvents {
     enabled: bool,
+    scheduler: Option<Task<()>>,
     grid_selection_before: Option<(ibis_doc_model::SlideId, Vec<ibis_doc_model::CellRange>)>,
     runtime: WorkbookEventRuntime,
     sheets: std::collections::BTreeMap<ibis_doc_model::SlideId, WorkbookMacro>,
@@ -3744,8 +4054,16 @@ pub(crate) enum SheetClickEvent {
     Right,
 }
 
+impl Drop for WorkbookEvents {
+    fn drop(&mut self) {
+        if self.scheduler.is_some() {
+            self.runtime.disable_scheduler();
+        }
+    }
+}
+
 impl WorkbookEvents {
-    fn run_open(
+    pub(crate) fn run_open(
         &mut self,
         document: &mut ibis_doc_model::Document,
         worksheet: ibis_doc_model::SlideId,
@@ -3766,7 +4084,7 @@ impl WorkbookEvents {
             let automatic = self.runtime.dispatch(
                 document,
                 worksheet,
-                WorkbookExecution::AutoOpen { module },
+                WorkbookExecution::StandardEntry { module, procedure: "Auto_Open".into(), arguments: Vec::new(), caller: None },
                 &mut self.sheets,
                 self.workbook.as_mut(),
                 &mut self.enabled,
@@ -3775,6 +4093,53 @@ impl WorkbookEvents {
             result.ended |= automatic.ended;
         }
         Ok(result)
+    }
+
+    pub(crate) fn set_addin_execution(&mut self, source: Arc<ibis_formats::Source>, enabled: bool) {
+        self.runtime.set_workbook_source(Some(source));
+        self.runtime.mark_isolated_addin();
+        self.enabled = enabled;
+    }
+
+    pub(crate) fn find_addin_entry(&self, qualifier: Option<&str>, procedure: &str) -> Result<bool, String> {
+        self.runtime.public_standard_module(procedure, qualifier, false)
+            .map(|entry| entry.is_some()).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn call_addin_entry(
+        &mut self, document: &mut ibis_doc_model::Document, specification: &str,
+        arguments: Vec<ibis_vba::Value>, optional: bool,
+    ) -> Result<Option<ibis_vba::Evaluation>, crate::vba_host::WorkbookMacroError> {
+        self.call_addin_entry_with_caller(document, specification, arguments, optional, None)
+    }
+
+    pub(crate) fn call_addin_entry_with_caller(
+        &mut self, document: &mut ibis_doc_model::Document, specification: &str,
+        arguments: Vec<ibis_vba::Value>, optional: bool, caller: Option<crate::vba_host::addins::CallerContext<'_>>,
+    ) -> Result<Option<ibis_vba::Evaluation>, crate::vba_host::WorkbookMacroError> {
+        let (module, procedure) = specification.rsplit_once('.').map_or((None, specification), |(module, proc)| (Some(module), proc));
+        let Some(module) = self.runtime.public_standard_module(procedure, module, optional)? else {
+            return Ok(None);
+        };
+        let worksheet = document.presentation().slides.first().map(|slide| slide.id)
+            .ok_or_else(|| crate::vba_host::WorkbookMacroError::Runtime(ibis_vba::RuntimeError::new(1004, None, "The add-in has no worksheet host")))?;
+        self.runtime.dispatch(document, worksheet, WorkbookExecution::StandardEntry {
+            module, procedure: procedure.into(), arguments, caller,
+        }, &mut self.sheets, self.workbook.as_mut(), &mut self.enabled).map(Some)
+    }
+
+    pub(crate) fn addin_event(
+        &mut self, document: &mut ibis_doc_model::Document, installed: bool, enabled: bool,
+    ) -> Result<(), String> {
+        let worksheet = document.presentation().slides.first().ok_or("The add-in has no worksheet host")?.id;
+        self.enabled = enabled;
+        let (legacy, event) = if installed {
+            ("Auto_Add", "Workbook_AddinInstall")
+        } else {
+            ("Auto_Remove", "Workbook_AddinUninstall")
+        };
+        self.call_addin_entry(document, legacy, Vec::new(), true).map_err(|error| error.to_string())?;
+        self.workbook_callback(document, worksheet, event, None, None)
     }
 
     fn apply_drafts(
@@ -3804,6 +4169,7 @@ impl WorkbookEvents {
         let mut updated = build_workbook_events(modules, sheets, workbook, automation, references)?;
         updated.runtime.share_objects_from(&self.runtime);
         updated.enabled = self.enabled;
+        updated.scheduler = self.scheduler.take();
         *self = updated;
         Ok(())
     }
@@ -3833,10 +4199,9 @@ impl WorkbookEvents {
         cancel: Option<&mut bool>,
     ) -> Result<(), String> {
         if !self.enabled
-            || !self
-                .workbook
-                .as_ref()
-                .is_some_and(|book| book.has_procedure(procedure))
+            || !(self.workbook.as_ref().is_some_and(|book| book.has_procedure(procedure))
+                || crate::vba_host::application_workbook_event(procedure).is_some()
+                    && self.has_application_events())
         {
             return Ok(());
         }
@@ -3863,12 +4228,18 @@ impl WorkbookEvents {
         sheet: ibis_doc_model::SlideId,
         selection: Option<WorkbookSelection>,
         active: bool,
+        manual_runner: Option<&mut WorkbookMacro>,
     ) -> Result<(), String> {
+        self.runtime.set_selection(selection);
+        let mut result = Ok(());
         if active {
-            self.runtime.set_selection(selection);
-            self.workbook_callback(document, sheet, "Workbook_Deactivate", None, None)?;
+            result = self.workbook_callback(document, sheet, "Workbook_Deactivate", None, None);
         }
-        Ok(())
+        let released = self.runtime.dispatch(
+            document, sheet, WorkbookExecution::UnloadProject { manual_runner }, &mut self.sheets,
+            self.workbook.as_mut(), &mut self.enabled,
+        ).map(|_| ()).map_err(|error| error.to_string());
+        result.and(released)
     }
 
     fn new_sheet(
@@ -3947,6 +4318,7 @@ impl WorkbookEvents {
                     .workbook
                     .as_ref()
                     .is_some_and(|book| book.has_procedure(procedures.1))
+                && !self.has_application_events()
         {
             return Ok(false);
         }
@@ -3973,6 +4345,12 @@ impl WorkbookEvents {
         Ok(cancel)
     }
 
+    fn has_application_events(&self) -> bool {
+        self.runtime.may_handle_application_events()
+            || self.workbook.as_ref().is_some_and(WorkbookMacro::may_handle_application_events)
+            || self.sheets.values().any(WorkbookMacro::may_handle_application_events)
+    }
+
     fn has_calculation_handler(&self, sheet: ibis_doc_model::SlideId) -> bool {
         self.enabled
             && (self
@@ -3982,7 +4360,8 @@ impl WorkbookEvents {
                 || self
                     .workbook
                     .as_ref()
-                    .is_some_and(|book| book.has_procedure("Workbook_SheetCalculate")))
+                    .is_some_and(|book| book.has_procedure("Workbook_SheetCalculate"))
+                || self.has_application_events())
     }
 
     fn calculation(
@@ -4009,7 +4388,8 @@ impl WorkbookEvents {
                 || self
                     .workbook
                     .as_ref()
-                    .is_some_and(|book| book.has_procedure("Workbook_SheetSelectionChange")))
+                    .is_some_and(|book| book.has_procedure("Workbook_SheetSelectionChange"))
+                || self.has_application_events())
     }
 
     fn selection(
@@ -4071,15 +4451,13 @@ fn workbook_module_index(modules: &[Module], code_name: Option<&str>) -> Option<
     })
 }
 
-fn saved_workbook_events(source: &ibis_formats::Source) -> Result<WorkbookEvents, String> {
+pub(crate) fn saved_workbook_events(source: &ibis_formats::Source) -> Result<WorkbookEvents, String> {
     let project = source
         .workbook_vba_project(MAX_PROJECT_BYTES)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| text("xlsx.vba-inspect-empty").to_string())?;
     let bindings = completion::EditorCompletions::default();
-    for catalog in references::office_enum_catalog(&project) {
-        bindings.add_reference_type(catalog);
-    }
+    bindings.set_reference_types(references::startup_reference_enums(&project));
     let automation = references::automation_classes(&project);
     let modules = inspect_project(project)?;
     let sheets = source
@@ -4156,7 +4534,7 @@ fn load_sheet_events(
     let constants = project_constant_catalog_with_references(
         modules, &enums, &project_types(modules, automation), references,
     );
-    let classes = compile_workbook_classes(modules, &enums, &constants)?;
+    let classes = compile_workbook_classes(modules, &enums, &constants, None)?;
     let standards = modules
         .iter()
         .filter(|module| module.kind == ModuleKind::Standard)
@@ -4169,8 +4547,10 @@ fn load_sheet_events(
     let mut runtime = WorkbookEventRuntime::with_standard_modules(standards, &classes, automation)
         .map_err(|error| error.to_string())?;
     runtime.reference_constants = reference_longs;
+    runtime.set_form_designs(project_form_designs(modules));
     Ok(WorkbookEvents {
         enabled: true,
+        scheduler: None,
         grid_selection_before: None,
         runtime,
         sheets,
@@ -4191,6 +4571,27 @@ pub(crate) fn editor_change_targets(
             .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
             .and_then(|model| crate::vba_host::range_remove_duplicates::change_target(model, *range, *header))
             .map(|area| (*sheet, vec![area])).into_iter().collect();
+    }
+    if let [ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetTable { sheet, cells, .. })] = commands
+        && let Some(model) = ibis_doc_model::sheet_calc::worksheet_by_id(book, *sheet)
+    {
+        use ibis_doc_model::{CellEdit, CellInput, Command, SheetCommand};
+        let edits = cells.iter().filter(|edit| {
+            let current = model.cell(edit.row, edit.column);
+            match &edit.input {
+                CellInput::Clear => current.is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some()),
+                CellInput::Value(value) => current.is_none_or(|cell| cell.formula.is_some() || cell.value != *value),
+                CellInput::Formula(formula) => {
+                    current.and_then(|cell| cell.formula.as_deref()).map(|text| text.trim_start_matches('='))
+                        != Some(formula.trim_start_matches('='))
+                }
+            }
+        }).map(|edit| CellEdit {
+            row: edit.row,
+            column: edit.column,
+            input: edit.input.clone(),
+        }).collect();
+        return sheet_change_targets(&[Command::Sheet(SheetCommand::SetCells { sheet: *sheet, edits })]);
     }
     sheet_change_targets(commands)
 }
@@ -4438,6 +4839,38 @@ pub(crate) fn workbook_has_stdole(source: &ibis_formats::Source) -> Result<bool,
         Some(bytes) => references::has_stdole(&bytes),
         None => Ok(true), // A new VBA project receives the default references.
     }
+}
+
+fn read_sql_schema(path: &std::path::Path) -> Result<embedded_sql::TableSchema, &'static str> {
+    use std::io::Read as _;
+    const MAX_SCHEMA_BYTES: u64 = 1024 * 1024;
+    let invalid = "xlsx.vba-sql-schema-invalid";
+    let input = std::fs::File::open(path).map_err(|_| invalid)?;
+    if !input.metadata().map_err(|_| invalid)?.is_file() {
+        return Err(invalid);
+    }
+    let mut sql = String::new();
+    input.take(MAX_SCHEMA_BYTES + 1).read_to_string(&mut sql).map_err(|_| invalid)?;
+    if sql.len() as u64 > MAX_SCHEMA_BYTES {
+        return Err(invalid);
+    }
+    let result = embedded_sql::imported_table_schema(&sql);
+    if result.is_empty() {
+        return Err("xlsx.vba-sql-schema-empty");
+    }
+    Ok(result)
+}
+
+pub(crate) fn workbook_module_has_source(source: &ibis_formats::Source, code_name: &str) -> Result<bool, String> {
+    let Some(bytes) = source.workbook_vba_project(MAX_PROJECT_BYTES).map_err(|error| error.to_string())?
+    else { return Ok(false) };
+    Ok(inspect_project(bytes)?.iter().any(|module| {
+        module.kind == ModuleKind::Document && module.name.eq_ignore_ascii_case(code_name)
+            && module_source(module).lines().any(|line| {
+                let line = line.trim();
+                !line.is_empty() && !line.to_ascii_lowercase().starts_with("attribute ")
+            })
+    }))
 }
 
 fn inspect_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
@@ -6469,6 +6902,7 @@ End Sub"#,
         .unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            scheduler: None,
             grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, worksheet)].into(),
@@ -6625,6 +7059,7 @@ End Sub
         document.execute(cmds).unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            scheduler: None,
             grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, handler)].into(),
@@ -6654,6 +7089,37 @@ End Sub
             CellValue::Text("$A$2,$C$2".into())
         );
         assert!(document.undo());
+    }
+
+    #[test]
+    fn vba_ontime_routes_to_a_standard_module_with_cancellation_and_expiration() {
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let id = document.presentation().slides[0].id;
+        let modules = [super::Module {
+            name: "Timers".into(), kind: super::ModuleKind::Standard, code_page: 1252,
+            source: r#"Public Sub Auto_Open()
+    Application.OnTime 90000, "Timers.Tick"
+    Application.OnTime 90000.001, "Timers.Tick"
+    Application.OnTime 90000.001, "Timers.Tick", Schedule:=False
+    Application.OnTime 90000.002, "Timers.Tick", LatestTime:=90000.003
+End Sub
+Public Sub Tick()
+    Range("A1").Value2 = 80
+End Sub"#.into(), compiler_constants: Default::default(), draft: None,
+            read_only: false, design: None, form_objects: None,
+        }];
+        let mut events = super::build_workbook_events(&modules, &[], None, &[], Default::default()).unwrap();
+        events.runtime.enable_scheduler();
+        events.run_open(&mut document, id).unwrap();
+        let epoch = 90_000 * 86_400;
+        assert_eq!(events.runtime.next_scheduled_macro_at(epoch - 1).unwrap(), None);
+        let (module, procedure) = events.runtime.next_scheduled_macro_at(epoch).unwrap().unwrap();
+        events.runtime.dispatch(&mut document, id, crate::vba_host::WorkbookExecution::StandardEntry { module, procedure, arguments: Vec::new(), caller: None },
+            &mut events.sheets, events.workbook.as_mut(), &mut events.enabled).unwrap();
+        assert_eq!(events.runtime.next_scheduled_macro_at(epoch + 100).unwrap(), None);
+        assert_eq!(events.runtime.next_scheduled_macro_at(epoch + 500).unwrap(), None);
+        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(80.));
     }
 
     #[test]
@@ -7260,6 +7726,52 @@ End Sub
     }
 
     #[test]
+    fn vba_workbook_close_discards_project_roots_without_running_class_terminate() {
+        use ibis_doc_model::{CellValue, Document, sheet_calc::worksheet_by_id};
+
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let resource = ibis_vba::parse_module(r#"
+Private Sub Class_Terminate()
+    Range("A1").Value2 = Range("A1").Value2 & "T"
+End Sub
+"#).unwrap();
+        let book = ibis_vba::parse_module(r#"
+Private kept As CloseResource
+Private attempts As Long
+Private Sub Workbook_BeforeClose(Cancel As Boolean)
+    attempts = attempts + 1
+    If attempts = 1 Then
+        Set kept = New CloseResource
+        Range("A1").Value2 = "B"
+        Cancel = True
+    Else
+        Range("A1").Value2 = Range("A1").Value2 & "C"
+    End If
+End Sub
+Private Sub Workbook_Deactivate()
+    Range("A1").Value2 = Range("A1").Value2 & "D"
+End Sub
+"#).unwrap();
+        let mut events = super::load_sheet_events(&[], &[], &[], Default::default()).unwrap();
+        events.workbook = Some(super::WorkbookMacro::load_parsed_with_bindings(
+            &book, &[("CloseResource", resource)], &[],
+        ).unwrap());
+        let mut cancel = false;
+        events.workbook_callback(&mut document, worksheet, "Workbook_BeforeClose", None, Some(&mut cancel)).unwrap();
+        assert!(cancel);
+        let value = |document: &Document| {
+            worksheet_by_id(document.presentation(), worksheet).unwrap().cell(0, 0).unwrap().value.clone()
+        };
+        assert_eq!(value(&document), CellValue::Text("B".into()));
+        cancel = false;
+        events.workbook_callback(&mut document, worksheet, "Workbook_BeforeClose", None, Some(&mut cancel)).unwrap();
+        assert!(!cancel);
+        events.close(&mut document, worksheet, None, true, None).unwrap();
+        assert_eq!(value(&document), CellValue::Text("BCD".into()));
+    }
+
+    #[test]
     fn vba_workbook_save_events_pass_cancellation_ui_and_write_status() {
         use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
 
@@ -7492,6 +8004,7 @@ End Sub
         .unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            scheduler: None,
             grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(first, sheet1), (second, sheet2)].into(),
@@ -7623,6 +8136,7 @@ End Sub
         let sheet = doc.presentation().slides[0].id;
         let mut events = super::WorkbookEvents {
             enabled: true,
+            scheduler: None,
             grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, super::WorkbookMacro::load(
@@ -7638,6 +8152,210 @@ End Sub
         events.calculation(&mut doc, sheet).unwrap();
         assert_eq!(events.runtime.event_output(), "sheet\nbook");
         assert!(super::WorkbookEventRuntime::default().event_output().is_empty());
+    }
+
+    #[test]
+    fn vba_application_connection_points_survive_routed_workbook_edits() {
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let project = r#"
+Private sink As Listener
+Public Sub Hook()
+    Set sink = New Listener
+    sink.Subscribe
+End Sub
+Public Sub Unhook()
+    Set sink = Nothing
+End Sub
+"#;
+        let listener = ibis_vba::parse_module(r#"
+Private WithEvents app As Excel.Application
+Public Sub Subscribe()
+    Set app = Application
+End Sub
+Private Sub app_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    Debug.Print "application", Sh.Name, Target.Address
+End Sub
+Private Sub app_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
+    Debug.Print "selection", Target.Address
+End Sub
+"#).unwrap();
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            scheduler: None,
+            grid_selection_before: None,
+            runtime: super::WorkbookEventRuntime::with_standard_modules(
+                vec![("Module1", project, ibis_vba::parse_module(project).unwrap())],
+                &[("Listener", listener)],
+                &[],
+            ).unwrap(),
+            sheets: Default::default(),
+            workbook: None,
+        };
+        let invoke = |events: &mut super::WorkbookEvents, document: &mut ibis_doc_model::Document, procedure: &str| {
+            events.runtime.dispatch(
+                document,
+                worksheet,
+                super::WorkbookExecution::StandardEntry { module: "module1".into(), procedure: procedure.into(), arguments: Vec::new(), caller: None },
+                &mut events.sheets,
+                None,
+                &mut events.enabled,
+            ).unwrap()
+        };
+        invoke(&mut events, &mut document, "Hook");
+        let target = ibis_doc_model::CellRange { first_row: 1, last_row: 2, first_column: 2, last_column: 2 };
+        events.change(&mut document, worksheet, vec![target]).unwrap();
+        events.selection(&mut document, worksheet, &[], vec![target]).unwrap();
+        assert_eq!(events.runtime.event_output(), "application	Sheet1	$C$2:$C$3
+selection	$C$2:$C$3");
+        events.enabled = false;
+        events.change(&mut document, worksheet, vec![target]).unwrap();
+        events.enabled = true;
+        invoke(&mut events, &mut document, "Unhook");
+        events.change(&mut document, worksheet, vec![target]).unwrap();
+        assert_eq!(events.runtime.event_output().lines().count(), 2);
+    }
+
+    #[test]
+    fn vba_application_before_events_share_cancel_with_workbook_and_other_sinks() {
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let project = r#"
+Private first As Listener
+Private second As Listener
+Public Sub Hook()
+    Set first = New Listener
+    first.Subscribe True
+    Set second = New Listener
+    second.Subscribe False
+End Sub
+"#;
+        let listener = ibis_vba::parse_module(r#"
+Private WithEvents App As Excel.Application
+Private deny As Boolean
+Public Sub Subscribe(ByVal veto As Boolean)
+    deny = veto
+    Set App = Application
+End Sub
+Private Sub App_WorkbookBeforeClose(ByVal Wb As Workbook, Cancel As Boolean)
+    Debug.Print Wb.Name, Cancel
+    Cancel = deny Or Cancel
+End Sub
+Private Sub App_WorkbookBeforeSave(ByVal Wb As Workbook, ByVal SaveAsUI As Boolean, Cancel As Boolean)
+    Debug.Print "save", SaveAsUI, Cancel
+    Cancel = deny Or Cancel
+End Sub
+Private Sub App_SheetBeforeRightClick(ByVal Sh As Object, ByVal Target As Range, Cancel As Boolean)
+    Debug.Print Sh.Name, Target.Address, Cancel
+    Cancel = deny Or Cancel
+End Sub
+"#).unwrap();
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            scheduler: None,
+            grid_selection_before: None,
+            runtime: super::WorkbookEventRuntime::with_standard_modules(
+                vec![("Module1", project, ibis_vba::parse_module(project).unwrap())],
+                &[("Listener", listener)],
+                &[],
+            ).unwrap(),
+            sheets: Default::default(),
+            workbook: Some(super::WorkbookMacro::load(r#"
+Private Sub Workbook_BeforeClose(Cancel As Boolean)
+    Debug.Print "workbook"
+    Cancel = True
+End Sub
+"#).unwrap()),
+        };
+        events.runtime.dispatch(
+            &mut document, sheet,
+            super::WorkbookExecution::StandardEntry { module: "module1".into(), procedure: "Hook".into(), arguments: Vec::new(), caller: None },
+            &mut events.sheets,
+            events.workbook.as_mut(),
+            &mut events.enabled,
+        ).unwrap();
+        let mut cancel = false;
+        events.workbook_callback(&mut document, sheet, "Workbook_BeforeClose", None, Some(&mut cancel)).unwrap();
+        assert!(cancel);
+        cancel = false;
+        events.workbook_callback(&mut document, sheet, "Workbook_BeforeSave", Some(true), Some(&mut cancel)).unwrap();
+        assert!(cancel);
+        assert!(events.before_click(&mut document, sheet, super::SheetClickEvent::Right, 2, 1).unwrap());
+
+        let output = events.runtime.event_output();
+        let mut lines = output.lines();
+        assert_eq!(lines.next(), Some("workbook"));
+        assert!(lines.next().unwrap().ends_with("\tTrue"));
+        assert!(lines.next().unwrap().ends_with("\tTrue"));
+        assert_eq!(lines.collect::<Vec<_>>(), [
+            "save\tTrue\tFalse", "save\tTrue\tTrue",
+            "Sheet1\t$B$3\tFalse", "Sheet1\t$B$3\tTrue",
+        ]);
+        events.enabled = false;
+        assert!(!events.before_click(&mut document, sheet, super::SheetClickEvent::Right, 2, 1).unwrap());
+    }
+
+    #[test]
+    fn vba_application_sheet_lifecycle_callbacks_do_not_require_workbook_handlers() {
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let anchor = document.presentation().slides[0].id;
+        let project = r#"
+Private instance As Listener
+Public Sub Hook()
+    Set instance = New Listener
+    instance.Subscribe
+End Sub
+"#;
+        let listener = ibis_vba::parse_module(r#"
+Private WithEvents App As Excel.Application
+Public Sub Subscribe()
+    Set App = Application
+End Sub
+Private Sub App_WorkbookNewSheet(ByVal Wb As Workbook, ByVal Sh As Object)
+    Debug.Print "created", Wb.Name, Sh.Name
+    Sh.Range("A1").Value2 = 12
+End Sub
+Private Sub App_SheetBeforeDelete(ByVal Sh As Object)
+    Debug.Print "deleting", Sh.Name, Sh.Range("A1").Value2
+    Application.DisplayAlerts = False
+    On Error Resume Next
+    Sh.Delete
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+        let mut events = super::WorkbookEvents {
+            enabled: true,
+            scheduler: None,
+            grid_selection_before: None,
+            runtime: super::WorkbookEventRuntime::with_standard_modules(
+                vec![("Module1", project, ibis_vba::parse_module(project).unwrap())],
+                &[("Listener", listener)],
+                &[],
+            ).unwrap(),
+            sheets: Default::default(),
+            workbook: None,
+        };
+        events.runtime.dispatch(
+            &mut document, anchor,
+            super::WorkbookExecution::StandardEntry { module: "module1".into(), procedure: "Hook".into(), arguments: Vec::new(), caller: None },
+            &mut events.sheets,
+            None,
+            &mut events.enabled,
+        ).unwrap();
+        assert!(events.has_application_events());
+        let mut standalone = super::WorkbookMacro::load(
+            "Sub InsertPage()\n Worksheets.Add(After:=Worksheets(1)).Name = \"Ledger\"\nEnd Sub",
+        ).unwrap();
+        standalone.invoke(&mut document, anchor, "InsertPage", &[]).unwrap();
+        let ledger = document.presentation().slides[1].id;
+        events.new_sheet(&mut document, ledger, true).unwrap();
+        events.confirmed_sheet_delete(&mut document, ledger).unwrap();
+        assert_eq!(
+            events.runtime.event_output(), "created\tBook1\tLedger\ndeleting\tLedger\t12\n1004",
+        );
+        assert!(document.presentation().slide(ledger).is_none());
+        assert!(document.undo());
+        assert!(document.presentation().slide(ledger).is_some());
     }
 
     #[test]
@@ -7658,6 +8376,7 @@ End Sub
         .unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            scheduler: None,
             grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, handler)].into(),
@@ -7708,6 +8427,7 @@ End Sub
         .unwrap();
         let mut events = super::WorkbookEvents {
             enabled: true,
+            scheduler: None,
             grid_selection_before: None,
             runtime: super::WorkbookEventRuntime::default(),
             sheets: [(sheet, local)].into(),
@@ -7732,6 +8452,139 @@ End Sub
         assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Text(expected));
         assert_eq!(document.undo_len(), 1);
         assert!(document.undo());
+    }
+
+    #[test]
+    fn vba_modeless_form_callbacks_update_the_same_macro_instance_after_show_returns() {
+        use super::live_form::{ControlAction, ModalFormAction, PointerArguments};
+        use ibis_doc_model::{Document, CellValue, sheet_calc::worksheet_by_id};
+
+        let program = r#"
+Private form As UserForm1
+Public Sub Main()
+    Set form = New UserForm1
+    form.Show vbModeless
+    Range("A1").Value2 = form.Visible
+End Sub
+"#;
+        let bytes = super::writer::create_workbook_project(program, "ThisWorkbook", &[])
+            .and_then(super::writer::append_blank_form).unwrap();
+        let mut modules = inspect_project(bytes).unwrap();
+        let item = modules.iter_mut().find(|module| module.kind == super::ModuleKind::Form).unwrap();
+        let design = item.design.take().unwrap().unwrap();
+        let (bytes, objects) = design.append_control(&[], super::form::NewControl::CommandButton).unwrap();
+        item.design = Some(super::form::FormDesign::read(bytes));
+        item.form_objects = Some(objects);
+        item.draft = Some(r#"
+Private clicks As Long
+Private Sub CommandButton1_Click()
+    clicks = clicks + 1
+    ThisWorkbook.Worksheets(1).Range("B1").Value2 = clicks
+End Sub
+Private Sub CommandButton1_MouseDown(Button As Integer, Shift As Integer, X As Single, Y As Single)
+    ThisWorkbook.Worksheets(1).Range("C1").Value2 = Button * 1000 + Shift * 100 + X * 10 + Y
+End Sub
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    If clicks < 2 Then Cancel = 1
+End Sub
+"#.into());
+        let index = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, index, &[]).unwrap();
+        let mut runtime = super::WorkbookEventRuntime::for_runner(&runner);
+        runner.allow_modeless_forms(true);
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        runner.invoke(&mut document, worksheet, "Main", &[]).unwrap();
+        let forms = runner.modeless_forms();
+        assert_eq!(forms.len(), 1);
+        let instance = forms[0].0;
+        assert!(forms[0].1.visibility.pointer_procedures.contains("commandbutton1_mousedown"));
+        let run = |action, runtime: &mut super::WorkbookEventRuntime, runner: &mut super::WorkbookMacro, document: &mut Document| {
+            runtime.dispatch(document, worksheet,
+                super::WorkbookExecution::ProjectFormAction { runner, instance, action },
+                &mut Default::default(), None, &mut true).unwrap()
+        };
+        run(ModalFormAction::Pointer {
+            procedure: "CommandButton1_MouseDown".into(),
+            arguments: PointerArguments { tab: None, button: 1, shift: 2, x: 3., y: 4. },
+            moving: false,
+        }, &mut runtime, &mut runner, &mut document);
+        run(ModalFormAction::Control(0, ControlAction::Click), &mut runtime, &mut runner, &mut document);
+        run(ModalFormAction::Close, &mut runtime, &mut runner, &mut document);
+        assert_eq!(runner.modeless_forms().len(), 1);
+        run(ModalFormAction::Control(0, ControlAction::Click), &mut runtime, &mut runner, &mut document);
+        run(ModalFormAction::Close, &mut runtime, &mut runner, &mut document);
+        assert!(runner.modeless_forms().is_empty());
+        let sheet = worksheet_by_id(document.presentation(), worksheet).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(true));
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(2.0));
+        assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Number(1234.0));
+    }
+
+    #[test]
+    fn vba_project_forms_bind_designer_controls_to_each_loaded_instance() {
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+
+        let source = r#"
+Option Explicit
+Private First As UserForm1
+Private Second As UserForm1
+Private Stale As Object
+Public Sub Start()
+    Set First = New UserForm1
+    Set Second = UserForms.Add("UserForm1")
+    Set Stale = First.TextBox1
+    Stale.Value = "changed"
+    Range("A1") = First.Caption
+    Range("A2") = Second.Caption
+    Range("A3") = TypeName(Stale)
+    Range("A4") = First.Controls.Count
+    Range("A5") = UserForms.Count
+End Sub
+Public Sub CloseFirst()
+    Unload First
+    On Error Resume Next
+    Range("B1") = Stale.Value
+    Range("B2") = Err.Number
+    Range("B3") = Second.TextBox1.Value
+    Range("B4") = UserForms.Count
+End Sub
+"#;
+        let project = super::writer::create_workbook_project(source, "ThisWorkbook", &[])
+            .and_then(super::writer::append_blank_form).unwrap();
+        let mut modules = inspect_project(project).unwrap();
+        let form = modules.iter_mut().find(|module| module.kind == super::ModuleKind::Form).unwrap();
+        let design = form.design.take().unwrap().unwrap();
+        let (design, objects) = design.append_control(&[], super::form::NewControl::TextBox).unwrap();
+        form.design = Some(super::form::FormDesign::read(design));
+        form.form_objects = Some(objects);
+        form.draft = Some(r#"
+Option Explicit
+Private Sub UserForm_Initialize()
+    TextBox1.Value = "initial"
+End Sub
+Private Sub TextBox1_Change()
+    Caption = TextBox1.Value
+End Sub
+"#.into());
+        let entry = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, entry, &[]).unwrap();
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+
+        runner.invoke(&mut document, worksheet, "Start", &[]).unwrap();
+        runner.invoke(&mut document, worksheet, "CloseFirst", &[]).unwrap();
+
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        let value = |row, column| &sheet.cell(row, column).unwrap().value;
+        assert_eq!(value(0, 0), &CellValue::Text("changed".into()));
+        assert_eq!(value(1, 0), &CellValue::Text("initial".into()));
+        assert_eq!(value(2, 0), &CellValue::Text("TextBox".into()));
+        assert_eq!(value(3, 0), &CellValue::Number(1.));
+        assert_eq!(value(4, 0), &CellValue::Number(2.));
+        assert_eq!(value(1, 1), &CellValue::Number(91.));
+        assert_eq!(value(2, 1), &CellValue::Text("initial".into()));
+        assert_eq!(value(3, 1), &CellValue::Number(1.));
     }
 
     #[test]
@@ -7819,6 +8672,7 @@ End Sub
                 control("ClearForm", ControlKind::Button(Default::default())),
             ],
             close_requested: false,
+            visibility: Default::default(),
             abrupt_end: false,
             return_integer: None,
             focus: Default::default(),

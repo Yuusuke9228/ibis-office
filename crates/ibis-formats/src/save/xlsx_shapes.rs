@@ -36,7 +36,10 @@ pub(super) fn write_shape_edits(package: &mut Package, map: &SourceMap, baseline
         let is_floating = |s: &Shape| !matches!(s.kind, ShapeKind::Sheet(_)) && !moved.contains(&s.id);
         let added: Vec<&Shape> = new_slide.shapes.iter().filter(|s| is_floating(s) && !old_slide.shapes.iter().any(|o| o.id == s.id)).collect();
         let removed: Vec<&Shape> = old_slide.shapes.iter().filter(|s| is_floating(s) && !new_slide.shapes.iter().any(|n| n.id == s.id)).collect();
-        if added.is_empty() && removed.is_empty() {
+        let expected = old_slide.shapes.iter().filter(|shape| is_floating(shape) && new_slide.shape(shape.id).is_some())
+            .map(|shape| shape.id).chain(added.iter().map(|shape| shape.id));
+        let reordered = !expected.eq(new_slide.shapes.iter().filter(|shape| is_floating(shape)).map(|shape| shape.id));
+        if added.is_empty() && removed.is_empty() && !reordered {
             continue;
         }
         let index = workbook.sheets.iter().position(|s| s.slide == Some(new_slide.id)).ok_or_else(|| unsupported("このシートの変更"))?;
@@ -58,6 +61,7 @@ pub(super) fn write_shape_edits(package: &mut Package, map: &SourceMap, baseline
                 }
             }
         }
+        let mut new_ids = HashMap::new();
         for shape in &added {
             if let ShapeKind::Slicer(slicer) = &shape.kind {
                 // A slicer's parts: its anchor, its entry and its cache.
@@ -82,11 +86,49 @@ pub(super) fn write_shape_edits(package: &mut Package, map: &SourceMap, baseline
                 Some(rel) => rel.target_part(&sheet_part).ok_or_else(|| unsupported("シートの描画パート"))?,
                 None => create_drawing(package, &sheet_part)?,
             };
-            add_shape(package, &drawing, new_sheet, shape, new_slide, current, &mut media, new_charts, chart_data)?;
+            let id = add_shape(package, &drawing, new_sheet, shape, new_slide, current, &mut media, new_charts, chart_data)?;
+            if reordered {
+                new_ids.insert(shape.id, (drawing, id.to_string()));
+            }
             handled.insert(shape.id);
+        }
+        if reordered {
+            let mut parts = HashMap::<String, HashMap<String, usize>>::new();
+            for (position, shape) in new_slide.shapes.iter().enumerate().filter(|(_, shape)| is_floating(shape)) {
+                let source = new_ids.get(&shape.id).map(|(drawing, id)| (drawing, id))
+                    .or_else(|| map.shapes.iter().find(|source| source.shape == shape.id).map(|source| (&source.drawing, &source.c_nv_pr_id)))
+                    .or_else(|| map.charts.iter().find(|source| source.shape == shape.id).and_then(|source| Some((&source.drawing, source.frame_id.as_ref()?))));
+                if let Some((drawing, id)) = source {
+                    parts.entry(drawing.clone()).or_default().insert(id.clone(), position);
+                }
+            }
+            for (drawing, by_id) in parts {
+                reorder_anchors(package, &drawing, &by_id)?;
+            }
         }
     }
     Ok(handled)
+}
+
+fn reorder_anchors(package: &mut Package, drawing: &str, positions: &HashMap<String, usize>) -> Result<(), Error> {
+    let document = package.xml_mut(drawing)?;
+    let root = document.root_element().ok_or_else(|| Error::new("描画の XML が空です"))?;
+    let mut matched: Vec<_> = document.children(root).iter().copied().enumerate()
+        .filter(|&(_, node)| ANCHORS.contains(&document.local_name(node)))
+        .filter_map(|(index, node)| {
+            let properties = document.descendants(node).into_iter().find(|&child| document.local_name(child) == "cNvPr")?;
+            let position = *positions.get(document.attr(properties, "id")?)?;
+            Some((index, node, position))
+        }).collect();
+    let slots: Vec<_> = matched.iter().map(|&(index, _, _)| index).collect();
+    for &(_, node, _) in &matched {
+        document.detach(node);
+    }
+    matched.sort_unstable_by_key(|&(_, _, position)| position);
+    for (index, (_, node, _)) in slots.into_iter().zip(matched) {
+        document.insert(root, index, node);
+    }
+    Ok(())
 }
 
 /// The anchor holding the element with `cNvPr` id `id` (of local name
@@ -146,7 +188,7 @@ fn remove_chart_parts(package: &mut Package, drawing: &str, chart: &str) -> Resu
     Ok(())
 }
 
-fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, current: &Presentation, media: &mut HashMap<MediaId, String>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits) -> Result<(), Error> {
+fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, current: &Presentation, media: &mut HashMap<MediaId, String>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits) -> Result<u32, Error> {
     // The relationship of a picture's image, or of a chart's part.
     let rel = match &shape.kind {
         ShapeKind::Chart(after) => {
@@ -332,7 +374,7 @@ fn ex_cells(current: &Presentation, refs: &[super::super::pptx_chart_data::Serie
 
 /// A new shape's anchor in the sheet's drawing, at its frame: a chart (`ex`: a chartEx one, in its alternate-content
 /// wrapper) or a picture or another shape, with the relationship `rel` it shows.
-fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, rel: Option<String>, ex: bool) -> Result<(), Error> {
+fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, rel: Option<String>, ex: bool) -> Result<u32, Error> {
     let formula = slide.shape_formulas.get(&shape.id).map(String::as_str);
     let placement = slide.shape_placements.get(&shape.id).copied().unwrap_or(if matches!(shape.kind, ShapeKind::Picture(_)) {
         ObjectPlacement::MoveOnly
@@ -401,7 +443,7 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
     }
     let count = doc.children(root).len();
     doc.insert(root, count, node);
-    Ok(())
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -445,7 +487,7 @@ mod tests {
 }
 
 /// The image of media `id` written as `xl/media/imageN.ext`.
-fn write_image(package: &mut Package, current: &Presentation, id: MediaId) -> Result<String, Error> {
+pub(super) fn write_image(package: &mut Package, current: &Presentation, id: MediaId) -> Result<String, Error> {
     let m = current.media(id).ok_or_else(|| Error::new("画像のデータがありません"))?;
     let (ext, content_type) = match m.format {
         MediaFormat::Png => ("png", "image/png"),

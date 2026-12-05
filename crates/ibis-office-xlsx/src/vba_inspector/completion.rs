@@ -19,6 +19,8 @@ use super::references::{CatalogReturn, CatalogType};
 use super::{Module, ModuleKind};
 use crate::vba_host::ControlKind;
 
+const FIXED_FORMAT_SIGNATURE: &str = "(Type, [FileName], [Quality], [IncludeDocProperties], [IgnorePrintAreas], [From], [To], [OpenAfterPublish], [FixedFormatExtClassPtr])";
+
 const FINANCIAL_FUNCTIONS: &[(&str, &str)] = &[
     ("FV", "(Rate, NPer, Pmt, [PV], [Due]) As Double"),
     ("PV", "(Rate, NPer, Pmt, [FV], [Due]) As Double"),
@@ -43,8 +45,16 @@ enum Kind {
     Application,
     WorksheetFunction,
     Workbook,
+    Workbooks,
+    AddIns,
+    AddIn,
+    Sheets,
+    Window,
+    Windows,
     Worksheets,
     Worksheet,
+    PageSetup,
+    Graphic,
     WorksheetProtection,
     AllowEditRanges,
     AllowEditRange,
@@ -59,16 +69,39 @@ enum Kind {
     Legend,
     SeriesCollection,
     Series,
+    DataLabels,
+    DataLabel,
     Axes,
     Axis,
     AxisTitle,
     Gridlines,
     TickLabels,
     ChartArea,
+    ChartFormat,
+    Point,
+    Points,
     PlotArea,
     Names,
     Name,
     Range,
+    DisplayFormat,
+    FormatConditions,
+    FormatCondition,
+    Top10,
+    AboveAverage,
+    UniqueValues,
+    Databar,
+    ConditionValue,
+    ColorScale,
+    ColorScaleCriteria,
+    ColorScaleCriterion,
+    IconSetCondition,
+    IconSets,
+    IconSet,
+    IconCriteria,
+    IconCriterion,
+    Icon,
+    FormatColor,
     Areas,
     Font,
     Interior,
@@ -84,6 +117,20 @@ enum Kind {
     Hyperlink,
     DocumentProperties,
     DocumentProperty,
+    Shapes,
+    ShapeRange,
+    Shape,
+    TextFrame,
+    Characters,
+    FillFormat,
+    LineFormat,
+    ColorFormat,
+    PivotCaches,
+    PivotCache,
+    PivotTables,
+    PivotTable,
+    PivotFields,
+    PivotField,
     ListObjects,
     ListObject,
     ListColumns,
@@ -109,8 +156,13 @@ enum Kind {
     ScrollBar,
     ReturnInteger,
     CommandButton,
+    Label,
     Control,
     Dictionary,
+    RegExp,
+    RegExpMatches,
+    RegExpMatch,
+    RegExpSubMatches,
     Collection,
     Err,
 }
@@ -162,12 +214,19 @@ fn members(kind: Kind) -> &'static [Member] {
         Application => {
             const {
                 &[
+                    method("Workbooks", Workbooks, "([Index]) As Object"),
+                    method("AddIns", AddIns, "([Index]) As Object"),
+                    property("Run", "(Macro, [Arg1], …, [Arg30]) As Variant"),
+                    property("OnTime", "(EarliestTime, Procedure, [LatestTime], [Schedule])"),
                     member("ActiveWorkbook", Workbook),
+                    member("ActiveWindow", Window),
+                    method("Windows", Windows, "([Index]) As Object"),
                     member("WorksheetFunction", WorksheetFunction),
                     member("ActiveSheet", Worksheet),
                     member("ActiveCell", Range),
                     member("Selection", Range),
                     member("Worksheets", Worksheets),
+                    method("Sheets", Sheets, "([Index]) As Object"),
                     member("Names", Names),
                     member("Intersect", Range),
                     member("Union", Range),
@@ -236,10 +295,48 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("MInverse", "(Arg1) As Variant"),
                     property("MDeterm", "(Arg1) As Variant"),
                     property("MUnit", "(Arg1) As Variant"),
+                    property("Pmt", "(Arg1, Arg2, Arg3, [Arg4], [Arg5]) As Double"),
+                    property("IPmt", "(Arg1, Arg2, Arg3, Arg4, [Arg5], [Arg6]) As Double"),
+                    property("PPmt", "(Arg1, Arg2, Arg3, Arg4, [Arg5], [Arg6]) As Double"),
+                    property("Fv", "(Arg1, Arg2, Arg3, [Arg4], [Arg5]) As Double"),
+                    property("Pv", "(Arg1, Arg2, Arg3, [Arg4], [Arg5]) As Double"),
+                    property("NPer", "(Arg1, Arg2, Arg3, [Arg4], [Arg5]) As Double"),
+                    property("Rate", "(Arg1, Arg2, Arg3, [Arg4], [Arg5], [Arg6]) As Double"),
+                    property("Npv", "(Arg1, Arg2, …) As Double"),
+                    property("Irr", "(Arg1, [Arg2]) As Double"),
+                    property("MIrr", "(Arg1, Arg2, Arg3) As Double"),
+                    property("Xirr", "(Arg1, Arg2, [Arg3]) As Double"),
+                    property("Xnpv", "(Arg1, Arg2, Arg3) As Double"),
+                    property("CumIPmt", "(Arg1, Arg2, Arg3, Arg4, Arg5, Arg6) As Double"),
+                    property("CumPrinc", "(Arg1, Arg2, Arg3, Arg4, Arg5, Arg6) As Double"),
+                    property("ISPmt", "(Arg1, Arg2, Arg3, Arg4) As Double"),
+                    property("Effect", "(Arg1, Arg2) As Double"),
+                    property("Nominal", "(Arg1, Arg2) As Double"),
+                    property("SumSq", "(Arg1, …) As Double"),
+                    property("GeoMean", "(Arg1, …) As Double"),
+                    property("HarMean", "(Arg1, …) As Double"),
+                    property("Correl", "(Arg1, Arg2) As Double"),
+                    property("Pearson", "(Arg1, Arg2) As Double"),
+                    property("Covar", "(Arg1, Arg2) As Double"),
+                    property("Covariance_P", "(Arg1, Arg2) As Double"),
+                    property("Covariance_S", "(Arg1, Arg2) As Double"),
+                    property("Slope", "(Arg1, Arg2) As Double"),
+                    property("Intercept", "(Arg1, Arg2) As Double"),
+                    property("RSq", "(Arg1, Arg2) As Double"),
+                    property("StEyx", "(Arg1, Arg2) As Double"),
+                    property("Percentile", "(Arg1, Arg2) As Double"),
+                    property("Percentile_Inc", "(Arg1, Arg2) As Double"),
+                    property("Percentile_Exc", "(Arg1, Arg2) As Double"),
+                    property("Quartile", "(Arg1, Arg2) As Double"),
+                    property("Quartile_Inc", "(Arg1, Arg2) As Double"),
+                    property("Quartile_Exc", "(Arg1, Arg2) As Double"),
+                    property("Forecast", "(Arg1, Arg2, Arg3) As Double"),
+                    property("Forecast_Linear", "(Arg1, Arg2, Arg3) As Double"),
                     property("Calculate", "Sub"),
                     property("CalculateFull", "Sub"),
                     property("CalculateFullRebuild", "Sub"),
                     property("Evaluate", "(Name) As Variant"),
+                    property("ConvertFormula", "(Formula, FromReferenceStyle, [ToReferenceStyle], [ToAbsolute], [RelativeTo]) As Variant"),
                     property("Calculation", "XlCalculation"),
                     property("EnableEvents", "Boolean"),
                     property("DisplayAlerts", "Boolean"),
@@ -343,13 +440,20 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("ActiveSheet", Worksheet),
                     member("Worksheets", Worksheets),
+                    method("Sheets", Sheets, "([Index]) As Object"),
+                    method("Windows", Windows, "([Index]) As Object"),
                     member("Names", Names),
+                    member("PivotCaches", PivotCaches),
+                    member("IconSets", IconSets),
                     property("Name", "String"),
                     property("CodeName", "String"),
                     property("FullName", "String"),
                     property("Saved", "Boolean"),
                     property("Date1904", "Boolean"),
                     property("RunAutoMacros", "(Which As XlRunAutoMacro)"),
+                    property("SaveCopyAs", "(FileName As String)"),
+                    property("ExportAsFixedFormat", FIXED_FORMAT_SIGNATURE),
+                    member("BuiltinDocumentProperties", DocumentProperties),
                     member("CustomDocumentProperties", DocumentProperties),
                     property("Colors", "([Index As Long]) As Variant"),
                     property("IsAddin", "Boolean"),
@@ -361,6 +465,76 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        AddIns => const { &[
+            method("Add", AddIn, "(FileName As String, [CopyFile]) As AddIn"),
+            method("Item", AddIn, "(Index) As AddIn"),
+            property("Count", "Long"),
+            member("Application", Application),
+        ] },
+        AddIn => const { &[
+            property("Name", "String"),
+            property("Title", "String"),
+            property("Path", "String"),
+            property("FullName", "String"),
+            property("Installed", "Boolean"),
+            property("IsOpen", "Boolean"),
+            member("Application", Application),
+        ] },
+        Workbooks => {
+            const {
+                &[
+                    method("Item", Workbook, "(Index) As Workbook"),
+                    property("Count", "Long"),
+                    property("Creator", "Long"),
+                    member("Application", Application),
+                    member("Parent", Application),
+                ]
+            }
+        }
+        Window => const {
+            &[
+                member("Application", Application),
+                member("Parent", Workbook),
+                member("ActiveSheet", Worksheet),
+                member("ActiveCell", Range),
+                member("Selection", Range),
+                member("RangeSelection", Range),
+                property("Caption", "String"),
+                property("Creator", "Long"),
+                property("Index", "Long"),
+                property("WindowNumber", "Long"),
+                property("Visible", "Boolean"),
+                property("DisplayGridlines", "Boolean"),
+                property("DisplayHeadings", "Boolean"),
+                property("DisplayFormulas", "Boolean"),
+                property("DisplayZeros", "Boolean"),
+                property("DisplayRuler", "Boolean"),
+                property("FreezePanes", "Boolean"),
+                property("Split", "Boolean"),
+                property("SplitRow", "Long"),
+                property("SplitColumn", "Long"),
+                property("Zoom", "Variant"),
+                property("View", "XlWindowView"),
+            ]
+        },
+        Windows => const {
+            &[
+                member("Application", Application),
+                method("Item", Window, "(Index) As Window"),
+                property("Creator", "Long"),
+                property("Count", "Long"),
+            ]
+        },
+        Sheets => const {
+            &[
+                member("Parent", Workbook),
+                member("Application", Application),
+                property("Count", "Long"),
+                property("Creator", "Long"),
+                method("Item", Worksheet, "(Index) As Object"),
+                method("Add", Worksheet, "([Before], [After], [Count], [Type]) As Object"),
+            ]
+        },
         Worksheets => {
             const {
                 &[
@@ -372,11 +546,46 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        PageSetup => {
+            const { &[
+                property("Orientation", "XlPageOrientation"),
+                property("PaperSize", "XlPaperSize"),
+                property("PrintArea", "String"),
+                property("PrintTitleRows", "String"),
+                property("PrintTitleColumns", "String"),
+                property("LeftHeader", "String"),
+                property("CenterHeader", "String"),
+                property("RightHeader", "String"),
+                property("LeftFooter", "String"),
+                property("CenterFooter", "String"),
+                property("RightFooter", "String"),
+                member("LeftHeaderPicture", Graphic),
+                member("CenterHeaderPicture", Graphic),
+                member("RightHeaderPicture", Graphic),
+                member("LeftFooterPicture", Graphic),
+                member("CenterFooterPicture", Graphic),
+                member("RightFooterPicture", Graphic),
+                member("Parent", Worksheet),
+                member("Application", Application),
+            ] }
+        }
+        Graphic => {
+            const { &[
+                property("FileName", "String"),
+                property("Width", "Single"),
+                property("Height", "Single"),
+                property("LockAspectRatio", "MsoTriState"),
+                member("Parent", PageSetup),
+                member("Application", Application),
+            ] }
+        }
         Worksheet => {
             const {
                 &[
+                    member("PageSetup", PageSetup),
                     member("Application", Application),
                     member("Parent", Workbook),
+                    property("ExportAsFixedFormat", FIXED_FORMAT_SIGNATURE),
                     member("Cells", Range),
                     member("Range", Range),
                     member("UsedRange", Range),
@@ -386,12 +595,15 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("CommentsThreaded", CommentsThreaded, "([Index]) As Object"),
                     method("Hyperlinks", Hyperlinks, "([Index]) As Object"),
                     method("ListObjects", ListObjects, "([Index]) As Object"),
+                    method("PivotTables", PivotTables, "([Index]) As Object"),
+                    member("Shapes", Shapes),
                     member("Rows", Range),
                     member("Columns", Range),
                     property("Name", "String"),
                     property("CodeName", "String"),
                     property("Index", "Long"),
                     property("Move", "([Before], [After])"),
+                    property("Copy", "([Before], [After])"),
                     property("Delete", "Boolean"),
                     property("Paste", "([Destination], [Link])"),
                     property("Evaluate", "(Name) As Variant"),
@@ -604,9 +816,53 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("PlotOrder", "Long"),
                     property("Values", "Variant"),
                     property("XValues", "Variant"),
+                    method("Points", Points, "([Index]) As Object"),
+                    method("DataLabels", DataLabels, "([Index]) As Object"),
+                    property("HasDataLabels", "Boolean"),
+                    property("ApplyDataLabels", "([Type], [LegendKey], [AutoText], [HasLeaderLines], [ShowSeriesName], [ShowCategoryName], [ShowValue], [ShowPercentage], [ShowBubbleSize], [Separator])"),
                 ]
             }
         }
+        Points => const { &[
+            method("Item", Point, "(Index) As Point"),
+            property("Count", "Long"),
+            member("Parent", Series),
+        ] },
+        DataLabels => const { &[
+            method("Item", DataLabel, "(Index) As DataLabel"),
+            member("Application", Application),
+            member("Parent", Series),
+            property("Count", "Long"),
+            property("Delete", "Sub"),
+            property("ShowValue", "Boolean"),
+            property("ShowSeriesName", "Boolean"),
+            property("ShowCategoryName", "Boolean"),
+            property("ShowPercentage", "Boolean"),
+            property("Separator", "String"),
+            property("NumberFormat", "String"),
+            property("NumberFormatLinked", "Boolean"),
+            property("Position", "XlDataLabelPosition"),
+        ] },
+        DataLabel => const { &[
+            member("Application", Application),
+            member("Parent", Point),
+            property("Text", "String"),
+            property("Caption", "String"),
+            property("AutoText", "Boolean"),
+            property("ShowValue", "Boolean"),
+            property("ShowSeriesName", "Boolean"),
+            property("ShowCategoryName", "Boolean"),
+            property("ShowPercentage", "Boolean"),
+            property("Position", "XlDataLabelPosition"),
+            property("Delete", "Sub"),
+        ] },
+        Point => const { &[
+            member("Format", ChartFormat),
+            member("DataLabel", DataLabel),
+            property("HasDataLabel", "Boolean"),
+            member("Parent", Series),
+        ] },
+        ChartFormat => const { &[member("Fill", FillFormat), member("Parent", Point)] },
         Axes => {
             const {
                 &[
@@ -714,6 +970,10 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Areas", Areas),
+                    property("ExportAsFixedFormat", FIXED_FORMAT_SIGNATURE),
+                    member("DisplayFormat", DisplayFormat),
+                    method("FormatConditions", FormatConditions, "([Index]) As Object"),
+                    member("PivotTable", PivotTable),
                     member("Font", Font),
                     member("Interior", Interior),
                     member("Borders", Borders),
@@ -852,12 +1112,196 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("CalculateRowMajorOrder", "Sub"),
                     property("Clear", "Sub"),
                     property("ClearContents", "Sub"),
+                    property("CopyFromRecordset", "Long"),
                     property("ClearComments", "Sub"),
                     property("ClearNotes", "Sub"),
                     property("ClearHyperlinks", "Sub"),
                     property("Select", "Sub"),
                     property("Activate", "Sub"),
                     property("ClearFormats", "Sub"),
+                ]
+            }
+        }
+        FormatConditions => {
+            const {
+                &[
+                    method("Add", FormatCondition, "(Type, [Operator], [Formula1], [Formula2]) As FormatCondition"),
+                    method("AddColorScale", ColorScale, "(ColorScaleType As Long) As ColorScale"),
+                    method("AddDatabar", Databar, "() As Databar"),
+                    method("AddIconSetCondition", IconSetCondition, "() As IconSetCondition"),
+                    method("Item", FormatCondition, "(Index) As FormatCondition"),
+                    member("AddTop10", Top10),
+                    member("AddAboveAverage", AboveAverage),
+                    member("AddUniqueValues", UniqueValues),
+                    property("Count", "Long"),
+                    property("Delete", "Sub"),
+                    member("Parent", Range),
+                    member("Application", Application),
+                ]
+            }
+        }
+        IconSetCondition => const { &[
+            member("AppliesTo", Range),
+            member("IconSet", IconSet),
+            member("IconCriteria", IconCriteria),
+            property("ReverseOrder", "Boolean"),
+            property("ShowIconOnly", "Boolean"),
+            property("Priority", "Long"),
+            property("StopIfTrue", "Boolean"),
+            property("Type", "XlFormatConditionType"),
+            property("Delete", "Sub"),
+            property("ModifyAppliesToRange", "(Range As Range)"),
+            property("SetFirstPriority", "Sub"),
+            property("SetLastPriority", "Sub"),
+        ] },
+        IconSets => const { &[
+            method("Item", IconSet, "(Index) As IconSet"),
+            property("Count", "Long"),
+            member("Parent", Workbook),
+        ] },
+        IconSet => const { &[
+            property("Count", "Long"),
+            property("ID", "XlIconSet"),
+            method("Item", Icon, "(Index) As Icon"),
+            member("Parent", IconSets),
+        ] },
+        Icon => const { &[
+            property("Index", "Long"),
+            property("ID", "XlIcon"),
+            member("Parent", IconSet),
+        ] },
+        IconCriteria => const { &[
+            property("Count", "Long"),
+            method("Item", IconCriterion, "(Index) As IconCriterion"),
+        ] },
+        IconCriterion => const { &[
+            property("Icon", "XlIcon"),
+            property("Index", "Long"),
+            property("Operator", "Long"),
+            property("Type", "XlConditionValueTypes"),
+            property("Value", "Variant"),
+        ] },
+        Top10 => {
+            const {
+                &[
+                    property("Rank", "Long"),
+                    property("Percent", "Boolean"),
+                    property("TopBottom", "XlTopBottom"),
+                    member("AppliesTo", Range),
+                    member("Font", Font),
+                    member("Interior", Interior),
+                    property("StopIfTrue", "Boolean"),
+                    property("Delete", "Sub"),
+                ]
+            }
+        }
+        AboveAverage => {
+            const {
+                &[
+                    property("AboveBelow", "XlAboveBelow"),
+                    property("NumStdDev", "Long"),
+                    member("AppliesTo", Range),
+                    member("Font", Font),
+                    member("Interior", Interior),
+                    property("StopIfTrue", "Boolean"),
+                    property("Delete", "Sub"),
+                ]
+            }
+        }
+        UniqueValues => {
+            const {
+                &[
+                    property("DupeUnique", "XlDupeUnique"),
+                    member("AppliesTo", Range),
+                    member("Font", Font),
+                    member("Interior", Interior),
+                    property("StopIfTrue", "Boolean"),
+                    property("Delete", "Sub"),
+                ]
+            }
+        }
+        Databar => const { &[
+            member("AppliesTo", Range),
+            member("BarColor", FormatColor),
+            member("MinPoint", ConditionValue),
+            member("MaxPoint", ConditionValue),
+            property("AxisColor", "Long"),
+            property("AxisPosition", "XlDataBarAxisPosition"),
+            property("BarFillType", "XlDataBarFillType"),
+            property("Direction", "XlReadingOrder"),
+            property("ShowValue", "Boolean"),
+            property("PercentMin", "Long"),
+            property("PercentMax", "Long"),
+            property("Type", "XlFormatConditionType"),
+            property("Priority", "Long"),
+            property("SetFirstPriority", "Sub"),
+            property("SetLastPriority", "Sub"),
+            property("ModifyAppliesToRange", "(Range)"),
+            property("Delete", "Sub"),
+        ] },
+        ConditionValue => const { &[
+            property("Type", "XlConditionValueTypes"),
+            property("Value", "Variant"),
+            property("Modify", "(NewType As XlConditionValueTypes, [NewValue])"),
+        ] },
+        ColorScale => const { &[
+            member("AppliesTo", Range),
+            member("ColorScaleCriteria", ColorScaleCriteria),
+            property("Type", "XlFormatConditionType"),
+            property("Priority", "Long"),
+            property("SetFirstPriority", "Sub"),
+            property("SetLastPriority", "Sub"),
+            property("ModifyAppliesToRange", "(Range)"),
+            property("Delete", "Sub"),
+        ] },
+        ColorScaleCriteria => const { &[
+            method("Item", ColorScaleCriterion, "(Index) As ColorScaleCriterion"),
+            property("Count", "Long"),
+        ] },
+        ColorScaleCriterion => const { &[
+            property("Type", "XlConditionValueTypes"),
+            property("Value", "Variant"),
+            member("FormatColor", FormatColor),
+        ] },
+        FormatColor => const { &[property("Color", "Long")] },
+        FormatCondition => {
+            const {
+                &[
+                    member("Font", Font),
+                    member("Interior", Interior),
+                    member("AppliesTo", Range),
+                    property("Formula1", "Variant"),
+                    property("Formula2", "Variant"),
+                    property("Type", "Long"),
+                    property("Operator", "Long"),
+                    property("StopIfTrue", "Boolean"),
+                    property("NumberFormat", "Variant"),
+                    property("Priority", "Long"),
+                    property("Modify", "(Type, [Operator], [Formula1], [Formula2])"),
+                    property("ModifyAppliesToRange", "(Range)"),
+                    property("Delete", "Sub"),
+                ]
+            }
+        }
+        DisplayFormat => {
+            const {
+                &[
+                    member("Font", Font),
+                    member("Interior", Interior),
+                    member("Borders", Borders),
+                    member("Parent", Range),
+                    member("Application", Application),
+                    property("Creator", "Long"),
+                    property("NumberFormat", "Variant"),
+                    property("HorizontalAlignment", "Variant"),
+                    property("VerticalAlignment", "Variant"),
+                    property("WrapText", "Variant"),
+                    property("Orientation", "Variant"),
+                    property("IndentLevel", "Variant"),
+                    property("ShrinkToFit", "Variant"),
+                    property("Locked", "Variant"),
+                    property("FormulaHidden", "Variant"),
+                    property("MergeCells", "Variant"),
                 ]
             }
         }
@@ -905,6 +1349,8 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Controls", Controls),
                     member("ActiveControl", Control),
+                    property("Hide", "Sub"),
+                    property("Visible", "Boolean"),
                     property("Tag", "String"),
                     property("Caption", "String"),
                     property("Name", "String"),
@@ -1050,6 +1496,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("LinkToContent", "Boolean"),
                     property("LinkSource", "String"),
                     property("Value", "Variant"),
+                    property("Delete", "Sub"),
+                    member("Parent", DocumentProperties),
+                    member("Application", Application),
                 ]
             }
         }
@@ -1082,6 +1531,135 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        Shapes => const { &[
+            method("AddShape", Shape, "(Type As MsoAutoShapeType, Left, Top, Width, Height) As Shape"),
+            method("AddTextbox", Shape, "(Orientation, Left, Top, Width, Height) As Shape"),
+            method("AddLine", Shape, "(BeginX, BeginY, EndX, EndY) As Shape"),
+            method("AddPicture", Shape, "(FileName, LinkToFile, SaveWithDocument, Left, Top, Width, Height) As Shape"),
+            method("Item", Shape, "(Index) As Shape"),
+            method("Range", ShapeRange, "(Index) As ShapeRange"),
+            property("Count", "Long"),
+            member("Parent", Worksheet),
+        ] },
+        ShapeRange => const { &[
+            method("Item", Shape, "(Index) As Shape"),
+            property("Count", "Long"),
+            property("Left", "Single"),
+            property("Top", "Single"),
+            property("Width", "Single"),
+            property("Height", "Single"),
+            property("Delete", "Sub"),
+        ] },
+        Shape => const { &[
+            property("Name", "String"),
+            property("AlternativeText", "String"),
+            property("Title", "String"),
+            property("AutoShapeType", "MsoAutoShapeType"),
+            property("Type", "MsoShapeType"),
+            property("ID", "Long"),
+            property("Left", "Single"),
+            property("Top", "Single"),
+            property("Width", "Single"),
+            property("Height", "Single"),
+            property("Rotation", "Single"),
+            property("Visible", "MsoTriState"),
+            property("Placement", "XlPlacement"),
+            property("HorizontalFlip", "MsoTriState"),
+            property("VerticalFlip", "MsoTriState"),
+            property("HasChart", "MsoTriState"),
+            property("ZOrderPosition", "Long"),
+            property("ZOrder", "(ZOrderCmd As MsoZOrderCmd)"),
+            property("Flip", "(FlipCmd As MsoFlipCmd)"),
+            property("Delete", "Sub"),
+            member("TextFrame", TextFrame),
+            member("Fill", FillFormat),
+            member("Line", LineFormat),
+            member("Chart", Chart),
+            member("Parent", Worksheet),
+        ] },
+        FillFormat => const { &[
+            member("ForeColor", ColorFormat),
+            property("Solid", "Sub"),
+            property("Type", "MsoFillType"),
+            property("Transparency", "Single"),
+            member("Parent", Shape),
+        ] },
+        LineFormat => const { &[
+            member("ForeColor", ColorFormat),
+            property("Weight", "Single"),
+            property("DashStyle", "MsoLineDashStyle"),
+            property("Transparency", "Single"),
+            member("Parent", Shape),
+        ] },
+        ColorFormat => const { &[property("RGB", "Long")] },
+        TextFrame => const { &[
+            method("Characters", Characters, "([Start], [Length]) As Characters"),
+            member("Parent", Shape),
+        ] },
+        Characters => const { &[
+            property("Text", "String"),
+            property("Caption", "String"),
+            property("Count", "Long"),
+            member("Parent", TextFrame),
+        ] },
+        PivotCaches => const { &[
+            method("Create", PivotCache, "(SourceType, [SourceData], [Version]) As PivotCache"),
+            method("Add", PivotCache, "(SourceType, [SourceData]) As PivotCache"),
+            method("Item", PivotCache, "(Index) As PivotCache"),
+            property("Count", "Long"),
+            member("Parent", Workbook),
+            member("Application", Application),
+            property("Creator", "Long"),
+        ] },
+        PivotCache => const { &[
+            method("CreatePivotTable", PivotTable, "(TableDestination, [TableName], [ReadData], [DefaultVersion]) As PivotTable"),
+            property("SourceType", "XlPivotTableSourceType"),
+            property("SourceData", "Variant"),
+            property("Index", "Long"),
+            member("Parent", Workbook),
+            member("Application", Application),
+            property("Creator", "Long"),
+        ] },
+        PivotTables => const { &[
+            method("Item", PivotTable, "(Index) As PivotTable"),
+            property("Count", "Long"),
+            member("Parent", Worksheet),
+            member("Application", Application),
+            property("Creator", "Long"),
+        ] },
+        PivotTable => const { &[
+            property("Name", "String"),
+            member("PivotCache", PivotCache),
+            member("TableRange1", Range),
+            member("TableRange2", Range),
+            member("DataBodyRange", Range),
+            method("PivotFields", PivotFields, "([Index]) As Object"),
+            method("DataFields", PivotFields, "([Index]) As Object"),
+            method("AddDataField", PivotField, "(Field, [Caption], [Function]) As PivotField"),
+            property("RefreshTable", "() As Boolean"),
+            method("GetPivotData", Range, "([DataField], [Field1], [Item1], …) As Range"),
+            member("Parent", Worksheet),
+            member("Application", Application),
+            property("Creator", "Long"),
+        ] },
+        PivotFields => const { &[
+            method("Item", PivotField, "(Index) As PivotField"),
+            property("Count", "Long"),
+            member("Parent", PivotTable),
+            member("Application", Application),
+            property("Creator", "Long"),
+        ] },
+        PivotField => const { &[
+            property("Name", "String"),
+            property("Caption", "String"),
+            property("SourceName", "String"),
+            property("Orientation", "XlPivotFieldOrientation"),
+            property("Function", "XlConsolidationFunction"),
+            property("Position", "Long"),
+            member("Parent", PivotTable),
+            member("Application", Application),
+            property("Creator", "Long"),
+        ] },
         ListObjects => {
             const {
                 &[
@@ -1125,6 +1703,7 @@ fn members(kind: Kind) -> &'static [Member] {
         ListColumns | ListRows => {
             const COLUMNS: &[Member] = &[
                 method("Item", ListColumn, "(Index) As ListColumn"),
+                method("Add", ListColumn, "([Position]) As ListColumn"),
                 property("Count", "Long"),
                 member("Parent", ListObject),
                 member("Application", Application),
@@ -1132,6 +1711,7 @@ fn members(kind: Kind) -> &'static [Member] {
             ];
             const ROWS: &[Member] = &[
                 method("Item", ListRow, "(Index) As ListRow"),
+                method("Add", ListRow, "([Position], [AlwaysInsert]) As ListRow"),
                 property("Count", "Long"),
                 member("Parent", ListObject),
                 member("Application", Application),
@@ -1148,8 +1728,11 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     property("Name", "String"),
                     property("Index", "Long"),
+                    property("Delete", "Sub"),
                     member("Range", Range),
                     member("DataBodyRange", Range),
+                    member("Total", Range),
+                    property("TotalsCalculation", "XlTotalsCalculation"),
                     member("Parent", ListObject),
                     member("Application", Application),
                     property("Creator", "Long"),
@@ -1160,6 +1743,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Index", "Long"),
+                    property("Delete", "Sub"),
                     member("Range", Range),
                     member("Parent", ListObject),
                     member("Application", Application),
@@ -1238,7 +1822,13 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Clear", "Sub"),
                     property("ListIndex", "Long"),
                     property("ListCount", "Long"),
-                    property("List", "(Row, [Column]) As Variant"),
+                    property("List", "([Row], [Column]) As Variant"),
+                    property("Column", "([Column], [Row]) As Variant"),
+                    property("ColumnCount", "Long"),
+                    property("ColumnWidths", "String"),
+                    property("BoundColumn", "Integer"),
+                    property("TextColumn", "Integer"),
+                    property("RowSource", "String"),
                     property("Text", "String"),
                     property("Value", "Variant"),
                 ]
@@ -1389,22 +1979,24 @@ fn members(kind: Kind) -> &'static [Member] {
                 NUMERIC_CONTROL_MEMBERS
             }
         }
-        CommandButton | Control => {
+        CommandButton | Label | Control => {
             const CONTROL_MEMBERS: &[Member] = &[
                 property("Name", "String"),
                 property("Caption", "String"),
                 property("Enabled", "Boolean"),
                 property("Visible", "Boolean"),
                 property("Parent", "Object"),
+                property("WordWrap", "Boolean"),
                 property("TabIndex", "Integer"),
                 property("TabStop", "Boolean"),
                 property("Default", "Boolean"),
                 property("Cancel", "Boolean"),
+                property("TakeFocusOnClick", "Boolean"),
             ];
-            if kind == CommandButton {
-                CONTROL_MEMBERS
-            } else {
-                &CONTROL_MEMBERS[..5]
+            match kind {
+                CommandButton => CONTROL_MEMBERS,
+                Label => &CONTROL_MEMBERS[..6],
+                _ => &CONTROL_MEMBERS[..5],
             }
         }
         Collection => {
@@ -1427,9 +2019,35 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("RemoveAll", "Sub"),
                     property("Count", "Long"),
                     property("CompareMode", "Long"),
+                    property("Items", "Items() As Variant"),
+                    property("Keys", "Keys() As Variant"),
+                    property("Key", "Key(Key) As Variant"),
                 ]
             }
         }
+        RegExp => const { &[
+            property("Pattern", "String"),
+            property("Global", "Boolean"),
+            property("IgnoreCase", "Boolean"),
+            property("MultiLine", "Boolean"),
+            method("Execute", RegExpMatches, "(SourceString As String) As MatchCollection"),
+            property("Replace", "(SourceString As String, ReplaceString As String) As String"),
+            property("Test", "(SourceString As String) As Boolean"),
+        ] },
+        RegExpMatches => const { &[
+            property("Count", "Long"),
+            method("Item", RegExpMatch, "(Index As Long) As Match"),
+        ] },
+        RegExpMatch => const { &[
+            property("FirstIndex", "Long"),
+            property("Length", "Long"),
+            property("Value", "String"),
+            member("SubMatches", RegExpSubMatches),
+        ] },
+        RegExpSubMatches => const { &[
+            property("Count", "Long"),
+            property("Item", "(Index As Long) As String"),
+        ] },
     }
 }
 
@@ -1442,8 +2060,16 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "application" => Kind::Application,
         "worksheetfunction" => Kind::WorksheetFunction,
         "workbook" => Kind::Workbook,
+        "workbooks" => Kind::Workbooks,
+        "addins" => Kind::AddIns,
+        "addin" => Kind::AddIn,
+        "sheets" => Kind::Sheets,
+        "window" => Kind::Window,
+        "windows" => Kind::Windows,
         "worksheets" => Kind::Worksheets,
         "worksheet" => Kind::Worksheet,
+        "pagesetup" => Kind::PageSetup,
+        "graphic" => Kind::Graphic,
         "protection" => Kind::WorksheetProtection,
         "alloweditranges" => Kind::AllowEditRanges,
         "alloweditrange" => Kind::AllowEditRange,
@@ -1457,6 +2083,11 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "legend" => Kind::Legend,
         "seriescollection" => Kind::SeriesCollection,
         "series" => Kind::Series,
+        "datalabels" => Kind::DataLabels,
+        "datalabel" => Kind::DataLabel,
+        "points" => Kind::Points,
+        "point" => Kind::Point,
+        "chartformat" => Kind::ChartFormat,
         "axes" => Kind::Axes,
         "axis" => Kind::Axis,
         "axistitle" => Kind::AxisTitle,
@@ -1467,6 +2098,24 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "names" => Kind::Names,
         "name" => Kind::Name,
         "range" => Kind::Range,
+        "displayformat" => Kind::DisplayFormat,
+        "formatconditions" => Kind::FormatConditions,
+        "databar" => Kind::Databar,
+        "conditionvalue" => Kind::ConditionValue,
+        "colorscale" => Kind::ColorScale,
+        "colorscalecriteria" => Kind::ColorScaleCriteria,
+        "colorscalecriterion" => Kind::ColorScaleCriterion,
+        "iconsetcondition" => Kind::IconSetCondition,
+        "iconsets" => Kind::IconSets,
+        "iconset" => Kind::IconSet,
+        "iconcriteria" => Kind::IconCriteria,
+        "iconcriterion" => Kind::IconCriterion,
+        "icon" => Kind::Icon,
+        "formatcolor" => Kind::FormatColor,
+        "formatcondition" => Kind::FormatCondition,
+        "top10" => Kind::Top10,
+        "aboveaverage" => Kind::AboveAverage,
+        "uniquevalues" => Kind::UniqueValues,
         "areas" => Kind::Areas,
         "font" => Kind::Font,
         "interior" => Kind::Interior,
@@ -1482,6 +2131,20 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "documentproperties" => Kind::DocumentProperties,
         "documentproperty" => Kind::DocumentProperty,
         "hyperlink" => Kind::Hyperlink,
+        "shapes" => Kind::Shapes,
+        "shape" => Kind::Shape,
+        "shaperange" => Kind::ShapeRange,
+        "textframe" => Kind::TextFrame,
+        "characters" => Kind::Characters,
+        "fillformat" => Kind::FillFormat,
+        "lineformat" => Kind::LineFormat,
+        "colorformat" => Kind::ColorFormat,
+        "pivotcaches" => Kind::PivotCaches,
+        "pivotcache" => Kind::PivotCache,
+        "pivottables" => Kind::PivotTables,
+        "pivottable" => Kind::PivotTable,
+        "pivotfields" => Kind::PivotFields,
+        "pivotfield" => Kind::PivotField,
         "listobjects" => Kind::ListObjects,
         "listobject" => Kind::ListObject,
         "listcolumns" => Kind::ListColumns,
@@ -1507,9 +2170,13 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "scrollbar" => Kind::ScrollBar,
         "returninteger" => Kind::ReturnInteger,
         "commandbutton" => Kind::CommandButton,
-        "label" => Kind::Control,
+        "label" => Kind::Label,
         "collection" => Kind::Collection,
         "dictionary" => Kind::Dictionary,
+        "regexp" => Kind::RegExp,
+        "matchcollection" => Kind::RegExpMatches,
+        "match" => Kind::RegExpMatch,
+        "submatches" => Kind::RegExpSubMatches,
         _ => return None,
     })
 }
@@ -1518,6 +2185,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
 struct ModuleContext {
     me: Option<Kind>,
     current_class: Option<String>,
+    current_form: Option<String>,
     controls: BTreeMap<String, (String, Kind)>,
     form_control_keys: BTreeSet<String>,
     sql_tables: super::embedded_sql::TableSchema,
@@ -1529,6 +2197,8 @@ struct ModuleContext {
 pub(crate) struct EditorCompletions {
     context: RefCell<ModuleContext>,
     reference_bindings: RefCell<super::references::ReferenceBindings>,
+    workbook_sql_schema: RefCell<super::embedded_sql::TableSchema>,
+    external_sql_schema: RefCell<super::embedded_sql::TableSchema>,
 }
 
 #[derive(Clone)]
@@ -1536,9 +2206,11 @@ struct ProjectDefinitions {
     module: usize,
     name: String,
     spelling: String,
-    class: bool,
+    kind: ModuleKind,
     source: ropey::Rope,
     public: BTreeMap<String, Symbol>,
+    controls: BTreeMap<String, (String, Kind)>,
+    records: BTreeMap<String, RecordDeclaration>,
 }
 
 impl EditorCompletions {
@@ -1546,6 +2218,14 @@ impl EditorCompletions {
         self.reference_bindings.borrow().clone()
     }
 
+    pub(super) fn set_reference_types(&self, mut types: Vec<CatalogType>) {
+        types.sort_by_key(|catalog| catalog.priority);
+        let mut context = self.context.borrow_mut();
+        context.references = types.into();
+        *self.reference_bindings.borrow_mut() = reference_binding_snapshot(&context);
+    }
+
+    #[cfg(any(windows, test))]
     pub(super) fn add_reference_type(&self, catalog: CatalogType) {
         let mut context = self.context.borrow_mut();
         let mut types = context.references.to_vec();
@@ -1563,18 +2243,23 @@ impl EditorCompletions {
     }
 
     pub(crate) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
-        let tables = presentation
-            .slides
-            .iter()
-            .filter_map(ibis_doc_model::sheet_calc::sheet_of_slide)
-            .flat_map(|sheet| &sheet.tables)
-            .map(|table| {
-                (
-                    table.name.to_lowercase(),
-                    (table.name.clone(), table.columns.clone()),
-                )
-            })
-            .collect();
+        let tables = super::embedded_sql::workbook_table_schema(presentation);
+        *self.workbook_sql_schema.borrow_mut() = tables;
+        self.refresh_sql_schema();
+    }
+
+    pub(super) fn set_external_sql_schema(&self, tables: super::embedded_sql::TableSchema) {
+        *self.external_sql_schema.borrow_mut() = tables;
+        self.refresh_sql_schema();
+    }
+
+    pub(super) fn has_external_sql_schema(&self) -> bool {
+        !self.external_sql_schema.borrow().is_empty()
+    }
+
+    fn refresh_sql_schema(&self) {
+        let mut tables = self.external_sql_schema.borrow().clone();
+        tables.extend(self.workbook_sql_schema.borrow().iter().map(|(name, table)| (name.clone(), table.clone())));
         self.context.borrow_mut().sql_tables = tables;
     }
 
@@ -1583,7 +2268,7 @@ impl EditorCompletions {
             .iter()
             .enumerate()
             .filter(|(index, module)| {
-                *index != current && matches!(module.kind, ModuleKind::Standard | ModuleKind::Class)
+                *index != current && matches!(module.kind, ModuleKind::Standard | ModuleKind::Class | ModuleKind::Form)
             })
             .map(|(module, definition)| {
                 let source = super::module_source(definition);
@@ -1598,9 +2283,11 @@ impl EditorCompletions {
                     module,
                     name: definition.name.to_lowercase(),
                     spelling: definition.name.clone(),
-                    class: definition.kind == ModuleKind::Class,
+                    kind: definition.kind,
                     source: ropey::Rope::from_str(source),
                     public,
+                    controls: form_controls(definition).map(|(_, name, kind)| (name.to_lowercase(), (name, kind))).collect(),
+                    records: declarations.records,
                 }
             })
             .collect();
@@ -1615,19 +2302,35 @@ impl EditorCompletions {
                 _ => None,
             },
             current_class: (module.kind == ModuleKind::Class).then(|| module.name.clone()),
+            current_form: (module.kind == ModuleKind::Form).then(|| module.name.clone()),
             ..Default::default()
         };
-        if let Some(Ok(design)) = &module.design
-            && let Ok(form) = design.instantiate(
-                &module.name,
-                module.form_objects.as_deref().unwrap_or_default(),
-            )
-        {
-            for control in form.controls {
+        for (top_level, name, kind) in form_controls(module) {
+            let key = name.to_lowercase();
+            if top_level {
+                context.form_control_keys.insert(key.clone());
+            }
+            context.controls.insert(key, (name, kind));
+        }
+        let mut old = self.context.borrow_mut();
+        context.sql_tables = std::mem::take(&mut old.sql_tables);
+        context.project = std::mem::take(&mut old.project);
+        context.references = std::mem::take(&mut old.references);
+        *old = context;
+    }
+}
+
+fn form_controls(module: &Module) -> impl Iterator<Item = (bool, String, Kind)> {
+    module.design.as_ref().and_then(|design| design.as_ref().ok())
+        .and_then(|design| design.instantiate(&module.name, module.form_objects.as_deref().unwrap_or_default()).ok())
+        .into_iter().flat_map(|form| form.controls)
+        .filter(|control| control.kind != ControlKind::Page)
+        .map(|control| {
                 let kind = match control.kind {
                     ControlKind::Frame => Kind::Frame,
                     ControlKind::Image => Kind::Image,
                     ControlKind::Button(_) => Kind::CommandButton,
+                    ControlKind::Label => Kind::Label,
                     ControlKind::TextBox | ControlKind::RefEdit => Kind::TextBox,
                     ControlKind::ListBox => Kind::ListBox,
                     ControlKind::ComboBox { .. } => Kind::ComboBox,
@@ -1641,21 +2344,20 @@ impl EditorCompletions {
                         Kind::ScrollBar
                     }
                     ControlKind::Numeric(_) => Kind::SpinButton,
-                    _ => Kind::Control,
                 };
-                let key = control.name.to_lowercase();
-                if control.parent.is_none() {
-                    context.form_control_keys.insert(key.clone());
-                }
-                context.controls.insert(key, (control.name, kind));
-            }
-        }
-        let mut old = self.context.borrow_mut();
-        context.sql_tables = std::mem::take(&mut old.sql_tables);
-        context.project = std::mem::take(&mut old.project);
-        context.references = std::mem::take(&mut old.references);
-        *old = context;
+            (control.parent.is_none(), control.name, kind)
+        })
+}
+
+fn project_form_controls<'a>(
+    context: &'a ModuleContext, name: &str,
+) -> Option<&'a BTreeMap<String, (String, Kind)>> {
+    if context.current_form.as_deref().is_some_and(|form| form.eq_ignore_ascii_case(name)) {
+        return Some(&context.controls);
     }
+    context.project.iter()
+        .find(|module| module.kind == ModuleKind::Form && module.name == name)
+        .map(|module| &module.controls)
 }
 
 fn word<'a>(token: &Token<'a>) -> Option<&'a str> {
@@ -1674,6 +2376,7 @@ enum ReceiverType {
     Array(Box<ReceiverType>),
     Host(Kind),
     Class(String),
+    Record(String),
     Registered(CatalogReturn),
     Me,
 }
@@ -1684,6 +2387,7 @@ struct Symbol {
     kind: Option<ReceiverType>,
     range: Range<usize>,
     public: bool,
+    external: bool,
 }
 
 impl Symbol {
@@ -1697,6 +2401,7 @@ impl Symbol {
             kind,
             range: line_start + token.range.start..line_start + token.range.end,
             public: false,
+            external: false,
         })
     }
 }
@@ -1706,8 +2411,15 @@ struct Symbols {
     globals: BTreeMap<String, Symbol>,
     procedures: BTreeMap<String, Symbol>,
     locals: BTreeMap<String, Symbol>,
+    records: BTreeMap<String, RecordDeclaration>,
     active_sub: Option<String>,
     procedure_body: Option<Range<usize>>,
+}
+
+#[derive(Clone)]
+struct RecordDeclaration {
+    symbol: Symbol,
+    fields: BTreeMap<String, Symbol>,
 }
 
 impl Symbols {
@@ -1720,6 +2432,7 @@ pub(crate) fn procedure_outline(source: &str) -> Vec<(String, usize)> {
     let mut procedures: Vec<_> = symbols(source, source.len())
         .procedures
         .into_values()
+        .filter(|procedure| !procedure.external)
         .map(|procedure| (procedure.name, procedure.range.start))
         .collect();
     procedures.sort_unstable_by_key(|entry| entry.1);
@@ -1795,6 +2508,7 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
     let mut offset = 0;
     let mut procedure: Option<(usize, Option<String>)> = None;
     let mut locals = BTreeMap::new();
+    let mut record: Option<RecordDeclaration> = None;
     let mut lines = super::physical_lines(source);
     while let Some(mut line) = lines.next() {
         let start = offset;
@@ -1835,6 +2549,35 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
             let public_field = tokens[..head]
                 .iter()
                 .any(|token| is_word(token, "Public") || is_word(token, "Global"));
+            if let Some(current) = &mut record {
+                if is_word(first, "End") && tokens.get(1).is_some_and(|token| is_word(token, "Type")) {
+                    let current = record.take().expect("open Type declaration");
+                    result.records.insert(current.symbol.name.to_lowercase(), current);
+                } else if let Some(index) = tokens.iter().enumerate().skip(1).find_map(|(index, token)| is_word(token, "As").then_some(index))
+                    && let Some((name, array)) = declaration_name(&tokens[..index])
+                {
+                    let kind = kind_after_as(tokens, index).map(|kind| if array { ReceiverType::Array(Box::new(kind)) } else { kind });
+                    if let Some(field) = Symbol::from_token(name, start, kind) {
+                        current.fields.insert(field.name.to_lowercase(), field);
+                    }
+                }
+                continue;
+            }
+            if procedure.is_none() && declaration.is_some_and(|token| is_word(token, "Type")) {
+                if let Some(mut symbol) = tokens.get(head + 1).and_then(|token| Symbol::from_token(token, start, None)) {
+                    symbol.public = !private;
+                    record = Some(RecordDeclaration { symbol, fields: BTreeMap::new() });
+                }
+                continue;
+            }
+            let external = procedure.is_none() && declaration.is_some_and(|token| is_word(token, "Declare"));
+            if external {
+                head += 1;
+                if tokens.get(head).is_some_and(|token| is_word(token, "PtrSafe")) {
+                    head += 1;
+                }
+            }
+            let declaration = tokens.get(head);
             let is_procedure = declaration.is_some_and(|token| {
                 ["Sub", "Function", "Property"]
                     .iter()
@@ -1860,12 +2603,16 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                     .and_then(|token| Symbol::from_token(token, start, kind))
                 {
                     symbol.public = !private;
+                    symbol.external = external;
                     let sub = declaration
                         .filter(|token| is_word(token, "Sub"))
                         .map(|_| symbol.name.clone());
                     let key = symbol.name.to_lowercase();
                     if getter || !result.procedures.contains_key(&key) {
                         result.procedures.insert(key, symbol);
+                    }
+                    if external {
+                        continue;
                     }
                     procedure = Some((start + first.range.start, sub));
                     locals.clear();
@@ -2158,7 +2905,7 @@ fn project_module<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a Proj
     context
         .project
         .iter()
-        .find(|module| !module.class && module.name.eq_ignore_ascii_case(name))
+        .find(|module| module.kind == ModuleKind::Standard && module.name.eq_ignore_ascii_case(name))
 }
 
 fn class_members<'a>(
@@ -2169,11 +2916,12 @@ fn class_members<'a>(
     let current = context
         .current_class
         .as_ref()
-        .is_some_and(|class| class.eq_ignore_ascii_case(name));
+        .is_some_and(|class| class.eq_ignore_ascii_case(name))
+        || context.current_form.as_deref().is_some_and(|form| form.eq_ignore_ascii_case(name));
     let other = context
         .project
         .iter()
-        .find(|module| module.class && module.name == name);
+        .find(|module| matches!(module.kind, ModuleKind::Class | ModuleKind::Form) && module.name == name);
     symbols
         .globals
         .values()
@@ -2190,7 +2938,23 @@ fn project_class(context: &ModuleContext, name: &str) -> bool {
         || context
             .project
             .iter()
-            .any(|module| module.class && module.name == name)
+            .any(|module| module.kind == ModuleKind::Class && module.name == name)
+        || project_form_controls(context, name).is_some()
+}
+
+fn record_declaration<'a>(name: &str, context: &'a ModuleContext, symbols: &'a Symbols) -> Option<(&'a RecordDeclaration, Option<&'a ProjectDefinitions>)> {
+    let (qualifier, name) = name.split_once('.').map_or((None, name), |(module, name)| (Some(module), name));
+    if qualifier.is_none() && let Some(local) = symbols.records.get(name) {
+        return Some((local, None));
+    }
+    let mut matches = context.project.iter()
+        .filter(|module| module.kind == ModuleKind::Standard && qualifier.is_none_or(|name| module.name == name))
+        .filter_map(|module| {
+            let record = module.records.get(name).filter(|record| record.symbol.public)?;
+            Some((record, Some(module)))
+        });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 fn reference_type<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a CatalogType> {
@@ -2265,10 +3029,13 @@ fn registered_return<'a>(
         .min_by_key(|catalog| catalog.priority)
 }
 
-fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext) -> ReceiverType {
+fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Symbols) -> ReceiverType {
     let ReceiverType::Class(name) = &kind else {
         return kind;
     };
+    if record_declaration(name, context, symbols).is_some() {
+        return ReceiverType::Record(name.clone());
+    }
     if project_class(context, name) {
         return kind;
     }
@@ -2286,7 +3053,9 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext) -> ReceiverTy
         Some(("excel" | "msforms", _))
         | Some(("stdole", "stdpicture" | "ipicturedisp" | "picture"))
         | Some(("vba", "collection"))
+        | Some(("office", "fillformat" | "lineformat" | "colorformat"))
         | Some(("scripting", "dictionary"))
+        | Some(("vbscript_regexp_55" | "vbscript", "regexp" | "matchcollection" | "match" | "submatches"))
         | None => declared_kind(name).map_or(kind, ReceiverType::Host),
         Some(_) => kind,
     }
@@ -2314,7 +3083,7 @@ fn receiver_type(
         let mut declarations = context
             .project
             .iter()
-            .filter(|module| !module.class)
+            .filter(|module| module.kind == ModuleKind::Standard)
             .filter_map(|module| module.public.get(&root));
         let declaration = declarations.next();
         if declarations.next().is_some() {
@@ -2322,6 +3091,8 @@ fn receiver_type(
         }
         if let Some(declaration) = declaration {
             declaration.kind.clone()?
+        } else if !indexed && project_form_controls(context, &root).is_some() {
+            ReceiverType::Class(root)
         } else {
             if root == "me" && context.current_class.is_some() {
                 return member_path(rest, ReceiverType::Me, context, symbols);
@@ -2331,9 +3102,13 @@ fn receiver_type(
                 "application" => Kind::Application,
                 "worksheetfunction" => Kind::WorksheetFunction,
                 "activeworkbook" | "thisworkbook" => Kind::Workbook,
+                "activewindow" => Kind::Window,
+                "windows" => Kind::Windows,
+                "addins" => Kind::AddIns,
                 "err" => Kind::Err,
                 "activesheet" => Kind::Worksheet,
                 "worksheets" => Kind::Worksheets,
+                "sheets" => Kind::Sheets,
                 "names" => Kind::Names,
                 "range" | "cells" | "rows" | "columns" | "activecell" | "selection" => Kind::Range,
                 "activecontrol" if context.me == Some(Kind::Form) => Kind::Control,
@@ -2341,13 +3116,13 @@ fn receiver_type(
             })
         }
     };
-    kind = resolve_subscript(kind, indexed, context);
+    kind = resolve_subscript(kind, indexed, context, symbols);
     member_path(rest, kind, context, symbols)
 }
 
-fn resolve_subscript(kind: ReceiverType, indexed: bool, context: &ModuleContext) -> ReceiverType {
-    match bind_receiver_type(kind, context) {
-        ReceiverType::Array(element) if indexed => bind_receiver_type(*element, context),
+fn resolve_subscript(kind: ReceiverType, indexed: bool, context: &ModuleContext, symbols: &Symbols) -> ReceiverType {
+    match bind_receiver_type(kind, context, symbols) {
+        ReceiverType::Array(element) if indexed => bind_receiver_type(*element, context, symbols),
         ReceiverType::Host(host) if indexed => ReceiverType::Host(indexed_kind(host)),
         other => other,
     }
@@ -2368,10 +3143,22 @@ fn member_path(
                 .or_else(|| symbols.procedures.get(&name.to_lowercase()))?
                 .kind
                 .clone()?,
-            ReceiverType::Class(class) => class_members(&class, context, symbols)
-                .find(|member| member.name.eq_ignore_ascii_case(name))?
-                .kind
-                .clone()?,
+            ReceiverType::Class(class) => {
+                if let Some(symbol) = class_members(&class, context, symbols)
+                    .find(|member| member.name.eq_ignore_ascii_case(name))
+                {
+                    symbol.kind.clone()?
+                } else {
+                    let controls = project_form_controls(context, &class)?;
+                    if let Some((_, kind)) = controls.get(&name.to_lowercase()) {
+                        ReceiverType::Host(*kind)
+                    } else {
+                        ReceiverType::Host(members(Kind::Form).iter()
+                            .find(|member| member.name.eq_ignore_ascii_case(name))?.result?)
+                    }
+                }
+            }
+            ReceiverType::Record(record) => record_declaration(&record, context, symbols)?.0.fields.get(&name.to_lowercase())?.kind.clone()?,
             ReceiverType::Registered(result) => {
                 let result = registered_return(context, &result)?
                     .members
@@ -2394,7 +3181,7 @@ fn member_path(
                 ReceiverType::Host(next)
             }
         };
-        kind = resolve_subscript(member, *called, context);
+        kind = resolve_subscript(member, *called, context, symbols);
     }
     Some(kind)
 }
@@ -2406,6 +3193,10 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::CommentsThreaded => Kind::CommentThreaded,
         Kind::Hyperlinks => Kind::Hyperlink,
         Kind::DocumentProperties => Kind::DocumentProperty,
+        Kind::Shapes | Kind::ShapeRange => Kind::Shape,
+        Kind::PivotCaches => Kind::PivotCache,
+        Kind::PivotTables => Kind::PivotTable,
+        Kind::PivotFields => Kind::PivotField,
         Kind::ListObjects => Kind::ListObject,
         Kind::ListColumns => Kind::ListColumn,
         Kind::ListRows => Kind::ListRow,
@@ -2413,8 +3204,20 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::ChartObjects => Kind::ChartObject,
         Kind::Filters => Kind::Filter,
         Kind::SeriesCollection => Kind::Series,
+        Kind::Points => Kind::Point,
+        Kind::DataLabels => Kind::DataLabel,
+        Kind::RegExpMatches => Kind::RegExpMatch,
         Kind::Axes => Kind::Axis,
         Kind::Areas => Kind::Range,
+        Kind::Workbooks => Kind::Workbook,
+        Kind::AddIns => Kind::AddIn,
+        Kind::Windows => Kind::Window,
+        Kind::Sheets => Kind::Worksheet,
+        Kind::FormatConditions => Kind::FormatCondition,
+        Kind::ColorScaleCriteria => Kind::ColorScaleCriterion,
+        Kind::IconSets => Kind::IconSet,
+        Kind::IconSet => Kind::Icon,
+        Kind::IconCriteria => Kind::IconCriterion,
         Kind::Borders => Kind::Border,
         Kind::Controls => Kind::Control,
         _ => kind,
@@ -2669,6 +3472,9 @@ fn candidates(
             for member in module.public.values() {
                 insert(&member.name, "VBA", CompletionItemKind::REFERENCE);
             }
+            for record in module.records.values().filter(|record| record.symbol.public) {
+                insert(&record.symbol.name, "Type", CompletionItemKind::STRUCT);
+            }
         } else if let Some(enums) = enum_scope(&receiver, &symbols, context) {
             for catalog in enums {
                 for member in catalog
@@ -2687,6 +3493,19 @@ fn candidates(
                     for member in class_members(&class, context, &symbols) {
                         insert(&member.name, "VBA", CompletionItemKind::PROPERTY);
                     }
+                    if let Some(controls) = project_form_controls(context, &class) {
+                        for (name, _) in controls.values() {
+                            insert(name, "MSForms", CompletionItemKind::FIELD);
+                        }
+                        for entry in members(Kind::Form) {
+                            insert(entry.name, entry.detail, CompletionItemKind::PROPERTY);
+                        }
+                    }
+                }
+                ReceiverType::Record(name) => {
+                    for field in record_declaration(&name, context, &symbols)?.0.fields.values() {
+                        insert(&field.name, "VBA", CompletionItemKind::FIELD);
+                    }
                 }
                 ReceiverType::Registered(result) => {
                     for member in &registered_return(context, &result)?.members {
@@ -2702,6 +3521,20 @@ fn candidates(
                     for entry in members(kind) {
                         insert(entry.name, entry.detail, CompletionItemKind::PROPERTY);
                     }
+                    if kind == Kind::WorksheetFunction {
+                        for &(name, formula, result) in crate::vba_host::worksheet_function_catalog::METHODS {
+                            let Some(info) = ibis_calc::functions::table::function_info(formula) else { continue; };
+                            let shown = usize::from(info.max_args.min(7));
+                            let mut arguments = (1..=shown).map(|index| {
+                                if index <= usize::from(info.min_args) { format!("Arg{index}") }
+                                else { format!("[Arg{index}]") }
+                            }).collect::<Vec<_>>();
+                            if usize::from(info.max_args) > shown {
+                                arguments.push("…".into());
+                            }
+                            insert(name, &format!("({}) As {}", arguments.join(", "), result.label()), CompletionItemKind::METHOD);
+                        }
+                    }
                     match kind {
                         Kind::ListBox => insert(
                             "Selected",
@@ -2715,6 +3548,11 @@ fn candidates(
                         insert("Locked", "Boolean", CompletionItemKind::PROPERTY);
                         insert("MaxLength", "Long", CompletionItemKind::PROPERTY);
                         insert("TextLength", "Long", CompletionItemKind::PROPERTY);
+                    }
+                    if kind == Kind::TextBox {
+                        for name in ["MultiLine", "WordWrap", "EnterKeyBehavior", "TabKeyBehavior"] {
+                            insert(name, "Boolean", CompletionItemKind::PROPERTY);
+                        }
                     }
                     if kind == Kind::ComboBox {
                         insert("MatchFound", "Boolean", CompletionItemKind::PROPERTY);
@@ -2777,10 +3615,10 @@ fn candidates(
                 .any(|keyword| word.eq_ignore_ascii_case(keyword))
         }) {
             let constructing = previous_word.is_some_and(|word| word.eq_ignore_ascii_case("New"));
-            for class in context.project.iter().filter(|module| module.class) {
+            for class in context.project.iter().filter(|module| matches!(module.kind, ModuleKind::Class | ModuleKind::Form)) {
                 insert(&class.spelling, "VBA", CompletionItemKind::CLASS);
             }
-            if let Some(name) = context.current_class.as_ref() {
+            if let Some(name) = context.current_class.as_ref().or(context.current_form.as_ref()) {
                 insert(name, "VBA", CompletionItemKind::CLASS);
             }
             for catalog in context.references.iter() {
@@ -2801,6 +3639,16 @@ fn candidates(
                 }
             }
             if previous_word.is_some_and(|word| word.eq_ignore_ascii_case("As")) {
+                for record in symbols.records.values() {
+                    insert(&record.symbol.name, "Type", CompletionItemKind::STRUCT);
+                }
+                for module in context.project.iter().filter(|module| module.kind == ModuleKind::Standard) {
+                    for (name, record) in &module.records {
+                        if record.symbol.public && record_declaration(name, context, &symbols).is_some_and(|(_, owner)| owner.is_some_and(|owner| owner.module == module.module)) {
+                            insert(&record.symbol.name, "Type", CompletionItemKind::STRUCT);
+                        }
+                    }
+                }
                 for kind in [
                     "Boolean",
                     "Byte",
@@ -2839,7 +3687,7 @@ fn candidates(
             insert("ActiveControl", "Control", CompletionItemKind::PROPERTY);
         }
         let mut public = BTreeMap::new();
-        for module in context.project.iter().filter(|module| !module.class) {
+        for module in context.project.iter().filter(|module| module.kind == ModuleKind::Standard) {
             for (key, symbol) in &module.public {
                 if key.starts_with(prefix) {
                     public
@@ -3008,6 +3856,8 @@ fn candidates(
             "ChrW",
             "Space",
             "CreateObject",
+            "GetObject",
+            "FileCopy",
         ] {
             insert(name, "VBA", CompletionItemKind::KEYWORD);
         }
@@ -3211,6 +4061,8 @@ impl CompletionProvider for EditorCompletions {
 struct DefinitionUse<'a> {
     name: String,
     receiver: Option<Receiver<'a>>,
+    type_name: bool,
+    module_qualifier: bool,
     origin: Range<usize>,
 }
 
@@ -3233,10 +4085,20 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
     } else {
         None
     };
+    let previous = index.checked_sub(1).and_then(|index| tokens.get(index)).and_then(word);
+    let type_name = previous.is_some_and(|previous| {
+        ["as", "new", "implements"].iter().any(|keyword| previous.eq_ignore_ascii_case(keyword))
+            || previous.eq_ignore_ascii_case("is")
+                && tokens[..index].iter().filter_map(word).any(|name| name.eq_ignore_ascii_case("typeof"))
+    });
+    let module_qualifier = receiver.is_none()
+        && tokens.get(index + 1).is_some_and(|next| next.kind == TokenKind::Punctuation('.'));
     let token = &tokens[index];
     Some(DefinitionUse {
         name: word(token)?.to_lowercase(),
         receiver,
+        type_name,
+        module_qualifier,
         origin: line_start + token.range.start..line_start + token.range.end,
     })
 }
@@ -3267,13 +4129,35 @@ fn definition_link(
             to_lsp(&module.source, &symbol.range),
         )
     };
-    let (uri, target) = if let Some(receiver) = lookup.receiver {
+    let module_link = |module: &ProjectDefinitions| {
+        let line = module.source.to_string().lines().position(|line| {
+            let line = line.trim_start();
+            !line.trim().is_empty() && !line.to_ascii_lowercase().starts_with("attribute ")
+        }).unwrap_or(0) as u32;
+        let position = lsp_types::Position::new(line, 0);
+        (format!("vba://project-module/{}", module.module), lsp_types::Range::new(position, position))
+    };
+    let (uri, target) = if lookup.type_name && lookup.receiver.is_none() {
+        if let Some((record, owner)) = record_declaration(&lookup.name, context, &symbols) {
+            owner.map_or_else(|| current(&record.symbol), |module| external(module, &record.symbol))
+        } else {
+            let module = context.project.iter().find(|module| {
+                matches!(module.kind, ModuleKind::Class | ModuleKind::Form) && module.name == lookup.name
+            })?;
+            module_link(module)
+        }
+    } else if let Some(receiver) = lookup.receiver {
         if let Some(name) = receiver.explicit_name()
             && !symbols.procedures.contains_key(&name.to_lowercase())
             && symbols.declaration(&name.to_lowercase()).is_none()
             && let Some(module) = project_module(context, name)
         {
-            external(module, module.public.get(&lookup.name)?)
+            let symbol = if lookup.type_name {
+                &module.records.get(&lookup.name).filter(|record| record.symbol.public)?.symbol
+            } else {
+                module.public.get(&lookup.name)?
+            };
+            external(module, symbol)
         } else {
             match receiver.resolve(&text[..lookup.origin.start], &symbols, context)? {
                 ReceiverType::Me => current(
@@ -3286,6 +4170,7 @@ fn definition_link(
                     if context
                         .current_class
                         .as_ref()
+                        .or(context.current_form.as_ref())
                         .is_some_and(|name| name.eq_ignore_ascii_case(&class))
                     {
                         let member = class_members(&class, context, &symbols)
@@ -3295,9 +4180,14 @@ fn definition_link(
                         let module = context
                             .project
                             .iter()
-                            .find(|module| module.class && module.name == class)?;
+                            .find(|module| matches!(module.kind, ModuleKind::Class | ModuleKind::Form) && module.name == class)?;
                         external(module, module.public.get(&lookup.name)?)
                     }
+                }
+                ReceiverType::Record(name) => {
+                    let (record, owner) = record_declaration(&name, context, &symbols)?;
+                    let field = record.fields.get(&lookup.name)?;
+                    owner.map_or_else(|| current(field), |module| external(module, field))
                 }
                 ReceiverType::Host(_) | ReceiverType::Registered(_) | ReceiverType::Array(_) => {
                     return None;
@@ -3309,11 +4199,13 @@ fn definition_link(
         .or_else(|| symbols.procedures.get(&lookup.name))
     {
         current(local)
+    } else if lookup.module_qualifier {
+        module_link(project_module(context, &lookup.name)?)
     } else {
         let mut matches = context
             .project
             .iter()
-            .filter(|module| !module.class)
+            .filter(|module| module.kind == ModuleKind::Standard)
             .filter_map(|module| {
                 module
                     .public
@@ -3357,6 +4249,45 @@ mod tests {
     use super::{CompletionTextEdit, ModuleContext, RopeExt as _, candidates, items_at};
 
     #[test]
+    fn record_completion_and_definition_resolve_nested_array_fields() {
+        let declarations = "Private Type Item\n    Amount As Long\nEnd Type\nPrivate Type Report\n    Items(1 To 2) As Item\nEnd Type\nSub Test()\n    Dim sales As Report\n";
+        let text = format!("{declarations}    Debug.Print sales.Items(1).Am");
+        let context = ModuleContext::default();
+        let rope = ropey::Rope::from_str(&text);
+        let items = items_at(&rope, text.len(), &context).unwrap().1;
+        assert_eq!(items.into_iter().map(|item| item.label).collect::<Vec<_>>(), ["Amount"]);
+        let text = format!("{declarations}    Debug.Print sales.Items(1).Amount\nEnd Sub");
+        let rope = ropey::Rope::from_str(&text);
+        let offset = text.rfind("Amount").unwrap();
+        let link = super::definition_link(&rope, offset + 1, &context).unwrap();
+        assert_eq!(link.target_uri.as_str(), "vba://current-module");
+        assert_eq!(link.target_range.start.line, 1);
+    }
+
+    #[test]
+    fn vba_sql_completion_uses_the_imported_schema_across_module_switches() {
+        let editor = super::EditorCompletions::default();
+        let sql = "CREATE TABLE [sales].[Orders] ([price] decimal(9,2));\nGO\nCREATE TABLE [audit].[Orders] ([actor] text)";
+        let catalog = super::super::embedded_sql::imported_table_schema(sql);
+        assert_eq!(catalog.len(), 2);
+        editor.set_external_sql_schema(catalog);
+        editor.set_sql_schema(&ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let inspect = |query: &str, field: &str| {
+            let source = format!("q = \"SELECT o. FROM {query} AS o\"");
+            let caret = source.find("o.").unwrap() + 2;
+            let rope = ropey::Rope::from_str(&source);
+            items_at(&rope, caret, &editor.context.borrow()).is_some_and(|(_, items)| {
+                items.iter().any(|item| item.label.eq_ignore_ascii_case(field))
+            })
+        };
+        assert!(inspect("sales.Orders", "price"));
+        assert!(!inspect("sales.Orders", "actor"));
+        assert!(inspect("audit.Orders", "actor"));
+        editor.set_external_sql_schema(Default::default());
+        assert!(!inspect("sales.Orders", "price"));
+    }
+
+    #[test]
     fn vba_sql_completion_refreshes_the_current_workbook_table_schema() {
         use ibis_doc_model::{CellRange, Command, Document, SheetCommand, sheet::SheetTable};
 
@@ -3372,6 +4303,7 @@ mod tests {
                     sheet,
                     index: 0,
                     table: Some(SheetTable {
+                        object_name: None,
                         name: "Orders".into(),
                         range: CellRange {
                             first_row: 0,
@@ -3542,10 +4474,10 @@ mod tests {
 
     #[test]
     fn completes_excel_array_functions_with_typed_receivers() {
-        assert_eq!(labels("v = Application.X"), ["XLookup", "XMatch"]);
+        assert_eq!(labels("v = Application.X"), ["Xirr", "XLookup", "XMatch", "Xnpv"]);
         assert_eq!(
             labels("v = Application.WorksheetFunction.Tr"),
-            ["Transpose", "Trim"]
+            ["Transpose", "Trend", "Trim"]
         );
         assert_eq!(
             labels("Sub Demo()\nDim wf As Excel.WorksheetFunction\nv = wf.XM"),
@@ -3790,7 +4722,7 @@ mod tests {
             labels("Debug.Print Application.WorksheetFunction.Numb"),
             ["NumberValue"]
         );
-        assert_eq!(labels("Debug.Print Application.Conve"), ["Convert"]);
+        assert_eq!(labels("Debug.Print Application.Conve"), ["Convert", "ConvertFormula"]);
         assert_eq!(labels("Debug.Print ThisWorkbook.Date"), ["Date1904"]);
     }
 
@@ -3847,6 +4779,30 @@ mod tests {
             labels("Sub Demo()\nDim entries As Excel.SeriesCollection\nentries.Item(2).Plot"),
             ["PlotOrder"]
         );
+    }
+
+    #[test]
+    fn completes_project_form_controls_and_form_members_from_standard_modules() {
+        use super::super::{inspect_project, writer, form::{FormDesign, NewControl}};
+        let bytes = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form).unwrap();
+        let mut modules = inspect_project(bytes).unwrap();
+        let form = modules.iter_mut().find(|module| module.kind == super::ModuleKind::Form).unwrap();
+        let designer = form.design.take().unwrap().unwrap();
+        let (bytes, controls) = designer.append_control(&[], NewControl::TextBox).unwrap();
+        form.design = Some(FormDesign::read(bytes));
+        form.form_objects = Some(controls);
+        form.draft = Some("Public Property Get DataCell() As Excel.Range\nEnd Property".into());
+        let current = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let provider = super::EditorCompletions::default();
+        provider.set_module(&modules[current], false);
+        provider.set_project(&modules, current);
+        let suggest = |source: &str| super::candidates(source, source.len(), &provider.context.borrow())
+            .map_or_else(Vec::new, |(_, items)| items.into_iter().map(|(label, _, _)| label).collect::<Vec<_>>());
+        assert_eq!(suggest("Sub Main()\nDim f As New UserFo"), ["UserForm1"]);
+        assert_eq!(suggest("Sub Main()\nUserForm1.TextBox1.Tex"), ["Text", "TextLength"]);
+        assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.DataCell.Val"), ["Validation", "Value", "Value2"]);
+        assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.Con"), ["Controls"]);
     }
 
     #[test]
@@ -4500,6 +5456,8 @@ End Function
                 "Public Sub DocumentOnly()\nEnd Sub",
                 None,
             ),
+            make_module("Report", ModuleKind::Class, "Attribute VB_Name = \"Report\"\nOption Explicit", None),
+            make_module("EntryForm", ModuleKind::Form, "Option Explicit", None),
         ];
         let provider = EditorCompletions::default();
         provider.set_project(&modules, 0);
@@ -4509,6 +5467,16 @@ End Function
             let offset = source.rfind(token).unwrap() + 1;
             definition_link(&ropey::Rope::from_str(&source), offset, &context)
         };
+        let class = link_at("Dim item As New Report", "Report").unwrap();
+        assert_eq!(class.target_uri.as_str(), "vba://project-module/4");
+        assert_eq!(class.target_range.start.line, 1);
+        let form = link_at("Dim dialog As EntryForm", "EntryForm").unwrap();
+        assert_eq!(form.target_uri.as_str(), "vba://project-module/5");
+        let standard = link_at("Call Helpers.Build()", "Helpers").unwrap();
+        assert_eq!(standard.target_uri.as_str(), "vba://project-module/1");
+        let local = link_at("Dim Helpers As Object
+Call Helpers.Build()", "Helpers").unwrap();
+        assert_eq!(local.target_uri.as_str(), "vba://current-module");
         let build = link_at("Call Helpers.Build()", "Build").unwrap();
         assert_eq!(build.target_uri.as_str(), "vba://project-module/1");
         assert_eq!(build.target_range.start.line, 2);

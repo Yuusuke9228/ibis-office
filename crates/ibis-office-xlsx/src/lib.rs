@@ -1224,14 +1224,7 @@ impl FormatEditor for Workbook {
 
     #[cfg(not(target_family = "wasm"))]
     fn document_closing(editor: &mut SlideEditor, active: bool, _cx: &mut Context<SlideEditor>) {
-        let selection = editor.vba_current_selection();
-        let sheet = editor.current_slide;
-        let notify = active && !editor.is_read_only();
-        if let Some(events) = editor.wb_mut().panels.vba_events.take() {
-            if let Err(error) = events.close(&mut editor.document, sheet, selection, notify) {
-                log::warn!("Workbook close event: {error}");
-            }
-        }
+        editor.close_vba_workbook(active);
     }
 
     fn backup_before_write(editor: &SlideEditor, path: &std::path::Path) {

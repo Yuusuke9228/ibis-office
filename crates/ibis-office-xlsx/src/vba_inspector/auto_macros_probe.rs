@@ -525,7 +525,7 @@ End Sub"#;
             let mut cancel = false;
             events.workbook_callback(&mut doc, sheet, "Workbook_BeforeClose", None, Some(&mut cancel)).unwrap();
             assert!(!cancel);
-            events.close(&mut doc, sheet, None, active).unwrap();
+            events.close(&mut doc, sheet, None, active, None).unwrap();
             let actual = &sheet_of_slide(&doc.presentation().slides[0]).unwrap().cell(0, 0).unwrap().text;
             assert_eq!(actual, expected);
             if veto && let Some(path) = std::env::var_os("IBIS_VBA_CLOSE_CANCEL_EXCEL_RESULT") {
@@ -1085,6 +1085,39 @@ End Sub"#, "ProbeFontIndex", None, |sheet| std::array::from_fn::<_, 12, _>(|i| {
             "v:0:56:3355443", "v:9:3:255", "v:0:-4105:0", "v:0:3:255", "v:0:-4105:0",
             "v:0:3:255", "Null",
         ].map(|s| CellValue::Text(s.into())));
+    }
+
+    #[test]
+    fn vba_range_text_compares_font_size_and_column_width() {
+        let source = r#"Sub Probe()
+    Dim w As Variant, font As Variant, size As Variant, r As Long
+    Range("A1").Value2 = 1234.5
+    Range("A2").Value2 = 1234.5
+    Range("A2").NumberFormat = "0.00"
+    For Each font In Array("Arial", "Courier New")
+        Range("A1:A2").Font.Name = font
+        For Each size In Array(10, 18)
+            Range("A1:A2").Font.Size = size
+            For Each w In Array(3, 5, 8, 14)
+                Columns("A").ColumnWidth = w
+                r = r + 1
+                Cells(r, 6).Value2 = Columns("A").Width
+                Cells(r, 4).Value2 = "[" & Range("A1").Text & "]"
+                Cells(r, 5).Value2 = "[" & Range("A2").Text & "]"
+            Next
+        Next
+    Next
+End Sub"#;
+        if std::env::var_os("IBIS_VBA_FONT_SWEEP_PROBE_PATH").is_some()
+            || std::env::var_os("IBIS_VBA_FONT_SWEEP_EXCEL_RESULT").is_some() {
+            let sweep = source.replace("For Each w In Array(3, 5, 8, 14)", "For w = 1 To 12 Step 0.25");
+            compare_native_probe("IBIS_VBA_FONT_SWEEP", &sweep, "Probe", None, |sheet|
+                std::array::from_fn::<_, 360, _>(|i| sheet.cell((i % 180) as u32, (3 + i / 180) as u32).unwrap().value.clone()));
+        }
+        let values = compare_native_probe("IBIS_VBA_FONT_WIDTH", source, "Probe", None, |sheet|
+            std::array::from_fn::<_, 32, _>(|i| sheet.cell((i % 16) as u32, (3 + i / 16) as u32).unwrap().value.clone()));
+        assert_eq!(values[3], CellValue::Text("[1234.5]".into()));
+        assert_eq!(values[19], CellValue::Text("[1234.50]".into()));
     }
 
     #[test]
@@ -3511,8 +3544,6 @@ End Sub"#;
         let expected = [CellValue::Number(8201.0), CellValue::Number(-1.0), CellValue::Number(1.0),
             CellValue::Bool(true), CellValue::Bool(true), CellValue::Bool(true)];
         let read = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_, 6, _>(|r| sheet.cell(r as u32,0).unwrap().value.clone());
-        #[cfg(not(windows))]
-        assert!(matches!(result, Err(crate::vba_host::WorkbookMacroError::Runtime(error)) if error.number == 429));
         #[cfg(windows)]
         {
             result.unwrap();
@@ -3546,15 +3577,10 @@ End Sub"#;
         let mut document = Document::new(blank.presentation);
         let sheet = document.presentation().slides[0].id;
         let result = crate::vba_host::run_workbook_macro(&mut document, sheet, source, "ProbeReferences", &[]);
-        #[cfg(not(windows))]
-        assert!(matches!(result, Err(crate::vba_host::WorkbookMacroError::Runtime(error)) if error.number == 429));
         let expected = [CellValue::Bool(true), CellValue::Bool(true), CellValue::Number(1.0)];
         let read = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_, 3, _>(|row| sheet.cell(row as u32, 0).unwrap().value.clone());
-        #[cfg(windows)]
-        {
-            result.unwrap();
-            assert_eq!(read(sheet_of_slide(&document.presentation().slides[0]).unwrap()), expected);
-        }
+        result.unwrap();
+        assert_eq!(read(sheet_of_slide(&document.presentation().slides[0]).unwrap()), expected);
         if let Some(path) = std::env::var_os("IBIS_VBA_COM_REFERENCE_EXCEL_RESULT") {
             let saved = open(std::fs::read(path).unwrap()).unwrap();
             assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), expected);

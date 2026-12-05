@@ -6,7 +6,7 @@ use ibis_vba::{HostError, Value};
 use super::{
     MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeObject, WorksheetHost, XL_TO_LEFT, XL_UP,
     range_geometry_argument, range_insert::default_shift_is_vertical,
-    range_remove_duplicates::has_unmovable_content,
+    range_remove_duplicates::has_unmovable_content_except_table,
 };
 
 impl WorksheetHost<'_> {
@@ -56,7 +56,7 @@ impl WorksheetHost<'_> {
             }
         };
         let sheet = self.sheet(range.worksheet)?;
-        let shifts = delete_cost(sheet, area, up, MAX_CELL_WRITES - self.writes)?;
+        let shifts = delete_cost(sheet, area, up, MAX_CELL_WRITES - self.writes, None)?;
         let command = Command::Sheet(SheetCommand::InsertOrDeleteCells {
             sheet: range.worksheet,
             range: area,
@@ -177,6 +177,7 @@ pub(crate) fn delete_cost(
     area: CellRange,
     up: bool,
     capacity: usize,
+    table: Option<usize>,
 ) -> Result<usize, HostError> {
     if (area.first_row == 0 && area.last_row == MAX_ROW)
         || (area.first_column == 0 && area.last_column == MAX_COLUMN)
@@ -203,7 +204,7 @@ pub(crate) fn delete_cost(
             ..area
         }
     };
-    if has_unmovable_content(sheet, band) {
+    if has_unmovable_content_except_table(sheet, band, table) {
         return Err(HostError::new(
             1004,
             "Range.Delete cannot shift this worksheet content",
@@ -388,6 +389,7 @@ End Sub
 "#;
         run_workbook_macro(&mut document, worksheet, source, "Seed", &[]).unwrap();
         let table = SheetTable {
+            object_name: None,
             name: "KeepTable".into(),
             range: CellRange {
                 first_row: 2,

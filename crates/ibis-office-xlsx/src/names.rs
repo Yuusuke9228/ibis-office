@@ -115,7 +115,7 @@ impl SlideEditor {
             cx.notify();
             return false;
         };
-        let ok = self.document.execute(vec![Command::Sheet(SheetCommand::SetName { name: name.to_string(), sheet, formula: Some(target_formula) })]).is_ok();
+        let ok = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SetName { name: name.to_string(), sheet, formula: Some(target_formula) })], cx).is_ok();
         cx.notify();
         ok
     }
@@ -219,7 +219,7 @@ impl SlideEditor {
 
         let count = commands.len();
         if !commands.is_empty() {
-            if let Err(err) = self.document.execute(commands) {
+            if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
                 log::warn!("create names from selection error: {err}");
             }
             cx.notify();
@@ -229,7 +229,7 @@ impl SlideEditor {
 
     /// Delete a name.
     pub(crate) fn delete_name(&mut self, name: &str, sheet: Option<usize>, cx: &mut Context<Self>) {
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetName { name: name.to_string(), sheet, formula: None })]) {
+        if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SetName { name: name.to_string(), sheet, formula: None })], cx) {
             log::warn!("deleting a name rejected: {err}");
         }
         cx.notify();

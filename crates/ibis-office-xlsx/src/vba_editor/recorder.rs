@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 mod validation;
 
@@ -25,6 +26,7 @@ use crate::vba_host::{
     range_delete::{delete_cost, delete_lines_cost},
     validate_cut_move,
 };
+use crate::clipboard::{Clip, PasteSpecialOptions};
 
 const MAX_SOURCE_BYTES: usize = 48 * 1024;
 
@@ -35,9 +37,11 @@ pub(crate) struct Recording {
     overflowed: bool,
     cell_writes: usize,
     secondary_text: bool,
+    third_text: bool,
     current_sheet: Option<SlideId>,
     renamed_in_batch: BTreeMap<SlideId, String>,
     relative_origin: Option<(SlideId, u32, u32)>,
+    copied_from: Option<(SlideId, CellRange, Arc<ibis_doc_model::Sheet>)>,
 }
 
 impl Recording {
@@ -51,6 +55,9 @@ impl Recording {
     pub(super) fn capture(&self, commands: &[Command], book: &Presentation) -> Self {
         let mut capture = self.next_recording();
         let mut sheet_order = None;
+        let moves_names = commands
+            .iter()
+            .any(|command| matches!(command, Command::Sheet(SheetCommand::MoveName { .. })));
         for command in commands {
             let (sheet, cells) = match command {
                 Command::Sheet(SheetCommand::SetCells { sheet, edits }) => (
@@ -166,8 +173,45 @@ impl Recording {
                     }
                     continue;
                 }
+                Command::Sheet(SheetCommand::SetTable { sheet, index, table: Some(table), .. }) => {
+                    capture.record_table_totals(book, *sheet, *index, table);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
                 Command::Sheet(SheetCommand::SetPrint { sheet, print, area }) => {
                     capture.record_print(book, *sheet, print, *area);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(
+                    view @ (SheetCommand::SetGridLines { sheet, shown }
+                    | SheetCommand::SetHeadings { sheet, shown }
+                    | SheetCommand::SetShowFormulas { sheet, shown }
+                    | SheetCommand::SetShowZeros { sheet, shown }
+                    | SheetCommand::SetShowRuler { sheet, shown }),
+                ) => {
+                    let property = match view {
+                        SheetCommand::SetGridLines { .. } => "DisplayGridlines",
+                        SheetCommand::SetHeadings { .. } => "DisplayHeadings",
+                        SheetCommand::SetShowFormulas { .. } => "DisplayFormulas",
+                        SheetCommand::SetShowZeros { .. } => "DisplayZeros",
+                        _ => "DisplayRuler",
+                    };
+                    let value = if *shown { "True" } else { "False" };
+                    capture.record_window_setting(book, *sheet, property, value);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetZoom { sheet, zoom }) => {
+                    capture.record_window_setting(
+                        book, *sheet, "Zoom", &zoom.unwrap_or(100).to_string(),
+                    );
                     if capture.overflowed {
                         return capture;
                     }
@@ -226,6 +270,84 @@ impl Recording {
                     rule: Some(rule),
                 }) => {
                     capture.record_validation(book, *sheet, ranges, rule);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetHyperlink { sheet, range, link }) => {
+                    capture.record_hyperlink(book, *sheet, *range, link.as_ref());
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetName {
+                    name,
+                    sheet,
+                    formula,
+                }) => {
+                    if moves_names {
+                        capture.skipped += 1;
+                        continue;
+                    }
+                    let previous = book.workbook.as_ref().and_then(|book| {
+                        book.names.iter().find(|entry| {
+                            entry.sheet == *sheet && entry.name.eq_ignore_ascii_case(name)
+                        })
+                    });
+                    capture.record_name(
+                        book,
+                        sheet_order.as_deref(),
+                        *sheet,
+                        name,
+                        formula.as_deref(),
+                        previous.is_none_or(|entry| !entry.hidden),
+                    );
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::SetNameWithVisibility {
+                    name,
+                    sheet,
+                    formula,
+                    visible,
+                }) => {
+                    if moves_names {
+                        capture.skipped += 1;
+                        continue;
+                    }
+                    capture.record_name(
+                        book,
+                        sheet_order.as_deref(),
+                        *sheet,
+                        name,
+                        Some(formula),
+                        *visible,
+                    );
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::RenameName { name, sheet, new }) => {
+                    if moves_names {
+                        capture.skipped += 1;
+                        continue;
+                    }
+                    if capture.reserve_writes(1)
+                        && let Some(receiver) =
+                            capture.name_receiver(book, sheet_order.as_deref(), *sheet)
+                    {
+                        capture.write_text(name);
+                        capture.secondary_text = true;
+                        capture.write_text_to("recordedText2", new);
+                        capture.write_statement(&format!(
+                            "{receiver}.Names(recordedText).Name = recordedText2"
+                        ));
+                    }
                     if capture.overflowed {
                         return capture;
                     }
@@ -410,7 +532,8 @@ impl Recording {
                         capture.skipped += 1;
                         continue;
                     };
-                    let Ok(cost) = delete_cost(contents, *range, *down, MAX_CELL_WRITES) else {
+                    let Ok(cost) = delete_cost(contents, *range, *down, MAX_CELL_WRITES, None)
+                    else {
                         capture.skipped += 1;
                         continue;
                     };
@@ -525,6 +648,137 @@ impl Recording {
             relative_origin: self.relative_origin,
             ..Self::default()
         }
+    }
+
+    fn record_table_totals(
+        &mut self, book: &Presentation, sheet: SlideId, index: usize, after: &ibis_doc_model::SheetTable,
+    ) {
+        let Some(before) = ibis_doc_model::sheet_calc::worksheet_by_id(book, sheet)
+            .and_then(|sheet| sheet.tables.get(index))
+        else {
+            self.skipped += 1;
+            return;
+        };
+        let before_data = before.range.last_row.checked_sub(before.totals_rows);
+        let after_data = after.range.last_row.checked_sub(after.totals_rows);
+        let mut remaining = after.clone();
+        remaining.totals.clone_from(&before.totals);
+        remaining.totals_rows = before.totals_rows;
+        remaining.range.last_row = before.range.last_row;
+        if before_data != after_data || remaining != *before {
+            self.skipped += 1;
+            return;
+        }
+        let changed_visibility = before.totals_rows != after.totals_rows;
+        let functions = if changed_visibility {
+            Vec::new()
+        } else {
+            let result: Option<Vec<_>> = (0..after.columns.len()).filter_map(|column| {
+                let old = before.totals.get(column);
+                let new = after.totals.get(column);
+                (old != new).then(|| {
+                    let total = new.cloned().unwrap_or_default();
+                    if total.label.is_some() || total.formula.is_some() {
+                        return None;
+                    }
+                    crate::vba_host::list_objects::totals::calculation_symbol(total.function.as_deref())
+                        .map(|symbol| (column, symbol))
+                })
+            }).collect();
+            let Some(result) = result else {
+                self.skipped += 1;
+                return;
+            };
+            result
+        };
+        if !changed_visibility && functions.is_empty() {
+            self.skipped += 1;
+            return;
+        }
+        let count = if changed_visibility { after.columns.len() } else { functions.len() };
+        if !self.select_sheet(book, sheet) || !self.reserve_writes(count) {
+            return;
+        }
+        let worksheet = self.worksheet_receiver(sheet);
+        self.write_text(&before.name);
+        let table = format!("{worksheet}.ListObjects(recordedText)");
+        if changed_visibility {
+            let shown = if after.totals_rows == 0 { "False" } else { "True" };
+            self.write_statement(&format!("{table}.ShowTotals = {shown}"));
+        }
+        for (column, symbol) in functions {
+            self.write_statement(&format!("{table}.ListColumns({}).TotalsCalculation = {symbol}", column + 1));
+        }
+    }
+
+    fn record_window_setting(&mut self, book: &Presentation, sheet: SlideId, property: &str, value: &str) {
+        if self.select_sheet(book, sheet) && self.reserve_writes(1) {
+            self.write_statement(&format!("ActiveWindow.{property} = {value}"));
+        }
+    }
+
+    pub(super) fn remember_copy(&mut self, copy: Option<(SlideId, CellRange, Arc<ibis_doc_model::Sheet>)>) {
+        self.copied_from = copy;
+    }
+
+    pub(super) fn capture_paste_special(
+        &self,
+        book: &Presentation,
+        clip: &Clip,
+        sheet: SlideId,
+        target: CellRange,
+        options: PasteSpecialOptions,
+    ) -> Option<Self> {
+        let (source, area, snapshot) = self.copied_from.as_ref()?;
+        let current = ibis_doc_model::sheet_calc::worksheet_by_id(book, *source)?;
+        if clip.foreign || clip.cut || (*source, *area) != (clip.slide, clip.range)
+            || !Arc::ptr_eq(current, snapshot) || !clip.cell_images.is_empty()
+        {
+            return None;
+        }
+        let (paste, operation) = crate::vba_host::range_clipboard::recorded_options(options)?;
+        let source_rows = u64::from(area.last_row - area.first_row + 1);
+        let source_columns = u64::from(area.last_column - area.first_column + 1);
+        let destination_rows = u64::from(target.last_row - target.first_row + 1);
+        let destination_columns = u64::from(target.last_column - target.first_column + 1);
+        let (rows, columns) = if options.transpose {
+            (source_columns, source_rows)
+        } else {
+            (source_rows, source_columns)
+        };
+        let cost = rows.max(destination_rows) * columns.max(destination_columns);
+        let mut capture = self.next_recording();
+        if !capture.reserve_writes(usize::try_from(cost).ok()?)
+            || !capture.select_sheet(book, *source)
+        {
+            return None;
+        }
+        let source = capture.receiver(*source, *area);
+        capture.write_statement(&format!("{source}.Copy"));
+        if !capture.select_sheet(book, sheet) {
+            return None;
+        }
+        let target = capture.receiver(sheet, target);
+        let boolean = |value| if value { "True" } else { "False" };
+        capture.write_statement(&format!(
+            "{target}.PasteSpecial Paste:={paste}, Operation:={operation}, SkipBlanks:={}, Transpose:={}",
+            boolean(options.skip_blanks), boolean(options.transpose)
+        ));
+        capture.write_statement("Application.CutCopyMode = False");
+        Some(capture)
+    }
+
+    pub(super) fn capture_auto_fit(
+        &self,
+        book: &Presentation,
+        sheet: SlideId,
+        axis: Axis,
+        first: u32,
+        last: u32,
+    ) -> Self {
+        let mut capture = self.next_recording();
+        capture.record_axis(book, sheet, axis, first..=last, "AutoFit");
+        capture
     }
 
     pub(super) fn capture_selection(
@@ -755,6 +1009,107 @@ impl Recording {
         }
     }
 
+    fn record_hyperlink(
+        &mut self,
+        book: &Presentation,
+        sheet: SlideId,
+        range: CellRange,
+        link: Option<&ibis_doc_model::Hyperlink>,
+    ) {
+        let Some(link) = link else {
+            if self.select_sheet(book, sheet) {
+                self.write_range_action(sheet, range, "ClearHyperlinks");
+            }
+            return;
+        };
+        if range.first_row != range.last_row
+            || range.first_column != range.last_column
+            || (link.target.as_deref().is_none_or(str::is_empty)
+                && link.location.as_deref().is_none_or(str::is_empty))
+        {
+            self.skipped += 1;
+            return;
+        }
+        if !self.select_sheet(book, sheet) || !self.reserve_writes(1) {
+            return;
+        }
+        let anchor = self.receiver(sheet, range);
+        let target = link.target.as_deref().unwrap_or_default();
+        self.write_range_action(sheet, range, "ClearHyperlinks");
+        self.write_text(target);
+        let mut statement = format!(
+            "{}.Hyperlinks.Add Anchor:={anchor}, Address:=recordedText",
+            self.worksheet_receiver(sheet)
+        );
+        if let Some(location) = &link.location {
+            self.secondary_text = true;
+            self.write_text_to("recordedText2", location);
+            statement.push_str(", SubAddress:=recordedText2");
+        }
+        if let Some(tooltip) = &link.tooltip {
+            self.third_text = true;
+            self.write_text_to("recordedText3", tooltip);
+            statement.push_str(", ScreenTip:=recordedText3");
+        }
+        self.write_statement(&statement);
+    }
+
+    fn record_name(
+        &mut self,
+        book: &Presentation,
+        order: Option<&[Option<SlideId>]>,
+        scope: Option<usize>,
+        name: &str,
+        formula: Option<&str>,
+        visible: bool,
+    ) {
+        if !self.reserve_writes(1) {
+            return;
+        }
+        let Some(receiver) = self.name_receiver(book, order, scope) else {
+            return;
+        };
+        self.write_text(name);
+        if let Some(formula) = formula {
+            self.secondary_text = true;
+            self.write_text_to(
+                "recordedText2",
+                &format!("={}", formula.strip_prefix('=').unwrap_or(formula)),
+            );
+            self.write_statement(&format!(
+                "{receiver}.Names.Add Name:=recordedText, RefersTo:=recordedText2, Visible:={}",
+                boolean(visible)
+            ));
+        } else {
+            self.write_statement(&format!("{receiver}.Names(recordedText).Delete"));
+        }
+    }
+
+    fn name_receiver(
+        &mut self,
+        book: &Presentation,
+        order: Option<&[Option<SlideId>]>,
+        scope: Option<usize>,
+    ) -> Option<&'static str> {
+        if let Some(index) = scope {
+            let sheet = if let Some(order) = order {
+                order.get(index).copied().flatten()
+            } else {
+                book.workbook
+                    .as_ref()
+                    .and_then(|book| book.sheets.get(index)?.slide)
+            };
+            let Some(sheet) = sheet else {
+                self.skipped += 1;
+                return None;
+            };
+            self.select_sheet(book, sheet)
+                .then(|| self.worksheet_receiver(sheet))
+        } else {
+            Some("ThisWorkbook")
+        }
+    }
+
     fn record_sheet_move(
         &mut self,
         book: &Presentation,
@@ -882,9 +1237,13 @@ impl Recording {
             StyleChange::Color(color) => ("Font.Color", rgb(*color).into()),
             StyleChange::Fill(Some(color)) => ("Interior.Color", rgb(*color).into()),
             StyleChange::ColorIndexed(_, 64) => ("Font.ColorIndex", "-4105".into()),
-            StyleChange::ColorIndexed(_, i @ 8..=63) => ("Font.ColorIndex", (i - 7).to_string().into()),
+            StyleChange::ColorIndexed(_, i @ 8..=63) => {
+                ("Font.ColorIndex", (i - 7).to_string().into())
+            }
             StyleChange::FillIndexed(_, 65) => ("Interior.ColorIndex", "-4105".into()),
-            StyleChange::FillIndexed(_, i @ 8..=63) => ("Interior.ColorIndex", (i - 7).to_string().into()),
+            StyleChange::FillIndexed(_, i @ 8..=63) => {
+                ("Interior.ColorIndex", (i - 7).to_string().into())
+            }
             StyleChange::Fill(None) => ("Interior.ColorIndex", "xlColorIndexNone".into()),
             StyleChange::NumberFormat(_) => ("NumberFormat", "recordedText".into()),
             StyleChange::HorizontalAlignment(align) => {
@@ -1104,6 +1463,7 @@ impl Recording {
             self.body.push_str(&accepted.body);
             self.current_sheet = accepted.current_sheet;
             self.secondary_text |= accepted.secondary_text;
+            self.third_text |= accepted.third_text;
         }
     }
 
@@ -1136,8 +1496,13 @@ impl Recording {
         } else {
             ""
         };
+        let hyperlinks = if self.third_text {
+            "    Dim recordedText3 As String\n"
+        } else {
+            ""
+        };
         let source = format!(
-            "{previous}\n\nPublic Sub {name}()\n    Dim recordedSheet As Worksheet\n    Dim recordedText As String\n{formulas}{relative}{}End Sub\n",
+            "{previous}\n\nPublic Sub {name}()\n    Dim recordedSheet As Worksheet\n    Dim recordedText As String\n{formulas}{hyperlinks}{relative}{}End Sub\n",
             self.body
         );
         Some((name, source))
@@ -1193,6 +1558,73 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::*;
+
+    #[test]
+    fn vba_recorder_replays_local_names_and_hyperlinks_with_screen_tips() {
+        let mut book = Document::new(blank(Kind::Workbook));
+        let sheet = book.presentation().slides[0].id;
+        let range = CellRange {
+            first_row: 1,
+            last_row: 1,
+            first_column: 1,
+            last_column: 1,
+        };
+        let hyperlink = ibis_doc_model::Hyperlink {
+            range,
+            target: None,
+            location: Some("Sheet1!D5".into()),
+            tooltip: Some("明細を参照".into()),
+        };
+        let commands = [
+            SheetCommand::SetCells {
+                sheet,
+                edits: vec![CellEdit {
+                    row: 1,
+                    column: 1,
+                    input: CellInput::Value(CellValue::Text("Existing label".into())),
+                }],
+            },
+            SheetCommand::SetHyperlink {
+                sheet,
+                range,
+                link: Some(hyperlink.clone()),
+            },
+            SheetCommand::SetNameWithVisibility {
+                name: "SalesInput".into(),
+                sheet: None,
+                formula: "Sheet1!$B$2".into(),
+                visible: false,
+            },
+            SheetCommand::SetName {
+                name: "SalesInput".into(),
+                sheet: Some(0),
+                formula: Some("Sheet1!$D$5".into()),
+            },
+            SheetCommand::SetName {
+                name: "SalesInput".into(),
+                sheet: Some(0),
+                formula: None,
+            },
+        ]
+        .into_iter()
+        .map(Command::Sheet)
+        .collect::<Vec<_>>();
+        let recording = Recording::default().capture(&commands, book.presentation());
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        crate::vba_host::run_workbook_macro(&mut book, sheet, &source, &procedure, &[]).unwrap();
+        let data =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&book.presentation().slides[0]).unwrap();
+        assert_eq!(data.hyperlinks, [hyperlink]);
+        assert_eq!(
+            data.cell(1, 1).unwrap().value,
+            CellValue::Text("Existing label".into())
+        );
+        let names = &book.presentation().workbook.as_ref().unwrap().names;
+        assert_eq!(names.len(), 1);
+        assert!(names[0].hidden);
+        assert_eq!(names[0].sheet, None);
+    }
 
     #[test]
     fn vba_recorded_relative_references_follow_the_active_cell_and_shift_formulas() {
@@ -1638,6 +2070,65 @@ mod tests {
     }
 
     #[test]
+    fn vba_recorder_replays_autofit_as_an_action_on_the_current_cell_contents() {
+        let mut workbook = Document::new(blank(Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let run = crate::vba_host::run_workbook_macro;
+        run(
+            &mut workbook,
+            sheet,
+            r#"
+Sub Seed()
+    Range("A1").Value = "an especially long value to measure"
+    Range("A1").Font.Size = 24
+End Sub
+"#,
+            "Seed",
+            &[],
+        )
+        .unwrap();
+        let mut recording = Recording::default();
+        recording.append(recording.capture_auto_fit(
+            workbook.presentation(),
+            sheet,
+            Axis::Rows,
+            0,
+            0,
+        ));
+        recording.append(recording.capture_auto_fit(
+            workbook.presentation(),
+            sheet,
+            Axis::Columns,
+            0,
+            0,
+        ));
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains(".EntireRow.AutoFit"));
+        assert!(source.contains(".EntireColumn.AutoFit"));
+        assert_eq!(recording.skipped(), 0);
+        let mut comparison = Document::new(workbook.presentation().clone());
+        run(
+            &mut comparison,
+            sheet,
+            "Sub Fit()
+Rows(1).AutoFit
+Columns(1).AutoFit
+End Sub",
+            "Fit",
+            &[],
+        )
+        .unwrap();
+        run(&mut workbook, sheet, &source, &procedure, &[]).unwrap();
+        let read = |book: &Document| {
+            let content =
+                ibis_doc_model::sheet_calc::sheet_of_slide(&book.presentation().slides[0]).unwrap();
+            (content.rows[0], content.columns[0])
+        };
+        assert_eq!(read(&workbook), read(&comparison));
+        assert_eq!(workbook.undo_len(), 2);
+    }
+
+    #[test]
     fn records_and_replays_a_multiarea_worksheet_selection() {
         use crate::vba_host::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
         use std::collections::BTreeMap;
@@ -1854,6 +2345,71 @@ End Sub"#;
         let skipped = Recording::default().capture(&invalid, actual.presentation());
         assert_eq!(skipped.skipped(), 1);
         assert!(skipped.draft("").is_none());
+    }
+
+    #[test]
+    fn vba_recorder_replays_the_table_totals_action_instead_of_static_cell_writes() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let seed = r#"
+Sub Seed()
+    Range("A1").Value2 = "Units"
+    Range("A2").Value2 = 4
+    Range("A3").Value2 = 9
+    ActiveSheet.ListObjects.Add xlSrcRange, Range("A1:A3"), , xlYes
+End Sub
+"#;
+        crate::vba_host::run_workbook_macro(&mut document, sheet, seed, "Seed", &[]).unwrap();
+        let model = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        let mut table = model.tables[0].clone();
+        let edited = crate::table_design::change_table_totals_visibility(model, 0, &mut table, true).unwrap();
+        let cells = edited.into_iter().map(|(row,column,input)| ibis_doc_model::PutCell { row, column, input, style: None }).collect();
+        let command = Command::Sheet(SheetCommand::SetTable { sheet, index: 0, table: Some(table), cells });
+        let trigger = Recording::default().capture(&[command], document.presentation());
+        let (procedure, macro_code) = trigger.draft("").unwrap();
+        assert!(macro_code.contains(".ListObjects(recordedText).ShowTotals = True"));
+        crate::vba_host::run_workbook_macro(&mut document, sheet, &macro_code, &procedure, &[]).unwrap();
+        let model = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        assert_eq!(model.cell(3, 0).unwrap().value, CellValue::Number(13.));
+    }
+
+    #[test]
+    fn vba_recorder_replays_local_paste_special_options() {
+        use crate::clipboard::{PasteOp, PasteType};
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let seed = r#"
+Sub Seed()
+    Range("A1:B1").Value2 = Array(2, 4)
+    Range("A3").Value2 = 10
+    Range("A4").Value2 = 20
+End Sub
+"#;
+        crate::vba_host::run_workbook_macro(&mut document, sheet, seed, "Seed", &[]).unwrap();
+        let mut recording = Recording::default();
+        let area = CellRange { first_row: 0, last_row: 0, first_column: 0, last_column: 1 };
+        let snapshot = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap().clone();
+        recording.remember_copy(Some((sheet, area, snapshot)));
+        let clip = Clip {
+            slide: sheet, range: area, cut: false, foreign: false, cut_elsewhere: false,
+            origin: None, source: None, text: "2\t4".into(),
+            cells: Vec::new(), validations: Vec::new(), cell_images: Vec::new(),
+            col_widths: Vec::new(), comments: Vec::new(), merges: Vec::new(), spill_ghosts: Vec::new(),
+        };
+        let target = CellRange { first_row: 2, last_row: 3, first_column: 0, last_column: 0 };
+        let options = PasteSpecialOptions {
+            paste_type: PasteType::Values, operation: PasteOp::Add,
+            skip_blanks: true, transpose: true,
+        };
+        let captured = recording.capture_paste_special(document.presentation(), &clip, sheet, target, options).unwrap();
+        let (procedure, source) = captured.draft("").unwrap();
+        assert!(source.contains("PasteSpecial Paste:=xlpastevalues, Operation:=xlpastespecialoperationadd, SkipBlanks:=True, Transpose:=True"));
+        crate::vba_host::run_workbook_macro(&mut document, sheet, &source, &procedure, &[]).unwrap();
+        let data = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        assert_eq!(data.cell(2, 0).unwrap().value, CellValue::Number(12.));
+        assert_eq!(data.cell(3, 0).unwrap().value, CellValue::Number(24.));
+        assert!(recording.capture_paste_special(document.presentation(), &clip, sheet, target, options).is_none());
     }
 
     #[test]
@@ -2124,7 +2680,10 @@ End Sub"#;
                 sheet: second,
                 color: Some(Rgb(0x123456)),
             },
-            SheetCommand::SetIndexedTabColor { sheet: second, index: 32 },
+            SheetCommand::SetIndexedTabColor {
+                sheet: second,
+                index: 32,
+            },
             SheetCommand::SetTabColor {
                 sheet: first,
                 color: None,

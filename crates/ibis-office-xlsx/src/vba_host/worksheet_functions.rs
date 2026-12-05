@@ -8,6 +8,8 @@ use ibis_doc_model::{CellError, CellValue, sheet_calc::BookView};
 use ibis_vba::{HostError, Value, VbaArray};
 use std::sync::Arc;
 
+use super::worksheet_function_catalog as catalog;
+
 use super::{
     CELL_ERRORS, MAX_COLUMN, MAX_RANGE_INSPECT_CELLS, MAX_ROW, RANGE_COMBINATION_PARAMETERS,
     RangeObject, RangeView, WorksheetHost, corners, range_count,
@@ -100,7 +102,10 @@ pub(super) fn signature(name: &str) -> Option<(&'static str, Option<i16>)> {
         "mdeterm" => ("MDETERM", Some(5)),
         "munit" => ("MUNIT", Some(12)),
 
-        _ => return None,
+        _ => {
+            let (formula, kind) = catalog::method(name)?;
+            (formula, Some(kind.value_type()))
+        }
     })
 }
 
@@ -122,6 +127,10 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "WORKDAY" | "NETWORKDAYS" => &RANGE_COMBINATION_PARAMETERS[..3],
         "WORKDAY.INTL" | "NETWORKDAYS.INTL" => &RANGE_COMBINATION_PARAMETERS[..4],
         "XLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..6],
+        _ if let Some((info, _)) = catalog::function(function) => {
+            &RANGE_COMBINATION_PARAMETERS
+                [..usize::from(info.max_args).min(RANGE_COMBINATION_PARAMETERS.len())]
+        }
         _ => &RANGE_COMBINATION_PARAMETERS,
     }
 }
@@ -334,9 +343,20 @@ impl WorksheetHost<'_> {
         let sheet = book
             .index_of_slide(self.worksheet)
             .ok_or_else(|| HostError::new(1004, "No active worksheet"))?;
-        let arguments = match fixed_arguments(function, arguments)? {
-            Some(arguments) => arguments,
-            None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
+        let additional = catalog::function(function);
+        let arguments = if let Some((info, _)) = additional {
+            let minimum = usize::from(info.min_args);
+            if arguments.len() < minimum || arguments[..minimum].contains(&Value::Missing) {
+                return Err(HostError::new(449, "Missing worksheet function argument"));
+            }
+            let end = arguments.iter().rposition(|value| *value != Value::Missing)
+                .map_or(0, |index| index + 1);
+            &arguments[..end]
+        } else {
+            match fixed_arguments(function, arguments)? {
+                Some(arguments) => arguments,
+                None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
+            }
         };
         if function == "ISFORMULA" && throw_cell_errors {
             match arguments[0] {
@@ -352,8 +372,11 @@ impl WorksheetHost<'_> {
         }
         let holiday = holiday_argument(function);
         let matrix_input = matches!(function, "MMULT" | "MINVERSE" | "MDETERM");
-        let matrix_output = matches!(function, "MMULT" | "MINVERSE" | "MUNIT");
-        let array_aware = matrix_input || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH");
+        let matrix_output = matches!(function, "MMULT" | "MINVERSE" | "MUNIT")
+            || additional.is_some_and(|(_, kind)| kind == catalog::ResultKind::Array);
+        let array_aware = matrix_input
+            || additional.is_some()
+            || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH");
         if matrix_input || function == "MUNIT" {
             let minimum = if function == "MMULT" { 2 } else { 1 };
             required_arguments(arguments, minimum)?;
@@ -373,6 +396,7 @@ impl WorksheetHost<'_> {
             .filter(|(_, value)| {
                 holiday.is_some()
                     || matches!(function, "AGGREGATE" | "XLOOKUP" | "XMATCH")
+                    || additional.is_some_and(|(info, _)| info.max_args < 255)
                     || !matches!(value, Value::Missing)
             })
             .map(|(index, value)| {
@@ -762,6 +786,51 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_function_catalog_contains_only_calculator_methods() {
+        let mut names = std::collections::BTreeSet::new();
+        for &(member, formula, returns) in super::catalog::METHODS {
+            let member = member.to_ascii_lowercase();
+            assert!(names.insert(member.clone()), "duplicate {member}");
+            assert_eq!(super::signature(&member), Some((formula, Some(returns.value_type()))));
+            assert!(ibis_calc::functions::lookup(formula).is_some(), "{formula}");
+            assert!(!super::function_parameters(formula).is_empty(), "{formula}");
+        }
+    }
+
+    #[test]
+    fn vba_worksheet_probability_engineering_and_array_methods_share_the_calculator() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub CheckMethods()
+    Dim f As WorksheetFunction, bins As Variant
+    Set f = Application.WorksheetFunction
+    Debug.Print f.Fact(5), f.BitLShift(Arg2:=3, Arg1:=5)
+    Debug.Print f.Norm_S_Dist(Arg2:=True, Arg1:=0) = 0.5
+    Debug.Print f.Binom_Dist(Arg1:=0, Arg2:=10, Arg3:=0.5, Arg4:=True) = 0.5 ^ 10
+    Debug.Print f.Dec2Hex(31, 4), f.ImReal(f.Complex(3, 4)), f.ImAbs("3+4i")
+    Debug.Print f.And(True, 1), VarType(f.And(True))
+    bins = f.Frequency(Array(1, 2, 3, 4), Array(2, 3))
+    Debug.Print LBound(bins, 1), UBound(bins, 1), LBound(bins, 2), UBound(bins, 2)
+    Debug.Print bins(1, 1), bins(2, 1), bins(3, 1)
+    Debug.Print IsError(Application.Fact(-1))
+    On Error Resume Next
+    Debug.Print f.Fact(-1)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print f.Norm_S_Dist(Arg2:=True)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let report = run_workbook_macro(&mut document, sheet, source, "CheckMethods", &[]).unwrap();
+        assert_eq!(
+            report.immediate_output,
+            ["120\t40", "True", "True", "001F\t3\t5", "True\t11", "1\t3\t1\t1",
+                "2\t1\t1", "True", "1004", "449"],
+        );
+    }
 
     #[test]
     fn vba_worksheet_calendar_functions_honor_named_arguments_and_date_systems() {
@@ -1444,6 +1513,36 @@ End Sub
             [
                 "4\t4", "True", "2\t2", "True", "True", "True", "5", "True\t0", "1004"
             ]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_finance_and_statistics_preserve_omissions_and_cell_errors() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Run()
+    Range("A1:A3").Value2 = Application.Transpose(Array(1, 2, 3))
+    Range("B1:B3").Value2 = Application.Transpose(Array(2, 4, 6))
+    With WorksheetFunction
+        Debug.Print .Pmt(Arg5:=1, Arg3:=100, Arg1:=0, Arg2:=10), VarType(.Pmt(0, 10, 100))
+        Debug.Print .Percentile_Inc(Range("B1:B3"), 0.25), .Covariance_P(Range("A1:A3"), Range("B1:B3")) > 1
+        Debug.Print .Forecast_Linear(4, Range("B1:B3"), Range("A1:A3")), .SumSq(Array(2, 3))
+        Debug.Print Abs(.Irr(Array(-10, 11)) - 0.1) < 0.00000001
+        On Error Resume Next
+        Debug.Print .IPmt(0.05, 0, 3, 100)
+        Debug.Print Err.Number
+        Err.Clear
+        Debug.Print .Pmt(Arg1:=0, Arg3:=100)
+        Debug.Print Err.Number
+    End With
+    Debug.Print IsError(Application.IPmt(0.05, 0, 3, 100))
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Run", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["-10\t5", "3\tTrue", "8\t13", "True", "1004", "449", "True",]
         );
     }
 }

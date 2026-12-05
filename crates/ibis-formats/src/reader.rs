@@ -3277,6 +3277,9 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
 
         // The sheet's drawing and the shapes over its charts.
         let sheet_rels = package.relationships(part)?;
+        sheet.print.header_footer.pictures = crate::save::xlsx::read_print_pictures(
+            &package, sheet_root, &sheet_rels, &mut presentation, &mut media,
+        );
         // The slicers on the sheet (their drawing places them below).
         let mut slicer_parts: Vec<&String> = sheet_rels.values().filter(|r| !r.external && r.kind.ends_with("/slicer")).map(|r| &r.target).collect();
         slicer_parts.sort();
@@ -3988,6 +3991,9 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
                 .and_then(|xml| parse(part, &xml).ok().map(|doc| {
                     let mut s = xlsx::read_sheet(doc.root_element(), &styles, &strings, &phonetics, digit, &sheet_colors, &dynamic_metadata);
                     if let Ok(rels) = package.relationships(part) {
+                        s.print.header_footer.pictures = crate::save::xlsx::read_print_pictures(
+                            &package, doc.root_element(), &rels, &mut presentation, &mut media,
+                        );
                         for rel in rels.values() {
                             if rel.kind == crate::package::REL_COMMENTS && !rel.external {
                                 if let Ok(cxml) = package.read_xml(&rel.target) {
@@ -4026,8 +4032,10 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
     workbook.names = child(root, "definedNames")
         .into_iter()
         .flat_map(|d| children(d, "definedName"))
-        .filter_map(|d| {
+        .enumerate()
+        .filter_map(|(index, d)| {
             Some(ibis_doc_model::DefinedName {
+                source_index: Some(index),
                 name: attr(d, "name")?.to_string(),
                 sheet: attr_i64(d, "localSheetId").map(|i| i.max(0) as usize),
                 formula: ibis_calc::formula::books_by_name(&ibis_calc::formula::from_file(d.text().unwrap_or("")), &book_names),

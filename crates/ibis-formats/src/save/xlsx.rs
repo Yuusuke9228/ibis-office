@@ -39,6 +39,9 @@ use crate::Error;
 
 #[path = "xlsx_structure.rs"]
 mod structure;
+#[path = "xlsx_print_pictures.rs"]
+mod print_pictures;
+pub(crate) use print_pictures::read as read_print_pictures;
 #[path = "xlsx_custom_properties.rs"]
 mod custom_properties;
 #[path = "xlsx_sizes.rs"]
@@ -317,7 +320,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     let multi_names: HashSet<String> = workbook.names.iter().filter(|n| n.formula.contains(':') || n.formula.contains(',')).map(|n| n.name.to_lowercase()).collect();
     let mut moved_chart_ids = move_chart_drawings(package, map, baseline, current, chart_data)?;
     moved_chart_ids.extend(shape_edits::write_shape_edits(package, map, baseline, current, &moved_chart_ids.clone(), new_charts, chart_data)?);
-    let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names, books: external_book_names(current) };
+    let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names, books: external_book_names(current), pivot_caches: pivots::NewCaches::default() };
     if let Some(old_book) = baseline.workbook.as_deref() {
         for (index, (old, new)) in old_book.sheets.iter().zip(&workbook.sheets).enumerate() {
             let (old, new_sheet) = match (old.hidden.as_deref(), new.hidden.as_deref()) {
@@ -329,7 +332,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
                 let part = writer.map.sheet_parts.get(index).cloned().flatten()
                     .ok_or_else(|| unsupported("このシートの変更"))?;
                 let sheet_id = writer.map.sheet_ids.get(index).copied().unwrap_or(index as u32 + 1);
-                writer.write_sheet(&part, sheet_id, &new.name, old, new_sheet)?;
+                writer.write_sheet(&part, sheet_id, &new.name, old, new_sheet, current)?;
             }
         }
     }
@@ -347,7 +350,9 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
         let (old_shapes, new_shapes) = (others(old_slide), others(new_slide));
         // Slicers, timelines, and form controls deleted: their parts go (below); the rest is compared.
         let removed: Vec<ibis_doc_model::Shape> = old_shapes.iter().filter(|s| matches!(s.kind, ShapeKind::Slicer(_) | ShapeKind::Timeline(_) | ShapeKind::Control(_)) && !new_shapes.iter().any(|n| n.id == s.id)).cloned().collect();
-        let old_shapes: Vec<ibis_doc_model::Shape> = old_shapes.into_iter().filter(|s| !removed.iter().any(|r| r.id == s.id)).collect();
+        let mut old_shapes: Vec<ibis_doc_model::Shape> = old_shapes.into_iter().filter(|s| !removed.iter().any(|r| r.id == s.id)).collect();
+        let positions: HashMap<_, _> = new_shapes.iter().enumerate().map(|(index, shape)| (shape.id, index)).collect();
+        old_shapes.sort_by_key(|shape| positions.get(&shape.id).copied().unwrap_or(usize::MAX));
         if old_shapes != new_shapes {
             write_charts(writer.package, &writer.map.charts, new, &old_shapes, &new_shapes, chart_data)?;
         }
@@ -372,7 +377,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
             let gone_ctrl: Vec<_> = removed.iter().filter_map(control_of).collect();
             write_control_removals(writer.package, &part, &gone_ctrl)?;
         }
-        writer.write_sheet(&part, sheet_id, sheet_name, old, new)?;
+        writer.write_sheet(&part, sheet_id, sheet_name, old, new, current)?;
     }
     writer.finish()?;
     slicers::write_slicer_selection(package, &map.workbook, baseline, current)?;
@@ -513,17 +518,40 @@ fn write_names(package: &mut Package, workbook: &str, old: &[ibis_doc_model::Def
         let no_spaces = ibis_calc::formula::strip_formula_spaces(&qualified);
         to_file(&ibis_calc::formula::books_by_index(&no_spaces, books))
     };
+    let previous_by_key: std::collections::BTreeMap<_, _> = old.iter().map(|n| (key(n), n)).collect();
+    let current_by_key: std::collections::BTreeMap<_, _> = new.iter().enumerate().map(|(i, n)| (key(n), (i, n))).collect();
+    let current_by_origin: std::collections::BTreeMap<_, _> = new.iter().enumerate()
+        .filter_map(|(i, n)| n.source_index.map(|origin| (origin, (i, n)))).collect();
+    let mut written = std::collections::BTreeSet::new();
     for (e, k) in &elements {
-        match new.iter().find(|n| key(n) == *k) {
+        let Some(previous) = previous_by_key.get(k) else { continue; };
+        let replacement = match previous.source_index {
+            Some(index) => current_by_origin.get(&index),
+            None => current_by_key.get(k),
+        }.copied();
+        match replacement {
             None => doc.detach(*e),
-            Some(n) => {
-                if old.iter().find(|o| key(o) == *k).is_none_or(|o| o.formula != n.formula) {
+            Some((index, n)) => {
+                if !written.insert(index) {
+                    return Err(Error::new("定義名の元XML対応が重複しています"));
+                }
+                let old = previous;
+                if old.name != n.name { doc.set_attr(*e, "name", &n.name); }
+                if old.sheet != n.sheet {
+                    if let Some(sheet) = n.sheet { doc.set_attr(*e, "localSheetId", &sheet.to_string()); }
+                    else { doc.remove_attr(*e, "localSheetId"); }
+                }
+                if old.hidden != n.hidden {
+                    if n.hidden { doc.set_attr(*e, "hidden", "1"); }
+                    else { doc.remove_attr(*e, "hidden"); }
+                }
+                if old.formula != n.formula || old.sheet != n.sheet {
                     doc.set_text(*e, &format_formula(n));
                 }
             }
         }
     }
-    for n in new.iter().filter(|n| !elements.iter().any(|(_, k)| *k == key(n))) {
+    for (_, n) in new.iter().enumerate().filter(|(index, _)| !written.contains(index)) {
         let e = detached(doc, &format!("{prefix}definedName"));
         doc.set_attr(e, "name", &n.name);
         if let Some(i) = n.sheet {
@@ -1049,7 +1077,7 @@ fn repair_legacy_formulas(package: &mut Package, map: &SourceMap, baseline: &Pre
         return Ok(());
     }
     let vm = {
-        let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names: HashSet::new(), books: Vec::new() };
+        let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names: HashSet::new(), books: Vec::new(), pivot_caches: pivots::NewCaches::default() };
         writer.rich_spill_metadata().unwrap_or(None)
     };
     let Some(vm) = vm else { return Ok(()) };
@@ -1075,6 +1103,7 @@ struct Writer<'a> {
     styles: Option<StylesWriter>,
     strings: Option<StringsWriter>,
     calc: CalcChanges,
+    pivot_caches: pivots::NewCaches,
     /// The defined names that stand for more than one cell (lower case),
     /// for telling a dynamic array formula from a plain one.
     multi_names: HashSet<String>,
@@ -1127,7 +1156,7 @@ fn changed_cells<'s>(old: &'s Sheet, new: &'s Sheet) -> Vec<Change<'s>> {
 }
 
 impl Writer<'_> {
-    fn write_sheet(&mut self, part: &str, sheet_id: u32, sheet_name: &str, old: &Sheet, new: &Sheet) -> Result<(), Error> {
+    fn write_sheet(&mut self, part: &str, sheet_id: u32, sheet_name: &str, old: &Sheet, new: &Sheet, current: &Presentation) -> Result<(), Error> {
         // Cells, formats, sizes (hidden rows and columns too) and merged ranges can be saved so far.
         let bare = |s: &Sheet| Sheet {
             cells: Default::default(),
@@ -1214,6 +1243,10 @@ impl Writer<'_> {
             let doc = self.package.xml_mut(part)?;
             sizes::write_print(doc, &new.print)?;
         }
+        if old.print.header_footer.pictures != new.print.header_footer.pictures {
+            print_pictures::write(self.package, part, current,
+                &old.print.header_footer.pictures, &new.print.header_footer.pictures)?;
+        }
         if old.ignored_errors != new.ignored_errors {
             let doc = self.package.xml_mut(part)?;
             sizes::write_ignored_errors(doc, &new.ignored_errors)?;
@@ -1263,7 +1296,7 @@ impl Writer<'_> {
         }
         if old.pivots != new.pivots {
             let workbook = self.map.workbook.clone();
-            pivots::write_pivots(self.package, part, &workbook, &old.pivots, &new.pivots)?;
+            pivots::write_pivots(self.package, part, &workbook, &old.pivots, &new.pivots, &mut self.pivot_caches)?;
         }
         if old.validations != new.validations {
             let doc = self.package.xml_mut(part)?;
@@ -2640,17 +2673,19 @@ fn write_sheet_shape_labels(
     old_slide: &ibis_doc_model::Slide,
     new_slide: &ibis_doc_model::Slide,
 ) -> Result<(), Error> {
-    let has_shape_geometry_change = old_slide.shapes.iter().zip(&new_slide.shapes).any(|(o, n)| {
-        match (&o.kind, &n.kind) {
-            (ShapeKind::Auto(oa), ShapeKind::Auto(na)) => oa.geometry != na.geometry,
+    let has_shape_geometry_change = new_slide.shapes.iter().any(|new| {
+        match (old_slide.shape(new.id).map(|old| &old.kind), &new.kind) {
+            (Some(ShapeKind::Auto(old)), ShapeKind::Auto(new)) => old.geometry != new.geometry,
             _ => false,
         }
     });
     let has_visual_change = new_slide.shapes.iter().any(|n| old_slide.shapes.iter().find(|o| o.id == n.id).is_some_and(|o| super::pptx_shapes::visuals_differ(o, n)));
     let has_rotation_change = new_slide.shapes.iter().any(|n| old_slide.shapes.iter().find(|o| o.id == n.id).is_some_and(|o| o.rotation != n.rotation && !matches!(n.kind, ShapeKind::Chart(_))));
     let has_formula_change = old_slide.shape_formulas != new_slide.shape_formulas;
-    let has_warp_change = old_slide.shapes.iter().zip(&new_slide.shapes).any(|(o, n)| {
-        o.text_body().and_then(|b| b.warp.as_deref()) != n.text_body().and_then(|b| b.warp.as_deref())
+    let has_warp_change = new_slide.shapes.iter().any(|new| {
+        old_slide.shape(new.id).is_some_and(|old| {
+            old.text_body().and_then(|body| body.warp.as_deref()) != new.text_body().and_then(|body| body.warp.as_deref())
+        })
     });
     let has_picture_effects_change = new_slide.shapes.iter().any(|shape| {
         match (
@@ -4323,6 +4358,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
         }
         for (es, ns) in eg.series.iter_mut().zip(&ng.series) {
             es.fill = ns.fill.clone();
+            es.point_fills = ns.point_fills.clone();
             es.labels = ns.labels.clone();
             es.marker = ns.marker.clone();
             es.stroke = ns.stroke.clone();
@@ -4959,6 +4995,9 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 if o.fill != n.fill {
                     crate::save::pptx_chart::write_series_fill(doc, ser, &n.fill, &c, &a)?;
                 }
+                if o.point_fills != n.point_fills {
+                    crate::save::pptx_chart::write_point_fills(doc, ser, &o.point_fills, &n.point_fills, &c, &a)?;
+                }
                 if o.labels != n.labels {
                     crate::save::pptx_chart::write_labels(doc, ser, o.labels.as_ref(), n.labels.as_ref())?;
                     if let (Some(node),Some(labels))=(doc.child(ser,"dLbls"),n.labels.as_ref()){super::chart_format::text(doc,node,&labels.style,&c,&a);}
@@ -5153,8 +5192,10 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
             let prefix = prefix_of(doc, root);
             doc.set_attr(root, "ref", &area(t.range));
             if before.is_some_and(|b| b.name != t.name) {
-                doc.set_attr(root, "name", &t.name);
                 doc.set_attr(root, "displayName", &t.name);
+            }
+            if before.is_some_and(|b| b.object_name() != t.object_name()) {
+                doc.set_attr(root, "name", t.object_name());
             }
             if t.header_rows == 0 {
                 doc.set_attr(root, "headerRowCount", "0");
@@ -5190,19 +5231,42 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
             }
             if let Some(list) = doc.child(root, "tableColumns") {
                 let existing: Vec<NodeId> = doc.children_named(list, "tableColumn").collect();
-                let existing_len = existing.len();
-                let mut next = existing.iter().filter_map(|&c| doc.attr(c, "id")?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
-                for name in t.columns.iter().skip(existing_len) {
-                    let c = detached(doc, &format!("{prefix}tableColumn"));
-                    doc.set_attr(c, "id", &next.to_string());
-                    doc.set_attr(c, "name", name);
-                    next += 1;
-                    let n = doc.children(list).len();
-                    doc.insert(list, n, c);
+                let mut names: HashMap<String, (usize, NodeId)> = existing.iter().enumerate()
+                    .filter_map(|(index, &node)| doc.attr(node, "name").map(|name| (name.to_lowercase(), (index, node))))
+                    .collect();
+                let mut next = existing.iter().filter_map(|&c| doc.attr(c, "id")?.parse::<u32>().ok()).max().unwrap_or(0);
+                let preserve_positions = before.is_some_and(|prior| prior.columns.len() == t.columns.len())
+                    && existing.len() == t.columns.len()
+                    && t.columns.iter().enumerate().all(|(index, name)| {
+                        names.get(&name.to_lowercase()).is_none_or(|(previous, _)| *previous == index)
+                    });
+                let insert_at = existing.first().and_then(|first| doc.children(list).iter().position(|child| child == first))
+                    .unwrap_or_else(|| doc.children(list).len());
+                for &column in &existing {
+                    doc.detach(column);
                 }
-                let count = doc.children_named(list, "tableColumn").count();
-                doc.set_attr(list, "count", &count.to_string());
-                let cols: Vec<NodeId> = doc.children_named(list, "tableColumn").collect();
+                let mut cols = Vec::with_capacity(t.columns.len());
+                let mut old_positions = Vec::with_capacity(t.columns.len());
+                for (index, name) in t.columns.iter().enumerate() {
+                    let reused = if preserve_positions {
+                        Some((index, existing[index]))
+                    } else {
+                        names.remove(&name.to_lowercase())
+                    };
+                    let (source_index, column) = if let Some((previous, column)) = reused {
+                        (Some(previous), column)
+                    } else {
+                        next = next.checked_add(1).ok_or_else(|| Error::new("Table column ID limit exceeded"))?;
+                        let column = detached(doc, &format!("{prefix}tableColumn"));
+                        doc.set_attr(column, "id", &next.to_string());
+                        (None, column)
+                    };
+                    doc.set_attr(column, "name", name);
+                    doc.insert(list, insert_at + index, column);
+                    cols.push(column);
+                    old_positions.push(source_index);
+                }
+                doc.set_attr(list, "count", &cols.len().to_string());
                 // The 集計行's function or label of each column.
                 if before.is_some_and(|b| b.totals != t.totals) {
                     for (i, &c) in cols.iter().enumerate() {
@@ -5215,11 +5279,30 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
                             Some(l) => doc.set_attr(c, "totalsRowLabel", l),
                             None => doc.remove_attr(c, "totalsRowLabel"),
                         }
+                        let previous = old_positions[i].and_then(|index| before.and_then(|table| table.totals.get(index)));
+                        if previous.and_then(|total| total.formula.as_ref()) != total.formula.as_ref() {
+                            let original = doc.child(c, "totalsRowFormula");
+                            if let Some(formula) = &total.formula {
+                                let node = original.unwrap_or_else(|| {
+                                    let node = detached(doc, &format!("{prefix}totalsRowFormula"));
+                                    let at = doc.elements(c).find(|&child| matches!(doc.local_name(child), "xmlColumnPr" | "extLst"));
+                                    if let Some(at) = at {
+                                        doc.insert_before(at, node);
+                                    } else {
+                                        doc.insert(c, doc.children(c).len(), node);
+                                    }
+                                    node
+                                });
+                                doc.set_text(node, formula.trim_start_matches('='));
+                            } else if let Some(node) = original {
+                                doc.detach(node);
+                            }
+                        }
                     }
                 }
                 // Calculated column formulas (`<calculatedColumnFormula>`).
                 for (i, &c) in cols.iter().enumerate() {
-                    if i < existing_len && calc_before.get(i) == calc_after.get(i) {
+                    if old_positions[i].is_some_and(|previous| calc_before.get(previous) == calc_after.get(i)) {
                         continue;
                     }
                     match calc_after.get(i).and_then(Option::as_deref) {
@@ -5281,7 +5364,8 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
         let filter_area = CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range };
         let mut xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<table xmlns="{MAIN_NS}" id="{id}" name="{name}" displayName="{name}" ref="{area}"{header}{totals}>"#,
+<table xmlns="{MAIN_NS}" id="{id}" name="{object_name}" displayName="{name}" ref="{area}"{header}{totals}>"#,
+            object_name = esc(t.object_name()),
             name = esc(&t.name),
             area = area(t.range),
             header = if t.header_rows == 0 { r#" headerRowCount="0""# } else { "" },
@@ -5300,13 +5384,16 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
             if let Some(f) = &total.function {
                 extra += &format!(r#" totalsRowFunction="{}""#, esc(f));
             }
-            if let Some(formula) = calc_after.get(i).and_then(Option::as_deref) {
-                xml.push_str(&format!(
-                    r#"<tableColumn id="{}" name="{}"{extra}><calculatedColumnFormula>{}</calculatedColumnFormula></tableColumn>"#,
-                    i + 1,
-                    esc(c),
-                    esc(formula)
-                ));
+            let calculated = calc_after.get(i).and_then(Option::as_deref);
+            if calculated.is_some() || total.formula.is_some() {
+                xml.push_str(&format!(r#"<tableColumn id="{}" name="{}"{extra}>"#, i + 1, esc(c)));
+                if let Some(formula) = calculated {
+                    xml.push_str(&format!("<calculatedColumnFormula>{}</calculatedColumnFormula>", esc(formula)));
+                }
+                if let Some(formula) = &total.formula {
+                    xml.push_str(&format!("<totalsRowFormula>{}</totalsRowFormula>", esc(formula.trim_start_matches('='))));
+                }
+                xml.push_str("</tableColumn>");
             } else {
                 xml.push_str(&format!(r#"<tableColumn id="{}" name="{}"{extra}/>"#, i + 1, esc(c)));
             }

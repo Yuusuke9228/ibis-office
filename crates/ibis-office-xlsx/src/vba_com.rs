@@ -19,7 +19,7 @@ use windows::{
                 EXCEPINFO, FUNCDESC, IDispatch, INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
             },
             Ole::{
-                DISPID_NEWENUM, DISPID_PROPERTYPUT, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
+                DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
                 PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, SafeArrayCreate, SafeArrayGetDim,
                 SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
                 SafeArrayGetVartype, SafeArrayPutElement,
@@ -42,6 +42,8 @@ const MAX_ARRAY_ELEMENTS: usize = 65_536;
 const MAX_ARRAY_DIMENSIONS: usize = 8;
 const MAX_ARRAY_DEPTH: usize = 8;
 const MAX_ARRAY_TEXT_BYTES: usize = 8 * 1024 * 1024;
+mod adodb;
+mod msxml;
 fn automation_element_size(kind: VARENUM) -> Option<usize> {
     Some(match kind {
         VT_VARIANT => std::mem::size_of::<VARIANT>(),
@@ -195,6 +197,8 @@ enum ObjectKind {
     Matches,
     Match,
     SubMatches,
+    Ado(adodb::Kind),
+    Xml(msxml::Kind),
 }
 
 impl ObjectKind {
@@ -205,18 +209,33 @@ impl ObjectKind {
             Self::Matches => "MatchCollection",
             Self::Match => "Match",
             Self::SubMatches => "SubMatches",
+            Self::Ado(kind) => kind.name(),
+            Self::Xml(kind) => kind.name(),
         }
     }
 
     fn member_flags(self, member: &str) -> Option<DISPATCH_FLAGS> {
         match (self, member) {
             (Self::Dictionary, _) => dictionary_member_flags(member),
+            (Self::Ado(kind), _) => kind.flags(member),
+            (Self::Xml(kind), _) => kind.flags(member),
             (Self::RegExp, "test" | "replace" | "execute") => Some(DISPATCH_METHOD),
             (Self::RegExp, "pattern" | "ignorecase" | "global" | "multiline")
             | (Self::Matches | Self::SubMatches, "count" | "item")
             | (Self::Match, "value" | "firstindex" | "length" | "submatches") => {
                 Some(DISPATCH_PROPERTYGET)
             }
+            _ => None,
+        }
+    }
+
+    fn child(self, member: &str) -> Option<Self> {
+        match (self, member) {
+            (Self::RegExp, "execute") => Some(Self::Matches),
+            (Self::Matches, "item" | "_newenum") => Some(Self::Match),
+            (Self::Match, "submatches") => Some(Self::SubMatches),
+            (Self::Ado(kind), _) => kind.child(member).map(Self::Ado),
+            (Self::Xml(kind), _) => kind.child(member).map(Self::Xml),
             _ => None,
         }
     }
@@ -230,30 +249,67 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
-    pub(crate) fn create(&mut self, name: &str) -> Result<Value, HostError> {
-        let (kind, clsid) = if name.eq_ignore_ascii_case("Scripting.Dictionary") {
-            (ObjectKind::Dictionary, DICTIONARY_CLSID)
-        } else if name.eq_ignore_ascii_case("VBScript.RegExp") {
-            (
+    fn approved_class(name: &str) -> Result<(ObjectKind, GUID), HostError> {
+        if name.eq_ignore_ascii_case("Scripting.Dictionary") {
+            Ok((ObjectKind::Dictionary, DICTIONARY_CLSID))
+        } else if name.eq_ignore_ascii_case("VBScript.RegExp") || name.eq_ignore_ascii_case("VBScript.RegExp.55") {
+            Ok((
                 ObjectKind::RegExp,
                 GUID::from_u128(0x3f4daca4_160d_11d2_a8e9_00104b365c9f),
-            )
+            ))
+        } else if let Some((kind, clsid)) = adodb::class(name) {
+            Ok((ObjectKind::Ado(kind), clsid))
+        } else if name.eq_ignore_ascii_case("MSXML2.DOMDocument.6.0") {
+            Ok((ObjectKind::Xml(msxml::Kind::Document), msxml::DOCUMENT))
         } else {
-            return Err(HostError::new(429, "The COM class is unavailable to VBA"));
-        };
-        if self.objects.len() >= MAX_OBJECTS {
-            return Err(HostError::new(28, "VBA COM object limit exceeded"));
+            Err(HostError::new(429, "The COM class is unavailable to VBA"))
         }
+    }
+
+    fn enter_apartment(&mut self) -> Result<(), HostError> {
         if self.apartment.is_none() {
             self.apartment =
                 Some(Apartment::enter().map_err(|e| HostError::new(429, e.to_string()))?);
         }
+        Ok(())
+    }
+
+    pub(crate) fn create(&mut self, name: &str) -> Result<Value, HostError> {
+        let (kind, clsid) = Self::approved_class(name)?;
+        if self.objects.len() >= MAX_OBJECTS {
+            return Err(HostError::new(28, "VBA COM object limit exceeded"));
+        }
+        self.enter_apartment()?;
         // Only these pinned in-process classes can be activated by a workbook.
         let dispatch = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| HostError::new(429, error.to_string()))?;
-        let handle = ObjectHandle(COM_OBJECT_BASE + self.objects.len() as u64);
-        self.objects.push((kind, dispatch));
-        Ok(Value::Object(handle))
+        if kind == ObjectKind::Xml(msxml::Kind::Document) {
+            let off = Value::Boolean(false);
+            for property in ["async", "resolveexternals", "validateonparse"] {
+                invoke_id(&dispatch, resolve_member(&dispatch, property)?, DISPATCH_PROPERTYPUT,
+                    std::iter::once(&off), None)?;
+            }
+            let prohibit_dtd = Value::Text("ProhibitDTD".into());
+            let on = Value::Boolean(true);
+            invoke_id(&dispatch, resolve_member(&dispatch, "setProperty")?, DISPATCH_METHOD,
+                [&on, &prohibit_dtd].into_iter(), None)?;
+        }
+        self.retain_dispatch(dispatch, kind)
+    }
+
+    pub(crate) fn active(&mut self, name: &str) -> Result<Value, HostError> {
+        let (kind, clsid) = Self::approved_class(name)?;
+        if matches!(kind, ObjectKind::Xml(_)) {
+            return Err(HostError::new(429, "The caller must create its own XML parser"));
+        }
+        self.enter_apartment()?;
+        let mut active = None;
+        // The apartment is live and the output slot is writable for this call.
+        unsafe { GetActiveObject(&clsid, None, &mut active) }
+            .map_err(|error| HostError::new(429, error.to_string()))?;
+        let dispatch: IDispatch = active.and_then(|object| object.cast().ok())
+            .ok_or_else(|| HostError::new(429, "The active COM object has no Automation interface"))?;
+        self.retain_dispatch(dispatch, kind)
     }
 
     fn get(&self, object: ObjectHandle) -> Option<&IDispatch> {
@@ -271,6 +327,27 @@ impl Objects {
         self.kind(object).map(ObjectKind::name)
     }
 
+    pub(crate) fn supports_xml_type(&self, object: ObjectHandle, class: &str) -> bool {
+        let Some(ObjectKind::Xml(kind)) = self.kind(object) else {
+            return false;
+        };
+        if kind.name().eq_ignore_ascii_case(class)
+            || class.eq_ignore_ascii_case("IXMLDOMNode")
+                && matches!(kind, msxml::Kind::Document | msxml::Kind::Element | msxml::Kind::Node)
+        {
+            return true;
+        }
+        if kind == msxml::Kind::Node && class.eq_ignore_ascii_case("IXMLDOMElement") {
+            return self.get(object).is_some_and(|dispatch| {
+                resolve_member(dispatch, "nodeType")
+                    .and_then(|member| invoke_id(dispatch, member, DISPATCH_PROPERTYGET, std::iter::empty(), Some(self)))
+                    .and_then(|result| result.into_value_with_objects(Some(self)))
+                    .is_ok_and(|result| matches!(result, Value::Integer(1) | Value::Long(1)))
+            });
+        }
+        false
+    }
+
     fn member_flags(&self, object: ObjectHandle, name: &str) -> Option<DISPATCH_FLAGS> {
         self.kind(object)?.member_flags(name)
     }
@@ -286,6 +363,10 @@ impl Objects {
             }
         }
         .ok_or_else(|| HostError::new(13, "Expected a COM match object"))?;
+        self.retain_dispatch(dispatch, kind)
+    }
+
+    fn retain_dispatch(&mut self, dispatch: IDispatch, kind: ObjectKind) -> Result<Value, HostError> {
         let identity = dispatch
             .cast::<IUnknown>()
             .map_err(|e| HostError::new(440, e.to_string()))?;
@@ -313,6 +394,13 @@ impl Objects {
 
     pub(crate) fn contains(&self, object: ObjectHandle) -> bool {
         self.get(object).is_some()
+    }
+
+    pub(crate) fn accepts_object_assignment(&self, object: ObjectHandle, name: &str) -> bool {
+        matches!((self.kind(object), name),
+            (Some(ObjectKind::Dictionary), "item")
+            | (Some(ObjectKind::Ado(adodb::Kind::Command | adodb::Kind::Recordset)), "activeconnection")
+            | (Some(ObjectKind::Ado(adodb::Kind::Recordset)), "source"))
     }
 
     pub(crate) fn parameter_names(
@@ -401,7 +489,7 @@ impl Objects {
     }
 
     pub(crate) fn member_with_array_references(
-        &self,
+        &mut self,
         object: ObjectHandle,
         name: &str,
         arguments: &[Value],
@@ -412,6 +500,9 @@ impl Objects {
             .get(object)
             .zip(self.member_flags(object, name))
             .ok_or_else(|| HostError::new(438, "COM member is unavailable"))?;
+        if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
+            kind.validate_call(name, arguments)?;
+        }
         let parameters = self.writable_parameters(object, name, arguments.len())?;
         let mut slots = vec![None; arrays.len()];
         for (position, kind, out) in parameters {
@@ -431,7 +522,7 @@ impl Objects {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| HostError::new(450, "Missing COM parameter descriptor"))?;
-        invoke_references(
+        let (value, updates) = dispatch_references(
             dispatch,
             resolve_member(dispatch, name)?,
             flags,
@@ -440,7 +531,8 @@ impl Objects {
             arrays,
             &slots,
             Some(self),
-        )
+        )?;
+        Ok((self.decode_member_result(object, name, value)?, updates))
     }
 
     pub(crate) fn member(
@@ -449,10 +541,19 @@ impl Objects {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if name == "item" && self.kind(object) == Some(ObjectKind::Ado(adodb::Kind::Recordset)) {
+            let Some(Value::Object(fields)) = self.member(object, "fields", &[])? else {
+                return Err(HostError::new(91, "Recordset fields are unavailable"));
+            };
+            return self.member(fields, "item", arguments);
+        }
         let Some((dictionary, flags)) = self.get(object).zip(self.member_flags(object, name))
         else {
             return Ok(None);
         };
+        if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
+            kind.validate_call(name, arguments)?;
+        }
         let value = invoke_id(
             dictionary,
             resolve_member(dictionary, name)?,
@@ -460,16 +561,22 @@ impl Objects {
             arguments.iter().rev(),
             Some(self),
         )?;
-        let child = match (self.kind(object), name) {
-            (Some(ObjectKind::RegExp), "execute") => Some(ObjectKind::Matches),
-            (Some(ObjectKind::Matches), "item") => Some(ObjectKind::Match),
-            (Some(ObjectKind::Match), "submatches") => Some(ObjectKind::SubMatches),
-            _ => None,
-        };
-        match child {
-            Some(kind) => self.retain_result(value, kind).map(Some),
-            None => value.into_value_with_objects(Some(self)).map(Some),
+        self.decode_member_result(object, name, value).map(Some)
+    }
+
+    fn decode_member_result(&mut self, object: ObjectHandle, name: &str, value: Variant) -> Result<Value, HostError> {
+        let child = self.kind(object).and_then(|kind| kind.child(name));
+        if let Some(child) = child {
+            // The owned VARIANT keeps the interface pointer live until registration.
+            let raw = unsafe { &value.0.Anonymous.Anonymous };
+            match raw.vt {
+                VT_DISPATCH if unsafe { raw.Anonymous.pdispVal.is_none() } => return Ok(Value::Nothing),
+                VT_UNKNOWN if unsafe { raw.Anonymous.punkVal.is_none() } => return Ok(Value::Nothing),
+                VT_DISPATCH | VT_UNKNOWN => return self.retain_result(value, child),
+                _ => {}
+            }
         }
+        value.into_value_with_objects(Some(self))
     }
 
     pub(crate) fn set_member(
@@ -482,20 +589,22 @@ impl Objects {
         let dictionary = self
             .get(object)
             .ok_or_else(|| HostError::new(91, "COM object is unavailable"))?;
-        if !matches!(
+        if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
+            kind.validate_write(name, value)?;
+        } else if !matches!(
             (self.kind(object), name),
             (Some(ObjectKind::Dictionary), "item" | "key" | "comparemode")
                 | (
                     Some(ObjectKind::RegExp),
                     "global" | "pattern" | "ignorecase" | "multiline"
                 )
-        ) {
+        ) && !matches!(self.kind(object), Some(ObjectKind::Ado(kind)) if kind.writable(name)) {
             return Err(HostError::new(438, "The COM property cannot be assigned"));
         }
         invoke_id(
             dictionary,
             resolve_member(dictionary, name)?,
-            if name == "item" && matches!(value, Value::Object(_) | Value::Nothing) {
+            if self.accepts_object_assignment(object, name) && matches!(value, Value::Object(_) | Value::Nothing) {
                 DISPATCH_PROPERTYPUTREF
             } else {
                 DISPATCH_PROPERTYPUT
@@ -536,11 +645,7 @@ impl Objects {
             if items.len() == MAX_COLLECTION_ITEMS {
                 return Err(HostError::new(28, "VBA COM enumeration limit exceeded"));
             }
-            let item = if self.kind(object) == Some(ObjectKind::Matches) {
-                self.retain_result(item, ObjectKind::Match)?
-            } else {
-                item.into_value_with_objects(Some(self))?
-            };
+            let item = self.decode_member_result(object, "_newenum", item)?;
             if let Value::Text(key) = &item {
                 text_bytes += key.len();
                 if text_bytes > MAX_COLLECTION_TEXT_BYTES {
@@ -586,7 +691,7 @@ fn safe_array_element(array: &TYPEDESC) -> Option<VARENUM> {
     automation_element_size(element).map(|_| element)
 }
 
-/// Read array descriptors for the arguments that are present at the call site.
+/// Read writable Automation descriptors for arguments present at the call site.
 /// The caller must keep the complete COM descriptor alive for this call.
 unsafe fn supplied_writable_parameters(
     function: &FUNCDESC,
@@ -640,6 +745,7 @@ unsafe fn supplied_writable_parameters(
                 | VT_R8
                 | VT_DATE
                 | VT_CY
+                | VT_DECIMAL
                 | VT_BOOL
                 | VT_BSTR
                 | VT_ERROR
@@ -805,6 +911,7 @@ fn invoke_with_array_references(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn invoke_references(
     object: &IDispatch,
     member: i32,
@@ -815,18 +922,54 @@ fn invoke_references(
     slots: &[(i16, bool)],
     objects: Option<&Objects>,
 ) -> Result<(Value, Vec<Value>), HostError> {
+    let (value, outputs) = dispatch_references(object, member, flags, arguments, references, values, slots, objects)?;
+    Ok((value.into_value_with_objects(objects)?, outputs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_references(
+    object: &IDispatch,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    arguments: &[Value],
+    references: &[Option<usize>],
+    values: &[&Value],
+    slots: &[(i16, bool)],
+    objects: Option<&Objects>,
+) -> Result<(Variant, Vec<Value>), HostError> {
     if arguments.len() != references.len() || values.len() != slots.len() {
         return Err(HostError::new(450, "Invalid COM argument mapping"));
     }
+    let mut decimals = values
+        .iter()
+        .zip(slots)
+        .map(|(value, &(kind, out))| {
+            if VARENUM(kind as u16) != VT_DECIMAL {
+                return Ok(None);
+            }
+            if out {
+                return Ok(Some(DECIMAL::default()));
+            }
+            let Value::Decimal(_) = value else {
+                return Err(HostError::new(13, "COM ByRef input type mismatch"));
+            };
+            let variant = Variant::from_value_with_objects(value, objects)?;
+            // A standalone DECIMAL reserves this field. VARIANT uses the same
+            // bytes for its tag, so clear them before passing a DECIMAL*.
+            let mut decimal = unsafe { variant.0.Anonymous.decVal };
+            decimal.wReserved = 0;
+            Ok(Some(decimal))
+        })
+        .collect::<Result<Vec<_>, HostError>>()?;
     let mut owners = values
         .iter()
         .zip(slots)
         .map(|(value, &(kind, out))| {
             let kind = VARENUM(kind as u16);
+            if kind == VT_DECIMAL || out && kind == VT_VARIANT {
+                return Ok(Variant(VARIANT::default()));
+            }
             if out {
-                if kind == VT_VARIANT {
-                    return Ok(Variant(VARIANT::default()));
-                }
                 return Ok(Variant::from_parts(kind, VARIANT_0_0_0::default()));
             }
             let owner = Variant::from_value_with_objects(value, objects)?;
@@ -836,13 +979,15 @@ fn invoke_references(
             Ok(owner)
         })
         .collect::<Result<Vec<_>, HostError>>()?;
-    // Backing VARIANTs remain stationary until Invoke returns. A VARIANT* points to
-    // its header, while scalar, BSTR* and SAFEARRAY** point into its payload union.
+    // All backing values stay at stable addresses until Invoke returns.
     let fields: Vec<_> = owners
         .iter_mut()
+        .zip(&mut decimals)
         .zip(slots)
-        .map(|(owner, &(kind, _))| {
-            let pointer: *mut std::ffi::c_void = if kind as u16 == VT_VARIANT.0 {
+        .map(|((owner, decimal), &(kind, _))| {
+            let pointer: *mut std::ffi::c_void = if let Some(decimal) = decimal {
+                (decimal as *mut DECIMAL).cast()
+            } else if kind as u16 == VT_VARIANT.0 {
                 (&raw mut owner.0).cast()
             } else {
                 unsafe { (&raw mut (*owner.0.Anonymous.Anonymous).Anonymous).cast() }
@@ -860,18 +1005,25 @@ fn invoke_references(
             };
             let &(kind, pointer) = fields
                 .get(*index)
-                .ok_or_else(|| HostError::new(450, "Invalid COM array reference"))?;
+                .ok_or_else(|| HostError::new(450, "Invalid COM reference slot"))?;
             Ok(Variant::from_parts(
                 VARENUM(kind.0 | VT_BYREF.0),
                 VARIANT_0_0_0 { byref: pointer },
             ))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let result = dispatch(object, member, flags, &mut encoded)?.into_value_with_objects(objects)?;
+    let result = dispatch(object, member, flags, &mut encoded)?;
     drop(encoded);
     let updates = owners
         .into_iter()
-        .map(|v| v.into_value_with_objects(objects))
+        .zip(decimals)
+        .map(|(value, decimal)| {
+            if let Some(decimal) = decimal {
+                decode_decimal(decimal)
+            } else {
+                value.into_value_with_objects(objects)
+            }
+        })
         .collect::<Result<_, _>>()?;
     Ok((result, updates))
 }
@@ -1524,6 +1676,25 @@ mod tests {
             let arguments = unsafe { std::slice::from_raw_parts(parameters.rgvarg, 2) };
             let first = unsafe { &*arguments[1].Anonymous.Anonymous };
             let second = unsafe { &*arguments[0].Anonymous.Anonymous };
+            if member == 7 {
+                let kind = VARENUM(VT_DECIMAL.0 | VT_BYREF.0);
+                if first.vt != kind || second.vt != kind {
+                    return Err(DISP_E_TYPEMISMATCH.into());
+                }
+                let original = unsafe { first.Anonymous.byref.cast::<DECIMAL>().as_mut() }
+                    .ok_or(E_INVALIDARG)?;
+                let output = unsafe { second.Anonymous.byref.cast::<DECIMAL>().as_mut() }
+                    .ok_or(E_INVALIDARG)?;
+                if original.wReserved != 0
+                    || output.wReserved != 0
+                    || unsafe { output.Anonymous2.Lo64 } != 0
+                {
+                    return Err(E_INVALIDARG.into());
+                }
+                *output = *original;
+                original.Anonymous2.Lo64 = unsafe { original.Anonymous2.Lo64 } + 1;
+                return Ok(());
+            }
             if member == 5 || member == 6 {
                 if first.vt != VARENUM(VT_I4.0 | VT_BYREF.0)
                     || second.vt != VARENUM(VT_VARIANT.0 | VT_BYREF.0)
@@ -1677,6 +1848,30 @@ mod tests {
         }
         assert_eq!(*values[0], Value::Long(5));
         assert_eq!(*values[1], Value::Text("old value".into()));
+    }
+
+    #[test]
+    fn vba_decimal_inout_and_output_keep_all_96_native_bits() {
+        let dispatch: IDispatch = ArrayEditor.into();
+        let input = Value::from_decimal_parts(-70_000_000_000_000_000_001, 8).unwrap();
+        let (_, actual) = invoke_references(
+            &dispatch,
+            7,
+            DISPATCH_METHOD,
+            &[Value::Empty, Value::Empty],
+            &[Some(0), Some(1)],
+            &[&input, &Value::Empty],
+            &[(VT_DECIMAL.0 as i16, false), (VT_DECIMAL.0 as i16, true)],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            actual,
+            [
+                Value::from_decimal_parts(-70_000_000_000_000_000_002, 8).unwrap(),
+                input
+            ]
+        );
     }
 
     #[test]

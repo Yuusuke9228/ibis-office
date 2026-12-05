@@ -10,6 +10,7 @@ publish.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 codepage = "0.1"
 encoding_rs = "0.8"
+fancy-regex = { version = "~0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
 icu_collator = "~2.3.0"
 icu_locale_core = "~2.3.0"
 icu_normalizer = { version = "~2.3.0", default-features = false, features = ["compiled_data"] }

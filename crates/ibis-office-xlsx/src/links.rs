@@ -133,7 +133,7 @@ impl SlideEditor {
     pub(crate) fn remove_cell_link(&mut self, cx: &mut Context<Self>) {
         let Some(range) = self.selected_range() else { return };
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetHyperlink { sheet: slide, range, link: None })]) {
+        if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SetHyperlink { sheet: slide, range, link: None })], cx) {
             log::warn!("removing a link rejected: {err}");
         }
         cx.notify();

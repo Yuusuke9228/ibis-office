@@ -167,6 +167,7 @@ struct SlidePicture {
     resources: Rc<Resources>,
     /// A printed sheet's header and footer, in pixels of the page.
     marks: Vec<crate::xlsx::header_footer::PageMark>,
+    graphics: Vec<crate::xlsx::header_footer::GraphicMark>,
     /// Black lines on the page (x, y, width, height in pixels): printed
     /// row and column headings' frame.
     rules: Vec<(f32, f32, f32, f32)>,
@@ -219,6 +220,7 @@ impl Render for SlidePicture {
                     })),
             ),
         )
+        .children(crate::xlsx::header_footer::graphic_elements(&self.graphics, 1., res))
         .when(!self.marks.is_empty() || !self.rules.is_empty(), |d| {
             let (marks, rules) = (self.marks.clone(), self.rules.clone());
             d.child(
@@ -1088,7 +1090,7 @@ impl crate::export_text::TextLayer for SlideTextLayer<'_> {
         let shape_positions = positions.clone();
         let window = self
             .cx
-            .open_window(window_size, |_, app| app.new(|_| SlidePicture { slide, scale, size: window_size, origin: (0.0, 0.0), inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions }))
+            .open_window(window_size, |_, app| app.new(|_| SlidePicture { slide, scale, size: window_size, origin: (0.0, 0.0), inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), graphics: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions }))
             .ok()?;
         let picture = if self.vector {
             // Only recorded: the PDF is made of the record.
@@ -1223,8 +1225,29 @@ pub fn row_heights(mut presentation: Presentation, out: Option<&Path>) -> Result
 
 /// Export `presentation` as `options` say. Prints each file written.
 pub fn export(presentation: Presentation, options: &Options) -> Result<(), String> {
+    export_with_pdf_options(presentation, options, None, false)
+}
+
+pub(crate) fn export_with_pdf_options(
+    presentation: Presentation,
+    options: &Options,
+    page_span: Option<(usize, Option<usize>)>,
+    workbook_properties: bool,
+) -> Result<(), String> {
+    if (page_span.is_some() || workbook_properties)
+        && (options.format != Format::Pdf || presentation.workbook.is_none())
+    {
+        return Err("PDF page and property options require a workbook and vector PDF output".into());
+    }
+    let properties = workbook_properties.then(|| presentation.properties.clone());
     let made = render(presentation, options)?;
-    if let Some(writer) = made.writer {
+    if let Some(mut writer) = made.writer {
+        if let Some((first, last)) = page_span {
+            writer.keep_page_span(first, last)?;
+        }
+        if let Some(properties) = properties {
+            writer.set_workbook_properties(properties);
+        }
         let path = options.out_dir.join(format!("{}.pdf", options.name));
         let finished = finish_pdf(writer)?;
         for warning in &finished.warnings {
@@ -1685,7 +1708,7 @@ pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Resul
                     }
                     let resources = resources.clone();
                     let window = cx
-                        .open_window(window_size, |_, app| app.new(|_| SlidePicture { slide, scale, size: window_size, origin, inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions: link_positions.clone() }))
+                        .open_window(window_size, |_, app| app.new(|_| SlidePicture { slide, scale, size: window_size, origin, inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), graphics: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions: link_positions.clone() }))
                         .map_err(|e| format!("Cannot create the window for drawing: {e}"))?;
                     cx.update_window(window.into(), |_, window, _| {
                         window.record_paints();
@@ -1762,7 +1785,7 @@ pub(crate) fn render(mut presentation: Presentation, options: &Options) -> Resul
         let resources = resources.clone();
         let shape_positions = Rc::new(RefCell::new(Vec::new()));
         let window = cx
-            .open_window(window_size, |_, app| app.new(|_| SlidePicture { slide, scale, size: window_size, origin, inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions: shape_positions.clone() }))
+            .open_window(window_size, |_, app| app.new(|_| SlidePicture { slide, scale, size: window_size, origin, inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), graphics: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions: shape_positions.clone() }))
             .map_err(|e| format!("Cannot create the window for drawing: {e}"))?;
         // Pictures decode asynchronously; draw until they have all arrived.
         let mut image = None;
@@ -1913,7 +1936,7 @@ fn print_sheet(
         .unwrap_or_default();
     let window = cx
         .open_window(window_size, |_, app| {
-            app.new(|_| SlidePicture { slide, scale: px_per_emu, size: window_size, origin: (0.0, 0.0), inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions: Rc::new(RefCell::new(Vec::new())) })
+            app.new(|_| SlidePicture { slide, scale: px_per_emu, size: window_size, origin: (0.0, 0.0), inset: (0.0, 0.0), view: window_size, resources, marks: Vec::new(), graphics: Vec::new(), extra: Vec::new(), rules: Vec::new(), shape_positions: Rc::new(RefCell::new(Vec::new())) })
         })
         .map_err(|e| format!("Cannot create the window for drawing: {e}"))?;
     cx.update_window(window.into(), |_, window, _| {
@@ -1975,6 +1998,7 @@ fn print_sheet(
                 let (cut_x, cut_y) = (if more_columns { 0.25 } else { 0.0 }, if more_rows { 0.25 } else { 0.0 });
                 picture.view = gpui_kit::size(px((view.0 * PX_PER_EMU) as f32 - cut_x), px((view.1 * PX_PER_EMU) as f32 - cut_y));
                 picture.marks = crate::xlsx::header_footer::page_marks(print, default_style, scale as f32, (pages_before + i) as u32 + 1, pages_in_all.max(pages_before + pages.len()) as u32, &sheet_name, file_name, &picture.resources);
+                picture.graphics = crate::xlsx::header_footer::page_graphics(print, scale as f32, (pages_before + i) as u32 + 1);
                 picture.rules.clear();
                 if print.headings && let Some(sheet) = picture.slide.shapes.iter().find_map(|s| match &s.kind {
                     ibis_doc_model::ShapeKind::Sheet(sheet) => Some((s.frame, sheet.clone())),

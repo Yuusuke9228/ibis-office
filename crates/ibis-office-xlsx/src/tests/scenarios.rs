@@ -9136,6 +9136,7 @@ fn options006_error_check() {
     s.update(|e, _, cx| {
         let slide = e.current_slide;
         let table = ibis_doc_model::SheetTable {
+            object_name: None,
             name: "SalesTable".into(),
             range: ibis_doc_model::CellRange { first_row: 9, last_row: 12, first_column: 2, last_column: 3 },
             header_rows: 1,
@@ -16327,6 +16328,7 @@ fn pivot001_table_source() {
     s.update(|e, _, _| {
         let mut wb = e.presentation().workbook.as_deref().cloned().unwrap_or_default();
         wb.names.push(ibis_doc_model::DefinedName {
+            source_index: None,
             name: "売上データ".to_string(),
             sheet: None,
             formula: "ピボット!$J$1:$P$41".to_string(),
@@ -16815,6 +16817,7 @@ fn cf012_databar_negative_and_axis() {
         ranges: vec![ibis_doc_model::CellRange { first_row: 0, last_row: 4, first_column: 0, last_column: 0 }],
         rules: vec![ibis_doc_model::CfRule {
             kind: ibis_doc_model::CfKind::DataBar {
+                show_value: true,
                 min: ibis_doc_model::CfValue { kind: "min".into(), value: None, gte: true },
                 max: ibis_doc_model::CfValue { kind: "max".into(), value: None, gte: true },
                 color: ibis_doc_model::Rgb(0x00FF00),
@@ -17273,6 +17276,7 @@ fn view016_custom_views_register_show_delete_and_table_exclusion() {
     s.update(|e, _, cx| {
         let slide = e.current_slide;
         let table = ibis_doc_model::SheetTable {
+            object_name: None,
             name: "Table1".into(),
             range: ibis_doc_model::CellRange {
                 first_row: 0,
@@ -19144,6 +19148,7 @@ fn file013_compatibility_check() {
 
     // (B) テーブル（Table）を追加 (Minor loss)
     let table = ibis_doc_model::SheetTable {
+        object_name: None,
         name: "SalesTable".into(),
         range: ibis_doc_model::CellRange { first_row: 2, last_row: 5, first_column: 0, last_column: 1 },
         header_rows: 1,

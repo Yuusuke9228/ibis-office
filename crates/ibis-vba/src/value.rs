@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap, rc::Rc, sync::Arc};
 
 use rust_decimal::{
     Decimal,
     prelude::{FromPrimitive, ToPrimitive},
 };
 
-use crate::syntax::{Binary, Type, Unary};
+use crate::syntax::{Binary, RecordType, Type, Unary};
 use crate::{ClassObject, ObjectHandle, VbaArray};
 
 pub(crate) const VB_OBJECT_ERROR: i32 = -2_147_221_504;
@@ -407,6 +407,30 @@ pub enum Value {
     Object(ObjectHandle),
     Instance(ClassObject),
     Array(Box<VbaArray>),
+    /// A value of a VBA user-defined type.
+    Record(VbaRecord),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VbaRecord {
+    pub(crate) layout: Arc<RecordType>,
+    fields: Rc<BTreeMap<usize, Value>>,
+}
+
+impl VbaRecord {
+    pub fn name(&self) -> &str { &self.layout.name }
+
+    pub(crate) fn read(&self, index: usize) -> Value {
+        self.fields.get(&index).cloned().unwrap_or_else(|| Value::default_for(&self.layout.fields[index].1))
+    }
+
+    pub(crate) fn write(&mut self, index: usize, value: Value) {
+        Rc::make_mut(&mut self.fields).insert(index, value);
+    }
+}
+
+impl Value {
+
 }
 
 pub(crate) type Fault = (u16, &'static str);
@@ -924,6 +948,7 @@ impl Value {
             Self::Boolean(_) => 11,
             Self::Missing | Self::Error(_) => 10,
             Self::Array(array) => array.type_code(),
+            Self::Record(_) => 36,
         }
     }
 
@@ -931,6 +956,7 @@ impl Value {
         match kind {
             Type::Variant => Self::Empty,
             Type::Object | Type::Class(_) => Self::Nothing,
+            Type::Record(layout) => Self::Record(VbaRecord { layout: Arc::clone(layout), fields: Rc::default() }),
             Type::Byte => Self::Byte(0),
             Type::Integer => Self::Integer(0),
             Type::Long => Self::Long(0),
@@ -954,7 +980,7 @@ impl Value {
             Self::Null => Err(NULL_USE),
             Self::Missing => Err(MISSING),
             Self::Error(_) | Self::Utf16(_) | Self::ByteString(_) => Err(MISMATCH),
-            Self::Object(_) | Self::Nothing | Self::Instance(_) | Self::Array(_) => Err(MISMATCH),
+            Self::Object(_) | Self::Nothing | Self::Instance(_) | Self::Array(_) | Self::Record(_) => Err(MISMATCH),
             Self::Byte(value) => Ok(f64::from(*value)),
             Self::Integer(value) => Ok(f64::from(*value)),
             Self::Single(value) => Ok(f64::from(*value)),
@@ -997,6 +1023,7 @@ impl Value {
             Self::Object(_) => "Object".into(),
             Self::Instance(instance) => instance.class_name().into(),
             Self::Array(array) => array.type_name(),
+            Self::Record(record) => record.name().into(),
         }
     }
 
@@ -1174,6 +1201,9 @@ impl Value {
             return Err(MISSING);
         }
         match kind {
+            Type::Record(expected) if matches!(&self, Self::Record(record) if record.layout == *expected) => Ok(self),
+            Type::Record(_) => Err(MISMATCH),
+            _ if matches!(self, Self::Record(_)) => Err(MISMATCH),
             Type::Variant => Ok(self),
             Type::Byte
             | Type::Integer

@@ -2815,6 +2815,7 @@ fn tables_made_and_grown_are_saved() {
     }
     d.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: s, index: 0, table: Some(grown.clone()), cells: grown_cells })]).unwrap();
     let made = SheetTable {
+        object_name: None,
         name: "テーブル2".into(),
         range: CellRange { first_row: 9, last_row: 11, first_column: 0, last_column: 1 },
         header_rows: 1,
@@ -4560,6 +4561,7 @@ fn pivot_table_source_and_defined_name_source_roundtrip() {
 
     let table_range = original_source.range.unwrap_or(CellRange { first_row: 0, last_row: 10, first_column: 0, last_column: 3 });
     src_sheet.tables.push(ibis_doc_model::SheetTable {
+        object_name: None,
         name: "MySalesTable".to_string(),
         range: table_range,
         header_rows: 1,
@@ -4573,6 +4575,7 @@ fn pivot_table_source_and_defined_name_source_roundtrip() {
     let mut wb = d.presentation().workbook.as_deref().cloned().unwrap_or_default();
     let src_sheet_name = d.presentation().slide(source_slide_id).and_then(|s| s.name.clone()).unwrap_or_else(|| "Sheet1".to_string());
     wb.names.push(ibis_doc_model::DefinedName {
+        source_index: None,
         name: "MyNamedRange".to_string(),
         sheet: None,
         formula: format!("{}!$A${}:$D${}", src_sheet_name, table_range.first_row + 1, table_range.last_row + 1),
@@ -7021,6 +7024,7 @@ fn conditional_databar_negative_and_axis_roundtrip() {
     // 1. データバー規則 2 件（グラデーション負軸付き、単色Midpoint軸付き）を作成
     let rule_gradient = CfRule {
         kind: CfKind::DataBar {
+            show_value: true,
             min: CfValue { kind: "autoMin".into(), value: None, gte: true },
             max: CfValue { kind: "autoMax".into(), value: None, gte: true },
             color: Rgb(0x638EC6),
@@ -7046,6 +7050,7 @@ fn conditional_databar_negative_and_axis_roundtrip() {
 
     let rule_solid = CfRule {
         kind: CfKind::DataBar {
+            show_value: true,
             min: CfValue { kind: "min".into(), value: None, gte: true },
             max: CfValue { kind: "max".into(), value: None, gte: true },
             color: Rgb(0x63C384),

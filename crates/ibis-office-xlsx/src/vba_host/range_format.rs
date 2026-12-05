@@ -16,6 +16,18 @@ use super::{
 
 const FONT_BASE: u64 = 1 << 57;
 const INTERIOR_BASE: u64 = 1 << 56;
+const DISPLAY_OFFSET: u64 = MAX_RANGE_OBJECTS as u64;
+const DISPLAY_OBJECT_BASE: u64 = FONT_BASE + 2 * DISPLAY_OFFSET;
+
+pub(super) fn display_format_object(range: ObjectHandle) -> Value {
+    Value::Object(ObjectHandle(DISPLAY_OBJECT_BASE + range.0))
+}
+
+pub(super) fn display_format_range(object: ObjectHandle) -> Option<ObjectHandle> {
+    let offset = object.0.checked_sub(DISPLAY_OBJECT_BASE)?;
+    (offset < DISPLAY_OFFSET).then_some(ObjectHandle(offset))
+}
+
 pub(super) const XL_COLOR_INDEX_NONE: i32 = -4142;
 const HORIZONTAL_ALIGNMENT: [(&str, i32, CellAlign); 8] = [
     ("general", 1, CellAlign::General),
@@ -223,14 +235,16 @@ impl RangeFormat {
         Value::Object(ObjectHandle(self.base() + range.0))
     }
 
-    pub(super) fn from_object(object: ObjectHandle) -> Option<(Self, ObjectHandle)> {
-        let kind = if object.0 >= FONT_BASE {
-            Self::Font
-        } else {
-            Self::Interior
-        };
-        let index = object.0.checked_sub(kind.base())?;
-        (index < MAX_RANGE_OBJECTS as u64).then_some((kind, ObjectHandle(index)))
+    pub(super) fn display_object(self, range: ObjectHandle) -> Value {
+        Value::Object(ObjectHandle(self.base() + DISPLAY_OFFSET + range.0))
+    }
+
+    pub(super) fn from_object(object: ObjectHandle) -> Option<(Self, ObjectHandle, bool)> {
+        let kind = if object.0 >= FONT_BASE { Self::Font } else { Self::Interior };
+        let offset = object.0.checked_sub(kind.base())?;
+        (offset < 2 * DISPLAY_OFFSET).then_some((
+            kind, ObjectHandle(offset % DISPLAY_OFFSET), offset >= DISPLAY_OFFSET,
+        ))
     }
 
     fn theme(self, style: &CellStyle) -> Option<ThemeColor> {
@@ -367,11 +381,83 @@ impl WorksheetHost<'_> {
         self.apply_range_format(range, Some(property.change(value)?))
     }
 
+    pub(super) fn effective_format(&self, sheet: &ibis_doc_model::Sheet) -> Result<Option<(ibis_doc_model::Sheet, crate::conditional::Overlay)>, HostError> {
+        let mut remaining = MAX_RANGE_INSPECT_CELLS;
+        let grid = CellRange {
+            first_row: 0,
+            first_column: 0,
+            last_row: sheet.rows.len().saturating_sub(1) as u32,
+            last_column: sheet.columns.len().saturating_sub(1) as u32,
+        };
+        for format in sheet.conditional.iter().chain(&sheet.conditional_x14) {
+            let work = format.ranges.iter()
+                .filter_map(|area| area.intersection(grid))
+                .map(range_count)
+                .sum::<u64>()
+                .saturating_mul(format.rules.len() as u64);
+            remaining = remaining.checked_sub(work)
+                .ok_or_else(|| HostError::new(28, "VBA display format inspection limit exceeded"))?;
+        }
+        Ok(crate::conditional::apply(sheet))
+    }
+
+    pub(super) fn display_format_member(
+        &self,
+        handle: ObjectHandle,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let range = self.range(handle)?;
+        if name == "borders" {
+            return super::Borders::display(handle).indexed(args).map(Some);
+        }
+        if !args.is_empty() {
+            return Err(HostError::new(450, "DisplayFormat properties take no arguments"));
+        }
+        let found = match name {
+            "parent" => Some(Value::Object(handle)),
+            "application" => Some(Value::Object(APPLICATION_OBJECT)),
+            "creator" => Some(Value::Long(super::XL_CREATOR_CODE)),
+            "font" => Some(RangeFormat::Font.display_object(handle)),
+            "interior" => Some(RangeFormat::Interior.display_object(handle)),
+            _ => None,
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+        let style_property = RangeStyleProperty::from_member(name);
+        if style_property.is_none() && !matches!(name, "numberformat" | "formulahidden" | "locked" | "mergecells") {
+            return Ok(None);
+        }
+        if range.areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
+            return Err(HostError::new(28, "VBA display format inspection limit exceeded"));
+        }
+        let base = self.sheet(range.worksheet)?;
+        let display = self.effective_format(base)?;
+        let sheet = display.as_ref().map_or(base, |(sheet, _)| sheet);
+        let builtin = CellStyle::default();
+        let default = self.staged.presentation().workbook.as_ref().and_then(|book| book.default_style.as_ref()).unwrap_or(&builtin);
+        let mut values = range_cells(&range.areas).map(|(row, column)| {
+            let style = sheet.cell(row, column).and_then(|cell| sheet.styles.get(cell.style as usize)).unwrap_or(default);
+            match (name, &style_property) {
+                ("numberformat", _) => Value::Text(style.number_format.clone()),
+                ("formulahidden", _) => Value::Boolean(style.formula_hidden),
+                ("locked", _) => Value::Boolean(!style.unlocked),
+                ("mergecells", _) => Value::Boolean(sheet.merge_at(row, column).is_some()),
+                (_, Some(property)) => property.value(style),
+                _ => unreachable!(),
+            }
+        });
+        let first = values.next();
+        Ok(if values.any(|next| first.as_ref() != Some(&next)) { Some(Value::Null) } else { first })
+    }
+
     pub(super) fn range_format_member(
         &self,
         kind: RangeFormat,
         handle: ObjectHandle,
         name: &str,
+        display: bool,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if !args.is_empty() {
@@ -382,6 +468,7 @@ impl WorksheetHost<'_> {
         }
         let range = self.range(handle)?;
         match name {
+            "parent" if display => return Ok(Some(display_format_object(handle))),
             "parent" => return Ok(Some(Value::Object(handle))),
             "application" => return Ok(Some(Value::Object(APPLICATION_OBJECT))),
             _ => {}
@@ -389,7 +476,9 @@ impl WorksheetHost<'_> {
         if range.areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
             return Err(HostError::new(28, "VBA range inspection limit exceeded"));
         }
-        let sheet = self.sheet(range.worksheet)?;
+        let base = self.sheet(range.worksheet)?;
+        let applied = if display { self.effective_format(base)? } else { None };
+        let sheet = applied.as_ref().map_or(base, |(sheet, _)| sheet);
         let builtin = CellStyle::default();
         let default = self
             .staged
@@ -687,6 +776,42 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_display_format_reads_live_conditional_styles_and_rejects_assignment() {
+        use ibis_doc_model::{CellRange, CfKind, CfRule, CfStyle, Command, ConditionalFormat, Document, Rgb, SheetCommand};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        document.execute(vec![Command::Sheet(SheetCommand::AddConditional {
+            sheet,
+            format: ConditionalFormat {
+                source_index: None,
+                ranges: vec![CellRange { first_row: 0, last_row: 1, first_column: 0, last_column: 0 }],
+                rules: vec![CfRule {
+                    priority: 1,
+                    kind: CfKind::Expression("A1=5".into()),
+                    stop: false,
+                    style: Some(CfStyle { bold: Some(true), fill: Some(Rgb(0xff0000)), ..Default::default() }),
+                }],
+            },
+        })]).unwrap();
+        let source = r#"
+Sub Probe()
+    Dim df As DisplayFormat
+    Set df = Range("A1").DisplayFormat
+    Range("A1").Value2 = 5
+    Debug.Print df.Font.Bold, df.Interior.Color, Range("A1").Font.Bold
+    Debug.Print IsNull(Range("A1:A2").DisplayFormat.Font.Bold)
+    Range("A1").Value2 = 0
+    Debug.Print df.Font.Bold
+    On Error Resume Next
+    df.Font.Bold = True
+    Debug.Print Err.Number, Range("A1").Font.Bold
+End Sub
+"#;
+        let result = super::super::run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\t255\tFalse", "True", "False", "438\tFalse"]);
+    }
 
     #[test]
     fn vba_indexed_font_roundtrips_duplicate_slots_automatic_and_rgb() {

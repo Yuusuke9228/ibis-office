@@ -30,7 +30,7 @@ fn source_digest(source: &Source) -> String {
         .collect()
 }
 
-pub(super) fn recognizes(path: &Path, source: &Source) -> bool {
+pub(crate) fn recognizes(path: &Path, source: &Source) -> bool {
     user_record(path).is_some_and(|record| recognizes_record(&record, source))
 }
 

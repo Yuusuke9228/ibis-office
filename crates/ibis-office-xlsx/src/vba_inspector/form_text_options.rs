@@ -4,7 +4,7 @@ use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
-use super::form::{ControlEdit, ControlTarget, TextOptions};
+use super::form::{ControlEdit, ControlTarget, LineOptions, TextOptions};
 use super::{ProjectCopyEdit, VbaInspectorExtPrivate};
 use crate::shell::chrome::{action_button, checkbox_button, text_field};
 use crate::shell::{editor::SlideEditor, i18n::text};
@@ -81,6 +81,49 @@ impl Editor {
                 }),
             ));
         }
+        let line_flags = draft.line.map(|line| {
+            type Field = fn(&mut LineOptions) -> &mut bool;
+            let fields: [(&str, bool, Field); 4] = [
+                ("xlsx.vba-form-input-multiline", line.multiline, |line| {
+                    &mut line.multiline
+                }),
+                ("xlsx.vba-form-input-word-wrap", line.word_wrap, |line| {
+                    &mut line.word_wrap
+                }),
+                (
+                    "xlsx.vba-form-input-enter-key",
+                    line.enter_key_behavior,
+                    |line| &mut line.enter_key_behavior,
+                ),
+                (
+                    "xlsx.vba-form-input-tab-key",
+                    line.tab_key_behavior,
+                    |line| &mut line.tab_key_behavior,
+                ),
+            ];
+            v_flex()
+                .gap_2()
+                .children(fields.map(|(key, checked, field)| {
+                    let options = self.options.clone();
+                    checkbox_button(
+                        key,
+                        text(key),
+                        checked,
+                        false,
+                        cx.listener(move |_, _, _, cx| {
+                            options.update(cx, |draft, _| {
+                                if let Some(line) =
+                                    draft.as_mut().and_then(|draft| draft.line.as_mut())
+                                {
+                                    let value = field(line);
+                                    *value = !*value;
+                                }
+                            });
+                            cx.notify();
+                        }),
+                    )
+                }))
+        });
         let length = self.maximum_length.clone();
         let options = self.options.clone();
         let output = output.clone();
@@ -89,6 +132,7 @@ impl Editor {
             v_flex()
                 .gap_2()
                 .child(flags)
+                .children(line_flags)
                 .child(text("xlsx.vba-form-input-maximum-length"))
                 .child(text_field(&length))
                 .child(

@@ -224,7 +224,7 @@ fn find_registered_type<T>(
 
 /// Built-in Office enum metadata is available when its library is referenced,
 /// including on systems without a Windows type-library registry.
-pub(super) fn office_enum_catalog(bytes: &[u8]) -> Vec<CatalogType> {
+pub(super) fn startup_reference_enums(bytes: &[u8]) -> Vec<CatalogType> {
     let Ok(directory) = read_directory(bytes) else { return Vec::new() };
     let Some(parsed) = ReferenceDirectory::read(&directory) else { return Vec::new() };
     const OFFICE: u128 = 0x2df8d04c_5bfa_101b_bde5_00aa0044de52;
@@ -259,6 +259,33 @@ pub(super) fn office_enum_catalog(bytes: &[u8]) -> Vec<CatalogType> {
             });
         }
     }
+    #[cfg(windows)]
+    for (priority, reference) in parsed.entries.iter().enumerate() {
+        let Some(id) = library_id(&reference.identifier) else { continue };
+        if reference.kind != 0x0d {
+            continue;
+        }
+        // These libraries are recognized by identity. Workbook paths never reach OLE.
+        let default_name = match id.guid.to_ascii_lowercase().as_str() {
+            "{00020813-0000-0000-c000-000000000046}" if id.major == 1 => "Excel",
+            "{2df8d04c-5bfa-101b-bde5-00aa0044de52}" if id.major == 2 => "Office",
+            "{420b2830-e718-11cf-893d-00a0c9054228}" if id.major == 1 => "Scripting",
+            "{f5078f18-c551-11d3-89b9-0000f81fe221}" if id.major == 6 && id.minor == 0 => "MSXML2",
+            _ if is_ado(&id) => "ADODB",
+            _ => continue,
+        };
+        if let Ok(registered) = registered_windows::enum_catalog(
+            id, reference.name.as_deref().or(Some(default_name)), priority,
+        ) {
+            for entry in registered {
+                if !result.iter().any(|builtin| builtin.priority == priority &&
+                    builtin.name.eq_ignore_ascii_case(&entry.name)) {
+                    result.push(entry);
+                }
+            }
+        }
+    }
+    result.sort_by_key(|entry| entry.priority);
     result
 }
 
@@ -277,6 +304,45 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
         let Some(id) = library_id(&reference.identifier) else {
             continue;
         };
+        if is_ado(&id) {
+            let library = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("ADODB");
+            for class in ["Connection", "Command", "Recordset", "Parameter", "Parameters", "Field", "Fields", "Error", "Errors", "Property", "Properties"] {
+                let program_id = if matches!(class, "Connection" | "Command" | "Recordset" | "Parameter") {
+                    format!("ADODB.{class}")
+                } else {
+                    String::new()
+                };
+                for name in [format!("{library}.{class}"), class.to_owned()] {
+                    classes.push(ibis_vba::AutomationClass { name, program_id: program_id.clone(), object_type: class.to_owned() });
+                }
+            }
+            continue;
+        }
+        if id.major == 6 && id.minor == 0
+            && id.guid.eq_ignore_ascii_case("{F5078F18-C551-11D3-89B9-0000F81FE221}")
+        {
+            let library = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("MSXML2");
+            for (class, object_type, program_id) in [
+                ("DOMDocument60", "DOMDocument60", "MSXML2.DOMDocument.6.0"),
+                ("IXMLDOMDocument", "DOMDocument60", ""),
+                ("IXMLDOMDocument2", "DOMDocument60", ""),
+                ("IXMLDOMDocument3", "DOMDocument60", ""),
+                ("IXMLDOMNode", "IXMLDOMNode", ""),
+                ("IXMLDOMElement", "IXMLDOMElement", ""),
+                ("IXMLDOMNodeList", "IXMLDOMNodeList", ""),
+                ("IXMLDOMNamedNodeMap", "IXMLDOMNamedNodeMap", ""),
+                ("IXMLDOMParseError", "IXMLDOMParseError", ""),
+            ] {
+                for name in [format!("{library}.{class}"), class.to_owned()] {
+                    classes.push(ibis_vba::AutomationClass {
+                        name,
+                        program_id: program_id.into(),
+                        object_type: object_type.into(),
+                    });
+                }
+            }
+            continue;
+        }
         let (library, class, program_id) = if id.major == 1
             && id
                 .guid
@@ -300,6 +366,17 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
                 program_id: program_id.into(),
                 object_type: class.into(),
             });
+        }
+        if program_id == "VBScript.RegExp" {
+            for result in ["MatchCollection", "Match", "SubMatches"] {
+                for name in [format!("{library}.{result}"), result.to_owned()] {
+                    classes.push(ibis_vba::AutomationClass {
+                        name,
+                        program_id: String::new(),
+                        object_type: result.to_owned(),
+                    });
+                }
+            }
         }
     }
     classes
@@ -356,6 +433,14 @@ pub(super) fn choices(bytes: &[u8]) -> Result<Vec<ReferenceChoice>, String> {
     Ok(reference_directory(bytes)?.choices())
 }
 
+pub(super) fn resolution_report(bytes: &[u8]) -> Result<Vec<(String, &'static str)>, String> {
+    let directory = reference_directory(bytes)?;
+    let choices = directory.choices();
+    Ok(directory.entries.iter().zip(choices).map(|(reference, choice)| {
+        (choice.name, reference.resolution())
+    }).collect())
+}
+
 fn reference_directory(bytes: &[u8]) -> Result<ReferenceDirectory, String> {
     ReferenceDirectory::read(&read_directory(bytes)?)
         .ok_or_else(|| "Invalid or unsupported VBA reference records".into())
@@ -374,6 +459,11 @@ struct LibraryId<'a> {
     major: u16,
     minor: u16,
     lcid: u32,
+}
+
+fn is_ado(id: &LibraryId<'_>) -> bool {
+    (id.major == 2 && id.minor == 8 && id.guid.eq_ignore_ascii_case("{2A75196C-D9EB-4129-B803-931327F72D5C}"))
+        || (id.major == 6 && id.minor == 1 && id.guid.eq_ignore_ascii_case("{B691E011-1797-432E-907A-4D8C69339129}"))
 }
 
 fn library_id(libid: &str) -> Option<LibraryId<'_>> {
@@ -435,6 +525,47 @@ struct Reference {
 }
 
 impl Reference {
+    fn resolution(&self) -> &'static str {
+        if self.is_external_project() {
+            return "xlsx.vba-reference-status-external";
+        }
+        if self.control_library == compound_guid("{0D452EE1-E08F-101A-852E-02608C4D0BB4}") {
+            return "xlsx.vba-reference-status-builtin";
+        }
+        let Some(identity) = library_id(&self.identifier) else {
+            return "xlsx.vba-reference-status-invalid";
+        };
+        if matches!(
+            (identity.guid.to_ascii_lowercase().as_str(), identity.major),
+            ("{000204ef-0000-0000-c000-000000000046}", 4)
+                | ("{00020813-0000-0000-c000-000000000046}", 1)
+                | ("{0d452ee1-e08f-101a-852e-02608c4d0bb4}", 2)
+                | ("{00020430-0000-0000-c000-000000000046}", 2)
+        ) {
+            return "xlsx.vba-reference-status-builtin";
+        }
+        #[cfg(windows)]
+        {
+            return if registered_windows::registered_path(&identity)
+                .is_ok_and(|(_, path)| std::path::Path::new(&path).is_file())
+            {
+                "xlsx.vba-reference-status-registered"
+            } else {
+                "xlsx.vba-reference-status-unavailable"
+            };
+        }
+        #[cfg(not(windows))]
+        if matches!(
+            (identity.guid.to_ascii_lowercase().as_str(), identity.major, identity.minor),
+            ("{420b2830-e718-11cf-893d-00a0c9054228}", 1, 0)
+                | ("{3f4daca7-160d-11d2-a8e9-00104b365c9f}", 5, 5)
+        ) {
+            "xlsx.vba-reference-status-builtin"
+        } else {
+            "xlsx.vba-reference-status-platform"
+        }
+    }
+
     fn label(&self) -> String {
         match &self.name {
             Some(name) => format!("{name}: {}", self.identifier),
@@ -1377,6 +1508,12 @@ End Sub"#;
 
         let workbook = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
         let first = append_blank_form(workbook).unwrap();
+        let status = super::resolution_report(&first).unwrap();
+        for library in ["VBA", "Excel", "MSForms"] {
+            assert!(status.iter().any(|(name, status)| {
+                name.ends_with(library) && *status == "xlsx.vba-reference-status-builtin"
+            }), "{status:?}");
+        }
         let second = append_blank_form(first.clone()).unwrap();
         let mut directory = read_directory(&second).unwrap();
         let references = ReferenceDirectory::read_records(&directory).unwrap();

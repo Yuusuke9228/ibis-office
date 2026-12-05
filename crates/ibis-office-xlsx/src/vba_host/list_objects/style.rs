@@ -55,14 +55,20 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
-        let option = StyleOption::from_member(member)
-            .ok_or_else(|| HostError::new(438, "Unsupported writable ListObject property"))?;
         if !arguments.is_empty() {
             return Err(HostError::new(
                 450,
-                "ListObject style options take no arguments",
+                "ListObject properties take no arguments",
             ));
         }
+        if member == "showtotals" {
+            return self.set_list_totals_visible(object, address_flag(Some(&value), false)?);
+        }
+        if matches!(member, "name" | "displayname") {
+            return self.rename_list_object(object, member, value);
+        }
+        let option = StyleOption::from_member(member)
+            .ok_or_else(|| HostError::new(438, "Unsupported writable ListObject property"))?;
         let (worksheet, _, table) = self.table_from_handle(object)?;
         if self.sheet(worksheet)?.protection.is_some() {
             return Err(HostError::new(

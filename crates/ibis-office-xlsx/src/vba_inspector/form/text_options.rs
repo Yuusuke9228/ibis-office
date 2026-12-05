@@ -1,16 +1,46 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Reader, invalid, read_morph_fields};
+use super::{
+    MORPH_DEFAULT_FLAGS, MORPH_ENTER_KEY, MORPH_MULTI_LINE, MORPH_TAB_KEY, MORPH_WORD_WRAP, Reader,
+    invalid, read_morph_fields,
+};
 
 const LOCKED: u32 = 1 << 2;
 const MATCH_REQUIRED: u32 = 1 << 12;
-const DEFAULT_FLAGS: u32 = 0x2c80_081b;
+const LINE_FLAGS: u32 = MORPH_ENTER_KEY | MORPH_MULTI_LINE | MORPH_TAB_KEY | MORPH_WORD_WRAP;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::vba_inspector) struct LineOptions {
+    pub multiline: bool,
+    pub enter_key_behavior: bool,
+    pub tab_key_behavior: bool,
+    pub word_wrap: bool,
+}
+
+impl LineOptions {
+    fn from_flags(flags: u32) -> Self {
+        Self {
+            multiline: flags & MORPH_MULTI_LINE != 0,
+            enter_key_behavior: flags & MORPH_ENTER_KEY != 0,
+            tab_key_behavior: flags & MORPH_TAB_KEY != 0,
+            word_wrap: flags & MORPH_WORD_WRAP != 0,
+        }
+    }
+
+    fn flags(self) -> u32 {
+        (u32::from(self.multiline) * MORPH_MULTI_LINE)
+            | (u32::from(self.enter_key_behavior) * MORPH_ENTER_KEY)
+            | (u32::from(self.tab_key_behavior) * MORPH_TAB_KEY)
+            | (u32::from(self.word_wrap) * MORPH_WORD_WRAP)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::vba_inspector) struct TextOptions {
     pub locked: bool,
     pub maximum_length: i32,
     pub match_required: Option<bool>,
+    pub line: Option<LineOptions>,
 }
 
 pub(super) fn read(bytes: &[u8], kind: u16) -> Result<TextOptions, String> {
@@ -19,17 +49,26 @@ pub(super) fn read(bytes: &[u8], kind: u16) -> Result<TextOptions, String> {
     }
     let mut object = Reader::new(bytes);
     let mut record = object.record(0x0200)?;
-    let (_, _, properties) = read_morph_fields(&mut record)?;
+    let (mask, _, properties) = read_morph_fields(&mut record)?;
+    let flags = if mask & 1 != 0 {
+        properties[0]
+    } else {
+        MORPH_DEFAULT_FLAGS
+    };
     Ok(TextOptions {
-        locked: properties[0] & LOCKED != 0,
+        locked: flags & LOCKED != 0,
         maximum_length: i32::try_from(properties[3]).map_err(|_| invalid())?,
-        match_required: (kind == 25).then_some(properties[0] & MATCH_REQUIRED != 0),
+        match_required: (kind == 25).then_some(flags & MATCH_REQUIRED != 0),
+        line: (kind == 23).then(|| LineOptions::from_flags(flags)),
     })
 }
 
 pub(super) fn write(bytes: &[u8], kind: u16, options: TextOptions) -> Result<Vec<u8>, String> {
     let previous = read(bytes, kind)?;
-    if options.maximum_length < 0 || options.match_required.is_some() != (kind == 25) {
+    if options.maximum_length < 0
+        || options.match_required.is_some() != (kind == 25)
+        || options.line.is_some() != (kind == 23)
+    {
         return Err("Invalid UserForm text input options".into());
     }
     if previous == options {
@@ -41,11 +80,15 @@ pub(super) fn write(bytes: &[u8], kind: u16, options: TextOptions) -> Result<Vec
     let flags = if mask & 1 != 0 {
         properties[0]
     } else {
-        DEFAULT_FLAGS
+        MORPH_DEFAULT_FLAGS
     };
     let mut new_flags = (flags & !LOCKED) | u32::from(options.locked) * LOCKED;
     if let Some(required) = options.match_required {
         new_flags = (new_flags & !MATCH_REQUIRED) | u32::from(required) * MATCH_REQUIRED;
+    }
+
+    if let Some(line) = options.line {
+        new_flags = (new_flags & !LINE_FLAGS) | line.flags();
     }
 
     let mut edited = bytes.to_vec();
@@ -54,7 +97,7 @@ pub(super) fn write(bytes: &[u8], kind: u16, options: TextOptions) -> Result<Vec
     // from right to left leaves every untouched field and its padding intact.
     for (bit, previous, value, default) in [
         (3, properties[3], options.maximum_length as u32, 0),
-        (0, flags, new_flags, DEFAULT_FLAGS),
+        (0, flags, new_flags, MORPH_DEFAULT_FLAGS),
     ] {
         if previous == value {
             continue;
@@ -96,6 +139,7 @@ mod tests {
             locked: true,
             maximum_length: i32::MAX,
             match_required: Some(true),
+            line: None,
         };
         let updated = write(&original, 25, edit).unwrap();
         assert_eq!(read(&updated, 25).unwrap(), edit);
@@ -114,6 +158,42 @@ mod tests {
             .is_err()
         );
         assert!(write(&original, 17, edit).is_err());
+    }
+
+    #[test]
+    fn vba_text_box_line_options_change_only_the_morph_flags() {
+        let original =
+            super::super::new_control_object(super::super::NewControl::TextBox, "Notes").unwrap();
+        let defaults = read(&original, 23).unwrap();
+        let line = defaults.line.unwrap();
+        assert!(
+            !line.multiline && !line.enter_key_behavior && !line.tab_key_behavior && line.word_wrap
+        );
+        let options = TextOptions {
+            line: Some(LineOptions {
+                multiline: true,
+                enter_key_behavior: true,
+                tab_key_behavior: true,
+                word_wrap: false,
+            }),
+            ..defaults
+        };
+        let updated = write(&original, 23, options).unwrap();
+        assert_eq!(&original[..12], &updated[..12]);
+        assert_eq!(&original[16..], &updated[16..]);
+        assert_eq!(read(&updated, 23).unwrap(), options);
+        assert_eq!(write(&updated, 23, defaults).unwrap(), original);
+        let mut reader = super::super::Reader::new(&updated);
+        let mut record = reader.record(0x0200).unwrap();
+        let (_, runtime) =
+            super::super::read_morph_control(&mut record, crate::vba_host::ControlKind::TextBox)
+                .unwrap();
+        assert!(
+            runtime.editing.multiline
+                && runtime.editing.enter_key_behavior
+                && runtime.editing.tab_key_behavior
+        );
+        assert_eq!(runtime.editing.caption_wrap, Some(false));
     }
 
     #[test]
@@ -161,6 +241,12 @@ mod tests {
             locked: !initial.locked,
             maximum_length: 131072,
             match_required: None,
+            line: Some(LineOptions {
+                multiline: true,
+                enter_key_behavior: true,
+                tab_key_behavior: false,
+                word_wrap: false,
+            }),
         };
 
         let edit = |project: Vec<u8>,
@@ -237,6 +323,7 @@ mod tests {
             locked: true,
             maximum_length: 36,
             match_required: Some(true),
+            line: None,
         };
         let finished = edit(
             attached,

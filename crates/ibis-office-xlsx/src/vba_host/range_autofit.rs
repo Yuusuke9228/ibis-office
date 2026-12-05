@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ibis_doc_model::{CellStyle, Command, EMU_PER_POINT, SheetCommand, sheet_command::Axis};
 use ibis_vba::{HostError, Value};
 
 use super::{
     MAX_CELL_WRITES, MAX_RANGE_INSPECT_CELLS, RangeObject, RangeView, WorksheetHost,
-    axis_visibility::whole_axis,
+    axis_visibility::{axis_intervals, whole_axis},
 };
 
 pub(super) fn measure_text_pt(text: &str, style: &CellStyle, default: &CellStyle) -> f32 {
@@ -22,6 +22,37 @@ pub(super) fn measure_text_pt(text: &str, style: &CellStyle, default: &CellStyle
             .map(|character| size * if character.is_ascii() { 0.55 } else { 1.0 })
             .sum()
     }) as f32
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn screen_font(style: &CellStyle, default: &CellStyle) -> Option<core_text::font::CTFont> {
+    use core_text::font_descriptor::{kCTFontBoldTrait, kCTFontItalicTrait};
+    let family = style.font.as_deref().or(default.font.as_deref()).unwrap_or("Calibri");
+    let font = core_text::font::new_from_name(family, f64::from(style.font_size.max(100)) / 100.).ok()?;
+    let traits = u32::from(style.bold) * kCTFontBoldTrait | u32::from(style.italic) * kCTFontItalicTrait;
+    Some(font.clone_with_symbolic_traits(traits, kCTFontBoldTrait | kCTFontItalicTrait).unwrap_or(font))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn numeric_screen_width(font: &core_text::font::CTFont, text: &str) -> Option<f32> {
+    // These display strings contain individual ASCII numerals and punctuation.
+    // Other scripts can require shaping or additional fonts.
+    if !text.is_ascii() {
+        return None;
+    }
+    if text.is_empty() { return Some(0.); }
+    let units: Vec<_> = text.encode_utf16().collect();
+    let mut glyphs = vec![0; units.len()];
+    let mut advances = vec![Default::default(); units.len()];
+    // The input and both write buffers contain one slot for every UTF-16 unit.
+    unsafe {
+        if !font.get_glyphs_for_characters(units.as_ptr(), glyphs.as_mut_ptr(), units.len() as _) {
+            return None;
+        }
+        font.get_advances_for_glyphs(core_text::font_descriptor::kCTFontOrientationHorizontal,
+            glyphs.as_ptr(), advances.as_mut_ptr(), units.len() as _);
+    }
+    Some(advances.iter().map(|advance| advance.width.round() as f32).sum())
 }
 
 impl WorksheetHost<'_> {
@@ -39,7 +70,7 @@ impl WorksheetHost<'_> {
             _ => whole_axis(range.view, &range.areas, "AutoFit")?,
         };
         if axis == Axis::Rows {
-            return Err(HostError::new(1004, "Automatic row height is unavailable"));
+            return self.autofit_rows(range);
         }
         let worksheet = range.worksheet;
         let sheet = self.sheet(worksheet)?;
@@ -126,6 +157,78 @@ impl WorksheetHost<'_> {
         }
         Ok(Some(Value::Empty))
     }
+
+    fn autofit_rows(&mut self, range: &RangeObject) -> Result<Option<Value>, HostError> {
+        let worksheet = range.worksheet;
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.as_ref().is_some_and(|protection| !protection.allowed.format_rows) {
+            return Err(HostError::new(1004, "Worksheet protection restricts row formatting"));
+        }
+        let default_style = self.staged.presentation().workbook.as_ref()
+            .and_then(|book| book.default_style.clone()).unwrap_or_default();
+        let default_height = sheet.default_row as f32 / EMU_PER_POINT as f32;
+        let normal_size = default_style.font_size.max(100);
+        let line = |_: Option<&str>, size: u32| {
+            let size = if size == 0 { normal_size } else { size };
+            Some(default_height * size as f32 / normal_size as f32)
+        };
+        let data_floor = sheet.column_fonts.iter().filter_map(|(_, _, font, size)| line(font.as_deref(), *size))
+            .fold(default_height, f32::max);
+        let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
+        let mut rows = BTreeSet::new();
+        for (first, last) in axis_intervals(&range.areas, Axis::Rows) {
+            let cells = sheet.cells_in_rows(first, last);
+            remaining = remaining.checked_sub(cells.len())
+                .ok_or_else(|| HostError::new(28, "VBA row sizing inspection limit exceeded"))?;
+            for cell in cells {
+                rows.insert(cell.row);
+                if cell.row > first {
+                    rows.insert(cell.row - 1);
+                }
+            }
+            if last < super::MAX_ROW && !sheet.cells_in_rows(last + 1, last + 1).is_empty() {
+                rows.insert(last);
+            }
+            rows.extend(sheet.row_fonts.range(first..=last).map(|(&row, _)| row));
+            rows.extend(sheet.written_fonts.range(first..=last).map(|(&row, _)| row));
+            rows.extend(sheet.custom_rows.range(first..=last).copied());
+        }
+        let mut commands = Vec::new();
+        for row in rows {
+            if sheet.is_row_hidden(row) {
+                continue;
+            }
+            let ruby = sheet.phonetic_info.rows.get(&row).map_or(0., |(_, _, estimate)| *estimate as f32 / 100.);
+            let height = crate::row_fit::fitted_height_with(sheet, row, true, Some(data_floor), line, ruby, |cell, style| {
+                let physical_width = sheet.columns.get(cell.column as usize).copied().unwrap_or(sheet.default_column)
+                    as f32 / EMU_PER_POINT as f32;
+                let room = (physical_width - 4. - style.indent as f32 * 9.).max(1.);
+                cell.text.split('\n').map(|part| {
+                    if style.wrap {
+                        (measure_text_pt(part, style, &default_style) / room).ceil().max(1.) as usize
+                    } else {
+                        1
+                    }
+                }).sum()
+            }).unwrap_or(default_height);
+            let size = ((height.min(409.5) * 4.).round() / 4. * EMU_PER_POINT as f32) as i64;
+            let current = sheet.rows.get(row as usize).copied().unwrap_or(sheet.default_row);
+            if size > 0 && (current != size || sheet.custom_rows.contains(&row)) {
+                if commands.len() == MAX_CELL_WRITES - self.writes {
+                    return Err(HostError::new(28, "VBA row sizing write limit exceeded"));
+                }
+                commands.push(Command::Sheet(SheetCommand::SetRowHeightFitted {
+                    sheet: worksheet, first: row, last: row, size,
+                }));
+            }
+        }
+        let count = commands.len();
+        if count > 0 {
+            self.write_formats(commands, count)?;
+        }
+        Ok(Some(Value::Empty))
+    }
+
 }
 
 #[cfg(test)]
@@ -133,6 +236,38 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank_file, open};
+
+    #[test]
+    fn vba_row_autofit_handles_disjoint_rows_hidden_rows_and_undo() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let id = document.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Rows("1:4").RowHeight = 55
+    Range("A1").Value2 = "one" & vbLf & "two"
+    Range("A4").Value2 = "large"
+    Range("A4").Font.Size = 25
+    Rows(2).Hidden = True
+End Sub
+Sub Fit()
+    Range("A1,A2,A4").EntireRow.AutoFit
+End Sub
+Sub Measure()
+    Debug.Print Rows(1).RowHeight > ActiveSheet.StandardHeight, Rows(1).RowHeight < 55
+    Debug.Print Rows(2).Hidden, Rows(3).RowHeight
+    Debug.Print Rows(4).RowHeight > ActiveSheet.StandardHeight
+End Sub
+"#;
+        let run = |document: &mut Document, procedure| {
+            run_workbook_macro(document, id, source, procedure, &[]).unwrap().immediate_output
+        };
+        run(&mut document, "Seed");
+        run(&mut document, "Fit");
+        assert_eq!(run(&mut document, "Measure"), ["True\tTrue", "True\t55", "True"]);
+        assert!(document.undo());
+        assert_eq!(run(&mut document, "Measure")[0], "True\tFalse");
+    }
 
     #[test]
     fn vba_column_autofit_uses_the_requested_rows_and_persists_widths() {

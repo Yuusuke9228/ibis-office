@@ -599,9 +599,18 @@ impl SlideEditor {
     pub(crate) fn execute_vba_observed_edit(
         &mut self,
         commands: Vec<Command>,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Result<(), ibis_doc_model::EditError> {
         let recording = self.vba_record_capture(&commands);
+        self.execute_vba_edit_with_recording(commands, recording, cx)
+    }
+
+    pub(crate) fn execute_vba_edit_with_recording(
+        &mut self,
+        commands: Vec<Command>,
+        recording: Option<(usize, super::vba_editor::recorder::Recording)>,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), ibis_doc_model::EditError> {
         #[cfg(not(target_family = "wasm"))]
         let undo_before = self.document.undo_len();
         #[cfg(not(target_family = "wasm"))]
@@ -3040,6 +3049,23 @@ pub(crate) fn menus(editor: &SlideEditor, menus: &mut Menus) {
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
         MenuItem::tr("xlsx.vba-editor").on(|this, window, cx| this.open_vba_editor(window, cx)).into(),
     );
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut entries: Vec<MenuEntry> = vec![MenuItem::tr("xlsx.vba-addin-choose")
+            .on(|this, window, cx| this.choose_workbook_addin(window, cx)).into()];
+        let installed = crate::vba_host::addins::registered();
+        if !installed.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        for (index, title, active) in installed {
+            entries.push(MenuItem::new("xlsx.vba-addin-item", title)
+                .checked(active)
+                .on(move |this, window, cx| this.toggle_workbook_addin(index, !active, window, cx)).into());
+        }
+        menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+            crate::shell::chrome::Submenu::tr("xlsx.vba-addins", "extension", entries).into(),
+        );
+    }
     let recording_active = editor.vba_is_recording();
     let recording = if recording_active { "xlsx.vba-record-stop" } else { "xlsx.vba-record-start" };
     menus.items_mut(crate::shell::chrome::MenuId::Developer).push(

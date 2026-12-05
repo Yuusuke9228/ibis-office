@@ -22,6 +22,11 @@ use crate::vba_host::{DebugDialogs, WorkbookMacro, WorkbookSelection};
 
 #[derive(Debug)]
 pub(crate) enum DebugMessage {
+    UserForm {
+        instance: u64,
+        form: Box<crate::vba_host::RuntimeForm>,
+        response: Sender<crate::vba_inspector::live_form::ModalFormAction>,
+    },
     Paused {
         range: SourceRange,
         module: Option<String>,
@@ -394,6 +399,10 @@ pub(crate) struct DebugRun {
 }
 
 impl DebugRun {
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn evaluate(&self, source: String) -> bool {
         self.paused && self.actions.send(WorkerCommand::Evaluate(source)).is_ok()
     }
@@ -606,6 +615,23 @@ pub(crate) fn start_project(
     launch: Launch,
     load: impl FnOnce() -> Result<WorkbookMacro, String> + Send + 'static,
 ) -> std::io::Result<(DebugRun, Receiver<DebugMessage>)> {
+    start_run(breakpoints, launch, move |debugger, dialogs| {
+        let mut project = load()?;
+        project.set_selection(selection);
+        project.invoke_debugger(&mut document, sheet, &procedure, debugger, dialogs)
+            .map(|result| result.immediate_output.join("\n"))
+            .map_err(|error| error.to_string())
+    })
+}
+
+pub(crate) fn start_run(
+    breakpoints: Breakpoints,
+    launch: Launch,
+    execute: impl FnOnce(
+        &mut (dyn ibis_vba::Debugger + 'static),
+        &mut (dyn DebugDialogs + 'static),
+    ) -> Result<String, String> + Send + 'static,
+) -> std::io::Result<(DebugRun, Receiver<DebugMessage>)> {
     let (messages, updates) = std::sync::mpsc::channel();
     let (actions, controls) = std::sync::mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -626,23 +652,11 @@ pub(crate) fn start_project(
     std::thread::Builder::new()
         .name("VBA debugger".into())
         .spawn(move || {
-            let result = load().and_then(|mut project| {
-                project.set_selection(selection);
-                let mut dialogs = WorkerDialogs {
-                    messages: debugger.messages.clone(),
-                    stop: Arc::clone(&debugger.stop),
-                };
-                project
-                    .invoke_debugger(
-                        &mut document,
-                        sheet,
-                        &procedure,
-                        &mut debugger,
-                        &mut dialogs,
-                    )
-                    .map(|result| result.immediate_output.join("\n"))
-                    .map_err(|error| error.to_string())
-            });
+            let mut dialogs = WorkerDialogs {
+                messages: debugger.messages.clone(),
+                stop: Arc::clone(&debugger.stop),
+            };
+            let result = execute(&mut debugger, &mut dialogs);
             let _ = debugger.messages.send(DebugMessage::Finished(result));
         })?;
     Ok((
@@ -667,6 +681,15 @@ struct WorkerDialogs {
 }
 
 impl DebugDialogs for WorkerDialogs {
+    fn supports_modal_form(&self) -> bool { true }
+
+    fn modal_form_action(
+        &mut self, instance: u64, form: crate::vba_host::RuntimeForm,
+    ) -> Result<crate::vba_inspector::live_form::ModalFormAction, HostError> {
+        self.request(|response| DebugMessage::UserForm { instance, form: Box::new(form), response })?
+            .ok_or_else(|| HostError::new(18, "Execution stopped while displaying a VBA UserForm"))
+    }
+
     fn input_box(
         &mut self,
         request: InputBoxRequest,

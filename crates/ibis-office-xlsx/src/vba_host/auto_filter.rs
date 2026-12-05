@@ -930,6 +930,7 @@ End Sub
                 sheet,
                 index: 0,
                 table: Some(SheetTable {
+                    object_name: None,
                     name: "VbaTotals".into(),
                     range,
                     header_rows: 1,
