@@ -1355,6 +1355,9 @@ pub(super) fn edit_form_controls(
         return finish_form_edit(file);
     }
     let site_edit = match edit {
+        super::form::ControlEdit::Cycle { target, within } => {
+            Some(original.edit_cycle(target, *within)?)
+        }
         super::form::ControlEdit::SiteText {
             target,
             tag,
@@ -1656,6 +1659,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::MovePage { .. }
         | super::form::ControlEdit::RemovePage { .. }
         | super::form::ControlEdit::PageTransition { .. }
+        | super::form::ControlEdit::Cycle { .. }
         | super::form::ControlEdit::SiteText { .. }
         | super::form::ControlEdit::SiteSource { .. }
         | super::form::ControlEdit::SiteFlags { .. }

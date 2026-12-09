@@ -855,7 +855,7 @@ Windows Excel comparison for these changes is deferred until the implementation 
 ### UserForm tab cycles and reference navigation
 
 - The project editor's Go to Definition can display cached reference-member signatures when there is no local source location. The receiver follows the registered library identity and version through chained calls and does not substitute similarly named types from higher-priority libraries. Rust verifies the exact aliased target and local shadowing.
-- The form host reads saved `Cycle` from MSForms data and exposes the property on UserForm, Frame, and Page. Tab and Shift+Tab wrap within the nearest Frame or Page using `fmCycleCurrentForm`. VBA changes take effect immediately and invalid input leaves the current mode intact. Keyboard focus between separate modeless windows and designer editing of Cycle remain open. See [MSForms Cycle](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/cycle-property).
+- The form host reads saved `Cycle` from MSForms data and exposes the property on UserForm, Frame, and Page. Tab and Shift+Tab wrap within the nearest Frame or Page using `fmCycleCurrentForm`. VBA changes take effect immediately and invalid input leaves the current mode intact. Keyboard focus between separate modeless windows remains open. See [MSForms Cycle](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/cycle-property).
 - The full XLSX suite passed 899 tests, including all 48 opt-in fixtures, with zero failed or ignored. See `target/vba-gates-14/CurrentFormCyclesFinal.log`. The Windows ARM64 compile check passed before the final Page-property dispatch fix. Native Excel and GUI comparison remain deferred.
 
 ### Worksheet functions and SQL view completion
@@ -875,6 +875,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - VBA supports `Shape.LockAspectRatio`, including when the worksheet is hidden. Resizing a locked shape scales both axes. Workbook saves retain the DrawingML lock and edits to existing drawing anchors. Free-floating shapes write absolute anchors, so different row metrics on reopen do not change their position or size. Shapes configured to resize with cells retain their cell anchors.
 - The XLSM regression verifies hidden save/reopen, aspect locking and unlocking, 90-degree rotation, resizing an existing shape after reopen, and byte-identical VBA project data. The Windows comparison fixture `crates/ibis-vba/tests/fixtures/hidden_worksheet_drawings.bas` runs the same hidden drawing operations in an empty workbook. Run `SetUpHiddenWorksheetDrawings`, then save, close, reopen and run `InspectHiddenWorksheetDrawings`.
 - The full XLSX suite passed 902 tests with all 48 opt-in fixtures enabled. See `target/vba-gates-14/HiddenShapesGeometrySuite.log`. Native Excel comparison remains pending. See [Excel Shape.LockAspectRatio](https://learn.microsoft.com/en-us/office/vba/api/excel.shape.lockaspectratio).
+
+### UserForm designer Cycle settings
+
+- The designer exposes Cycle for the UserForm, a selected Frame, and a selected MultiPage Page. Saving a workbook copy writes the selected container's own Forms stream and leaves the project code, object, and other designer streams intact. Rust reopens all three edits in XLSM and checks that the three intended streams are the only ones that changed.
+- The full XLSX library suite passed 903 tests, including all 48 opt-in cases, with zero failures and zero ignored. The macOS desktop build passed. See `target/vba-gates-14/LatestFormCycleWorkbook.log`, `target/vba-gates-14/LatestFormCycleApp.log`, and `target/vba-gates-14/FormDesignerCycleRoundTrip.log`.
+- The implementation queue below remains open. Windows comparison is postponed until the remaining implementation work is ready for one batch.
 
 ### Checkpoint handoff
 

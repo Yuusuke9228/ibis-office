@@ -250,7 +250,15 @@ impl SiteFlag {
     }
 }
 
+#[derive(Clone)]
+pub(super) enum CycleTarget {
+    UserForm,
+    Frame(String),
+    Page { multi_page: String, page_id: u32 },
+}
+
 pub(super) enum ControlEdit {
+    Cycle { target: CycleTarget, within: bool },
     Append(NewControl),
     AppendInFrame {
         frame: String,
@@ -1047,6 +1055,67 @@ impl FormDesign {
         body.extend_from_slice(&form.bytes[form.cursor..]);
         let mut bytes = persisted_record(0x0400, &body)?;
         bytes.extend_from_slice(&stream.bytes[stream.cursor..]);
+        Ok(bytes)
+    }
+
+    fn cycle_layout(&self, target: &CycleTarget) -> Option<(Option<u32>, Option<u32>, &Self)> {
+        match target {
+            CycleTarget::UserForm => Some((None, None, self)),
+            CycleTarget::Frame(name) => {
+                let (_, site) = named_site(&self.sites, name).ok()?;
+                let (layout, _) = self.frames.get(&site.id)?.as_ref().ok()?;
+                Some((Some(site.id), None, layout))
+            }
+            CycleTarget::Page { multi_page, page_id } => {
+                let (_, site) = named_site(&self.sites, multi_page).ok()?;
+                let multi_page = self.multipages.get(&site.id)?.as_ref().ok()?;
+                let (page, _) = multi_page.pages().find(|(page, _)| page.id == *page_id)?;
+                Some((Some(site.id), Some(*page_id), &page.design))
+            }
+        }
+    }
+
+    pub(super) fn cycle_within(&self, target: &CycleTarget) -> Option<bool> {
+        Some(self.cycle_layout(target)?.2.cycle_within)
+    }
+
+    pub(super) fn edit_cycle(&self, target: &CycleTarget, within: bool) -> Result<SiteDesignChange, String> {
+        let (container_id, page_id, layout) = self.cycle_layout(target)
+            .ok_or("The UserForm container is unavailable")?;
+        let design = layout.cycle_bytes(within)?;
+        Ok(SiteDesignChange { container_id, page_id, design })
+    }
+
+    fn cycle_bytes(&self, within: bool) -> Result<Vec<u8>, String> {
+        const CYCLE: usize = 16;
+        if self.cycle_within == within {
+            return Ok(self.bytes.clone());
+        }
+        let value = if within { 2 } else { 0 };
+        let mut stream = Reader::new(&self.bytes);
+        let mut form = stream.record(0x0400)?;
+        let mask = form.word(4)?;
+        let mut body = (mask | (1 << CYCLE)).to_le_bytes().to_vec();
+        for (bit, &width) in FORM_FIELDS.iter().enumerate() {
+            if bit == CYCLE {
+                if mask & (1 << CYCLE) != 0 {
+                    form.take(1)?;
+                }
+                body.push(value);
+            } else if width > 0 && mask & (1 << bit) != 0 {
+                let padding = form.take(form.cursor.next_multiple_of(width) - form.cursor)?;
+                preserve_field_padding(&mut body, width, padding);
+                body.extend_from_slice(form.take(width)?);
+            }
+        }
+        let padding = form.take(form.cursor.next_multiple_of(4) - form.cursor)?;
+        preserve_field_padding(&mut body, 4, padding);
+        body.extend_from_slice(&form.bytes[form.cursor..]);
+        let mut bytes = persisted_record(0x0400, &body)?;
+        bytes.extend_from_slice(&stream.bytes[stream.cursor..]);
+        if Self::read(bytes.clone())?.cycle_within != within {
+            return Err(invalid());
+        }
         Ok(bytes)
     }
 
@@ -7565,6 +7634,10 @@ End Sub
         let runtime = form.instantiate("UserForm1", &[]).unwrap();
         assert!(runtime.visibility.tab_cycles.contains(&None));
         assert_eq!(form.bytes, bytes);
+        let edited = form.cycle_bytes(false).unwrap();
+        let mut expected = bytes;
+        expected[12] = 0;
+        assert_eq!(edited, expected);
     }
 
     #[test]

@@ -105,6 +105,34 @@ enum ProjectCopyEdit {
     Reference(references::Edit),
 }
 
+fn form_cycle_checkbox(
+    module: &str,
+    design: &form::FormDesign,
+    target: form::CycleTarget,
+    id: &'static str,
+    disabled: bool,
+    cx: &mut Context<SlideEditor>,
+) -> Option<AnyElement> {
+    let within = design.cycle_within(&target)?;
+    let module = module.to_owned();
+    Some(crate::shell::chrome::checkbox_button(
+        id,
+        text("xlsx.vba-form-cycle-within"),
+        within,
+        disabled,
+        cx.listener(move |this, _, window, cx| {
+            this.save_vba_project_copy(
+                ProjectCopyEdit::EditFormControls(
+                    module.clone(),
+                    form::ControlEdit::Cycle { target: target.clone(), within: !within },
+                ),
+                window,
+                cx,
+            );
+        }),
+    ).into_any_element())
+}
+
 const FORM_TOOLBOX: &[(form::NewControl, &str)] = &[
     (
         form::NewControl::CommandButton,
@@ -2599,6 +2627,16 @@ impl SlideEditor {
                         }),
                 );
             }
+            if let Some(Ok(design)) = &module.design {
+                body = body.children(form_cycle_checkbox(
+                    &module.name,
+                    design,
+                    form::CycleTarget::UserForm,
+                    "vba-form-cycle",
+                    self.is_read_only() || module.read_only,
+                    cx,
+                ));
+            }
             if let Some(Ok(design)) = &module.design
                 && design.displayed_size().is_some()
             {
@@ -2939,6 +2977,14 @@ impl SlideEditor {
                             ) {
                                 body = body.child(editor);
                             }
+                            body = body.children(form_cycle_checkbox(
+                                &module.name,
+                                design,
+                                form::CycleTarget::Page { multi_page: site.name.clone(), page_id },
+                                "vba-form-page-cycle",
+                                self.is_read_only() || module.read_only,
+                                cx,
+                            ));
                             let target = form::TabTarget::Page {
                                 multi_page: site.name.clone(),
                                 page_id,
@@ -3046,6 +3092,16 @@ impl SlideEditor {
                             }
                             body = body.child(order);
                         }
+                    }
+                    if site.kind == 14 {
+                        body = body.children(form_cycle_checkbox(
+                            &module.name,
+                            design,
+                            form::CycleTarget::Frame(site.name.clone()),
+                            "vba-form-frame-cycle",
+                            self.is_read_only() || module.read_only,
+                            cx,
+                        ));
                     }
                     if !self.is_read_only()
                         && !module.read_only
@@ -8980,6 +9036,74 @@ End Sub
                 .collect::<Vec<_>>()
         };
         assert_eq!(modules(after), modules(original_project));
+    }
+
+    #[test]
+    fn vba_saves_form_frame_and_page_cycle_without_rewriting_other_streams() {
+        use super::form::{ControlEdit, CycleTarget, NewControl};
+
+        let workbook =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let source = workbook
+            .source
+            .save_with_new_workbook_vba_project(&workbook.presentation, |book, sheets| {
+                super::writer::create_workbook_project("Sub Main()\nEnd Sub", book, sheets)
+                    .and_then(super::writer::append_blank_form)
+                    .map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        let workbook = ibis_formats::open(source).unwrap();
+        let project = workbook.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+        let edit = |project, edit: &ControlEdit| {
+            super::writer::edit_form_controls(project, "UserForm1", edit).unwrap()
+        };
+        let project = edit(project, &ControlEdit::Append(NewControl::Frame));
+        let project = edit(project, &ControlEdit::Append(NewControl::MultiPage));
+        let modules = inspect_project(project.clone()).unwrap();
+        let form = modules.iter().find(|module| module.name == "UserForm1").unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let [frame, multi_page] = &design.sites[..] else { panic!("Expected Frame and MultiPage") };
+        let (page_id, _) = design.editable_pages(1)[0];
+        let targets = [
+            CycleTarget::UserForm,
+            CycleTarget::Frame(frame.name.clone()),
+            CycleTarget::Page { multi_page: multi_page.name.clone(), page_id },
+        ];
+        let frame_id = design.edit_cycle(&targets[1], false).unwrap().container_id.unwrap();
+        let multi_page_id = design.edit_cycle(&targets[2], false).unwrap().container_id.unwrap();
+        let paths = [
+            std::path::PathBuf::from("/UserForm1/f"),
+            std::path::PathBuf::from(format!("/UserForm1/i{frame_id:02}/f")),
+            std::path::PathBuf::from(format!("/UserForm1/i{multi_page_id:02}/i{page_id:02}/f")),
+        ];
+        let mut edited = project.clone();
+        for target in &targets {
+            assert_eq!(design.cycle_within(target), Some(false));
+            edited = edit(edited, &ControlEdit::Cycle { target: target.clone(), within: true });
+        }
+        let saved = workbook
+            .source
+            .save_with_workbook_vba_project(&workbook.presentation, edited, Default::default())
+            .unwrap();
+        let saved = ibis_formats::open(saved).unwrap();
+        let saved = saved.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+        let actual = inspect_project(saved.clone()).unwrap();
+        let form = actual.iter().find(|module| module.name == "UserForm1").unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        for target in &targets {
+            assert_eq!(design.cycle_within(target), Some(true));
+        }
+        let mut before = cfb::CompoundFile::open(std::io::Cursor::new(project)).unwrap();
+        let mut after = cfb::CompoundFile::open(std::io::Cursor::new(saved)).unwrap();
+        let names: Vec<_> = before.walk().filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned()).collect();
+        assert_eq!(names.len(), after.walk().filter(|entry| entry.is_stream()).count());
+        for path in names {
+            let previous = super::read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+            let changed = super::read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+            assert_eq!(previous != changed, paths.contains(&path), "{}", path.display());
+        }
     }
 
     #[test]

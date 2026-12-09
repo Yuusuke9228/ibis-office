@@ -3183,6 +3183,7 @@ xlsx.vba-form-tab-earlier	タブ順を前へ
 xlsx.vba-form-tab-later	タブ順を後ろへ
 xlsx.vba-form-tab-order-changed	タブ順を変更しました。ブックに反映するにはコピーを保存してください。
 xlsx.vba-form-site-visible	表示する
+xlsx.vba-form-cycle-within	Tab キーでの移動をこのコンテナー内に限定
 xlsx.vba-form-site-tab-stop	Tab キーで選択可能
 xlsx.vba-form-make-default-in-copy	コピーで既定のボタンに設定
 xlsx.vba-form-clear-default-in-copy	コピーで既定のボタンの設定を解除
