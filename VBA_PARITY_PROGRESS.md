@@ -995,6 +995,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The full fixture-backed XLSX library suite passed 926 tests, with 0 failures and 0 ignored (`target/vba-gates-14/HiddenSheetLatestFull.log`). The updated shared corner probe passed separately. Strict VBA Clippy passed (`HiddenSheetLatestClippy.log`).
 - The remaining seven aggregate acceptance gates stay open. In particular, grouped drawing and PivotChart worksheet copies are still rejected, and ordinary Run modal forms, remaining references/COM cases, additional Format pictures, and live-event debugger integration still need implementation or comparison. Windows Excel comparisons for this checkpoint are staged after implementation.
 
+### Grouped worksheet drawings
+
+- The XLSX reader retains the drawing-group hierarchy and native identities alongside the flattened rendering shapes. A worksheet can be made VeryHidden without flattening its original drawing XML when saved. The regression checks the original XML bytes, the group's members after reopen, and error 1004 for an unsupported copy of the grouped worksheet.
+- The fixture-backed XLSX library suite passed 927 tests, with 0 failures and 0 ignored (`HiddenGroupLatestFull.log`). All four self-contained drawing-group tests passed (`PortableDrawingGroups.log`). Four separate PPTX edit regressions stopped before assertions because `test/editing/pptx-plan.pptx` is absent (`SharedDrawingGroupFormats.log`).
+- The macOS desktop build passed (`HiddenGroupLatestDesktop.log`), and the Windows ARM64 VBA and workbook test targets cross-checked successfully (`HiddenGroupLatestCross.log`). No fresh Windows Excel comparison was run.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

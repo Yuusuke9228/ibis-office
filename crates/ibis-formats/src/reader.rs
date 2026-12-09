@@ -1323,6 +1323,59 @@ pub(crate) fn fill_element<'d, 'i>(parent: Node<'d, 'i>) -> Option<Node<'d, 'i>>
     elements(parent).find(|n| n.tag_name().namespace()==Some("http://schemas.openxmlformats.org/drawingml/2006/main") && FILL_ELEMENTS.contains(&n.tag_name().name()))
 }
 
+/// Keep native group identities beside the already flattened drawing leaves.
+fn drawing_groups(
+    tree: Node,
+    namespace: &str,
+    paths: &HashMap<Vec<u32>, ibis_doc_model::ShapeId>,
+) -> Vec<ibis_doc_model::ShapeGroup> {
+    use ibis_doc_model::{GroupMember, ShapeGroup, ShapeId};
+
+    fn members(
+        parent: Node, namespace: &str, paths: &HashMap<Vec<u32>, ShapeId>,
+    ) -> Vec<GroupMember> {
+        const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+        const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+        let mut output = Vec::new();
+        for node in elements(parent) {
+            if node.has_tag_name((namespace, "grpSp")) {
+                let properties = namespace_child(node, namespace, "nvGrpSpPr")
+                    .and_then(|nv| namespace_child(nv, namespace, "cNvPr"));
+                let native_id = properties.and_then(|node| unqualified_attribute(node, "id")).unwrap_or("").to_owned();
+                let name = properties.and_then(|node| unqualified_attribute(node, "name")).unwrap_or("").to_owned();
+                let has_unmodelled_children = elements(node).any(|child| {
+                    child.has_tag_name((MC, "AlternateContent"))
+                        || (child.tag_name().namespace() == Some(namespace)
+                            && matches!(child.tag_name().name(), "sp" | "cxnSp" | "pic" | "graphicFrame" | "contentPart")
+                            && !paths.contains_key(&crate::xml::element_path(child)))
+                });
+                let soft_edge = namespace_child(node, namespace, "grpSpPr")
+                    .and_then(|node| namespace_child(node, DRAWING, "effectLst"))
+                    .and_then(|node| namespace_child(node, DRAWING, "softEdge"))
+                    .and_then(|node| unqualified_attribute(node, "rad"))
+                    .and_then(|radius| radius.parse::<i64>().ok())
+                    .filter(|&radius| radius > 0);
+                output.push(GroupMember::Group(Box::new(ShapeGroup {
+                    native_id, name, has_unmodelled_children, soft_edge,
+                    children: members(node, namespace, paths),
+                })));
+            } else if let Some(&id) = paths.get(&crate::xml::element_path(node)) {
+                output.push(GroupMember::Shape(id));
+            } else if node.has_tag_name((MC, "AlternateContent"))
+                && let Some(branch) = namespace_child(node, MC, "Choice").or_else(|| namespace_child(node, MC, "Fallback"))
+            {
+                output.extend(members(branch, namespace, paths));
+            }
+        }
+        output
+    }
+
+    members(tree, namespace, paths).into_iter().filter_map(|member| match member {
+        GroupMember::Group(group) => Some(*group),
+        GroupMember::Shape(_) => None,
+    }).collect()
+}
+
 impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
     fn slide(&mut self, ctx: &SlideCtx<'d, 'i, '_>, id: ibis_doc_model::SlideId) -> Slide {
         let mut slide = Slide::new(id);
@@ -1345,26 +1398,11 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
         // Group identities are native cNvPr IDs, independent of allocated shape IDs.
         // Keep the hierarchy alongside the already flattened rendering model.
         let paths=slide.shapes.iter().filter_map(|shape|self.sources.shapes.get(&shape.id).filter(|source|source.part==ctx.slide.name).map(|source|(source.path.clone(),shape.id))).collect::<HashMap<_,_>>();
-        fn groups(parent:Node,paths:&HashMap<Vec<u32>,ibis_doc_model::ShapeId>)->Vec<ibis_doc_model::GroupMember> {
-            const P:&str="http://schemas.openxmlformats.org/presentationml/2006/main";
-            const MC:&str="http://schemas.openxmlformats.org/markup-compatibility/2006";
-            let mut out=Vec::new();
-            for node in elements(parent) {
-                if node.has_tag_name((P,"grpSp")) {
-                    let properties=namespace_child(node,P,"nvGrpSpPr").and_then(|nv|namespace_child(nv,P,"cNvPr"));
-                    let native_id=properties.and_then(|n|unqualified_attribute(n,"id")).unwrap_or("").to_owned();let name=properties.and_then(|n|unqualified_attribute(n,"name")).unwrap_or("").to_owned();
-                    let has_unmodelled_children=elements(node).any(|n|n.has_tag_name((MC,"AlternateContent")) || (n.tag_name().namespace()==Some(P)&&matches!(n.tag_name().name(),"sp"|"cxnSp"|"pic"|"graphicFrame"|"contentPart")&&!paths.contains_key(&crate::xml::element_path(n))));
-                    // The group's own soft edge: its children are faded as one picture (#153).
-                    const A:&str="http://schemas.openxmlformats.org/drawingml/2006/main";
-                    let soft_edge=namespace_child(node,P,"grpSpPr").and_then(|p|namespace_child(p,A,"effectLst")).and_then(|l|namespace_child(l,A,"softEdge")).and_then(|e|unqualified_attribute(e,"rad")).and_then(|v|v.parse::<i64>().ok()).filter(|&r|r>0);
-                    out.push(ibis_doc_model::GroupMember::Group(Box::new(ibis_doc_model::ShapeGroup {native_id,name,has_unmodelled_children,soft_edge,children:groups(node,paths)})));
-                } else if let Some(&id)=paths.get(&crate::xml::element_path(node)) {out.push(ibis_doc_model::GroupMember::Shape(id));}
-                else if node.has_tag_name((MC,"AlternateContent")) {if let Some(branch)=elements(node).find(|n|n.has_tag_name((MC,"Choice"))).or_else(||elements(node).find(|n|n.has_tag_name((MC,"Fallback")))) {out.extend(groups(branch,paths));}}
-            }
-            out
-        }
-        if let Some(tree)=namespace_child(ctx.slide.root,"http://schemas.openxmlformats.org/presentationml/2006/main","cSld").and_then(|n|namespace_child(n,"http://schemas.openxmlformats.org/presentationml/2006/main","spTree")) {
-            slide.groups=groups(tree,&paths).into_iter().filter_map(|member|match member {ibis_doc_model::GroupMember::Group(group)=>Some(*group),_=>None}).collect();
+        const P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+        if let Some(tree) = namespace_child(ctx.slide.root, P, "cSld")
+            .and_then(|node| namespace_child(node, P, "spTree"))
+        {
+            slide.groups = drawing_groups(tree, P, &paths);
         }
         // A link on a group (`a:hlinkClick` of the group's `cNvPr`), by the group's native id.
         for node in ctx.slide.root.descendants().filter(|n| n.is_element() && n.tag_name().name() == "grpSp") {
@@ -3672,6 +3710,14 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
                 }
                 let start_shapes = slide.shapes.len();
                 reader.shapes(&ctx, *anchor, &ctx.slide.rels, Level::Slide, transform, None, &mut slide.shapes);
+                const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+                if shape.has_tag_name((XDR, "grpSp")) {
+                    let paths = slide.shapes[start_shapes..].iter().filter_map(|shape| {
+                        let source = reader.sources.shapes.get(&shape.id)?;
+                        (source.part == ctx.slide.name).then(|| (source.path.clone(), shape.id))
+                    }).collect();
+                    slide.groups.extend(drawing_groups(*anchor, XDR, &paths));
+                }
                 for s in &slide.shapes[start_shapes..] {
                     slide.shape_placements.insert(s.id, placement);
                     slide.shape_prints.insert(s.id, print);
@@ -4601,6 +4647,42 @@ fn read_media_nodes(slide_root: Node, native_ids: &std::collections::HashMap<Str
 #[cfg(test)]
 mod group_turn_tests {
     use super::{EmuRect, MAX_TURNS, Transform, Turn};
+
+    #[test]
+    fn nested_presentation_drawing_group_retains_its_native_members() {
+        use ibis_doc_model::{GroupMember, ShapeId};
+
+        let xml = roxmltree::Document::parse(r#"
+<p:spTree xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+    <p:grpSp>
+        <p:nvGrpSpPr><p:cNvPr id="13" name="Outer"/></p:nvGrpSpPr>
+        <p:grpSpPr><a:effectLst><a:softEdge rad="350"/></a:effectLst></p:grpSpPr>
+        <p:grpSp>
+            <p:nvGrpSpPr><p:cNvPr id="14" name="Inner"/></p:nvGrpSpPr>
+            <p:sp key="known"/>
+            <p:pic key="unknown"/>
+        </p:grpSp>
+        <p:sp key="sibling"/>
+    </p:grpSp>
+</p:spTree>
+"#).unwrap();
+        let tree = xml.root_element();
+        let shape_path = |name| {
+            let node = tree.descendants().find(|node| node.attribute("key") == Some(name)).unwrap();
+            crate::xml::element_path(node)
+        };
+        let paths = [(shape_path("known"), ShapeId(7)), (shape_path("sibling"), ShapeId(8))].into();
+        let groups = super::drawing_groups(tree, tree.tag_name().namespace().unwrap(), &paths);
+        let [outer] = groups.as_slice() else { panic!("expected outer group") };
+        assert_eq!((outer.native_id.as_str(), outer.name.as_str(), outer.soft_edge), ("13", "Outer", Some(350)));
+        let [GroupMember::Group(inner), GroupMember::Shape(ShapeId(8))] = outer.children.as_slice() else {
+            panic!("expected inner group followed by the sibling shape");
+        };
+        assert_eq!((inner.native_id.as_str(), inner.name.as_str()), ("14", "Inner"));
+        assert_eq!(inner.children, [GroupMember::Shape(ShapeId(7))]);
+        assert!(inner.has_unmodelled_children);
+    }
 
     fn turned(turn: Turn) -> Transform {
         let mut t = Transform::IDENTITY;

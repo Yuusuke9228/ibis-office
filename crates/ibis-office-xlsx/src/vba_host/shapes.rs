@@ -1554,6 +1554,79 @@ End Sub
     }
 
     #[test]
+    fn vba_hides_worksheet_with_native_group_without_flattening_the_drawing() {
+        let bytes = ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap();
+        let opened = ibis_formats::open(bytes).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub PrepareDrawing()
+    Dim drawing As Shape
+    Set drawing = Worksheets(1).Shapes.AddShape(msoShapeRectangle, 10, 10, 20, 20)
+End Sub
+"#;
+        crate::vba_host::run_workbook_macro(&mut document, sheet, code, "PrepareDrawing", &[]).unwrap();
+        let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let mut package = ibis_ooxml::Package::open(saved).unwrap();
+        let drawing = "xl/drawings/drawing1.xml";
+        let child = |id: u32, name: &str, x: u32| format!(r#"
+<xdr:sp>
+    <xdr:nvSpPr><xdr:cNvPr id="{id}" name="{name}"/><xdr:cNvSpPr/></xdr:nvSpPr>
+    <xdr:spPr>
+        <a:xfrm><a:off x="{x}" y="0"/><a:ext cx="100000" cy="100000"/></a:xfrm>
+        <a:prstGeom prst="rect"><a:avLst/></a:prstGeom>
+    </xdr:spPr>
+</xdr:sp>"#);
+        let first = child(2, "First in group", 0);
+        let second = child(3, "Second in group", 100_000);
+        let group = format!(r#"
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+    <xdr:absoluteAnchor>
+        <xdr:pos x="100000" y="100000"/>
+        <xdr:ext cx="200000" cy="100000"/>
+        <xdr:grpSp>
+            <xdr:nvGrpSpPr><xdr:cNvPr id="1" name="Native pair"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+            <xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="200000" cy="100000"/>
+                <a:chOff x="0" y="0"/><a:chExt cx="200000" cy="100000"/>
+            </a:xfrm></xdr:grpSpPr>
+            {first}{second}
+        </xdr:grpSp>
+        <xdr:clientData/>
+    </xdr:absoluteAnchor>
+</xdr:wsDr>"#);
+        package.set_bytes(drawing, group.as_bytes().to_vec());
+        let grouped = ibis_formats::open(package.save(Default::default()).unwrap()).unwrap();
+        let mut document = Document::new(grouped.presentation);
+        let first_sheet = document.presentation().slides[0].id;
+        let groups = document.presentation().slides[0].groups.clone();
+        assert_eq!(groups[0].name, "Native pair");
+        assert_eq!(groups[0].leaf_shape_ids().len(), 2);
+        assert!(!groups[0].has_unmodelled_children);
+        let code = r#"
+Sub HideGroup()
+    Dim original As Worksheet, anchor As Worksheet
+    Set original = Worksheets(1)
+    Set anchor = Worksheets.Add(After:=original)
+    original.Visible = xlSheetVeryHidden
+    On Error Resume Next
+    original.Copy After:=anchor
+    Debug.Print Err.Number, original.Visible, ThisWorkbook.Worksheets.Count
+End Sub
+"#;
+        let result = crate::vba_host::run_workbook_macro(&mut document, first_sheet, code, "HideGroup", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004\t2\t2"]);
+        let saved = grouped.source.save(document.presentation(), Default::default()).unwrap();
+        let saved_package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        assert_eq!(&*saved_package.read(drawing).unwrap(), group.as_bytes());
+        let reread = ibis_formats::open(saved).unwrap();
+        let sheet = &reread.presentation.workbook.as_ref().unwrap().sheets[0];
+        let canvas = &sheet.hidden.as_ref().unwrap().detached_worksheet.as_ref().unwrap().canvas;
+        assert_eq!(canvas.groups[0].name, "Native pair");
+        assert_eq!(canvas.groups[0].leaf_shape_ids().len(), 2);
+    }
+
+    #[test]
     fn vba_shape_range_visibility_updates_hidden_worksheet_drawings_together() {
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let active = document.presentation().slides[0].id;
