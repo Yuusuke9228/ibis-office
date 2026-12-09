@@ -953,6 +953,10 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 - Debugger expressions can read nested user-defined record fields from locals and indexed record arrays. The read-only evaluator uses stored fields without invoking properties. A worker regression checks compound expressions and stopping when a nested array record field changes. Full XLSX suite: 918 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestDebuggerRecords.log`).
 
+### Portable Excel enumeration references
+
+- Excel library identity now resolves typed VBA locals and qualified members for calculation mode, reference style, drawing placement and Find options. A typed macro sets Application.Calculation, searches a worksheet using the registered enum names and reads the result in R1C1 notation. This runs without consulting the Windows COM registry. See [Excel XlCalculation](https://learn.microsoft.com/en-us/office/vba/api/excel.xlcalculation), [XlReferenceStyle](https://learn.microsoft.com/en-us/office/vba/api/excel.xlreferencestyle) and [XlFindLookIn](https://learn.microsoft.com/en-us/office/vba/api/excel.xlfindlookin).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

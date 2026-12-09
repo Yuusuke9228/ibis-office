@@ -274,9 +274,7 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                 (0x0d, "{00020813-0000-0000-c000-000000000046}", 1) => (
                     0x00020813_0000_0000_c000_000000000046,
                     "Excel",
-                    &[("XlSheetVisibility", &[
-                        ("xlSheetHidden", 0), ("xlSheetVeryHidden", 2), ("xlSheetVisible", -1),
-                    ])],
+                    EXCEL_ENUMS,
                 ),
                 (0x0d | 0x2f, "{0d452ee1-e08f-101a-852e-02608c4d0bb4}", 2) => (
                     0x0d452ee1_e08f_101a_852e_02608c4d0bb4,
@@ -305,6 +303,23 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
     }
     result
 }
+
+const EXCEL_ENUMS: Enumerations = &[
+    ("XlSheetVisibility", &[("xlSheetHidden", 0), ("xlSheetVeryHidden", 2), ("xlSheetVisible", -1)]),
+    ("XlCalculation", &[
+        ("xlCalculationAutomatic", -4105), ("xlCalculationManual", -4135),
+        ("xlCalculationSemiautomatic", 2),
+    ]),
+    ("XlReferenceStyle", &[("xlA1", 1), ("xlR1C1", -4150)]),
+    ("XlPlacement", &[("xlFreeFloating", 3), ("xlMove", 2), ("xlMoveAndSize", 1)]),
+    ("XlFindLookIn", &[
+        ("xlComments", -4144), ("xlCommentsThreaded", -4184),
+        ("xlFormulas", -4123), ("xlValues", -4163),
+    ]),
+    ("XlLookAt", &[("xlWhole", 1), ("xlPart", 2)]),
+    ("XlSearchOrder", &[("xlByRows", 1), ("xlByColumns", 2)]),
+    ("XlSearchDirection", &[("xlNext", 1), ("xlPrevious", 2)]),
+];
 
 const FORMS_ENUMS: Enumerations = &[
     ("fmCycle", &[("fmCycleAllForms", 0), ("fmCycleCurrentForm", 2)]),
@@ -1655,6 +1670,38 @@ End Sub"#;
         let sheet = book.presentation().slides[0].id;
         let result = runner.invoke(&mut book, sheet, "Main", &[]).unwrap();
         assert_eq!(result.immediate_output, ["3\t1"]);
+    }
+
+    #[test]
+    fn vba_excel_reference_enumerations_bind_typed_locals_and_host_arguments() {
+        let workbook = crate::vba_inspector::writer::create_workbook_project(
+            "Sub Main()\nEnd Sub", "ThisWorkbook", &[],
+        ).unwrap();
+        let completion = super::super::completion::EditorCompletions::default();
+        completion.set_reference_types(super::startup_reference_enums(&workbook));
+        let bindings = completion.reference_bindings();
+        let enums: Vec<_> = bindings.enums.iter().cloned().collect();
+        let module = ibis_vba::parse_module_with_enum_types(r#"
+Sub Main()
+    Dim calc As Excel.XlCalculation
+    Dim ref As Excel.XlReferenceStyle
+    Dim kind As Excel.XlFindLookIn
+    Dim found As Range
+    calc = Excel.XlCalculation.xlCalculationManual
+    ref = Excel.XlReferenceStyle.xlR1C1
+    kind = Excel.XlFindLookIn.xlValues
+    Application.Calculation = calc
+    Range("B2").Value2 = 42
+    Set found = Range("A1:C3").Find(What:=42, LookIn:=kind, SearchDirection:=Excel.XlSearchDirection.xlNext)
+    Debug.Print Application.Calculation, found.Address(ReferenceStyle:=ref)
+End Sub
+"#, &[], &enums).unwrap();
+        let mut runner = crate::vba_host::WorkbookMacro::load_parsed_with_bindings(&module, &[], &[]).unwrap();
+        runner.set_reference_constants(bindings.longs);
+        let mut book = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = book.presentation().slides[0].id;
+        let result = runner.invoke(&mut book, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["-4135\tR2C2"]);
     }
 
     #[test]
