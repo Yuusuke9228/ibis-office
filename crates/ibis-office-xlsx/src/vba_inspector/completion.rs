@@ -4100,7 +4100,12 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
     } else {
         None
     };
-    let previous = index.checked_sub(1).and_then(|index| tokens.get(index)).and_then(word);
+    let prefix_len = if receiver.as_ref().and_then(Receiver::explicit_name).is_some() {
+        3
+    } else {
+        1
+    };
+    let previous = index.checked_sub(prefix_len).and_then(|index| tokens.get(index)).and_then(word);
     let type_name = previous.is_some_and(|previous| {
         ["as", "new", "implements"].iter().any(|keyword| previous.eq_ignore_ascii_case(keyword))
             || previous.eq_ignore_ascii_case("is")
@@ -4121,6 +4126,23 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
 fn reference_definition(source: &str, offset: usize, context: &ModuleContext) -> Option<String> {
     let lookup = definition_use(source, offset)?;
     let symbols = symbols(source, offset);
+    if lookup.type_name {
+        let name = if let Some(receiver) = &lookup.receiver {
+            format!("{}.{}", receiver.explicit_name()?, lookup.name)
+        } else {
+            lookup.name
+        };
+        if record_declaration(&name, context, &symbols).is_some() || project_class(context, &name) {
+            return None;
+        }
+        let catalog = reference_type(context, &name)?;
+        let mut detail = format!("{}.{}", catalog.library, catalog.name);
+        for member in &catalog.members {
+            detail.push('\n');
+            detail.push_str(if member.detail.is_empty() { &member.name } else { &member.detail });
+        }
+        return Some(detail);
+    }
     let receiver = lookup.receiver?;
     if let Some(catalogs) = enum_scope(&receiver, &symbols, context) {
         return catalogs
@@ -4180,8 +4202,9 @@ fn definition_link(
         }
     } else if let Some(receiver) = lookup.receiver {
         if let Some(name) = receiver.explicit_name()
-            && !symbols.procedures.contains_key(&name.to_lowercase())
-            && symbols.declaration(&name.to_lowercase()).is_none()
+            && (lookup.type_name
+                || (!symbols.procedures.contains_key(&name.to_lowercase())
+                    && symbols.declaration(&name.to_lowercase()).is_none()))
             && let Some(module) = project_module(context, name)
         {
             let symbol = if lookup.type_name {
@@ -5458,6 +5481,15 @@ End Function
             definition(&format!("{chain}Owner")),
             Some("Aliased.Entry.Owner\nProperty Get".to_owned())
         );
+        let type_source = "Sub Test()\nDim item As Aliased.Entry";
+        assert_eq!(
+            super::reference_definition(
+                type_source,
+                type_source.rfind("Entry").unwrap(),
+                &provider.context.borrow(),
+            ),
+            Some("Aliased.Entry\nProperty Get".into())
+        );
         let shadowed = "Sub Test()\nDim source As Long\nDebug.Print source.Open(1).Owner";
         assert_eq!(definition(shadowed), None);
     }
@@ -5483,7 +5515,7 @@ End Function
                 ModuleKind::Standard,
                 "Public Sub Old()\nEnd Sub",
                 Some(
-                    "Private Sub Hidden()\nEnd Sub\nPublic Sub Build()\nEnd Sub\nPublic Const Limit = 2",
+                    "Private Sub Hidden()\nEnd Sub\nPublic Sub Build()\nEnd Sub\nPublic Const Limit = 2\nPublic Type RecordItem\nCode As Long\nEnd Type",
                 ),
             ),
             make_module(
@@ -5519,6 +5551,12 @@ End Function
         let local = link_at("Dim Helpers As Object
 Call Helpers.Build()", "Helpers").unwrap();
         assert_eq!(local.target_uri.as_str(), "vba://current-module");
+        let record = link_at(
+            "Dim Helpers As Object\nDim entry As Helpers.RecordItem",
+            "RecordItem",
+        ).unwrap();
+        assert_eq!(record.target_uri.as_str(), "vba://project-module/1");
+        assert_eq!(record.target_range.start.line, 5);
         let build = link_at("Call Helpers.Build()", "Build").unwrap();
         assert_eq!(build.target_uri.as_str(), "vba://project-module/1");
         assert_eq!(build.target_range.start.line, 2);

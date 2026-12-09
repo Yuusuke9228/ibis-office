@@ -361,7 +361,7 @@ impl WorksheetHost<'_> {
             .ok_or_else(missing_shape)
     }
 
-    fn write_worksheet_shape_command(&mut self, sheet: SlideId, command: Command) -> Result<(), HostError> {
+    pub(super) fn write_worksheet_shape_command(&mut self, sheet: SlideId, command: Command) -> Result<(), HostError> {
         let command = if self.staged.presentation().slide(sheet).is_none() {
             Command::EditHiddenWorksheetDrawings { sheet, command: Box::new(command) }
         } else {

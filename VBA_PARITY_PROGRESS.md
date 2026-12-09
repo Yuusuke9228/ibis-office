@@ -882,6 +882,14 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The full XLSX library suite passed 903 tests, including all 48 opt-in cases, with zero failures and zero ignored. The macOS desktop build passed. See `target/vba-gates-14/LatestFormCycleWorkbook.log`, `target/vba-gates-14/LatestFormCycleApp.log`, and `target/vba-gates-14/FormDesignerCycleRoundTrip.log`.
 - The implementation queue below remains open. Windows comparison is postponed until the remaining implementation work is ready for one batch.
 
+### Hidden chart edits, array fallbacks and reference types
+
+- ChartObject and chart setters use the retained worksheet drawing canvas while a sheet is hidden. The XLSX regression now edits chart position, width, title and series name while hidden, changes linked data, saves and reopens, and checks that all four edits and the data are retained.
+- WorksheetFunction.IfError and IfNa process range arrays with the same worksheet calculator used for scalar arguments. Rust verifies replacement element positions, preserved nonmatching errors, Automation return types and missing arguments.
+- Excel's XlSheetVisibility and MSForms' fmCycle use project reference identity and package aliases on any platform. Go to Definition follows qualified project record types and can show member signatures for registered types already loaded in the editor. Rust exercises the implicit Excel reference and a renamed Forms reference without opening their registered binaries.
+- In the existing modeless form panel, Tab or Shift+Tab can move to another loaded modeless form at the end of an unrestricted tab sequence. The nested and form-level Cycle rules determine when focus must stay in the current form. The keyboard routing regression passed. Independent modeless windows, ordinary modal execution and native GUI comparison remain open.
+- The full XLSX suite passed 904 tests with all 48 opt-in fixtures enabled and zero failed or ignored. See `target/vba-gates-14/HiddenCompatibilityWorkbook.log`. Native Excel comparison has not started for this batch.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

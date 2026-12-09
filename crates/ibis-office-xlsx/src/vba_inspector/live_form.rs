@@ -367,6 +367,14 @@ fn pointer_arguments(target: PointerTarget, button: i16, input: PointerInput) ->
 }
 
 fn form_tab_target(model: &RuntimeForm, focused: Option<usize>, backwards: bool) -> Option<usize> {
+    form_tab_route(model, focused, backwards).0
+}
+
+fn form_tab_route(
+    model: &RuntimeForm,
+    focused: Option<usize>,
+    backwards: bool,
+) -> (Option<usize>, bool) {
     // The nearest cycling Frame or Page owns the tab loop of its descendants.
     let container = focused.and_then(|index| {
         std::iter::successors(model.controls[index].parent, |&index| model.controls[index].parent)
@@ -404,10 +412,16 @@ fn form_tab_target(model: &RuntimeForm, focused: Option<usize>, backwards: bool)
     let start = focused
         .and_then(|focus| order.iter().position(|(_, index)| *index == focus))
         .map_or(0, |position| position + 1);
-    order[start..]
-        .iter()
-        .chain(&order[..start])
-        .find_map(|(_, index)| model.controls[*index].tab_stop.then_some(*index))
+    let next_tabbable = |order: &[(Vec<_>, usize)]| {
+        order.iter().find_map(|(_, index)| model.controls[*index].tab_stop.then_some(*index))
+    };
+    if let Some(target) = next_tabbable(&order[start..]) {
+        return (Some(target), false);
+    }
+    let can_leave = focused.is_some()
+        && container.is_none()
+        && !model.visibility.tab_cycles.contains(&None);
+    (next_tabbable(&order[..start]), can_leave)
 }
 
 fn form_command_button(model: &RuntimeForm, key: &str, focused: Option<usize>) -> Option<usize> {
@@ -2139,14 +2153,71 @@ impl SlideEditor {
         if key.key == "tab" || (key.key == "enter" && focused.is_some_and(|index| {
             form.model.controls[index].kind == ControlKind::TextBox
         })) {
-            let target = form_tab_target(&form.model, focused, key.modifiers.shift);
-            if let Some(handle) = target.and_then(|index| form.control_focus_at(index, cx)) {
+            let backwards = key.modifiers.shift;
+            let (target, can_leave) = form_tab_route(&form.model, focused, backwards);
+            let local_handle = target.and_then(|index| form.control_focus_at(index, cx));
+            if key.key == "tab" && can_leave
+                && self.focus_next_modeless_form(backwards, window, cx)
+            {
+                return true;
+            }
+            if let Some(handle) = local_handle {
                 handle.focus(window, cx);
                 return true;
             }
         }
         // Prevent the surrounding dialog's cancel key from implicitly unloading a UserForm.
         key.key == "escape"
+    }
+
+    fn focus_next_modeless_form(
+        &mut self,
+        backwards: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return false;
+        };
+        let Some(current) = panel.active_modeless_form.filter(|_| panel.debug_form.is_none()) else {
+            return false;
+        };
+        let forms = &panel.modeless_forms;
+        let first_focus = |(&id, form): (&u64, &ModalFormPrompt)| {
+            let target = form_tab_target(&form.model, None, backwards)?;
+            form.control_focus_at(target, cx).map(|focus| (id, target, focus))
+        };
+        let next = if backwards {
+            forms.range(..current).rev()
+                .chain(forms.range((Excluded(current), Unbounded)).rev())
+                .find_map(first_focus)
+        } else {
+            forms.range((Excluded(current), Unbounded))
+                .chain(forms.range(..current))
+                .find_map(first_focus)
+        };
+        let Some((id, index, focus)) = next else {
+            return false;
+        };
+        panel.active_modeless_form = Some(id);
+        let editor = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let live = editor.upgrade().and_then(|editor| {
+                let panel = editor.read(cx).wb().panels.vba_inspector.as_ref()?;
+                if panel.active_modeless_form != Some(id) || panel.debug_form.is_some() {
+                    return None;
+                }
+                let form = panel.modeless_forms.get(&id)?;
+                form.model.control_enabled(index).then(|| form.control_focus_at(index, cx)).flatten()
+            });
+            if live.as_ref() == Some(&focus) {
+                focus.focus(window, cx);
+            }
+        });
+        cx.notify();
+        true
     }
 
     fn inspected_vba_form_action(
@@ -3999,6 +4070,10 @@ End Sub
         assert_eq!(form.tab_target(Some(1), false), Some(0));
         assert_eq!(form.tab_target(Some(0), true), Some(1));
         assert_eq!(form.tab_target(Some(3), false), Some(0));
+        assert_eq!(super::form_tab_route(&form.model, Some(3), false), (Some(0), true));
+        assert_eq!(super::form_tab_route(&form.model, Some(1), false), (Some(0), false));
+        form.model.visibility.tab_cycles.insert(None);
+        assert_eq!(super::form_tab_route(&form.model, Some(3), false), (Some(0), false));
         form.model.controls[0].enabled = false;
         assert_eq!(form.tab_target(Some(1), false), Some(1));
         assert!(form.model.return_integer.is_none());

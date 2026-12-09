@@ -475,9 +475,15 @@ impl WorksheetHost<'_> {
             name: function.into(),
             args: arguments,
         };
-        let result = if matrix_output || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH") {
+        let result = if matrix_output
+            || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH" | "IFERROR" | "IFNA")
+        {
             let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
-            let result = ctx.eval(&call);
+            let result = if matches!(function, "IFERROR" | "IFNA") {
+                ctx.eval_array(&call)
+            } else {
+                ctx.eval(&call)
+            };
             let result = match result {
                 CalcValue::Ref(areas) => ctx.ref_to_array(&areas),
                 value => value,
@@ -972,6 +978,40 @@ End Sub
                 "13",
                 "449",
             ]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_error_fallbacks_keep_types_and_array_positions() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ErrorFallbacks()
+    Dim wf As WorksheetFunction, result As Variant
+    Set wf = Application.WorksheetFunction
+    Debug.Print wf.Log(100), wf.Log(Arg2:=2, Arg1:=16), Log(1)
+    Debug.Print wf.IfError(Arg2:="missing", Arg1:=CVErr(2007))
+    Debug.Print VarType(wf.IfError(True, "missing")), IsError(Application.IfNa(CVErr(2007), 0))
+    Debug.Print wf.IfNa(CVErr(2042), 9), wf.IfNa("exists", 0)
+    Range("A1").Value2 = 11
+    Range("A2").Formula = "=NA()"
+    Range("A3").Formula = "=1/0"
+    result = wf.IfNa(Range("A1:A3"), "replaced")
+    Debug.Print LBound(result, 1), UBound(result, 1), LBound(result, 2), UBound(result, 2)
+    Debug.Print result(1, 1), result(2, 1), CStr(result(3, 1))
+    result = wf.IfError(Range("A1:A3"), 7)
+    Debug.Print result(1, 1), result(2, 1), result(3, 1)
+    On Error Resume Next
+    Debug.Print wf.IfError(0)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let output =
+            run_workbook_macro(&mut document, sheet, source, "ErrorFallbacks", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["2\t4\t0", "missing", "11\tTrue", "9\texists", "1\t3\t1\t1",
+             "11\treplaced\tError 2007", "11\t7\t7", "449"],
         );
     }
 

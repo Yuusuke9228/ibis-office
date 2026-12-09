@@ -429,7 +429,7 @@ impl WorksheetHost<'_> {
                 index,
             ));
         updated.cell_refs.resize_with(index + 1, Default::default);
-        self.write_drawing_command(Command::SetShapeKind {
+        self.write_worksheet_shape_command(sheet, Command::SetShapeKind {
             slide: sheet,
             shape: id,
             kind: Box::new(ShapeKind::Chart(Box::new(updated))),
@@ -654,11 +654,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(450, "Delete takes no arguments"));
         }
         self.require_drawing_edit(sheet)?;
-        let slide = self
-            .staged
-            .presentation()
-            .slide(sheet)
-            .ok_or_else(missing_chart)?;
+        let slide = self.drawing_slide(sheet).map_err(|_| missing_chart())?;
         let charts: Vec<_> = chart_shapes(slide)
             .filter(|chart| id.is_none_or(|id| chart.id == id))
             .map(|chart| chart.id)
@@ -677,7 +673,7 @@ impl WorksheetHost<'_> {
         {
             return Err(HostError::new(1004, "This chart is inside a drawing group"));
         }
-        self.write_drawing_command(Command::DeleteShape {
+        self.write_worksheet_shape_command(sheet, Command::DeleteShape {
             slide: sheet,
             shapes: charts,
             with_attached: false,
@@ -938,7 +934,7 @@ impl WorksheetHost<'_> {
             ));
         }
         if updated != **chart {
-            self.write_drawing_command(Command::SetShapeKind {
+            self.write_worksheet_shape_command(sheet, Command::SetShapeKind {
                 slide: sheet,
                 shape: id,
                 kind: Box::new(ShapeKind::Chart(Box::new(updated))),
@@ -977,11 +973,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(450, "Chart properties take no arguments"));
         }
         self.require_drawing_edit(sheet)?;
-        let slide = self
-            .staged
-            .presentation()
-            .slide(sheet)
-            .ok_or_else(missing_chart)?;
+        let slide = self.drawing_slide(sheet).map_err(|_| missing_chart())?;
         let shape = slide.shape(id).ok_or_else(missing_chart)?;
         let ShapeKind::Chart(chart) = &shape.kind else {
             return Err(missing_chart());
@@ -1145,7 +1137,7 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        self.write_drawing_command(command)
+        self.write_worksheet_shape_command(sheet, command)
     }
 
     fn set_chart_series_member(
@@ -1254,7 +1246,7 @@ impl WorksheetHost<'_> {
         if updated == *chart {
             return Ok(());
         }
-        self.write_drawing_command(Command::SetShapeKind {
+        self.write_worksheet_shape_command(sheet, Command::SetShapeKind {
             slide: sheet,
             shape: id,
             kind: Box::new(ShapeKind::Chart(Box::new(updated))),
@@ -1476,6 +1468,11 @@ Sub HideChart()
     Set plot = hiddenSheet.ChartObjects(1)
     Worksheets.Add After:=hiddenSheet
     hiddenSheet.Visible = False
+    plot.Left = 27
+    plot.Width = 110
+    plot.Chart.HasTitle = True
+    plot.Chart.ChartTitle.Text = "Hidden chart title"
+    plot.Chart.SeriesCollection(1).Name = "Hidden series"
     hiddenSheet.Range("A1") = 44
     hiddenSheet.Range("A2") = 72
     hiddenSheet.Name = "Hidden chart"
@@ -1483,19 +1480,22 @@ Sub HideChart()
     ReadChart
 End Sub
 Sub ReadChart()
-    Dim hiddenSheet As Worksheet, points As Variant
+    Dim hiddenSheet As Worksheet, plot As ChartObject, points As Variant
     Set hiddenSheet = Worksheets("Hidden chart")
-    points = hiddenSheet.ChartObjects(1).Chart.SeriesCollection(1).Values
+    Set plot = hiddenSheet.ChartObjects(1)
+    points = plot.Chart.SeriesCollection(1).Values
     Debug.Print hiddenSheet.Visible, points(1), points(2)
+    Debug.Print plot.Left, plot.Width, plot.Chart.ChartTitle.Text, plot.Chart.SeriesCollection(1).Name
 End Sub
 "#;
         let output = run_workbook_macro(&mut workbook, sheet, code, "HideChart", &[]).unwrap();
-        assert_eq!(output.immediate_output, ["True", "0	44	72"]);
+        let formatted = "27\t110\tHidden chart title\tHidden series";
+        assert_eq!(output.immediate_output, ["True", "0\t44\t72", formatted]);
         let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
         let mut reopened = Document::new(open(saved).unwrap().presentation);
         let visible = reopened.presentation().slides[0].id;
         let output = run_workbook_macro(&mut reopened, visible, code, "ReadChart", &[]).unwrap();
-        assert_eq!(output.immediate_output, ["0	44	72"]);
+        assert_eq!(output.immediate_output, ["0\t44\t72", formatted]);
     }
 
     #[test]

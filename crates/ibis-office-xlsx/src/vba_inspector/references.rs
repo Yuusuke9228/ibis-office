@@ -224,48 +224,12 @@ fn find_registered_type<T>(
     ))
 }
 
-/// Built-in Office enum metadata is available when its library is referenced,
+/// Built-in enum metadata is available when its library is referenced,
 /// including on systems without a Windows type-library registry.
 pub(super) fn startup_reference_enums(bytes: &[u8]) -> Vec<CatalogType> {
     let Ok(directory) = read_directory(bytes) else { return Vec::new() };
     let Some(parsed) = ReferenceDirectory::read(&directory) else { return Vec::new() };
-    const OFFICE: u128 = 0x2df8d04c_5bfa_101b_bde5_00aa0044de52;
-    let mut result = Vec::new();
-    for (priority, reference) in parsed.entries.iter().enumerate() {
-        let Some(id) = library_id(&reference.identifier) else { continue };
-        if reference.kind != 0x0d || id.major != 2
-            || !id.guid.eq_ignore_ascii_case("{2DF8D04C-5BFA-101B-BDE5-00AA0044DE52}") {
-            continue;
-        }
-        let library = reference.name.as_deref().filter(|s| !s.is_empty()).unwrap_or("Office");
-        let enums: &[(&str, &[(&str, i32)])] = &[
-            ("MsoTriState", &[("msoTrue", -1), ("msoFalse", 0), ("msoCTrue", 1),
-                ("msoTriStateMixed", -2), ("msoTriStateToggle", -3)]),
-            ("MsoPictureColorType", &[
-                ("msoPictureAutomatic", 1), ("msoPictureGrayscale", 2),
-                ("msoPictureBlackAndWhite", 3), ("msoPictureWatermark", 4),
-                ("msoPictureMixed", -2),
-            ]),
-            ("MsoAutomationSecurity", &[("msoAutomationSecurityLow", 1),
-                ("msoAutomationSecurityByUI", 2), ("msoAutomationSecurityForceDisable", 3)]),
-        ];
-        for &(name, entries) in enums {
-            result.push(CatalogType {
-                library: library.into(),
-                library_id: CatalogLibraryId { guid: OFFICE, major: id.major, minor: id.minor, lcid: id.lcid },
-                name: name.into(),
-                priority,
-                enumeration: true,
-                members: entries.iter().map(|&(name, value)| CatalogMember {
-                    name: name.into(),
-                    detail: format!("Const {name} As Long = {value}"),
-                    kind: lsp_types::CompletionItemKind::ENUM_MEMBER,
-                    result: None,
-                    enum_value: Some(value),
-                }).collect(),
-            });
-        }
-    }
+    let mut result = portable_reference_enums(&parsed);
     #[cfg(windows)]
     for (priority, reference) in parsed.entries.iter().enumerate() {
         let Some(id) = library_id(&reference.identifier) else { continue };
@@ -295,6 +259,83 @@ pub(super) fn startup_reference_enums(bytes: &[u8]) -> Vec<CatalogType> {
     result.sort_by_key(|entry| entry.priority);
     result
 }
+
+type Enumerations = &'static [(&'static str, &'static [(&'static str, i32)])];
+
+fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
+    let mut result = Vec::new();
+    for (priority, reference) in parsed.entries.iter().enumerate() {
+        let Some(id) = library_id(&reference.identifier) else { continue };
+        let (guid, library, enums): (u128, &str, Enumerations) =
+            match (reference.kind, id.guid.to_ascii_lowercase().as_str(), id.major) {
+                (0x0d, "{2df8d04c-5bfa-101b-bde5-00aa0044de52}", 2) => (
+                    0x2df8d04c_5bfa_101b_bde5_00aa0044de52, "Office", OFFICE_ENUMS,
+                ),
+                (0x0d, "{00020813-0000-0000-c000-000000000046}", 1) => (
+                    0x00020813_0000_0000_c000_000000000046,
+                    "Excel",
+                    &[("XlSheetVisibility", &[
+                        ("xlSheetHidden", 0), ("xlSheetVeryHidden", 2), ("xlSheetVisible", -1),
+                    ])],
+                ),
+                (0x0d | 0x2f, "{0d452ee1-e08f-101a-852e-02608c4d0bb4}", 2) => (
+                    0x0d452ee1_e08f_101a_852e_02608c4d0bb4,
+                    "MSForms",
+                    &[("fmCycle", &[("fmCycleAllForms", 0), ("fmCycleCurrentForm", 2)])],
+                ),
+                _ => continue,
+            };
+        let library = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or(library);
+        for &(name, entries) in enums {
+            result.push(CatalogType {
+                library: library.into(),
+                library_id: CatalogLibraryId { guid, major: id.major, minor: id.minor, lcid: id.lcid },
+                name: name.into(),
+                priority,
+                enumeration: true,
+                members: entries.iter().map(|&(name, value)| CatalogMember {
+                    name: name.into(),
+                    detail: format!("Const {name} As Long = {value}"),
+                    kind: lsp_types::CompletionItemKind::ENUM_MEMBER,
+                    result: None,
+                    enum_value: Some(value),
+                }).collect(),
+            });
+        }
+    }
+    result
+}
+
+const OFFICE_ENUMS: Enumerations = &[
+    (
+        "MsoTriState",
+        &[
+            ("msoTrue", -1),
+            ("msoFalse", 0),
+            ("msoCTrue", 1),
+            ("msoTriStateMixed", -2),
+            ("msoTriStateToggle", -3),
+        ],
+    ),
+    (
+        "MsoPictureColorType",
+        &[
+            ("msoPictureAutomatic", 1),
+            ("msoPictureGrayscale", 2),
+            ("msoPictureBlackAndWhite", 3),
+            ("msoPictureWatermark", 4),
+            ("msoPictureMixed", -2),
+        ],
+    ),
+    (
+        "MsoAutomationSecurity",
+        &[
+            ("msoAutomationSecurityLow", 1),
+            ("msoAutomationSecurityByUI", 2),
+            ("msoAutomationSecurityForceDisable", 3),
+        ],
+    ),
+];
 
 pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass> {
     let Some(directory) = read_directory(bytes).ok() else {
@@ -1563,6 +1604,14 @@ End Sub"#;
         assert_eq!(references.entries[2].name.as_deref(), Some("MyForms"));
         assert_eq!(references.entries[2].identifier, libid);
         assert_eq!(references.entries[2].kind, 0x2f);
+        let catalog = super::portable_reference_enums(&ReferenceDirectory::read(&directory).unwrap());
+        let completion = super::super::completion::EditorCompletions::default();
+        completion.set_reference_types(catalog);
+        let bindings = completion.reference_bindings();
+        assert!(bindings.enums.contains("myforms.fmcycle"));
+        assert_eq!(bindings.longs.get("myforms.fmcycle.fmcyclecurrentform"), Some(&2));
+        assert_eq!(bindings.longs.get("excel.xlsheetvisibility.xlsheetveryhidden"), Some(&2));
+        assert!(!bindings.enums.contains("msforms.fmcycle"));
     }
 
     #[test]
