@@ -937,6 +937,10 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - Registered MSForms references resolve additional supported tab, picture and list enumerations by library identity, including aliases. Rust exercises the aliased member names in a running macro without loading the registered DLL. See [MSForms TabOrientation](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/taborientation-property), [PictureAlignment](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/picturealignment-property) and [ListStyle](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/liststyle-property).
 - Full XLSX suite: 914 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestFormulaAndReferenceSuite.log`). The aliased runtime probe also passed separately after it was added.
 
+### Windows era-calendar date formats
+
+- VBA named Short Date and Long Date and their system-backed date picture tokens use Windows NLS for the Japanese and Taiwan era calendars when selected in Windows regional settings. Explicit VBA Hijri handling stays on the existing calendar implementation. The Windows ARM64 VBA test target cross-check passed (`target/vba-gates-14/LatestRegionalEraArm64.log`). The Windows-only Heisei/Reiwa boundary test is compiled and awaits execution. The macOS runtime suite and strict VBA Clippy passed (`LatestRegionalRuntime.log`, `LatestRegionalClippy.log`). See [GetDateFormatEx](https://learn.microsoft.com/en-us/windows/win32/api/datetimeapi/nf-datetimeapi-getdateformatex).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

@@ -50,6 +50,8 @@ struct LocaleConventions {
     currency_space: bool,
     date_order: DateOrder,
     date_patterns: [String; 2],
+    #[cfg(windows)]
+    era_calendar: Option<windows::EraCalendar>,
     two_digit_year_max: Option<i32>,
     date_separator: char,
     time_separator: char,
@@ -403,6 +405,14 @@ impl Regional {
     }
 
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {
+        #[cfg(windows)]
+        if self.hijri.is_none()
+            && let Some(formatted) = self.overrides.as_ref()
+                .and_then(|profile| profile.era_calendar.as_ref())
+                .and_then(|calendar| calendar.format(date, long))
+        {
+            return Ok(formatted);
+        }
         if let Some(formatted) = self.overrides.as_ref().and_then(|profile| {
             self.format_profile_date(date, &profile.date_patterns[usize::from(long)])
         }) {
@@ -1186,7 +1196,8 @@ mod tests {
 
     #[test]
     fn japanese_long_date_has_the_full_weekday() {
-        let settings = Regional::from_locale(Some(&"ja-JP".parse().unwrap()));
+        let mut settings = Regional::from_locale(Some(&"ja-JP".parse().unwrap()));
+        settings.overrides = None;
         let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 9).unwrap();
         assert_eq!(settings.format_date(day, true).unwrap(), "2024年1月9日 火曜日");
         assert_eq!(settings.format_date(day, false).unwrap(), "2024/01/09");
@@ -1351,6 +1362,8 @@ mod tests {
             currency_space: true,
             date_order: DateOrder::DayMonthYear,
             date_patterns: Default::default(),
+            #[cfg(windows)]
+            era_calendar: None,
             two_digit_year_max: Some(2049),
             date_separator: '-',
             time_separator: '.',

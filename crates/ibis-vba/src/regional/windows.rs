@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use chrono::{Datelike, NaiveDate};
 use icu_locale_core::Locale;
 use windows::{
+    Win32::Foundation::SYSTEMTIME,
     Win32::Globalization::{
-        CAL_GREGORIAN, CAL_ITWODIGITYEARMAX, CAL_RETURN_NUMBER, GetCalendarInfoEx, GetLocaleInfoEx,
+        CAL_GREGORIAN, CAL_ITWODIGITYEARMAX, CAL_JAPAN, CAL_RETURN_NUMBER, CAL_TAIWAN,
+        DATE_LONGDATE, DATE_SHORTDATE, DATE_USE_ALT_CALENDAR, ENUM_DATE_FORMATS_FLAGS,
+        GetCalendarInfoEx, GetDateFormatEx,
+        GetLocaleInfoEx, LOCALE_ICALENDARTYPE,
         LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDATE, LOCALE_IFIRSTDAYOFWEEK,
         LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ITIME, LOCALE_ITIMEMARKPOSN, LOCALE_ITLZERO, LOCALE_S1159,
         LOCALE_S2359, LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY,
@@ -59,8 +64,41 @@ fn parse_hijri_adjustment(value: &str) -> i8 {
     }
 }
 
+pub(super) struct EraCalendar {
+    locale_name: Option<Vec<u16>>,
+}
+
+impl EraCalendar {
+    pub(super) fn format(&self, date: NaiveDate, long: bool) -> Option<String> {
+        let locale = self.locale_name.as_ref()
+            .map_or_else(PCWSTR::null, |name| PCWSTR::from_raw(name.as_ptr()));
+        let date = SYSTEMTIME {
+            wYear: u16::try_from(date.year()).ok()?,
+            wMonth: date.month() as u16,
+            wDay: date.day() as u16,
+            ..Default::default()
+        };
+        let format = if long { DATE_LONGDATE } else { DATE_SHORTDATE };
+        let flags = ENUM_DATE_FORMATS_FLAGS(DATE_USE_ALT_CALENDAR.0 | format.0);
+        // The date and locale storage stay alive across both calls. The reported
+        // length includes the terminator, and the caller owns the output buffer.
+        let length = unsafe { GetDateFormatEx(locale, flags, Some(&date), PCWSTR::null(), None, PCWSTR::null()) };
+        if !(2..=1024).contains(&length) {
+            return None;
+        }
+        let mut output = vec![0; length as usize];
+        let written = unsafe {
+            GetDateFormatEx(locale, flags, Some(&date), PCWSTR::null(), Some(&mut output), PCWSTR::null())
+        };
+        if written != length || output.pop() != Some(0) {
+            return None;
+        }
+        String::from_utf16(&output).ok()
+    }
+}
+
 pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> {
-    let name = locale.map(|locale| {
+    let locale_name = locale.map(|locale| {
         locale
             .id
             .to_string()
@@ -68,7 +106,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
             .chain([0])
             .collect::<Vec<_>>()
     });
-    let name = name
+    let name = locale_name
         .as_ref()
         .map_or_else(PCWSTR::null, |name| PCWSTR::from_raw(name.as_ptr()));
     let text = |kind| locale_text(name, kind);
@@ -91,6 +129,10 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         // Windows counts from Monday. The VBA runtime indexes Sunday first.
         std::array::from_fn(|day| text(base + (day as u32 + 6) % 7).unwrap_or_default())
     });
+    let era_calendar = text(LOCALE_ICALENDARTYPE)
+        .and_then(|calendar| calendar.parse::<u32>().ok())
+        .filter(|calendar| matches!(*calendar, CAL_JAPAN | CAL_TAIWAN))
+        .map(|_| EraCalendar { locale_name: locale_name.clone() });
     Some(LocaleConventions {
         number: separators(
             text(LOCALE_SDECIMAL)?,
@@ -109,6 +151,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         date_order,
         date_patterns: [LOCALE_SSHORTDATE, LOCALE_SLONGDATE]
             .map(|kind| text(kind).unwrap_or_default()),
+        era_calendar,
         two_digit_year_max: two_digit_year_max(name),
         date_separator: single_char(&text(LOCALE_SDATE)?).unwrap_or('/'),
         time_separator: text(LOCALE_STIME)
@@ -191,6 +234,18 @@ fn single_char(text: &str) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_japanese_dates_on_both_sides_of_an_era_boundary() {
+        let calendar = super::EraCalendar {
+            locale_name: Some("ja-JP".encode_utf16().chain([0]).collect()),
+        };
+        let date = |month, day| super::NaiveDate::from_ymd_opt(2019, month, day).unwrap();
+        let before = calendar.format(date(4, 30), true).unwrap();
+        let after = calendar.format(date(5, 1), true).unwrap();
+        assert!(before.contains("平成"), "{before}");
+        assert!(after.contains("令和"), "{after}");
+    }
 
     #[test]
     fn accepts_the_documented_hijri_adjustment_values() {
