@@ -75,14 +75,6 @@ pub(super) fn copy_file(
     Ok(copied as u32)
 }
 
-pub(super) fn save_copy(
-    workbook: Option<&str>,
-    destination: &str,
-    bytes: &[u8],
-) -> Result<(), HostError> {
-    publish_copy(prepare_copy_target(workbook, destination)?, bytes)
-}
-
 pub(super) fn prepare_copy_target(
     workbook: Option<&str>,
     destination: &str,

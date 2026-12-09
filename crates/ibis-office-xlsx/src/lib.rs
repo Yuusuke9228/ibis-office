@@ -704,6 +704,13 @@ fn outer_contexts(state: &crate::shell::menu_context::ContextState) -> Vec<crate
     out
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn calculate_before_save(presentation: &Presentation) -> bool {
+    presentation.workbook.as_deref().is_some_and(|book| {
+        book.calc_mode == ibis_doc_model::sheet::CalcMode::Manual && book.calc_on_save
+    })
+}
+
 impl FormatEditor for Workbook {
     fn note_open_failed(path: &std::path::Path) {
         repair::note_open_failed(path);
@@ -1191,8 +1198,7 @@ impl FormatEditor for Workbook {
         None
     }
 
-    /// バックアップ コピーを作成する: the app's setting, or this workbook's own choice (`xlsx/backup_save_panel.rs`).
-    #[cfg(not(target_family = "wasm"))]
+    /// Dispatch BeforeSave before reading the final calculation settings.
     #[cfg(not(target_family = "wasm"))]
     fn before_user_save(
         editor: &mut SlideEditor,
@@ -1201,6 +1207,12 @@ impl FormatEditor for Workbook {
     ) -> Result<bool, String> {
         let mut cancel = false;
         editor.dispatch_vba_workbook_callback("Workbook_BeforeSave", Some(save_as_ui), Some(&mut cancel), cx)?;
+        if !cancel && calculate_before_save(editor.presentation()) {
+            let commands = vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::CalculateNow)];
+            let targets = editor.vba_calculation_targets(&commands);
+            editor.document.execute(commands).map_err(|error| error.to_string())?;
+            editor.dispatch_vba_calculation(targets, cx);
+        }
         Ok(!cancel)
     }
 

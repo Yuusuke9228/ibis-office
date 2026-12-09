@@ -338,6 +338,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Evaluate", "(Name) As Variant"),
                     property("ConvertFormula", "(Formula, FromReferenceStyle, [ToReferenceStyle], [ToAbsolute], [RelativeTo]) As Variant"),
                     property("Calculation", "XlCalculation"),
+                    property("CalculateBeforeSave", "Boolean"),
                     property("Iteration", "Boolean"),
                     property("MaxIterations", "Long"),
                     property("MaxChange", "Double"),
@@ -2518,26 +2519,49 @@ fn declaration_name<'a, 'src>(
     None
 }
 
-fn symbols(source: &str, cursor: usize) -> Symbols {
-    let mut result = Symbols::default();
+fn continues_on_next_line(line: &str) -> bool {
+    line.trim_end().ends_with('_')
+        && line.ends_with(super::VBA_LINE_BREAKS)
+        && tokenize(line).is_ok_and(|tokens| {
+            tokens.iter().all(|token| token.kind != TokenKind::EndLine)
+        })
+}
+
+fn logical_lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut offset = 0;
-    let mut procedure: Option<(usize, Option<String>)> = None;
-    let mut locals = BTreeMap::new();
-    let mut record: Option<RecordDeclaration> = None;
     let mut lines = super::physical_lines(source);
-    while let Some(mut line) = lines.next() {
+    std::iter::from_fn(move || {
+        let mut line = lines.next()?;
         let start = offset;
         offset += line.len();
-        while line.trim_end().ends_with('_')
-            && tokenize(line).is_ok_and(|tokens| {
-                tokens.iter().all(|token| token.kind != TokenKind::EndLine)
-            })
-        {
+        while continues_on_next_line(line) {
             let Some(next) = lines.next() else { break };
             line = next;
             offset += line.len();
         }
-        let Ok(tokens) = tokenize(&source[start..offset]) else { continue };
+        Some((start, &source[start..offset]))
+    })
+}
+
+fn logical_line_at(source: &str, offset: usize) -> Option<(usize, &str)> {
+    source.get(..offset)?;
+    logical_lines(source).find(|(start, line)| {
+        let end = start + line.len();
+        offset < end || offset == end && end == source.len() && (
+            !line.ends_with(super::VBA_LINE_BREAKS)
+                || super::physical_lines(line).last().is_some_and(continues_on_next_line)
+        )
+    }).or(Some((offset, "")))
+}
+
+fn symbols(source: &str, cursor: usize) -> Symbols {
+    let mut result = Symbols::default();
+    let mut procedure: Option<(usize, Option<String>)> = None;
+    let mut locals = BTreeMap::new();
+    let mut record: Option<RecordDeclaration> = None;
+    for (start, line) in logical_lines(source) {
+        let offset = start + line.len();
+        let Ok(tokens) = tokenize(line) else { continue };
         let count = tokens
             .iter()
             .position(|token| matches!(token.kind, TokenKind::EndLine | TokenKind::EndFile))
@@ -3286,17 +3310,16 @@ fn candidates(
     context: &ModuleContext,
 ) -> Option<(usize, Vec<Candidate>)> {
     let before = source.get(..offset)?;
-    let line = before.rsplit(['\n', '\r']).next()?;
+    let (line_start, _) = logical_line_at(source, offset)?;
+    let line = &before[line_start..];
     // Suppress completion after comments or while typing a quoted literal.
     let tokens = tokenize(line).ok()?;
     let last = tokens
         .iter()
         .rev()
         .find(|token| token.kind != TokenKind::EndFile);
-    if !line[last.map_or(0, |token| token.range.end)..]
-        .trim()
-        .is_empty()
-    {
+    let tail = &line[last.map_or(0, |token| token.range.end)..];
+    if super::physical_lines(tail).any(|line| !line.trim().is_empty() && !continues_on_next_line(line)) {
         return None;
     }
     let start = before
@@ -3317,11 +3340,17 @@ fn candidates(
     };
 
     let symbols = symbols(source, offset);
-    if let Some(receiver_source) = before[..start].strip_suffix('!') {
-        let line = receiver_source.rsplit(['\n', '\r']).next()?;
-        let tokens = tokenize(line).ok()?;
-        let receiver =
-            Receiver::before_member(&tokens[..tokens.len().checked_sub(1)?], line.len())?;
+    let tokens = tokenize(before.get(line_start..start)?).ok()?;
+    let receiver_prefix = tokens[..tokens.len().checked_sub(1)?].split_last();
+    let bang = receiver_prefix.and_then(|(last, _)| match last.kind {
+        TokenKind::Punctuation('!') => Some(last.range.start),
+        TokenKind::Word(word) if word.ends_with('!') => Some(last.range.end - 1),
+        _ => None,
+    });
+    if let Some(bang) = bang {
+        let receiver_source = &before[..line_start + bang];
+        let tokens = tokenize(&receiver_source[line_start..]).ok()?;
+        let receiver = Receiver::before_member(&tokens[..tokens.len().checked_sub(1)?], bang)?;
         let outer = if receiver.with {
             with_receiver(receiver_source, &symbols, context)
         } else {
@@ -3337,10 +3366,9 @@ fn candidates(
                 }
             }
         }
-    } else if preceding.ends_with('.') {
-        let line = preceding.rsplit(['\n', '\r']).next()?;
-        let tokens = tokenize(line).ok()?;
-        let (dot, tokens) = tokens[..tokens.len().checked_sub(1)?].split_last()?;
+    } else if let Some((dot, tokens)) = receiver_prefix
+        && dot.kind == TokenKind::Punctuation('.')
+    {
         let receiver = Receiver::before_member(tokens, dot.range.start)?;
         if let Some(library) = receiver.explicit_name()
             && tokens
@@ -4088,12 +4116,8 @@ struct DefinitionUse<'a> {
 }
 
 fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
-    let before = source.get(..offset)?;
-    let line_start = before.rfind('\n').map_or(0, |start| start + 1);
-    let line_end = source[offset..]
-        .find('\n')
-        .map_or(source.len(), |end| offset + end);
-    let tokens = tokenize(&source[line_start..line_end]).ok()?;
+    let (line_start, line) = logical_line_at(source, offset)?;
+    let tokens = tokenize(line).ok()?;
     let index = tokens.iter().position(|token| {
         word(token).is_some()
             && (line_start + token.range.start..=line_start + token.range.end).contains(&offset)
@@ -4440,6 +4464,7 @@ mod tests {
         };
         assert_eq!(labels("Debug.Print Me!"), ["Confirm", "Count", "入力欄"]);
         assert_eq!(labels("Debug.Print Me.Controls!Co"), ["Confirm", "Count"]);
+        assert_eq!(labels("Debug.Print Me.Controls! _\n    Co"), ["Confirm", "Count"]);
         assert_eq!(labels("With Me: Debug.Print !Co"), ["Confirm", "Count"]);
         assert_eq!(
             labels("With Me.Controls: Debug.Print !Co"),
@@ -4637,6 +4662,19 @@ mod tests {
         let source = "Function _\n   Target() As _\n   Excel.Range\nEnd Function\nSub Main()\nDebug.Print Target().Val";
         assert_eq!(labels(source), ["Validation", "Value", "Value2"]);
         assert_eq!(super::procedure_outline(source)[0].1, source.find("Target").unwrap());
+    }
+
+    #[test]
+    fn follows_continued_member_chains_at_the_caret() {
+        let source = "Sub Main()\r\nDim data As Excel.Range\r\nDebug.Print data. _\r\n    Val";
+        assert_eq!(labels(source), ["Validation", "Value", "Value2"]);
+        let source = "Sub Main()\nDim sheet As Excel.Worksheet\nDebug.Print sheet _\u{2028} .Range(\"A1\"). _\n Num";
+        assert_eq!(labels(source), ["NumberFormat"]);
+        let source = "Sub Main()\nDim data As Excel.Range\nDebug.Print data. _\n";
+        let items = labels(source);
+        assert!(items.contains(&"Address".into()));
+        assert!(!items.contains(&"ActiveSheet".into()));
+        assert!(labels("Sub Main()\nDebug.Print Range(\"A1\"). _\n  ' Val").is_empty());
     }
 
     #[test]
@@ -5566,6 +5604,11 @@ Call Helpers.Build()", "Helpers").unwrap();
         let build = link_at("Call Helpers.Build()", "Build").unwrap();
         assert_eq!(build.target_uri.as_str(), "vba://project-module/1");
         assert_eq!(build.target_range.start.line, 2);
+        let continued = link_at("Call Helpers. _\r\n    Build()", "Build").unwrap();
+        assert_eq!(continued.target_uri, build.target_uri);
+        assert_eq!(continued.target_range, build.target_range);
+        assert!(link_at("Call Helpers. _\n  ' Build()", "Build").is_none());
+
         let limit = link_at("Debug.Print Limit", "Limit").unwrap();
         assert_eq!(limit.target_range.start.line, 4);
         assert!(link_at("Call Build()", "Build").is_none());

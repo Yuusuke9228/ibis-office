@@ -2521,9 +2521,20 @@ impl WorksheetHost<'_> {
         let source = self.ranges.workbook_source.as_ref().ok_or_else(|| {
             HostError::new(1004, "The open workbook has no OOXML source")
         })?;
-        let bytes = source.save(self.staged.presentation(), ibis_formats::SaveOptions::default())
+        let target = workbook_input::prepare_copy_target(Some(path), filename)?;
+        let presentation = self.staged.presentation();
+        let mut calculated;
+        let presentation = if crate::calculate_before_save(presentation) {
+            calculated = Document::new(presentation.clone());
+            calculated.execute(vec![Command::Sheet(SheetCommand::CalculateNow)])
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            calculated.presentation()
+        } else {
+            presentation
+        };
+        let bytes = source.save(presentation, ibis_formats::SaveOptions::default())
             .map_err(|error| HostError::new(1004, error.to_string()))?;
-        workbook_input::save_copy(Some(path), filename, &bytes)?;
+        workbook_input::publish_copy(target, &bytes)?;
         Ok(Value::Empty)
     }
 
@@ -9047,6 +9058,10 @@ impl Host for WorksheetHost<'_> {
                         .as_ref()
                         .map_or(Value::Boolean(false), range_clipboard::RangeClipboard::mode),
                 )),
+                ("calculatebeforesave", []) => Ok(Some(Value::Boolean(
+                    self.staged.presentation().workbook.as_deref()
+                        .is_some_and(|book| book.calc_on_save),
+                ))),
                 ("iteration" | "maxiterations" | "maxchange", []) => {
                     let book = self.staged.presentation().workbook.as_deref()
                         .ok_or_else(|| HostError::new(1004, "The calculation workbook is unavailable"))?;
@@ -10498,6 +10513,10 @@ impl Host for WorksheetHost<'_> {
                     return Ok(());
                 }
                 return Err(HostError::new(1004, "Start copy mode with Range.Copy"));
+            }
+            if name == "calculatebeforesave" && arguments.is_empty() {
+                let calc_on_save = address_flag(Some(&value), false)?;
+                return self.execute_recalculating(SheetCommand::SetCalculationOnSave { calc_on_save });
             }
             if arguments.is_empty() && matches!(name, "iteration" | "maxiterations" | "maxchange") {
                 let book = self.staged.presentation().workbook.as_deref()
@@ -14014,6 +14033,48 @@ End Sub
         assert_eq!(readback.immediate_output, ["42"]);
         assert_eq!(std::fs::read(original).unwrap(), bytes);
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn vba_save_copy_honors_the_manual_calculate_before_save_setting() {
+        use ibis_doc_model::sheet::CellValue;
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("Original.xlsx");
+        let bytes = ibis_formats::blank_file(Kind::Workbook).unwrap();
+        std::fs::write(&original, &bytes).unwrap();
+        let opened = ibis_formats::open(bytes.clone()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        document.set_file(Some(original.to_str().unwrap().to_owned()));
+        let worksheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(r#"
+Sub Main()
+    Range("A1").Value2 = 1
+    Range("B1").Formula = "=A1*2"
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 3
+    Application.CalculateBeforeSave = False
+    ThisWorkbook.SaveCopyAs "Stale.xlsx"
+    Application.CalculateBeforeSave = True
+    ThisWorkbook.SaveCopyAs "Calculated.xlsx"
+    Debug.Print Application.CalculateBeforeSave, Range("B1").Value2
+End Sub
+"#).unwrap();
+        runner.set_workbook_source(Some(opened.source.into()));
+        let result = runner.invoke(&mut document, worksheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\t2"]);
+        for (file, expected, calculate) in [
+            ("Stale.xlsx", 2., false),
+            ("Calculated.xlsx", 6., true),
+        ] {
+            let output = std::fs::read(directory.path().join(file)).unwrap();
+            let copy = ibis_formats::read(&output).unwrap();
+            assert_eq!(copy.workbook.as_deref().unwrap().calc_on_save, calculate);
+            let sheet = sheet_of_slide(&copy.slides[0]).unwrap();
+            assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(expected));
+        }
+        assert_eq!(std::fs::read(original).unwrap(), bytes);
     }
 
     #[test]
