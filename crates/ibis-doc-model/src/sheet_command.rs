@@ -962,7 +962,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             wb_mut.full_precision = full_precision;
             if !full_precision {
                 let date1904 = wb_mut.date1904;
-                let slides: Vec<SlideId> = presentation.slides.iter().map(|s| s.id).collect();
+                let slides: Vec<_> = crate::sheet_calc::worksheet_tabs(presentation).filter_map(|(id, _)| id).collect();
                 for s in slides {
                     if let Ok(sheet) = sheet_mut(presentation, s) {
                         for cell in sheet.cells.iter_mut() {

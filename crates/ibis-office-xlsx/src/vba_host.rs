@@ -9047,6 +9047,17 @@ impl Host for WorksheetHost<'_> {
                         .as_ref()
                         .map_or(Value::Boolean(false), range_clipboard::RangeClipboard::mode),
                 )),
+                ("iteration" | "maxiterations" | "maxchange", []) => {
+                    let book = self.staged.presentation().workbook.as_deref()
+                        .ok_or_else(|| HostError::new(1004, "The calculation workbook is unavailable"))?;
+                    let value = match name {
+                        "iteration" => Value::Boolean(book.iterate),
+                        "maxiterations" => Value::Long(i32::try_from(book.max_iterations)
+                            .map_err(|_| HostError::new(6, "MaxIterations overflow"))?),
+                        _ => Value::Double(book.max_change.0),
+                    };
+                    Ok(Some(value))
+                }
                 ("calculation", []) => {
                     let mode = self
                         .staged
@@ -9104,6 +9115,10 @@ impl Host for WorksheetHost<'_> {
                 }
                 ("saved", []) => Ok(Some(Value::Boolean(
                     !self.document.is_dirty() && self.commands.is_empty(),
+                ))),
+                ("precisionasdisplayed", []) => Ok(Some(Value::Boolean(
+                    self.staged.presentation().workbook.as_ref()
+                        .is_some_and(|book| !book.full_precision),
                 ))),
                 ("date1904", []) => Ok(Some(Value::Boolean(
                     self.staged
@@ -10315,6 +10330,10 @@ impl Host for WorksheetHost<'_> {
         if let Some(shape) = self.ranges.shapes.get(object) {
             return self.set_shape_member(shape, name, arguments, value);
         }
+        if object == WORKBOOK_OBJECT && name == "precisionasdisplayed" && arguments.is_empty() {
+            let full_precision = !address_flag(Some(&value), false)?;
+            return self.execute_recalculating(SheetCommand::SetFullPrecision { full_precision });
+        }
         if object == WORKBOOK_OBJECT && name == "date1904" && arguments.is_empty() {
             let date1904 = address_flag(Some(&value), false)?;
             if self
@@ -10479,6 +10498,39 @@ impl Host for WorksheetHost<'_> {
                     return Ok(());
                 }
                 return Err(HostError::new(1004, "Start copy mode with Range.Copy"));
+            }
+            if arguments.is_empty() && matches!(name, "iteration" | "maxiterations" | "maxchange") {
+                let book = self.staged.presentation().workbook.as_deref()
+                    .ok_or_else(|| HostError::new(1004, "The calculation workbook is unavailable"))?;
+                let (mut iterate, mut max_iterations, mut max_change) =
+                    (book.iterate, book.max_iterations, book.max_change);
+                match name {
+                    "iteration" => iterate = address_flag(Some(&value), false)?,
+                    "maxiterations" => {
+                        let count = range_geometry_argument(Some(&value))?.unwrap_or(0);
+                        if !(1..=32_767).contains(&count) {
+                            return Err(HostError::new(1004, "MaxIterations must be between 1 and 32767"));
+                        }
+                        max_iterations = count as u32;
+                    }
+                    _ => {
+                        let change = match &value {
+                            Value::Empty => Some(0.0),
+                            Value::Text(text) => text.trim().parse().ok(),
+                            Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+                            _ => value.worksheet_number(),
+                        }.ok_or_else(|| HostError::new(13, "MaxChange requires a number"))?;
+                        if !change.is_finite() || change < 0.0 {
+                            return Err(HostError::new(1004, "MaxChange must be a nonnegative finite number"));
+                        }
+                        max_change = change.into();
+                    }
+                }
+                return self.execute_recalculating(SheetCommand::SetIterativeCalculation {
+                    iterate,
+                    max_iterations,
+                    max_change,
+                });
             }
             if name == "calculation" && arguments.is_empty() {
                 let mode = range_geometry_argument(Some(&value))
@@ -12590,6 +12642,79 @@ End Sub"#).unwrap();
     #[test]
     fn vba_hidden_worksheet_dependencies_and_calculate_events_survive_full_rebuild() {
         check_cross_sheet_calculation(true);
+    }
+
+    #[test]
+    fn vba_iteration_properties_control_and_persist_circular_calculation() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Debug.Print VarType(Application.Iteration), VarType(Application.MaxIterations), VarType(Application.MaxChange)
+    Range("B1").Formula = "=B1+1"
+    Application.MaxIterations = 4
+    Application.MaxChange = 0.25
+    Application.Iteration = True
+    Debug.Print Range("B1").Value2
+    On Error Resume Next
+    Application.MaxIterations = 32768
+    Debug.Print Err.Number
+    Err.Clear
+    Application.MaxChange = -1
+    Debug.Print Err.Number
+    Debug.Print Application.Iteration, Application.MaxIterations, Application.MaxChange
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["11\t3\t5", "4", "1004", "1004", "True\t4\t0.25"]);
+        assert!(workbook.undo());
+        assert!(!workbook.presentation().workbook.as_deref().unwrap().iterate);
+        assert!(workbook.redo());
+        let bytes = opened.source
+            .save(workbook.presentation(), ibis_formats::SaveOptions::default()).unwrap();
+        let reopened = ibis_formats::read(&bytes).unwrap();
+        let book = reopened.workbook.as_deref().unwrap();
+        assert_eq!((book.iterate, book.max_iterations, book.max_change.0), (true, 4, 0.25));
+    }
+
+    #[test]
+    fn vba_precision_as_displayed_rounds_hidden_sheet_values_and_undo_restores_them() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Worksheets.Add(After:=Worksheets(1)).Name = "Ledger"
+    With Worksheets("Ledger")
+        .Range("A1").NumberFormat = "0.00"
+        .Range("A1").Value2 = 12.3456
+        .Visible = xlSheetVeryHidden
+    End With
+    Worksheets(1).Range("A1").Formula = "=Ledger!A1*10"
+End Sub
+Sub Toggle()
+    Debug.Print ThisWorkbook.PrecisionAsDisplayed
+    ThisWorkbook.PrecisionAsDisplayed = True
+    Debug.Print ThisWorkbook.PrecisionAsDisplayed, Worksheets("Ledger").Range("A1").Value2
+End Sub
+"#;
+        run_workbook_macro(&mut workbook, sheet, source, "Seed", &[]).unwrap();
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Toggle", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False", "True\t12.35"]);
+        let value = |workbook: &Document| sheet_of_slide(workbook.presentation().slide(sheet).unwrap())
+            .unwrap().cell(0, 0).unwrap().value.clone();
+        assert_eq!(value(&workbook), ibis_doc_model::sheet::CellValue::Number(123.5));
+        assert!(workbook.undo());
+        assert_eq!(value(&workbook), ibis_doc_model::sheet::CellValue::Number(12.3456 * 10.));
+        assert!(workbook.redo());
+        let bytes = opened.source
+            .save(workbook.presentation(), ibis_formats::SaveOptions::default()).unwrap();
+        let reopened = ibis_formats::read(&bytes).unwrap();
+        let book = reopened.workbook.as_deref().unwrap();
+        assert!(!book.full_precision);
+        assert_eq!(book.sheets[1].hidden.as_ref().unwrap().cell(0, 0).unwrap().value,
+            ibis_doc_model::sheet::CellValue::Number(12.35));
     }
 
     #[test]
