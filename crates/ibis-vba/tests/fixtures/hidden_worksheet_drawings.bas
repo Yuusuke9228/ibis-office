@@ -22,7 +22,10 @@ Public Sub SetUpHiddenWorksheetDrawings()
     Err.Clear
     Set box = fixture.Shapes.AddShape(msoShapeRectangle, 4, 5, 6, 7)
     Debug.Print "Add hidden shape", Err.Number
-    If Err.Number = 0 Then box.Name = "AddedWhileHidden"
+    If Err.Number = 0 Then
+        box.Name = "AddedWhileHidden"
+        box.Visible = msoFalse
+    End If
     On Error GoTo 0
     InspectHiddenWorksheetDrawings
 End Sub
@@ -35,6 +38,33 @@ Public Sub InspectHiddenWorksheetDrawings()
     Debug.Print "Visibility and shape count", fixture.Visible, fixture.Shapes.Count
     For Each box In fixture.Shapes
         Debug.Print box.Name, box.Left, box.Top, box.Width, box.Height, box.Rotation
-        Debug.Print "AlternativeText", box.AlternativeText, "Aspect lock", box.LockAspectRatio
+        Debug.Print "AlternativeText", box.AlternativeText, "Aspect lock", box.LockAspectRatio, "Visible", box.Visible
     Next
+End Sub
+
+' Run after InspectHiddenWorksheetDrawings in the same disposable workbook.
+Public Sub TraceHiddenWorksheetStructure()
+    Dim fixture As Worksheet
+    Dim duplicate As Worksheet
+    Dim previousCount As Long
+    Dim showAlerts As Boolean
+    showAlerts = Application.DisplayAlerts
+    On Error GoTo Failed
+    Set fixture = ThisWorkbook.Worksheets("HiddenDrawingProbe")
+    previousCount = ThisWorkbook.Worksheets.Count
+    fixture.Copy Before:=ThisWorkbook.Worksheets(1)
+    Set duplicate = ThisWorkbook.Worksheets(1)
+    Debug.Print "Copy", duplicate.Visible, duplicate.Shapes.Count, ThisWorkbook.Worksheets.Count - previousCount
+    duplicate.Shapes("OriginalBox").Left = 55
+    Debug.Print "Shape left", fixture.Shapes("OriginalBox").Left, duplicate.Shapes("OriginalBox").Left
+    duplicate.Move After:=ThisWorkbook.Worksheets(2)
+    Debug.Print "Move", duplicate.Index, duplicate.Visible
+    Application.DisplayAlerts = False
+    duplicate.Delete
+    Application.DisplayAlerts = showAlerts
+    Debug.Print "Delete", ThisWorkbook.Worksheets.Count - previousCount, fixture.Visible
+    Exit Sub
+Failed:
+    Application.DisplayAlerts = showAlerts
+    Debug.Print "Error", Err.Number, Err.Description
 End Sub

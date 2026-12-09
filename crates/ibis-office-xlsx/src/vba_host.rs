@@ -4189,8 +4189,19 @@ impl WorksheetHost<'_> {
         }
 
         let presentation = self.staged.presentation();
-        let original = presentation.slide(worksheet)
-            .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+        let source = self.workbook_sheet_index(worksheet)?;
+        let anchor = self.workbook_sheet_index(anchor)?;
+        let book = presentation.workbook.as_ref().unwrap();
+        let original = &book.sheets[source];
+        let state = original.state;
+        let target = if after
+            && !book.sheets[anchor..].iter().any(|entry| entry.state == ibis_doc_model::SheetState::Visible)
+        {
+            book.sheets.iter().rposition(|entry| entry.state == ibis_doc_model::SheetState::Visible)
+                .map_or(anchor + 1, |index| index + 1)
+        } else {
+            anchor + usize::from(after)
+        };
         if self.ranges.worksheet_code_names.get(&worksheet).is_some_and(|code_name| {
             self.ranges.workbook_source.as_ref().is_some_and(|source| {
                 crate::vba_inspector::workbook_module_has_source(source, code_name).unwrap_or(true)
@@ -4198,18 +4209,24 @@ impl WorksheetHost<'_> {
         }) {
             return Err(HostError::new(1004, "Worksheet.Copy cannot preserve the sheet code module"));
         }
-        let base = original.name.as_deref().ok_or_else(|| HostError::new(1004, "Worksheet has no name"))?;
-        let name = ibis_doc_model::sheet_ops::copy_sheet_name(presentation, base);
-        let source = self.workbook_sheet_index(worksheet)?;
-        let target = self.workbook_sheet_index(anchor)? + usize::from(after);
+        let name = ibis_doc_model::sheet_ops::copy_sheet_name(presentation, &original.name);
+        let canvas = presentation.slide(worksheet)
+            .or_else(|| original.hidden.as_ref()?.detached_worksheet.as_ref().map(|detached| &detached.canvas));
         let copy = self.document.ids().new_slide_id();
         let shape = self.document.ids().new_shape_id();
         let mut commands = vec![Command::Sheet(SheetCommand::CopySheet {
             sheet: worksheet, name, new_slide: copy, shape,
         })];
-        commands.extend(Self::copy_worksheet_drawings(self.document.ids(), original, copy)?);
+        if let Some(canvas) = canvas {
+            commands.extend(Self::copy_worksheet_drawings(self.document.ids(), canvas, copy)?);
+        }
         if target != source + 1 {
             commands.push(Command::Sheet(SheetCommand::MoveSheet { sheet: copy, to: target }));
+        }
+        if state != ibis_doc_model::SheetState::Visible {
+            commands.push(Command::Sheet(SheetCommand::SetSheetVisibility {
+                sheet: copy, index: target, state, shape,
+            }));
         }
         let (execution, recalculated) = ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
             self.staged.execute(commands.clone())
@@ -4220,7 +4237,9 @@ impl WorksheetHost<'_> {
         for sheet in recalculated {
             self.queue_calculation(sheet)?;
         }
-        self.activate_worksheet(copy)?;
+        if state == ibis_doc_model::SheetState::Visible {
+            self.activate_worksheet(copy)?;
+        }
         self.queue_sheet_event(copy, None, self.workbook_new_sheet, ("", "Workbook_NewSheet"), &[])?;
         Ok(Some(Value::Empty))
     }

@@ -1456,11 +1456,73 @@ End Sub
                 "Add hidden shape\t0",
                 "Visibility and shape count\t2\t2",
                 "OriginalBox\t35\t19\t76\t88\t20",
-                "AlternativeText\tDrawing before hide\tAspect lock\t-1",
+                "AlternativeText\tDrawing before hide\tAspect lock\t-1\tVisible\t-1",
                 "AddedWhileHidden\t4\t5\t6\t7\t0",
-                "AlternativeText\t\tAspect lock\t0",
+                "AlternativeText\t\tAspect lock\t0\tVisible\t0",
             ],
         );
+        let trace = crate::vba_host::run_workbook_macro(
+            &mut document, sheet, source, "TraceHiddenWorksheetStructure", &[],
+        ).unwrap();
+        assert_eq!(trace.immediate_output, [
+            "Copy\t2\t2\t1", "Shape left\t35\t55", "Move\t2\t2", "Delete\t0\t2",
+        ]);
+    }
+
+    #[test]
+    fn vba_copy_preserves_a_hidden_worksheet_and_gives_drawings_distinct_ids() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Dim template As Worksheet, copied As Worksheet, badge As Shape
+    Set template = Worksheets.Add(After:=Worksheets(1))
+    template.Name = "Template"
+    template.Range("A1").Value2 = 42
+    Set badge = template.Shapes.AddShape(msoShapeRectangle, 10, 20, 30, 40)
+    badge.Name = "Badge"
+    badge.Visible = msoFalse
+    template.Visible = xlSheetVeryHidden
+    template.Copy After:=template
+    Set copied = Worksheets(2)
+    Debug.Print ActiveSheet.Name, copied.Name, copied.Visible, Worksheets(3).Name
+    Debug.Print copied.Shapes("Badge") Is badge, copied.Shapes("Badge").Visible
+    copied.Shapes("Badge").Left = 50
+    Debug.Print copied.Range("A1").Value2, badge.Left, copied.Shapes("Badge").Left
+    template.Move Before:=Worksheets(1)
+    Debug.Print ActiveSheet.Name, Worksheets(1).Name, template.Visible, template.Shapes("Badge") Is badge
+End Sub
+Sub DeleteCopy()
+    Application.DisplayAlerts = False
+    Debug.Print Worksheets("Template (2)").Delete, ActiveSheet.Name, Worksheets.Count
+End Sub
+"#;
+        let result = crate::vba_host::run_workbook_macro(&mut document, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "Sheet1\tTemplate (2)\t2\tTemplate", "False\t0", "42\t10\t50", "Sheet1\tTemplate\t2\tTrue",
+        ]);
+        let saved = opened.source.save(document.presentation(), ibis_formats::SaveOptions::default()).unwrap();
+        let reopened = ibis_formats::open(saved).unwrap();
+        let book = reopened.presentation.workbook.as_deref().unwrap();
+        for (index, left) in [(0, 10.), (2, 50.)] {
+            let entry = &book.sheets[index];
+            assert_eq!(entry.state, ibis_doc_model::SheetState::VeryHidden);
+            let canvas = &entry.hidden.as_ref().unwrap().detached_worksheet.as_ref().unwrap().canvas;
+            let shape = drawing_shapes(canvas).next().unwrap();
+            assert!(canvas.hidden_shapes.contains(&shape.id));
+            assert_eq!(shape.frame.x as f64 / 12700., left);
+        }
+        let mut reloaded = Document::new(reopened.presentation);
+        let active = reloaded.presentation().slides[0].id;
+        let removed = crate::vba_host::run_workbook_macro(&mut reloaded, active, source, "DeleteCopy", &[]).unwrap();
+        assert_eq!(removed.immediate_output, ["True\tSheet1\t2"]);
+        assert!(reloaded.undo());
+        let book = reloaded.presentation().workbook.as_deref().unwrap();
+        assert_eq!(book.sheets[2].name, "Template (2)");
+        assert_eq!(book.sheets[2].state, ibis_doc_model::SheetState::VeryHidden);
+        assert!(document.undo());
+        assert_eq!(document.presentation().workbook.as_deref().unwrap().sheets.len(), 1);
     }
 
     #[test]
@@ -1484,6 +1546,7 @@ Sub HideDrawings()
     second.Name = "Second"
     second.Placement = xlFreeFloating
     second.Rotation = 90
+    second.Visible = msoFalse
     sheet.Range("B2").Value2 = 51
     Debug.Print ActiveSheet.Name, sheet.Shapes("Badge") Is badge
 End Sub
@@ -1501,7 +1564,7 @@ Sub RestoreDrawings()
     Debug.Print badge.LockAspectRatio, badge.Width, badge.Height
     Dim second As Shape
     Set second = sheet.Shapes("Second")
-    Debug.Print second.Left, second.Top, second.Width, second.Height, second.Rotation
+    Debug.Print second.Left, second.Top, second.Width, second.Height, second.Rotation, second.Visible
 End Sub
 "#;
         let blank = ibis_formats::open(
@@ -1525,7 +1588,7 @@ End Sub
         let restored = crate::vba_host::run_workbook_macro(&mut document, anchor, source, "RestoreDrawings", &[]).unwrap();
         let expected = [
             "2\t2", "True\t16\t30", "drawing on a hidden sheet\t51",
-            "-1\t60\t80", "0\t60\t40", "60\t20\t30\t40\t90",
+            "-1\t60\t80", "0\t60\t40", "60\t20\t30\t40\t90\t0",
         ];
         assert_eq!(restored.immediate_output, expected);
         assert!(document.presentation().slide(hidden).is_some());

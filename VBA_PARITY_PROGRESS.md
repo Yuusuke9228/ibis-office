@@ -917,6 +917,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - VBA completion and Go to Definition use the same logical statements as declaration lookup. They follow typed, indexed and module-qualified members across explicit line continuations, including CRLF and Unicode line breaks. Tests also cover the continued UserForm bang shorthand, completion before typing a member, and suppression in comments.
 - The full XLSX suite passed 911 tests with all 48 opt-in fixtures, zero failed and zero ignored (`target/vba-gates-14/LatestContinuationAndSaveFinal.log`). The macOS desktop build and Windows ARM64 XLSX test cross-check passed at `d3125e83` (`LatestWorkbookCalculationBuild.log`, `LatestWorkbookCalculationArm64.log`). Native Excel comparison is pending.
 
+### Copying, moving and deleting hidden worksheets
+
+- Same-workbook VBA Worksheet.Copy preserves hidden sheet state, uses independent drawing identities, and keeps the visible sheet active. It honors placement after the last visible sheet when the requested After anchor is hidden at the end of the workbook. Worksheet.Move and Worksheet.Delete now use the retained hidden worksheet identity, including deletion when exactly one visible worksheet remains. The regression checks the original drawing and its copy, independent shape edits, tab order, deletion and Undo after save/reopen. Copying charts, grouped drawings and linked sheet code remains open. See [Worksheets.Copy](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheets.copy).
+- A drawing's own Visible=False survives the first XLSX or XLSM save and reopens as an editable member of the worksheet Shapes collection. The native comparison fixture now includes shape visibility and the copy, move and delete sequence. Run SetUpHiddenWorksheetDrawings in a disposable XLSM, save and reopen it, then run InspectHiddenWorksheetDrawings and TraceHiddenWorksheetStructure. The fixture ran against ibisOffice in the XLSX suite. Windows Excel comparison is pending.
+- Full XLSX suite: 912 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestHiddenWorksheetStructure.log`).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

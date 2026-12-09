@@ -1488,10 +1488,11 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
                 .and_then(|nv| child(nv, "cNvPr"))
                 .and_then(|c| attr_bool(c, "hidden"))
                 .unwrap_or(false);
-            // Retain hidden slide shapes and worksheet chart frames so they remain editable.
+            // The worksheet drawing collection includes hidden shapes, as does the slide object list.
+            let regular_shape = matches!(node.tag_name().name(), "sp" | "cxnSp" | "pic");
             let visible_in_object_list = level == Level::Slide && (
-                (parent.tag_name().name() == "spTree" && matches!(node.tag_name().name(), "sp" | "cxnSp" | "pic"))
-                || (node.has_tag_name("graphicFrame") && ctx.slide.root.has_tag_name("wsDr"))
+                (parent.has_tag_name("spTree") && regular_shape)
+                || (ctx.slide.root.has_tag_name("wsDr") && (regular_shape || node.has_tag_name("graphicFrame")))
             );
             if hidden && !visible_in_object_list {
                 continue;

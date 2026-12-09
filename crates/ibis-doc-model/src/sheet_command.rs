@@ -856,17 +856,21 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         }
         SheetCommand::MoveSheet { sheet: slide, to } => {
             check_workbook_structure_not_locked(presentation)?;
-            let sheet = workbook_index(presentation, slide)?;
+            let sheet = worksheet_index(presentation, slide)?;
             structural(presentation, StructureEdit::MoveSheet { sheet, to })
         }
         SheetCommand::CopySheet { sheet: slide, name, new_slide, shape } => {
             check_workbook_structure_not_locked(presentation)?;
-            let sheet = workbook_index(presentation, slide)?;
+            let sheet = worksheet_index(presentation, slide)?;
             if !crate::sheet_ops::valid_sheet_name(presentation, &name, None) || presentation.slide(new_slide).is_some() {
                 return Err(EditError::IndexOutOfRange);
             }
-            let original = presentation.slide(slide).and_then(crate::sheet_calc::sheet_of_slide).ok_or(EditError::IndexOutOfRange)?;
-            let content = Arc::new(Sheet { frozen: original.frozen, ..(**original).clone() });
+            let original = sheet_of(presentation, slide)?;
+            let content = Arc::new(Sheet {
+                detached_slide: None,
+                detached_worksheet: None,
+                ..original.clone()
+            });
             let copy_name = name.clone();
             let inverse = structural(presentation, StructureEdit::AddSheet { sheet: sheet + 1, name, slide: new_slide, shape, content })?;
             copy_sheet_names(presentation, sheet, sheet + 1, &copy_name)?;
@@ -2477,6 +2481,12 @@ fn workbook_index(presentation: &Presentation, slide: SlideId) -> Result<usize, 
     presentation.workbook.as_ref().and_then(|w| w.sheets.iter().position(|s| s.slide == Some(slide))).ok_or(EditError::NoSuchSlide(slide))
 }
 
+fn worksheet_index(presentation: &Presentation, slide: SlideId) -> Result<usize, EditError> {
+    presentation.workbook.as_ref()
+        .and_then(|book| book.sheets.iter().position(|entry| entry.worksheet_id() == Some(slide)))
+        .ok_or(EditError::NoSuchSlide(slide))
+}
+
 fn check_workbook_structure_not_locked(presentation: &Presentation) -> Result<(), EditError> {
     if presentation.workbook.as_ref().is_some_and(|w| w.protection.as_ref().is_some_and(|p| p.lock_structure)) {
         return Err(EditError::WorkbookProtected);
@@ -2539,9 +2549,9 @@ fn add_sheet(presentation: &mut Presentation, index: usize, name: String, slide:
 
 fn delete_sheet(presentation: &mut Presentation, slide: SlideId) -> Result<Command, EditError> {
     check_workbook_structure_not_locked(presentation)?;
-    let index = workbook_index(presentation, slide)?;
-    let shown = presentation.workbook.as_ref().unwrap().sheets.iter().filter(|s| s.slide.is_some()).count();
-    if shown <= 1 {
+    let index = worksheet_index(presentation, slide)?;
+    let book = presentation.workbook.as_ref().unwrap();
+    if book.sheets[index].slide.is_some() && book.sheets.iter().filter(|s| s.slide.is_some()).count() <= 1 {
         return Err(EditError::LastSlide);
     }
     structural(presentation, StructureEdit::DeleteSheet { sheet: index })
@@ -6160,9 +6170,7 @@ fn set_sheet_visibility(
 
 fn rename_sheet(presentation: &mut Presentation, slide: SlideId, name: String) -> Result<Command, EditError> {
     check_workbook_structure_not_locked(presentation)?;
-    let index = presentation.workbook.as_ref()
-        .and_then(|book| book.sheets.iter().position(|entry| entry.worksheet_id() == Some(slide)))
-        .ok_or(EditError::NoSuchSlide(slide))?;
+    let index = worksheet_index(presentation, slide)?;
     if !crate::sheet_ops::valid_sheet_name(presentation, &name, Some(index)) {
         return Err(EditError::IndexOutOfRange);
     }

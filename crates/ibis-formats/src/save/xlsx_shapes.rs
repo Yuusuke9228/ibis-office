@@ -444,7 +444,7 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
         if slide.aspect_locked.contains(&shape.id) {
             super::super::pptx::write_aspect_lock(doc, properties, true);
         }
-        if matches!(shape.kind, ShapeKind::Chart(_)) && slide.hidden_shapes.contains(&shape.id) {
+        if slide.hidden_shapes.contains(&shape.id) {
             doc.set_attr(properties, "hidden", "1");
         }
     }
