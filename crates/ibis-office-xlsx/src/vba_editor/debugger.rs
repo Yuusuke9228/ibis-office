@@ -1018,6 +1018,49 @@ End Sub"#;
     }
 
     #[test]
+    fn debugger_reads_nested_record_fields_without_invoking_a_property() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"Private Type Detail
+    Count As Long
+End Type
+Private Type RowInfo
+    Item As Detail
+End Type
+Sub Main()
+    Dim row As RowInfo
+    Dim rows(1 To 2) As RowInfo
+    row.Item.Count = 3
+    rows(1).Item.Count = 20
+    rows(1).Item.Count = 21
+    Debug.Print row.Item.Count + rows(1).Item.Count
+End Sub"#;
+        let (mut run, updates) = start(
+            document, sheet, None, source.into(), "Main".into(),
+            Breakpoints::default(), Launch::RunToLine(None, 12),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused { range, module, call_stack, .. } = next() else {
+            panic!("expected a pause before changing the record field");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        let expression = "row.Item.Count + rows(1).Item.Count";
+        assert!(run.evaluate(expression.into()));
+        assert!(matches!(next(), DebugMessage::Expression { result: Ok(value), .. } if value == "23"));
+        assert!(run.evaluate("row.Unknown".into()));
+        assert!(matches!(next(), DebugMessage::Expression { result: Err(_), .. }));
+        assert!(run.run_until(expression.into(), true));
+        let DebugMessage::Paused { range, module, call_stack, watch, .. } = next() else {
+            panic!("expected a pause after changing the record field");
+        };
+        assert_eq!(range.line, 13);
+        assert_eq!(watch.condition, Some((expression.into(), Ok(()))));
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(value)) if value == "24"));
+    }
+
+    #[test]
     fn vba_debugger_reports_a_runtime_condition_error_without_aborting_the_macro() {
         let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;

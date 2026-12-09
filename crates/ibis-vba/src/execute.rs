@@ -190,7 +190,7 @@ const ARRAY_LOCKED: Fault = (10, "This array is fixed or temporarily locked");
 
 impl Variable {
     fn inspect_watchable<R>(&self, inspect: impl FnOnce(&Value) -> R) -> Option<R> {
-        let watch = |value: &Value| {
+        self.inspect_stored(|value| {
             let bounded_scalar = match value {
                 Value::Array(_) | Value::Object(_) | Value::Instance(_) | Value::Nothing | Value::Record(_) => false,
                 Value::Text(text) => text.len() <= MAX_TEXT_BYTES,
@@ -199,22 +199,22 @@ impl Variable {
                 _ => true,
             };
             bounded_scalar.then(|| inspect(value))
-        };
+        }).flatten()
+    }
+
+    fn inspect_stored<R>(&self, inspect: impl FnOnce(&Value) -> R) -> Option<R> {
         if self.param_entries.is_some() {
             return None;
         }
         if self.record_field.is_some() {
-            return watch(&self.read());
+            return Some(inspect(&self.read()));
         }
         if let Some(element) = &self.element {
             let owner = element.owner.borrow();
             let array = owner.array_contents()?;
-            return array
-                .inspect_element(&element.indexes, watch)
-                .ok()
-                .flatten();
+            return array.inspect_element(&element.indexes, inspect).ok();
         }
-        watch(&self.value)
+        Some(inspect(&self.value))
     }
 
     fn read(&self) -> Value {

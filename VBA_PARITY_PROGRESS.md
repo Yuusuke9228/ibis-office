@@ -951,6 +951,8 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The draft editor and workbook inspector share a new Run Until Value Changes action. It snapshots a scalar expression at the pause, resumes the current frame, and stops when that value differs. Evaluation can inspect array elements and never invokes VBA procedures or host members. Run Until True also accepts nonzero numeric results. Worker regressions cover a nested procedure with same-named locals, rejection of a function call, and successful resume after a stop. Native UI comparison and persistent multi-scope break watches remain open. See [VBA Add Watch](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/add-watch-dialog-box).
 - Full XLSX suite: 917 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestDebuggerExpressionWatches.log`).
 
+- Debugger expressions can read nested user-defined record fields from locals and indexed record arrays. The read-only evaluator uses stored fields without invoking properties. A worker regression checks compound expressions and stopping when a nested array record field changes. Full XLSX suite: 918 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestDebuggerRecords.log`).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

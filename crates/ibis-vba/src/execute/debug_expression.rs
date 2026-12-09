@@ -88,6 +88,9 @@ impl<'a> DebugExpressionContext<'a> {
                     .ok_or("Debugger expressions cannot invoke a class property getter")?;
                 read_binding(field, base, suffix)?
             }
+            Expression::Member { object, name, arguments } if arguments.is_empty() => {
+                self.record_field(object, name)?
+            }
             Expression::Group(inner) => return self.scalar(inner),
             Expression::Unary(operator, inner) => {
                 let (value, variant) = self.scalar(inner)?;
@@ -116,10 +119,58 @@ impl<'a> DebugExpressionContext<'a> {
                 return Err("Debugger expressions support only scalar values and operators".into());
             }
         };
+        if matches!(value, Value::Array(_) | Value::Object(_) | Value::Instance(_) | Value::Nothing | Value::Record(_)) {
+            return Err("Debugger expressions support only scalar values and operators".into());
+        }
         if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES {
             return Err("Debugger expression exceeds the string size limit".into());
         }
         Ok((value, variant))
+    }
+
+    fn record_field(&self, object: &Expression, name: &str) -> Result<(Value, bool), String> {
+        let owner = self.record_value(object)?;
+        let (base, suffix) = Type::identifier_suffix(name);
+        let (index, (_, kind)) = owner.layout.fields.iter().enumerate()
+            .find(|(_, (field, _))| field == base)
+            .ok_or_else(|| format!("Debugger cannot find record field {name}"))?;
+        if suffix.is_some_and(|suffix| !kind.matches_identifier_suffix(&suffix)) {
+            return Err(format!("Type-declaration character does not match {name}"));
+        }
+        if matches!(kind, Type::Array(_, _)) {
+            return Err("Debugger cannot inspect an entire array field".into());
+        }
+        Ok((owner.read(index), *kind == Type::Variant))
+    }
+
+    fn record_value(&self, expression: &Expression) -> Result<crate::value::VbaRecord, String> {
+        let field_record = |binding: &Binding| {
+            binding.slot.borrow().inspect_stored(|value| {
+                if let Value::Record(record) = value {
+                    Some(record.clone())
+                } else {
+                    None
+                }
+            }).flatten().ok_or_else(|| "Debugger member access requires a stored record".to_owned())
+        };
+        let value = match expression {
+            Expression::Name(name) => {
+                return field_record(self.binding(name).ok_or("Debugger cannot find the record variable")?);
+            }
+            Expression::Member { object, name, arguments } if arguments.is_empty() => {
+                if self.owner_is_class && matches!(object.as_ref(), Expression::Name(owner) if owner == "me") {
+                    return field_record(self.owner.get(name).ok_or("Debugger cannot inspect a property getter")?);
+                }
+                self.record_field(object, name)?.0
+            }
+            Expression::Call(name, arguments) => self.array_element(name, arguments)?.0,
+            Expression::Group(inner) => return self.record_value(inner),
+            _ => return Err("Debugger member access requires a stored record".into()),
+        };
+        match value {
+            Value::Record(record) => Ok(record),
+            _ => Err("Debugger member access requires a stored record".into()),
+        }
     }
 
     fn array_element(&self, name: &str, arguments: &[Expression]) -> Result<(Value, bool), String> {
