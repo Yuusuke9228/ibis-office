@@ -832,6 +832,8 @@ providers within one procedure retain generic completions.
 
 `cargo test --locked -p ibis-vba` passed 334 unit and 29 integration tests. Strict runtime Clippy passed. The full XLSX library suite passed all 894 tests with the 48 opt-in fixtures enabled and no ignored tests. This run also rechecked the existing Windows Excel 38-cell capture and blank/MultiPage Load/Show/Unload round trips using previously saved files. Windows 11 was suspended and no fresh Excel run was performed. Logs are `ResumeRuntimeFinal.log`, `ResumeClippyFinal.log`, and `ResumeWorkbookFinal.log` under `target/vba-gates-14/`. The seven acceptance gates still require the implementation or native comparison listed below.
 
+At `cfb30054`, the separate `vba_` filter passed 688 tests with its 48 opt-in cases disabled. The macOS desktop build and Windows ARM64 XLSX test-target cross-check passed. See `ResumeWorkbookFiltered.log`, `ResumeDesktopBuild.log`, and `ResumeWindowsCheck.log` in the same directory. The ARM64 result is compile coverage. Native GUI and COM checks on this revision remain open.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.
