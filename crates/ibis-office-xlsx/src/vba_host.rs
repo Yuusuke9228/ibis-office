@@ -4274,11 +4274,6 @@ impl WorksheetHost<'_> {
         if state == book.sheets[index].state {
             return Ok(());
         }
-        if state != SheetState::Visible && presentation.slide(worksheet).is_some_and(|slide| {
-            slide.shapes.iter().any(|shape| !matches!(shape.kind, ibis_doc_model::ShapeKind::Sheet(_)))
-        }) {
-            return Err(HostError::new(1004, "Hiding this worksheet would lose its drawings"));
-        }
         let replacement = if state != SheetState::Visible && worksheet == self.active_worksheet {
             Some(self.worksheet_delete_replacement(worksheet)?)
         } else {

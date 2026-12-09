@@ -291,7 +291,7 @@ impl WorksheetHost<'_> {
 
     fn chart_at_slot(&self, slot: u64) -> Option<&Chart> {
         let (sheet, id) = *self.ranges.charts.get(usize::try_from(slot).ok()?)?;
-        let shape = self.staged.presentation().slide(sheet)?.shape(id)?;
+        let shape = self.drawing_slide(sheet).ok()?.shape(id)?;
         match &shape.kind {
             ShapeKind::Chart(chart) => Some(chart),
             _ => None,
@@ -525,11 +525,7 @@ impl WorksheetHost<'_> {
         if name == "delete" {
             return self.delete_embedded_charts(sheet, None, args).map(Some);
         }
-        let slide = self
-            .staged
-            .presentation()
-            .slide(sheet)
-            .ok_or_else(missing_chart)?;
+        let slide = self.drawing_slide(sheet).map_err(|_| missing_chart())?;
         match (name, args) {
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(sheet)))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
@@ -633,11 +629,7 @@ impl WorksheetHost<'_> {
         &mut self,
         sheet: SlideId,
     ) -> Result<Option<Vec<Value>>, HostError> {
-        let slide = self
-            .staged
-            .presentation()
-            .slide(sheet)
-            .ok_or_else(missing_chart)?;
+        let slide = self.drawing_slide(sheet).map_err(|_| missing_chart())?;
         let shapes = chart_shapes(slide)
             .take(MAX_RANGE_OBJECTS + 1)
             .map(|shape| shape.id)
@@ -752,11 +744,7 @@ impl WorksheetHost<'_> {
         if !args.is_empty() {
             return Err(HostError::new(450, "Chart properties take no arguments"));
         }
-        let slide = self
-            .staged
-            .presentation()
-            .slide(sheet)
-            .ok_or_else(missing_chart)?;
+        let slide = self.drawing_slide(sheet).map_err(|_| missing_chart())?;
         let shape = slide.shape(id).ok_or_else(missing_chart)?;
         let ShapeKind::Chart(chart) = &shape.kind else {
             return Err(missing_chart());
@@ -879,9 +867,8 @@ impl WorksheetHost<'_> {
             ));
         }
         let book = self.staged.presentation();
-        let worksheet = book
-            .slide(range.worksheet)
-            .and_then(|sheet| sheet.name.as_deref())
+        let worksheet = ibis_doc_model::sheet_calc::worksheet_tabs(book)
+            .find_map(|(sheet, name)| (sheet == Some(range.worksheet)).then_some(name))
             .ok_or_else(|| HostError::new(1004, "Chart source worksheet is unavailable"))?;
         let worksheet = ibis_formats::quote_sheet(worksheet);
         let shape = book
@@ -1290,11 +1277,8 @@ impl WorksheetHost<'_> {
                 "A series requires a bounded row or column",
             ));
         }
-        let worksheet = self
-            .staged
-            .presentation()
-            .slide(range.worksheet)
-            .and_then(|slide| slide.name.as_deref())
+        let worksheet = ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation())
+            .find_map(|(sheet, name)| (sheet == Some(range.worksheet)).then_some(name))
             .ok_or_else(|| HostError::new(1004, "Series source worksheet is unavailable"))?;
         Ok(ibis_formats::format_ref(
             &ibis_formats::quote_sheet(worksheet),
@@ -1478,6 +1462,40 @@ mod tests {
             .source
             .save(workbook.presentation(), Default::default())
             .unwrap()
+    }
+
+    #[test]
+    fn vba_hidden_chart_resaves_updated_sources_and_keeps_its_identity() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub HideChart()
+    Dim hiddenSheet As Worksheet, plot As ChartObject
+    Set hiddenSheet = Worksheets("Sheet1")
+    Set plot = hiddenSheet.ChartObjects(1)
+    Worksheets.Add After:=hiddenSheet
+    hiddenSheet.Visible = False
+    hiddenSheet.Range("A1") = 44
+    hiddenSheet.Range("A2") = 72
+    hiddenSheet.Name = "Hidden chart"
+    Debug.Print hiddenSheet.ChartObjects(1) Is plot
+    ReadChart
+End Sub
+Sub ReadChart()
+    Dim hiddenSheet As Worksheet, points As Variant
+    Set hiddenSheet = Worksheets("Hidden chart")
+    points = hiddenSheet.ChartObjects(1).Chart.SeriesCollection(1).Values
+    Debug.Print hiddenSheet.Visible, points(1), points(2)
+End Sub
+"#;
+        let output = run_workbook_macro(&mut workbook, sheet, code, "HideChart", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["True", "0	44	72"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let visible = reopened.presentation().slides[0].id;
+        let output = run_workbook_macro(&mut reopened, visible, code, "ReadChart", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["0	44	72"]);
     }
 
     #[test]

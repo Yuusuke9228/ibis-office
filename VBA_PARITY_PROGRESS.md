@@ -834,6 +834,12 @@ providers within one procedure retain generic completions.
 
 At `cfb30054`, the separate `vba_` filter passed 688 tests with its 48 opt-in cases disabled. The macOS desktop build and Windows ARM64 XLSX test-target cross-check passed. See `ResumeWorkbookFiltered.log`, `ResumeDesktopBuild.log`, and `ResumeWindowsCheck.log` in the same directory. The ARM64 result is compile coverage. Native GUI and COM checks on this revision remain open.
 
+### Hidden worksheet drawings
+
+`Worksheet.Visible` now retains a detached drawing canvas alongside the hidden grid. The editor keeps the tab hidden. VBA can still read, add and edit supported Shapes, and references keep their identity through Hide and Unhide. XLSX writes hidden drawing parts through the same code as visible drawings, and imports their geometry and metadata before detaching the tab. Linked charts on hidden worksheets refresh from cell edits and follow worksheet renames. Rust tests cover VeryHidden, Hide, Undo, Unhide, geometry and alternative text, an addition while hidden, linked chart data, and XLSX readback. The full XLSX suite including 48 opt-in fixtures passed 896 tests. See `target/vba-gates-14/HiddenDrawingsFinal.log`.
+
+Windows Excel comparison for these changes is deferred until the implementation pass is complete. The workbook API gate remains open for its other members, including cross-workbook dispatch, worksheet UDFs, and print-graphic crop and colour settings.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

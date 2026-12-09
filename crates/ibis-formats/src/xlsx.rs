@@ -2561,6 +2561,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
     });
     let mut sheet = Sheet {
         detached_slide: None,
+        detached_worksheet: None,
         columns,
         rows,
         cells: cells.into(),

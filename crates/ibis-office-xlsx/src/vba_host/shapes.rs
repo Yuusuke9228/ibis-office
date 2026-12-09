@@ -346,11 +346,23 @@ impl WorksheetHost<'_> {
         }
     }
 
-    fn drawing_slide(&self, sheet: SlideId) -> Result<&Slide, HostError> {
-        self.staged
-            .presentation()
-            .slide(sheet)
+    pub(super) fn drawing_slide(&self, sheet: SlideId) -> Result<&Slide, HostError> {
+        let presentation = self.staged.presentation();
+        presentation.slide(sheet)
+            .or_else(|| {
+                let grid = ibis_doc_model::sheet_calc::worksheet_by_id(presentation, sheet)?;
+                Some(&grid.detached_worksheet.as_ref()?.canvas)
+            })
             .ok_or_else(missing_shape)
+    }
+
+    fn write_worksheet_shape_command(&mut self, sheet: SlideId, command: Command) -> Result<(), HostError> {
+        let command = if self.staged.presentation().slide(sheet).is_none() {
+            Command::EditHiddenWorksheetDrawings { sheet, command: Box::new(command) }
+        } else {
+            command
+        };
+        self.write_drawing_command(command)
     }
 
     pub(super) fn enumerate_shapes(&mut self, sheet: SlideId) -> Result<Vec<Value>, HostError> {
@@ -464,7 +476,7 @@ impl WorksheetHost<'_> {
             }
             ("delete", []) => {
                 self.require_drawing_edit(sheet)?;
-                self.write_drawing_command(Command::DeleteShape {
+                self.write_worksheet_shape_command(sheet, Command::DeleteShape {
                     slide: sheet,
                     shapes: ids,
                     with_attached: true,
@@ -637,7 +649,7 @@ impl WorksheetHost<'_> {
                     }
                     ("delete", []) => {
                         self.require_drawing_edit(sheet)?;
-                        self.write_drawing_command(Command::DeleteShape {
+                        self.write_worksheet_shape_command(sheet, Command::DeleteShape {
                             slide: sheet,
                             shapes: vec![id],
                             with_attached: true,
@@ -651,7 +663,7 @@ impl WorksheetHost<'_> {
                             1 => true,
                             _ => return Err(HostError::new(1004, "Invalid shape flip direction")),
                         };
-                        self.write_drawing_command(Command::SetTransform {
+                        self.write_worksheet_shape_command(sheet, Command::SetTransform {
                             slide: sheet,
                             shape: id,
                             rotation: shape.rotation,
@@ -719,7 +731,7 @@ impl WorksheetHost<'_> {
                     }
                     _ => Color::WHITE,
                 };
-                self.write_drawing_command(Command::SetFill {
+                self.write_worksheet_shape_command(sheet, Command::SetFill {
                     slide: sheet,
                     shape: id,
                     fill: Fill::Solid(primary),
@@ -860,7 +872,7 @@ impl WorksheetHost<'_> {
                 }
             }
         };
-        self.write_drawing_command(command)
+        self.write_worksheet_shape_command(sheet, command)
     }
 
     fn drawing_text_member(
@@ -1136,7 +1148,7 @@ impl WorksheetHost<'_> {
                 name,
             },
         ]);
-        self.write_drawing_command(Command::Batch(commands))?;
+        self.write_worksheet_shape_command(sheet, Command::Batch(commands))?;
         self.ranges.shapes.register(Object::Shape(sheet, id))
     }
 
@@ -1179,7 +1191,7 @@ impl WorksheetHost<'_> {
                 .map_or(slide.shapes.len(), |(i, _)| *i);
             after_target - (after_current - objects[current].0)
         };
-        self.write_drawing_command(Command::MoveShape {
+        self.write_worksheet_shape_command(sheet, Command::MoveShape {
             slide: sheet,
             shape: id,
             index,
@@ -1224,7 +1236,7 @@ impl WorksheetHost<'_> {
             if original.len() - removed_bytes + insert.len() > MAX_CELL_TEXT_BYTES {
                 return Err(HostError::new(14, "Shape text exceeds the edit budget"));
             }
-            return self.write_drawing_command(Command::ReplaceTextRange {
+            return self.write_worksheet_shape_command(sheet, Command::ReplaceTextRange {
                 slide: sheet,
                 shape: id,
                 at,
@@ -1340,7 +1352,7 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        self.write_drawing_command(command)
+        self.write_worksheet_shape_command(sheet, command)
     }
 }
 
@@ -1394,6 +1406,69 @@ End Sub
         );
         assert!(text_character_bounds("A😀売上", 2, Some(1)).is_err());
         assert!(text_character_bounds("A😀売上", 1, Some(1)).is_err());
+    }
+
+    #[test]
+    fn vba_very_hidden_sheet_preserves_drawings_in_memory_and_in_xlsx() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let anchor = document.presentation().slides[0].id;
+        let source = r#"
+Sub HideDrawings()
+    Dim sheet As Worksheet, badge As Shape
+    Set sheet = Worksheets.Add(After:=Worksheets(1))
+    sheet.Name = "Drawings"
+    Set badge = sheet.Shapes.AddShape(msoShapeRectangle, 10, 20, 30, 40)
+    badge.Name = "Badge"
+    badge.AlternativeText = "drawing on a hidden sheet"
+    badge.Rotation = 30
+    sheet.Visible = xlSheetVeryHidden
+    badge.Left = 16
+    sheet.Shapes.AddShape(msoShapeRectangle, 60, 20, 30, 40).Name = "Second"
+    sheet.Range("B2").Value2 = 51
+    Debug.Print ActiveSheet.Name, sheet.Shapes("Badge") Is badge
+End Sub
+Sub RestoreDrawings()
+    Dim sheet As Worksheet, badge As Shape
+    Set sheet = Worksheets("Drawings")
+    Debug.Print sheet.Visible, sheet.Shapes.Count
+    Set badge = sheet.Shapes("Badge")
+    sheet.Visible = True
+    Debug.Print sheet.Shapes("Badge") Is badge, badge.Left, badge.Rotation
+    Debug.Print badge.AlternativeText, sheet.Range("B2").Value2
+End Sub
+"#;
+        let run = crate::vba_host::run_workbook_macro(&mut document, anchor, source, "HideDrawings", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["Sheet1	True"]);
+        assert_eq!(document.presentation().slides.len(), 1);
+
+        let hidden = document.presentation().workbook.as_ref().unwrap().sheets[1]
+            .worksheet_id().unwrap();
+        let restored = crate::vba_host::run_workbook_macro(&mut document, anchor, source, "RestoreDrawings", &[]).unwrap();
+        let expected = ["2	2", "True	16	30", "drawing on a hidden sheet	51"];
+        assert_eq!(restored.immediate_output, expected);
+        assert!(document.presentation().slide(hidden).is_some());
+        assert!(document.undo());
+        let entry = &document.presentation().workbook.as_ref().unwrap().sheets[1];
+        assert_eq!(entry.state, ibis_doc_model::SheetState::VeryHidden);
+        assert_eq!(entry.worksheet_id(), Some(hidden));
+        let grid = entry.hidden.as_ref().unwrap();
+        assert_eq!(grid.cell(1, 1).unwrap().value, ibis_doc_model::CellValue::Number(51.));
+        assert_eq!(drawing_shapes(&grid.detached_worksheet.as_ref().unwrap().canvas).count(), 2);
+
+        let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = ibis_formats::open(saved).unwrap();
+        let mut round_trip = Document::new(reopened.presentation);
+        assert_eq!(round_trip.presentation().slides.len(), 1);
+        let anchor = round_trip.presentation().slides[0].id;
+        let restored = crate::vba_host::run_workbook_macro(&mut round_trip, anchor, source, "RestoreDrawings", &[]).unwrap();
+        assert_eq!(restored.immediate_output, expected);
+        let saved_visible = reopened.source.save(round_trip.presentation(), Default::default()).unwrap();
+        let visible = ibis_formats::open(saved_visible).unwrap();
+        assert_eq!(visible.presentation.slides.len(), 2);
+        let canvas = &visible.presentation.slides[1];
+        let badge = drawing_shapes(canvas).next().unwrap();
+        assert_eq!(canvas.shape_alt_texts[&badge.id].description, "drawing on a hidden sheet");
     }
 
     #[test]

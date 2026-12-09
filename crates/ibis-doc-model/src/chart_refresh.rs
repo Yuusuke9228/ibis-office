@@ -158,29 +158,41 @@ pub fn rebuilt_linked(presentation: &Presentation, chart: Chart) -> Chart {
     refreshed(&chart, &sheets_of(presentation)).unwrap_or(chart)
 }
 
+fn hidden_chart_canvas(sheet: &Sheet) -> Option<&crate::Slide> {
+    let canvas = &sheet.detached_worksheet.as_ref()?.canvas;
+    canvas.shapes.iter().any(|shape| matches!(shape.kind, ShapeKind::Chart(_))).then_some(canvas)
+}
+
+fn chart_canvases_mut(presentation: &mut Presentation) -> impl Iterator<Item = &mut crate::Slide> {
+    let hidden = presentation.workbook.as_mut().into_iter()
+        .flat_map(|book| &mut Arc::make_mut(book).sheets)
+        .filter_map(|entry| {
+            let sheet = entry.hidden.as_mut()?;
+            hidden_chart_canvas(sheet)?;
+            let detached = Arc::make_mut(sheet).detached_worksheet.as_mut()?;
+            Some(&mut Arc::make_mut(detached).canvas)
+        });
+    presentation.slides.iter_mut().chain(hidden)
+}
+
 /// Every chart of a sheet of the workbook that reads cells, drawn from them again.
 pub fn refresh_charts(presentation: &mut Presentation) {
-    if presentation.workbook.is_none() {
-        return;
-    }
-    // Quick out: no chart that follows cells.
-    let any = presentation.slides.iter().flat_map(|s| &s.shapes).any(|sh| matches!(&sh.kind, ShapeKind::Chart(c) if !c.cell_refs.is_empty() || c.ex_source.is_some()));
+    let Some(book) = presentation.workbook.as_ref() else { return };
+    let hidden = book.sheets.iter().filter_map(|entry| hidden_chart_canvas(entry.hidden.as_deref()?));
+    let any = presentation.slides.iter().chain(hidden).flat_map(|s| &s.shapes)
+        .any(|sh| matches!(&sh.kind, ShapeKind::Chart(c) if !c.cell_refs.is_empty() || c.ex_source.is_some()));
     if !any {
         return;
     }
     let sheets = sheets_of(presentation);
-    let mut changes: Vec<(usize, usize, Chart)> = Vec::new();
-    for (si, slide) in presentation.slides.iter().enumerate() {
-        for (hi, shape) in slide.shapes.iter().enumerate() {
-            if let ShapeKind::Chart(chart) = &shape.kind {
-                if let Some(new) = refreshed(chart, &sheets).or_else(|| refreshed_ex(chart, &sheets)) {
-                    changes.push((si, hi, new));
-                }
+    for slide in chart_canvases_mut(presentation) {
+        for shape in &mut slide.shapes {
+            if let ShapeKind::Chart(chart) = &mut shape.kind
+                && let Some(new) = refreshed(chart, &sheets).or_else(|| refreshed_ex(chart, &sheets))
+            {
+                **chart = new;
             }
         }
-    }
-    for (si, hi, chart) in changes {
-        presentation.slides[si].shapes[hi].kind = ShapeKind::Chart(Box::new(chart));
     }
 }
 
@@ -216,7 +228,7 @@ pub fn fill_charts_without_data(presentation: &mut Presentation) {
 
 /// Rewrite all chart cell references (`cell_refs` and `ex_source`) in `presentation` using `f`.
 pub fn rewrite_chart_references(presentation: &mut Presentation, f: &dyn Fn(&str) -> String) {
-    for slide in &mut presentation.slides {
+    for slide in chart_canvases_mut(presentation) {
         for shape in &mut slide.shapes {
             if let ShapeKind::Chart(chart) = &mut shape.kind {
                 for r in &mut chart.cell_refs {
@@ -242,7 +254,7 @@ pub fn rewrite_chart_references(presentation: &mut Presentation, f: &dyn Fn(&str
 
 /// The charts of the workbook no longer read cells (what they show stays as it is).
 pub fn unlink_charts(presentation: &mut Presentation) {
-    for slide in &mut presentation.slides {
+    for slide in chart_canvases_mut(presentation) {
         for shape in &mut slide.shapes {
             if let ShapeKind::Chart(chart) = &mut shape.kind {
                 if !chart.cell_refs.is_empty() {

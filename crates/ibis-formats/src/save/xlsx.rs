@@ -139,6 +139,34 @@ fn conditional_source_ids(p: &Presentation) -> Vec<Option<Vec<Option<usize>>>> {
     }).collect()).unwrap_or_default()
 }
 
+// Package writers treat all worksheet drawings alike. Attach hidden canvases
+// only in the comparison copies, after replaying the visibility changes.
+fn with_hidden_canvases(presentation: &Presentation) -> Option<Presentation> {
+    let book = presentation.workbook.as_deref()?;
+    if !book.sheets.iter().any(|entry| {
+        entry.hidden.as_ref().is_some_and(|sheet| sheet.detached_worksheet.is_some())
+    }) {
+        return None;
+    }
+    let mut comparison = presentation.clone();
+    let book = std::sync::Arc::make_mut(comparison.workbook.as_mut()?);
+    for entry in &mut book.sheets {
+        if let Some(sheet) = entry.hidden.as_ref()
+            && sheet.detached_worksheet.is_some()
+            && let Some(id) = sheet.detached_slide
+            && let Some(canvas) = entry.restored_canvas(id, ibis_doc_model::ShapeId(0))
+        {
+            entry.slide = Some(id);
+            entry.hidden = None;
+            comparison.slides.push(canvas);
+        }
+    }
+    let order: HashMap<_, _> = book.sheets.iter().enumerate()
+        .filter_map(|(index, entry)| Some((entry.slide?, index))).collect();
+    comparison.slides.sort_by_key(|slide| order.get(&slide.id).copied().unwrap_or(usize::MAX));
+    Some(comparison)
+}
+
 pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &Presentation, current: &Presentation, chart_data: &super::pptx_chart_data::ChartDataEdits, new_charts: &HashMap<ibis_doc_model::ShapeId, super::NewChartEntry>) -> Result<(), Error> {
     let has_svg = current.media.iter().any(|m| m.format == ibis_doc_model::MediaFormat::Svg)
         || package.names().any(|n| n.ends_with(".svg"));
@@ -315,6 +343,13 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
             if a.slide.is_none() && b.slide.is_none() && let Some((a,b))=a.hidden.as_deref().zip(b.hidden.as_deref())
                 && !sizes::conditional_sources_eq(&a.conditional,&b.conditional) {return Err(unsupported("非表示シートの条件付き書式の元XML対応変更"));}
         }
+    }
+    let old_canvases = with_hidden_canvases(baseline);
+    let new_canvases = with_hidden_canvases(current);
+    let baseline = old_canvases.as_ref().unwrap_or(baseline);
+    let current = new_canvases.as_ref().unwrap_or(current);
+    if ids(baseline) != ids(current) {
+        return Err(unsupported("非表示シートの描画対応"));
     }
     let workbook = current.workbook.as_deref().ok_or_else(|| unsupported("このブックの変更"))?;
     let multi_names: HashSet<String> = workbook.names.iter().filter(|n| n.formula.contains(':') || n.formula.contains(',')).map(|n| n.name.to_lowercase()).collect();

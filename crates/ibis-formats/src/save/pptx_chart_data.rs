@@ -63,6 +63,10 @@ pub fn format_ref(sheet: &str, range: CellRange) -> String {
 /// The sheet named `sheet` (as a reference writes it) of `workbook`.
 pub fn sheet_of<'a>(workbook: &'a Presentation, sheet: &str) -> Option<&'a Sheet> {
     let name = sheet.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).map_or_else(|| sheet.to_string(), |s| s.replace("''", "'"));
+    if let Some(book) = workbook.workbook.as_ref() {
+        let entry = book.sheets.get(book.sheet_index(&name)?)?;
+        return ibis_doc_model::sheet_calc::worksheet_by_id(workbook, entry.worksheet_id()?).map(|grid| grid.as_ref());
+    }
     workbook.slides.iter().find(|s| s.name.as_deref() == Some(name.as_str())).and_then(|s| {
         s.shapes.iter().find_map(|sh| match &sh.kind {
             ShapeKind::Sheet(sheet) => Some(&**sheet),

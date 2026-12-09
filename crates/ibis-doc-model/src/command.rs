@@ -42,6 +42,8 @@ pub enum Command {
     /// Several commands as one (the inverse of an edit that changes several
     /// shapes, such as removing a chart with the shapes drawn over it).
     Batch(Vec<Command>),
+    /// Apply drawing commands to a worksheet outside the visible tab list.
+    EditHiddenWorksheetDrawings { sheet: SlideId, command: Box<Command> },
     /// Move a slide to `index` in the slide order (the index it has after
     /// the move).
     MoveSlide { slide: SlideId, index: usize },
@@ -327,6 +329,23 @@ impl Presentation {
 
     fn apply_primitive(&mut self, command: Command) -> Result<Command, EditError> {
         match command {
+            Command::EditHiddenWorksheetDrawings { sheet, command } => {
+                let index = self.workbook.as_ref()
+                    .and_then(|book| book.sheets.iter().position(|entry| entry.worksheet_id() == Some(sheet)))
+                    .ok_or(EditError::NoSuchSlide(sheet))?;
+                let drawing = self.workbook.as_ref().unwrap().sheets[index].hidden.as_ref()
+                    .and_then(|grid| grid.detached_worksheet.as_ref())
+                    .ok_or(EditError::NoSuchSlide(sheet))?;
+                let original = drawing.canvas.clone();
+                self.slides.push(original);
+                let result = self.apply(*command);
+                let canvas = self.slides.pop().expect("drawing commands do not change the sheet list");
+                let reverse = result?;
+                let entry = &mut std::sync::Arc::make_mut(self.workbook.as_mut().unwrap()).sheets[index];
+                let grid = std::sync::Arc::make_mut(entry.hidden.as_mut().unwrap());
+                std::sync::Arc::make_mut(grid.detached_worksheet.as_mut().unwrap()).canvas = canvas;
+                Ok(Command::EditHiddenWorksheetDrawings { sheet, command: Box::new(reverse) })
+            }
             Command::InsertMedia(media) => {
                 if self.media(media.id).is_some() {
                     return Err(EditError::DuplicateId);

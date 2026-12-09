@@ -651,27 +651,13 @@ fn apply_sheet_edit(presentation: &mut Presentation, edit: &StructureEdit) -> Ve
                 };
                 let Some(i) = presentation.slide_index(id) else { return Vec::new() };
                 let removed = presentation.slides.remove(i);
-                let content = removed.shapes.iter().find_map(|s| match &s.kind {
-                    ShapeKind::Sheet(sheet) => Some(sheet.clone()),
-                    _ => None,
-                });
                 let wb = Arc::make_mut(presentation.workbook.as_mut().unwrap());
                 let entry = &mut wb.sheets[*sheet];
-                entry.slide = None;
-                entry.hidden = content.map(|mut content| {
-                    Arc::make_mut(&mut content).detached_slide = Some(id);
-                    content
-                });
+                entry.detach(removed);
                 entry.state = *state;
             } else {
-                let Some(mut content) = ws.hidden.clone() else { return Vec::new() };
-                Arc::make_mut(&mut content).detached_slide = None;
+                let Some(new) = ws.restored_canvas(*slide, *shape) else { return Vec::new() };
                 let at = workbook.sheets[..*sheet].iter().filter_map(|s| s.slide).filter_map(|id| presentation.slide_index(id)).max().map_or(0, |i| i + 1);
-                let mut new = Slide::new(*slide);
-                new.name = Some(ws.name.clone());
-                let frame = EmuRect::new(0, 0, content.columns.iter().sum(), content.rows.iter().sum());
-                new.size = Some(crate::geometry::EmuSize::new(frame.width.max(1), frame.height.max(1)));
-                new.shapes.push(Shape { id: *shape, frame, rotation: 0, flip_h: false, flip_v: false, kind: ShapeKind::Sheet(content), floating: None });
                 presentation.slides.insert(at.min(presentation.slides.len()), new);
                 let wb = Arc::make_mut(presentation.workbook.as_mut().unwrap());
                 let entry = &mut wb.sheets[*sheet];

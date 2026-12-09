@@ -6157,7 +6157,9 @@ fn set_sheet_visibility(
 
 fn rename_sheet(presentation: &mut Presentation, slide: SlideId, name: String) -> Result<Command, EditError> {
     check_workbook_structure_not_locked(presentation)?;
-    let index = workbook_index(presentation, slide)?;
+    let index = presentation.workbook.as_ref()
+        .and_then(|book| book.sheets.iter().position(|entry| entry.worksheet_id() == Some(slide)))
+        .ok_or(EditError::NoSuchSlide(slide))?;
     if !crate::sheet_ops::valid_sheet_name(presentation, &name, Some(index)) {
         return Err(EditError::IndexOutOfRange);
     }

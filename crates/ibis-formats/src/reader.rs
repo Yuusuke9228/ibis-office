@@ -3211,7 +3211,6 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
         .into_iter()
         .flat_map(|s| children(s, "sheet"))
         .enumerate()
-        .filter(|(_, s)| !matches!(attr(*s, "state"), Some("hidden" | "veryHidden")))
         .filter_map(|(index, s)| {
             let rel = attr_rid(s).and_then(|rid| main_rels.get(rid))?;
             (rel.kind == REL_WORKSHEET && !rel.external)
@@ -3984,33 +3983,7 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
     };
     for (name, state, part) in &all_sheets {
         let slide = part.as_ref().and_then(|p| slide_of_part.get(p)).copied();
-        let hidden = match (slide, part) {
-            (None, Some(part)) => package
-                .read_xml(part)
-                .ok()
-                .and_then(|xml| parse(part, &xml).ok().map(|doc| {
-                    let mut s = xlsx::read_sheet(doc.root_element(), &styles, &strings, &phonetics, digit, &sheet_colors, &dynamic_metadata);
-                    if let Ok(rels) = package.relationships(part) {
-                        s.print.header_footer.pictures = crate::save::xlsx::read_print_pictures(
-                            &package, doc.root_element(), &rels, &mut presentation, &mut media,
-                        );
-                        for rel in rels.values() {
-                            if rel.kind == crate::package::REL_COMMENTS && !rel.external {
-                                if let Ok(cxml) = package.read_xml(&rel.target) {
-                                    if let Ok(cdoc) = roxmltree::Document::parse(&cxml) {
-                                        s.comments = xlsx::read_comments(cdoc.root_element(), &sheet_colors);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    name_external_books(&mut s, &book_names);
-                    s.detached_slide = Some(presentation.new_slide_id());
-                    std::sync::Arc::new(s)
-                })),
-            _ => None,
-        };
-        workbook.sheets.push(ibis_doc_model::WorkbookSheet { name: name.clone(), state: *state, slide, hidden, other: part.is_none() });
+        workbook.sheets.push(ibis_doc_model::WorkbookSheet { name: name.clone(), state: *state, slide, hidden: None, other: part.is_none() });
     }
     // Sheets selected together (a group, 作業グループ): `tabSelected` on more than one sheet's view (GitHub issue #238). One selected sheet is the
     // ordinary case (the present sheet), and is not a group.
@@ -4118,6 +4091,27 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
     }
     ibis_doc_model::chart_refresh::fill_charts_without_data(&mut presentation);
     build_pivots_on_load(&mut presentation, date1904, styles_doc.as_ref().map(|d| d.root_element()), &sheet_colors);
+    // Read and hydrate drawings with the same pipeline as visible worksheets,
+    // then move the hidden canvases out of the editor's slide list.
+    if let Some(workbook) = &mut presentation.workbook {
+        let workbook = std::sync::Arc::make_mut(workbook);
+        let hidden: HashMap<_, _> = workbook.sheets.iter().enumerate()
+            .filter(|(_, entry)| entry.state != ibis_doc_model::SheetState::Visible)
+            .filter_map(|(index, entry)| Some((entry.slide?, index)))
+            .collect();
+        let mut visible = Vec::with_capacity(presentation.slides.len() - hidden.len());
+        for canvas in std::mem::take(&mut presentation.slides) {
+            if let Some(&index) = hidden.get(&canvas.id) {
+                workbook.sheets[index].detach(canvas);
+            } else {
+                visible.push(canvas);
+            }
+        }
+        presentation.slides = visible;
+        if let Some(size) = presentation.slides.first().and_then(|sheet| sheet.size) {
+            presentation.slide_size = size;
+        }
+    }
     presentation.typeface_traits = xlsx::read_typeface_traits(styles_doc.as_ref().map(|d| d.root_element()), &sheet_colors);
 
     let map = crate::save::xlsx::SourceMap {

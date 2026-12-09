@@ -13,7 +13,7 @@ pub use ibis_calc::{CellError, CellValue};
 use crate::drawing::{Color, Fill, GradientPath, GradientStop, Rgb};
 use crate::flow::VerticalPosition;
 use crate::geometry::Emu;
-use crate::model::SlideId;
+use crate::model::{Shape, ShapeId, ShapeKind, Slide, SlideId};
 
 /// Horizontal alignment of a cell's text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -688,6 +688,47 @@ pub struct WorkbookSheet {
 }
 
 impl WorkbookSheet {
+    /// Detach a worksheet canvas while keeping its cells and drawing metadata.
+    pub fn detach(&mut self, mut canvas: Slide) {
+        let grid_position = canvas.shapes.iter().position(|shape| matches!(shape.kind, ShapeKind::Sheet(_)));
+        self.slide = None;
+        self.hidden = grid_position.map(|grid_position| {
+            let grid = canvas.shapes.remove(grid_position);
+            let ShapeKind::Sheet(mut sheet) = grid.kind else { unreachable!() };
+            let payload = Arc::make_mut(&mut sheet);
+            payload.detached_slide = Some(canvas.id);
+            payload.detached_worksheet = Some(Arc::new(DetachedWorksheet {
+                canvas,
+                grid_shape: grid.id,
+                grid_position,
+            }));
+            sheet
+        });
+    }
+
+    /// Assemble the canvas for a hidden worksheet, using its current grid.
+    pub fn restored_canvas(&self, id: SlideId, fallback_grid: ShapeId) -> Option<Slide> {
+        use crate::geometry::{EmuRect, EmuSize};
+
+        let mut content = self.hidden.clone()?;
+        let data = Arc::make_mut(&mut content);
+        data.detached_slide = None;
+        let (mut canvas, grid_id, position) = data.detached_worksheet.take()
+            .map_or_else(|| (Slide::new(id), fallback_grid, 0), |detached| {
+                (detached.canvas.clone(), detached.grid_shape, detached.grid_position)
+            });
+        canvas.id = id;
+        canvas.name = Some(self.name.clone());
+        let frame = EmuRect::new(0, 0, content.columns.iter().sum(), content.rows.iter().sum());
+        let size = canvas.size.unwrap_or(EmuSize::new(1, 1));
+        canvas.size = Some(EmuSize::new(size.width.max(frame.width), size.height.max(frame.height)));
+        canvas.shapes.insert(position, Shape {
+            id: grid_id, frame, rotation: 0, flip_h: false, flip_v: false,
+            kind: ShapeKind::Sheet(content), floating: None,
+        });
+        Some(canvas)
+    }
+
     /// Worksheet identity in either the visible slide list or the hidden-sheet store.
     pub fn worksheet_id(&self) -> Option<SlideId> {
         self.slide.or_else(|| self.hidden.as_ref()?.detached_slide)
@@ -1006,9 +1047,19 @@ pub struct SheetViewPosition {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetachedWorksheet {
+    // The canvas keeps the drawing IDs, order, and metadata. The grid is
+    // stored separately so edits to hidden cells still have one source of truth.
+    pub canvas: Slide,
+    grid_shape: ShapeId,
+    grid_position: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sheet {
     /// Document-local identity retained while this worksheet has no visible slide.
     pub detached_slide: Option<SlideId>,
+    pub detached_worksheet: Option<Arc<DetachedWorksheet>>,
     /// Column widths, in EMU (0 for a hidden column).
     pub columns: Vec<Emu>,
     /// Row heights, in EMU (0 for a hidden row).
@@ -1189,6 +1240,7 @@ impl Default for Sheet {
     fn default() -> Self {
         Self {
             detached_slide: None,
+            detached_worksheet: None,
             columns: Vec::new(),
             rows: Vec::new(),
             cells: Cells::default(),
