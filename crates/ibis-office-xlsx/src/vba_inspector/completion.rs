@@ -1568,6 +1568,7 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Top", "Single"),
             property("Width", "Single"),
             property("Height", "Single"),
+            property("LockAspectRatio", "MsoTriState"),
             property("Rotation", "Single"),
             property("Visible", "MsoTriState"),
             property("Placement", "XlPlacement"),

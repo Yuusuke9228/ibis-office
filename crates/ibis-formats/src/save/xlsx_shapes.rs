@@ -409,6 +409,7 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
     } else {
         body
     };
+    let frame = if super::has_regular_anchor(shape) { super::worksheet_anchor_frame(shape) } else { frame };
     let ((c0, co0), (r0, ro0)) = (cell(&xs, frame.x), cell(&ys, frame.y));
     let ((c1, co1), (r1, ro1)) = (cell(&xs, frame.x + frame.width), cell(&ys, frame.y + frame.height));
     let corner = |name: &str, c: usize, co: i64, r: usize, ro: i64| format!("<{xdr}{name}><{xdr}col>{c}</{xdr}col><{xdr}colOff>{co}</{xdr}colOff><{xdr}row>{r}</{xdr}row><{xdr}rowOff>{ro}</{xdr}rowOff></{xdr}{name}>");
@@ -420,7 +421,7 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
             format!("<{xdr}twoCellAnchor editAs=\"oneCell\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
         }
         ObjectPlacement::Free => {
-            format!("<{xdr}twoCellAnchor editAs=\"absolute\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
+            format!("<{xdr}absoluteAnchor><{xdr}pos x=\"{}\" y=\"{}\"/><{xdr}ext cx=\"{}\" cy=\"{}\"/>{body}<{xdr}clientData/></{xdr}absoluteAnchor>", frame.x, frame.y, frame.width, frame.height)
         }
         ObjectPlacement::MoveAndSize => {
             format!("<{xdr}twoCellAnchor editAs=\"twoCell\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
@@ -439,6 +440,9 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
             if !alt.description.is_empty() {
                 doc.set_attr(properties, "descr", &alt.description);
             }
+        }
+        if slide.aspect_locked.contains(&shape.id) {
+            super::super::pptx::write_aspect_lock(doc, properties, true);
         }
         if matches!(shape.kind, ShapeKind::Chart(_)) && slide.hidden_shapes.contains(&shape.id) {
             doc.set_attr(properties, "hidden", "1");

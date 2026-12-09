@@ -870,6 +870,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - Indexed assignment also works through explicit `Range.Item` and `Range.Cells`. The database worksheet function regression now exercises both through the VBA host.
 - The VBA runtime suite passed 365 tests, with zero failures or ignored tests, and strict Clippy passed. See `target/vba-gates-14/LatestVbaRuntime.log`, `target/vba-gates-14/LatestVbaClippy.log`, and `target/vba-gates-14/RangeIndexedWriteMembers.log`.
 
+### Hidden drawing position and aspect lock
+
+- VBA supports `Shape.LockAspectRatio`, including when the worksheet is hidden. Resizing a locked shape scales both axes. Workbook saves retain the DrawingML lock and edits to existing drawing anchors. Free-floating shapes write absolute anchors, so different row metrics on reopen do not change their position or size. Shapes configured to resize with cells retain their cell anchors.
+- The XLSM regression verifies hidden save/reopen, aspect locking and unlocking, 90-degree rotation, resizing an existing shape after reopen, and byte-identical VBA project data. The Windows comparison fixture `crates/ibis-vba/tests/fixtures/hidden_worksheet_drawings.bas` runs the same hidden drawing operations in an empty workbook. Run `SetUpHiddenWorksheetDrawings`, then save, close, reopen and run `InspectHiddenWorksheetDrawings`.
+- The full XLSX suite passed 902 tests with all 48 opt-in fixtures enabled. See `target/vba-gates-14/HiddenShapesGeometrySuite.log`. Native Excel comparison remains pending. See [Excel Shape.LockAspectRatio](https://learn.microsoft.com/en-us/office/vba/api/excel.shape.lockaspectratio).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

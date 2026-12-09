@@ -2699,6 +2699,25 @@ fn write_hyperlinks(package: &mut Package, part: &str, links: &[ibis_doc_model::
 const CHART_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
 const DRAWING_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
+// A near-quarter-turn shape has a swapped worksheet anchor around the same center.
+fn worksheet_anchor_frame(shape: &ibis_doc_model::Shape) -> ibis_doc_model::EmuRect {
+    let frame = shape.frame;
+    let rotation = shape.rotation.rem_euclid(21_600_000);
+    if (2_700_000..8_100_000).contains(&rotation) || (13_500_000..18_900_000).contains(&rotation) {
+        return ibis_doc_model::EmuRect::new(
+            frame.x + frame.width / 2 - frame.height / 2,
+            frame.y + frame.height / 2 - frame.width / 2,
+            frame.height,
+            frame.width,
+        );
+    }
+    frame
+}
+
+fn has_regular_anchor(shape: &ibis_doc_model::Shape) -> bool {
+    matches!(shape.kind, ShapeKind::Auto(_) | ShapeKind::Picture(_) | ShapeKind::TextBox(_) | ShapeKind::Line(_))
+}
+
 /// Write alternative text, names and visibility from `cNvPr`
 /// of shapes / pictures / charts on the sheet if changed.
 fn write_sheet_shape_labels(
@@ -2734,17 +2753,23 @@ fn write_sheet_shape_labels(
         }
     });
 
+    let has_frame_change = new_slide.shapes.iter().any(|shape| {
+        has_regular_anchor(shape)
+            && old_slide.shape(shape.id).is_some_and(|old| worksheet_anchor_frame(old) != worksheet_anchor_frame(shape))
+    });
     if old_slide.shape_alt_texts == new_slide.shape_alt_texts
         && old_slide.shape_names == new_slide.shape_names
         && old_slide.hidden_shapes == new_slide.hidden_shapes
         && old_slide.shape_placements == new_slide.shape_placements
         && old_slide.shape_prints == new_slide.shape_prints
+        && old_slide.aspect_locked == new_slide.aspect_locked
         && !has_shape_geometry_change
         && !has_formula_change
         && !has_warp_change
         && !has_picture_effects_change
         && !has_visual_change
         && !has_rotation_change
+        && !has_frame_change
     {
         return Ok(());
     }
@@ -2756,6 +2781,8 @@ fn write_sheet_shape_labels(
         alt: Option<Option<ibis_doc_model::AltText>>,
         placement: Option<(ibis_doc_model::ObjectPlacement, ibis_doc_model::EmuRect)>,
         print: Option<bool>,
+        aspect_locked: Option<bool>,
+        changed_frames: Option<(ibis_doc_model::EmuRect, ibis_doc_model::EmuRect)>,
         geometry_preset: Option<String>,
         formula: Option<Option<String>>,
         warp: Option<Option<String>>,
@@ -2778,13 +2805,23 @@ fn write_sheet_shape_labels(
         let hidden = new_slide.hidden_shapes.contains(&shape.id);
         let hidden_change = (hidden != old_slide.hidden_shapes.contains(&shape.id)).then_some(hidden);
 
+        let aspect_locked = new_slide.aspect_locked.contains(&shape.id);
+        let aspect_change = (aspect_locked != old_slide.aspect_locked.contains(&shape.id))
+            .then_some(aspect_locked);
+
         let alt = new_slide.shape_alt_texts.get(&shape.id);
         let old_alt = old_slide.shape_alt_texts.get(&shape.id);
         let alt_change = (alt != old_alt).then(|| alt.cloned());
 
         let placement = new_slide.shape_placements.get(&shape.id).copied().unwrap_or_default();
         let old_placement = old_slide.shape_placements.get(&shape.id).copied().unwrap_or_default();
-        let placement_change = (placement != old_placement).then_some((placement, shape.frame));
+        let anchor_frame = if has_regular_anchor(shape) { worksheet_anchor_frame(shape) } else { shape.frame };
+        let placement_change = (placement != old_placement).then_some((placement, anchor_frame));
+        let frame_change = has_regular_anchor(shape)
+            .then(|| old_slide.shape(shape.id))
+            .flatten()
+            .filter(|old| worksheet_anchor_frame(old) != anchor_frame)
+            .map(|_| anchor_frame);
 
         let print = new_slide.shape_prints.get(&shape.id).copied().unwrap_or(true);
         let old_print = old_slide.shape_prints.get(&shape.id).copied().unwrap_or(true);
@@ -2836,6 +2873,8 @@ fn write_sheet_shape_labels(
             && alt_change.is_none()
             && placement_change.is_none()
             && print_change.is_none()
+            && aspect_change.is_none()
+            && frame_change.is_none()
             && geometry_preset_change.is_none()
             && formula_change.is_none()
             && warp_change.is_none()
@@ -2862,6 +2901,8 @@ fn write_sheet_shape_labels(
                 alt: alt_change,
                 placement: placement_change,
                 print: print_change,
+                aspect_locked: aspect_change,
+                changed_frames: frame_change.map(|anchor| (anchor, shape.frame)),
                 geometry_preset: geometry_preset_change,
                 formula: formula_change,
                 warp: warp_change,
@@ -2869,6 +2910,8 @@ fn write_sheet_shape_labels(
                 visual: visual_change,
                 rotation: rotation_change,
             });
+        } else if frame_change.is_some() {
+            return Err(unsupported("この図形の位置"));
         }
     }
 
@@ -2894,6 +2937,9 @@ fn write_sheet_shape_labels(
                     doc.remove_attr(node, "hidden");
                 }
             }
+            if let Some(locked) = item.aspect_locked {
+                super::pptx::write_aspect_lock(doc, node, locked);
+            }
             if let Some(alt_val) = item.alt {
                 match alt_val {
                     Some(a) => {
@@ -2914,7 +2960,7 @@ fn write_sheet_shape_labels(
                     }
                 }
             }
-            if item.placement.is_some() || item.print.is_some() {
+            if item.placement.is_some() || item.print.is_some() || item.changed_frames.is_some() {
                 let mut curr = doc.parent(node);
                 let mut anchor = None;
                 while let Some(p) = curr {
@@ -2928,6 +2974,16 @@ fn write_sheet_shape_labels(
                     if let Some((placement, frame)) = item.placement {
                         let sheet = sheet_of(new_slide).ok_or_else(|| unsupported("この図形の配置"))?;
                         write_shape_placement(doc, a, sheet, frame, placement);
+                    }
+                    if let Some((anchor_frame, frame)) = item.changed_frames {
+                        let sheet = sheet_of(new_slide).ok_or_else(|| unsupported("この図形の位置"))?;
+                        update_drawing_anchor(doc, a, sheet, anchor_frame);
+                        if let Some(shape) = doc.parent(node).and_then(|props| doc.parent(props))
+                            && let Some(extent) = doc.path(shape, &["spPr", "xfrm", "ext"])
+                        {
+                            doc.set_attr(extent, "cx", &frame.width.to_string());
+                            doc.set_attr(extent, "cy", &frame.height.to_string());
+                        }
                     }
                     if let Some(print) = item.print {
                         let client_data = if let Some(cd) = doc.children(a).into_iter().copied().find(|&c| doc.local_name(c) == "clientData") {
@@ -3396,17 +3452,17 @@ fn write_charts(package: &mut Package, sources: &[ChartSource], sheet: &Sheet, o
             expected_a.shadow = ab.shadow;
             expected_a.reflection = ab.reflection;
             expected_a.soft_edge = ab.soft_edge;
-            if &expected_a == ab && (a.flip_h, a.flip_v, &a.floating, a.frame) == (b.flip_h, b.flip_v, &b.floating, b.frame) {
+            if &expected_a == ab && (a.flip_h, a.flip_v, &a.floating) == (b.flip_h, b.flip_v, &b.floating) {
                 continue;
             }
         }
         if let (ShapeKind::TextBox(_), ShapeKind::TextBox(_)) = (&a.kind, &b.kind) {
-            if (a.flip_h, a.flip_v, &a.floating, a.frame) == (b.flip_h, b.flip_v, &b.floating, b.frame) {
+            if (a.flip_h, a.flip_v, &a.floating) == (b.flip_h, b.flip_v, &b.floating) {
                 continue;
             }
         }
         if let (ShapeKind::TextBox(_), ShapeKind::Auto(_)) = (&a.kind, &b.kind) {
-            if (a.flip_h, a.flip_v, &a.floating, a.frame) == (b.flip_h, b.flip_v, &b.floating, b.frame) {
+            if (a.flip_h, a.flip_v, &a.floating) == (b.flip_h, b.flip_v, &b.floating) {
                 continue;
             }
         }
@@ -3419,13 +3475,13 @@ fn write_charts(package: &mut Package, sources: &[ChartSource], sheet: &Sheet, o
             expected_a.shadow = pb.shadow.clone();
             expected_a.reflection = pb.reflection.clone();
             expected_a.soft_edge = pb.soft_edge;
-            if &expected_a == pb && (a.flip_h, a.flip_v, &a.floating, a.frame) == (b.flip_h, b.flip_v, &b.floating, b.frame) {
+            if &expected_a == pb && (a.flip_h, a.flip_v, &a.floating) == (b.flip_h, b.flip_v, &b.floating) {
                 continue;
             }
         }
         // A line's colour, width and dash: written apart in `write_sheet_shape_labels`.
         if let (ShapeKind::Line(_), ShapeKind::Line(_)) = (&a.kind, &b.kind) {
-            if (a.flip_h, a.flip_v, &a.floating, a.frame) == (b.flip_h, b.flip_v, &b.floating, b.frame) {
+            if (a.flip_h, a.flip_v, &a.floating) == (b.flip_h, b.flip_v, &b.floating) {
                 continue;
             }
         }
@@ -3651,6 +3707,22 @@ fn write_shape_placement(
 ) {
     use ibis_doc_model::ObjectPlacement;
 
+    if placement == ObjectPlacement::Free {
+        let prefix = prefix_of(doc, anchor);
+        if doc.local_name(anchor) != "absoluteAnchor" {
+            doc.rename(anchor, &format!("{prefix}absoluteAnchor"));
+            doc.remove_attr(anchor, "editAs");
+            for coordinate in ["from", "to", "ext"] {
+                if let Some(node) = doc.child(anchor, coordinate) {
+                    doc.detach(node);
+                }
+            }
+            doc.insert_element(anchor, 0, &format!("{prefix}pos"));
+            doc.insert_element(anchor, 1, &format!("{prefix}ext"));
+        }
+        update_drawing_anchor(doc, anchor, sheet, frame);
+        return;
+    }
     if doc.local_name(anchor) != "twoCellAnchor" {
         let prefix = prefix_of(doc, anchor);
         doc.rename(anchor, &format!("{prefix}twoCellAnchor"));
@@ -4142,11 +4214,6 @@ fn write_control_removals(
 /// The graphic frame's anchor in the drawing, to cover `frame`: its
 /// corners' cells and offsets (`xdr:from`, `xdr:to`), or its extent.
 fn write_anchor(package: &mut Package, source: &ChartSource, sheet: &Sheet, frame: ibis_doc_model::EmuRect) -> Result<(), Error> {
-    let (xs, ys) = (sheet.column_offsets(), sheet.row_offsets());
-    let cell = |offsets: &[i64], v: i64| -> (usize, i64) {
-        let i = offsets.partition_point(|&o| o <= v).saturating_sub(1).min(offsets.len().saturating_sub(2));
-        (i, v - offsets.get(i).copied().unwrap_or(0))
-    };
     let doc = package.xml_mut(&source.drawing)?;
     let root = doc.root_element().ok_or_else(|| Error::new("描画の XML が空です"))?;
     let frame_node = doc.descendants(root).into_iter().find(|&n| {
@@ -4154,6 +4221,28 @@ fn write_anchor(package: &mut Package, source: &ChartSource, sheet: &Sheet, fram
     });
     let anchor = frame_node.and_then(|n| doc.parent(n)).filter(|&a| matches!(doc.local_name(a), "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor"));
     let Some(anchor) = anchor else { return Err(unsupported("このグラフの位置")) };
+    update_drawing_anchor(doc, anchor, sheet, frame);
+    // The frame's own size (`xfrm`), which Excel keeps as the anchor's.
+    if let Some(x) = frame_node.and_then(|n| doc.child(n, "xfrm"))
+        && let Some(e) = doc.child(x, "ext")
+    {
+        doc.set_attr(e, "cx", &frame.width.to_string());
+        doc.set_attr(e, "cy", &frame.height.to_string());
+    }
+    Ok(())
+}
+
+fn update_drawing_anchor(
+    doc: &mut XmlDocument,
+    anchor: NodeId,
+    sheet: &Sheet,
+    frame: ibis_doc_model::EmuRect,
+) {
+    let (xs, ys) = (sheet.column_offsets(), sheet.row_offsets());
+    let cell = |offsets: &[i64], v: i64| -> (usize, i64) {
+        let i = offsets.partition_point(|&o| o <= v).saturating_sub(1).min(offsets.len().saturating_sub(2));
+        (i, v - offsets.get(i).copied().unwrap_or(0))
+    };
     let set = |doc: &mut XmlDocument, corner: NodeId, name: &str, value: i64| {
         if let Some(e) = doc.child(corner, name) {
             doc.set_text(e, &value.to_string());
@@ -4188,14 +4277,6 @@ fn write_anchor(package: &mut Package, source: &ChartSource, sheet: &Sheet, fram
             }
         }
     }
-    // The frame's own size (`xfrm`), which Excel keeps as the anchor's.
-    if let Some(x) = frame_node.and_then(|n| doc.child(n, "xfrm"))
-        && let Some(e) = doc.child(x, "ext")
-    {
-        doc.set_attr(e, "cx", &frame.width.to_string());
-        doc.set_attr(e, "cy", &frame.height.to_string());
-    }
-    Ok(())
 }
 
 fn write_chart_title_text(doc: &mut XmlDocument, title: NodeId, text: &str, a: &str, c: &str) {

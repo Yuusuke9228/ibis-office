@@ -777,7 +777,7 @@ pub(crate) fn write_changes<'a>(package: &mut Package, map: &SourceMap, baseline
 
 /// `noChangeAspect` of the locks next to `c_nv_pr` (`cNvPr` of a shape):
 /// set, or taken away (an empty locks element goes too).
-fn write_aspect_lock(doc: &mut XmlDocument, c_nv_pr: NodeId, locked: bool) {
+pub(super) fn write_aspect_lock(doc: &mut XmlDocument, c_nv_pr: NodeId, locked: bool) {
     let Some(parent) = doc.parent(c_nv_pr) else { return };
     let Some(props) = doc.elements(parent).find(|&n| doc.local_name(n).starts_with("cNv") && doc.local_name(n) != "cNvPr") else { return };
     let existing = doc.elements(props).find(|&n| doc.local_name(n).ends_with("Locks"));
@@ -794,6 +794,7 @@ fn write_aspect_lock(doc: &mut XmlDocument, c_nv_pr: NodeId, locked: bool) {
                 "cNvPicPr" => "picLocks",
                 "cNvGraphicFramePr" => "graphicFrameLocks",
                 "cNvCxnSpPr" => "cxnSpLocks",
+                "cNvGrpSpPr" => "grpSpLocks",
                 _ => "spLocks",
             };
             let prefix = doc.lookup_prefix(props, "http://schemas.openxmlformats.org/drawingml/2006/main").map(|p| format!("{p}:")).unwrap_or_default();

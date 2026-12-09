@@ -601,6 +601,9 @@ impl WorksheetHost<'_> {
                             .map(|alt| alt.title.clone())
                             .unwrap_or_default(),
                     ),
+                    ("lockaspectratio", []) => {
+                        Value::Long(-i32::from(slide.aspect_locked.contains(&id)))
+                    }
                     ("type", []) => Value::Long(shape_code(shape).ok_or_else(missing_shape)?),
                     ("autoshapetype", []) if let ShapeKind::Auto(auto) = &shape.kind => {
                         Value::Long(
@@ -1293,8 +1296,25 @@ impl WorksheetHost<'_> {
                     alt_text,
                 }
             }
+            "lockaspectratio" => Command::SetAspectLocked {
+                slide: sheet,
+                shape: id,
+                locked: address_flag(Some(&value), false)?,
+            },
             "left" | "top" | "width" | "height" => {
-                let frame = drawing_frame(name, shape.frame, worksheet_origin(slide), value)?;
+                let origin = worksheet_origin(slide);
+                let old = shape.frame;
+                let mut frame = drawing_frame(name, old, origin, value)?;
+                if slide.aspect_locked.contains(&id) && old.width > 0 && old.height > 0 {
+                    let paired = match name {
+                        "width" => Some(("height", frame.width as f64 * old.height as f64 / old.width as f64)),
+                        "height" => Some(("width", frame.height as f64 * old.width as f64 / old.height as f64)),
+                        _ => None,
+                    };
+                    if let Some((name, emu)) = paired {
+                        frame = drawing_frame(name, frame, origin, Value::Double(emu / EMU_PER_POINT as f64))?;
+                    }
+                }
                 Command::SetFrame {
                     slide: sheet,
                     frames: vec![(id, frame)],
@@ -1414,6 +1434,36 @@ End Sub
     }
 
     #[test]
+    fn vba_hidden_drawing_comparison_probe_runs_in_the_host() {
+        let source = include_str!(
+            "../../../ibis-vba/tests/fixtures/hidden_worksheet_drawings.bas"
+        );
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let run = crate::vba_host::run_workbook_macro(
+            &mut document,
+            sheet,
+            source,
+            "SetUpHiddenWorksheetDrawings",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            run.immediate_output,
+            [
+                "After hide\t2\t1",
+                "Update hidden shape\t0",
+                "Add hidden shape\t0",
+                "Visibility and shape count\t2\t2",
+                "OriginalBox\t35\t19\t76\t88\t20",
+                "AlternativeText\tDrawing before hide\tAspect lock\t-1",
+                "AddedWhileHidden\t4\t5\t6\t7\t0",
+                "AlternativeText\t\tAspect lock\t0",
+            ],
+        );
+    }
+
+    #[test]
     fn vba_very_hidden_sheet_preserves_drawings_and_project_across_xlsm_saves() {
         let source = r#"
 Sub HideDrawings()
@@ -1426,7 +1476,14 @@ Sub HideDrawings()
     badge.Rotation = 30
     sheet.Visible = xlSheetVeryHidden
     badge.Left = 16
-    sheet.Shapes.AddShape(msoShapeRectangle, 60, 20, 30, 40).Name = "Second"
+    badge.Placement = xlFreeFloating
+    badge.LockAspectRatio = msoTrue
+    badge.Width = 60
+    Dim second As Shape
+    Set second = sheet.Shapes.AddShape(msoShapeRectangle, 60, 20, 30, 40)
+    second.Name = "Second"
+    second.Placement = xlFreeFloating
+    second.Rotation = 90
     sheet.Range("B2").Value2 = 51
     Debug.Print ActiveSheet.Name, sheet.Shapes("Badge") Is badge
 End Sub
@@ -1438,6 +1495,13 @@ Sub RestoreDrawings()
     sheet.Visible = True
     Debug.Print sheet.Shapes("Badge") Is badge, badge.Left, badge.Rotation
     Debug.Print badge.AlternativeText, sheet.Range("B2").Value2
+    Debug.Print badge.LockAspectRatio, badge.Width, badge.Height
+    badge.LockAspectRatio = msoFalse
+    badge.Height = 40
+    Debug.Print badge.LockAspectRatio, badge.Width, badge.Height
+    Dim second As Shape
+    Set second = sheet.Shapes("Second")
+    Debug.Print second.Left, second.Top, second.Width, second.Height, second.Rotation
 End Sub
 "#;
         let blank = ibis_formats::open(
@@ -1459,7 +1523,10 @@ End Sub
         let hidden = document.presentation().workbook.as_ref().unwrap().sheets[1]
             .worksheet_id().unwrap();
         let restored = crate::vba_host::run_workbook_macro(&mut document, anchor, source, "RestoreDrawings", &[]).unwrap();
-        let expected = ["2\t2", "True\t16\t30", "drawing on a hidden sheet\t51"];
+        let expected = [
+            "2\t2", "True\t16\t30", "drawing on a hidden sheet\t51",
+            "-1\t60\t80", "0\t60\t40", "60\t20\t30\t40\t90",
+        ];
         assert_eq!(restored.immediate_output, expected);
         assert!(document.presentation().slide(hidden).is_some());
         assert!(document.undo());
@@ -1487,6 +1554,8 @@ End Sub
         let canvas = &visible.presentation.slides[1];
         let badge = drawing_shapes(canvas).next().unwrap();
         assert_eq!(canvas.shape_alt_texts[&badge.id].description, "drawing on a hidden sheet");
+        assert!(!canvas.aspect_locked.contains(&badge.id));
+        assert_eq!((badge.frame.width, badge.frame.height), (60 * EMU_PER_POINT, 40 * EMU_PER_POINT));
     }
 
     #[test]
