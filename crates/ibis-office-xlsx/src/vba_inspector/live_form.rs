@@ -273,6 +273,39 @@ fn forms_character(key: &Keystroke) -> Option<i16> {
     byte.is_ascii().then_some(i16::from(*byte))
 }
 
+fn tab_accelerator_target(form: &RuntimeForm, key: &Keystroke) -> Option<(usize, usize)> {
+    if !key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
+        return None;
+    }
+    let mut characters = key.key.chars();
+    let letter = characters.next()?;
+    if characters.next().is_some() {
+        return None;
+    }
+    form
+        .controls
+        .iter()
+        .enumerate()
+        .find_map(|(index, control)| {
+            let tabs = control.tabs.as_ref()?;
+            if tabs.style == 2 || !form.control_enabled(index) {
+                return None;
+            }
+            tabs.items
+                .iter()
+                .position(|tab| {
+                    tab.visible
+                        && tab.enabled
+                        && form_tab_accelerator(&tab.accelerator)
+                            .and_then(|value| value.chars().next())
+                            .is_some_and(|character| {
+                                character.to_lowercase().eq(letter.to_lowercase())
+                            })
+                })
+                .map(|row| (index, row))
+        })
+}
+
 fn tab_accelerator_range(caption: &str, accelerator: &str) -> Option<std::ops::Range<usize>> {
     let accelerator = form_tab_accelerator(accelerator)?.chars().next()?;
     caption.char_indices().find_map(|(offset, character)| {
@@ -504,39 +537,6 @@ impl LiveForm {
         &mut self, hovered: Option<PointerTarget>, phase: PointerPhase,
     ) -> Option<(PointerTarget, &'static str, i16)> {
         route_pointer(&mut self.pointer_capture, hovered, phase)
-    }
-
-    fn tab_accelerator_target(&self, key: &Keystroke) -> Option<(usize, usize)> {
-        if !key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
-            return None;
-        }
-        let mut characters = key.key.chars();
-        let letter = characters.next()?;
-        if characters.next().is_some() {
-            return None;
-        }
-        self.model
-            .controls
-            .iter()
-            .enumerate()
-            .find_map(|(index, control)| {
-                let tabs = control.tabs.as_ref()?;
-                if tabs.style == 2 || !self.model.control_enabled(index) {
-                    return None;
-                }
-                tabs.items
-                    .iter()
-                    .position(|tab| {
-                        tab.visible
-                            && tab.enabled
-                            && form_tab_accelerator(&tab.accelerator)
-                                .and_then(|value| value.chars().next())
-                                .is_some_and(|character| {
-                                    character.to_lowercase().eq(letter.to_lowercase())
-                                })
-                    })
-                    .map(|row| (index, row))
-            })
     }
 
     fn pointer_procedure(&self, target: PointerTarget, suffix: &str) -> Option<String> {
@@ -1757,7 +1757,7 @@ impl SlideEditor {
             return false;
         }
         if key.modifiers.alt {
-            let Some((index, row)) = form.tab_accelerator_target(key) else {
+            let Some((index, row)) = tab_accelerator_target(&form.model, key) else {
                 return false;
             };
             self.inspected_vba_form_action(
@@ -2116,9 +2116,9 @@ impl SlideEditor {
     ) -> bool {
         use gpui_kit::EntityInputHandler as _;
 
-        if key.modifiers.control || key.modifiers.platform || key.modifiers.alt
-            || !matches!(key.key.as_str(), "tab" | "enter" | "escape")
-            || (key.modifiers.shift && key.key != "tab")
+        if key.modifiers.control || key.modifiers.platform
+            || (!key.modifiers.alt && !matches!(key.key.as_str(), "tab" | "enter" | "escape"))
+            || (key.modifiers.shift && !key.modifiers.alt && key.key != "tab")
         {
             return false;
         }
@@ -2145,6 +2145,18 @@ impl SlideEditor {
             } {
                 return false;
             }
+        }
+        if key.modifiers.alt {
+            let Some((index, row)) = tab_accelerator_target(&form.model, key) else {
+                return false;
+            };
+            if let Some(handle) = form.control_focus_at(index, cx) {
+                handle.focus(window, cx);
+            }
+            self.inspected_vba_form_action(
+                index, ControlAction::SelectTab { row, focus: true }, window, cx,
+            );
+            return true;
         }
         if let Some(index) = form_command_button(&form.model, key.key.as_str(), focused) {
             self.inspected_vba_form_action(index, ControlAction::Click, window, cx);
@@ -5403,12 +5415,12 @@ End Sub
                 ..Default::default()
             },
         };
-        assert_eq!(form.tab_accelerator_target(&shortcut("x")), None);
-        assert_eq!(form.tab_accelerator_target(&shortcut("enter")), None);
+        assert_eq!(super::tab_accelerator_target(&form.model, &shortcut("x")), None);
+        assert_eq!(super::tab_accelerator_target(&form.model, &shortcut("enter")), None);
         let mut blocked = shortcut("s");
         blocked.modifiers.control = true;
-        assert_eq!(form.tab_accelerator_target(&blocked), None);
-        let (strip, row) = form.tab_accelerator_target(&shortcut("s")).unwrap();
+        assert_eq!(super::tab_accelerator_target(&form.model, &blocked), None);
+        let (strip, row) = super::tab_accelerator_target(&form.model, &shortcut("s")).unwrap();
         assert_eq!((strip, row), (0, 1));
         form.control_action(
             &mut document,
@@ -5429,7 +5441,7 @@ End Sub
         form.event(&mut document, "SelectFirst", &mut None).unwrap();
         form.event(&mut document, "InspectTabs", &mut None).unwrap();
         form.event(&mut document, "LayoutTabs", &mut None).unwrap();
-        assert_eq!(form.tab_accelerator_target(&shortcut("s")), None);
+        assert_eq!(super::tab_accelerator_target(&form.model, &shortcut("s")), None);
         let tabs = form.model.controls[0].tabs.as_ref().unwrap();
         assert_eq!((tabs.orientation, tabs.style, tabs.multi_row), (3, 2, true));
         assert_eq!((tabs.fixed_width, tabs.fixed_height), (22.5, 0.));

@@ -977,6 +977,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - `ChartObject.ShapeRange` and `ChartObjects.ShapeRange` return the same drawing objects as the worksheet Shapes collection. They include only the selected chart or charts. The regression verifies membership and identity, hides both chart frames without hiding a rectangle on their VeryHidden worksheet, and checks visibility after saving and reopening. Typed editor completion shows both properties. See [ChartObject.ShapeRange](https://learn.microsoft.com/en-us/office/vba/api/excel.chartobject.shaperange) and [ChartObjects.ShapeRange](https://learn.microsoft.com/en-us/office/vba/api/excel.chartobjects.shaperange).
 - The full XLSX library suite with all 48 opt-in fixtures passed 924 tests, with 0 failures and 0 ignored (`target/vba-gates-14/LatestChartRangeFull.log`).
 
+### TabStrip accelerators in program forms
+
+- Modal and modeless program forms now share TabStrip Alt-key lookup with the inspector preview. The handler focuses the TabStrip and sends the same selection action as a click. Hidden and disabled tabs, hidden strips, modifier chords and input method composition do not activate a tab. Existing tests verify shortcut lookup, Change/Click dispatch and disabled tabs. Native keyboard testing remains open. See [MSForms Accelerator](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/accelerator-property).
+- `tab_accelerator_underlines_one_visible_character_without_changing_caption` and `tabstrip_dispatches_new_tab_events_and_checks_index_and_flags` passed in Rust. Logs: `target/vba-gates-14/ProgramTabAccelerators.log` and `ProgramTabActions.log`. The independent VBA suite passed 335 unit tests and 30 integration tests, and strict VBA Clippy passed.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.
