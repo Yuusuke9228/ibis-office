@@ -196,11 +196,17 @@ fn copy_sheet_chart(
     from: &str,
     baseline: &ibis_doc_model::Chart,
     chart: &ibis_doc_model::Chart,
-) -> Result<String, Error> {
-    use crate::save::{pptx, pptx_chart_data};
+) -> Result<(String, bool), Error> {
+    use crate::save::{pptx, pptx_chart_data, pptx_chart_ex, pptx_new_chart};
 
     let part = pptx::next_part_name(package, from);
     pptx::copy_part_tree(package, Some(original), from, &part)?;
+    let target = pptx::relative(drawing, &part);
+    if pptx_chart_ex::is_chart_ex(original, from) {
+        super::write_chart_ex(package, &part, baseline, chart)?;
+        let rel = package.add_relationship(drawing, pptx_new_chart::REL_CHART_EX, &target, false)?;
+        return Ok((rel, true));
+    }
 
     let mut before = baseline.clone();
     if pptx_chart_data::data_differs(baseline, chart) {
@@ -212,10 +218,10 @@ fn copy_sheet_chart(
     if before != *chart {
         super::write_chart_settings(package, &part, &before, chart)?;
     }
-    let target = pptx::relative(drawing, &part);
-    Ok(package.add_relationship(
+    let rel = package.add_relationship(
         drawing, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart", &target, false,
-    )?)
+    )?;
+    Ok((rel, false))
 }
 
 fn add_shape(package: &mut Package, original: &Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, current: &Presentation, media: &mut HashMap<MediaId, String>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits) -> Result<u32, Error> {
@@ -229,8 +235,8 @@ fn add_shape(package: &mut Package, original: &Package, drawing: &str, sheet: &i
                     NewChartPart::Template(kind) => *kind,
                     NewChartPart::CopiedSheet(from) => {
                         let baseline = entry.template.as_ref().ok_or_else(|| unsupported("コピー元のグラフ"))?;
-                        let rel = copy_sheet_chart(package, original, drawing, from, baseline, after)?;
-                        return add_anchor(package, drawing, sheet, shape, slide, Some(rel), false);
+                        let (rel, chart_ex) = copy_sheet_chart(package, original, drawing, from, baseline, after)?;
+                        return add_anchor(package, drawing, sheet, shape, slide, Some(rel), chart_ex);
                     }
                 };
                 if kind.is_chart_ex() {

@@ -1432,6 +1432,9 @@ mod tests {
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut workbook = Document::new(opened.presentation);
         let sheet = workbook.presentation().slides[0].id;
+        if kind == NewChartKind::Histogram {
+            run_workbook_macro(&mut workbook, sheet, "Sub Seed()\nRange(\"A1\") = 4\nRange(\"A2\") = 9\nEnd Sub", "Seed", &[]).unwrap();
+        }
         let origin = workbook.presentation().slides[0].shapes[0].frame;
         let id = workbook.ids().new_shape_id();
         let frame = EmuRect::new(
@@ -1623,6 +1626,52 @@ End Sub
         let visible = reopened.presentation().slides[0].id;
         let result = run_workbook_macro(&mut reopened, visible, code, "Report", &[]).unwrap();
         assert_eq!(result.immediate_output, report);
+    }
+
+    #[test]
+    fn vba_hidden_chart_ex_copy_rebinds_its_data_and_preserves_the_chart_ex_part() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Histogram)).unwrap();
+        let source = Arc::new(opened.source);
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub CopyChartEx()
+    Dim original As Worksheet, duplicate As Worksheet, anchor As Worksheet
+    Set original = Worksheets("Sheet1")
+    original.Range("A1") = 4
+    original.Range("A2") = 9
+    Set anchor = Worksheets.Add(After:=original)
+    original.Visible = xlSheetVeryHidden
+    original.Copy After:=anchor
+    Set duplicate = Worksheets("Sheet1 (2)")
+    duplicate.Range("A1") = 81
+    Debug.Print original.ChartObjects(1) Is duplicate.ChartObjects(1)
+    ReportChartEx
+End Sub
+Sub ReportChartEx()
+    With Worksheets("Sheet1 (2)")
+        Debug.Print .Visible, .ChartObjects.Count, .ChartObjects(1).Name
+    End With
+End Sub
+"#;
+        let mut runner = WorkbookMacro::load(code).unwrap();
+        runner.set_workbook_source(Some(source.clone()));
+        let result = runner.invoke(&mut workbook, sheet, "CopyChartEx", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False", "2\t1\tRevenue chart"]);
+        let saved = source.save(workbook.presentation(), Default::default()).unwrap();
+        let package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        let original = package.read("xl/charts/chartEx1.xml").unwrap();
+        let duplicate = package.read("xl/charts/chartEx2.xml").unwrap();
+        assert!(String::from_utf8_lossy(&original).contains("Sheet1!$A$1:$A$2"));
+        assert!(String::from_utf8_lossy(&duplicate).contains("Sheet1 (2)"));
+        assert_eq!(
+            package.content_type("xl/charts/chartEx2.xml").unwrap(),
+            package.content_type("xl/charts/chartEx1.xml").unwrap(),
+        );
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let visible = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, visible, code, "ReportChartEx", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["2\t1\tRevenue chart"]);
     }
 
     #[test]

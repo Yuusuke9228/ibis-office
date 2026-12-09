@@ -1109,7 +1109,7 @@ impl Source {
         self.new_sheet_chart_rows(current, slide, id, frame, NewChartKind::ClusteredColumn, Vec::new(), None, true)
     }
 
-    /// Prepare a regular chart for same-workbook worksheet duplication.
+    /// Prepare an embedded chart for same-workbook worksheet duplication.
     /// A chart read from an XLSX carries its original chart part and drawing assets.
     pub fn duplicate_sheet_chart(
         &self,
@@ -1122,7 +1122,7 @@ impl Source {
         use ibis_doc_model::ShapeKind;
 
         let unsupported = || Error::new("このグラフをシートと一緒に複製できません");
-        if chart.ex.is_some() || chart.is_pivot_chart() {
+        if chart.is_pivot_chart() {
             return Err(unsupported());
         }
         let SourceMap::Workbook(map) = &self.map else { return Err(unsupported()) };
@@ -1154,6 +1154,14 @@ impl Source {
             for reference in [&mut refs.name, &mut refs.categories, &mut refs.values, &mut refs.sizes] {
                 rename(reference);
             }
+        }
+        if let Some(source) = &chart.ex_source
+            && let Some(mut updated) = source.0.rewrite_references(&|reference| {
+                ibis_calc::formula::rename_sheet(reference, source_sheet, copy_sheet)
+            })
+        {
+            updated.1 = source.1;
+            chart.ex_source = Some(updated);
         }
         for refs in &mut entry.refs {
             for reference in [&mut refs.name, &mut refs.categories, &mut refs.values, &mut refs.sizes] {
