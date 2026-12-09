@@ -554,6 +554,8 @@ fn members(kind: Kind) -> &'static [Member] {
         PageSetup => {
             const { &[
                 property("Orientation", "XlPageOrientation"),
+                property("Order", "XlOrder"),
+                property("PrintErrors", "XlPrintErrors"),
                 property("PaperSize", "XlPaperSize"),
                 property("PrintArea", "String"),
                 property("PrintTitleRows", "String"),

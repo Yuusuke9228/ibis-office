@@ -319,6 +319,16 @@ const EXCEL_ENUMS: Enumerations = &[
     ("XlLookAt", &[("xlWhole", 1), ("xlPart", 2)]),
     ("XlSearchOrder", &[("xlByRows", 1), ("xlByColumns", 2)]),
     ("XlSearchDirection", &[("xlNext", 1), ("xlPrevious", 2)]),
+    ("XlPageOrientation", &[("xlPortrait", 1), ("xlLandscape", 2)]),
+    ("XlOrder", &[("xlDownThenOver", 1), ("xlOverThenDown", 2)]),
+    ("XlPageBreak", &[
+        ("xlPageBreakAutomatic", -4105), ("xlPageBreakManual", -4135),
+        ("xlPageBreakNone", -4142),
+    ]),
+    ("XlPrintErrors", &[
+        ("xlPrintErrorsDisplayed", 0), ("xlPrintErrorsBlank", 1),
+        ("xlPrintErrorsDash", 2), ("xlPrintErrorsNA", 3),
+    ]),
 ];
 
 const FORMS_ENUMS: Enumerations = &[
@@ -1680,13 +1690,20 @@ End Sub"#;
         let completion = super::super::completion::EditorCompletions::default();
         completion.set_reference_types(super::startup_reference_enums(&workbook));
         let bindings = completion.reference_bindings();
-        let enums: Vec<_> = bindings.enums.iter().cloned().collect();
-        let module = ibis_vba::parse_module_with_enum_types(r#"
+        assert!(bindings.enums.contains("excel.xlpagebreak"));
+        let constants = crate::vba_host::workbook_compile_bindings()
+            .with_library_enums(bindings.enums)
+            .with_library_longs(bindings.longs.clone());
+        let module = ibis_vba::parse_module_with_bindings(r#"
 Sub Main()
     Dim calc As Excel.XlCalculation
     Dim ref As Excel.XlReferenceStyle
     Dim kind As Excel.XlFindLookIn
     Dim found As Range
+    Dim direction As Excel.XlPageOrientation
+    Dim pageOrder As Excel.XlOrder
+    Dim printedErrors As Excel.XlPrintErrors
+    Dim breakType As Excel.XlPageBreak
     calc = Excel.XlCalculation.xlCalculationManual
     ref = Excel.XlReferenceStyle.xlR1C1
     kind = Excel.XlFindLookIn.xlValues
@@ -1694,14 +1711,29 @@ Sub Main()
     Range("B2").Value2 = 42
     Set found = Range("A1:C3").Find(What:=42, LookIn:=kind, SearchDirection:=Excel.XlSearchDirection.xlNext)
     Debug.Print Application.Calculation, found.Address(ReferenceStyle:=ref)
+    direction = Excel.XlPageOrientation.xlLandscape
+    pageOrder = Excel.XlOrder.xlOverThenDown
+    printedErrors = Excel.XlPrintErrors.xlPrintErrorsDash
+    breakType = Excel.XlPageBreak.xlPageBreakManual
+    Rows(10).PageBreak = breakType
+    With Worksheets(1).PageSetup
+        .Orientation = direction
+        .Order = pageOrder
+        .PrintErrors = printedErrors
+        Debug.Print .Orientation, .Order, .PrintErrors
+    End With
 End Sub
-"#, &[], &enums).unwrap();
+"#, &[], &[], &constants).unwrap();
         let mut runner = crate::vba_host::WorkbookMacro::load_parsed_with_bindings(&module, &[], &[]).unwrap();
         runner.set_reference_constants(bindings.longs);
         let mut book = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = book.presentation().slides[0].id;
         let result = runner.invoke(&mut book, sheet, "Main", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["-4135\tR2C2"]);
+        assert_eq!(result.immediate_output, ["-4135\tR2C2", "2\t2\t2"]);
+        let ibis_doc_model::ShapeKind::Sheet(sheet) = &book.presentation().slides[0].shapes[0].kind else {
+            panic!("expected a worksheet");
+        };
+        assert_eq!(sheet.print.row_breaks, [9]);
     }
 
     #[test]
