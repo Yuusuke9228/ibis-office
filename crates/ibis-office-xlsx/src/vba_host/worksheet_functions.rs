@@ -1030,13 +1030,13 @@ Sub DatabaseFunctions()
     db.Cells(1, 3).Value2 = "Label"
     db.Cells(2, 1).Value2 = "Apple"
     db(2, 2) = 10
-    db.Cells(2, 3).Value2 = "one"
+    db.Item(RowIndex:=2, ColumnIndex:=3) = "one"
     db.Cells(3, 1).Value2 = "Apple"
     db(8) = 30
     db.Cells(4, 1).Value2 = "Pear"
     db(4, "B") = 90
     db.Cells(4, 3).Value2 = "three"
-    criteria.Cells(1, 1).Value2 = "Product"
+    criteria.Cells(1, 1) = "Product"
     criteria.Cells(2, 1).Value2 = "app"
     Debug.Print wf.DSum(Arg3:=criteria, Arg1:=db, Arg2:="Sales"), wf.DAverage(db, 2, criteria)
     Debug.Print wf.DCount(db, 2, criteria), wf.DCountA(db, 3, criteria)

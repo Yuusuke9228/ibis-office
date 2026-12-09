@@ -864,6 +864,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The embedded SQL editor uses view definitions from preceding SQL statements and imported schema files. It suggests explicitly declared or projected column names, handles view replacement for the selected dialect, and removes dropped views from the batch catalog. Rust tests cover qualified view names, SQL Server CREATE OR ALTER, GO separators and statement order. See [SQL Server CREATE VIEW](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-view-transact-sql) and [PostgreSQL CREATE VIEW](https://www.postgresql.org/docs/current/sql-createview.htm).
 - The full XLSX library suite passed all 901 tests with 48 opt-in fixtures enabled. The desktop app built on macOS. See `target/vba-gates-14/LatestSqlWorkbookFull.log` and `target/vba-gates-14/LatestSqlAppBuild.log`.
 
+### Spanish locale fallback and explicit Range assignments
+
+- The runtime's es-ES fallback supplies Spanish month/weekday names, day-first formats, and euro Currency coercion while retaining Windows-provided conventions when available. Rust verifies Medium Date, a custom date picture and parsing a Spanish date and monetary amount. Native es-ES Excel comparison remains open. See [Unicode CLDR Spanish data](https://www.unicode.org/cldr/charts/latest/summary/es.html).
+- Indexed assignment also works through explicit `Range.Item` and `Range.Cells`. The database worksheet function regression now exercises both through the VBA host.
+- The VBA runtime suite passed 365 tests, with zero failures or ignored tests, and strict Clippy passed. See `target/vba-gates-14/LatestVbaRuntime.log`, `target/vba-gates-14/LatestVbaClippy.log`, and `target/vba-gates-14/RangeIndexedWriteMembers.log`.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

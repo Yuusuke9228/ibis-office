@@ -28,6 +28,7 @@ enum Language {
     Japanese,
     Persian,
     PortugueseBrazil,
+    Spanish,
 }
 
 pub(crate) struct Regional {
@@ -453,6 +454,16 @@ impl Regional {
                     date.year()
                 ));
             }
+            (Language::Spanish, _, true) => {
+                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                let month = self.month_name(date.month(), false);
+                return Ok(format!(
+                    "{weekday}, {} de {month} de {}",
+                    date.day(),
+                    date.year()
+                ));
+            }
+            (Language::Spanish, _, false) => "%-d/%-m/%Y",
             (_, DateOrder::DayMonthYear, true) => "%A, %-d %B %Y",
             (_, DateOrder::DayMonthYear, false) => "%d/%m/%Y",
             (_, DateOrder::YearMonthDay, false) => "%Y/%m/%d",
@@ -553,6 +564,13 @@ impl Regional {
             "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.",
             "dez.",
         ];
+        const SPANISH: [&str; 12] = [
+            "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+            "septiembre", "octubre", "noviembre", "diciembre",
+        ];
+        const SPANISH_SHORT: [&str; 12] = [
+            "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic",
+        ];
         let index = (month - 1) as usize;
         if let Some(settings) = &self.overrides {
             let name = &settings.months[usize::from(abbreviated)][index];
@@ -562,6 +580,8 @@ impl Regional {
         }
         match (self.language, abbreviated) {
             (Language::Japanese, _) => format!("{month}月"),
+            (Language::Spanish, true) => SPANISH_SHORT[index].into(),
+            (Language::Spanish, false) => SPANISH[index].into(),
             (Language::German, true) => GERMAN_SHORT[index].into(),
             (Language::German, false) => GERMAN[index].into(),
             (Language::French, true) => FRENCH_SHORT[index].into(),
@@ -579,7 +599,7 @@ impl Regional {
         if self.overrides.is_none()
             && !matches!(
                 self.language,
-                Language::French | Language::German | Language::PortugueseBrazil
+                Language::French | Language::German | Language::PortugueseBrazil | Language::Spanish
             )
         {
             return None;
@@ -632,6 +652,10 @@ impl Regional {
         ];
         const BRAZILIAN_PORTUGUESE_SHORT: [&str; 7] =
             ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."];
+        const SPANISH: [&str; 7] = [
+            "domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado",
+        ];
+        const SPANISH_SHORT: [&str; 7] = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"];
         let index = weekday as usize;
         if let Some(settings) = &self.overrides {
             let name = &settings.weekdays[usize::from(abbreviated)][index];
@@ -642,6 +666,8 @@ impl Regional {
         match (self.language, abbreviated) {
             (Language::Japanese, true) => JAPANESE[index].into(),
             (Language::Japanese, false) => format!("{}曜日", JAPANESE[index]),
+            (Language::Spanish, true) => SPANISH_SHORT[index].into(),
+            (Language::Spanish, false) => SPANISH[index].into(),
             (Language::German, true) => GERMAN_SHORT[index].into(),
             (Language::German, false) => GERMAN[index].into(),
             (Language::French, true) => FRENCH_SHORT[index].into(),
@@ -752,7 +778,8 @@ impl Regional {
     }
 
     pub(crate) fn date_connective(&self, text: &str) -> bool {
-        self.language == Language::PortugueseBrazil && text.eq_ignore_ascii_case("de")
+        matches!(self.language, Language::PortugueseBrazil | Language::Spanish)
+            && text.eq_ignore_ascii_case("de")
     }
 
     pub(crate) fn currency_digits(&self) -> u32 {
@@ -961,6 +988,13 @@ impl Regional {
                     _,
                     &'static [&'static str],
                 ) = match (language, region) {
+                    (Some("es"), Some("ES") | None) => (
+                        Language::Spanish,
+                        DateOrder::DayMonthYear,
+                        ',',
+                        '.',
+                        &["€", "EUR"],
+                    ),
                     (Some("ar"), Some("SA")) => (
                         Language::Arabic,
                         DateOrder::DayMonthYear,
@@ -1117,9 +1151,38 @@ impl Regional {
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
+
+    use crate::{syntax::Type, value::Value};
+
     use super::{
         ClockConventions, DateOrder, LocaleConventions, NumberStyle, Regional, Separators,
     };
+
+    #[test]
+    fn spanish_spain_fallback_localizes_pictures_and_accepts_formatted_date_and_currency() {
+        let spanish = "es-ES".parse().unwrap();
+        let mut regional = Regional::from_locale(Some(&spanish));
+        regional.overrides = None;
+        let day = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
+        let long = regional.format_date(day, true).unwrap();
+        assert_eq!(long, "miércoles, 18 de septiembre de 2024");
+        let serial = crate::date::parse_localized("18 de septiembre de 2024", &regional).unwrap();
+        assert_eq!(
+            crate::date::DatePicture::parse("ddd dd/mmm/yyyy")
+                .unwrap()
+                .format(serial, &regional, 0, 1)
+                .unwrap(),
+            "mié 18/sept/2024",
+        );
+        assert_eq!(regional.format_medium_date_parts(2024, 9, 18, false), "18-sept-24");
+        let value = regional
+            .prepare_conversion(Value::Text("1.234,50 €".into()), &Type::Currency)
+            .unwrap()
+            .convert(&Type::Currency)
+            .unwrap();
+        assert_eq!(value, Value::Currency(12_345_000));
+    }
 
     #[test]
     fn japanese_long_date_has_the_full_weekday() {

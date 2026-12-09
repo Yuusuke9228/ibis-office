@@ -10453,14 +10453,12 @@ impl Host for WorksheetHost<'_> {
             };
             return Ok(());
         }
-        if name == "range" {
+        if matches!(name, "range" | "item" | "cells") {
             let range = self.range(object)?;
             if range.view == RangeView::Areas {
                 return Err(HostError::new(438, "Areas properties cannot be assigned"));
             }
-            if let Some(Value::Object(target)) =
-                self.range_from_arguments(range.worksheet, Some(range.areas[0]), arguments)?
-            {
+            if let Some(Value::Object(target)) = self.member(object, name, arguments)? {
                 return self.set_member(target, "value", &[], value);
             }
             return Err(HostError::new(438, "Relative range is unavailable"));
