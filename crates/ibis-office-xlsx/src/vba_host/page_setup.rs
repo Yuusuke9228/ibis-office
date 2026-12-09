@@ -3,7 +3,7 @@
 use ibis_calc::formula::{Expr, parse};
 use ibis_doc_model::{
     Command, EMU_PER_POINT, Emu, Media, MediaFormat, SheetCommand, SheetHeaderFooter, SheetPrint,
-    SlideId, sheet::SheetHeaderFooterPicture,
+    SlideId, sheet::{HeaderFooterPictureColor, SheetHeaderFooterPicture},
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
@@ -355,6 +355,15 @@ impl WorksheetHost<'_> {
         Some((worksheet, position))
     }
 
+    fn original_graphic_points(&self, graphic: &SheetHeaderFooterPicture, horizontal: bool) -> Result<f64, HostError> {
+        let media = self.staged.presentation().media(graphic.media)
+            .ok_or_else(|| HostError::new(91, "The graphic's media is unavailable"))?;
+        let (width, height) = crate::shell::shape_items::validated_picture_size(media.format, &media.data)
+            .filter(|&(width, height)| width > 0 && height > 0)
+            .ok_or_else(|| HostError::new(481, "The graphic's dimensions are unavailable"))?;
+        Ok(0.75 * f64::from(if horizontal { width } else { height }))
+    }
+
     pub(super) fn header_footer_picture_member(
         &mut self,
         worksheet: SlideId,
@@ -386,6 +395,21 @@ impl WorksheetHost<'_> {
                     0
                 },
             ),
+            "cropleft" | "cropright" | "croptop" | "cropbottom" => {
+                let Some(graphic) = graphic else { return Ok(Some(Value::Single(0.))) };
+                let (horizontal, fraction) = match name {
+                    "cropleft" => (true, graphic.crop.left),
+                    "cropright" => (true, graphic.crop.right),
+                    "croptop" => (false, graphic.crop.top),
+                    _ => (false, graphic.crop.bottom),
+                };
+                Value::Single((self.original_graphic_points(graphic, horizontal)? * f64::from(fraction) / 100_000.) as f32)
+            }
+            "colortype" => Value::Long(match graphic.map(|graphic| graphic.color).unwrap_or_default() {
+                HeaderFooterPictureColor::Automatic => 1,
+                HeaderFooterPictureColor::Grayscale => 2,
+                HeaderFooterPictureColor::BlackAndWhite => 3,
+            }),
             "application" => Value::Object(APPLICATION_OBJECT),
             "creator" => Value::Long(XL_CREATOR_CODE),
             "parent" => self.page_setup(worksheet),
@@ -460,16 +484,46 @@ impl WorksheetHost<'_> {
                         width: i64::from(width) * EMU_PER_POINT * 3 / 4,
                         height: i64::from(height) * EMU_PER_POINT * 3 / 4,
                         lock_aspect_ratio: false,
+                        color: HeaderFooterPictureColor::Automatic,
+                        crop: Default::default(),
                         filename: Some(filename),
                     });
                 }
             }
-            "width" | "height" | "lockaspectratio" => {
+            "cropleft" | "cropright" | "croptop" | "cropbottom" => {
+                let graphic = graphic.as_mut()
+                    .ok_or_else(|| HostError::new(1004, "The header/footer picture is empty"))?;
+                let horizontal = matches!(name, "cropleft" | "cropright");
+                let original = self.original_graphic_points(graphic, horizontal)?;
+                let crop = (required_number(&value)? / original * 100_000.).round();
+                if !(-1_000_000. ..1_000_000.).contains(&crop) {
+                    return Err(HostError::new(1004, "Graphic crop is outside the supported image extent"));
+                }
+                let crop = crop as i32;
+                let (selected, opposite) = match name {
+                    "cropleft" => (&mut graphic.crop.left, graphic.crop.right),
+                    "cropright" => (&mut graphic.crop.right, graphic.crop.left),
+                    "croptop" => (&mut graphic.crop.top, graphic.crop.bottom),
+                    _ => (&mut graphic.crop.bottom, graphic.crop.top),
+                };
+                if crop + opposite >= 100_000 {
+                    return Err(HostError::new(1004, "Graphic crop leaves no visible image"));
+                }
+                *selected = crop;
+            }
+            "width" | "height" | "lockaspectratio" | "colortype" => {
                 let graphic = graphic
                     .as_mut()
                     .ok_or_else(|| HostError::new(1004, "The header/footer picture is empty"))?;
                 if name == "lockaspectratio" {
                     graphic.lock_aspect_ratio = address_flag(Some(&value), false)?;
+                } else if name == "colortype" {
+                    graphic.color = match range_geometry_argument(Some(&value))? {
+                        Some(1) => HeaderFooterPictureColor::Automatic,
+                        Some(2) => HeaderFooterPictureColor::Grayscale,
+                        Some(3) => HeaderFooterPictureColor::BlackAndWhite,
+                        _ => return Err(HostError::new(1004, "Unavailable graphic color transformation")),
+                    };
                 } else {
                     let size = margin(&value, i64::from(i32::MAX))?;
                     let change_width = name == "width";
@@ -1051,15 +1105,20 @@ Sub Probe()
     logo.FileName = "logo.png"
     logo.LockAspectRatio = msoTrue
     logo.Width = 24
+    logo.ColorType = msoPictureGrayscale
+    logo.CropLeft = 3.75
+    logo.CropRight = -1.875
+    logo.CropTop = 1.875
+    logo.CropBottom = 0.9375
     setup.LeftHeader = "&G"
-    Debug.Print TypeName(logo), logo.Width, logo.Height
+    Debug.Print TypeName(logo), logo.Width, logo.Height, logo.ColorType
     Debug.Print logo Is setup.LeftHeaderPicture, logo.FileName
 End Sub
 "#;
         let output = run_workbook_macro(&mut document, id, macro_source, "Probe", &[]).unwrap();
         assert_eq!(
             output.immediate_output,
-            ["Graphic\t24\t12", "True\tlogo.png"]
+            ["Graphic\t24\t12\t2", "True\tlogo.png"]
         );
         let saved = original
             .source
@@ -1076,6 +1135,7 @@ End Sub
         assert_eq!(picture.width, 24 * ibis_doc_model::EMU_PER_POINT);
         assert_eq!(picture.height, 12 * ibis_doc_model::EMU_PER_POINT);
         assert!(picture.lock_aspect_ratio);
+        assert_eq!(picture.color, ibis_doc_model::sheet::HeaderFooterPictureColor::Grayscale);
         assert_eq!(
             &*reopened.presentation.media(picture.media).unwrap().data,
             graphic.as_slice()
@@ -1083,6 +1143,33 @@ End Sub
         let marks = crate::header_footer::page_graphics(&sheet.print, 1., 1);
         assert_eq!(marks.len(), 1);
         assert_eq!(marks[0].bounds.2, 24.);
+        assert_eq!(marks[0].color, ibis_doc_model::sheet::HeaderFooterPictureColor::Grayscale);
+        assert_eq!(marks[0].crop, ibis_doc_model::Crop {
+            left: 25_000, right: -12_500, top: 25_000, bottom: 12_500,
+        });
+        let mut restored = Document::new(reopened.presentation);
+        let output = run_workbook_macro(&mut restored, id, r#"
+Sub Recolor()
+    With Worksheets(1).PageSetup.LeftHeaderPicture
+        Debug.Print .ColorType
+        Debug.Print .CropLeft, .CropRight, .CropTop, .CropBottom
+        .ColorType = msoPictureBlackAndWhite
+        Debug.Print .ColorType
+        On Error Resume Next
+        .ColorType = 99
+        Debug.Print Err.Number, .ColorType
+    End With
+End Sub
+"#, "Recolor", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["2", "3.75\t-1.875\t1.875\t0.9375", "3", "1004\t3"]
+        );
+        let saved = reopened.source.save(restored.presentation(), Default::default()).unwrap();
+        let recolored = open(saved).unwrap();
+        let sheet = sheet_of_slide(&recolored.presentation.slides[0]).unwrap();
+        assert_eq!(sheet.print.header_footer.pictures[0].as_ref().unwrap().color,
+            ibis_doc_model::sheet::HeaderFooterPictureColor::BlackAndWhite);
         assert!(document.undo());
         let id = document.presentation().slides[0].id;
         let sheet =

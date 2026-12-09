@@ -575,6 +575,11 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("Width", "Single"),
                 property("Height", "Single"),
                 property("LockAspectRatio", "MsoTriState"),
+                property("ColorType", "MsoPictureColorType"),
+                property("CropLeft", "Single"),
+                property("CropRight", "Single"),
+                property("CropTop", "Single"),
+                property("CropBottom", "Single"),
                 member("Parent", PageSetup),
                 member("Application", Application),
             ] }

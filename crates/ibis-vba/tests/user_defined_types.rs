@@ -104,6 +104,24 @@ End Sub
 }
 
 #[test]
+fn print_distinguishes_tab_and_spc_receivers_from_spacing_directives() {
+    let module = parse_module(r#"
+Private Type Printable
+    Item As String
+End Type
+Sub Main()
+    Dim Tab As Printable, Spc As Printable
+    Tab.Item = "left"
+    Spc.Item = "right"
+    Debug.Print Tab.Item; Spc(1); Spc.Item
+    Debug.Print Tab(3); "end"
+End Sub
+"#).unwrap();
+    let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+    assert_eq!(result.immediate_output, ["left right", "  end"]);
+}
+
+#[test]
 fn linked_record_aliases_use_the_exported_layout_and_reject_private_types() {
     let types = r#"
 Public Type Reading

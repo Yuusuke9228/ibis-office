@@ -239,6 +239,11 @@ pub(super) fn startup_reference_enums(bytes: &[u8]) -> Vec<CatalogType> {
         let enums: &[(&str, &[(&str, i32)])] = &[
             ("MsoTriState", &[("msoTrue", -1), ("msoFalse", 0), ("msoCTrue", 1),
                 ("msoTriStateMixed", -2), ("msoTriStateToggle", -3)]),
+            ("MsoPictureColorType", &[
+                ("msoPictureAutomatic", 1), ("msoPictureGrayscale", 2),
+                ("msoPictureBlackAndWhite", 3), ("msoPictureWatermark", 4),
+                ("msoPictureMixed", -2),
+            ]),
             ("MsoAutomationSecurity", &[("msoAutomationSecurityLow", 1),
                 ("msoAutomationSecurityByUI", 2), ("msoAutomationSecurityForceDisable", 3)]),
         ];

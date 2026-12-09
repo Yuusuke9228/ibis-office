@@ -3072,16 +3072,20 @@ impl<'a> Parser<'a> {
         let mut items = Vec::new();
         while !self.separator() && !self.word_is("Else") && self.token().kind != TokenKind::EndFile
         {
+            // A qualifying suffix makes Tab or Spc an expression receiver.
+            let member = self.tokens.get(self.offset + 1).is_some_and(|token| {
+                matches!(token.kind, TokenKind::Punctuation('.' | '!'))
+            });
             let item = if self.eat_punctuation(',') {
                 PrintItem::Comma
             } else if self.eat_punctuation(';') {
                 PrintItem::Semicolon
-            } else if self.eat_word("Spc") {
+            } else if !member && self.eat_word("Spc") {
                 self.punctuation('(')?;
                 let expression = self.expression(0, 0)?;
                 self.punctuation(')')?;
                 PrintItem::Spaces(expression)
-            } else if self.eat_word("Tab") {
+            } else if !member && self.eat_word("Tab") {
                 let column = if self.eat_punctuation('(') {
                     let expression = self.expression(0, 0)?;
                     self.punctuation(')')?;

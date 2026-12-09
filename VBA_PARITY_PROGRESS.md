@@ -838,7 +838,13 @@ At `cfb30054`, the separate `vba_` filter passed 688 tests with its 48 opt-in ca
 
 `Worksheet.Visible` now retains a detached drawing canvas alongside the hidden grid. The editor keeps the tab hidden. VBA can still read, add and edit supported Shapes, and references keep their identity through Hide and Unhide. XLSX writes hidden drawing parts through the same code as visible drawings, and imports their geometry and metadata before detaching the tab. Linked charts on hidden worksheets refresh from cell edits and follow worksheet renames. Rust tests cover VeryHidden, Hide, Undo, Unhide, geometry and alternative text, an addition while hidden, linked chart data, and XLSX readback. The full XLSX suite including 48 opt-in fixtures passed 896 tests. See `target/vba-gates-14/HiddenDrawingsFinal.log`.
 
-Windows Excel comparison for these changes is deferred until the implementation pass is complete. The workbook API gate remains open for its other members, including cross-workbook dispatch, worksheet UDFs, and print-graphic crop and colour settings.
+Windows Excel comparison for these changes is deferred until the implementation pass is complete. The workbook API gate remains open for its other members, including cross-workbook dispatch, worksheet UDFs, and the remaining print-graphic settings.
+
+### Print graphics and macro-enabled drawing round trips
+
+- Header and footer pictures now support `Graphic.ColorType` in automatic, grayscale and black-and-white modes. Their signed crop offsets use points in VBA and fixed-point fractions in XLSX VML. The local print layout renders those settings and saves the original media, so the settings can be edited again after reopening. Tests cover colour/crop readback, a second save after editing an imported VML relationship, and alpha preservation. Native print comparison, embedded image DPI, brightness, contrast and watermark handling remain open.
+- Hidden drawings now have an XLSM round-trip regression that verifies `vbaProject.bin` is byte-identical after saving and resaving. `Debug.Print` distinguishes the spacing functions from object members when a receiver is named `Tab` or `Spc`.
+- The full XLSX library suite passed 897 tests, including all 48 opt-in cases, with no failures or ignored tests. The runtime suite passed 364 tests and strict runtime Clippy passed. The macOS desktop build also passed. Logs in `target/vba-gates-14/` are `LatestHiddenPrintingFull.log`, `HiddenDrawingsRuntime.log`, `HiddenDrawingsClippy.log`, and `HiddenDrawingsGraphicApp.log`. No new Windows Excel run was made.
 
 ### Checkpoint handoff
 
@@ -848,7 +854,7 @@ The original checkpoint at `a2b2ecfd` groups the implementation changes made aft
 | --- | --- | --- |
 | Format / Format$ | Complete remaining locale and picture cases, and compare the UTF-16 and Hijri cases in native Excel. | `crates/ibis-vba/src/format_picture.rs`, `date.rs`, `execute.rs::format_named` |
 | 3-1 Project and references | Finish external type/member resolution, general native declarations and COM coverage. Compare add-in startup, stale references, workbook close and caller event ordering. | `crates/ibis-office-xlsx/src/vba_inspector/references.rs`, `vba_com.rs`, `vba_host/addins.rs` |
-| 3-2 Workbook APIs | Extend cross-workbook dispatch, worksheet UDFs, remaining Excel members and graphic crop/colour controls. Compare Range, charts, PivotTables, ListObjects and print output. | `crates/ibis-office-xlsx/src/vba_host.rs`, `vba_host/page_setup.rs`, `vba_host/pivot_tables.rs` |
+| 3-2 Workbook APIs | Extend cross-workbook dispatch, worksheet UDFs, remaining Excel members, graphic DPI and picture adjustments. Compare Range, charts, PivotTables, ListObjects and print output. | `crates/ibis-office-xlsx/src/vba_host.rs`, `vba_host/page_setup.rs`, `vba_host/pivot_tables.rs` |
 | 4-1 UserForm | Complete ordinary Run modal presentation, independent modeless windows, focus/key events, and Excel form interactions and resave. | `crates/ibis-vba/src/execute/user_forms.rs`, `crates/ibis-office-xlsx/src/vba_inspector/live_form.rs` |
 | 4-3 Editor and debugger | Break directly on live worksheet events, finish reference-aware navigation and verify editor/debugger operations on macOS and Windows. | `crates/ibis-office-xlsx/src/vba_inspector/debugging.rs`, `completion.rs` |
 | C-2 and 5-3 final gates | Run the final full suites and strict lint, include the optional fixtures, build both desktop targets, and run Excel comparison and XLSM round trips. | Existing fixture environment variables and probe commands in this file |

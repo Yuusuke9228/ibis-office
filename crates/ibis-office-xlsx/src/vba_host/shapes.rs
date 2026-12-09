@@ -77,6 +77,11 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         "msotrue" => Some(-1),
         "msofalse" => Some(0),
         "msoctrue" => Some(1),
+        "msopictureautomatic" => Some(1),
+        "msopicturegrayscale" => Some(2),
+        "msopictureblackandwhite" => Some(3),
+        "msopicturewatermark" => Some(4),
+        "msopicturemixed" => Some(-2),
         "msotristatemixed" => Some(-2),
         "msotristatetoggle" => Some(-3),
         "msoautoshape" => Some(1),
@@ -1409,10 +1414,7 @@ End Sub
     }
 
     #[test]
-    fn vba_very_hidden_sheet_preserves_drawings_in_memory_and_in_xlsx() {
-        let opened = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
-        let mut document = Document::new(opened.presentation);
-        let anchor = document.presentation().slides[0].id;
+    fn vba_very_hidden_sheet_preserves_drawings_and_project_across_xlsm_saves() {
         let source = r#"
 Sub HideDrawings()
     Dim sheet As Worksheet, badge As Shape
@@ -1438,14 +1440,26 @@ Sub RestoreDrawings()
     Debug.Print badge.AlternativeText, sheet.Range("B2").Value2
 End Sub
 "#;
+        let blank = ibis_formats::open(
+            ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap(),
+        ).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("HiddenDrawings.xlsm");
+        crate::vba_inspector::save_new_project_copy(
+            &blank.source, &blank.presentation, source, &file,
+        ).unwrap();
+        let opened = ibis_formats::open(std::fs::read(&file).unwrap()).unwrap();
+        let original_project = opened.source.workbook_vba_project(4 * 1024 * 1024).unwrap().unwrap();
+        let mut document = Document::new(opened.presentation);
+        let anchor = document.presentation().slides[0].id;
         let run = crate::vba_host::run_workbook_macro(&mut document, anchor, source, "HideDrawings", &[]).unwrap();
-        assert_eq!(run.immediate_output, ["Sheet1	True"]);
+        assert_eq!(run.immediate_output, ["Sheet1\tTrue"]);
         assert_eq!(document.presentation().slides.len(), 1);
 
         let hidden = document.presentation().workbook.as_ref().unwrap().sheets[1]
             .worksheet_id().unwrap();
         let restored = crate::vba_host::run_workbook_macro(&mut document, anchor, source, "RestoreDrawings", &[]).unwrap();
-        let expected = ["2	2", "True	16	30", "drawing on a hidden sheet	51"];
+        let expected = ["2\t2", "True\t16\t30", "drawing on a hidden sheet\t51"];
         assert_eq!(restored.immediate_output, expected);
         assert!(document.presentation().slide(hidden).is_some());
         assert!(document.undo());
@@ -1458,6 +1472,8 @@ End Sub
 
         let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
         let reopened = ibis_formats::open(saved).unwrap();
+        assert!(reopened.source.workbook_vba_project(4 * 1024 * 1024).unwrap().as_deref()
+            == Some(original_project.as_slice()));
         let mut round_trip = Document::new(reopened.presentation);
         assert_eq!(round_trip.presentation().slides.len(), 1);
         let anchor = round_trip.presentation().slides[0].id;
@@ -1466,6 +1482,8 @@ End Sub
         let saved_visible = reopened.source.save(round_trip.presentation(), Default::default()).unwrap();
         let visible = ibis_formats::open(saved_visible).unwrap();
         assert_eq!(visible.presentation.slides.len(), 2);
+        assert!(visible.source.workbook_vba_project(4 * 1024 * 1024).unwrap().as_deref()
+            == Some(original_project.as_slice()));
         let canvas = &visible.presentation.slides[1];
         let badge = drawing_shapes(canvas).next().unwrap();
         assert_eq!(canvas.shape_alt_texts[&badge.id].description, "drawing on a hidden sheet");

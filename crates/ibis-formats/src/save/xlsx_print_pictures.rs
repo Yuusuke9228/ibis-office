@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use ibis_doc_model::{
-    EMU_PER_POINT, MediaFormat, MediaId, Presentation, sheet::SheetHeaderFooterPicture,
+    Crop, EMU_PER_POINT, MediaFormat, MediaId, Presentation,
+    sheet::{HeaderFooterPictureColor, SheetHeaderFooterPicture},
 };
 use ibis_ooxml::{Package, XmlDocument};
 
@@ -30,6 +31,28 @@ fn dimension(style: &str, key: &str) -> Option<i64> {
     let points = value.strip_suffix("pt")?.parse::<f64>().ok()?;
     let emu = (points * EMU_PER_POINT as f64).round();
     (emu.is_finite() && (0. ..=i32::MAX as f64).contains(&emu)).then_some(emu as i64)
+}
+
+fn crop_fraction(value: Option<&str>) -> i32 {
+    let Some(value) = value.map(str::trim) else {
+        return 0;
+    };
+    let (number, divisor) = if let Some(number) = value.strip_suffix('f') {
+        (number, 65_536.)
+    } else if let Some(number) = value.strip_suffix('%') {
+        (number, 100.)
+    } else {
+        (value, 1.)
+    };
+    number
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())
+        .map_or(0, |number| {
+            (number * 100_000. / divisor)
+                .round()
+                .clamp(-1_000_000., 1_000_000.) as i32
+        })
 }
 
 pub(crate) fn read(
@@ -74,9 +97,10 @@ pub(crate) fn read(
         else {
             continue;
         };
-        let Some(rid) = child(node, "imagedata")
-            .and_then(|image| attr(image, "relid").or_else(|| attr(image, "id")))
-        else {
+        let Some(image) = child(node, "imagedata") else {
+            continue;
+        };
+        let Some(rid) = attr(image, "relid").or_else(|| attr(image, "id")) else {
             continue;
         };
         let Some(rel) = relationships
@@ -97,6 +121,18 @@ pub(crate) fn read(
             media.insert(rel.target.clone(), (id, format));
             (id, format)
         };
+        let flag = |name| {
+            attr(image, name).is_some_and(|value| {
+                matches!(value.to_ascii_lowercase().as_str(), "t" | "true" | "1")
+            })
+        };
+        let color = if flag("bilevel") {
+            HeaderFooterPictureColor::BlackAndWhite
+        } else if flag("grayscale") {
+            HeaderFooterPictureColor::Grayscale
+        } else {
+            HeaderFooterPictureColor::Automatic
+        };
         result[slot] = Some(SheetHeaderFooterPicture {
             media: id,
             width,
@@ -104,6 +140,13 @@ pub(crate) fn read(
             lock_aspect_ratio: child(node, "lock")
                 .and_then(|lock| attr(lock, "aspectratio"))
                 .is_some_and(|value| matches!(value, "t" | "true" | "1")),
+            color,
+            crop: Crop {
+                left: crop_fraction(attr(image, "cropleft")),
+                right: crop_fraction(attr(image, "cropright")),
+                top: crop_fraction(attr(image, "croptop")),
+                bottom: crop_fraction(attr(image, "cropbottom")),
+            },
             filename: None,
         });
     }
@@ -131,8 +174,8 @@ pub(super) fn write(
             .relationships(sheet)?
             .into_iter()
             .find(|rel| rel.id == id && rel.kind == REL_VML && !rel.external)
-            .ok_or_else(|| Error::new("ヘッダー画像の VML 参照が不正です"))?
-            .target;
+            .and_then(|rel| rel.target_part(sheet))
+            .ok_or_else(|| Error::new("ヘッダー画像の VML 参照が不正です"))?;
         let drawing = package.xml(&part)?;
         (part, drawing)
     } else {
@@ -251,6 +294,43 @@ pub(super) fn write(
                 .child(shape, "imagedata")
                 .unwrap_or_else(|| drawing.append_element(shape, "v:imagedata"));
             drawing.set_attr(image, "o:relid", &id);
+        }
+        if old[index]
+            .as_ref()
+            .map_or(HeaderFooterPictureColor::Automatic, |old| old.color)
+            != picture.color
+            && let Some(image) = drawing.child(shape, "imagedata")
+        {
+            drawing.remove_attr(image, "grayscale");
+            drawing.remove_attr(image, "bilevel");
+            match picture.color {
+                HeaderFooterPictureColor::Automatic => {}
+                HeaderFooterPictureColor::Grayscale => drawing.set_attr(image, "grayscale", "t"),
+                HeaderFooterPictureColor::BlackAndWhite => drawing.set_attr(image, "bilevel", "t"),
+            }
+        }
+        let old_crop = old[index]
+            .as_ref()
+            .map(|graphic| graphic.crop)
+            .unwrap_or_default();
+        if old_crop != picture.crop
+            && let Some(image) = drawing.child(shape, "imagedata")
+        {
+            for (attribute, value, previous) in [
+                ("cropleft", picture.crop.left, old_crop.left),
+                ("cropright", picture.crop.right, old_crop.right),
+                ("croptop", picture.crop.top, old_crop.top),
+                ("cropbottom", picture.crop.bottom, old_crop.bottom),
+            ] {
+                if value != previous {
+                    if value == 0 {
+                        drawing.remove_attr(image, attribute);
+                    } else {
+                        let vml = (f64::from(value) * 65_536. / 100_000.).round() as i32;
+                        drawing.set_attr(image, attribute, &format!("{vml}f"));
+                    }
+                }
+            }
         }
     }
     package.set_xml(&part, drawing);

@@ -287,6 +287,8 @@ pub fn page_marks(print: &SheetPrint, default_style: &CellStyle, scale: f32, pag
 #[derive(Clone, Copy, Debug)]
 pub struct GraphicMark {
     pub media: ibis_doc_model::MediaId,
+    pub color: ibis_doc_model::sheet::HeaderFooterPictureColor,
+    pub crop: ibis_doc_model::Crop,
     pub bounds: (f32, f32, f32, f32),
 }
 
@@ -368,6 +370,8 @@ pub fn page_graphics(print: &SheetPrint, scale: f32, page: u32) -> Vec<GraphicMa
             };
             pictures.push(GraphicMark {
                 media: graphic.media,
+                color: graphic.color,
+                crop: graphic.crop,
                 bounds: (x, y, width, height),
             });
         }
@@ -375,26 +379,69 @@ pub fn page_graphics(print: &SheetPrint, scale: f32, page: u32) -> Vec<GraphicMa
     pictures
 }
 
+fn black_and_white(source: gpui_kit::ImageSource) -> Option<gpui_kit::ImageSource> {
+    use gpui_kit::{ImageSource, RenderImage, SvgRenderer};
+    use std::sync::Arc;
+
+    let image = match source {
+        ImageSource::Render(decoded) => decoded,
+        ImageSource::Image(encoded) => encoded.to_image_data(SvgRenderer::new(Arc::new(()))).ok()?,
+        _ => return None,
+    };
+    // Header and footer graphics are printed as a single image.
+    let size = image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    if u64::from(width) * u64::from(height) > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut pixels = image::RgbaImage::from_raw(width, height, image.as_bytes(0)?.to_vec())?;
+    for pixel in pixels.pixels_mut() {
+        let [blue, green, red, _] = pixel.0;
+        let luminance = 2126 * u32::from(red) + 7152 * u32::from(green) + 722 * u32::from(blue);
+        let level = if luminance >= 1_280_000 { 255 } else { 0 };
+        pixel.0[..3].fill(level);
+    }
+    Some(ImageSource::Render(Arc::new(RenderImage::new([image::Frame::new(pixels)]))))
+}
+
 pub fn graphic_elements(
     graphics: &[GraphicMark],
     point_px: f32,
     resources: &Resources,
 ) -> Vec<gpui_kit::AnyElement> {
-    use gpui_kit::{IntoElement, ObjectFit, Styled, StyledImage, img, px};
+    use gpui_kit::{IntoElement, ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
+    use ibis_doc_model::sheet::HeaderFooterPictureColor;
+
     graphics
         .iter()
         .filter_map(|mark| {
             let (x, y, width, height) = mark.bounds;
-            let image =
-                resources.picture_at_size(mark.media, width * point_px, height * point_px)?;
+            let crop = mark.crop;
+            let horizontal = 1. - (crop.left as f32 + crop.right as f32) / 100_000.;
+            let vertical = 1. - (crop.top as f32 + crop.bottom as f32) / 100_000.;
+            if horizontal <= 0. || vertical <= 0. {
+                return None;
+            }
+            let image = resources.picture_at_crop_size(mark.media, width * point_px, height * point_px, crop)?;
+            let image = if mark.color == HeaderFooterPictureColor::BlackAndWhite {
+                black_and_white(image)?
+            } else {
+                image
+            };
+            let source_width = width * point_px / horizontal;
+            let source_height = height * point_px / vertical;
             Some(
-                img(image)
-                    .object_fit(ObjectFit::Fill)
-                    .absolute()
-                    .left(px(x * point_px))
-                    .top(px(y * point_px))
-                    .w(px(width * point_px))
-                    .h(px(height * point_px))
+                div().absolute()
+                    .left(px(x * point_px)).top(px(y * point_px))
+                    .w(px(width * point_px)).h(px(height * point_px))
+                    .overflow_hidden()
+                    .child(img(image)
+                        .grayscale(mark.color == HeaderFooterPictureColor::Grayscale)
+                        .object_fit(ObjectFit::Fill).absolute()
+                        .left(px(-source_width * crop.left as f32 / 100_000.))
+                        .top(px(-source_height * crop.top as f32 / 100_000.))
+                        .w(px(source_width)).h(px(source_height)))
                     .into_any_element(),
             )
         })
@@ -600,7 +647,23 @@ pub(crate) fn join_sections(left: &str, center: &str, right: &str) -> Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::{Fields, join_sections, parse, parse_titles, split_sections};
+    use super::{Fields, black_and_white, join_sections, parse, parse_titles, split_sections};
+
+    #[test]
+    fn header_graphic_black_and_white_preserves_alpha() {
+        use gpui_kit::{ImageSource, RenderImage};
+        use std::sync::Arc;
+
+        let pixels = image::RgbaImage::from_raw(
+            2, 1, vec![32, 32, 240, 150, 0, 220, 200, 255],
+        ).unwrap();
+        let source = ImageSource::Render(Arc::new(RenderImage::new([image::Frame::new(pixels)])));
+        let Some(ImageSource::Render(image)) = black_and_white(source) else {
+            panic!("expected rasterized graphic");
+        };
+        assert_eq!(image.as_bytes(0), Some(&[0, 0, 0, 150, 255, 255, 255, 255][..]));
+    }
+
 
     #[test]
     fn print_titles_are_read() {

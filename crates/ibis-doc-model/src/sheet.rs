@@ -2175,6 +2175,15 @@ pub struct CfStyle {
     pub number_format: Option<String>,
 }
 
+/// VML color transformations supported by printable worksheet graphics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeaderFooterPictureColor {
+    #[default]
+    Automatic,
+    Grayscale,
+    BlackAndWhite,
+}
+
 /// Embedded image for an Excel header or footer position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetHeaderFooterPicture {
@@ -2182,6 +2191,9 @@ pub struct SheetHeaderFooterPicture {
     pub width: Emu,
     pub height: Emu,
     pub lock_aspect_ratio: bool,
+    pub color: HeaderFooterPictureColor,
+    /// Cropped fractions of the original image, in thousandths of a percent.
+    pub crop: crate::model::Crop,
     /// File name used to insert the picture during this editing session.
     pub filename: Option<String>,
 }
