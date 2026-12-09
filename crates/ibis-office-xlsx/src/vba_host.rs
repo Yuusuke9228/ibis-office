@@ -364,9 +364,41 @@ impl NumericControl {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) enum FormTextAlign {
+    #[default]
+    Left = 1,
+    Center = 2,
+    Right = 3,
+}
+
+impl FormTextAlign {
+    fn from_vba(value: &Value) -> Result<Self, HostError> {
+        match range_geometry_argument(Some(value))? {
+            Some(1) => Ok(Self::Left),
+            Some(2) => Ok(Self::Center),
+            Some(3) => Ok(Self::Right),
+            _ => Err(HostError::new(380, "Invalid TextAlign property value")),
+        }
+    }
+
+    fn for_control(kind: ControlKind) -> bool {
+        matches!(kind, ControlKind::Label | ControlKind::TextBox | ControlKind::ComboBox { .. })
+    }
+
+    pub(crate) fn rendered(self) -> gpui_kit::TextAlign {
+        match self {
+            Self::Left => gpui_kit::TextAlign::Left,
+            Self::Center => gpui_kit::TextAlign::Center,
+            Self::Right => gpui_kit::TextAlign::Right,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct TextEditing {
     pub caption_wrap: Option<bool>,
+    pub text_align: FormTextAlign,
     pub multiline: bool,
     pub enter_key_behavior: bool,
     pub tab_key_behavior: bool,
@@ -2897,6 +2929,9 @@ impl WorksheetHost<'_> {
             "tabkeybehavior" if control.kind == ControlKind::TextBox => {
                 return Ok(Some(Value::Boolean(control.editing.tab_key_behavior)));
             }
+            "textalign" if FormTextAlign::for_control(control.kind) => {
+                return Ok(Some(Value::Long(control.editing.text_align as i32)));
+            }
             "wordwrap" if matches!(control.kind, ControlKind::Label | ControlKind::Button(_) | ControlKind::TextBox) => {
                 Some(Value::Boolean(control.editing.caption_wrap.unwrap_or(!matches!(control.kind, ControlKind::Button(_)))))
             }
@@ -3299,6 +3334,10 @@ impl WorksheetHost<'_> {
                 }
                 ("tabkeybehavior", value) if control.kind == ControlKind::TextBox => {
                     control.editing.tab_key_behavior = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("textalign", value) if FormTextAlign::for_control(control.kind) => {
+                    control.editing.text_align = FormTextAlign::from_vba(&value)?;
                     Vec::new()
                 }
                 ("wordwrap", value) if matches!(control.kind, ControlKind::Label | ControlKind::Button(_) | ControlKind::TextBox) => {
@@ -7449,6 +7488,9 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmpicturealignmentcenter" => Value::Integer(2),
         "fmpicturesizemodezoom" | "fmpicturealignmentbottomleft" => Value::Integer(3),
         "fmpicturealignmentbottomright" => Value::Integer(4),
+        "fmtextalignleft" => Value::Long(FormTextAlign::Left as i32),
+        "fmtextaligncenter" => Value::Long(FormTextAlign::Center as i32),
+        "fmtextalignright" => Value::Long(FormTextAlign::Right as i32),
         "fmtaborientationtop" | "fmtabstyletabs" => Value::Integer(0),
         "fmtaborientationbottom" | "fmtabstylebuttons" => Value::Integer(1),
         "fmtaborientationleft" | "fmtabstylenone" => Value::Integer(2),
@@ -10935,6 +10977,19 @@ Sub TestCycle()
     Frame1.Cycle = fmCycleAllForms
     Debug.Print Frame1.Cycle
 End Sub
+Sub Align()
+    Debug.Print Label1.TextAlign, Input1.TextAlign
+    Label1.TextAlign = fmTextAlignCenter
+    Input1.TextAlign = fmTextAlignRight
+    Dim combo As MSForms.ComboBox
+    Set combo = Me.Controls.Add("Forms.ComboBox.1", "AlignmentProbe")
+    combo.TextAlign = fmTextAlignCenter
+    Debug.Print combo.TextAlign
+    Me.Controls.Remove "AlignmentProbe"
+    On Error Resume Next
+    Label1.TextAlign = 4
+    Debug.Print Err.Number, Label1.TextAlign, Input1.TextAlign
+End Sub
 Sub InspectControls(ByVal wideIndex As Variant)
     Dim children As Object
     Dim smallIndex As Byte
@@ -11124,6 +11179,10 @@ End Sub
 "#,
         )
         .unwrap();
+        let aligned = macro_.invoke_form(&mut document, worksheet, "Align", &mut form, &mut true).unwrap();
+        assert_eq!(aligned.immediate_output, ["1\t1", "root\tAlignmentProbe\tTrue", "2", "380\t2\t3"]);
+        assert_eq!(form.controls[1].editing.text_align, super::FormTextAlign::Center);
+        assert_eq!(form.controls[3].editing.text_align, super::FormTextAlign::Right);
         assert_eq!(
             macro_
                 .invoke_form(&mut document, worksheet, "Run", &mut form, &mut true)

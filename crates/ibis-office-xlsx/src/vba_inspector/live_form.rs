@@ -2824,6 +2824,7 @@ fn render_controls(
             ControlKind::Label => div()
                 .id(("vba-form-label", index))
                 .size_full()
+                .text_align(control.editing.text_align.rendered())
                 .overflow_hidden()
                 .when(control.editing.caption_wrap == Some(false), |label| {
                     label.whitespace_nowrap()
@@ -2910,12 +2911,14 @@ fn render_controls(
                         .h(points(control.height))
                         .disabled(disabled)
                         .readonly(control.editing.locked)
+                        .text_align(control.editing.text_align.rendered())
                         .aria_label(control.name.clone())
                         .into_any_element()
                 } else {
                     let field = Input::new(&input.single)
                         .disabled(disabled)
                         .readonly(control.editing.locked)
+                        .text_align(control.editing.text_align.rendered())
                         .aria_label(control.name.clone());
                     if control.kind == ControlKind::RefEdit {
                         let target = input.single.clone();
@@ -3079,6 +3082,7 @@ fn render_controls(
                                 })
                                 .child(
                                     Input::new(&input.single)
+                                        .text_align(control.editing.text_align.rendered())
                                         .disabled(disabled)
                                         .readonly(control.editing.locked)
                                         .aria_label(control.name.clone()),

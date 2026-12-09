@@ -936,6 +936,9 @@ impl FormDesign {
                     .with_option_style(option_style)
                     .with_multi_selection(multi_selection)
             });
+            if matches!(site.kind, 21 | 23 | 25) {
+                editing.text_align = read_control_text_alignment(bytes, site.kind).unwrap_or_default();
+            }
             controls.push(RuntimeControl {
                 state: crate::vba_host::FormControlState::DesignTime,
                 name: site.name.clone(),
@@ -3183,6 +3186,28 @@ struct MorphSettings {
     multi_selection: u8,
 }
 
+fn read_control_text_alignment(bytes: &[u8], class: u16) -> Result<crate::vba_host::FormTextAlign, String> {
+    use crate::vba_host::FormTextAlign;
+
+    let mut stream = Reader::new(bytes);
+    let mask = stream.record(0x0200)?.word(4)?;
+    let pictures = if class == 21 { [10, 12] } else { [27, 28] };
+    for bit in pictures {
+        if mask & (1 << bit) != 0 {
+            stream.skip_picture()?;
+        }
+    }
+    let mut text = stream.record(0x0200)?;
+    let (_, fields) = text.fields(&[4, 4, 4, 0, 1, 1, 1, 2])?;
+    // PARAFORMAT_Alignment and the VBA fmTextAlign enumeration order differ.
+    match fields[6] {
+        0 | 1 => Ok(FormTextAlign::Left),
+        2 => Ok(FormTextAlign::Right),
+        3 => Ok(FormTextAlign::Center),
+        _ => Err(invalid()),
+    }
+}
+
 fn read_morph_column_widths(bytes: &[u8], count: usize) -> Result<Vec<Option<f64>>, String> {
     if count > ListBox::MAX_SOURCE_COLUMNS {
         return Err("Too many UserForm list column widths".into());
@@ -3368,6 +3393,21 @@ mod tests {
         io::{Cursor, Write},
         path::Path,
     };
+
+    #[test]
+    fn reads_forms_paragraph_alignment_without_modifying_other_text_properties() {
+        use crate::vba_host::FormTextAlign;
+        for (value, alignment) in [(1, FormTextAlign::Left), (2, FormTextAlign::Right), (3, FormTextAlign::Center)] {
+            let mut stream = vec![0, 2, 4, 0, 0, 0, 0, 0];
+            stream.extend([0, 2, 12, 0, 0b1110_0100, 0, 0, 0]); // TextProps with height, pitch, alignment and weight.
+            stream.extend(200u32.to_le_bytes());
+            stream.extend([17, value]);
+            stream.extend(700u16.to_le_bytes());
+            for class in [21, 23, 25] {
+                assert_eq!(super::read_control_text_alignment(&stream, class), Ok(alignment));
+            }
+        }
+    }
 
     #[test]
     fn distinguishes_userform_refedit_clsid_from_event_interface_id() {

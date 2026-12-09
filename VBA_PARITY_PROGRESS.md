@@ -923,6 +923,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - A drawing's own Visible=False survives the first XLSX or XLSM save and reopens as an editable member of the worksheet Shapes collection. The native comparison fixture now includes shape visibility and the copy, move and delete sequence. Run SetUpHiddenWorksheetDrawings in a disposable XLSM, save and reopen it, then run InspectHiddenWorksheetDrawings and TraceHiddenWorksheetStructure. The fixture ran against ibisOffice in the XLSX suite. Windows Excel comparison is pending.
 - Full XLSX suite: 912 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestHiddenWorksheetStructure.log`).
 
+### UserForm text alignment
+
+- Label, TextBox and ComboBox expose TextAlign to VBA, with enum completion and validation. Imported binary TextProps alignment is translated separately from VBA enum values. Visible label captions, text fields and editable combo boxes honor the alignment. Dropdown list columns retain their existing alignment. Regression coverage includes the imported byte layout, runtime assignments, invalid values and form member completion. Designer edits and native Excel comparison remain open. See [MSForms TextAlign](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/textalign-property) and [MS-OFORMS TextProps](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/5e237d40-300a-4792-9195-aaf1149c5540).
+- Full XLSX suite: 913 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestUserFormAlignmentFull.log`).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

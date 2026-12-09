@@ -281,7 +281,10 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                 (0x0d | 0x2f, "{0d452ee1-e08f-101a-852e-02608c4d0bb4}", 2) => (
                     0x0d452ee1_e08f_101a_852e_02608c4d0bb4,
                     "MSForms",
-                    &[("fmCycle", &[("fmCycleAllForms", 0), ("fmCycleCurrentForm", 2)])],
+                    &[
+                        ("fmCycle", &[("fmCycleAllForms", 0), ("fmCycleCurrentForm", 2)]),
+                        ("fmTextAlign", &[("fmTextAlignLeft", 1), ("fmTextAlignCenter", 2), ("fmTextAlignRight", 3)]),
+                    ],
                 ),
                 _ => continue,
             };

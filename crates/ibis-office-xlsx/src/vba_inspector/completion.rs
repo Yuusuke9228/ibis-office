@@ -3592,6 +3592,9 @@ fn candidates(
                         insert("MaxLength", "Long", CompletionItemKind::PROPERTY);
                         insert("TextLength", "Long", CompletionItemKind::PROPERTY);
                     }
+                    if matches!(kind, Kind::Label | Kind::TextBox | Kind::ComboBox) {
+                        insert("TextAlign", "fmTextAlign", CompletionItemKind::PROPERTY);
+                    }
                     if kind == Kind::TextBox {
                         for name in ["MultiLine", "WordWrap", "EnterKeyBehavior", "TabKeyBehavior"] {
                             insert(name, "Boolean", CompletionItemKind::PROPERTY);
@@ -4899,7 +4902,7 @@ mod tests {
         let suggest = |source: &str| super::candidates(source, source.len(), &provider.context.borrow())
             .map_or_else(Vec::new, |(_, items)| items.into_iter().map(|(label, _, _)| label).collect::<Vec<_>>());
         assert_eq!(suggest("Sub Main()\nDim f As New UserFo"), ["UserForm1"]);
-        assert_eq!(suggest("Sub Main()\nUserForm1.TextBox1.Tex"), ["Text", "TextLength"]);
+        assert_eq!(suggest("Sub Main()\nUserForm1.TextBox1.Tex"), ["Text", "TextAlign", "TextLength"]);
         assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.DataCell.Val"), ["Validation", "Value", "Value2"]);
         assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.Con"), ["Controls"]);
     }
