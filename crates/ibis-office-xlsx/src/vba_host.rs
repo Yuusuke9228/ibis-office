@@ -8438,7 +8438,7 @@ impl Host for WorksheetHost<'_> {
             (None | Some("application" | "workbook" | "worksheet"), "names") => {
                 Some(if indexed { "name" } else { "names" })
             }
-            (Some("names"), "item" | "add") => Some("name"),
+            (Some("names"), "item" | "add") | (Some("range"), "name") => Some("name"),
             (Some("worksheet"), "chartobjects") => Some(if indexed {
                 "chartobject"
             } else {
@@ -9171,6 +9171,9 @@ impl Host for WorksheetHost<'_> {
         let range = self.range(object)?;
         if name == "borders" && range.view != RangeView::Areas {
             return Borders::new(object).indexed(arguments).map(Some);
+        }
+        if name == "name" && range.view != RangeView::Areas {
+            return self.range_name(&range, arguments).map(Some);
         }
         if name == "item" && range.view != RangeView::Areas {
             return self.range_item(&range, arguments);
@@ -10452,6 +10455,12 @@ impl Host for WorksheetHost<'_> {
                 }
             };
             return Ok(());
+        }
+        if name == "name" {
+            let range = self.range(object)?;
+            if range.view != RangeView::Areas {
+                return self.set_range_name(&range, arguments, value);
+            }
         }
         if matches!(name, "range" | "item" | "cells") {
             let range = self.range(object)?;

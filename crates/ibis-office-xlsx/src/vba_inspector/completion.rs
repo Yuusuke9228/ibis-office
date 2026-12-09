@@ -985,6 +985,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Validation", Validation),
                     method("Item", Range, "(RowIndex, [ColumnIndex]) As Range"),
                     method("Range", Range, "(Cell1, [Cell2]) As Range"),
+                    member("Name", Name),
                     member("Cells", Range),
                     member("Rows", Range),
                     member("Columns", Range),

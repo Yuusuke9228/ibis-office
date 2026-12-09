@@ -7,7 +7,7 @@ use ibis_doc_model::{DefinedName, SheetCommand, SlideId, Workbook, sheet::valid_
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_RANGE_AREAS, MAX_RANGE_OBJECTS, RangeView, WORKBOOK_NAMES,
+    APPLICATION_OBJECT, MAX_RANGE_AREAS, MAX_RANGE_OBJECTS, RangeObject, RangeView, WORKBOOK_NAMES,
     WORKBOOK_OBJECT, WORKSHEET_HANDLE_MASK, WorksheetHost, address_flag, corners, excel_index,
 };
 
@@ -15,15 +15,37 @@ const SHEET_NAMES_BASE: u64 = 1 << 59;
 const NAME_BASE: u64 = 1 << 58;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NameScope {
+    Worksheet(SlideId),
+    OtherSheet(String),
+}
+
+impl NameScope {
+    fn from_sheet(sheet: &ibis_doc_model::WorkbookSheet) -> Self {
+        sheet.worksheet_id().map_or_else(
+            || Self::OtherSheet(sheet.name.to_lowercase()),
+            Self::Worksheet,
+        )
+    }
+
+    fn index(&self, book: &Workbook) -> Option<usize> {
+        match self {
+            Self::Worksheet(id) => book.sheets.iter().position(|entry| entry.worksheet_id() == Some(*id)),
+            Self::OtherSheet(name) => book.sheet_index(name),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct NameKey {
-    sheet: Option<String>,
+    sheet: Option<NameScope>,
     name: String,
 }
 
 impl NameKey {
     fn new(book: &Workbook, entry: &DefinedName) -> Option<Self> {
         let sheet = match entry.sheet {
-            Some(index) => Some(book.sheets.get(index)?.name.to_lowercase()),
+            Some(index) => Some(NameScope::from_sheet(book.sheets.get(index)?)),
             None => None,
         };
         Some(Self {
@@ -34,7 +56,7 @@ impl NameKey {
 
     fn entry<'a>(&self, book: &'a Workbook) -> Option<&'a DefinedName> {
         let sheet = match &self.sheet {
-            Some(name) => Some(book.sheet_index(name)?),
+            Some(scope) => Some(scope.index(book)?),
             None => None,
         };
         book.names
@@ -170,7 +192,7 @@ impl WorksheetHost<'_> {
             .map(|sheet| {
                 book.sheets
                     .iter()
-                    .position(|entry| entry.slide == Some(sheet))
+                    .position(|entry| entry.worksheet_id() == Some(sheet))
                     .ok_or_else(unknown_name)
             })
             .transpose()
@@ -277,7 +299,7 @@ impl WorksheetHost<'_> {
         };
         let visible = address_flag(argument(2), true)?;
         let key = NameKey {
-            sheet: sheet.map(|index| book.sheets[index].name.to_lowercase()),
+            sheet: sheet.map(|index| NameScope::from_sheet(&book.sheets[index])),
             name: name.to_lowercase(),
         };
         if self.ranges.names.len() == MAX_RANGE_OBJECTS
@@ -287,6 +309,46 @@ impl WorksheetHost<'_> {
         }
         self.write_name(name.to_owned(), sheet, Some(formula), Some(visible))?;
         self.register_name(key)
+    }
+
+    pub(super) fn range_name(&mut self, range: &RangeObject, args: &[Value]) -> Result<Value, HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Range.Name takes no arguments"));
+        }
+        let (book, entries) = self.names_entries(None)?;
+        let scope = self.name_scope_index(Some(range.worksheet))?;
+        let entry = entries.into_iter()
+            .filter(|entry| entry.sheet.is_none() || entry.sheet == scope)
+            .filter(|entry| {
+                self.resolve_name_range(book, entry, range.worksheet).is_ok_and(|(sheet, areas)| {
+                    sheet == range.worksheet && areas.as_slice() == range.areas.as_ref()
+                })
+            })
+            .min_by_key(|entry| entry.sheet != scope)
+            .ok_or_else(unknown_name)?;
+        let key = NameKey::new(book, entry).ok_or_else(unknown_name)?;
+        self.register_name(key)
+    }
+
+    pub(super) fn set_range_name(
+        &mut self,
+        range: &RangeObject,
+        args: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Range.Name takes no arguments"));
+        }
+        let Some(index) = self.name_scope_index(Some(range.worksheet))? else {
+            return Err(unknown_name());
+        };
+        let book = self.name_book()?;
+        let qualifier = ibis_formats::quote_sheet(&book.sheets[index].name);
+        let formula = range.areas.iter().copied()
+            .map(|area| ibis_formats::format_ref(&qualifier, area))
+            .collect::<Vec<_>>()
+            .join(",");
+        self.add_name(None, &[value, Value::Text(formula)]).map(|_| ())
     }
 
     pub(super) fn enumerate_names(
@@ -332,7 +394,7 @@ impl WorksheetHost<'_> {
             "visible" => Some(Value::Boolean(!entry.hidden)),
             "application" => Some(Value::Object(APPLICATION_OBJECT)),
             "parent" => {
-                let sheet = entry.sheet.and_then(|index| book.sheets.get(index)?.slide);
+                let sheet = entry.sheet.and_then(|index| book.sheets.get(index)?.worksheet_id());
                 Some(Value::Object(sheet.map_or(WORKBOOK_OBJECT, |sheet| {
                     self.worksheet_object(sheet)
                 })))
@@ -487,7 +549,7 @@ impl WorksheetHost<'_> {
         }
         let context = entry
             .sheet
-            .and_then(|index| book.sheets.get(index)?.slide)
+            .and_then(|index| book.sheets.get(index)?.worksheet_id())
             .unwrap_or(worksheet);
         let mut worksheet = None;
         let mut areas = Vec::with_capacity(parts.len());
@@ -507,7 +569,7 @@ impl WorksheetHost<'_> {
                     if sheet.last.is_none() && sheet.book.is_none() && sheet.path.is_none() =>
                 {
                     book.sheet_index(&sheet.first)
-                        .and_then(|index| book.sheets[index].slide)
+                        .and_then(|index| book.sheets[index].worksheet_id())
                         .ok_or_else(invalid)?
                 }
                 Some(_) => return Err(invalid()),
@@ -537,7 +599,7 @@ impl WorksheetHost<'_> {
         let scope = book
             .sheets
             .iter()
-            .position(|entry| entry.slide == Some(worksheet));
+            .position(|entry| entry.worksheet_id() == Some(worksheet));
         let name = name.trim().to_lowercase();
         let entry = book
             .names
@@ -659,6 +721,53 @@ End Sub
             .save(workbook.presentation(), Default::default())
             .unwrap();
         check(&mut Document::new(open(bytes).unwrap().presentation));
+    }
+
+    #[test]
+    fn vba_names_resolve_hidden_worksheet_ranges_and_local_scope_after_save() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+            .unwrap();
+        let mut document = Document::new(opened.presentation);
+        let active = document.presentation().slides[0].id;
+        let source = r#"
+Sub NameHiddenRange()
+    Dim hidden As Worksheet, local As Name
+    Set hidden = Worksheets.Add(After:=Worksheets(1))
+    hidden.Name = "Name Test"
+    hidden.Visible = xlSheetVeryHidden
+    hidden.Range("B2:C3").Name = "GlobalRange"
+    hidden.Range("B2:C3").Name = "'Name Test'!LocalRange"
+    hidden.Range("A1,E4").Name = "MultipleAreas"
+    Set local = hidden.Names("LocalRange")
+    hidden.Name = "Named Sheet"
+    Debug.Print local.Name, local Is hidden.Names("LocalRange")
+    CheckHiddenNames
+End Sub
+Sub CheckHiddenNames()
+    Dim hidden As Worksheet, local As Name
+    Set hidden = Worksheets("Named Sheet")
+    Set local = hidden.Range("B2:C3").Name
+    Debug.Print hidden.Visible, hidden.Names.Count, local.Name
+    Debug.Print local Is hidden.Names("LocalRange"), local.Parent Is hidden
+    Debug.Print ThisWorkbook.Names("GlobalRange").RefersToRange.Parent Is hidden
+    Debug.Print hidden.Range("LocalRange").Address, hidden.Range("MultipleAreas").Areas.Count
+    On Error Resume Next
+    Debug.Print hidden.Range("D1").Name
+    Debug.Print Err.Number
+End Sub
+"#;
+        let expected = [
+            "2\t1\t'Named Sheet'!LocalRange", "True\tTrue", "True", "$B$2:$C$3\t2", "1004",
+        ];
+        let result = run_workbook_macro(&mut document, active, source, "NameHiddenRange", &[]).unwrap();
+        assert_eq!(result.immediate_output[0], "'Named Sheet'!LocalRange\tTrue");
+        assert_eq!(result.immediate_output[1..], expected);
+        let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = ibis_formats::open(saved).unwrap();
+        let mut document = Document::new(reopened.presentation);
+        let active = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, active, source, "CheckHiddenNames", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
     }
 
     #[test]

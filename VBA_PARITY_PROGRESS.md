@@ -890,6 +890,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - In the existing modeless form panel, Tab or Shift+Tab can move to another loaded modeless form at the end of an unrestricted tab sequence. The nested and form-level Cycle rules determine when focus must stay in the current form. The keyboard routing regression passed. Independent modeless windows, ordinary modal execution and native GUI comparison remain open.
 - The full XLSX suite passed 904 tests with all 48 opt-in fixtures enabled and zero failed or ignored. See `target/vba-gates-14/HiddenCompatibilityWorkbook.log`. Native Excel comparison has not started for this batch.
 
+### Hidden worksheet names
+
+- VBA reads and assigns `Range.Name` using real workbook and sheet-local definitions. The existing Names collection and RefersToRange now resolve hidden worksheet IDs, and handles remain valid when a hidden worksheet is renamed. The regression saves and reopens an XLSX containing a VeryHidden worksheet, a local name, a workbook name and a multi-area name.
+- The VBA-filtered XLSX suite passed 746 tests. The full XLSX suite passed 905 tests, including all 48 opt-in fixtures, with no failures or ignored cases. See `target/vba-gates-14/LatestNamedRangesVba.log`, `target/vba-gates-14/LatestNamedRangesWorkbook.log`, and `target/vba-gates-14/HiddenWorksheetNamesFinal.log`. Native comparison of name precedence and Automation errors remains open. See [Excel Range.Name](https://learn.microsoft.com/en-us/office/vba/api/excel.range.name).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.
