@@ -838,7 +838,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             set_sheet_visibility(presentation, slide, sheet, state, shape),
         SheetCommand::SetPrint { sheet: slide, print, area } => {
             let inverse = snapshot(presentation);
-            let index = workbook_index(presentation, slide)?;
+            let index = worksheet_index(presentation, slide)?;
             let name = presentation.workbook.as_ref().map(|w| w.sheets[index].name.clone()).unwrap_or_default();
             let sheet = sheet_mut(presentation, slide)?;
             sheet.print = print;

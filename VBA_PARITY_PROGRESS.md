@@ -962,6 +962,10 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - ShapeRange.Visible and LockAspectRatio work for one or multiple drawings, including drawings on hidden worksheets. Mixed values report msoTriStateMixed. Writes update members as one edit and Undo restores their previous flags. Tests verify the mixed state and the effect of locking the aspect ratio during a subsequent resize. See [ShapeRange.Visible](https://learn.microsoft.com/en-us/office/vba/api/excel.shaperange.visible) and [ShapeRange.LockAspectRatio](https://learn.microsoft.com/en-us/office/vba/api/excel.shaperange.lockaspectratio).
 - The full XLSX suite passed 920 tests with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestHiddenShapeRange.log`).
 
+### Print settings on hidden worksheets
+
+- PageSetup uses the retained worksheet identity for hidden sheet print settings and local PrintArea/PrintTitles definitions. The regression edits orientation, the header, print area and repeating rows and columns, saves and reopens the workbook, then checks Undo. The worksheet stays VeryHidden throughout.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

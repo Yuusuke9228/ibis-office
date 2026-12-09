@@ -716,7 +716,7 @@ impl WorksheetHost<'_> {
         let index = book
             .sheets
             .iter()
-            .position(|sheet| sheet.slide == Some(worksheet))
+            .position(|sheet| sheet.worksheet_id() == Some(worksheet))
             .ok_or_else(|| HostError::new(1004, "The worksheet is unavailable"))?;
         let sheet_name = &book.sheets[index].name;
         let titles = book
@@ -1672,6 +1672,51 @@ End Sub
             .collect();
         assert_eq!(titles.len(), 1);
         assert_eq!(titles[0].sheet, Some(1));
+    }
+
+    #[test]
+    fn vba_hidden_worksheet_page_setup_keeps_print_definitions_through_save_and_undo() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let active = document.presentation().slides[0].id;
+        let source = r#"
+Sub Hide()
+    With Worksheets.Add(After:=Worksheets(1))
+        .Name = "Hidden Ledger"
+        .Visible = xlSheetVeryHidden
+    End With
+End Sub
+Sub Configure()
+    With Worksheets("Hidden Ledger").PageSetup
+        .PrintArea = "$B$2:$E$10"
+        .PrintTitleRows = "$1:$2"
+        .PrintTitleColumns = "$A:$A"
+        .LeftHeader = "Quarterly report"
+        .Orientation = xlLandscape
+    End With
+End Sub
+Sub Inspect()
+    With Worksheets("Hidden Ledger").PageSetup
+        Debug.Print .PrintArea, .PrintTitleRows, .PrintTitleColumns, .LeftHeader, .Orientation
+    End With
+    Debug.Print ActiveSheet.Name, Worksheets("Hidden Ledger").Visible
+End Sub
+"#;
+        run_workbook_macro(&mut document, active, source, "Hide", &[]).unwrap();
+        let original = run_workbook_macro(&mut document, active, source, "Inspect", &[]).unwrap();
+        run_workbook_macro(&mut document, active, source, "Configure", &[]).unwrap();
+        let changed = run_workbook_macro(&mut document, active, source, "Inspect", &[]).unwrap();
+        let expected = ["$B$2:$E$10\t$1:$2\t$A:$A\tQuarterly report\t2", "Sheet1\t2"];
+        assert_eq!(changed.immediate_output, expected);
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = ibis_formats::open(bytes).unwrap();
+        let mut reopened_document = Document::new(reopened.presentation);
+        let active_reopened = reopened_document.presentation().slides[0].id;
+        let read_back = run_workbook_macro(&mut reopened_document, active_reopened, source, "Inspect", &[]).unwrap();
+        assert_eq!(read_back.immediate_output, expected);
+        assert!(document.undo());
+        let restored = run_workbook_macro(&mut document, active, source, "Inspect", &[]).unwrap();
+        assert_eq!(restored.immediate_output, original.immediate_output);
     }
 
     #[test]
