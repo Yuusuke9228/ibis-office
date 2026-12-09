@@ -858,6 +858,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The form host reads saved `Cycle` from MSForms data and exposes the property on UserForm, Frame, and Page. Tab and Shift+Tab wrap within the nearest Frame or Page using `fmCycleCurrentForm`. VBA changes take effect immediately and invalid input leaves the current mode intact. Keyboard focus between separate modeless windows and designer editing of Cycle remain open. See [MSForms Cycle](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/cycle-property).
 - The full XLSX suite passed 899 tests, including all 48 opt-in fixtures, with zero failed or ignored. See `target/vba-gates-14/CurrentFormCyclesFinal.log`. The Windows ARM64 compile check passed before the final Page-property dispatch fix. Native Excel and GUI comparison remain deferred.
 
+### Worksheet functions and SQL view completion
+
+- VBA exposes 13 additional existing calculator functions, including Pi, IsoWeekNum, Permutationa, PDuration and Rri. Pi is a zero-argument method. IsoWeekNum adapts Automation Date inputs to the workbook date system. Rust covers the 2020/2021 ISO week boundary, the 1904 date system, named arguments, result subtypes, and error values.
+- The embedded SQL editor uses view definitions from preceding SQL statements and imported schema files. It suggests explicitly declared or projected column names, handles view replacement for the selected dialect, and removes dropped views from the batch catalog. Rust tests cover qualified view names, SQL Server CREATE OR ALTER, GO separators and statement order. See [SQL Server CREATE VIEW](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-view-transact-sql) and [PostgreSQL CREATE VIEW](https://www.postgresql.org/docs/current/sql-createview.htm).
+- The full XLSX library suite passed all 901 tests with 48 opt-in fixtures enabled. The desktop app built on macOS. See `target/vba-gates-14/LatestSqlWorkbookFull.log` and `target/vba-gates-14/LatestSqlAppBuild.log`.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

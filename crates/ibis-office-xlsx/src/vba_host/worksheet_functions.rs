@@ -184,7 +184,7 @@ fn holiday_range_cell_count(book: &BookView<'_>, range: &RangeObject) -> Result<
 fn calendar_date_argument(function: &str, index: usize) -> bool {
     match function {
         "DAYS" | "NETWORKDAYS" | "NETWORKDAYS.INTL" if index < 2 => true,
-        "EDATE" | "EOMONTH" | "WORKDAY" | "WORKDAY.INTL" if index == 0 => true,
+        "EDATE" | "EOMONTH" | "WORKDAY" | "WORKDAY.INTL" | "ISOWEEKNUM" if index == 0 => true,
         _ => holiday_argument(function) == Some(index),
     }
 }
@@ -447,7 +447,7 @@ impl WorksheetHost<'_> {
                 self.function_argument(value, &book, &mut remaining, scalar)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if arguments.is_empty() {
+        if arguments.is_empty() && !additional.is_some_and(|(info, _)| info.min_args == 0) {
             return Err(HostError::new(
                 449,
                 "A worksheet function argument is required",
@@ -795,7 +795,12 @@ mod tests {
             assert!(names.insert(member.clone()), "duplicate {member}");
             assert_eq!(super::signature(&member), Some((formula, Some(returns.value_type()))));
             assert!(ibis_calc::functions::lookup(formula).is_some(), "{formula}");
-            assert!(!super::function_parameters(formula).is_empty(), "{formula}");
+            let (info, _) = super::catalog::function(formula).unwrap();
+            assert_eq!(
+                super::function_parameters(formula).len(),
+                usize::from(info.max_args).min(super::RANGE_COMBINATION_PARAMETERS.len()),
+                "{formula}",
+            );
         }
     }
 
@@ -967,6 +972,46 @@ End Sub
                 "13",
                 "449",
             ]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_numeric_functions_support_zero_arguments_and_iso_year_boundaries() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub NumericFunctions()
+    Dim wf As WorksheetFunction, monday As Date
+    Set wf = Application.WorksheetFunction
+    monday = DateSerial(2021, 1, 4)
+    Debug.Print Round(wf.Pi(), 8), VarType(wf.Pi())
+    Debug.Print Round(wf.Ln(2), 8), wf.Log10(Arg1:=1000), wf.Arabic("MMXXVI")
+    Debug.Print wf.IsEven(-2.9), wf.IsOdd(-3.9), VarType(wf.IsOdd(2))
+    Debug.Print wf.Permut(5, 3), wf.Permutationa(5, 3), wf.MultiNomial(2, 3)
+    Debug.Print wf.Standardize(Arg3:=5, Arg1:=20, Arg2:=10)
+    Debug.Print Round(wf.PDuration(0.1, 100, 110), 8), Round(wf.Rri(1, 100, 110), 8)
+    Debug.Print wf.IsoWeekNum(monday - 1), wf.IsoWeekNum(monday)
+    ThisWorkbook.Date1904 = True
+    Debug.Print wf.IsoWeekNum(monday), wf.IsoWeekNum(CDbl(monday) - 1462)
+    On Error Resume Next
+    Debug.Print wf.Pi(1)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.Ln(0)
+    Debug.Print Err.Number, CStr(Application.Ln(0))
+    Err.Clear
+    Debug.Print wf.Standardize(2, 1, 0)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let output =
+            run_workbook_macro(&mut document, sheet, source, "NumericFunctions", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "3.14159265\t5", "0.69314718\t3\t2026", "True\tTrue\t11", "60\t125\t10",
+                "2", "1\t0.1", "53\t1", "1\t1", "450", "1004\tError 2036", "1004",
+            ],
         );
     }
 

@@ -858,7 +858,7 @@ fn sql_statement(sql: &str, caret: usize) -> Range<usize> {
     start..sql.len()
 }
 
-/// Read CREATE TABLE definitions from a schema export.
+/// Read table and view definitions from a schema export.
 pub(super) fn imported_table_schema(sql: &str) -> TableSchema {
     batch_table_schema(
         sql.trim_start_matches('\u{feff}'),
@@ -879,7 +879,7 @@ fn batch_table_schema<'a>(
             if is_comment(token) {
                 return None;
             }
-            if dialect == Dialect::Generic && token.eq_ignore_ascii_case("GO") {
+            if matches!(dialect, Dialect::Generic | Dialect::SqlServer) && token.eq_ignore_ascii_case("GO") {
                 let start = sql[..offset.start].rfind('\n').map_or(0, |index| index + 1);
                 let end = sql[offset.end..]
                     .find('\n')
@@ -901,6 +901,21 @@ fn batch_table_schema<'a>(
         if !create && !verb.eq_ignore_ascii_case("DROP") {
             continue;
         }
+        let mut replaces_view = false;
+        if create && let [or_word, action, tail @ ..] = rest
+            && or_word.eq_ignore_ascii_case("OR")
+        {
+            replaces_view = match dialect {
+                Dialect::Generic => matches_any(action, &["REPLACE", "ALTER"]),
+                Dialect::PostgreSql | Dialect::MySql => action.eq_ignore_ascii_case("REPLACE"),
+                Dialect::SqlServer => action.eq_ignore_ascii_case("ALTER"),
+                _ => false,
+            };
+            if !replaces_view {
+                continue;
+            }
+            rest = tail;
+        }
         if create
             && rest
                 .first()
@@ -908,10 +923,11 @@ fn batch_table_schema<'a>(
         {
             rest = &rest[1..];
         }
-        let Some((table, mut rest)) = rest.split_first() else {
+        let Some((kind, mut rest)) = rest.split_first() else {
             continue;
         };
-        if !table.eq_ignore_ascii_case("TABLE") {
+        let view = kind.eq_ignore_ascii_case("VIEW");
+        if !view && (replaces_view || !kind.eq_ignore_ascii_case("TABLE")) {
             continue;
         }
         let guard: &[&str] = if create {
@@ -950,6 +966,35 @@ fn batch_table_schema<'a>(
             continue;
         }
         if guarded && tables.contains_key(&key) {
+            continue;
+        }
+        if view {
+            let (names, rest) = parenthesized(rest)
+                .map_or((None, rest), |(names, rest)| (Some(names), rest));
+            let [as_word, query @ ..] = rest else {
+                continue;
+            };
+            if !as_word.eq_ignore_ascii_case("AS") || query.is_empty() {
+                continue;
+            }
+            let columns = if let Some(names) = names {
+                let Some(columns) = names.split(|token| *token == ",")
+                    .map(|part| match part {
+                        [name] if is_source_name(name) => Some(identifier_text(name).into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>() else {
+                        continue;
+                    };
+                columns
+            } else {
+                let mut ctes = TableSchema::new();
+                cte_schema(query, &tables, &mut ctes);
+                projection_names(query, &tables, &ctes, 0)
+            };
+            if !columns.is_empty() {
+                tables.to_mut().insert(key, (name, columns));
+            }
             continue;
         }
         if let [as_word, query @ ..] = rest
@@ -2809,6 +2854,27 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn embedded_sql_completes_views_with_projected_and_declared_column_names() {
+        let catalog = super::imported_table_schema(
+            "CREATE TABLE sales (sku INT, price INT);\nGO\nCREATE VIEW reporting.sales_view AS SELECT sku, price AS amount FROM sales;\nGO\nCREATE VIEW display (product, total) AS SELECT * FROM reporting.sales_view;",
+        );
+        assert_eq!(catalog["reporting.sales_view"].1, ["sku", "amount"]);
+        assert_eq!(catalog["display"].1, ["product", "total"]);
+        let q = "cn = \"Provider=MSOLEDBSQL;\"\nq = \"CREATE VIEW headline (quantity) AS SELECT 1; CREATE OR ALTER VIEW headline (gross) AS SELECT 2; SELECT v. FROM headline v\"";
+        let cursor = q.find("v. FROM").unwrap() + "v.".len();
+        assert_eq!(
+            complete(q, cursor).unwrap().1,
+            [("gross".into(), SuggestionKind::Column)]
+        );
+        let q = "q = \"CREATE VIEW headline AS SELECT 1 AS total; DROP VIEW IF EXISTS headline; SELECT v. FROM headline v\"";
+        let cursor = q.find("v. FROM").unwrap() + "v.".len();
+        assert!(complete(q, cursor).unwrap().1.is_empty());
+        let q = "q = \"SELECT v. FROM later v; CREATE VIEW later AS SELECT 1 AS total\"";
+        let cursor = q.find("v. FROM").unwrap() + "v.".len();
+        assert!(complete(q, cursor).unwrap().1.is_empty());
     }
 
     #[test]
