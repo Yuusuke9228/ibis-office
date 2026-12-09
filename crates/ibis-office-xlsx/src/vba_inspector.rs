@@ -9051,6 +9051,60 @@ End Sub
     }
 
     #[test]
+    fn vba_designer_text_alignment_round_trips_in_a_macro_enabled_workbook() {
+        use super::form::{ControlEdit, ControlTarget, NewControl};
+        use crate::vba_host::FormTextAlign;
+
+        let workbook = ibis_formats::open(
+            ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap(),
+        ).unwrap();
+        let bytes = workbook.source.save_with_new_workbook_vba_project(
+            &workbook.presentation,
+            |book, sheets| {
+                super::writer::create_workbook_project("Sub Main()\nEnd Sub", book, sheets)
+                    .and_then(super::writer::append_blank_form)
+                    .map_err(ibis_formats::Error::new)
+            },
+        ).unwrap();
+        let workbook = ibis_formats::open(bytes).unwrap();
+        let original = workbook.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+        let original = super::writer::edit_form_controls(
+            original, "UserForm1", &ControlEdit::Append(NewControl::Label),
+        ).unwrap();
+        let edited = super::writer::edit_form_controls(
+            original.clone(),
+            "UserForm1",
+            &ControlEdit::TextAlignment {
+                target: ControlTarget::Root("Label1".into()),
+                alignment: FormTextAlign::Right,
+            },
+        ).unwrap();
+        let bytes = workbook.source.save_with_workbook_vba_project(
+            &workbook.presentation, edited, Default::default(),
+        ).unwrap();
+        let reopened = ibis_formats::open(bytes).unwrap();
+        let saved = reopened.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+        let modules = inspect_project(saved.clone()).unwrap();
+        let form = modules.iter().find(|m| m.name == "UserForm1").unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let objects = form.form_objects.as_deref().unwrap();
+        assert_eq!(design.control_text_alignment(objects, 0), Some(FormTextAlign::Right));
+        assert_eq!(design.instantiate("UserForm1", objects).unwrap().controls[0].editing.text_align, FormTextAlign::Right);
+
+        let mut before = cfb::CompoundFile::open(std::io::Cursor::new(original)).unwrap();
+        let mut after = cfb::CompoundFile::open(std::io::Cursor::new(saved)).unwrap();
+        let before_paths: Vec<_> = before.walk().filter(|entry| entry.is_stream())
+            .map(|entry| entry.path().to_owned()).collect();
+        assert_eq!(before_paths.len(), after.walk().filter(|entry| entry.is_stream()).count());
+        for path in before_paths {
+            let previous = super::read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
+            let actual = super::read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
+            let changed = matches!(path.to_str(), Some("/UserForm1/f" | "/UserForm1/o"));
+            assert_eq!(previous != actual, changed, "{}", path.display());
+        }
+    }
+
+    #[test]
     fn vba_saves_form_frame_and_page_cycle_without_rewriting_other_streams() {
         use super::form::{ControlEdit, CycleTarget, NewControl};
 
