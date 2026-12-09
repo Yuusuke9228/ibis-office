@@ -852,6 +852,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The worksheet calculator exposes all 12 database functions through VBA's WorksheetFunction object, including DSum, DGet, DCountA, and the two variance functions. Rust verifies named arguments, text and numeric Variant results, multiple and missing matches, and the difference between a WorksheetFunction error and an Application error value. See [WorksheetFunction DSum](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.dsum) and [Range.Item](https://learn.microsoft.com/en-us/office/vba/api/excel.range.item).
 - The full XLSX library suite passed 898 tests with all 48 opt-in fixtures enabled. See `target/vba-gates-14/WorksheetDatabaseAndRangeFull.log`. Native comparison for the new cases remains open.
 
+### UserForm tab cycles and reference navigation
+
+- The project editor's Go to Definition can display cached reference-member signatures when there is no local source location. The receiver follows the registered library identity and version through chained calls and does not substitute similarly named types from higher-priority libraries. Rust verifies the exact aliased target and local shadowing.
+- The form host reads saved `Cycle` from MSForms data and exposes the property on UserForm, Frame, and Page. Tab and Shift+Tab wrap within the nearest Frame or Page using `fmCycleCurrentForm`. VBA changes take effect immediately and invalid input leaves the current mode intact. Keyboard focus between separate modeless windows and designer editing of Cycle remain open. See [MSForms Cycle](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/cycle-property).
+- The full XLSX suite passed 899 tests, including all 48 opt-in fixtures, with zero failed or ignored. See `target/vba-gates-14/CurrentFormCyclesFinal.log`. The Windows ARM64 compile check passed before the final Page-property dispatch fix. Native Excel and GUI comparison remain deferred.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

@@ -27,6 +27,21 @@ pub(super) struct CatalogType {
     pub members: Vec<CatalogMember>,
 }
 
+impl CatalogType {
+    pub(super) fn member_detail(&self, name: &str) -> Option<String> {
+        let mut members = self.members.iter().filter(|member| member.name.eq_ignore_ascii_case(name));
+        let first = members.next()?;
+        let mut result = format!("{}.{}.{}", self.library, self.name, first.name);
+        for member in std::iter::once(first).chain(members) {
+            if !member.detail.is_empty() {
+                result.push('\n');
+                result.push_str(&member.detail);
+            }
+        }
+        Some(result)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct CatalogMember {
     pub name: String,
@@ -63,22 +78,9 @@ impl BrowserResult {
             .catalog_type
             .as_ref()
             .ok_or("No registered type was selected")?;
-        let members: Vec<_> = catalog
-            .members
-            .iter()
-            .filter(|member| member.name.eq_ignore_ascii_case(name))
-            .collect();
-        let first = members.first().ok_or_else(|| {
-            format!(
-                "Member {name} was not found in {}.{}",
-                catalog.library, catalog.name
-            )
+        self.message = catalog.member_detail(name).ok_or_else(|| {
+            format!("Member {name} was not found in {}.{}", catalog.library, catalog.name)
         })?;
-        self.message = format!("{}.{}.{}", catalog.library, catalog.name, first.name);
-        for member in members {
-            self.message.push('\n');
-            self.message.push_str(&member.detail);
-        }
         Ok(())
     }
 }

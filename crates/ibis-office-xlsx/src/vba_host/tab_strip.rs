@@ -387,7 +387,7 @@ impl WorksheetHost<'_> {
             .enumerate()
             .find(|(_, tab)| tab.id == id)
             .ok_or_else(missing_tab)?;
-        if matches!(member, "controls" | "activecontrol")
+        if matches!(member, "controls" | "activecontrol" | "cycle")
             && let Some(page) = tab.page
         {
             return self.form_member(
@@ -446,6 +446,9 @@ impl WorksheetHost<'_> {
             .iter()
             .position(|tab| tab.id == id)
             .ok_or_else(missing_tab)?;
+        if member == "cycle" && let Some(page) = tabs.items[index].page {
+            return self.set_form_member(ObjectHandle(CONTROL_HANDLE_MASK | page as u64), member, arguments, value);
+        }
         if member == "index" {
             let next = range_geometry_argument(Some(&value))?
                 .and_then(|index| usize::try_from(index).ok())

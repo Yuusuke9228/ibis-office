@@ -195,6 +195,7 @@ pub(super) struct FormDesign {
     width: f64,
     height: f64,
     displayed_size_offset: Option<usize>,
+    cycle_within: bool,
     caption: Option<String>,
     frame_caption: Option<String>,
     frame_tag: Option<String>,
@@ -663,6 +664,7 @@ impl FormDesign {
             width,
             height,
             displayed_size_offset,
+            cycle_within: data[16] == 2,
             caption,
             frame_caption: None,
             frame_tag: None,
@@ -683,7 +685,8 @@ impl FormDesign {
 
     pub fn instantiate(&self, name: &str, objects: &[u8]) -> Result<RuntimeForm, String> {
         let mut controls = Vec::new();
-        self.append_controls(objects, None, &mut controls)?;
+        let mut visibility = crate::vba_host::FormVisibility::default();
+        self.append_controls(objects, None, &mut controls, &mut visibility.tab_cycles)?;
         Ok(RuntimeForm {
             tag: self.frame_tag.clone().unwrap_or_default(),
             name: name.into(),
@@ -692,7 +695,7 @@ impl FormDesign {
             height: self.height,
             controls,
             close_requested: false,
-            visibility: Default::default(),
+            visibility,
             abrupt_end: false,
             return_integer: None,
             focus: Default::default(),
@@ -747,7 +750,11 @@ impl FormDesign {
         objects: &[u8],
         parent: Option<usize>,
         controls: &mut Vec<RuntimeControl>,
+        tab_cycles: &mut std::collections::BTreeSet<Option<usize>>,
     ) -> Result<(), String> {
+        if self.cycle_within {
+            tab_cycles.insert(parent);
+        }
         let mut stream = Reader::new(objects);
         for (index, site) in self.sites.iter().enumerate() {
             if controls.len() >= 1024 {
@@ -764,7 +771,7 @@ impl FormDesign {
                     .ok_or("UserForm MultiPage storage is unavailable")?
                     .as_ref()
                     .map_err(String::clone)?;
-                design.instantiate(site, parent, left, top, controls)?;
+                design.instantiate(site, parent, left, top, controls, tab_cycles)?;
                 continue;
             }
             if site.kind == 14 {
@@ -799,7 +806,7 @@ impl FormDesign {
                     enabled: true,
                     visible: site.visible,
                 });
-                frame.append_controls(objects, Some(frame_index), controls)?;
+                frame.append_controls(objects, Some(frame_index), controls, tab_cycles)?;
                 continue;
             }
             let bytes = stream.take(site.object_length)?;
@@ -7544,6 +7551,20 @@ End Sub
             .empty_template("UserForm2")
             .unwrap();
         assert_eq!(FormDesign::read(blank).unwrap().caption(), Some("UserForm2"));
+    }
+
+    #[test]
+    fn vba_form_reads_persisted_cycle_without_changing_adjacent_fields() {
+        let mask = (1u32 << 6) | (1 << 16) | (1 << 17);
+        let mut body = mask.to_le_bytes().to_vec();
+        body.extend((1u32 << 15).to_le_bytes());
+        body.extend([2, 1, 0xab, 0xcd]);
+        let mut bytes = super::persisted_record(0x0400, &body).unwrap();
+        bytes.extend([0; 8]);
+        let form = FormDesign::read(bytes.clone()).unwrap();
+        let runtime = form.instantiate("UserForm1", &[]).unwrap();
+        assert!(runtime.visibility.tab_cycles.contains(&None));
+        assert_eq!(form.bytes, bytes);
     }
 
     #[test]

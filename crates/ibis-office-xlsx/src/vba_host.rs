@@ -633,6 +633,7 @@ impl fmt::Debug for RuntimeForm {
 
 #[derive(Clone, Default)]
 pub(crate) struct FormVisibility {
+    pub(crate) tab_cycles: BTreeSet<Option<usize>>,
     pub(crate) active: bool,
     pub(crate) hide_requested: bool,
     pub(crate) pointer_procedures: BTreeSet<String>,
@@ -697,6 +698,17 @@ pub(crate) struct FormControlFocus {
 }
 
 impl RuntimeForm {
+    fn cycle_container(&self, object: ObjectHandle, index: Option<usize>) -> Option<Option<usize>> {
+        if object == FORM_OBJECT {
+            Some(None)
+        } else {
+            index.filter(|&index| {
+                self.contains_control(index)
+                    && matches!(self.controls[index].kind, ControlKind::Frame | ControlKind::Page)
+            }).map(Some)
+        }
+    }
+
     pub(crate) fn bind_workbook(
         &mut self, workbook: &ibis_doc_model::Presentation, worksheet: SlideId,
     ) -> Result<(), String> {
@@ -2764,6 +2776,10 @@ impl WorksheetHost<'_> {
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
         }
+        if name == "cycle" && let Some(container) = form.cycle_container(object, parent) {
+            let value = if form.visibility.tab_cycles.contains(&container) { 2 } else { 0 };
+            return Ok(Some(Value::Long(value)));
+        }
         if object == FORM_OBJECT {
             match name {
                 "visible" => return Ok(Some(Value::Boolean(form.visibility.visible()))),
@@ -3060,6 +3076,14 @@ impl WorksheetHost<'_> {
                 return Ok(());
             }
             return Err(HostError::new(13, "UserForm property requires text"));
+        }
+        if name == "cycle" && let Some(container) = form.cycle_container(object, index) {
+            match form_point(value, false)?.ceil() {
+                0.0 => { form.visibility.tab_cycles.remove(&container); }
+                2.0 => { form.visibility.tab_cycles.insert(container); }
+                _ => return Err(HostError::new(380, "Invalid Cycle value")),
+            }
+            return Ok(());
         }
         if object == FORM_OBJECT && matches!(name, "width" | "height") {
             let dimension = form_point(value, true)?;
@@ -7327,6 +7351,8 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmstyledropdowncombo" => Value::Integer(0),
         "fmliststyleplain" => Value::Integer(0),
         "fmliststyleoption" => Value::Integer(1),
+        "fmcycleallforms" => Value::Long(0),
+        "fmcyclecurrentform" => Value::Long(2),
         "fmmultiselectsingle" => Value::Integer(0),
         "fmmultiselectmulti" => Value::Integer(1),
         "fmmultiselectextended" => Value::Integer(2),
@@ -10737,6 +10763,19 @@ Sub Tabs()
     Input2.TabIndex = -1
     Debug.Print Err.Number, Input2.TabIndex
 End Sub
+Sub TestCycle()
+    Debug.Print Me.Cycle, Frame1.Cycle, MultiPage1.Pages(0).Cycle
+    Me.Cycle = MSForms.fmCycleCurrentForm
+    Frame1.Cycle = 1.1
+    MultiPage1.Pages(0).Cycle = fmCycleCurrentForm
+    Debug.Print Me.Cycle, Frame1.Cycle, MultiPage1.Pages(0).Cycle
+    On Error Resume Next
+    Frame1.Cycle = 1
+    Debug.Print Err.Number, Frame1.Cycle
+    Err.Clear
+    Frame1.Cycle = fmCycleAllForms
+    Debug.Print Frame1.Cycle
+End Sub
 Sub InspectControls(ByVal wideIndex As Variant)
     Dim children As Object
     Dim smallIndex As Byte
@@ -10950,6 +10989,14 @@ End Sub
                 .immediate_output,
             ["2\t1\t0\tTrue\t-1", "3\t0", "380\t3"]
         );
+        assert_eq!(
+            macro_
+                .invoke_form(&mut document, worksheet, "TestCycle", &mut form, &mut true)
+                .unwrap()
+                .immediate_output,
+            ["0\t0\t0", "2\t2\t2", "380\t2", "0"],
+        );
+        assert_eq!(form.visibility.tab_cycles, [None, Some(6)].into());
         assert_eq!(
             macro_
                 .invoke_form_with_arguments(

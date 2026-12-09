@@ -367,6 +367,11 @@ fn pointer_arguments(target: PointerTarget, button: i16, input: PointerInput) ->
 }
 
 fn form_tab_target(model: &RuntimeForm, focused: Option<usize>, backwards: bool) -> Option<usize> {
+    // The nearest cycling Frame or Page owns the tab loop of its descendants.
+    let container = focused.and_then(|index| {
+        std::iter::successors(model.controls[index].parent, |&index| model.controls[index].parent)
+            .find(|index| model.visibility.tab_cycles.contains(&Some(*index)))
+    });
     let mut order: Vec<_> = model
         .controls
         .iter()
@@ -377,7 +382,7 @@ fn form_tab_target(model: &RuntimeForm, focused: Option<usize>, backwards: bool)
                 && control.kind != ControlKind::Frame
                 && model.control_enabled(*index)
         })
-        .map(|(index, _)| {
+        .filter_map(|(index, _)| {
             let mut path = Vec::new();
             let mut next = Some(index);
             while let Some(index) = next {
@@ -385,8 +390,11 @@ fn form_tab_target(model: &RuntimeForm, focused: Option<usize>, backwards: bool)
                 path.push((control.tab_index < 0, control.tab_index, index));
                 next = control.parent;
             }
+            if container.is_some_and(|container| !path.iter().any(|&(_, _, index)| index == container)) {
+                return None;
+            }
             path.reverse();
-            (path, index)
+            Some((path, index))
         })
         .collect();
     order.sort_unstable();
@@ -3969,6 +3977,30 @@ End Sub
         assert_eq!(form.tab_target(None, false), None);
         assert_eq!(form.command_for_key("enter", None), None);
         assert_eq!(form.command_for_key("escape", None), None);
+
+        let make_tabbable = |control: &mut RuntimeControl, index, parent| {
+            control.tab_index = index;
+            control.tab_stop = true;
+            control.enabled = true;
+            control.visible = true;
+            control.parent = parent;
+        };
+        make_tabbable(&mut form.model.controls[0], 0, Some(2));
+        make_tabbable(&mut form.model.controls[1], 1, Some(2));
+        let mut frame = form.model.controls[0].clone();
+        frame.kind = ControlKind::Frame;
+        make_tabbable(&mut frame, 0, None);
+        let mut outside = form.model.controls[1].clone();
+        make_tabbable(&mut outside, 1, None);
+        form.model.controls.extend([frame, outside]);
+        assert_eq!(form.tab_target(Some(1), false), Some(3));
+        assert_eq!(form.tab_target(Some(0), true), Some(3));
+        form.model.visibility.tab_cycles.insert(Some(2));
+        assert_eq!(form.tab_target(Some(1), false), Some(0));
+        assert_eq!(form.tab_target(Some(0), true), Some(1));
+        assert_eq!(form.tab_target(Some(3), false), Some(0));
+        form.model.controls[0].enabled = false;
+        assert_eq!(form.tab_target(Some(1), false), Some(1));
         assert!(form.model.return_integer.is_none());
     }
 

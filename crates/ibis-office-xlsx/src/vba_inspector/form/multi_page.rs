@@ -544,6 +544,7 @@ impl Design {
         left: f64,
         top: f64,
         controls: &mut Vec<RuntimeControl>,
+        tab_cycles: &mut std::collections::BTreeSet<Option<usize>>,
     ) -> Result<(), String> {
         let container = controls.len();
         controls.push(RuntimeControl {
@@ -585,7 +586,7 @@ impl Design {
             ));
             layout
                 .design
-                .append_controls(&layout.objects, Some(page), controls)?;
+                .append_controls(&layout.objects, Some(page), controls, tab_cycles)?;
         }
         controls[container].tabs = Some(tabs);
         Ok(())

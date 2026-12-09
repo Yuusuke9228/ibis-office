@@ -583,8 +583,12 @@ impl SlideEditor {
             .completions
             .definition_destination(panel.code.read(cx))
         else {
+            let details = panel
+                .completions
+                .reference_definition_at(panel.code.read(cx))
+                .unwrap_or_else(|| text("xlsx.vba-definition-not-found").to_string());
             panel.output.update(cx, |field, cx| {
-                field.set_value(text("xlsx.vba-definition-not-found"), window, cx);
+                field.set_value(details, window, cx);
             });
             return;
         };

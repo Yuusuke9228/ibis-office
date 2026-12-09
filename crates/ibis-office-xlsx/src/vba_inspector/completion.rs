@@ -1354,6 +1354,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Controls", Controls),
                     member("ActiveControl", Control),
+                    property("Cycle", "fmCycle"),
                     property("Hide", "Sub"),
                     property("Visible", "Boolean"),
                     property("Tag", "String"),
@@ -1369,6 +1370,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Controls", Controls),
                     member("ActiveControl", Control),
+                    property("Cycle", "fmCycle"),
                     property("Parent", "Object"),
                     property("Move", "([Left], [Top], [Width], [Height], [Layout])"),
                     property("Caption", "String"),
@@ -1918,6 +1920,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Controls", Controls),
                     member("ActiveControl", Control),
+                    property("Cycle", "fmCycle"),
                     member("Parent", MultiPage),
                     property("Name", "String"),
                     property("Index", "Integer"),
@@ -4005,6 +4008,12 @@ impl EditorCompletions {
         Some((module, link.target_selection_range.start))
     }
 
+    pub(super) fn reference_definition_at(&self, editor: &EditorState) -> Option<String> {
+        let source = editor.text();
+        let offset = source.position_to_offset(&editor.cursor_position());
+        reference_definition(&source.to_string(), offset, &self.context.borrow())
+    }
+
     pub(crate) fn install(
         self: &Rc<Self>,
         editor: &mut EditorState,
@@ -4106,6 +4115,23 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
         module_qualifier,
         origin: line_start + token.range.start..line_start + token.range.end,
     })
+}
+
+fn reference_definition(source: &str, offset: usize, context: &ModuleContext) -> Option<String> {
+    let lookup = definition_use(source, offset)?;
+    let symbols = symbols(source, offset);
+    let receiver = lookup.receiver?;
+    if let Some(catalogs) = enum_scope(&receiver, &symbols, context) {
+        return catalogs
+            .into_iter()
+            .find_map(|catalog| catalog.member_detail(&lookup.name));
+    }
+    let ReceiverType::Registered(result) =
+        receiver.resolve(&source[..lookup.origin.start], &symbols, context)?
+    else {
+        return None;
+    };
+    registered_return(context, &result)?.member_detail(&lookup.name)
 }
 
 fn definition_link(
@@ -5365,7 +5391,7 @@ End Function
             enumeration: false,
             members: vec![CatalogMember {
                 name: member,
-                detail: String::new(),
+                detail: "Property Get".into(),
                 kind: lsp_types::CompletionItemKind::PROPERTY,
                 result,
                 enum_value: None,
@@ -5423,6 +5449,16 @@ End Function
         ));
         assert_eq!(complete(chain), ["Owner"]);
         assert_eq!(complete(&format!("{chain}Owner.")), ["Owner"]);
+        let definition = |source: &str| {
+            let offset = source.rfind("Owner").unwrap();
+            super::reference_definition(source, offset, &provider.context.borrow())
+        };
+        assert_eq!(
+            definition(&format!("{chain}Owner")),
+            Some("Aliased.Entry.Owner\nProperty Get".to_owned())
+        );
+        let shadowed = "Sub Test()\nDim source As Long\nDebug.Print source.Open(1).Owner";
+        assert_eq!(definition(shadowed), None);
     }
 
     #[test]
