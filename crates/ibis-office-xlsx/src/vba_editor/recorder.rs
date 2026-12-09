@@ -15,7 +15,7 @@ use ibis_calc::{
 use ibis_doc_model::{
     CellAlign, CellInput, CellRange, CellUnderline, CellVerticalAlign, Command, EMU_PER_POINT,
     Presentation, Rgb, SheetCommand, SlideId, StyleChange,
-    sheet::{CalcMode, SheetPrint},
+    sheet::{CalcMode, SheetPrint, SheetState},
     sheet_command::{Axis, SortBy},
 };
 
@@ -127,6 +127,23 @@ impl Recording {
                             .collect::<Vec<_>>()
                     });
                     capture.record_sheet_move(book, order, *sheet, *to);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::HideSheet { sheet, .. }
+                    | SheetCommand::SetSheetVisibility { sheet, .. }) => {
+                    let state = match command {
+                        Command::Sheet(SheetCommand::HideSheet { hidden: true, .. })
+                        | Command::Sheet(SheetCommand::SetSheetVisibility { state: SheetState::Hidden, .. }) => "xlSheetHidden",
+                        Command::Sheet(SheetCommand::SetSheetVisibility { state: SheetState::VeryHidden, .. }) => "xlSheetVeryHidden",
+                        _ => "xlSheetVisible",
+                    };
+                    if capture.select_sheet(book, *sheet) && capture.reserve_writes(1) {
+                        let receiver = capture.worksheet_receiver(*sheet);
+                        capture.write_statement(&format!("{receiver}.Visible = {state}"));
+                    }
                     if capture.overflowed {
                         return capture;
                     }
@@ -1401,7 +1418,10 @@ impl Recording {
         self.renamed_in_batch
             .get(&sheet)
             .map(|name| Cow::Owned(name.clone()))
-            .or_else(|| book.slide(sheet)?.name.as_deref().map(Cow::Borrowed))
+            .or_else(|| {
+                ibis_doc_model::sheet_calc::worksheet_tabs(book)
+                    .find_map(|(id, name)| (id == Some(sheet)).then_some(Cow::Borrowed(name)))
+            })
     }
 
     fn reserve_writes(&mut self, count: usize) -> bool {
@@ -2578,6 +2598,47 @@ End Sub"#;
         assert_eq!(actual.undo_len(), 1);
         assert!(actual.undo());
         assert_eq!(actual.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_recorder_replays_worksheet_visibility_from_hidden_and_visible_tabs() {
+        use ibis_doc_model::SheetState;
+
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let first = expected.presentation().slides[0].id;
+        let sheet = expected.ids().new_slide_id();
+        let shape = expected.ids().new_shape_id();
+        let second = expected.ids().new_slide_id();
+        let second_shape = expected.ids().new_shape_id();
+        expected.execute(vec![
+            Command::Sheet(SheetCommand::AddSheet { sheet, shape, index: 1, name: "Hidden Start".into() }),
+            Command::Sheet(SheetCommand::AddSheet { sheet: second, shape: second_shape, index: 2, name: "Hidden End".into() }),
+            Command::Sheet(SheetCommand::HideSheet { sheet, index: 1, hidden: true, shape }),
+        ]).unwrap();
+        let original = expected.presentation().clone();
+        let commands = [
+            SheetCommand::HideSheet { sheet, index: 1, hidden: false, shape },
+            SheetCommand::HideSheet { sheet, index: 1, hidden: true, shape },
+            SheetCommand::SetSheetVisibility {
+                sheet: second, index: 2, state: SheetState::VeryHidden, shape: second_shape,
+            },
+        ].map(Command::Sheet);
+        expected.execute(commands.to_vec()).unwrap();
+
+        let mut recording = Recording::default();
+        recording.append(recording.capture(&commands, &original));
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        for constant in ["xlSheetVisible", "xlSheetHidden", "xlSheetVeryHidden"] {
+            assert!(source.contains(&format!(".Visible = {constant}")));
+        }
+        let mut actual = Document::new(original);
+        crate::vba_host::run_workbook_macro(&mut actual, first, &source, &procedure, &[]).unwrap();
+        let states = |document: &Document| {
+            document.presentation().workbook.as_ref().unwrap().sheets
+                .iter().map(|entry| (entry.name.clone(), entry.state)).collect::<Vec<_>>()
+        };
+        assert_eq!(states(&actual), states(&expected));
     }
 
     #[test]

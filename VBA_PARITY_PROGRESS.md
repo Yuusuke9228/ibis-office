@@ -895,6 +895,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - VBA reads and assigns `Range.Name` using real workbook and sheet-local definitions. The existing Names collection and RefersToRange now resolve hidden worksheet IDs, and handles remain valid when a hidden worksheet is renamed. The regression saves and reopens an XLSX containing a VeryHidden worksheet, a local name, a workbook name and a multi-area name.
 - The VBA-filtered XLSX suite passed 746 tests. The full XLSX suite passed 905 tests, including all 48 opt-in fixtures, with no failures or ignored cases. See `target/vba-gates-14/LatestNamedRangesVba.log`, `target/vba-gates-14/LatestNamedRangesWorkbook.log`, and `target/vba-gates-14/HiddenWorksheetNamesFinal.log`. Native comparison of name precedence and Automation errors remains open. See [Excel Range.Name](https://learn.microsoft.com/en-us/office/vba/api/excel.range.name).
 
+### Hidden worksheet calculation and macro recording
+
+- Range.Calculate and CalculateRowMajorOrder now resolve the retained grid after its worksheet is hidden. In manual mode the worksheet calculation handler observes the refreshed value. The regression checks both visible and hidden worksheets, with the edit and recalculation retained in the existing Undo flow.
+- The macro recorder emits Worksheet.Visible for all three sheet states and resolves a hidden starting worksheet by its workbook tab identity. The generated code is replayed against the original workbook and the final worksheet states are compared.
+- The full XLSX suite passed 906 tests with all 48 opt-in tests enabled, zero failed and zero ignored. See `target/vba-gates-14/LatestHiddenWorkbookSuite.log`. The last VBA runtime suite passed 365 tests and strict Clippy. The same native test inputs are retained for a Windows Excel comparison after the open implementation gates.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

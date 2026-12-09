@@ -12574,6 +12574,15 @@ Sub Rebuild()
     CalculateFullRebuild
     Debug.Print Worksheets("Other").Range("B1").Value2
 End Sub
+Sub RangeCalculation()
+    Range("A1").Value2 = 5
+    Debug.Print Worksheets("Other").Range("B1").Value2
+    Worksheets("Other").Range("B1").Calculate
+    Debug.Print Worksheets("Other").Range("B1").Value2
+    Range("A1").Value2 = 6
+    Worksheets("Other").Range("B1").CalculateRowMajorOrder
+    Debug.Print Worksheets("Other").Range("B1").Value2
+End Sub
 "#;
         run_workbook_macro(&mut document, worksheet, source, "Seed", &[]).unwrap();
         let index = |document: &Document| {
@@ -12643,6 +12652,22 @@ End Sub
         assert_eq!(document.undo_len(), baseline + 1);
         assert!(document.undo());
         assert!(std::sync::Arc::ptr_eq(&before, &index(&document)));
+        let range = runtime
+            .dispatch(
+                &mut document,
+                worksheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner,
+                    procedure: "RangeCalculation",
+                    form: None,
+                    arguments: &mut [],
+                },
+                &mut handlers,
+                None,
+                &mut true,
+            )
+            .unwrap();
+        assert_eq!(range.immediate_output, ["30", "other", "50", "other", "60"]);
     }
 
     #[test]

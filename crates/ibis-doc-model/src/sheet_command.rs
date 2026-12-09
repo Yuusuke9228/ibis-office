@@ -1032,9 +1032,8 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             };
             let manual = calc_mode(presentation) == CalcMode::Manual;
             let cells: Vec<_> = if manual || row_major {
-                let sheet = crate::sheet_calc::sheet_of_slide(
-                    presentation.slide(slide).ok_or(EditError::NoSuchSlide(slide))?
-                ).ok_or(EditError::NoSuchSlide(slide))?;
+                let sheet = crate::sheet_calc::worksheet_by_id(presentation, slide)
+                    .ok_or(EditError::NoSuchSlide(slide))?;
                 let mut targets = std::collections::BTreeSet::new();
                 const MAX_RANGE_CHECKS: usize = 1_000_000;
                 let mut remaining = MAX_RANGE_CHECKS;
