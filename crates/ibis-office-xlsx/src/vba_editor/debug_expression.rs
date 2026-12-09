@@ -18,6 +18,7 @@ pub(crate) enum ExpressionAction {
     Evaluate,
     Watch,
     RunUntil,
+    RunUntilChanged,
 }
 
 type Submit = fn(&mut SlideEditor, ExpressionAction, &mut Context<SlideEditor>);
@@ -125,10 +126,11 @@ impl ExpressionInput {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()
-                            .min_w_0()
+                            .min_w(px(120.))
                             .flex_1()
                             .capture_key_down(cx.listener(
                                 move |editor, event: &KeyDownEvent, window, cx| {
@@ -164,6 +166,13 @@ impl ExpressionInput {
                             .on_click(cx.listener(move |editor, _, _, cx| {
                                 submit(editor, ExpressionAction::RunUntil, cx)
                             })),
+                    )
+                    .child(
+                        action_button("vba-run-until-expression-changes")
+                            .label(text("xlsx.vba-debug-run-until-expression-changes"))
+                            .on_click(cx.listener(move |editor, _, _, cx| {
+                                submit(editor, ExpressionAction::RunUntilChanged, cx)
+                            })),
                     ),
             )
             .children(self.result.clone().map(|result| div().child(result)))
@@ -187,7 +196,8 @@ impl ExpressionInput {
         let sent = match action {
             ExpressionAction::Evaluate => run.evaluate(source.to_owned()),
             ExpressionAction::Watch => run.toggle_expression_watch(source.to_owned()),
-            ExpressionAction::RunUntil => run.run_until(source.to_owned()),
+            ExpressionAction::RunUntil => run.run_until(source.to_owned(), false),
+            ExpressionAction::RunUntilChanged => run.run_until(source.to_owned(), true),
         };
         if sent {
             self.history.record(source);

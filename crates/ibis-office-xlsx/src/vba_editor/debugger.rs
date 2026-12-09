@@ -242,7 +242,7 @@ enum WorkerCommand {
     SetWatch(Option<(u64, String)>),
     Evaluate(String),
     ToggleExpressionWatch(String),
-    RunUntil(String),
+    RunUntil { source: String, changed: bool },
 }
 
 impl Debugger for WorkerDebugger {
@@ -360,11 +360,16 @@ impl Debugger for WorkerDebugger {
                         return DebugAction::Stop;
                     }
                 }
-                Ok(WorkerCommand::RunUntil(source)) => {
-                    match DebugCondition::compile(&source).and_then(|condition| {
-                        stop.test_condition(&condition)?;
-                        Ok(condition)
-                    }) {
+                Ok(WorkerCommand::RunUntil { source, changed }) => {
+                    let condition = if changed {
+                        stop.break_on_change(&source)
+                    } else {
+                        DebugCondition::compile(&source).and_then(|condition| {
+                            stop.test_condition(&condition)?;
+                            Ok(condition)
+                        })
+                    };
+                    match condition {
                         Ok(condition) => {
                             self.condition = Some((stop.location.frame_id, source, condition));
                             return DebugAction::Continue;
@@ -415,8 +420,8 @@ impl DebugRun {
                 .is_ok()
     }
 
-    pub(crate) fn run_until(&mut self, source: String) -> bool {
-        if !self.paused || self.actions.send(WorkerCommand::RunUntil(source)).is_err() {
+    pub(crate) fn run_until(&mut self, source: String, changed: bool) -> bool {
+        if !self.paused || self.actions.send(WorkerCommand::RunUntil { source, changed }).is_err() {
             return false;
         }
         self.paused = false;
@@ -635,23 +640,24 @@ pub(crate) fn start_run(
     let (messages, updates) = std::sync::mpsc::channel();
     let (actions, controls) = std::sync::mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let mut debugger = WorkerDebugger {
-        stop: Arc::clone(&stop),
-        breakpoints: Arc::clone(&breakpoints),
-        messages,
-        actions: controls,
-        start_paused: matches!(&launch, Launch::Step),
-        watch: None,
-        condition: None,
-        expressions: BTreeSet::new(),
-        run_to_line: match launch {
-            Launch::RunToLine(module, line) => Some((module, line)),
-            _ => None,
-        },
-    };
+    let worker_stop = Arc::clone(&stop);
     std::thread::Builder::new()
         .name("VBA debugger".into())
         .spawn(move || {
+            let mut debugger = WorkerDebugger {
+                stop: worker_stop,
+                breakpoints,
+                messages,
+                actions: controls,
+                start_paused: matches!(&launch, Launch::Step),
+                watch: None,
+                condition: None,
+                expressions: BTreeSet::new(),
+                run_to_line: match launch {
+                    Launch::RunToLine(module, line) => Some((module, line)),
+                    _ => None,
+                },
+            };
             let mut dialogs = WorkerDialogs {
                 messages: debugger.messages.clone(),
                 stop: Arc::clone(&debugger.stop),
@@ -948,14 +954,14 @@ End Sub"#;
             panic!("expected a paused procedure");
         };
         run.remember_stop(module.as_deref(), range, &call_stack);
-        for invalid in ["count", "Helper()", "3 +"] {
-            assert!(run.run_until(invalid.into()));
+        for invalid in [r#""text""#, "Helper()", "3 +"] {
+            assert!(run.run_until(invalid.into(), false));
             assert!(
                 matches!(next(), DebugMessage::ConditionRejected { source, .. } if source == invalid)
             );
             run.paused = true;
         }
-        assert!(run.run_until("count = 2".into()));
+        assert!(run.run_until("count * (count - 1)".into(), false));
         assert!(!run.paused);
         let DebugMessage::Paused {
             range,
@@ -970,10 +976,45 @@ End Sub"#;
         };
         assert_eq!(range.line, 7);
         assert_eq!(procedure, "main");
-        assert_eq!(watch.condition, Some(("count = 2".into(), Ok(()))));
+        assert_eq!(watch.condition, Some(("count * (count - 1)".into(), Ok(()))));
         run.remember_stop(module.as_deref(), range, &call_stack);
         assert!(run.control(DebugAction::Continue));
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "0\n12\n2\n3"));
+    }
+
+    #[test]
+    fn breaks_when_a_scalar_expression_changes_in_the_paused_frame() {
+        let source = "Sub Main()\nDim values(1 To 2) As Long\nvalues(1) = 10\nCall Helper\nvalues(2) = 4\nDebug.Print values(2)\nEnd Sub\nSub Helper()\nDim values(1 To 2) As Long\nvalues(2) = 10\nEnd Sub";
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let (mut run, updates) = start(
+            document,
+            sheet,
+            None,
+            source.into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::RunToLine(None, 4),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused { range, module, call_stack, .. } = next() else {
+            panic!("expected a pause before calling Helper");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.run_until("Helper()".into(), true));
+        assert!(matches!(next(), DebugMessage::ConditionRejected { .. }));
+        run.paused = true;
+        let expression = "values(1) + values(2)";
+        assert!(run.run_until(expression.into(), true));
+        let DebugMessage::Paused { range, procedure, watch, .. } = next() else {
+            panic!("expected a pause after the expression changed");
+        };
+        assert_eq!(range.line, 6);
+        assert_eq!(procedure, "main");
+        assert!(matches!(watch.condition, Some((source, Ok(()))) if source == expression));
+        run.paused = true;
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(_))));
     }
 
     #[test]
@@ -1002,7 +1043,7 @@ End Sub"#;
             panic!("expected a paused procedure");
         };
         run.remember_stop(module.as_deref(), range, &call_stack);
-        assert!(run.run_until("counts(1) = 2".into()));
+        assert!(run.run_until("counts(1) = 2".into(), false));
         let DebugMessage::Paused {
             range,
             module,

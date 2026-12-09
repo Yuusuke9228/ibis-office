@@ -946,6 +946,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - VBA WorksheetFunction now exposes Asc, Dbcs, EncodeUrl, Days360, Weekday and WeekNum through the worksheet calculation engine. The regression checks Japanese full-width and half-width text, UTF-8 URL escaping, named arguments, date serial handling in both workbook calendars and the difference between thrown WorksheetFunction errors and Application error values. Native comparison remains pending. See [Excel WorksheetFunction](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction).
 - The full XLSX suite passed 916 tests with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestParitySuiteWithCalendarFunctions.log`). This includes the XLSM text-alignment round trip, which checks the parsed designer state and compares unrelated project streams byte-for-byte.
 
+### Debugger stops on an expression value change
+
+- The draft editor and workbook inspector share a new Run Until Value Changes action. It snapshots a scalar expression at the pause, resumes the current frame, and stops when that value differs. Evaluation can inspect array elements and never invokes VBA procedures or host members. Run Until True also accepts nonzero numeric results. Worker regressions cover a nested procedure with same-named locals, rejection of a function call, and successful resume after a stop. Native UI comparison and persistent multi-scope break watches remain open. See [VBA Add Watch](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/add-watch-dialog-box).
+- Full XLSX suite: 917 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestDebuggerExpressionWatches.log`).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

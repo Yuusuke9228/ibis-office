@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::{Binding, Slots, trace_value};
+use super::{Binding, Slots, trace_value, watched_value_eq};
 use crate::{
     Value,
     array::SUBSCRIPT,
@@ -45,10 +45,23 @@ impl<'a> DebugExpressionContext<'a> {
     }
 
     pub(super) fn test(&self, condition: &DebugCondition) -> Result<bool, String> {
-        match self.scalar(&condition.expression)?.0 {
-            Value::Boolean(value) => Ok(value),
-            _ => Err("Debugger break condition must return a Boolean".into()),
+        let value = self.scalar(&condition.expression)?.0;
+        if let Some(initial) = &condition.initial {
+            return Ok(!watched_value_eq(initial, &value));
         }
+        match value {
+            Value::Boolean(value) => Ok(value),
+            Value::Empty => Ok(false),
+            value => value.worksheet_number()
+                .map(|number| number != 0.0)
+                .ok_or_else(|| "Debugger break condition must return a Boolean or number".into()),
+        }
+    }
+
+    pub(super) fn break_on_change(&self, source: &str) -> Result<DebugCondition, String> {
+        let expression = parse(source)?;
+        let initial = self.scalar(&expression)?.0;
+        Ok(DebugCondition { expression, initial: Some(initial) })
     }
 
     // The Boolean is the declared Variant flag used by VBA operators. The value may
@@ -172,12 +185,14 @@ impl<'a> DebugExpressionContext<'a> {
 /// A compiled read-only expression for a conditional debugger stop.
 pub struct DebugCondition {
     expression: Expression,
+    initial: Option<Value>,
 }
 
 impl DebugCondition {
     pub fn compile(source: &str) -> Result<Self, String> {
         Ok(Self {
             expression: parse(source)?,
+            initial: None,
         })
     }
 }

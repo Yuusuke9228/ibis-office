@@ -435,7 +435,12 @@ impl DebugStop<'_> {
         self.expressions.evaluate(source)
     }
 
-    /// Validate a Boolean condition in the current frame without resuming it.
+    /// Capture the current scalar value for a conditional stop on its next change.
+    pub fn break_on_change(&self, source: &str) -> Result<DebugCondition, String> {
+        self.expressions.break_on_change(source)
+    }
+
+    /// Validate a stop condition in the current frame without resuming it.
     pub fn test_condition(&self, condition: &DebugCondition) -> Result<bool, String> {
         self.expressions.test(condition)
     }
@@ -468,6 +473,14 @@ pub trait Debugger {
     }
 }
 
+fn watched_value_eq(previous: &Value, current: &Value) -> bool {
+    match (previous, current) {
+        (Value::Single(a), Value::Single(b)) if a.is_nan() && b.is_nan() => a.to_bits() == b.to_bits(),
+        (Value::Double(a), Value::Double(b)) if a.is_nan() && b.is_nan() => a.to_bits() == b.to_bits(),
+        (a, b) => a == b,
+    }
+}
+
 struct ActiveLocalWatch {
     frame_id: u64,
     name: String,
@@ -489,15 +502,7 @@ impl ActiveLocalWatch {
         };
         slot.borrow()
             .inspect_watchable(|value| {
-                let equal = match (&self.previous, value) {
-                    (Value::Single(a), Value::Single(b)) if a.is_nan() && b.is_nan() => {
-                        a.to_bits() == b.to_bits()
-                    }
-                    (Value::Double(a), Value::Double(b)) if a.is_nan() && b.is_nan() => {
-                        a.to_bits() == b.to_bits()
-                    }
-                    (a, b) => a == b,
-                };
+                let equal = watched_value_eq(&self.previous, value);
                 if !equal {
                     self.previous = value.clone();
                 }
