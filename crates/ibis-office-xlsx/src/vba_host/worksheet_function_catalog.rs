@@ -8,6 +8,7 @@ pub(crate) enum ResultKind {
     String,
     Boolean,
     Array,
+    Variant,
 }
 
 impl ResultKind {
@@ -16,7 +17,7 @@ impl ResultKind {
             Self::Double => 5,
             Self::String => 8,
             Self::Boolean => 11,
-            Self::Array => 12,
+            Self::Array | Self::Variant => 12,
         }
     }
 
@@ -25,7 +26,7 @@ impl ResultKind {
             Self::Double => "Double",
             Self::String => "String",
             Self::Boolean => "Boolean",
-            Self::Array => "Variant",
+            Self::Array | Self::Variant => "Variant",
         }
     }
 }
@@ -92,14 +93,26 @@ pub(crate) const METHODS: &[(&str, &str, ResultKind)] = &[
     ("Csch", "CSCH", ResultKind::Double),
     ("CumIPmt", "CUMIPMT", ResultKind::Double),
     ("CumPrinc", "CUMPRINC", ResultKind::Double),
+    ("DAverage", "DAVERAGE", ResultKind::Double),
+    ("DCount", "DCOUNT", ResultKind::Double),
+    ("DCountA", "DCOUNTA", ResultKind::Double),
+    ("DGet", "DGET", ResultKind::Variant),
     ("Dec2Bin", "DEC2BIN", ResultKind::String),
     ("Dec2Hex", "DEC2HEX", ResultKind::String),
     ("Dec2Oct", "DEC2OCT", ResultKind::String),
     ("Degrees", "DEGREES", ResultKind::Double),
     ("Delta", "DELTA", ResultKind::Double),
     ("DevSq", "DEVSQ", ResultKind::Double),
+    ("DMax", "DMAX", ResultKind::Double),
+    ("DMin", "DMIN", ResultKind::Double),
     ("DollarDe", "DOLLARDE", ResultKind::Double),
     ("DollarFr", "DOLLARFR", ResultKind::Double),
+    ("DProduct", "DPRODUCT", ResultKind::Double),
+    ("DStDev", "DSTDEV", ResultKind::Double),
+    ("DStDevP", "DSTDEVP", ResultKind::Double),
+    ("DSum", "DSUM", ResultKind::Double),
+    ("DVar", "DVAR", ResultKind::Double),
+    ("DVarP", "DVARP", ResultKind::Double),
     ("Effect", "EFFECT", ResultKind::Double),
     ("Erf", "ERF", ResultKind::Double),
     ("Erf_Precise", "ERF.PRECISE", ResultKind::Double),
@@ -269,4 +282,22 @@ pub(super) fn method(member: &str) -> Option<(&'static str, ResultKind)> {
 pub(super) fn function(formula: &str) -> Option<(&'static FunctionInfo, ResultKind)> {
     let (_, _, result) = METHODS.iter().find(|&&(_, name, _)| name == formula)?;
     Some((function_info(formula)?, *result))
+}
+
+pub(super) fn requires_database_range(formula: &str) -> bool {
+    matches!(
+        formula,
+        "DAVERAGE"
+            | "DCOUNT"
+            | "DCOUNTA"
+            | "DGET"
+            | "DMAX"
+            | "DMIN"
+            | "DPRODUCT"
+            | "DSTDEV"
+            | "DSTDEVP"
+            | "DSUM"
+            | "DVAR"
+            | "DVARP"
+    )
 }

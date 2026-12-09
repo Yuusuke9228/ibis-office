@@ -358,14 +358,14 @@ impl WorksheetHost<'_> {
                 None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
             }
         };
-        if function == "ISFORMULA" && throw_cell_errors {
+        if throw_cell_errors && (function == "ISFORMULA" || catalog::requires_database_range(function)) {
             match arguments[0] {
                 Value::Object(_) => {}
                 Value::Nothing => return Err(HostError::new(91, "Object variable not set")),
                 _ => {
                     return Err(HostError::new(
                         13,
-                        "WorksheetFunction.IsFormula requires a Range",
+                        format!("WorksheetFunction {function} requires a Range for Arg1"),
                     ));
                 }
             }
@@ -967,6 +967,80 @@ End Sub
                 "13",
                 "449",
             ]
+        );
+    }
+
+    #[test]
+    fn vba_worksheet_database_functions_use_criteria_and_return_automation_types() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub DatabaseFunctions()
+    Dim db As Range, criteria As Range, wf As WorksheetFunction
+    Set db = Range("A1:C4")
+    Set criteria = Range("E1:E2")
+    Set wf = Application.WorksheetFunction
+    db.Cells(1, 1).Value2 = "Product"
+    db.Cells(1, 2).Value2 = "Sales"
+    db.Cells(1, 3).Value2 = "Label"
+    db.Cells(2, 1).Value2 = "Apple"
+    db(2, 2) = 10
+    db.Cells(2, 3).Value2 = "one"
+    db.Cells(3, 1).Value2 = "Apple"
+    db(8) = 30
+    db.Cells(4, 1).Value2 = "Pear"
+    db(4, "B") = 90
+    db.Cells(4, 3).Value2 = "three"
+    criteria.Cells(1, 1).Value2 = "Product"
+    criteria.Cells(2, 1).Value2 = "app"
+    Debug.Print wf.DSum(Arg3:=criteria, Arg1:=db, Arg2:="Sales"), wf.DAverage(db, 2, criteria)
+    Debug.Print wf.DCount(db, 2, criteria), wf.DCountA(db, 3, criteria)
+    Debug.Print wf.DMax(db, 2, criteria), wf.DMin(db, 2, criteria), wf.DProduct(db, 2, criteria)
+    Debug.Print wf.DStDev(db, 2, criteria) = Sqr(200), wf.DStDevP(db, 2, criteria)
+    Debug.Print wf.DVar(db, 2, criteria), wf.DVarP(db, 2, criteria), VarType(wf.DSum(db, 2, criteria))
+    On Error Resume Next
+    Debug.Print wf.DGet(db, "Label", criteria)
+    Debug.Print Err.Number, CStr(Application.DGet(db, "Label", criteria))
+    Err.Clear
+    criteria.Cells(2, 1).Value2 = "Missing"
+    Debug.Print wf.DGet(db, "Label", criteria)
+    Debug.Print Err.Number, CStr(Application.DGet(db, "Label", criteria))
+    Err.Clear
+    criteria(2) = "Pear"
+    Debug.Print wf.DGet(db, "Label", criteria), VarType(wf.DGet(db, "Label", criteria))
+    Debug.Print wf.DGet(db, "Sales", criteria), VarType(wf.DGet(db, "Sales", criteria))
+    Debug.Print db(4, 2).Address, db(4, 2).Value2
+    Dim firstColumns As Range
+    Set firstColumns = db.Columns
+    firstColumns(1, 1) = 999
+    Debug.Print Err.Number, db(1, 1).Value2
+    Err.Clear
+    Debug.Print wf.DSum(0, "Sales", criteria)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.DSum(Arg1:=db, Arg3:=criteria)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let output =
+            run_workbook_macro(&mut document, sheet, source, "DatabaseFunctions", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                "40\t20",
+                "2\t1",
+                "30\t10\t300",
+                "True\t10",
+                "200\t100\t5",
+                "1004\tError 2036",
+                "1004\tError 2015",
+                "three\t8",
+                "90\t5",
+                "$B$4\t90",
+                "1004\tProduct",
+                "13",
+                "449",
+            ],
         );
     }
 

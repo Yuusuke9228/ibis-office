@@ -10123,16 +10123,33 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
-    #[cfg(windows)]
     fn set_default_member(
         &mut self,
         object: ObjectHandle,
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
-        self.ranges
-            .automation
-            .set_member(object, "item", arguments, &value)
+        if addins::is_caller_object(object) {
+            return self.caller.as_mut().ok_or_else(addins::caller_closed)?
+                .set_default_member(object, arguments, value);
+        }
+        #[cfg(windows)]
+        if self.ranges.automation.contains(object) {
+            return self.ranges.automation.set_member(object, "item", arguments, &value);
+        }
+        if let Ok(range) = self.range(object)
+            && range.view != RangeView::Areas
+        {
+            let target = if arguments.is_empty() {
+                object
+            } else if let Some(Value::Object(item)) = self.range_item(&range, arguments)? {
+                item
+            } else {
+                return Err(HostError::new(438, "Range item is unavailable"));
+            };
+            return self.set_member(target, "value", &[], value);
+        }
+        Err(HostError::new(438, "Object has no writable indexed default member"))
     }
 
     fn member_takes_string(&self, object: ObjectHandle, name: &str) -> bool {

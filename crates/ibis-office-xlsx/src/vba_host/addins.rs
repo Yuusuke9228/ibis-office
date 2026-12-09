@@ -538,6 +538,18 @@ impl Caller<'_> {
             .transpose()
     }
 
+    pub(super) fn set_default_member(
+        &mut self,
+        object: ObjectHandle,
+        args: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        let target = self.target(object).ok_or_else(caller_closed)?;
+        let args = self.arguments(args)?;
+        let value = self.unwrap(value)?;
+        self.host.set_default_member(target, &args, value)
+    }
+
     pub(super) fn collection_items(
         &mut self,
         object: ObjectHandle,

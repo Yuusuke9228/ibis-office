@@ -846,6 +846,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - Hidden drawings now have an XLSM round-trip regression that verifies `vbaProject.bin` is byte-identical after saving and resaving. `Debug.Print` distinguishes the spacing functions from object members when a receiver is named `Tab` or `Spc`.
 - The full XLSX library suite passed 897 tests, including all 48 opt-in cases, with no failures or ignored tests. The runtime suite passed 364 tests and strict runtime Clippy passed. The macOS desktop build also passed. Logs in `target/vba-gates-14/` are `LatestHiddenPrintingFull.log`, `HiddenDrawingsRuntime.log`, `HiddenDrawingsClippy.log`, and `HiddenDrawingsGraphicApp.log`. No new Windows Excel run was made.
 
+### Workbook API extensions
+
+- VBA can assign through a Range variable's indexed default member, including linear indexing and a column letter. It resolves the same item as a read and uses the regular Range.Value write path. A two-argument index on a Columns view returns 1004. Add-ins can dispatch the same assignment to their caller Range.
+- The worksheet calculator exposes all 12 database functions through VBA's WorksheetFunction object, including DSum, DGet, DCountA, and the two variance functions. Rust verifies named arguments, text and numeric Variant results, multiple and missing matches, and the difference between a WorksheetFunction error and an Application error value. See [WorksheetFunction DSum](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.dsum) and [Range.Item](https://learn.microsoft.com/en-us/office/vba/api/excel.range.item).
+- The full XLSX library suite passed 898 tests with all 48 opt-in fixtures enabled. See `target/vba-gates-14/WorksheetDatabaseAndRangeFull.log`. Native comparison for the new cases remains open.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.
