@@ -1562,6 +1562,8 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Top", "Single"),
             property("Width", "Single"),
             property("Height", "Single"),
+            property("LockAspectRatio", "MsoTriState"),
+            property("Visible", "MsoTriState"),
             property("Delete", "Sub"),
         ] },
         Shape => const { &[

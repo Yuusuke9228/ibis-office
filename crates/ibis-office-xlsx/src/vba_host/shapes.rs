@@ -10,7 +10,7 @@ use ibis_doc_model::{
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_CELL_TEXT_BYTES, MAX_RANGE_OBJECTS, WorksheetHost, XL_CREATOR_CODE,
+    APPLICATION_OBJECT, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, WorksheetHost, XL_CREATOR_CODE,
     address_flag,
     charts::{drawing_frame, worksheet_origin},
     excel_index,
@@ -468,6 +468,26 @@ impl WorksheetHost<'_> {
         let ids = self.shape_range_ids(sheet, index)?;
         let slide = self.drawing_slide(sheet)?;
         let value = match (name, args) {
+            ("visible" | "lockaspectratio", []) => {
+                let enabled = ids.iter().filter(|id| {
+                    if name == "visible" {
+                        !slide.hidden_shapes.contains(id)
+                    } else {
+                        slide.aspect_locked.contains(id)
+                    }
+                }).count();
+                let state = if enabled == ids.len() {
+                    -1
+                } else if enabled == 0 {
+                    0
+                } else {
+                    -2
+                };
+                Value::Long(state)
+            }
+            ("visible" | "lockaspectratio", _) => {
+                return Err(HostError::new(450, "ShapeRange property takes no arguments"));
+            }
             ("count", []) => Value::Long(ids.len() as i32),
             ("parent", []) => Value::Object(self.worksheet_object(sheet)),
             ("application", []) => Value::Object(APPLICATION_OBJECT),
@@ -1213,6 +1233,44 @@ impl WorksheetHost<'_> {
         args: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if let Object::Range(sheet, index) = object
+            && matches!(name, "visible" | "lockaspectratio")
+        {
+            if !args.is_empty() {
+                return Err(HostError::new(450, "ShapeRange property takes no arguments"));
+            }
+            self.require_drawing_edit(sheet)?;
+            let enabled = match value {
+                Value::Boolean(enabled) => enabled,
+                _ => match required_long(&value)? {
+                    -1 => true,
+                    0 => false,
+                    _ => return Err(HostError::new(1004, "Invalid ShapeRange property value")),
+                },
+            };
+            let slide = self.drawing_slide(sheet)?;
+            let commands: Vec<_> = self.shape_range_ids(sheet, index)?.into_iter()
+                .filter_map(|shape| {
+                    if name == "visible" {
+                        let hidden = !enabled;
+                        (slide.hidden_shapes.contains(&shape) != hidden)
+                            .then_some(Command::SetShapeHidden { slide: sheet, shape, hidden })
+                    } else {
+                        (slide.aspect_locked.contains(&shape) != enabled)
+                            .then_some(Command::SetAspectLocked { slide: sheet, shape, locked: enabled })
+                    }
+                })
+                .collect();
+            let count = commands.len();
+            if count > MAX_CELL_WRITES - self.writes {
+                return Err(HostError::new(28, "VBA shape write limit exceeded"));
+            }
+            if count != 0 {
+                self.write_worksheet_shape_command(sheet, Command::Batch(commands))?;
+                self.writes += count - 1;
+            }
+            return Ok(());
+        }
         if matches!(object, Object::Format(..)) {
             return self.set_drawing_format_member(object, name, args, value);
         }
@@ -1467,6 +1525,55 @@ End Sub
         assert_eq!(trace.immediate_output, [
             "Copy\t2\t2\t1", "Shape left\t35\t55", "Move\t2\t2", "Delete\t0\t2",
         ]);
+    }
+
+    #[test]
+    fn vba_shape_range_visibility_updates_hidden_worksheet_drawings_together() {
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let active = document.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Dim sheet As Worksheet, shape As Shape
+    Set sheet = Worksheets.Add(After:=Worksheets(1))
+    sheet.Name = "Hidden"
+    Set shape = sheet.Shapes.AddShape(msoShapeRectangle, 10, 10, 10, 10)
+    shape.Name = "First"
+    shape.LockAspectRatio = msoTrue
+    Set shape = sheet.Shapes.AddShape(msoShapeRectangle, 25, 10, 10, 10)
+    shape.Name = "Second"
+    shape.Visible = msoFalse
+    sheet.Visible = xlSheetVeryHidden
+End Sub
+Sub Inspect()
+    Dim members As ShapeRange
+    Set members = Worksheets("Hidden").Shapes.Range(Array("First", "Second"))
+    Debug.Print members.Visible, members.Item(1).Visible, members.Item(2).Visible, members.LockAspectRatio
+End Sub
+Sub HideBoth()
+    Worksheets("Hidden").Shapes.Range(Array("First", "Second")).Visible = msoFalse
+End Sub
+Sub ShowBoth()
+    With Worksheets("Hidden").Shapes.Range(Array("First", "Second"))
+        .Visible = msoTrue
+        .LockAspectRatio = msoTrue
+        .Item(2).Width = 20
+        Debug.Print .Item(2).Height
+    End With
+End Sub
+"#;
+        let run = |document: &mut Document, procedure| {
+            crate::vba_host::run_workbook_macro(document, active, source, procedure, &[]).unwrap()
+        };
+        run(&mut document, "Seed");
+        assert_eq!(run(&mut document, "Inspect").immediate_output, ["-2\t-1\t0\t-2"]);
+        run(&mut document, "HideBoth");
+        assert_eq!(run(&mut document, "Inspect").immediate_output, ["0\t0\t0\t-2"]);
+        assert_eq!(run(&mut document, "ShowBoth").immediate_output, ["20"]);
+        assert_eq!(run(&mut document, "Inspect").immediate_output, ["-1\t-1\t-1\t-1"]);
+        assert!(document.undo());
+        assert_eq!(run(&mut document, "Inspect").immediate_output, ["0\t0\t0\t-2"]);
+        assert!(document.undo());
+        assert_eq!(run(&mut document, "Inspect").immediate_output, ["-2\t-1\t0\t-2"]);
     }
 
     #[test]

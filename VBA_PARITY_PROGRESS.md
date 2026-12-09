@@ -957,6 +957,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 - Excel library identity now resolves typed VBA locals and qualified members for calculation mode, reference style, drawing placement and Find options. A typed macro sets Application.Calculation, searches a worksheet using the registered enum names and reads the result in R1C1 notation. This runs without consulting the Windows COM registry. See [Excel XlCalculation](https://learn.microsoft.com/en-us/office/vba/api/excel.xlcalculation), [XlReferenceStyle](https://learn.microsoft.com/en-us/office/vba/api/excel.xlreferencestyle) and [XlFindLookIn](https://learn.microsoft.com/en-us/office/vba/api/excel.xlfindlookin).
 
+### VBA flags for multiple shapes on a hidden worksheet
+
+- ShapeRange.Visible and LockAspectRatio work for one or multiple drawings, including drawings on hidden worksheets. Mixed values report msoTriStateMixed. Writes update members as one edit and Undo restores their previous flags. Tests verify the mixed state and the effect of locking the aspect ratio during a subsequent resize. See [ShapeRange.Visible](https://learn.microsoft.com/en-us/office/vba/api/excel.shaperange.visible) and [ShapeRange.LockAspectRatio](https://learn.microsoft.com/en-us/office/vba/api/excel.shaperange.lockaspectratio).
+- The full XLSX suite passed 920 tests with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestHiddenShapeRange.log`).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.
