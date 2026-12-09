@@ -972,6 +972,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - A second regression executes `TraceHiddenWorksheetChartCopy` and `InspectHiddenWorksheetChartCopy` from the shared `crates/ibis-vba/tests/fixtures/hidden_worksheet_drawings.bas` probe. The chart is created by VBA, copied while its worksheet is VeryHidden and checked again after save/reopen. Windows comparison is queued with the other unfinished gates. ChartEx and PivotChart copy are still rejected.
 - The three hidden-chart tests passed (`target/vba-gates-14/HiddenChartCopyProbe.log`). The preceding full XLSX suite with opt-in fixtures passed 922 tests, with 0 failures and 0 ignored (`target/vba-gates-14/LatestHiddenChartCopy.log`). The preceding hidden print settings update built the macOS app and passed strict VBA Clippy and the Windows ARM64 cross-check.
 
+### Embedded chart ShapeRange properties
+
+- `ChartObject.ShapeRange` and `ChartObjects.ShapeRange` return the same drawing objects as the worksheet Shapes collection. They include only the selected chart or charts. The regression verifies membership and identity, hides both chart frames without hiding a rectangle on their VeryHidden worksheet, and checks visibility after saving and reopening. Typed editor completion shows both properties. See [ChartObject.ShapeRange](https://learn.microsoft.com/en-us/office/vba/api/excel.chartobject.shaperange) and [ChartObjects.ShapeRange](https://learn.microsoft.com/en-us/office/vba/api/excel.chartobjects.shaperange).
+- The full XLSX library suite with all 48 opt-in fixtures passed 924 tests, with 0 failures and 0 ignored (`target/vba-gates-14/LatestChartRangeFull.log`).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

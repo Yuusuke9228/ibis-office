@@ -163,7 +163,7 @@ impl Objects {
         self.values.get(index).copied()
     }
 
-    fn register_range(&mut self, sheet: SlideId, ids: Vec<ShapeId>) -> Result<Value, HostError> {
+    pub(super) fn register_range(&mut self, sheet: SlideId, ids: Vec<ShapeId>) -> Result<Value, HostError> {
         const MAX_SHAPE_RANGE_ELEMENTS: usize = 262_144;
         let count = self.range_elements + ids.len();
         if count > MAX_SHAPE_RANGE_ELEMENTS {

@@ -726,6 +726,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Application", Application),
                     member("Parent", Worksheet),
+                    member("ShapeRange", ShapeRange),
                     method("Item", ChartObject, "(Index) As ChartObject"),
                     method(
                         "Add",
@@ -743,6 +744,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Application", Application),
                     member("Parent", Worksheet),
+                    member("ShapeRange", ShapeRange),
                     member("Chart", Chart),
                     property("Delete", "() As Variant"),
                     property("Creator", "Long"),

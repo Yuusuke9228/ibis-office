@@ -538,6 +538,17 @@ impl WorksheetHost<'_> {
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
             ("count", []) => Ok(Some(Value::Long(chart_shapes(slide).count() as i32))),
+            ("shaperange", []) => {
+                let ids: Vec<_> = chart_shapes(slide).take(MAX_RANGE_OBJECTS + 1)
+                    .map(|shape| shape.id).collect();
+                if ids.is_empty() {
+                    return Err(missing_chart());
+                }
+                if ids.len() > MAX_RANGE_OBJECTS {
+                    return Err(HostError::new(28, "VBA chart object limit exceeded"));
+                }
+                self.ranges.shapes.register_range(sheet, ids).map(Some)
+            }
             ("item", [] | [Value::Missing]) => {
                 Err(HostError::new(449, "ChartObjects.Item requires Index"))
             }
@@ -557,7 +568,7 @@ impl WorksheetHost<'_> {
                 .ok_or_else(missing_chart)?;
                 self.embedded_chart(sheet, shape.id).map(Some)
             }
-            ("item" | "count", _) => Err(HostError::new(450, "Invalid ChartObjects arguments")),
+            ("item" | "count" | "shaperange", _) => Err(HostError::new(450, "Invalid ChartObjects arguments")),
             _ => Ok(None),
         }
     }
@@ -752,6 +763,9 @@ impl WorksheetHost<'_> {
         let ShapeKind::Chart(chart) = &shape.kind else {
             return Err(missing_chart());
         };
+        if matches!(kind, Kind::Embedded) && name == "shaperange" {
+            return self.ranges.shapes.register_range(sheet, vec![id]).map(Some);
+        }
         let value = match (kind, name) {
             (Kind::Embedded, "parent") => Value::Object(self.worksheet_object(sheet)),
             (Kind::Embedded, "chart") => Value::Object(ObjectHandle(object.0 + 1)),
@@ -1592,6 +1606,47 @@ End Sub
         let visible = reopened.presentation().slides[0].id;
         let result = run_workbook_macro(&mut reopened, visible, code, "Report", &[]).unwrap();
         assert_eq!(result.immediate_output, report);
+    }
+
+    #[test]
+    fn vba_chart_shape_range_excludes_other_drawings_and_updates_hidden_charts() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let source = Arc::new(opened.source);
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub HideCharts()
+    Dim fixture As Worksheet, chartsOnly As ShapeRange, oneChart As ShapeRange, box As Shape, plot As ChartObject
+    Set fixture = Worksheets(1)
+    Set plot = fixture.ChartObjects.Add(20, 30, 40, 50)
+    Set box = fixture.Shapes.AddShape(msoShapeRectangle, 5, 5, 20, 20)
+    Worksheets.Add After:=fixture
+    fixture.Visible = xlSheetVeryHidden
+    Set chartsOnly = fixture.ChartObjects.ShapeRange
+    Set oneChart = plot.ShapeRange
+    Debug.Print chartsOnly.Count, oneChart.Count, oneChart(1) Is chartsOnly(2)
+    chartsOnly.Visible = msoFalse
+    Debug.Print box.Visible
+    Report
+End Sub
+Sub Report()
+    Dim fixture As Worksheet
+    Set fixture = Worksheets("Sheet1")
+    Debug.Print fixture.ChartObjects(1).Visible, fixture.ChartObjects(2).Visible
+    Debug.Print fixture.ChartObjects.ShapeRange.Visible
+End Sub
+"#;
+        let mut runner = WorkbookMacro::load(code).unwrap();
+        runner.set_workbook_source(Some(source.clone()));
+        let result = runner.invoke(&mut workbook, sheet, "HideCharts", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["2\t1\tTrue", "-1", "False\tFalse", "0"]);
+        let saved = source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let visible = reopened.presentation().slides[0].id;
+        assert_eq!(
+            run_workbook_macro(&mut reopened, visible, code, "Report", &[]).unwrap().immediate_output,
+            ["False\tFalse", "0"],
+        );
     }
 
     #[test]
