@@ -528,6 +528,11 @@ pub(crate) fn write_solid_fill(doc: &mut XmlDocument, parent: NodeId, color: ibi
     let solid = detached(doc, &format!("{a}:solidFill"));
     let clr = detached(doc, &format!("{a}:srgbClr"));
     doc.set_attr(clr, "val", &format!("{:06X}", color.rgb.0 & 0xFFFFFF));
+    if color.alpha != 255 {
+        let alpha = doc.append_element(clr, &format!("{a}:alpha"));
+        let opacity = (u32::from(color.alpha) * 100_000 + 127) / 255;
+        doc.set_attr(alpha, "val", &opacity.to_string());
+    }
     doc.insert(solid, 0, clr);
     place_in_sp_pr(doc, parent, solid, AFTER_FILL);
 }

@@ -2804,7 +2804,8 @@ impl<'a> Parser<'a> {
                     Expression::Name(name)
                 }
             };
-            let target = self.member_tail(head, 0)?;
+            let bare_call = !call && !set && !let_assignment && alignment.is_none();
+            let target = self.member_tail(head, 0, bare_call)?;
             if !call && self.eat_operator("=") {
                 let value = self.expression(0, 0)?;
                 if set {
@@ -3162,9 +3163,27 @@ impl<'a> Parser<'a> {
         self.expression(0, depth)
     }
 
-    fn member_tail(&mut self, mut root: Expression, depth: u8) -> Result<Expression, SourceError> {
+    fn member_tail(
+        &mut self,
+        mut root: Expression,
+        depth: u8,
+        bare_call: bool,
+    ) -> Result<Expression, SourceError> {
         let mut members = 0;
         loop {
+            if !matches!(root, Expression::WithObject)
+                && matches!(self.token().kind, TokenKind::Punctuation('.' | '!'))
+            {
+                let separator = self.token().range;
+                let previous = self.tokens[self.offset - 1].range;
+                if previous.line == separator.line && previous.end != separator.start {
+                    // A spaced With expression can be the first argument of a bare call.
+                    if bare_call && self.with_depth > 0 {
+                        break;
+                    }
+                    return Err(self.error("Unexpected whitespace before VBA member access"));
+                }
+            }
             if self.eat_punctuation('.') {
                 let name = self.name()?;
                 let arguments = if self.eat_punctuation('(') {
@@ -3368,7 +3387,7 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(self.error("Expected a VBA expression")),
         };
-        left = self.member_tail(left, depth)?;
+        left = self.member_tail(left, depth, false)?;
         let mut operations = 0;
         while let Some((operation, power, count)) = self
             .split_comparison()

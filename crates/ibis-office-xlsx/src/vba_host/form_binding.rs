@@ -184,7 +184,10 @@ mod tests {
 
     #[test]
     fn vba_form_control_source_resolves_hidden_worksheet_identity() {
-        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let opened =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let mut document = Document::new(opened.presentation);
         let anchor = document.presentation().slides[0].id;
         let result = super::super::run_workbook_macro(
             &mut document,
@@ -228,6 +231,47 @@ End Sub
                 .unwrap()
                 .value,
             CellValue::Text("hidden text".into()),
+        );
+        let saved = opened
+            .source
+            .save(presentation, Default::default())
+            .unwrap();
+        let reopened = ibis_formats::open(saved).unwrap();
+        let mut document = Document::new(reopened.presentation);
+        let anchor = document.presentation().slides[0].id;
+        assert_eq!(
+            document.presentation().workbook.as_ref().unwrap().sheets[1].state,
+            ibis_doc_model::SheetState::VeryHidden
+        );
+        let result = super::super::run_workbook_macro(
+            &mut document,
+            anchor,
+            r#"
+Sub RestoreVisibility()
+    Dim sheet As Worksheet
+    Set sheet = Worksheets("HiddenData")
+    Debug.Print sheet.Visible, sheet.Range("B2").Value2
+    sheet.Visible = xlSheetHidden
+    Debug.Print sheet.Visible
+    sheet.Visible = True
+    Debug.Print sheet.Visible, sheet Is Worksheets("HiddenData"), sheet.Range("B2").Value2
+    On Error Resume Next
+    sheet.Visible = 3
+    Debug.Print Err.Number, sheet.Visible
+End Sub
+"#,
+            "RestoreVisibility",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["2	hidden text", "0", "-1	True	hidden text", "1004	-1"]
+        );
+        assert!(document.undo());
+        assert_eq!(
+            document.presentation().workbook.as_ref().unwrap().sheets[1].state,
+            ibis_doc_model::SheetState::VeryHidden
         );
     }
 }

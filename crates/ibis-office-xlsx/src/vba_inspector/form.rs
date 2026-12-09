@@ -3865,8 +3865,9 @@ End Sub
                 "Charlie"
             ]
         );
+        // A rectangular two-column RowSource is supported.
+        assert!(SiteBinding::RowSource.validate(document.presentation(), sheet, "A1:B2").is_ok());
         for unsupported in [
-            "A1:B2",
             "A1:A4097",
             "A:A",
             "A1,A3",

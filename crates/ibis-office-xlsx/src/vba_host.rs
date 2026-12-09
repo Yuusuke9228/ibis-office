@@ -1073,6 +1073,10 @@ impl WorkbookMacro {
         })
     }
 
+    pub(crate) fn set_debug_module_name(&mut self, name: &str) {
+        self.session.set_project_name(name);
+    }
+
     pub(crate) fn attach_standard_modules(
         &mut self,
         entry_name: &str,
@@ -4241,6 +4245,51 @@ impl WorksheetHost<'_> {
             commands.insert(0, Command::InsertShape { slide: destination, shapes });
         }
         Ok(commands)
+    }
+
+    fn set_worksheet_visibility(
+        &mut self,
+        worksheet: SlideId,
+        arguments: &[Value],
+        value: &Value,
+    ) -> Result<(), HostError> {
+        use ibis_doc_model::SheetState;
+
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Worksheet.Visible takes no arguments"));
+        }
+        let state = match value {
+            Value::Boolean(true) => SheetState::Visible,
+            Value::Boolean(false) => SheetState::Hidden,
+            _ => match range_geometry_argument(Some(value))? {
+                Some(-1) => SheetState::Visible,
+                Some(0) => SheetState::Hidden,
+                Some(2) => SheetState::VeryHidden,
+                _ => return Err(HostError::new(1004, "Invalid worksheet visibility")),
+            },
+        };
+        let index = self.workbook_sheet_index(worksheet)?;
+        let presentation = self.staged.presentation();
+        let book = presentation.workbook.as_ref().unwrap();
+        if state == book.sheets[index].state {
+            return Ok(());
+        }
+        if state != SheetState::Visible && presentation.slide(worksheet).is_some_and(|slide| {
+            slide.shapes.iter().any(|shape| !matches!(shape.kind, ibis_doc_model::ShapeKind::Sheet(_)))
+        }) {
+            return Err(HostError::new(1004, "Hiding this worksheet would lose its drawings"));
+        }
+        let replacement = if state != SheetState::Visible && worksheet == self.active_worksheet {
+            Some(self.worksheet_delete_replacement(worksheet)?)
+        } else {
+            None
+        };
+        let shape = self.document.ids().new_shape_id();
+        self.execute_recalculating(SheetCommand::SetSheetVisibility { sheet: worksheet, index, state, shape })?;
+        if let Some(replacement) = replacement {
+            self.activate_worksheet(replacement)?;
+        }
+        Ok(())
     }
 
     fn worksheet_delete_replacement(&self, sheet: SlideId) -> Result<SlideId, HostError> {
@@ -8463,11 +8512,15 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         value: ObjectHandle,
     ) -> Option<&'static str> {
-        (matches!(name, "values" | "xvalues")
-            && self
-                .range(value)
-                .is_ok_and(|range| range.view != RangeView::Areas))
-        .then_some("Series")
+        match name {
+            "values" | "xvalues" if self.range(value).is_ok_and(|range| range.view != RangeView::Areas) => {
+                Some("Series")
+            }
+            "iconset" if matches!(ConditionObject::decode(value), Some(ConditionObject::IconSet(_))) => {
+                Some("IconSetCondition")
+            }
+            _ => None,
+        }
     }
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
@@ -9407,6 +9460,14 @@ impl Host for WorksheetHost<'_> {
                 };
                 return self.register_range(worksheet, adjusted.into(), RangeView::Cells);
             }
+            (false, "formatconditions", arguments) => {
+                let collection = ConditionObject::Collection(object);
+                return if arguments.is_empty() {
+                    Ok(Some(collection.value()))
+                } else {
+                    self.condition_member(collection, "item", arguments)
+                };
+            }
             (false, "value", arguments) => range_value_arguments(arguments)?,
             (false, "notetext", arguments) => {
                 return self.range_note_text(worksheet, areas[0], arguments);
@@ -9636,8 +9697,6 @@ impl Host for WorksheetHost<'_> {
                 )?;
                 return Ok(Some(Value::Empty));
             }
-            "formatconditions" if arguments.is_empty() => return Ok(Some(ConditionObject::Collection(object).value())),
-            "formatconditions" => return self.condition_member(ConditionObject::Collection(object), "item", arguments),
             "displayformat" if arguments.is_empty() => return Ok(Some(range_format::display_format_object(object))),
             "displayformat" => return Err(HostError::new(450, "DisplayFormat takes no arguments")),
             "font" => return Ok(Some(RangeFormat::Font.object(object))),
@@ -10243,6 +10302,11 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some((strip, tab)) = tab_strip::tab(object) {
             return self.set_tab_member(strip, tab, name, arguments, value);
+        }
+        if let Some(sheet) = self.bound_worksheet(object)
+            && name == "visible"
+        {
+            return self.set_worksheet_visibility(sheet, arguments, &value);
         }
         if let Some(sheet) = self.bound_worksheet(object)
             && name == "enableselection"

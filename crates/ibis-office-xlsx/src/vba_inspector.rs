@@ -4035,6 +4035,8 @@ fn compile_workbook_module_with_references(
                 automation,
             )
             .map_err(|error| format!("{}: {error}", module.name))?;
+    } else {
+        runner.set_debug_module_name(&module.name);
     }
     Ok(runner)
 }

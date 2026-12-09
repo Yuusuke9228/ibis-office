@@ -1013,6 +1013,10 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
         if old.is_none_or(|o| o.marker != model.marker) {
             super::pptx_chart::write_series_marker(doc,ser,model.marker.as_ref(),&p,&drawing_prefix)?;
         }
+        super::pptx_chart::write_point_fills(
+            doc, ser, old.map_or(&[], |series| series.point_fills.as_slice()),
+            &model.point_fills, &p, &drawing_prefix,
+        )?;
         if old.is_none_or(|o| o.labels != model.labels) {
             super::pptx_chart::write_labels(doc,ser,None,model.labels.as_ref())?;
         }

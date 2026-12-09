@@ -1564,10 +1564,15 @@ End Sub
             .unwrap();
         let mut reopened = Document::new(open(bytes).unwrap().presentation);
         let sheet = reopened.presentation().slides[0].id;
-        assert_eq!(
-            reopened.presentation().workbook.as_ref().unwrap().names,
-            document.presentation().workbook.as_ref().unwrap().names,
-        );
+        let saved_names = &reopened.presentation().workbook.as_ref().unwrap().names;
+        let current_names = &document.presentation().workbook.as_ref().unwrap().names;
+        assert_eq!(saved_names.len(), current_names.len());
+        for (index, (saved, current)) in saved_names.iter().zip(current_names).enumerate() {
+            // An imported name acquires the index of its persisted XML entry.
+            let mut persisted = current.clone();
+            persisted.source_index = Some(index);
+            assert_eq!(saved, &persisted);
+        }
         let result = run_workbook_macro(&mut reopened, sheet, source, "ReadTitles", &[]).unwrap();
         assert_eq!(result.immediate_output, expected);
         let result = run_workbook_macro(&mut reopened, sheet, source, "ClearTitles", &[]).unwrap();

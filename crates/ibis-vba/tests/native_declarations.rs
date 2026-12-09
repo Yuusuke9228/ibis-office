@@ -62,8 +62,7 @@ Sub Probe()
 End Sub
 "#,
     )
-    .err()
-    .expect("The declaration requires PtrSafe");
+    .expect_err("The declaration requires PtrSafe");
     assert!(diagnostic.message.contains("PtrSafe"));
 }
 

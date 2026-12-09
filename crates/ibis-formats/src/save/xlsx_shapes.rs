@@ -432,6 +432,14 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
         if let Some(name) = slide.shape_names.get(&shape.id).filter(|name| !name.is_empty()) {
             doc.set_attr(properties, "name", name);
         }
+        if let Some(alt) = slide.shape_alt_texts.get(&shape.id) {
+            if !alt.title.is_empty() {
+                doc.set_attr(properties, "title", &alt.title);
+            }
+            if !alt.description.is_empty() {
+                doc.set_attr(properties, "descr", &alt.description);
+            }
+        }
         if matches!(shape.kind, ShapeKind::Chart(_)) && slide.hidden_shapes.contains(&shape.id) {
             doc.set_attr(properties, "hidden", "1");
         }

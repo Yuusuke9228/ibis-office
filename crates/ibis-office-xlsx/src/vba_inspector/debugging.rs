@@ -994,7 +994,7 @@ mod tests {
             compiler_constants: Arc::default(),
             name: "Sheet1".into(),
             kind: ModuleKind::Document,
-            source: "Private Sub Worksheet_Change(ByVal Target As Range)\n    Debug.Print Target.Address\n    Range(\"Z1\") = 9\nEnd Sub".into(),
+            source: "Private Sub Worksheet_Change(ByVal Target As Range)\n    Debug.Print Target.Address\n    If Target.Count > 1 Then Range(\"Z1\") = 9\nEnd Sub".into(),
             draft: None, read_only: false, design: None, form_objects: None,
         };
         let (mut run, updates) = debugger::start_run(
@@ -1012,10 +1012,18 @@ mod tests {
             },
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(next(), DebugMessage::Paused { range, module: Some(name), .. } if range.line == 2 && name == "sheet1"));
+        let first = next();
+        assert!(
+            matches!(&first, DebugMessage::Paused { range, module: Some(name), .. } if range.line == 2 && name == "sheet1"),
+            "unexpected debugger message: {first:?}"
+        );
         run.paused = true;
         assert!(run.control(DebugAction::Continue));
-        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "$C$2:$C$4"));
+        let finished = next();
+        assert!(
+            matches!(&finished, DebugMessage::Finished(Ok(output)) if output == "$C$2:$C$4\n$Z$1"),
+            "unexpected debugger message: {finished:?}"
+        );
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&original.presentation().slides[0]).unwrap();
         assert!(sheet.cell(0, 25).is_none());
     }

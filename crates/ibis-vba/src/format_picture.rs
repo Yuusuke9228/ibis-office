@@ -546,10 +546,10 @@ fn render_digit_side(
     let mut remaining = digits.len() + leading_zeros;
     let total = remaining;
     let mut push_digit = |result: &mut Vec<u16>, digit| {
-        if grouping && remaining != total {
-            if let Some(separator) = regional.number_group_separator(remaining) {
-                result.extend_from_slice(separator.encode_utf16(&mut [0; 2]));
-            }
+        if grouping && remaining != total
+            && let Some(separator) = regional.number_group_separator(remaining)
+        {
+            result.extend_from_slice(separator.encode_utf16(&mut [0; 2]));
         }
         result.push(digit as u16);
         remaining -= 1;

@@ -520,6 +520,8 @@ pub enum SheetCommand {
     /// Hide a worksheet (at least one stays shown), or show a hidden one
     /// again on a new slide with the ids given.
     HideSheet { sheet: SlideId, index: usize, hidden: bool, shape: ShapeId },
+    /// Set a worksheet's precise visibility, including VBA's VeryHidden state.
+    SetSheetVisibility { sheet: SlideId, index: usize, state: crate::sheet::SheetState, shape: ShapeId },
     /// Move a range (切り取りと貼り付け, or a drag of the range's edge) so its
     /// top-left cell is at (`row`, `column`): values, formulas and formats
     /// go; formulas anywhere that refer to cells inside the range follow
@@ -828,7 +830,12 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         }
         SheetCommand::SetHidden { sheet: slide, axis, first, last, hidden } => hide(presentation, slide, axis, first, last, hidden),
         SheetCommand::MoveCells { sheet: slide, from, row, column } => move_cells(presentation, slide, from, row, column),
-        SheetCommand::HideSheet { sheet: slide, index: sheet, hidden, shape } => hide_sheet(presentation, slide, sheet, hidden, shape),
+        SheetCommand::HideSheet { sheet: slide, index: sheet, hidden, shape } => {
+            let state = if hidden { crate::sheet::SheetState::Hidden } else { crate::sheet::SheetState::Visible };
+            set_sheet_visibility(presentation, slide, sheet, state, shape)
+        }
+        SheetCommand::SetSheetVisibility { sheet: slide, index: sheet, state, shape } =>
+            set_sheet_visibility(presentation, slide, sheet, state, shape),
         SheetCommand::SetPrint { sheet: slide, print, area } => {
             let inverse = snapshot(presentation);
             let index = workbook_index(presentation, slide)?;
@@ -6125,22 +6132,27 @@ fn move_name(presentation: &mut Presentation, name: String, from: Option<usize>,
     Ok(inverse)
 }
 
-fn hide_sheet(presentation: &mut Presentation, slide: SlideId, sheet: usize, hidden: bool, shape: ShapeId) -> Result<Command, EditError> {
+fn set_sheet_visibility(
+    presentation: &mut Presentation, slide: SlideId, sheet: usize,
+    state: crate::sheet::SheetState, shape: ShapeId,
+) -> Result<Command, EditError> {
     check_workbook_structure_not_locked(presentation)?;
     let wb = presentation.workbook.as_ref().ok_or(EditError::IndexOutOfRange)?;
     let ws = wb.sheets.get(sheet).ok_or(EditError::IndexOutOfRange)?;
     if ws.other {
         return Err(EditError::IndexOutOfRange);
     }
-    if hidden {
-        let shown = wb.sheets.iter().filter(|s| s.slide.is_some()).count();
-        if ws.slide.is_none() || shown <= 1 {
+    if ws.state == state {
+        return Ok(Command::Batch(Vec::new()));
+    }
+    if state != crate::sheet::SheetState::Visible {
+        if ws.slide.is_some() && wb.sheets.iter().filter(|s| s.slide.is_some()).count() <= 1 {
             return Err(EditError::LastSlide);
         }
     } else if ws.slide.is_some() || ws.hidden.is_none() || presentation.slide(slide).is_some() {
         return Err(EditError::IndexOutOfRange);
     }
-    structural(presentation, StructureEdit::HideSheet { sheet, hidden, slide, shape })
+    structural(presentation, StructureEdit::HideSheet { sheet, state, slide, shape })
 }
 
 fn rename_sheet(presentation: &mut Presentation, slide: SlideId, name: String) -> Result<Command, EditError> {

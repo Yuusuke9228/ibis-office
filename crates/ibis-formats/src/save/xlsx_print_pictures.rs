@@ -145,7 +145,12 @@ pub(super) fn write(
             "vml",
             "application/vnd.openxmlformats-officedocument.vmlDrawing",
         )?;
-        let id = package.add_relationship(sheet, REL_VML, &part, false)?;
+        let id = package.add_relationship(
+            sheet,
+            REL_VML,
+            &super::relative_target(sheet, &part),
+            false,
+        )?;
         let doc = package.xml_mut(sheet)?;
         let root = doc
             .root_element()
@@ -236,7 +241,12 @@ pub(super) fn write(
             .is_none_or(|previous| previous.media != picture.media)
         {
             let asset = super::shape_edits::write_image(package, current, picture.media)?;
-            let id = package.add_relationship(&part, REL_IMAGE, &asset, false)?;
+            let id = package.add_relationship(
+                &part,
+                REL_IMAGE,
+                &super::relative_target(&part, &asset),
+                false,
+            )?;
             let image = drawing
                 .child(shape, "imagedata")
                 .unwrap_or_else(|| drawing.append_element(shape, "v:imagedata"));

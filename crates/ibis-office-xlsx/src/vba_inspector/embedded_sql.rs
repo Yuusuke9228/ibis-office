@@ -1961,7 +1961,12 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
                 '\'' | '`' => quote = Some(ch),
                 '[' => quote = Some(']'),
                 '#' if dialect == Dialect::Access => quote = Some('#'),
-                '"' if chars.next_if(|&(_, ch)| ch == '"').is_some() => quote = Some('\0'),
+                '"' if chars.next_if(|&(_, ch)| ch == '"').is_some() => {
+                    let Some(end) = delimited_end(&before[offset..], "\"\"", "\"\"") else {
+                        return true;
+                    };
+                    while chars.next_if(|&(index, _)| index < offset + end).is_some() {}
+                }
                 '$' if matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
                     && !before[..offset].ends_with(|ch| word_char(ch) || ch == '$')
                     && let Some(tag) = dollar_quote_tag(&before[offset..]) =>
@@ -1984,15 +1989,6 @@ fn inside_sql_literal(before: &str, dialect: Dialect) -> bool {
                 }
                 _ => {}
             },
-        }
-        if quote == Some('\0') {
-            // VBA escapes a double quote with another double quote.
-            while let Some((_, ch)) = chars.next() {
-                if ch == '"' && chars.next_if(|&(_, ch)| ch == '"').is_some() {
-                    quote = None;
-                    break;
-                }
-            }
         }
     }
     quote.is_some()

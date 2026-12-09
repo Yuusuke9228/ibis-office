@@ -822,9 +822,19 @@ providers within one procedure retain generic completions.
 - ErrObject is a shared object within the VBA project execution and its default member still reads Number. Aliases and CallByName use the current error record. Windows Declare dispatch captures the last system error immediately, and Err.LastDllError is a read-only property. Native comparisons of ErrObject and LastDllError remain open.
 - PageSetup exposes all six default header/footer Graphic objects. Inserting a local image stages real media and supports dimensions and aspect locking, while XLSX reads and writes the legacy VML picture relationships. The page layout and export draw the picture for an &G field. The regression source covers file data, dimensions, lock state and Undo. Extra first/even-page graphics, inline text alignment, cropping/colour controls and native Excel resave remain open. See [Excel Graphic](https://learn.microsoft.com/en-us/office/vba/api/excel.graphic).
 
+### Regression repair after `a2b2ecfd`
+
+- Bare VBA calls now distinguish a space-separated With argument from a member access. The nested record test passes with ByRef writes to both its field and an array element. `FreeFile` reserves file numbers in use for either input or output.
+- XLSX saves header/footer graphic relationships relative to their owning part, writes alternative text on new and copied drawings, and preserves point fill and opacity even when chart caches also change. Print title tests verify each persisted name's formula, scope and source index. IconSet assignments accept the documented object input, including through indexed `Range.FormatConditions`.
+- `Worksheet.Visible` now writes Hidden and VeryHidden, preserves worksheet identity and grid data when shown again, and excludes VeryHidden from the ordinary Unhide menu. The regression exercises XLSX save/reopen and Undo. VBA currently rejects hiding a sheet with drawings because the detached worksheet model cannot keep those objects live. Compare activation and error behavior with Excel before closing the workbook API gate.
+- The worksheet event debugger now shows the document module name on pause. The test exercises a real multi-cell Target, one synchronous reentry and isolation of the original workbook. The UserForm regression accepts rectangular RowSource ranges and rejects persisted selections that refer outside the source.
+- The query editor preserves escaped quoted identifiers through SQL highlighting and completion, including an identifier with an embedded quote.
+
+`cargo test --locked -p ibis-vba` passed 334 unit and 29 integration tests. Strict runtime Clippy passed. The full XLSX library suite passed all 894 tests with the 48 opt-in fixtures enabled and no ignored tests. This run also rechecked the existing Windows Excel 38-cell capture and blank/MultiPage Load/Show/Unload round trips using previously saved files. Windows 11 was suspended and no fresh Excel run was performed. Logs are `ResumeRuntimeFinal.log`, `ResumeClippyFinal.log`, and `ResumeWorkbookFinal.log` under `target/vba-gates-14/`. The seven acceptance gates still require the implementation or native comparison listed below.
+
 ### Checkpoint handoff
 
-This checkpoint groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.
+The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.
 
 | Gate | Remaining implementation and verification | Resume in |
 | --- | --- | --- |
@@ -835,7 +845,7 @@ This checkpoint groups the implementation changes made after `d9e7e561` on `feat
 | 4-3 Editor and debugger | Break directly on live worksheet events, finish reference-aware navigation and verify editor/debugger operations on macOS and Windows. | `crates/ibis-office-xlsx/src/vba_inspector/debugging.rs`, `completion.rs` |
 | C-2 and 5-3 final gates | Run the final full suites and strict lint, include the optional fixtures, build both desktop targets, and run Excel comparison and XLSM round trips. | Existing fixture environment variables and probe commands in this file |
 
-#### Verification on this checkpoint
+#### Historical verification at `a2b2ecfd`
 
 | Command | Result | Log under `target/vba-gates-14/` |
 | --- | --- | --- |

@@ -208,9 +208,7 @@ impl Variable {
         }
         if let Some(element) = &self.element {
             let owner = element.owner.borrow();
-            let Some(array) = owner.array_contents() else {
-                return None;
-            };
+            let array = owner.array_contents()?;
             return array
                 .inspect_element(&element.indexes, watch)
                 .ok()
@@ -2972,8 +2970,11 @@ impl Run<'_> {
                 }
             }
         };
+        let project = &self.sessions[0];
         for number in available {
-            if !self.sessions[0].input_files.contains_key(&number) {
+            if !project.input_files.contains_key(&number)
+                && !project.output_files.contains_key(&number)
+            {
                 return Ok(Value::Integer(number));
             }
         }

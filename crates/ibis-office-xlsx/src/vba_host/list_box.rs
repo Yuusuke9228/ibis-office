@@ -340,6 +340,9 @@ impl ListBox {
         if saved.is_empty() {
             return Ok(());
         }
+        if !self.row_source.is_empty() && self.bound_column() as usize > self.data_columns {
+            return Err("The persisted bound column is outside the RowSource range");
+        }
         if self.bound_column() == 0 {
             let row = saved
                 .parse::<usize>()

@@ -428,10 +428,11 @@ fn validate_pattern(pattern: &str) -> Result<(), &'static str> {
             '\\' => escaped = true,
             '[' if !character_class => character_class = true,
             ']' if character_class => character_class = false,
-            '(' if !character_class && characters.next_if_eq(&'?').is_some() => {
-                if !matches!(characters.next(), Some(':' | '=' | '!')) {
-                    return Err("Unsupported VBScript regular expression group");
-                }
+            '(' if !character_class
+                && characters.next_if_eq(&'?').is_some()
+                && !matches!(characters.next(), Some(':' | '=' | '!')) =>
+            {
+                return Err("Unsupported VBScript regular expression group");
             }
             _ => {}
         }

@@ -39,7 +39,7 @@ pub enum StructureEdit {
     MoveSheet { sheet: usize, to: usize },
     /// The worksheet at `sheet` hidden (its slide goes), or shown again
     /// (on a new slide, with the ids given).
-    HideSheet { sheet: usize, hidden: bool, slide: SlideId, shape: ShapeId },
+    HideSheet { sheet: usize, state: crate::sheet::SheetState, slide: SlideId, shape: ShapeId },
 }
 
 impl StructureEdit {
@@ -642,10 +642,13 @@ fn apply_sheet_edit(presentation: &mut Presentation, edit: &StructureEdit) -> Ve
             presentation.slides.sort_by_key(|s| order.iter().position(|id| *id == s.id).unwrap_or(usize::MAX));
             Vec::new()
         }
-        StructureEdit::HideSheet { sheet, hidden, slide, shape } => {
+        StructureEdit::HideSheet { sheet, state, slide, shape } => {
             let Some(ws) = workbook.sheets.get(*sheet) else { return Vec::new() };
-            if *hidden {
-                let Some(id) = ws.slide else { return Vec::new() };
+            if *state != crate::sheet::SheetState::Visible {
+                let Some(id) = ws.slide else {
+                    Arc::make_mut(presentation.workbook.as_mut().unwrap()).sheets[*sheet].state = *state;
+                    return Vec::new();
+                };
                 let Some(i) = presentation.slide_index(id) else { return Vec::new() };
                 let removed = presentation.slides.remove(i);
                 let content = removed.shapes.iter().find_map(|s| match &s.kind {
@@ -659,7 +662,7 @@ fn apply_sheet_edit(presentation: &mut Presentation, edit: &StructureEdit) -> Ve
                     Arc::make_mut(&mut content).detached_slide = Some(id);
                     content
                 });
-                entry.state = crate::sheet::SheetState::Hidden;
+                entry.state = *state;
             } else {
                 let Some(mut content) = ws.hidden.clone() else { return Vec::new() };
                 Arc::make_mut(&mut content).detached_slide = None;

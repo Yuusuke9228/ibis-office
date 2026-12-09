@@ -1490,7 +1490,7 @@ impl SlideEditor {
             .presentation()
             .workbook
             .as_ref()
-            .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.slide.is_none() && s.hidden.is_some() && !s.other).map(|(i, entry)| (i, entry.worksheet_id())).collect())
+            .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.state == ibis_doc_model::SheetState::Hidden && s.hidden.is_some() && !s.other).map(|(i, entry)| (i, entry.worksheet_id())).collect())
             .unwrap_or_default();
         if hidden_indices.is_empty() {
             return;
@@ -2215,7 +2215,7 @@ pub(crate) fn menus(editor: &SlideEditor, menus: &mut Menus) {
         .presentation()
         .workbook
         .as_ref()
-        .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.slide.is_none() && s.hidden.is_some() && !s.other).map(|(i, s)| (i, s.name.clone())).collect())
+        .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.state == ibis_doc_model::SheetState::Hidden && s.hidden.is_some() && !s.other).map(|(i, s)| (i, s.name.clone())).collect())
         .unwrap_or_default();
     let mut items: Vec<MenuEntry> = hidden.into_iter().map(|(i, name)| MenuItem::new("xlsx.unhide-sheet", name).on(move |this, window, cx| this.unhide_sheet(i, window, cx)).into()).collect();
     if !items.is_empty() {

@@ -210,11 +210,12 @@ fn decode_sql_literal(contents: &str) -> Option<(String, Vec<(usize, usize)>)> {
     while raw < contents.len() {
         let remaining = &contents[raw..];
         if remaining.starts_with("\"\"") {
-            sql.push('"');
+            // The shared SQL tokenizer receives double quotes as escaped VBA text.
+            sql.push_str("\"\"");
             raw += 2;
         } else if let Some(escape) = remaining.strip_prefix("#(") {
             let (codes, _) = escape.split_once(')')?;
-            sql.push_str(&parse_character_escape(codes)?);
+            sql.push_str(&parse_character_escape(codes)?.replace('"', "\"\""));
             raw += codes.len() + 3;
         } else {
             let ch = remaining.chars().next()?;
@@ -252,6 +253,17 @@ fn m_sql_edits(
         .1;
         let (edit, items) =
             embedded_sql::raw_completion_edits(&sql, caret, 0..sql.len(), true, dialect, schema)?;
+        let items = items
+            .into_iter()
+            .map(|(item, kind)| {
+                let item = if item.starts_with("\"\"") {
+                    item.replace("\"\"", "\"")
+                } else {
+                    item
+                };
+                (item, kind)
+            })
+            .collect();
         let offset_to_source =
             |position: usize| Some(contents_start + sql_source_offset(&mapping, position)?);
         return Some((
@@ -374,7 +386,10 @@ mod tests {
     fn completes_sql_inside_m_literals_without_replacing_their_escapes() {
         let schema = [(
             "sales".into(),
-            ("Sales".into(), vec!["売上".into(), "Region".into()]),
+            (
+                "Sales".into(),
+                vec!["売上".into(), "Region".into(), "A\"Total".into()],
+            ),
         )]
         .into();
         let source = r#"let q = Sql.Database("server", "book", [Query="SELECT s.[売]#(cr,lf)FROM Sales AS s"]) in q"#;
@@ -396,6 +411,16 @@ mod tests {
         assert_eq!(&source[range], "\"\"Re\"\"");
         assert!(
             items.contains(&("\"Region\"".into(), SuggestionKind::Column)),
+            "{items:?}"
+        );
+
+        let source = r#"Value.NativeQuery(Source, "SELECT s.""A""""To"" FROM Sales s")"#;
+        let token = r#"""A""""To"""#;
+        let start = source.find(token).unwrap();
+        let (range, items) = m_sql_edits(source, start + token.len() - 2, &schema).unwrap();
+        assert_eq!(&source[range], token);
+        assert!(
+            items.contains(&(r#""A""Total""#.into(), SuggestionKind::Column)),
             "{items:?}"
         );
     }
