@@ -183,8 +183,9 @@ fn holiday_range_cell_count(book: &BookView<'_>, range: &RangeObject) -> Result<
 
 fn calendar_date_argument(function: &str, index: usize) -> bool {
     match function {
-        "DAYS" | "NETWORKDAYS" | "NETWORKDAYS.INTL" if index < 2 => true,
-        "EDATE" | "EOMONTH" | "WORKDAY" | "WORKDAY.INTL" | "ISOWEEKNUM" if index == 0 => true,
+        "DAYS" | "DAYS360" | "NETWORKDAYS" | "NETWORKDAYS.INTL" if index < 2 => true,
+        "EDATE" | "EOMONTH" | "WORKDAY" | "WORKDAY.INTL" | "ISOWEEKNUM" | "WEEKDAY" | "WEEKNUM"
+            if index == 0 => true,
         _ => holiday_argument(function) == Some(index),
     }
 }
@@ -792,6 +793,35 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_functions_convert_text_and_compute_calendar_periods() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim wf As WorksheetFunction
+    Dim monday As Date
+    Set wf = Application.WorksheetFunction
+    Range("A1").Value2 = "ＡＢＣ　ガ"
+    Debug.Print wf.Asc(Arg1:=Range("A1")), wf.Dbcs("A ｶﾞ")
+    Debug.Print wf.EncodeUrl(Arg1:="日本 & VBA")
+    monday = DateSerial(2021, 1, 4)
+    Debug.Print wf.Weekday(monday), wf.WeekNum(Arg2:=21, Arg1:=monday)
+    Debug.Print wf.Days360(DateSerial(2021, 1, 15), DateSerial(2021, 2, 15), True)
+    ThisWorkbook.Date1904 = True
+    Debug.Print wf.Weekday(monday), wf.WeekNum(monday, 21)
+    Debug.Print wf.Days360(DateSerial(2021, 1, 15), DateSerial(2021, 2, 15))
+    On Error Resume Next
+    Debug.Print wf.Weekday(monday, 99)
+    Debug.Print Err.Number, IsError(Application.Weekday(monday, 99))
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "ABC ｶﾞ\tＡ　ガ", "%E6%97%A5%E6%9C%AC%20%26%20VBA", "2\t1", "30", "2\t1", "30", "1004\tTrue",
+        ]);
+    }
 
     #[test]
     fn vba_worksheet_function_catalog_contains_only_calculator_methods() {

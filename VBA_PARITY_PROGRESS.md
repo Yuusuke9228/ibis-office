@@ -941,6 +941,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 - VBA named Short Date and Long Date and their system-backed date picture tokens use Windows NLS for the Japanese and Taiwan era calendars when selected in Windows regional settings. Explicit VBA Hijri handling stays on the existing calendar implementation. The Windows ARM64 VBA test target cross-check passed (`target/vba-gates-14/LatestRegionalEraArm64.log`). The Windows-only Heisei/Reiwa boundary test is compiled and awaits execution. The macOS runtime suite and strict VBA Clippy passed (`LatestRegionalRuntime.log`, `LatestRegionalClippy.log`). See [GetDateFormatEx](https://learn.microsoft.com/en-us/windows/win32/api/datetimeapi/nf-datetimeapi-getdateformatex).
 
+### Additional worksheet text and calendar functions
+
+- VBA WorksheetFunction now exposes Asc, Dbcs, EncodeUrl, Days360, Weekday and WeekNum through the worksheet calculation engine. The regression checks Japanese full-width and half-width text, UTF-8 URL escaping, named arguments, date serial handling in both workbook calendars and the difference between thrown WorksheetFunction errors and Application error values. Native comparison remains pending. See [Excel WorksheetFunction](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction).
+- The full XLSX suite passed 916 tests with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestParitySuiteWithCalendarFunctions.log`). This includes the XLSM text-alignment round trip, which checks the parsed designer state and compares unrelated project streams byte-for-byte.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.
