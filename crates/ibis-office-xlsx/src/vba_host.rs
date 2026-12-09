@@ -12836,6 +12836,7 @@ With Worksheets("Other")
     .Range("B3").Formula = "=F1*2"
     .Range("A4").Value2 = 3
 End With
+Worksheets(1).Range("A1").Formula = "=Other!B4*10"
 "#);
         run(&mut document, r#"
 With Worksheets("Other")
@@ -12846,6 +12847,11 @@ End With
             ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), other)
                 .unwrap().cell(row, column).unwrap().value.clone()
         };
+        let dependent = |document: &Document| {
+            sheet_of_slide(document.presentation().slide(sheet).unwrap())
+                .unwrap().cell(0, 0).unwrap().value.clone()
+        };
+        assert_eq!(dependent(&document), CellValue::Number(60.0));
         assert_eq!(read(&document, 3, 1), CellValue::Number(6.0));
         run(&mut document, r#"Worksheets("Other").Visible = xlSheetVeryHidden"#);
         assert!(document.presentation().slide(other).is_none());
@@ -12866,8 +12872,10 @@ End Sub
         assert_eq!(trace.immediate_output, ["[Book1]Other!$A$3:$B$4", "1004", "1004"]);
         run(&mut document, r#"Worksheets("Other").Range("A4").Value2 = 4"#);
         assert_eq!(read(&document, 3, 1), CellValue::Number(8.0));
+        assert_eq!(dependent(&document), CellValue::Number(80.0));
         assert!(document.undo());
         assert_eq!(read(&document, 3, 1), CellValue::Number(6.0));
+        assert_eq!(dependent(&document), CellValue::Number(60.0));
 
         run(&mut document, "Application.Calculation = xlCalculationManual");
         for (input, operation) in [
@@ -12880,6 +12888,7 @@ End Sub
             assert_eq!(read(&document, 3, 1), CellValue::Number(f64::from(input - 1) * 2.0));
             run(&mut document, operation);
             assert_eq!(read(&document, 3, 1), CellValue::Number(f64::from(input) * 2.0));
+            assert_eq!(dependent(&document), CellValue::Number(f64::from(input) * 20.0));
             assert_eq!(read(&document, 0, 5), CellValue::Number(0.0));
         }
     }

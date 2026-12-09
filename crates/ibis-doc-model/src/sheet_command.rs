@@ -2234,7 +2234,16 @@ fn set_web_image(presentation: &mut Presentation, slide: SlideId, at: (u32, u32)
 /// Calculate again what depends on the `changed` cells of `slide`'s sheet,
 /// and the changed cells' own formulas, remembering what changes in `undo`.
 fn recalculate(presentation: &mut Presentation, slide: SlideId, changed: &[(u32, u32)], undo: &mut Undo) -> Result<(), EditError> {
-    let mode = calc_mode(presentation);
+    recalculate_after_edit(presentation, slide, changed, calc_mode(presentation), undo)
+}
+
+fn recalculate_after_edit(
+    presentation: &mut Presentation,
+    slide: SlideId,
+    changed: &[(u32, u32)],
+    mode: CalcMode,
+    undo: &mut Undo,
+) -> Result<(), EditError> {
     let d1904 = date1904(presentation);
     let (results, slides) = {
         let view = crate::sheet_calc::BookView::new(presentation);
@@ -2284,7 +2293,7 @@ fn recalculate(presentation: &mut Presentation, slide: SlideId, changed: &[(u32,
     }
     // What the spilled cells feed.
     if mode != CalcMode::Manual {
-        recalculate_cells(presentation, &follow)?;
+        recalculate_cells_force(presentation, &follow)?;
     }
     Ok(())
 }
@@ -2304,11 +2313,15 @@ fn refresh_data_tables(presentation: &mut Presentation, slide: SlideId, undo: &m
         }
         record_sheet_calculation(slide);
         let sheet = sheet_mut(presentation, slide)?;
+        let mut changed = Vec::new();
+        let mut replaced_formula = false;
         for (row, column, value) in values {
             let cell = sheet.cell(row, column).cloned();
-            if cell.as_ref().is_some_and(|c| c.value == value) {
+            if cell.as_ref().is_some_and(|c| c.value == value && c.formula.is_none()) {
                 continue;
             }
+            replaced_formula |= cell.as_ref().is_some_and(|c| c.formula.is_some());
+            changed.push((row, column));
             undo.remember(slide, sheet, row, column);
             let style = match &cell {
                 Some(c) => c.style,
@@ -2316,6 +2329,14 @@ fn refresh_data_tables(presentation: &mut Presentation, slide: SlideId, undo: &m
             };
             let text = display_text(&value, &sheet.styles[style as usize], d1904);
             sheet.put_cell(row, column, Some(SheetCell { runs: None, phonetic: None, row, column, value: value.clone(), text, kind: CellKind::of(&value), formula: None, style }));
+        }
+        if replaced_formula {
+            invalidate_calc_index(presentation);
+        }
+        if !changed.is_empty() {
+            // This is a real result update, so recalculate its dependents without
+            // re-entering the scenario evaluator for the same table.
+            recalculate_after_edit(presentation, slide, &changed, CalcMode::AutoNoTable, undo)?;
         }
     }
     Ok(())

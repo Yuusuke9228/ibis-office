@@ -931,6 +931,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The form designer now edits TextAlign on root and nested labels, text boxes and combo boxes. For an existing ParagraphAlign field the change is a single byte. Insertion retains the font fields and source stream data outside the TextProps record, with padding adjusted as required by the file format. The placement view renders the resulting alignment. The preservation regression checks that editing one control leaves its neighboring control's entire record unchanged.
 - Full XLSX suite after the designer change: 914 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestDesignTextAlignment.log`).
 
+### Data table dependents and portable Forms enumerations
+
+- Updating a What-If Data Table now recalculates formulas that reference its result cells, including references from another worksheet to a hidden worksheet. The regression observes the dependent cache during explicit and automatic calculation and verifies that Undo restores both sheets. Scenario calculations remain internal.
+- Registered MSForms references resolve additional supported tab, picture and list enumerations by library identity, including aliases. Rust exercises the aliased member names in a running macro without loading the registered DLL. See [MSForms TabOrientation](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/taborientation-property), [PictureAlignment](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/picturealignment-property) and [ListStyle](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/liststyle-property).
+- Full XLSX suite: 914 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestFormulaAndReferenceSuite.log`). The aliased runtime probe also passed separately after it was added.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

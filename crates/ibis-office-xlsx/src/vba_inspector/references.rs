@@ -281,10 +281,7 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                 (0x0d | 0x2f, "{0d452ee1-e08f-101a-852e-02608c4d0bb4}", 2) => (
                     0x0d452ee1_e08f_101a_852e_02608c4d0bb4,
                     "MSForms",
-                    &[
-                        ("fmCycle", &[("fmCycleAllForms", 0), ("fmCycleCurrentForm", 2)]),
-                        ("fmTextAlign", &[("fmTextAlignLeft", 1), ("fmTextAlignCenter", 2), ("fmTextAlignRight", 3)]),
-                    ],
+                    FORMS_ENUMS,
                 ),
                 _ => continue,
             };
@@ -308,6 +305,28 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
     }
     result
 }
+
+const FORMS_ENUMS: Enumerations = &[
+    ("fmCycle", &[("fmCycleAllForms", 0), ("fmCycleCurrentForm", 2)]),
+    ("fmTextAlign", &[("fmTextAlignLeft", 1), ("fmTextAlignCenter", 2), ("fmTextAlignRight", 3)]),
+    ("fmTabOrientation", &[
+        ("fmTabOrientationTop", 0), ("fmTabOrientationBottom", 1),
+        ("fmTabOrientationLeft", 2), ("fmTabOrientationRight", 3),
+    ]),
+    ("fmTabStyle", &[("fmTabStyleTabs", 0), ("fmTabStyleButtons", 1), ("fmTabStyleNone", 2)]),
+    ("fmPictureAlignment", &[
+        ("fmPictureAlignmentTopLeft", 0), ("fmPictureAlignmentTopRight", 1),
+        ("fmPictureAlignmentCenter", 2), ("fmPictureAlignmentBottomLeft", 3),
+        ("fmPictureAlignmentBottomRight", 4),
+    ]),
+    ("fmPictureSizeMode", &[
+        ("fmPictureSizeModeClip", 0), ("fmPictureSizeModeStretch", 1), ("fmPictureSizeModeZoom", 3),
+    ]),
+    ("fmListStyle", &[("fmListStylePlain", 0), ("fmListStyleOption", 1)]),
+    ("fmMultiSelect", &[
+        ("fmMultiSelectSingle", 0), ("fmMultiSelectMulti", 1), ("fmMultiSelectExtended", 2),
+    ]),
+];
 
 const OFFICE_ENUMS: Enumerations = &[
     (
@@ -1615,6 +1634,27 @@ End Sub"#;
         assert_eq!(bindings.longs.get("myforms.fmcycle.fmcyclecurrentform"), Some(&2));
         assert_eq!(bindings.longs.get("excel.xlsheetvisibility.xlsheetveryhidden"), Some(&2));
         assert!(!bindings.enums.contains("msforms.fmcycle"));
+        for (enum_name, member, value) in [
+            ("fmTextAlign", "fmTextAlignCenter", 2),
+            ("fmTabOrientation", "fmTabOrientationRight", 3),
+            ("fmTabStyle", "fmTabStyleNone", 2),
+            ("fmPictureAlignment", "fmPictureAlignmentBottomRight", 4),
+            ("fmPictureSizeMode", "fmPictureSizeModeZoom", 3),
+            ("fmListStyle", "fmListStyleOption", 1),
+            ("fmMultiSelect", "fmMultiSelectExtended", 2),
+        ] {
+            let qualified = format!("MyForms.{enum_name}").to_ascii_lowercase();
+            assert!(bindings.enums.contains(&qualified));
+            assert_eq!(bindings.longs.get(&format!("{qualified}.{}", member.to_ascii_lowercase())), Some(&value));
+        }
+        let mut runner = crate::vba_host::WorkbookMacro::load(
+            "Sub Main()\nDebug.Print MyForms.fmPictureSizeMode.fmPictureSizeModeZoom, MyForms.fmListStyleOption\nEnd Sub",
+        ).unwrap();
+        runner.set_reference_constants(bindings.longs);
+        let mut book = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = book.presentation().slides[0].id;
+        let result = runner.invoke(&mut book, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["3\t1"]);
     }
 
     #[test]
