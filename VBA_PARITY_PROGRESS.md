@@ -984,7 +984,7 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 ### Print enumeration references and verification
 
-- The Excel reference catalog and runtime accept typed locals for `XlPageOrientation`, `XlOrder`, `XlPageBreak` and `XlPrintErrors`. The macro regression uses qualified constants in worksheet assignments and reads PageSetup values and the stored manual break. The editor exposes types for the Order and PrintErrors members.
+- The Excel reference catalog and runtime accept typed locals for `XlPageOrientation`, `XlOrder`, `XlPageBreak` and `XlPrintErrors`. The macro regression uses qualified constants in worksheet assignments and reads PageSetup values and the stored manual break. The editor exposes types for the Order and PrintErrors members. The same paper-size constants now drive host lookup and the Excel reference catalog. The typed regression selects A3 and reads the code back (`TypedPaperSize.log`).
 - After the TabStrip and chart relationship changes, the full fixture-backed XLSX library suite passed 924 tests, with 0 failures and 0 ignored (`target/vba-gates-14/CurrentFullWorkbook.log`). The typed-print regression then passed separately (`TypedPrintEnums.log`). The macOS app build (`FinalDesktopCurrent.log`) and the Windows ARM64 test-target cross-check (`FinalCrossCurrent.log`) passed before the enum update. No fresh Windows Excel run was made.
 
 ### Checkpoint handoff

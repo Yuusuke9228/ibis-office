@@ -75,6 +75,7 @@ pub(crate) mod list_objects;
 mod outline;
 #[path = "vba_host/page_setup.rs"]
 mod page_setup;
+pub(crate) use page_setup::PAPER_SIZE_ENUM;
 #[path = "vba_host/protection.rs"]
 mod protection;
 #[path = "vba_host/range_autofill.rs"]

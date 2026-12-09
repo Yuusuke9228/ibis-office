@@ -320,6 +320,7 @@ const EXCEL_ENUMS: Enumerations = &[
     ("XlSearchOrder", &[("xlByRows", 1), ("xlByColumns", 2)]),
     ("XlSearchDirection", &[("xlNext", 1), ("xlPrevious", 2)]),
     ("XlPageOrientation", &[("xlPortrait", 1), ("xlLandscape", 2)]),
+    ("XlPaperSize", crate::vba_host::PAPER_SIZE_ENUM),
     ("XlOrder", &[("xlDownThenOver", 1), ("xlOverThenDown", 2)]),
     ("XlPageBreak", &[
         ("xlPageBreakAutomatic", -4105), ("xlPageBreakManual", -4135),
@@ -1701,6 +1702,7 @@ Sub Main()
     Dim kind As Excel.XlFindLookIn
     Dim found As Range
     Dim direction As Excel.XlPageOrientation
+    Dim paper As Excel.XlPaperSize
     Dim pageOrder As Excel.XlOrder
     Dim printedErrors As Excel.XlPrintErrors
     Dim breakType As Excel.XlPageBreak
@@ -1712,15 +1714,17 @@ Sub Main()
     Set found = Range("A1:C3").Find(What:=42, LookIn:=kind, SearchDirection:=Excel.XlSearchDirection.xlNext)
     Debug.Print Application.Calculation, found.Address(ReferenceStyle:=ref)
     direction = Excel.XlPageOrientation.xlLandscape
+    paper = Excel.XlPaperSize.xlPaperA3
     pageOrder = Excel.XlOrder.xlOverThenDown
     printedErrors = Excel.XlPrintErrors.xlPrintErrorsDash
     breakType = Excel.XlPageBreak.xlPageBreakManual
     Rows(10).PageBreak = breakType
     With Worksheets(1).PageSetup
         .Orientation = direction
+        .PaperSize = paper
         .Order = pageOrder
         .PrintErrors = printedErrors
-        Debug.Print .Orientation, .Order, .PrintErrors
+        Debug.Print .Orientation, .Order, .PrintErrors, .PaperSize
     End With
 End Sub
 "#, &[], &[], &constants).unwrap();
@@ -1729,7 +1733,7 @@ End Sub
         let mut book = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = book.presentation().slides[0].id;
         let result = runner.invoke(&mut book, sheet, "Main", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["-4135\tR2C2", "2\t2\t2"]);
+        assert_eq!(result.immediate_output, ["-4135\tR2C2", "2\t2\t2\t8"]);
         let ibis_doc_model::ShapeKind::Sheet(sheet) = &book.presentation().slides[0].shapes[0].kind else {
             panic!("expected a worksheet");
         };
