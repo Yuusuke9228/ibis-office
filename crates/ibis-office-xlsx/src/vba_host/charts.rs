@@ -1549,6 +1549,16 @@ End Sub
         let payload = doc.append_element(ext, "probe:payload");
         doc.set_attr(payload, "xmlns:probe", "urn:ibis:chart-copy-test");
         doc.set_text(payload, "Keep on copy");
+        let style_part = "xl/charts/style1.xml";
+        let style = b"<cs:chartStyle xmlns:cs=\"http://schemas.microsoft.com/office/drawing/2012/chartStyle\" id=\"201\"/>";
+        package.set_bytes(style_part, style.to_vec());
+        package.set_override(style_part, "application/vnd.ms-office.chartstyle+xml").unwrap();
+        package.add_relationship(
+            original_part,
+            "http://schemas.microsoft.com/office/2011/relationships/chartStyle",
+            "style1.xml",
+            false,
+        ).unwrap();
 
         let opened = open(package.save(Default::default()).unwrap()).unwrap();
         let source = Arc::new(opened.source);
@@ -1601,6 +1611,13 @@ End Sub
             .unwrap();
         let xml = saved_package.read(copied_part).unwrap();
         assert!(String::from_utf8_lossy(&xml).contains("Keep on copy"));
+        let copied_style = saved_package.relationships(copied_part).unwrap().into_iter()
+            .find(|relationship| relationship.kind.ends_with("/chartStyle"))
+            .and_then(|relationship| relationship.target_part(copied_part))
+            .unwrap();
+        assert_ne!(copied_style, style_part);
+        assert_eq!(&*saved_package.read(&copied_style).unwrap(), style);
+        assert_eq!(saved_package.content_type(&copied_style).unwrap().as_deref(), Some("application/vnd.ms-office.chartstyle+xml"));
 
         let mut reopened = Document::new(open(saved).unwrap().presentation);
         let visible = reopened.presentation().slides[0].id;
