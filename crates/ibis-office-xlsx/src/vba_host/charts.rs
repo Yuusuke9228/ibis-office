@@ -80,12 +80,19 @@ enum Kind {
 pub(super) struct PendingChart(Option<(Arc<ibis_formats::Source>, ShapeId)>);
 
 impl PendingChart {
+    pub(super) fn new(source: Arc<ibis_formats::Source>, shape: ShapeId) -> Self {
+        Self(Some((source, shape)))
+    }
+
     pub(super) fn retain_if_present(&mut self, workbook: &Presentation) -> bool {
         let retained = self.0.as_ref().is_some_and(|(_, id)| {
             workbook
                 .slides
                 .iter()
                 .any(|slide| slide.shape(*id).is_some())
+                || workbook.workbook.iter().flat_map(|book| &book.sheets)
+                    .filter_map(|sheet| sheet.hidden.as_ref()?.detached_worksheet.as_ref())
+                    .any(|worksheet| worksheet.canvas.shape(*id).is_some())
         });
         if retained {
             self.0 = None;
@@ -604,7 +611,7 @@ impl WorksheetHost<'_> {
         let shape = source
             .new_empty_sheet_chart(self.staged.presentation(), sheet, id, frame)
             .map_err(|error| HostError::new(1004, error.to_string()))?;
-        let registration = PendingChart(Some((source, id)));
+        let registration = PendingChart::new(source, id);
         let commands = vec![
             Command::InsertShape {
                 slide: sheet,
@@ -1496,6 +1503,95 @@ End Sub
         let visible = reopened.presentation().slides[0].id;
         let output = run_workbook_macro(&mut reopened, visible, code, "ReadChart", &[]).unwrap();
         assert_eq!(output.immediate_output, ["0\t44\t72", formatted]);
+    }
+
+    #[test]
+    fn vba_hidden_chart_runs_the_shared_copy_probe() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = Arc::new(opened.source);
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = include_str!("../../../ibis-vba/tests/fixtures/hidden_worksheet_drawings.bas");
+        let mut runner = WorkbookMacro::load(code).unwrap();
+        runner.set_workbook_source(Some(source.clone()));
+        let result = runner.invoke(&mut workbook, sheet, "TraceHiddenWorksheetChartCopy", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["Original chart\t7\t9", "Copied chart\t2\tProbeChart\t42\t9"]);
+        let saved = source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let visible = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, visible, code, "InspectHiddenWorksheetChartCopy", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["Copied chart\t2\tProbeChart\t42\t9"]);
+    }
+
+    #[test]
+    fn vba_hidden_chart_copies_its_series_and_original_chart_xml() {
+        let mut package = ibis_ooxml::Package::open(chart_workbook_bytes()).unwrap();
+        let original_part = "xl/charts/chart1.xml";
+        let doc = package.xml_mut(original_part).unwrap();
+        let root = doc.root_element().unwrap();
+        let list = doc.append_element(root, "c:extLst");
+        let ext = doc.append_element(list, "c:ext");
+        doc.set_attr(ext, "uri", "{B063AAB8-FDC1-4B1D-95C9-F03D13B94F62}");
+        let payload = doc.append_element(ext, "probe:payload");
+        doc.set_attr(payload, "xmlns:probe", "urn:ibis:chart-copy-test");
+        doc.set_text(payload, "Keep on copy");
+
+        let opened = open(package.save(Default::default()).unwrap()).unwrap();
+        let source = Arc::new(opened.source);
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub CopySheet()
+    Dim original As Worksheet, duplicate As Worksheet, anchor As Worksheet
+    Set original = Worksheets("Sheet1")
+    Set anchor = Worksheets.Add(After:=original)
+    original.Range("A1") = 7
+    original.Range("A2") = 9
+    original.Visible = xlSheetVeryHidden
+    original.Copy After:=anchor
+    Set duplicate = Worksheets("Sheet1 (2)")
+    duplicate.Range("A1") = 42
+    duplicate.ChartObjects(1).Chart.HasTitle = True
+    duplicate.ChartObjects(1).Chart.ChartTitle.Text = "Only the copy"
+    Debug.Print original.ChartObjects(1) Is duplicate.ChartObjects(1)
+    Debug.Print original.ChartObjects(1).Chart.HasTitle
+    Report
+End Sub
+Sub Report()
+    Dim duplicate As Worksheet, points As Variant
+    Set duplicate = Worksheets("Sheet1 (2)")
+    points = duplicate.ChartObjects(1).Chart.SeriesCollection(1).Values
+    Debug.Print duplicate.Visible, duplicate.ChartObjects(1).Name, points(1), points(2)
+    Debug.Print duplicate.ChartObjects(1).Chart.ChartTitle.Text
+End Sub
+Sub DeleteOriginal()
+    Application.DisplayAlerts = False
+    Worksheets("Sheet1").Delete
+    Report
+End Sub
+"#;
+        let mut runner = WorkbookMacro::load(code).unwrap();
+        runner.set_workbook_source(Some(source.clone()));
+        let result = runner.invoke(&mut workbook, sheet, "CopySheet", &[]).unwrap();
+        let report = ["2\tRevenue chart\t42\t9", "Only the copy"];
+        assert_eq!(result.immediate_output, ["False", "False", report[0], report[1]]);
+        let visible = workbook.presentation().slides[0].id;
+        assert_eq!(
+            runner.invoke(&mut workbook, visible, "DeleteOriginal", &[]).unwrap().immediate_output,
+            report,
+        );
+        let saved = source.save(workbook.presentation(), Default::default()).unwrap();
+        let saved_package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        let copied_part = saved_package.names()
+            .find(|name| name.starts_with("xl/charts/chart") && name.ends_with(".xml") && *name != original_part)
+            .unwrap();
+        let xml = saved_package.read(copied_part).unwrap();
+        assert!(String::from_utf8_lossy(&xml).contains("Keep on copy"));
+
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let visible = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, visible, code, "Report", &[]).unwrap();
+        assert_eq!(result.immediate_output, report);
     }
 
     #[test]

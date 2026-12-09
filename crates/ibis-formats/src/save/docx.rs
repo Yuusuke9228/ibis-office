@@ -747,7 +747,8 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
         let mut chart_rels: HashMap<u64, String> = HashMap::new();
         for (id, after) in new_chart_shapes.iter().filter(|(id, _)| !old_charts.iter().any(|(o, _)| o == id)) {
             let entry = new_charts.get(id).ok_or_else(|| unsupported("グラフの複製・貼り付け"))?;
-            let (rel, chart_part) = super::pptx_new_chart::add_chart_part_at(package, &part, entry.kind, "word/charts/chart1.xml", "word/embeddings/Microsoft_Excel_Worksheet1.xlsx")?;
+            let super::NewChartPart::Template(kind) = entry.part else { return Err(unsupported("このグラフの追加")) };
+            let (rel, chart_part) = super::pptx_new_chart::add_chart_part_at(package, &part, kind, "word/charts/chart1.xml", "word/embeddings/Microsoft_Excel_Worksheet1.xlsx")?;
             if let Some(template) = &entry.template {
                 super::pptx_shapes::write_chart_changes(package, &chart_part, template, after, super::pptx_chart_data::matching(chart_data, *id, after))?;
             }

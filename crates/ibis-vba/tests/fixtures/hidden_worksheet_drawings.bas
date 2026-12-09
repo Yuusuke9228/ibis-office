@@ -68,3 +68,39 @@ Failed:
     Application.DisplayAlerts = showAlerts
     Debug.Print "Error", Err.Number, Err.Description
 End Sub
+
+' Run on a fresh probe workbook. Save and reopen it before calling InspectHiddenWorksheetChartCopy.
+Public Sub TraceHiddenWorksheetChartCopy()
+    Dim fixture As Worksheet
+    Dim duplicate As Worksheet
+    Dim anchor As Worksheet
+    Dim chart As ChartObject
+    Dim values As Variant
+    Set fixture = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(1))
+    fixture.Name = "ChartCopyProbe"
+    fixture.Range("A1") = 7
+    fixture.Range("A2") = 9
+    Set chart = fixture.ChartObjects.Add(20, 24, 160, 80)
+    fixture.Shapes(chart.Name).Name = "ProbeChart"
+    chart.Chart.SetSourceData Source:=fixture.Range("A1:A2")
+    fixture.Visible = xlSheetVeryHidden
+    Set anchor = ThisWorkbook.Worksheets(1)
+    fixture.Copy Before:=anchor
+    Set duplicate = ThisWorkbook.Worksheets(anchor.Index - 1)
+    duplicate.Range("A1") = 42
+    values = chart.Chart.SeriesCollection(1).Values
+    Debug.Print "Original chart", values(1), values(2)
+    InspectHiddenWorksheetChartCopy
+End Sub
+
+Public Sub InspectHiddenWorksheetChartCopy()
+    Dim duplicate As Worksheet
+    Dim chart As ChartObject
+    Dim points As Series
+    Dim values As Variant
+    Set duplicate = ThisWorkbook.Worksheets("ChartCopyProbe (2)")
+    Set chart = duplicate.ChartObjects("ProbeChart")
+    Set points = chart.Chart.SeriesCollection(1)
+    values = points.Values
+    Debug.Print "Copied chart", duplicate.Visible, chart.Name, values(1), values(2)
+End Sub

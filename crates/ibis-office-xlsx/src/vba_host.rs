@@ -4253,12 +4253,19 @@ impl WorksheetHost<'_> {
             .or_else(|| original.hidden.as_ref()?.detached_worksheet.as_ref().map(|detached| &detached.canvas));
         let copy = self.document.ids().new_slide_id();
         let shape = self.document.ids().new_shape_id();
+        let mut pending_charts = Vec::new();
+        let mut drawings = if let Some(canvas) = canvas {
+            Self::copy_worksheet_drawings(
+                self.document.ids(), canvas, copy, self.ranges.workbook_source.as_ref(),
+                (&original.name, &name), &mut pending_charts,
+            )?
+        } else {
+            Vec::new()
+        };
         let mut commands = vec![Command::Sheet(SheetCommand::CopySheet {
             sheet: worksheet, name, new_slide: copy, shape,
         })];
-        if let Some(canvas) = canvas {
-            commands.extend(Self::copy_worksheet_drawings(self.document.ids(), canvas, copy)?);
-        }
+        commands.append(&mut drawings);
         if target != source + 1 {
             commands.push(Command::Sheet(SheetCommand::MoveSheet { sheet: copy, to: target }));
         }
@@ -4271,6 +4278,7 @@ impl WorksheetHost<'_> {
             self.staged.execute(commands.clone())
         });
         execution.map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.pending_charts.extend(pending_charts);
         self.commands.extend(commands);
         self.added_sheets += 1;
         for sheet in recalculated {
@@ -4283,7 +4291,14 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Empty))
     }
 
-    fn copy_worksheet_drawings(ids: &mut ibis_doc_model::Presentation, original: &ibis_doc_model::Slide, destination: SlideId) -> Result<Vec<Command>, HostError> {
+    fn copy_worksheet_drawings(
+        ids: &mut ibis_doc_model::Presentation,
+        original: &ibis_doc_model::Slide,
+        destination: SlideId,
+        source: Option<&Arc<ibis_formats::Source>>,
+        sheet_names: (&str, &str),
+        pending_charts: &mut Vec<charts::PendingChart>,
+    ) -> Result<Vec<Command>, HostError> {
         use ibis_doc_model::ShapeKind;
 
         let unsupported = || HostError::new(1004, "Worksheet.Copy cannot preserve the sheet drawings");
@@ -4294,13 +4309,19 @@ impl WorksheetHost<'_> {
         let mut commands = Vec::new();
         let mut shapes = Vec::new();
         for (index, shape) in drawings.enumerate() {
-            if index >= MAX_RANGE_OBJECTS || !matches!(shape.kind, ShapeKind::TextBox(_) | ShapeKind::Auto(_) | ShapeKind::Line(_) | ShapeKind::Picture(_)) {
+            if index >= MAX_RANGE_OBJECTS || !matches!(shape.kind, ShapeKind::TextBox(_) | ShapeKind::Auto(_) | ShapeKind::Line(_) | ShapeKind::Picture(_) | ShapeKind::Chart(_)) {
                 return Err(unsupported());
             }
             let previous = shape.id;
             let mut clone = shape.clone();
             clone.id = ids.new_shape_id();
             let shape = clone.id;
+            if let ShapeKind::Chart(chart) = &mut clone.kind {
+                let source = source.ok_or_else(unsupported)?;
+                source.duplicate_sheet_chart(previous, shape, chart, sheet_names.0, sheet_names.1)
+                    .map_err(|error| HostError::new(1004, error.to_string()))?;
+                pending_charts.push(charts::PendingChart::new(source.clone(), shape));
+            }
             let slide = destination;
             shapes.push((index + 1, clone));
             if let Some(name) = original.shape_names.get(&previous) {

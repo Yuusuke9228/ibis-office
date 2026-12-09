@@ -26,7 +26,7 @@ fn addable(shape: &Shape) -> bool {
 /// The ids of the shapes added and removed (their changes are written here,
 /// not compared with the file's); charts moved to another sheet (`moved`)
 /// are written apart.
-pub(super) fn write_shape_edits(package: &mut Package, map: &SourceMap, baseline: &Presentation, current: &Presentation, moved: &HashSet<ShapeId>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits) -> Result<HashSet<ShapeId>, Error> {
+pub(super) fn write_shape_edits(package: &mut Package, original: &Package, map: &SourceMap, baseline: &Presentation, current: &Presentation, moved: &HashSet<ShapeId>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits) -> Result<HashSet<ShapeId>, Error> {
     let mut handled = HashSet::new();
     let Some(workbook) = current.workbook.as_deref() else { return Ok(handled) };
     let mut media: HashMap<MediaId, String> = HashMap::new();
@@ -86,7 +86,7 @@ pub(super) fn write_shape_edits(package: &mut Package, map: &SourceMap, baseline
                 Some(rel) => rel.target_part(&sheet_part).ok_or_else(|| unsupported("シートの描画パート"))?,
                 None => create_drawing(package, &sheet_part)?,
             };
-            let id = add_shape(package, &drawing, new_sheet, shape, new_slide, current, &mut media, new_charts, chart_data)?;
+            let id = add_shape(package, original, &drawing, new_sheet, shape, new_slide, current, &mut media, new_charts, chart_data)?;
             if reordered {
                 new_ids.insert(shape.id, (drawing, id.to_string()));
             }
@@ -188,15 +188,55 @@ fn remove_chart_parts(package: &mut Package, drawing: &str, chart: &str) -> Resu
     Ok(())
 }
 
-fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, current: &Presentation, media: &mut HashMap<MediaId, String>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits) -> Result<u32, Error> {
+
+fn copy_sheet_chart(
+    package: &mut Package,
+    original: &Package,
+    drawing: &str,
+    from: &str,
+    baseline: &ibis_doc_model::Chart,
+    chart: &ibis_doc_model::Chart,
+) -> Result<String, Error> {
+    use crate::save::{pptx, pptx_chart_data};
+
+    let part = pptx::next_part_name(package, from);
+    pptx::copy_part_tree(package, Some(original), from, &part)?;
+
+    let mut before = baseline.clone();
+    if pptx_chart_data::data_differs(baseline, chart) {
+        let refs = super::chart_refs_of(package, &part, chart)?;
+        pptx_chart_data::write_sheet_chart_series(package, &part, Some(baseline), chart, &refs)?;
+        before.groups.clone_from(&chart.groups);
+        before.cell_refs.clone_from(&chart.cell_refs);
+    }
+    if before != *chart {
+        super::write_chart_settings(package, &part, &before, chart)?;
+    }
+    let target = pptx::relative(drawing, &part);
+    Ok(package.add_relationship(
+        drawing, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart", &target, false,
+    )?)
+}
+
+fn add_shape(package: &mut Package, original: &Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, current: &Presentation, media: &mut HashMap<MediaId, String>, new_charts: &HashMap<ShapeId, super::super::NewChartEntry>, chart_data: &super::super::pptx_chart_data::ChartDataEdits) -> Result<u32, Error> {
     // The relationship of a picture's image, or of a chart's part.
     let rel = match &shape.kind {
         ShapeKind::Chart(after) => {
             if let Some(entry) = new_charts.get(&shape.id) {
-                if entry.kind.is_chart_ex() {
+                use crate::save::NewChartPart;
+
+                let kind = match &entry.part {
+                    NewChartPart::Template(kind) => *kind,
+                    NewChartPart::CopiedSheet(from) => {
+                        let baseline = entry.template.as_ref().ok_or_else(|| unsupported("コピー元のグラフ"))?;
+                        let rel = copy_sheet_chart(package, original, drawing, from, baseline, after)?;
+                        return add_anchor(package, drawing, sheet, shape, slide, Some(rel), false);
+                    }
+                };
+                if kind.is_chart_ex() {
                     // A new kind (waterfall, histogram, Pareto, funnel): it reads the cells its references name.
-                    let cells = ex_cells(current, &entry.refs, entry.kind).ok_or_else(|| unsupported("このグラフのデータ"))?;
-                    let (rel, part) = super::super::pptx_new_chart::add_sheet_chart_ex_part(package, drawing, entry.kind, &cells)?;
+                    let cells = ex_cells(current, &entry.refs, kind).ok_or_else(|| unsupported("このグラフのデータ"))?;
+                    let (rel, part) = super::super::pptx_new_chart::add_sheet_chart_ex_part(package, drawing, kind, &cells)?;
                     if let Some(template) = &entry.template
                         && template != after.as_ref()
                     {
@@ -204,7 +244,7 @@ fn add_shape(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet
                     }
                     return add_anchor(package, drawing, sheet, shape, slide, Some(rel), true);
                 }
-                let (rel, part) = super::super::pptx_new_chart::add_sheet_chart_part(package, drawing, entry.kind)?;
+                let (rel, part) = super::super::pptx_new_chart::add_sheet_chart_part(package, drawing, kind)?;
                 if entry.empty {
                     clear_chart_template_data(package, &part)?;
                 }

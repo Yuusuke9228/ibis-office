@@ -188,7 +188,8 @@ pub(crate) fn write_slide(
     for shape in slide.shapes.iter().filter(|s| !old_ids.contains(&s.id)) {
         let ShapeKind::Chart(after) = &shape.kind else { continue };
         let entry = new_charts.get(&shape.id).ok_or_else(|| unsupported("グラフの複製・貼り付け"))?;
-        let (rel, part) = super::pptx_new_chart::add_chart_part(package, &target.part, entry.kind)?;
+        let super::NewChartPart::Template(kind) = entry.part else { return Err(unsupported("このグラフの追加")) };
+        let (rel, part) = super::pptx_new_chart::add_chart_part(package, &target.part, kind)?;
         if let Some(template) = &entry.template {
             write_chart_changes(package, &part, template, after, super::pptx_chart_data::matching(chart_data, shape.id, after))?;
         }
@@ -348,7 +349,7 @@ pub(crate) fn write_slide(
     let mut created: HashMap<ShapeId, NodeId> = HashMap::new();
     for shape in slide.shapes.iter().filter(|s| !old_ids.contains(&s.id)) {
         let xml = match chart_rels.get(&shape.id) {
-            Some(rel) if new_charts.get(&shape.id).is_some_and(|e| e.kind.is_chart_ex()) => super::pptx_new_chart::frame_ex_xml(&x.p, &x.a, &x.r, next_id, &crate::chart_name(next_id - 1), shape.frame, rel),
+            Some(rel) if new_charts.get(&shape.id).is_some_and(|e| matches!(e.part, super::NewChartPart::Template(kind) if kind.is_chart_ex())) => super::pptx_new_chart::frame_ex_xml(&x.p, &x.a, &x.r, next_id, &crate::chart_name(next_id - 1), shape.frame, rel),
             Some(rel) => super::pptx_new_chart::frame_xml(&x.p, &x.a, &x.r, next_id, &crate::chart_name(next_id - 1), shape.frame, rel),
             // A new placeholder (header, footer, slide number…): as one.
             None => match slide.placeholders.get(&shape.id) {
@@ -360,7 +361,7 @@ pub(crate) fn write_slide(
         all_native_ids.insert(shape.id.0, next_id.to_string());
         next_id += 1;
         // A chartEx frame has its fallback's id too.
-        if new_charts.get(&shape.id).is_some_and(|e| e.kind.is_chart_ex()) && chart_rels.contains_key(&shape.id) {
+        if new_charts.get(&shape.id).is_some_and(|e| matches!(e.part, super::NewChartPart::Template(kind) if kind.is_chart_ex())) && chart_rels.contains_key(&shape.id) {
             next_id += 1;
         }
         created.insert(shape.id, x.import(doc, &xml)?);

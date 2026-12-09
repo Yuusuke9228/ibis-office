@@ -966,6 +966,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 - PageSetup uses the retained worksheet identity for hidden sheet print settings and local PrintArea/PrintTitles definitions. The regression edits orientation, the header, print area and repeating rows and columns, saves and reopens the workbook, then checks Undo. The worksheet stays VeryHidden throughout.
 
+### Copying charts on hidden worksheets
+
+- Same-workbook Worksheet.Copy duplicates classic embedded charts on hidden and VeryHidden worksheets. The new chart retains the original OOXML part content and owned style or drawing relationships, and series references to the source worksheet are rebound to the duplicate. The original and the duplicate update independently. A regression copies an imported chart, edits the duplicate, deletes the original worksheet, saves and reopens the workbook, and checks an unknown XML extension.
+- A second regression executes `TraceHiddenWorksheetChartCopy` and `InspectHiddenWorksheetChartCopy` from the shared `crates/ibis-vba/tests/fixtures/hidden_worksheet_drawings.bas` probe. The chart is created by VBA, copied while its worksheet is VeryHidden and checked again after save/reopen. Windows comparison is queued with the other unfinished gates. ChartEx and PivotChart copy are still rejected.
+- The three hidden-chart tests passed (`target/vba-gates-14/HiddenChartCopyProbe.log`). The preceding full XLSX suite with opt-in fixtures passed 922 tests, with 0 failures and 0 ignored (`target/vba-gates-14/LatestHiddenChartCopy.log`). The preceding hidden print settings update built the macOS app and passed strict VBA Clippy and the Windows ARM64 cross-check.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

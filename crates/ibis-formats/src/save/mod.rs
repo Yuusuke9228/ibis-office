@@ -57,8 +57,14 @@ pub(crate) mod pptx_chart_ex;
 pub use pptx_new_chart::NewChartKind;
 
 #[derive(Clone)]
+pub(crate) enum NewChartPart {
+    Template(NewChartKind),
+    CopiedSheet(String),
+}
+
+#[derive(Clone)]
 pub(crate) struct NewChartEntry {
-    pub(crate) kind: NewChartKind,
+    pub(crate) part: NewChartPart,
     pub(crate) template: Option<ibis_doc_model::Chart>,
     pub(crate) empty: bool,
     /// A chart of a sheet: where its series take their data from.
@@ -947,7 +953,7 @@ impl Source {
             SourceMap::Workbook(map) => {
                 let chart_data = self.chart_data.lock().unwrap_or_else(|e| e.into_inner());
                 let new_charts = self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-                xlsx::write_changes(&mut package, map, &self.baseline, current, &chart_data, &new_charts)?
+                xlsx::write_changes(&mut package, &self.package, map, &self.baseline, current, &chart_data, &new_charts)?
             }
             SourceMap::Document(map) => {
                 let chart_data = self.chart_data.lock().unwrap_or_else(|e| e.into_inner());
@@ -1002,7 +1008,7 @@ impl Source {
         let mut changed = current.clone();
         changed.slides[index].shapes.push(ibis_doc_model::Shape { id, frame, rotation: 0, flip_h: false, flip_v: false, kind: ibis_doc_model::ShapeKind::Chart(Box::new(empty)), floating: None });
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, empty: false, refs: Vec::new() });
+        lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: None, empty: false, refs: Vec::new() });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let read = again.slides.get(index).and_then(|s| s.shapes.last()).cloned().ok_or_else(|| Error::new("新しいグラフを読み直せません"))?;
@@ -1013,7 +1019,7 @@ impl Source {
         })();
         match made {
             Ok((chart, shape)) => {
-                lock().insert(id, NewChartEntry { kind, template: Some(chart), empty: false, refs: Vec::new() });
+                lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: Some(chart), empty: false, refs: Vec::new() });
                 Ok(shape)
             }
             Err(e) => {
@@ -1060,7 +1066,7 @@ impl Source {
         let ordinal = before.iter().position(|s| s.id == id).ok_or_else(|| Error::new("ここにはグラフを挿入できません"))?;
         changed.flow = Some(std::sync::Arc::new(doc));
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, empty: false, refs: Vec::new() });
+        lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: None, empty: false, refs: Vec::new() });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let mut read = Vec::new();
@@ -1073,7 +1079,7 @@ impl Source {
         })();
         match made {
             Ok((chart, shape)) => {
-                lock().insert(id, NewChartEntry { kind, template: Some(chart), empty: false, refs: Vec::new() });
+                lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: Some(chart), empty: false, refs: Vec::new() });
                 Ok(shape)
             }
             Err(e) => {
@@ -1101,6 +1107,61 @@ impl Source {
         frame: ibis_doc_model::EmuRect,
     ) -> Result<ibis_doc_model::Shape, Error> {
         self.new_sheet_chart_rows(current, slide, id, frame, NewChartKind::ClusteredColumn, Vec::new(), None, true)
+    }
+
+    /// Prepare a regular chart for same-workbook worksheet duplication.
+    /// A chart read from an XLSX carries its original chart part and drawing assets.
+    pub fn duplicate_sheet_chart(
+        &self,
+        original: ibis_doc_model::ShapeId,
+        shape: ibis_doc_model::ShapeId,
+        chart: &mut ibis_doc_model::Chart,
+        source_sheet: &str,
+        copy_sheet: &str,
+    ) -> Result<(), Error> {
+        use ibis_doc_model::ShapeKind;
+
+        let unsupported = || Error::new("このグラフをシートと一緒に複製できません");
+        if chart.ex.is_some() || chart.is_pivot_chart() {
+            return Err(unsupported());
+        }
+        let SourceMap::Workbook(map) = &self.map else { return Err(unsupported()) };
+        let mut entries = self.new_charts.lock().unwrap_or_else(|error| error.into_inner());
+        let mut entry = if let Some(entry) = entries.get(&original) {
+            entry.clone()
+        } else {
+            let part = map.charts.iter().find(|source| source.shape == original).ok_or_else(unsupported)?;
+            let visible = self.baseline.slides.iter();
+            let hidden = self.baseline.workbook.iter().flat_map(|book| &book.sheets)
+                .filter_map(|sheet| Some(&sheet.hidden.as_ref()?.detached_worksheet.as_ref()?.canvas));
+            let model = visible.chain(hidden).find_map(|slide| {
+                let ShapeKind::Chart(chart) = &slide.shape(original)?.kind else { return None };
+                Some(chart.as_ref().clone())
+            }).ok_or_else(unsupported)?;
+            NewChartEntry {
+                part: NewChartPart::CopiedSheet(part.chart.clone()),
+                template: Some(model),
+                empty: false,
+                refs: Vec::new(),
+            }
+        };
+        let rename = |reference: &mut Option<String>| {
+            if let Some(reference) = reference {
+                *reference = ibis_calc::formula::rename_sheet(reference, source_sheet, copy_sheet);
+            }
+        };
+        for refs in &mut chart.cell_refs {
+            for reference in [&mut refs.name, &mut refs.categories, &mut refs.values, &mut refs.sizes] {
+                rename(reference);
+            }
+        }
+        for refs in &mut entry.refs {
+            for reference in [&mut refs.name, &mut refs.categories, &mut refs.values, &mut refs.sizes] {
+                rename(reference);
+            }
+        }
+        entries.insert(shape, entry);
+        Ok(())
     }
 
     /// Discard a chart prepared during an edit that never entered the document's undo history.
@@ -1157,7 +1218,7 @@ impl Source {
         }
         changed.slides[index].shapes.push(ibis_doc_model::Shape { id, frame, rotation: 0, flip_h: false, flip_v: false, kind: ibis_doc_model::ShapeKind::Chart(Box::new(empty)), floating: None });
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, empty: empty_chart, refs: refs.clone() });
+        lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: None, empty: empty_chart, refs: refs.clone() });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let read = again.slides.get(index).and_then(|s| s.shapes.last()).cloned().ok_or_else(|| Error::new("新しいグラフを読み直せません"))?;
@@ -1178,7 +1239,7 @@ impl Source {
                         }
                     }
                 }
-                lock().insert(id, NewChartEntry { kind, template: Some(template), empty: empty_chart, refs });
+                lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: Some(template), empty: empty_chart, refs });
                 Ok(ibis_doc_model::Shape { id, kind: ibis_doc_model::ShapeKind::Chart(Box::new(chart)), ..read })
             }
             Err(e) => {

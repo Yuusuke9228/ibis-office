@@ -1083,7 +1083,7 @@ fn write_slide_list<'a>(
                 if original.layout != slide.layout || original.background != slide.background {
                     return Err(unsupported("複製したスライドのレイアウト・背景の変更"));
                 }
-                copy_slide_part(package, &source.part, &part)?;
+                copy_part_tree(package, None, &source.part, &part)?;
                 targets[index] = Target { part: part.clone(), lookup: Some(source.part.clone()), old: &original.shapes, old_groups: &original.groups, old_layout: None };
             }
             None => {
@@ -1246,30 +1246,30 @@ fn owned_kind(kind: &str) -> bool {
     )
 }
 
-/// Copy slide part `from` to `to`, with its relationships: notes, charts
-/// and the like copied, pictures and the layout shared.
-fn copy_slide_part(package: &mut Package, from: &str, to: &str) -> Result<(), Error> {
+/// Copy a part and its owned relationships. A pristine source may be supplied
+/// when the source part has already been changed in the output package.
+pub(super) fn copy_part_tree(package: &mut Package, source: Option<&Package>, from: &str, to: &str) -> Result<(), Error> {
     let mut copies: HashMap<String, String> = HashMap::new();
     copies.insert(from.to_string(), to.to_string());
-    copy_part(package, from, to, &mut copies)
+    copy_part(package, source, from, to, &mut copies)
 }
 
 /// Copy part `from` (its bytes, content type and relationships) to `to`.
 /// Targets of owned relationships are copied too (once, by `copies`); a
 /// relationship back to a part being copied points to its copy.
-fn copy_part(package: &mut Package, from: &str, to: &str, copies: &mut HashMap<String, String>) -> Result<(), Error> {
-    let bytes = package.read(from)?;
+fn copy_part(package: &mut Package, source: Option<&Package>, from: &str, to: &str, copies: &mut HashMap<String, String>) -> Result<(), Error> {
+    let input = source.unwrap_or(package);
+    let bytes = input.read(from)?;
+    let content_type = input.content_type(from)?;
+    let rels = relationships_part(from);
+    let relationships = input.contains(&rels).then(|| input.xml(&rels)).transpose()?;
     package.set_bytes(to, bytes);
-    if let Some(ct) = package.content_type(from)?
+    if let Some(ct) = content_type
         && package.content_type(to)?.as_deref() != Some(ct.as_str())
     {
         package.set_override(to, &ct)?;
     }
-    let rels = relationships_part(from);
-    if !package.contains(&rels) {
-        return Ok(());
-    }
-    let mut doc = package.xml(&rels)?;
+    let Some(mut doc) = relationships else { return Ok(()) };
     let root = doc.root_element().ok_or_else(|| Error::new(format!("{rels} が空です")))?;
     let entries: Vec<NodeId> = doc.children_named(root, "Relationship").collect();
     for r in entries {
@@ -1280,10 +1280,10 @@ fn copy_part(package: &mut Package, from: &str, to: &str, copies: &mut HashMap<S
         let target_part = resolve(dir_of(from), &target);
         let copy = match copies.get(&target_part) {
             Some(copy) => copy.clone(),
-            None if owned_kind(&kind) && package.contains(&target_part) => {
+            None if owned_kind(&kind) && source.unwrap_or(package).contains(&target_part) => {
                 let copy = next_part_name(package, &target_part);
                 copies.insert(target_part.clone(), copy.clone());
-                copy_part(package, &target_part, &copy, copies)?;
+                copy_part(package, source, &target_part, &copy, copies)?;
                 copy
             }
             None => continue,

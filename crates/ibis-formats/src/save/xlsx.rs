@@ -167,7 +167,7 @@ fn with_hidden_canvases(presentation: &Presentation) -> Option<Presentation> {
     Some(comparison)
 }
 
-pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &Presentation, current: &Presentation, chart_data: &super::pptx_chart_data::ChartDataEdits, new_charts: &HashMap<ibis_doc_model::ShapeId, super::NewChartEntry>) -> Result<(), Error> {
+pub(crate) fn write_changes(package: &mut Package, original: &Package, map: &SourceMap, baseline: &Presentation, current: &Presentation, chart_data: &super::pptx_chart_data::ChartDataEdits, new_charts: &HashMap<ibis_doc_model::ShapeId, super::NewChartEntry>) -> Result<(), Error> {
     let has_svg = current.media.iter().any(|m| m.format == ibis_doc_model::MediaFormat::Svg)
         || package.names().any(|n| n.ends_with(".svg"));
     if has_svg && package.content_type("dummy.svg")?.is_none() {
@@ -354,7 +354,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     let workbook = current.workbook.as_deref().ok_or_else(|| unsupported("このブックの変更"))?;
     let multi_names: HashSet<String> = workbook.names.iter().filter(|n| n.formula.contains(':') || n.formula.contains(',')).map(|n| n.name.to_lowercase()).collect();
     let mut moved_chart_ids = move_chart_drawings(package, map, baseline, current, chart_data)?;
-    moved_chart_ids.extend(shape_edits::write_shape_edits(package, map, baseline, current, &moved_chart_ids.clone(), new_charts, chart_data)?);
+    moved_chart_ids.extend(shape_edits::write_shape_edits(package, original, map, baseline, current, &moved_chart_ids.clone(), new_charts, chart_data)?);
     let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names, books: external_book_names(current), pivot_caches: pivots::NewCaches::default() };
     if let Some(old_book) = baseline.workbook.as_deref() {
         for (index, (old, new)) in old_book.sheets.iter().zip(&workbook.sheets).enumerate() {
@@ -4382,7 +4382,7 @@ fn write_chart_ex(package: &mut Package, part: &str, old: &ibis_doc_model::Chart
 }
 
 /// The references the series of `chart` read: its own, or (when it no longer follows the cells) those of its part.
-fn chart_refs_of(package: &Package, part: &str, chart: &ibis_doc_model::Chart) -> Result<Vec<super::pptx_chart_data::SeriesRefs>, Error> {
+pub(super) fn chart_refs_of(package: &Package, part: &str, chart: &ibis_doc_model::Chart) -> Result<Vec<super::pptx_chart_data::SeriesRefs>, Error> {
     if !chart.cell_refs.is_empty() {
         return Ok(super::pptx_chart_data::refs_of(chart));
     }
