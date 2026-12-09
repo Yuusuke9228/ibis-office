@@ -1085,6 +1085,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("PageBreak", "Long"),
                     property("Merge", "([Across])"),
                     property("GoalSeek", "(Goal, ChangingCell As Range) As Boolean"),
+                    property("Table", "(Optional RowInput As Range, Optional ColumnInput As Range) As Variant"),
                     property(
                         "TextToColumns",
                         "([Destination], [DataType], [TextQualifier], [ConsecutiveDelimiter], [Tab], [Semicolon], [Comma], [Space], [Other], [OtherChar], [FieldInfo], [DecimalSeparator], [ThousandsSeparator], [TrailingMinusNumbers]) As Variant",

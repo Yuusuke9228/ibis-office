@@ -901,6 +901,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The macro recorder emits Worksheet.Visible for all three sheet states and resolves a hidden starting worksheet by its workbook tab identity. The generated code is replayed against the original workbook and the final worksheet states are compared.
 - The full XLSX suite passed 906 tests with all 48 opt-in tests enabled, zero failed and zero ignored. See `target/vba-gates-14/LatestHiddenWorkbookSuite.log`. The last VBA runtime suite passed 365 tests and strict Clippy. The same native test inputs are retained for a Windows Excel comparison after the open implementation gates.
 
+### What-if data tables on hidden worksheets
+
+- VBA Range.Table uses the worksheet's What-If Data Table engine, with named RowInput and ColumnInput arguments, same-sheet single-cell input validation and Undo. Hidden sheets retain and recalculate their data tables in automatic mode and when explicitly calculated in manual mode. Scenario values stay in a scratch workbook and its recalculations are isolated from the real workbook event observer. Range.Address with External=True also resolves hidden worksheet names. The regression covers creation, invalid inputs, update, Undo, sheet calculation, application calculation, rebuilding, and switching out of manual calculation. Excel comparison remains pending. See [Excel Range.Table](https://learn.microsoft.com/en-us/office/vba/api/excel.range.table).
+- The full XLSX suite passed 907 tests with all 48 opt-in fixtures exercised, zero failed and zero ignored (`target/vba-gates-14/LatestHiddenDataTables.log`). The standalone doc-model test target still requires the Excel TSV fixtures and an existing PivotTable test initializer is missing its pending_cache field. The XLSX test exercises the same calculation engine. The preceding macOS app build and Windows ARM64 test cross-check passed (`LatestHiddenDesktopBuild.log`, `LatestHiddenWinArm64.log`).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

@@ -5178,6 +5178,62 @@ impl WorksheetHost<'_> {
         Ok(range)
     }
 
+    fn create_data_table(
+        &mut self,
+        worksheet: SlideId,
+        areas: &[CellRange],
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 2 {
+            return Err(HostError::new(450, "Range.Table accepts RowInput and ColumnInput"));
+        }
+        let [selection] = areas else {
+            return Err(HostError::new(1004, "Range.Table requires a contiguous selection"));
+        };
+        if selection.first_row == selection.last_row || selection.first_column == selection.last_column {
+            return Err(HostError::new(1004, "A data table needs headers and at least one result cell"));
+        }
+        if self.sheet(worksheet)?.protection.is_some() {
+            return Err(HostError::new(1004, "Range.Table requires an unprotected worksheet"));
+        }
+        let mut input = |argument: Option<&Value>| match argument {
+            None | Some(Value::Missing) => Ok(None),
+            Some(value @ Value::Object(_)) => {
+                let cell = self.range_endpoint(worksheet, value)?;
+                if range_count(cell) != 1 {
+                    return Err(HostError::new(1004, "A data table input must be a single cell"));
+                }
+                Ok(Some((cell.first_row, cell.first_column)))
+            }
+            Some(_) => Err(HostError::new(13, "Expected a Range object for a data table input")),
+        };
+        let row_input = input(arguments.first())?;
+        let column_input = input(arguments.get(1))?;
+        if row_input.is_none() && column_input.is_none() {
+            return Err(HostError::new(1004, "Specify at least one data table input"));
+        }
+        let range = CellRange {
+            first_row: selection.first_row + 1,
+            first_column: selection.first_column + 1,
+            ..*selection
+        };
+        legacy_arrays::guard_legacy_array_replacement(self.sheet(worksheet)?, &[range])?;
+        let count = range_count(range);
+        if count > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA data table cell limit exceeded"));
+        }
+        self.execute_recalculating(SheetCommand::SetDataTable {
+            sheet: worksheet,
+            table: ibis_doc_model::sheet::DataTable {
+                range,
+                row_input,
+                column_input,
+            },
+        })?;
+        self.writes += count as usize;
+        Ok(Some(Value::Empty))
+    }
+
     fn range_endpoint(&mut self, worksheet: SlideId, value: &Value) -> Result<CellRange, HostError> {
         match value {
             Value::Text(address) => {
@@ -8708,6 +8764,7 @@ impl Host for WorksheetHost<'_> {
                 "external",
                 "relativeto",
             ],
+            ("table", Some("Range")) => &["rowinput", "columninput"],
             ("offset", Some("Range")) => &["rowoffset", "columnoffset"],
             ("end", Some("Range")) => &["direction"],
             ("sort", Some("Range")) => range_sort::PARAMETERS,
@@ -9367,6 +9424,9 @@ impl Host for WorksheetHost<'_> {
             (false, "borderaround", _) => {
                 return self.outline_range_border(&RangeObject { areas, ..range }, arguments);
             }
+            (false, "table", _) => {
+                return self.create_data_table(worksheet, &areas, arguments);
+            }
             (false, "goalseek", _) => {
                 return self.range_goal_seek(&RangeObject { areas, ..range }, arguments);
             }
@@ -9411,14 +9471,16 @@ impl Host for WorksheetHost<'_> {
                     _ => return Err(HostError::new(1004, "Invalid reference style")),
                 };
                 let prefix = if address_flag(arguments.get(3), false)? {
-                    let sheet = self
-                        .staged
-                        .presentation()
-                        .slide(worksheet)
-                        .and_then(|slide| slide.name.clone())
+                    let presentation = self.staged.presentation();
+                    let sheet = presentation.slide(worksheet)
+                        .and_then(|slide| slide.name.as_deref())
+                        .or_else(|| {
+                            ibis_doc_model::sheet_calc::worksheet_tabs(presentation)
+                                .find_map(|(id, name)| (id == Some(worksheet)).then_some(name))
+                        })
                         .ok_or_else(|| HostError::new(1004, "The worksheet name is unavailable"))?;
                     ibis_calc::formula::sheet_prefix(&ibis_calc::formula::SheetRef {
-                        first: sheet,
+                        first: sheet.to_owned(),
                         last: None,
                         book: Some(self.book_name.clone()),
                         path: None,
@@ -12528,6 +12590,76 @@ End Sub"#).unwrap();
     #[test]
     fn vba_hidden_worksheet_dependencies_and_calculate_events_survive_full_rebuild() {
         check_cross_sheet_calculation(true);
+    }
+
+    #[test]
+    fn vba_hidden_worksheet_data_table_refreshes_in_automatic_and_manual_modes() {
+        use ibis_doc_model::sheet::CellValue;
+        use ibis_doc_model::{Command, SheetCommand};
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let other = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document.execute(vec![Command::Sheet(SheetCommand::AddSheet {
+            index: 1, name: "Other".into(), sheet: other, shape,
+        })]).unwrap();
+        let run = |document: &mut Document, body: &str| {
+            let source = format!("Sub Main()\n{body}\nEnd Sub");
+            run_workbook_macro(document, sheet, &source, "Main", &[]).unwrap();
+        };
+        run(&mut document, r#"
+With Worksheets("Other")
+    .Range("F1").Value2 = 0
+    .Range("B3").Formula = "=F1*2"
+    .Range("A4").Value2 = 3
+End With
+"#);
+        run(&mut document, r#"
+With Worksheets("Other")
+    .Range("A3:B4").Table ColumnInput:=.Range("F1")
+End With
+"#);
+        let read = |document: &Document, row, column| {
+            ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), other)
+                .unwrap().cell(row, column).unwrap().value.clone()
+        };
+        assert_eq!(read(&document, 3, 1), CellValue::Number(6.0));
+        run(&mut document, r#"Worksheets("Other").Visible = xlSheetVeryHidden"#);
+        assert!(document.presentation().slide(other).is_none());
+        let address = r#"
+Sub Inspect()
+    With Worksheets("Other")
+        Debug.Print .Range("A3:B4").Address(External:=True)
+        On Error Resume Next
+        .Range("D3,E4").Table ColumnInput:=.Range("F1")
+        Debug.Print Err.Number
+        Err.Clear
+        .Range("A3:B4").Table ColumnInput:=.Range("F1:F2")
+        Debug.Print Err.Number
+    End With
+End Sub
+"#;
+        let trace = run_workbook_macro(&mut document, sheet, address, "Inspect", &[]).unwrap();
+        assert_eq!(trace.immediate_output, ["[Book1]Other!$A$3:$B$4", "1004", "1004"]);
+        run(&mut document, r#"Worksheets("Other").Range("A4").Value2 = 4"#);
+        assert_eq!(read(&document, 3, 1), CellValue::Number(8.0));
+        assert!(document.undo());
+        assert_eq!(read(&document, 3, 1), CellValue::Number(6.0));
+
+        run(&mut document, "Application.Calculation = xlCalculationManual");
+        for (input, operation) in [
+            (4, r#"Worksheets("Other").Calculate"#),
+            (5, "Application.Calculate"),
+            (6, "Application.CalculateFullRebuild"),
+            (7, "Application.Calculation = xlCalculationAutomatic"),
+        ] {
+            run(&mut document, &format!(r#"Worksheets("Other").Range("A4").Value2 = {input}"#));
+            assert_eq!(read(&document, 3, 1), CellValue::Number(f64::from(input - 1) * 2.0));
+            run(&mut document, operation);
+            assert_eq!(read(&document, 3, 1), CellValue::Number(f64::from(input) * 2.0));
+            assert_eq!(read(&document, 0, 5), CellValue::Number(0.0));
+        }
     }
 
     fn check_cross_sheet_calculation(hidden: bool) {

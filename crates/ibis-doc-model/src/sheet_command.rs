@@ -907,7 +907,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             if mode == CalcMode::Auto {
                 let all = crate::sheet_calc::BookView::new(presentation).formula_cells();
                 recalculate_cells_force(presentation, &all)?;
-                let slides: Vec<SlideId> = presentation.slides.iter().map(|s| s.id).collect();
+                let slides: Vec<_> = crate::sheet_calc::worksheet_tabs(presentation).filter_map(|(id, _)| id).collect();
                 for s in slides {
                     let mut undo = Undo::default();
                     refresh_data_tables(presentation, s, &mut undo)?;
@@ -1007,7 +1007,7 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             }
             let all = crate::sheet_calc::BookView::new(presentation).formula_cells();
             recalculate_cells_force(presentation, &all)?;
-            let slides: Vec<SlideId> = presentation.slides.iter().map(|s| s.id).collect();
+            let slides: Vec<_> = crate::sheet_calc::worksheet_tabs(presentation).filter_map(|(id, _)| id).collect();
             for s in slides {
                 let mut undo = Undo::default();
                 refresh_data_tables(presentation, s, &mut undo)?;
@@ -2289,12 +2289,16 @@ fn recalculate(presentation: &mut Presentation, slide: SlideId, changed: &[(u32,
 fn refresh_data_tables(presentation: &mut Presentation, slide: SlideId, undo: &mut Undo) -> Result<(), EditError> {
     let d1904 = date1904(presentation);
     let default = default_style(presentation);
-    let tables = match presentation.slide(slide).and_then(crate::sheet_calc::sheet_of_slide) {
+    let tables = match crate::sheet_calc::worksheet_by_id(presentation, slide) {
         Some(s) if !s.data_tables.is_empty() => s.data_tables.clone(),
         _ => return Ok(()),
     };
     for t in &tables {
-        let values = crate::data_table::values(presentation, slide, t);
+        let (values, _) = observe_sheet_calculations(|| crate::data_table::values(presentation, slide, t));
+        if values.is_empty() {
+            continue;
+        }
+        record_sheet_calculation(slide);
         let sheet = sheet_mut(presentation, slide)?;
         for (row, column, value) in values {
             let cell = sheet.cell(row, column).cloned();

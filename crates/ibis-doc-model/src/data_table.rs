@@ -10,23 +10,24 @@
 //! read, for each result cell.
 
 use crate::command::{Command, Document};
-use crate::model::{Presentation, ShapeKind, SlideId};
-use crate::sheet::{CellValue, DataTable};
+use crate::model::{Presentation, SlideId};
+use crate::sheet::{CalcMode, CellValue, DataTable};
 use crate::sheet_command::{CellEdit, CellInput, SheetCommand};
 use std::sync::Arc;
 
 /// The results of `table`, as (row, column, value) for each cell of its range.
 pub fn values(presentation: &Presentation, slide: SlideId, table: &DataTable) -> Vec<(u32, u32, CellValue)> {
     let mut copy = presentation.clone();
-    if let Some(s) = copy.slides.iter_mut().find(|s| s.id == slide) {
-        for shape in &mut s.shapes {
-            if let ShapeKind::Sheet(sheet) = &mut shape.kind {
-                Arc::make_mut(sheet).data_tables.clear();
-            }
-        }
+    if let Some(book) = copy.workbook.as_mut() {
+        // Recalculate each scenario even when the source book is in manual mode.
+        Arc::make_mut(book).calc_mode = CalcMode::AutoNoTable;
     }
-    let header = |p: &Presentation, row: u32, column: u32| -> CellValue {
-        p.slide(slide).and_then(crate::sheet_calc::sheet_of_slide).and_then(|s| s.cell(row, column)).map_or(CellValue::Empty, |c| c.value.clone())
+    let Ok(sheet) = crate::sheet_command::sheet_mut(&mut copy, slide) else { return Vec::new() };
+    sheet.data_tables.clear();
+    let cell_value = |p: &Presentation, row: u32, column: u32| -> CellValue {
+        crate::sheet_calc::worksheet_by_id(p, slide)
+            .and_then(|sheet| sheet.cell(row, column))
+            .map_or(CellValue::Empty, |cell| cell.value.clone())
     };
     let r = table.range;
     if r.first_row == 0 || r.first_column == 0 {
@@ -34,8 +35,8 @@ pub fn values(presentation: &Presentation, slide: SlideId, table: &DataTable) ->
     }
     let (top, left) = (r.first_row - 1, r.first_column - 1);
     // The headers are read before any input is set (an input may be one).
-    let across: Vec<CellValue> = (r.first_column..=r.last_column).map(|c| header(&copy, top, c)).collect();
-    let down: Vec<CellValue> = (r.first_row..=r.last_row).map(|row| header(&copy, row, left)).collect();
+    let across: Vec<CellValue> = (r.first_column..=r.last_column).map(|c| cell_value(&copy, top, c)).collect();
+    let down: Vec<CellValue> = (r.first_row..=r.last_row).map(|row| cell_value(&copy, row, left)).collect();
     let mut doc = Document::new(copy);
     let mut out = Vec::new();
     for (i, row) in (r.first_row..=r.last_row).enumerate() {
@@ -48,7 +49,7 @@ pub fn values(presentation: &Presentation, slide: SlideId, table: &DataTable) ->
             };
             let edits = sets.into_iter().map(|((row, column), v)| CellEdit { row, column, input: CellInput::Value(v.clone()) }).collect();
             let value = match doc.execute(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits })]) {
-                Ok(()) => doc.presentation().slide(slide).and_then(crate::sheet_calc::sheet_of_slide).and_then(|s| s.cell(formula.0, formula.1)).map_or(CellValue::Empty, |c| c.value.clone()),
+                Ok(()) => cell_value(doc.presentation(), formula.0, formula.1),
                 Err(_) => CellValue::Error(crate::sheet::CellError::Value),
             };
             out.push((row, column, value));
@@ -62,7 +63,7 @@ mod tests {
     use super::*;
     use crate::command::Document;
     use crate::geometry::{EmuRect, EmuSize};
-    use crate::model::{Shape, Slide};
+    use crate::model::{Shape, ShapeKind, Slide};
     use crate::sheet::{CellRange, Sheet, Workbook};
 
     fn book() -> (Document, SlideId) {
