@@ -989,6 +989,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The Excel reference catalog and runtime accept typed locals for `XlPageOrientation`, `XlOrder`, `XlPageBreak` and `XlPrintErrors`. The macro regression uses qualified constants in worksheet assignments and reads PageSetup values and the stored manual break. The editor exposes types for the Order and PrintErrors members. The same paper-size constants now drive host lookup and the Excel reference catalog. The typed regression selects A3 and reads the code back (`TypedPaperSize.log`).
 - After the TabStrip and chart relationship changes, the full fixture-backed XLSX library suite passed 924 tests, with 0 failures and 0 ignored (`target/vba-gates-14/CurrentFullWorkbook.log`). The typed-print regression then passed separately (`TypedPrintEnums.log`). The macOS app build (`FinalDesktopCurrent.log`) and the Windows ARM64 test-target cross-check (`FinalCrossCurrent.log`) passed before the enum update. No fresh Windows Excel run was made.
 
+### Drawing corners and current acceptance evidence
+
+- `Shape.TopLeftCell`, `Shape.BottomRightCell` and the equivalent ChartObject properties resolve real Range objects on their owning worksheet, including VeryHidden worksheets. The shared native probe uses `PlaceHiddenDrawingCorners` followed by `InspectHiddenDrawingCorners` after save/reopen. Rust compares addresses and worksheet identity (`HiddenDrawingCorners.log`). Native comparison of boundary coordinates remains open.
+- The full fixture-backed XLSX library suite passed 926 tests, with 0 failures and 0 ignored (`target/vba-gates-14/HiddenSheetLatestFull.log`). The updated shared corner probe passed separately. Strict VBA Clippy passed (`HiddenSheetLatestClippy.log`).
+- The remaining seven aggregate acceptance gates stay open. In particular, grouped drawing and PivotChart worksheet copies are still rejected, and ordinary Run modal forms, remaining references/COM cases, additional Format pictures, and live-event debugger integration still need implementation or comparison. Windows Excel comparisons for this checkpoint are staged after implementation.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

@@ -104,3 +104,31 @@ Public Sub InspectHiddenWorksheetChartCopy()
     values = points.Values
     Debug.Print "Copied chart", duplicate.Visible, chart.Name, values(1), values(2)
 End Sub
+
+' Run on a fresh macro-enabled workbook. Inspect again after saving and reopening.
+Public Sub PlaceHiddenDrawingCorners()
+    Dim fixture As Worksheet, plot As ChartObject, box As Shape
+    Set fixture = ThisWorkbook.Worksheets(1)
+    fixture.Name = "CornerProbeSheet"
+    Set plot = fixture.ChartObjects.Add(20, 24, 100, 70)
+    plot.Left = fixture.Range("B2").Left + 2
+    plot.Top = fixture.Range("B2").Top + 2
+    plot.Width = fixture.Range("B2").Width
+    plot.Height = fixture.Range("B2").Height
+    Set box = fixture.Shapes.AddShape(msoShapeRectangle, _
+        fixture.Range("D4").Left + 3, fixture.Range("D4").Top + 3, _
+        fixture.Range("D4").Width, fixture.Range("D4").Height)
+    box.Name = "CornerBox"
+    Worksheets.Add After:=fixture
+    fixture.Visible = xlSheetVeryHidden
+    InspectHiddenDrawingCorners
+End Sub
+Public Sub InspectHiddenDrawingCorners()
+    Dim fixture As Worksheet, plot As ChartObject, box As Shape
+    Set fixture = ThisWorkbook.Worksheets("CornerProbeSheet")
+    Set plot = fixture.ChartObjects(1)
+    Set box = fixture.Shapes("CornerBox")
+    Debug.Print plot.TopLeftCell.Address, plot.BottomRightCell.Address
+    Debug.Print box.TopLeftCell.Address, box.BottomRightCell.Address
+    Debug.Print plot.TopLeftCell.Parent Is fixture, box.BottomRightCell.Parent Is fixture
+End Sub

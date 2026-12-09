@@ -747,6 +747,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("Parent", Worksheet),
                     member("ShapeRange", ShapeRange),
+                    member("TopLeftCell", Range),
+                    member("BottomRightCell", Range),
                     member("Chart", Chart),
                     property("Delete", "() As Variant"),
                     property("Creator", "Long"),
@@ -1571,6 +1573,8 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Delete", "Sub"),
         ] },
         Shape => const { &[
+            member("TopLeftCell", Range),
+            member("BottomRightCell", Range),
             property("Name", "String"),
             property("AlternativeText", "String"),
             property("Title", "String"),

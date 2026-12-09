@@ -538,6 +538,26 @@ impl WorksheetHost<'_> {
         Ok(Some(value))
     }
 
+    pub(super) fn drawing_corner_cell(
+        &mut self,
+        sheet: SlideId,
+        frame: EmuRect,
+        origin: EmuRect,
+        bottom_right: bool,
+    ) -> Result<Option<Value>, HostError> {
+        let mut x = frame.x.saturating_sub(origin.x);
+        let mut y = frame.y.saturating_sub(origin.y);
+        if bottom_right {
+            x = x.saturating_add(frame.width);
+            y = y.saturating_add(frame.height);
+        }
+        let (column, row) = self.sheet(sheet)?
+            .cell_at(x.max(0), y.max(0))
+            .ok_or_else(missing_shape)?;
+        let area = super::corners(row, column, row, column);
+        self.register_range(sheet, [area].into(), super::RangeView::Cells)
+    }
+
     pub(super) fn shape_member(
         &mut self,
         object: Object,
@@ -638,6 +658,12 @@ impl WorksheetHost<'_> {
                     ("id", []) => Value::Long(
                         i32::try_from(id.0).map_err(|_| HostError::new(6, "Shape ID overflow"))?,
                     ),
+                    ("topleftcell" | "bottomrightcell", []) => {
+                        return self.drawing_corner_cell(sheet, shape.frame, origin, name == "bottomrightcell");
+                    }
+                    ("topleftcell" | "bottomrightcell", _) => {
+                        return Err(HostError::new(450, "Shape corner properties take no arguments"));
+                    }
                     ("left", []) => points(shape.frame.x - origin.x),
                     ("top", []) => points(shape.frame.y - origin.y),
                     ("width", []) => points(shape.frame.width),

@@ -771,6 +771,11 @@ impl WorksheetHost<'_> {
             (Kind::Embedded, "chart") => Value::Object(ObjectHandle(object.0 + 1)),
             (Kind::Embedded, "height") => points(shape.frame.height),
             (Kind::Embedded, "width") => points(shape.frame.width),
+            (Kind::Embedded, "topleftcell" | "bottomrightcell") => {
+                return self.drawing_corner_cell(
+                    sheet, shape.frame, worksheet_origin(slide), name == "bottomrightcell",
+                );
+            }
             (Kind::Embedded, "left" | "top") => {
                 let origin = worksheet_origin(slide);
                 if name == "left" {
@@ -1672,6 +1677,25 @@ End Sub
         let visible = reopened.presentation().slides[0].id;
         let result = run_workbook_macro(&mut reopened, visible, code, "ReportChartEx", &[]).unwrap();
         assert_eq!(result.immediate_output, ["2\t1\tRevenue chart"]);
+    }
+
+    #[test]
+    fn vba_hidden_chart_and_shape_corner_cells_use_the_owning_worksheet() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = Arc::new(opened.source);
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = include_str!("../../../ibis-vba/tests/fixtures/hidden_worksheet_drawings.bas");
+        let expected = ["$B$2\t$C$3", "$D$4\t$E$5", "True\tTrue"];
+        let mut runner = WorkbookMacro::load(code).unwrap();
+        runner.set_workbook_source(Some(source.clone()));
+        let result = runner.invoke(&mut workbook, sheet, "PlaceHiddenDrawingCorners", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        let saved = source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let visible = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, visible, code, "InspectHiddenDrawingCorners", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
     }
 
     #[test]
