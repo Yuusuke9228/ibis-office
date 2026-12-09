@@ -20,6 +20,7 @@ pub(super) struct Designer {
 struct Tile {
     site: usize,
     caption: String,
+    text_alignment: crate::vba_host::FormTextAlign,
     width: f64,
     height: f64,
 }
@@ -71,6 +72,7 @@ impl Designer {
                     Tile {
                         site: index,
                         caption: caption.to_owned(),
+                        text_alignment: control.map_or_else(Default::default, |control| control.editing.text_align),
                         width,
                         height,
                     }
@@ -214,6 +216,7 @@ pub(super) fn render(
             .whitespace_nowrap()
             .text_xs()
             .px_1()
+            .text_align(tile.text_alignment.rendered())
             .child(tile.caption.clone());
         let tile_view = if read_only {
             tile_view

@@ -925,8 +925,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 ### UserForm text alignment
 
-- Label, TextBox and ComboBox expose TextAlign to VBA, with enum completion and validation. Imported binary TextProps alignment is translated separately from VBA enum values. Visible label captions, text fields and editable combo boxes honor the alignment. Dropdown list columns retain their existing alignment. Regression coverage includes the imported byte layout, runtime assignments, invalid values and form member completion. Designer edits and native Excel comparison remain open. See [MSForms TextAlign](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/textalign-property) and [MS-OFORMS TextProps](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/5e237d40-300a-4792-9195-aaf1149c5540).
+- Label, TextBox and ComboBox expose TextAlign to VBA, with enum completion and validation. Imported binary TextProps alignment is translated separately from VBA enum values. Visible label captions, text fields and editable combo boxes honor the alignment. Dropdown list columns retain their existing alignment. Regression coverage includes the imported byte layout, runtime assignments, invalid values and form member completion. Native Excel comparison remains open. See [MSForms TextAlign](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/textalign-property) and [MS-OFORMS TextProps](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/5e237d40-300a-4792-9195-aaf1149c5540).
 - Full XLSX suite: 913 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestUserFormAlignmentFull.log`).
+
+- The form designer now edits TextAlign on root and nested labels, text boxes and combo boxes. For an existing ParagraphAlign field the change is a single byte. Insertion retains the font fields and source stream data outside the TextProps record, with padding adjusted as required by the file format. The placement view renders the resulting alignment. The preservation regression checks that editing one control leaves its neighboring control's entire record unchanged.
+- Full XLSX suite after the designer change: 914 passed with all 48 opt-in fixtures, 0 failed, 0 ignored (`target/vba-gates-14/LatestDesignTextAlignment.log`).
 
 ### Checkpoint handoff
 

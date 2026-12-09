@@ -292,6 +292,7 @@ pub(super) enum ControlEdit {
         bytes: Option<Vec<u8>>,
     },
     CaptionWrap { target: ControlTarget, enabled: bool },
+    TextAlignment { target: ControlTarget, alignment: crate::vba_host::FormTextAlign },
     TextOptions {
         target: ControlTarget,
         options: TextOptions,
@@ -477,6 +478,7 @@ pub(super) struct ChildGeometry<'a> {
     pub text_options: Option<TextOptions>,
     pub command_keys: Option<CommandKeys>,
     pub caption_wrap: Option<bool>,
+    pub text_alignment: Option<crate::vba_host::FormTextAlign>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -1552,6 +1554,7 @@ impl FormDesign {
                     tab_order,
                     command_keys: design.control_command_keys(objects, index),
                     caption_wrap: design.control_caption_wrap(objects, index),
+                    text_alignment: design.control_text_alignment(objects, index),
                 })
             })
             .collect()
@@ -1680,6 +1683,29 @@ impl FormDesign {
                 return Err("WordWrap requires a Label or CommandButton".into());
             }
             write_caption_wrap(bytes, kind == 21, enabled)
+        })
+    }
+
+    pub(super) fn control_text_alignment(&self, objects: &[u8], index: usize) -> Option<crate::vba_host::FormTextAlign> {
+        let class = self.sites.get(index)?.kind;
+        if !matches!(class, 21 | 23 | 25) {
+            return None;
+        }
+        let range = self.streamed_object(objects, index).ok()?;
+        read_control_text_alignment(&objects[range], class).ok()
+    }
+
+    pub(super) fn edit_text_alignment(
+        &self,
+        root_objects: &[u8],
+        target: &ControlTarget,
+        alignment: crate::vba_host::FormTextAlign,
+    ) -> Result<ControlObjectChange, String> {
+        self.edit_target_object(root_objects, target, |class, bytes| {
+            if !matches!(class, 21 | 23 | 25) {
+                return Err("TextAlign requires a Label, TextBox or ComboBox".into());
+            }
+            write_control_text_alignment(bytes, class, alignment)
         })
     }
 
@@ -3186,9 +3212,10 @@ struct MorphSettings {
     multi_selection: u8,
 }
 
-fn read_control_text_alignment(bytes: &[u8], class: u16) -> Result<crate::vba_host::FormTextAlign, String> {
-    use crate::vba_host::FormTextAlign;
+const TEXT_PROPS_FIELDS: [usize; 8] = [4, 4, 4, 0, 1, 1, 1, 2];
+const PARAGRAPH_ALIGN: u32 = 1 << 6;
 
+fn control_text_props(bytes: &[u8], class: u16) -> Result<(std::ops::Range<usize>, Reader<'_>), String> {
     let mut stream = Reader::new(bytes);
     let mask = stream.record(0x0200)?.word(4)?;
     let pictures = if class == 21 { [10, 12] } else { [27, 28] };
@@ -3197,8 +3224,16 @@ fn read_control_text_alignment(bytes: &[u8], class: u16) -> Result<crate::vba_ho
             stream.skip_picture()?;
         }
     }
-    let mut text = stream.record(0x0200)?;
-    let (_, fields) = text.fields(&[4, 4, 4, 0, 1, 1, 1, 2])?;
+    let start = stream.cursor;
+    let text = stream.record(0x0200)?;
+    Ok((start..stream.cursor, text))
+}
+
+fn read_control_text_alignment(bytes: &[u8], class: u16) -> Result<crate::vba_host::FormTextAlign, String> {
+    use crate::vba_host::FormTextAlign;
+
+    let (_, mut text) = control_text_props(bytes, class)?;
+    let (_, fields) = text.fields(&TEXT_PROPS_FIELDS)?;
     // PARAFORMAT_Alignment and the VBA fmTextAlign enumeration order differ.
     match fields[6] {
         0 | 1 => Ok(FormTextAlign::Left),
@@ -3206,6 +3241,58 @@ fn read_control_text_alignment(bytes: &[u8], class: u16) -> Result<crate::vba_ho
         3 => Ok(FormTextAlign::Center),
         _ => Err(invalid()),
     }
+}
+
+fn write_control_text_alignment(
+    bytes: &[u8],
+    class: u16,
+    alignment: crate::vba_host::FormTextAlign,
+) -> Result<Vec<u8>, String> {
+    use crate::vba_host::FormTextAlign;
+
+    let stored = match alignment {
+        FormTextAlign::Left => 1,
+        FormTextAlign::Center => 3,
+        FormTextAlign::Right => 2,
+    };
+    let (range, mut text) = control_text_props(bytes, class)?;
+    let mask = text.word(4)?;
+    for (index, &width) in TEXT_PROPS_FIELDS[..6].iter().enumerate() {
+        if width != 0 && mask & (1 << index) != 0 {
+            text.word(width)?;
+        }
+    }
+
+    if mask & PARAGRAPH_ALIGN != 0 {
+        let offset = range.start + 4 + text.cursor;
+        text.word(1)?;
+        let mut edited = bytes.to_vec();
+        edited[offset] = stored;
+        return Ok(edited);
+    }
+    if alignment == FormTextAlign::Left {
+        return Ok(bytes.to_vec());
+    }
+    if mask & !0xf7 != 0 {
+        return Err("The UserForm contains unknown text properties".into());
+    }
+    let mut body = text.bytes[..text.cursor].to_vec();
+    body[..4].copy_from_slice(&(mask | PARAGRAPH_ALIGN).to_le_bytes());
+    body.push(stored);
+    if mask & (1 << 7) != 0 {
+        body.resize(body.len().next_multiple_of(2), 0);
+        body.extend((text.word(2)? as u16).to_le_bytes());
+    }
+    text.align(4)?;
+    body.resize(body.len().next_multiple_of(4), 0);
+    body.extend(&text.bytes[text.cursor..]);
+
+    let size = u16::try_from(body.len()).map_err(|_| invalid())?;
+    let mut edited = bytes[..range.start + 2].to_vec();
+    edited.extend(size.to_le_bytes());
+    edited.extend(body);
+    edited.extend(&bytes[range.end..]);
+    Ok(edited)
 }
 
 fn read_morph_column_widths(bytes: &[u8], count: usize) -> Result<Vec<Option<f64>>, String> {
@@ -7132,6 +7219,34 @@ End Sub
                 .set_control_text(&objects, "TextBox1", "NUL\0")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn vba_designer_text_alignment_preserves_other_control_and_font_data() {
+        use crate::vba_host::FormTextAlign;
+
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let design = FormDesign::read(blank).unwrap();
+        let (bytes, objects) = design.append_control(&[], NewControl::Label).unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        let (bytes, objects) = design.append_control(&objects, NewControl::TextBox).unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        let target = super::ControlTarget::Root(design.sites[0].name.clone());
+        let untouched = design.streamed_object(&objects, 1).unwrap();
+
+        let centered = design.edit_text_alignment(&objects, &target, FormTextAlign::Center).unwrap();
+        let centered_design = FormDesign::read(centered.design).unwrap();
+        let label = centered_design.streamed_object(&centered.objects, 0).unwrap();
+        let input = centered_design.streamed_object(&centered.objects, 1).unwrap();
+        assert_eq!(centered.objects[input], objects[untouched]);
+        assert_eq!(centered_design.control_text_alignment(&centered.objects, 0), Some(FormTextAlign::Center));
+
+        let center = centered.objects[label].to_vec();
+        let right = super::write_control_text_alignment(&center, 21, FormTextAlign::Right).unwrap();
+        assert_eq!(center.len(), right.len());
+        assert_eq!(center.iter().zip(&right).filter(|(old, new)| old != new).count(), 1);
+        assert_eq!(super::read_control_text_alignment(&right, 21), Ok(FormTextAlign::Right));
     }
 
     #[test]

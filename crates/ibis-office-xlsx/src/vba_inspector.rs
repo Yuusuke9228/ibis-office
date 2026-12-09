@@ -3269,6 +3269,18 @@ impl SlideEditor {
                     }
                     if !self.is_read_only()
                         && !module.read_only
+                        && let Some(objects) = module.form_objects.as_deref()
+                        && let Some(alignment) = design.control_text_alignment(objects, panel.form_site)
+                    {
+                        body = body.child(nested_geometry::text_alignment_action(
+                            &module.name,
+                            form::ControlTarget::Root(site.name.clone()),
+                            alignment,
+                            cx,
+                        ));
+                    }
+                    if !self.is_read_only()
+                        && !module.read_only
                         && let Some(editor) = panel.text_options.render(
                             &module.name,
                             form::ControlTarget::Root(site.name.clone()),

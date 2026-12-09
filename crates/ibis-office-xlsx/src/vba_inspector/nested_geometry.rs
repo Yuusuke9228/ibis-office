@@ -300,6 +300,18 @@ pub(super) fn render(
             cx,
         ));
     }
+    if let Some((child, alignment)) = selected.and_then(|child| child.text_alignment.map(|alignment| (child, alignment))) {
+        body = body.child(text_alignment_action(
+            module,
+            ControlTarget::Nested {
+                container: site.name.clone(),
+                page_id,
+                child: child.name.to_owned(),
+            },
+            alignment,
+            cx,
+        ));
+    }
     if let Some((child, has_picture)) =
         selected.and_then(|child| child.picture.map(|value| (child, value)))
     {
@@ -533,4 +545,43 @@ pub(super) fn caption_wrap_action(
                 cx,
             );
         }))
+}
+
+pub(super) fn text_alignment_action(
+    module: &str,
+    target: ControlTarget,
+    current: crate::vba_host::FormTextAlign,
+    cx: &mut Context<SlideEditor>,
+) -> impl IntoElement {
+    use crate::vba_host::FormTextAlign;
+
+    let label = |alignment| text(match alignment {
+        FormTextAlign::Left => "_shell.left",
+        FormTextAlign::Center => "_shell.center",
+        FormTextAlign::Right => "_shell.right",
+    });
+    let choices = [FormTextAlign::Left, FormTextAlign::Center, FormTextAlign::Right]
+        .into_iter()
+        .map(|alignment| {
+            let module = module.to_owned();
+            let target = target.clone();
+            DropdownItem::new(label(alignment))
+                .checked(current == alignment)
+                .on_select(Rc::new(move |this, window, cx| {
+                    if current != alignment {
+                        this.save_vba_project_copy(
+                            ProjectCopyEdit::EditFormControls(
+                                module.clone(),
+                                ControlEdit::TextAlignment { target: target.clone(), alignment },
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
+                }))
+        })
+        .collect();
+    h_flex().gap_2()
+        .child(text("xlsx.text-align"))
+        .child(Dropdown::new("vba-form-text-align", label(current), choices, &cx.weak_entity()))
 }
