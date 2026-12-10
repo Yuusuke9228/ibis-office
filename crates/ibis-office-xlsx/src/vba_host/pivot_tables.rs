@@ -138,12 +138,16 @@ impl WorksheetHost<'_> {
     fn sync_pivot_caches(&mut self) -> Result<(), HostError> {
         let presentation = self.staged.presentation();
         let mut discovered = Vec::new();
-        for slide in &presentation.slides {
-            let Some(worksheet) = ibis_doc_model::sheet_calc::sheet_of_slide(slide) else {
-                continue;
-            };
+        let worksheets: Vec<_> = presentation.workbook.iter().flat_map(|book| &book.sheets)
+            .filter_map(|entry| {
+                let slide = entry.worksheet_id()?;
+                let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(presentation, slide)?;
+                Some((slide, sheet.as_ref()))
+            })
+            .collect();
+        for &(slide, worksheet) in &worksheets {
             for pivot in &worksheet.pivots {
-                let key = (slide.id, pivot.name.to_lowercase());
+                let key = (slide, pivot.name.to_lowercase());
                 if self.ranges.pivots.attached.contains_key(&key) {
                     continue;
                 }
@@ -152,12 +156,9 @@ impl WorksheetHost<'_> {
                 }
                 let source = ibis_formats::pivot_source_range(presentation, worksheet, pivot)
                     .and_then(|(source, area)| {
-                        let slide = presentation.slides.iter().find(|slide| {
-                            ibis_doc_model::sheet_calc::sheet_of_slide(slide)
-                                .is_some_and(|sheet| std::ptr::eq(sheet.as_ref(), source))
-                        })?;
+                        let &(slide, _) = worksheets.iter().find(|(_, sheet)| std::ptr::eq(*sheet, source))?;
                         Some(WorksheetCache {
-                            worksheet: slide.id,
+                            worksheet: slide,
                             area,
                             name: pivot.source.name.clone(),
                             pending: pivot.pending_cache.clone(),
@@ -1312,6 +1313,114 @@ End Sub"#,
         )
         .unwrap();
         assert_eq!(evaluation.immediate_output, ["1\tTrue\tTrue"]);
+    }
+
+    #[test]
+    fn vba_worksheet_copy_preserves_pivot_chart_and_cache_relationships() {
+        use ibis_doc_model::{Command, EmuRect, Shape, ShapeKind};
+
+        let opened = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        super::super::run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"Sub CreateReport()
+    Dim cache As PivotCache, report As PivotTable
+    Range("A1").Value = "Region"
+    Range("B1").Value = "Sales"
+    Range("A2").Value = "East"
+    Range("B2").Value = 21
+    Range("A3").Value = "West"
+    Range("B3").Value = 15
+    Set cache = ThisWorkbook.PivotCaches.Create(xlDatabase, Range("A1:B3"))
+    Set report = cache.CreatePivotTable(Range("E5"), "Revenue")
+    report.PivotFields("Region").Orientation = xlRowField
+    report.AddDataField report.PivotFields("Sales"), "Total", xlSum
+End Sub"#,
+            "CreateReport",
+            &[],
+        ).unwrap();
+        let current = document.presentation();
+        let worksheet = sheet_of_slide(&current.slides[0]).unwrap();
+        let pivot = &worksheet.pivots[0];
+        let data = ibis_formats::pivot_source(current, worksheet, pivot).unwrap();
+        let chart = ibis_doc_model::chart_from_pivot(pivot, &pivot.build(&data));
+        let id = document.ids().new_shape_id();
+        document.execute(vec![Command::InsertShape {
+            slide: sheet,
+            shapes: vec![(1, Shape {
+                id,
+                frame: EmuRect::new(4_000_000, 0, 4_500_000, 3_000_000),
+                rotation: 0,
+                flip_h: false,
+                flip_v: false,
+                kind: ShapeKind::Chart(Box::new(chart)),
+                floating: None,
+            })],
+        }]).unwrap();
+
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let mut package = ibis_ooxml::Package::open(bytes).unwrap();
+        let pivot_part = "xl/pivotTables/pivotTable1.xml";
+        let xml = package.xml_mut(pivot_part).unwrap();
+        let root = xml.root_element().unwrap();
+        xml.set_attr(root, "preserveFormatting", "0");
+        let bytes = package.save(Default::default()).unwrap();
+
+        let opened = ibis_formats::open(bytes).unwrap();
+        let source = std::sync::Arc::new(opened.source);
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"Sub CopyReport()
+    Dim original As Worksheet, anchor As Worksheet
+    Set original = Worksheets("Sheet1")
+    Set anchor = Worksheets.Add(After:=original)
+    original.Visible = xlSheetVeryHidden
+    original.Copy After:=anchor
+    Report
+End Sub
+Sub Report()
+    With Worksheets("Sheet1 (2)")
+        Debug.Print .Visible, .PivotTables.Count, .PivotTables(1).Name, .ChartObjects.Count
+        Debug.Print .PivotTables(1).PivotCache Is Worksheets("Sheet1").PivotTables(1).PivotCache
+        Debug.Print .PivotTables(1).GetPivotData("Total", "Region", "West").Value
+    End With
+End Sub"#;
+        let mut runner = super::super::WorkbookMacro::load(code).unwrap();
+        runner.set_workbook_source(Some(source.clone()));
+        let result = runner.invoke(&mut document, sheet, "CopyReport", &[]).unwrap();
+        let expected = ["2\t1\tPivotTable1\t1", "True", "15"];
+        assert_eq!(result.immediate_output, expected);
+
+        let saved = source.save(document.presentation(), Default::default()).unwrap();
+        let package = ibis_ooxml::Package::open(saved.clone()).unwrap();
+        let reopened = ibis_formats::open(saved).unwrap();
+        let tabs = &reopened.presentation.workbook.as_ref().unwrap().sheets;
+        let original = tabs.iter().find(|tab| tab.name == "Sheet1").unwrap().hidden.as_ref().unwrap();
+        let duplicate = tabs.iter().find(|tab| tab.name == "Sheet1 (2)").unwrap().hidden.as_ref().unwrap();
+        let (original_pivot, copied_pivot) = (&original.pivots[0], &duplicate.pivots[0]);
+        assert_ne!(original_pivot.part, copied_pivot.part);
+        assert_eq!(original_pivot.source, copied_pivot.source);
+        assert_eq!(original_pivot.cache_part, copied_pivot.cache_part);
+        for pivot in [original_pivot, copied_pivot] {
+            let doc = package.xml(pivot.part.as_deref().unwrap()).unwrap();
+            assert_eq!(doc.attr(doc.root_element().unwrap(), "preserveFormatting"), Some("0"));
+        }
+        let chart_source = |sheet: &ibis_doc_model::Sheet| {
+            let canvas = &sheet.detached_worksheet.as_ref().unwrap().canvas;
+            canvas.shapes.iter().find_map(|shape| match &shape.kind {
+                ShapeKind::Chart(chart) => chart.pivot_source.clone(),
+                _ => None,
+            }).unwrap()
+        };
+        assert!(ibis_doc_model::pivot::pivot_source_matches(Some(&chart_source(original)), Some("Sheet1"), "Revenue"));
+        assert!(ibis_doc_model::pivot::pivot_source_matches(Some(&chart_source(duplicate)), Some("Sheet1 (2)"), "PivotTable1"));
+
+        let mut document = Document::new(reopened.presentation);
+        let visible = document.presentation().slides[0].id;
+        let result = super::super::run_workbook_macro(&mut document, visible, code, "Report", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
     }
 
     #[test]

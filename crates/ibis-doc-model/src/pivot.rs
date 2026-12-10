@@ -26,6 +26,8 @@ pub struct PivotTable {
     /// The file's part it was read from (`xl/pivotTables/pivotTable1.xml`),
     /// for the save to find it; `None` for one made in the app.
     pub part: Option<String>,
+    /// Source definition of a duplicated table, which gets its own part on save.
+    pub copied_part: Option<String>,
     /// The cache's definition part it uses.
     pub cache_part: Option<String>,
     /// Identity of a new workbook cache shared by unsaved PivotTables.
@@ -2429,6 +2431,7 @@ impl PivotTable {
         PivotTable {
             name: name.to_string(),
             part: None,
+            copied_part: None,
             cache_part: None,
             pending_cache: None,
             location: CellRange { first_row: row, last_row: row, first_column: column, last_column: column },

@@ -866,7 +866,13 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
                 return Err(EditError::IndexOutOfRange);
             }
             let original = sheet_of(presentation, slide)?;
+            let mut pivots = original.pivots.clone();
+            for (pivot, (_, new_name)) in pivots.iter_mut().zip(worksheet_copy_pivot_names(presentation, slide)?) {
+                pivot.name = new_name;
+                pivot.copied_part = pivot.part.take().or(pivot.copied_part.take());
+            }
             let content = Arc::new(Sheet {
+                pivots,
                 detached_slide: None,
                 detached_worksheet: None,
                 ..original.clone()
@@ -1743,6 +1749,25 @@ fn sheet_zoom_mut(presentation: &mut Presentation, slide: SlideId) -> Result<&mu
     };
     let ShapeKind::Sheet(sheet) = &mut shape.kind else { unreachable!() };
     Ok(Arc::make_mut(sheet))
+}
+
+/// Names for the copied sheet's PivotTables in their existing order.
+pub fn worksheet_copy_pivot_names(presentation: &Presentation, slide: SlideId) -> Result<Vec<(String, String)>, EditError> {
+    let original = sheet_of(presentation, slide)?;
+    if original.pivots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut used: std::collections::HashSet<_> = presentation.workbook.iter()
+        .flat_map(|book| &book.sheets)
+        .filter_map(|sheet| sheet.hidden.as_ref().or_else(|| crate::sheet_calc::worksheet_by_id(presentation, sheet.slide?)))
+        .flat_map(|sheet| &sheet.pivots)
+        .map(|pivot| pivot.name.to_ascii_lowercase())
+        .collect();
+    let mut names = (1..).map(|number| format!("PivotTable{number}"));
+    Ok(original.pivots.iter().map(|pivot| {
+        let name = names.find(|name| used.insert(name.to_ascii_lowercase())).expect("pivot names exhausted");
+        (pivot.name.clone(), name)
+    }).collect())
 }
 
 /// The worksheet on `slide`, to read.
@@ -9559,9 +9584,11 @@ mod tests {
 
         // 2. Build pivot table in A6:B9 (rows 5..=8, cols 0..=1)
         let pivot = PivotTable {
+            copied_part: None,
             name: "ピボット1".into(),
             part: None,
             cache_part: None,
+            pending_cache: None,
             location: CellRange { first_row: 5, first_column: 0, last_row: 8, last_column: 1 },
             first_header_row: 1,
             first_data_row: 1,

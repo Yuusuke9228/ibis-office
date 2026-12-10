@@ -4252,6 +4252,8 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(1004, "Worksheet.Copy cannot preserve the sheet code module"));
         }
         let name = ibis_doc_model::sheet_ops::copy_sheet_name(presentation, &original.name);
+        let pivot_names = ibis_doc_model::sheet_command::worksheet_copy_pivot_names(presentation, worksheet)
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
         let canvas = presentation.slide(worksheet)
             .or_else(|| original.hidden.as_ref()?.detached_worksheet.as_ref().map(|detached| &detached.canvas));
         let copy = self.document.ids().new_slide_id();
@@ -4260,7 +4262,7 @@ impl WorksheetHost<'_> {
         let mut drawings = if let Some(canvas) = canvas {
             Self::copy_worksheet_drawings(
                 self.document.ids(), canvas, copy, self.ranges.workbook_source.as_ref(),
-                (&original.name, &name), &mut pending_charts,
+                (&original.name, &name), &pivot_names, &mut pending_charts,
             )?
         } else {
             Vec::new()
@@ -4300,6 +4302,7 @@ impl WorksheetHost<'_> {
         destination: SlideId,
         source: Option<&Arc<ibis_formats::Source>>,
         sheet_names: (&str, &str),
+        pivot_names: &[(String, String)],
         pending_charts: &mut Vec<charts::PendingChart>,
     ) -> Result<Vec<Command>, HostError> {
         use ibis_doc_model::{GroupMember, ShapeGroup, ShapeId, ShapeKind};
@@ -4324,9 +4327,16 @@ impl WorksheetHost<'_> {
             copied_ids.insert(previous, shape);
             if let ShapeKind::Chart(chart) = &mut clone.kind {
                 let source = source.ok_or_else(unsupported)?;
-                source.duplicate_sheet_chart(previous, shape, chart, sheet_names.0, sheet_names.1)
-                    .map_err(|error| HostError::new(1004, error.to_string()))?;
-                pending_charts.push(charts::PendingChart::new(source.clone(), shape));
+                if let Some((_, name)) = pivot_names.iter().find(|(old, _)| {
+                    ibis_doc_model::pivot::pivot_source_matches(chart.pivot_source.as_deref(), Some(sheet_names.0), old)
+                }) {
+                    chart.pivot_source = Some(format!("{}!{name}", ibis_calc::formula::quote_sheet(sheet_names.1)));
+                }
+                if source.duplicate_sheet_chart(previous, shape, chart, sheet_names.0, sheet_names.1)
+                    .map_err(|error| HostError::new(1004, error.to_string()))?
+                {
+                    pending_charts.push(charts::PendingChart::new(source.clone(), shape));
+                }
             }
             let slide = destination;
             shapes.push((index + 1, clone));

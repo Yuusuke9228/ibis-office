@@ -1018,7 +1018,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 - WorksheetFunction.Db and Ddb bind named and positional arguments and share the workbook's financial calculator. The geometric balance calculation avoids walking all prior periods. Rust covers optional first-year months and depreciation factors, salvage limits, financial errors and very long lives. The calculator's existing depreciation regression also passed. See [WorksheetFunction.Db](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.db) and [WorksheetFunction.Ddb](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.ddb).
 - The latest batch XLSX library run passed 932 tests with the existing opt-in fixtures enabled and no failures or ignored cases (`target/vba-gates-14/BatchFinalWithLabels.log`). The independent VBA suite passed 366 tests. Strict VBA Clippy and the financial calculator regression passed (`BatchRuntime.log`, `BatchStrictClippy.log`, `BatchDepreciation.log`). The preceding revision built the macOS app and passed the Windows ARM64 cross-check (`BatchCurrentDesktop.log`, `BatchCurrentWindowsCross.log`). These are local regressions. Native Windows Excel comparison and the upstream completion report remain deferred until implementation is complete.
-- The seven aggregate acceptance gates remain open. Resume workbook APIs with a copy of the source PivotChart cache and drawing relationships, then add linked consolidation detail rows and external workbook resolution. Resume the other gates from the source files in the handoff below.
+- The seven aggregate acceptance gates remain open. Resume the remaining workbook APIs and the other gates from the source files in the handoff below.
+
+### Copying a worksheet with a PivotChart
+
+- Worksheet.Copy creates independent PivotTable definitions with unique names and binds each copied PivotChart to the corresponding report. An unchanged imported report preserves its native part metadata and shares the original workbook cache. The regression copied a VeryHidden sheet and verified the report names and values, chart bindings, shared cache, separate table parts, and an imported table setting through XLSX save and reopen. The focused test passed. Native Excel comparison remains pending.
 
 ### Checkpoint handoff
 

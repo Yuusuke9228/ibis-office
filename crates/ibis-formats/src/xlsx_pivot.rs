@@ -256,6 +256,7 @@ pub(crate) fn read_pivot(table: Node, cache: Option<Node>, part: &str, cache_par
     let text = |name: &str| attr(table, name).map(str::to_string);
     let aliases = aliases_of(table, &fields);
     Some(PivotTable {
+        copied_part: None,
         name: attr(table, "name").unwrap_or("").to_string(),
         part: Some(part.to_string()),
         cache_part: cache_part.map(str::to_string),

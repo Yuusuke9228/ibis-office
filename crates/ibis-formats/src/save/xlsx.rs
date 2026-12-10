@@ -193,11 +193,12 @@ pub(crate) fn write_changes(package: &mut Package, original: &Package, map: &Sou
                 // empty, so the model as read gets it empty too, and the
                 // cells, sizes and merged ranges are written as changes.
                 let edit = match edit {
-                    ibis_doc_model::sheet_ops::StructureEdit::AddSheet { sheet, name, slide, shape, content } if !content.cells.is_empty() || !content.merges.is_empty() => {
+                    ibis_doc_model::sheet_ops::StructureEdit::AddSheet { sheet, name, slide, shape, content } if !content.cells.is_empty() || !content.merges.is_empty() || !content.pivots.is_empty() => {
                         let blank = Sheet {
                             cells: Default::default(),
                             styles: Vec::new(),
                             merges: Vec::new(),
+                            pivots: Vec::new(),
                             columns: vec![content.default_column; content.columns.len()],
                             rows: vec![content.default_row; content.rows.len()],
                             hidden_rows: Default::default(),
@@ -355,7 +356,7 @@ pub(crate) fn write_changes(package: &mut Package, original: &Package, map: &Sou
     let multi_names: HashSet<String> = workbook.names.iter().filter(|n| n.formula.contains(':') || n.formula.contains(',')).map(|n| n.name.to_lowercase()).collect();
     let mut moved_chart_ids = move_chart_drawings(package, map, baseline, current, chart_data)?;
     moved_chart_ids.extend(shape_edits::write_shape_edits(package, original, map, baseline, current, &moved_chart_ids.clone(), new_charts, chart_data)?);
-    let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names, books: external_book_names(current), pivot_caches: pivots::NewCaches::default() };
+    let mut writer = Writer { package, original: Some(original), map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names, books: external_book_names(current), pivot_caches: pivots::NewCaches::default() };
     if let Some(old_book) = baseline.workbook.as_deref() {
         for (index, (old, new)) in old_book.sheets.iter().zip(&workbook.sheets).enumerate() {
             let (old, new_sheet) = match (old.hidden.as_deref(), new.hidden.as_deref()) {
@@ -1112,7 +1113,7 @@ fn repair_legacy_formulas(package: &mut Package, map: &SourceMap, baseline: &Pre
         return Ok(());
     }
     let vm = {
-        let mut writer = Writer { package, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names: HashSet::new(), books: Vec::new(), pivot_caches: pivots::NewCaches::default() };
+        let mut writer = Writer { package, original: None, map, baseline, styles: None, strings: None, calc: CalcChanges::default(), multi_names: HashSet::new(), books: Vec::new(), pivot_caches: pivots::NewCaches::default() };
         writer.rich_spill_metadata().unwrap_or(None)
     };
     let Some(vm) = vm else { return Ok(()) };
@@ -1133,6 +1134,7 @@ fn repair_legacy_formulas(package: &mut Package, map: &SourceMap, baseline: &Pre
 
 struct Writer<'a> {
     package: &'a mut Package,
+    original: Option<&'a Package>,
     map: &'a SourceMap,
     baseline: &'a Presentation,
     styles: Option<StylesWriter>,
@@ -1331,7 +1333,7 @@ impl Writer<'_> {
         }
         if old.pivots != new.pivots {
             let workbook = self.map.workbook.clone();
-            pivots::write_pivots(self.package, part, &workbook, &old.pivots, &new.pivots, &mut self.pivot_caches)?;
+            pivots::write_pivots(self.package, self.original, part, &workbook, &old.pivots, &new.pivots, &mut self.pivot_caches)?;
         }
         if old.validations != new.validations {
             let doc = self.package.xml_mut(part)?;

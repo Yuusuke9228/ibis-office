@@ -1118,19 +1118,19 @@ impl Source {
         chart: &mut ibis_doc_model::Chart,
         source_sheet: &str,
         copy_sheet: &str,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         use ibis_doc_model::ShapeKind;
 
         let unsupported = || Error::new("このグラフをシートと一緒に複製できません");
-        if chart.is_pivot_chart() {
-            return Err(unsupported());
-        }
         let SourceMap::Workbook(map) = &self.map else { return Err(unsupported()) };
         let mut entries = self.new_charts.lock().unwrap_or_else(|error| error.into_inner());
         let mut entry = if let Some(entry) = entries.get(&original) {
             entry.clone()
         } else {
-            let part = map.charts.iter().find(|source| source.shape == original).ok_or_else(unsupported)?;
+            let Some(part) = map.charts.iter().find(|source| source.shape == original) else {
+                // A model-backed PivotChart is serialized directly by the sheet writer.
+                return if chart.is_pivot_chart() { Ok(false) } else { Err(unsupported()) };
+            };
             let visible = self.baseline.slides.iter();
             let hidden = self.baseline.workbook.iter().flat_map(|book| &book.sheets)
                 .filter_map(|sheet| Some(&sheet.hidden.as_ref()?.detached_worksheet.as_ref()?.canvas));
@@ -1169,7 +1169,7 @@ impl Source {
             }
         }
         entries.insert(shape, entry);
-        Ok(())
+        Ok(true)
     }
 
     /// Discard a chart prepared during an edit that never entered the document's undo history.

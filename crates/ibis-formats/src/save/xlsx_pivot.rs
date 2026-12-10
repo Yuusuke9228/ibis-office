@@ -643,7 +643,62 @@ impl NewCaches {
     }
 }
 
-pub(super) fn write_pivots(package: &mut Package, sheet_part: &str, workbook: &str, old: &[PivotTable], new: &[PivotTable], caches: &mut NewCaches) -> Result<(), Error> {
+/// Copy an imported definition and keep its workbook cache, including records
+/// used by the original report. A layout changed in memory uses the normal writer.
+fn copy_pivot_definition(
+    package: &mut Package,
+    original: &Package,
+    workbook: &str,
+    pivot: &PivotTable,
+    table: &str,
+    from: &str,
+    cache: &str,
+) -> Result<bool, Error> {
+    let table_xml = String::from_utf8(original.read(from)?).map_err(|error| Error::new(error.to_string()))?;
+    let cache_xml = String::from_utf8(original.read(cache)?).map_err(|error| Error::new(error.to_string()))?;
+    let table_doc = roxmltree::Document::parse(&table_xml).map_err(|error| Error::new(error.to_string()))?;
+    let cache_doc = roxmltree::Document::parse(&cache_xml).map_err(|error| Error::new(error.to_string()))?;
+    let root = table_doc.root_element();
+    let cache_id = root.attribute("cacheId").ok_or_else(|| unsupported("ピボットキャッシュ ID"))?;
+    let Some(mut before) = crate::xlsx_pivot::read_pivot(root, Some(cache_doc.root_element()), from, Some(cache)) else {
+        return Ok(false);
+    };
+    before.name.clone_from(&pivot.name);
+    before.part = None;
+    before.copied_part.clone_from(&pivot.copied_part);
+    if layout(&before) != layout(pivot) {
+        return Ok(false);
+    }
+
+    let workbook_xml = package.xml(workbook)?;
+    let rid = workbook_xml.root_element()
+        .and_then(|root| workbook_xml.child(root, "pivotCaches"))
+        .and_then(|list| workbook_xml.children_named(list, "pivotCache")
+            .find(|&entry| workbook_xml.attr(entry, "cacheId") == Some(cache_id)))
+        .and_then(|entry| workbook_xml.attributes(entry).iter()
+            .find(|attr| attr.name.split_once(':').is_some_and(|(_, local)| local == "id")))
+        .map(|attr| attr.value.as_str());
+    if !package.contains(cache) || !package.relationships(workbook)?.iter().any(|rel| {
+        rel.kind == REL_CACHE && !rel.external && Some(rel.id.as_str()) == rid
+            && rel.target_part(workbook).as_deref() == Some(cache)
+    }) {
+        return Ok(false);
+    }
+
+    crate::save::pptx::copy_part_tree(package, Some(original), from, table)?;
+    let doc = package.xml_mut(table)?;
+    let root = doc.root_element().ok_or_else(|| unsupported("ピボットテーブルの定義"))?;
+    doc.set_attr(root, "name", &pivot.name);
+    if let Some(loc) = doc.child(root, "location") {
+        doc.set_attr(loc, "ref", &range(pivot.location));
+        doc.set_attr(loc, "firstHeaderRow", &pivot.first_header_row.to_string());
+        doc.set_attr(loc, "firstDataRow", &pivot.first_data_row.to_string());
+        doc.set_attr(loc, "firstDataCol", &pivot.first_data_col.to_string());
+    }
+    Ok(true)
+}
+
+pub(super) fn write_pivots(package: &mut Package, original: Option<&Package>, sheet_part: &str, workbook: &str, old: &[PivotTable], new: &[PivotTable], caches: &mut NewCaches) -> Result<(), Error> {
     if old.iter().any(|o| o.part.is_some() && !new.iter().any(|n| n.part == o.part)) {
         return Err(unsupported("ピボットテーブルの削除"));
     }
@@ -806,8 +861,15 @@ pub(super) fn write_pivots(package: &mut Package, sheet_part: &str, workbook: &s
             }
             // New: its parts, their relationships, and the workbook's cache.
             (None, None, _) => {
-                let (cache, cache_id) = caches.save(package, workbook, n)?;
+                if let (Some(original), Some(from), Some(cache)) = (original, &n.copied_part, &n.cache_part) {
+                    let table = crate::save::pptx::next_part_name(package, from);
+                    if copy_pivot_definition(package, original, workbook, n, &table, from, cache)? {
+                        package.add_relationship(sheet_part, REL_PIVOT_TABLE, &relative(sheet_part, &table), false)?;
+                        continue;
+                    }
+                }
                 let (table, _) = free_name(package, "xl/pivotTables/pivotTable{}.xml");
+                let (cache, cache_id) = caches.save(package, workbook, n)?;
                 package.set_bytes(&table, table_xml(n, cache_id).into_bytes());
                 package.set_override(&table, CT_PIVOT_TABLE)?;
                 package.add_relationship(&table, REL_CACHE, &relative(&table, &cache), false)?;

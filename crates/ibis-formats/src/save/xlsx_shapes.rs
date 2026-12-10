@@ -365,8 +365,12 @@ fn copy_sheet_chart(
 
     let mut before = baseline.clone();
     if pptx_chart_data::data_differs(baseline, chart) {
-        let refs = super::chart_refs_of(package, &part, chart)?;
-        pptx_chart_data::write_sheet_chart_series(package, &part, Some(baseline), chart, &refs)?;
+        if chart.is_pivot_chart() {
+            pptx_chart_data::write_pivot_chart_series(package, &part, chart)?;
+        } else {
+            let refs = super::chart_refs_of(package, &part, chart)?;
+            pptx_chart_data::write_sheet_chart_series(package, &part, Some(baseline), chart, &refs)?;
+        }
         before.groups.clone_from(&chart.groups);
         before.cell_refs.clone_from(&chart.cell_refs);
     }
