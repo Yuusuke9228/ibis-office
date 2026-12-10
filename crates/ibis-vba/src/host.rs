@@ -309,6 +309,11 @@ pub trait Host {
 
     fn leave_event(&mut self, _event: &HostEvent) {}
 
+    /// Release event argument state and apply any accepted changes after the callback.
+    fn finish_event(&mut self, event: &HostEvent, _succeeded: bool) {
+        self.leave_event(event);
+    }
+
     /// Whether the host exports a function at this library or standard-module qualifier.
     fn has_library_function(&self, _qualifier: &str, _module: Option<&str>, _name: &str) -> bool {
         false

@@ -11234,9 +11234,9 @@ impl Run<'_> {
             for event in events {
                 self.tick()?;
                 if let Some(identity) = self.host.project_form_event(&event) {
-                    if let Some(instance) = self.loaded_user_forms().into_iter()
-                        .find(|form| form.0.form_load_order.get() == identity)
-                    {
+                    let instance = self.loaded_user_forms().into_iter()
+                        .find(|form| form.0.form_load_order.get() == identity);
+                    let result = if let Some(instance) = instance {
                         if event.procedure.is_empty() {
                             self.unload_user_form(instance, 0)?;
                             continue;
@@ -11249,9 +11249,15 @@ impl Run<'_> {
                                 && procedure.parameters.len() == event.arguments.len()
                         }) {
                             self.call_on_instance(instance, callback,
-                                event.arguments.into_iter().map(Argument::Value).collect())?;
+                                event.arguments.iter().cloned().map(Argument::Value).collect()).map(|_| ())
+                        } else {
+                            Ok(())
                         }
-                    }
+                    } else {
+                        Ok(())
+                    };
+                    self.host.finish_event(&event, result.is_ok());
+                    result?;
                     continue;
                 }
                 if let Some((source, name)) = self.host.event_connection_point(&event) {
@@ -11316,7 +11322,7 @@ impl Run<'_> {
                 } else {
                     Ok(())
                 };
-                self.host.leave_event(&event);
+                self.host.finish_event(&event, result.is_ok());
                 result?;
             }
         }

@@ -847,7 +847,7 @@ impl RuntimeForm {
     pub(crate) fn begin_key_event(&mut self, code: i16) -> Result<Value, HostError> {
         let identity = NEXT_RETURN_INTEGER
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id < 2 * RETURN_INTEGER_BASE).then_some(id + 1)
+                (id < form_viewport::RETURN_SINGLE_START).then_some(id + 1)
             })
             .map_err(|_| HostError::new(28, "VBA form event argument budget exceeded"))?;
         let handle = ObjectHandle(identity);
@@ -974,6 +974,7 @@ impl RuntimeForm {
 
 fn is_return_integer(object: ObjectHandle) -> bool {
     (RETURN_INTEGER_BASE..2 * RETURN_INTEGER_BASE).contains(&object.0)
+        && !form_viewport::is_return_single(object)
 }
 
 impl RuntimeControl {
@@ -1339,6 +1340,7 @@ impl WorkbookMacro {
             debugger,
             dialogs,
             pending_events: Vec::new(),
+            form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events: self.may_handle_application_events(),
             removed_control_events: Vec::new(),
@@ -1896,6 +1898,7 @@ impl WorkbookEventRuntime {
             debugger,
             dialogs,
             pending_events: Vec::new(),
+            form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events,
             removed_control_events: Vec::new(),
@@ -2401,6 +2404,7 @@ struct WorksheetHost<'a> {
     debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
     dialogs: Option<&'a mut (dyn DebugDialogs + 'static)>,
     pending_events: Vec<HostEvent>,
+    form_scroll_callbacks: BTreeMap<u64, form_viewport::ScrollCallback>,
     application_cancel: Option<bool>,
     application_events: bool,
     removed_control_events: Vec<usize>,
@@ -2736,7 +2740,7 @@ impl WorksheetHost<'_> {
                     control.name.eq_ignore_ascii_case(name) && form.contains_control(index)
                 }))
         {
-            form.scroll_viewport_by_action(container, arguments)?;
+            self.queue_form_scroll(container, arguments)?;
             return Ok(Some(Value::Empty));
         }
         if name == "setfocus"
@@ -7865,6 +7869,7 @@ impl Host for WorksheetHost<'_> {
 
     fn end_project(&mut self) {
         self.pending_events.clear();
+        self.form_scroll_callbacks.clear();
         self.ranges.program_forms.clear_instances();
         self.ranges.pictures.clear();
         self.ranges.picture_pixels = 0;
@@ -8050,6 +8055,14 @@ impl Host for WorksheetHost<'_> {
         true
     }
 
+    fn finish_event(&mut self, event: &HostEvent, succeeded: bool) {
+        if !self.finish_form_scroll(event, succeeded)
+            && program_forms::Registry::event_instance(event).is_none()
+        {
+            self.leave_event(event);
+        }
+    }
+
     fn leave_event(&mut self, event: &HostEvent) {
         if form_controls::detached_event_index(event).is_some() {
             self.removed_control_events.pop();
@@ -8119,6 +8132,10 @@ impl Host for WorksheetHost<'_> {
         if is_return_integer(object) {
             return Some("ReturnInteger");
         }
+        if form_viewport::is_return_single(object) {
+            return Some("ReturnSingle");
+        }
+
         let tab_owner = tab_strip::collection(object)
             .or_else(|| tab_strip::tab(object).map(|(owner, _)| owner));
         if tab_owner.is_some_and(|index| {
@@ -9183,6 +9200,9 @@ impl Host for WorksheetHost<'_> {
         }
         if find_format::object_type(object).is_some() {
             return self.cell_format_member(object, name, arguments);
+        }
+        if form_viewport::is_return_single(object) && name == "value" && arguments.is_empty() {
+            return self.return_single(object).map(|value| Some(Value::Single(*value)));
         }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             return self
@@ -10624,6 +10644,10 @@ impl Host for WorksheetHost<'_> {
         if find_format::object_type(object).is_some() {
             return self.set_cell_format_member(object, name, arguments, value);
         }
+        if form_viewport::is_return_single(object) && name == "value" && arguments.is_empty() {
+            *self.return_single(object)? = form_point(value, false)? as f32;
+            return Ok(());
+        }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             let (_, code) = self
                 .form
@@ -11344,9 +11368,19 @@ Sub ScrollContainers()
     Debug.Print Me.ScrollTop
     MultiPage1.Pages(0).Scroll , fmScrollActionBegin
     Debug.Print MultiPage1.Pages(0).ScrollTop
+    Frame1.Scroll ActionX:=fmScrollActionEnd
+    Debug.Print Frame1.ScrollLeft
     On Error Resume Next
     Me.Scroll 0, 7
     Debug.Print Err.Number, Me.ScrollTop
+End Sub
+Private Sub Frame1_Scroll(ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
+    Debug.Print ActionX, RequestDx, ActualDx.Value
+    ActualDx.Value = 0
+End Sub
+Private Sub MultiPage1_Scroll(ByVal Index As Long, ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
+    Debug.Print Index, ActionY, ActualDy.Value
+    ActualDy.Value = -5
 End Sub
 Sub FocusControls()
     Input1.SetFocus
@@ -11417,7 +11451,7 @@ End Sub
         )
         .unwrap();
         let scroll = macro_.invoke_form(&mut document, worksheet, "ScrollContainers", &mut form, &mut true).unwrap();
-        assert_eq!(scroll.immediate_output, ["3\t2\t40\t12.5", "5\t25", "380\t12.5", "380\t3", "0\tTrue", "30", "0", "380\t30"]);
+        assert_eq!(scroll.immediate_output, ["3\t2\t40\t12.5", "5\t25", "380\t12.5", "380\t3", "0\tTrue", "30", "0\t5\t-25", "20", "6\t10\t10", "5", "380\t30"]);
         let aligned = macro_.invoke_form(&mut document, worksheet, "Align", &mut form, &mut true).unwrap();
         assert_eq!(aligned.immediate_output, ["1\t1", "root\tAlignmentProbe\tTrue", "2", "380\t2\t3"]);
         assert_eq!(form.controls[1].editing.text_align, super::FormTextAlign::Center);

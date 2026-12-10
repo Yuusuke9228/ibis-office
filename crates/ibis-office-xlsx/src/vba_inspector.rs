@@ -8593,6 +8593,7 @@ Public Sub Main()
     Range("A1").Value2 = form.Visible
     form.Scroll ActionY:=fmScrollActionEnd
     Range("F1").Value2 = form.ScrollTop
+    form.ProbeStale
 End Sub
 "#;
         let bytes = super::writer::create_workbook_project(program, "ThisWorkbook", &[])
@@ -8607,11 +8608,25 @@ End Sub
         item.form_objects = Some(objects);
         item.draft = Some(r#"
 Private clicks As Long
+Private previous As MSForms.ReturnSingle
 Private Sub UserForm_Initialize()
     CheckBox1.ControlSource = "D1"
     ScrollBars = fmScrollBarsVertical
     Me.ScrollHeight = Me.Height + 36
     Scroll ActionY:=fmScrollActionBegin
+End Sub
+Private Sub UserForm_Scroll(ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
+    Range("H1").Value2 = ActionY
+    Range("I1").Value2 = RequestDy
+    Range("J1").Value2 = ActualDy.Value
+    ActualDx.Value = 0
+    ActualDy.Value = ActualDy.Value / 2
+    Set previous = ActualDy
+End Sub
+Public Sub ProbeStale()
+    On Error Resume Next
+    Range("K1").Value2 = previous.Value
+    Range("L1").Value2 = Err.Number
 End Sub
 Private Sub CheckBox1_Change()
     Range("E1").Value2 = CheckBox1.Value
@@ -8658,7 +8673,7 @@ End Sub
         assert!(bound_changes(&document).is_empty());
         assert!(document.redo());
         assert_eq!(bound_changes(&document), [(1, "1".into())]);
-        run(ModalFormAction::PositionViewport { parent: None, axis: 1, fraction: 0.5 },
+        run(ModalFormAction::PositionViewport { parent: None, axis: 1, fraction: 0.25 },
             &mut runtime, &mut runner, &mut document);
         run(ModalFormAction::Control(1, ControlAction::Click), &mut runtime, &mut runner, &mut document);
         run(ModalFormAction::Pointer {
@@ -8678,8 +8693,12 @@ End Sub
         assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Number(1234.0));
         assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Bool(false));
         assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Bool(false));
-        assert_eq!(sheet.cell(0, 5).unwrap().value, CellValue::Number(36.));
-        assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Number(18.));
+        assert_eq!(sheet.cell(0, 5).unwrap().value, CellValue::Number(18.));
+        assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Number(9.));
+        assert_eq!(sheet.cell(0, 7).unwrap().value, CellValue::Number(6.));
+        assert_eq!(sheet.cell(0, 8).unwrap().value, CellValue::Number(36.));
+        assert_eq!(sheet.cell(0, 9).unwrap().value, CellValue::Number(36.));
+        assert_eq!(sheet.cell(0, 11).unwrap().value, CellValue::Number(91.));
     }
 
     #[test]

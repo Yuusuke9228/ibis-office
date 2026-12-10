@@ -158,6 +158,7 @@ enum Kind {
     SpinButton,
     ScrollBar,
     ReturnInteger,
+    ReturnSingle,
     CommandButton,
     Label,
     Control,
@@ -201,6 +202,7 @@ fn members(kind: Kind) -> &'static [Member] {
     use Kind::*;
     match kind {
         ReturnInteger => const { &[property("Value", "Integer")] },
+        ReturnSingle => const { &[property("Value", "Single")] },
         Err => {
             const {
                 &[
@@ -2270,6 +2272,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
         "returninteger" => Kind::ReturnInteger,
+        "returnsingle" => Kind::ReturnSingle,
         "commandbutton" => Kind::CommandButton,
         "label" => Kind::Label,
         "collection" => Kind::Collection,

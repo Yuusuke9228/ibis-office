@@ -1,8 +1,111 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_vba::{HostError, Value};
+use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
-use super::{RuntimeForm, form_point};
+use super::{ControlKind, RuntimeForm, WorksheetHost, form_point};
+
+pub(super) const RETURN_SINGLE_START: u64 = (1 << 51) + (1 << 50);
+const RETURN_SINGLE_END: u64 = 1 << 52;
+static NEXT_RETURN_SINGLE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(RETURN_SINGLE_START);
+
+pub(super) fn is_return_single(handle: ObjectHandle) -> bool {
+    (RETURN_SINGLE_START..RETURN_SINGLE_END).contains(&handle.0)
+}
+
+pub(super) struct ScrollCallback {
+    parent: Option<usize>,
+    initial_position: [f64; 2],
+    actual: [f32; 2],
+}
+
+fn result_handle(event: &HostEvent) -> Option<ObjectHandle> {
+    let Value::Object(handle) = *event.arguments.get(event.arguments.len().checked_sub(2)?)? else {
+        return None;
+    };
+    is_return_single(handle).then_some(handle)
+}
+
+impl WorksheetHost<'_> {
+    pub(super) fn queue_form_scroll(
+        &mut self,
+        parent: Option<usize>,
+        arguments: &[Value],
+    ) -> Result<(), HostError> {
+        let Some(form) = self.form.as_deref() else { return Ok(()) };
+        if parent.is_some_and(|index| !form.control_enabled(index)) {
+            return Ok(());
+        }
+        let (actions, requested) = form.viewport_request(parent, arguments)?;
+        let viewport = form.viewport(parent);
+        let size = form.viewport_size(parent);
+        let initial_position = viewport.offset(size);
+        let position = viewport.scroll(size, requested);
+        if position == initial_position {
+            return Ok(());
+        }
+        let (name, mut arguments) = match parent {
+            None => ("UserForm", Vec::new()),
+            Some(index) if form.controls[index].kind == ControlKind::Page => {
+                let owner = form.controls[index].parent.and_then(|index| form.controls.get(index))
+                    .ok_or_else(|| HostError::new(91, "The page has no MultiPage container"))?;
+                let Some(page_index) = owner.tabs.as_ref().and_then(|tabs| {
+                    tabs.items.iter().position(|tab| tab.page == Some(index))
+                }) else { return Ok(()) };
+                (owner.name.as_str(), vec![Value::Long(page_index as i32)])
+            }
+            Some(index) => (form.controls[index].name.as_str(), Vec::new()),
+        };
+        let procedure = format!("{name}_Scroll");
+        let id = NEXT_RETURN_SINGLE
+            .fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed,
+                |id| (id < RETURN_SINGLE_END - 1).then_some(id + 2))
+            .map_err(|_| HostError::new(28, "VBA form event argument budget exceeded"))?;
+        self.form_scroll_callbacks.insert(id, ScrollCallback {
+            parent,
+            initial_position,
+            actual: std::array::from_fn(|axis| (position[axis] - initial_position[axis]) as f32),
+        });
+        arguments.extend(actions.map(Value::Long));
+        arguments.extend(requested.map(|delta| Value::Single(delta as f32)));
+        arguments.extend([Value::Object(ObjectHandle(id)), Value::Object(ObjectHandle(id + 1))]);
+        self.pending_events.push(HostEvent { procedure, arguments, route: None, context: None });
+        Ok(())
+    }
+
+    pub(super) fn finish_form_scroll(&mut self, event: &HostEvent, succeeded: bool) -> bool {
+        let Some(handle) = result_handle(event) else { return false };
+        if let Some(scroll) = self.form_scroll_callbacks.remove(&handle.0) && succeeded {
+            let apply = |form: &mut RuntimeForm| {
+                if scroll.parent.is_some_and(|index| !form.contains_control(index)) {
+                    return;
+                }
+                let current = form.viewport(scroll.parent).offset(form.viewport_size(scroll.parent));
+                let delta = std::array::from_fn(|axis| {
+                    scroll.initial_position[axis] + f64::from(scroll.actual[axis]) - current[axis]
+                });
+                form.scroll_viewport(scroll.parent, delta);
+            };
+            if let Some(instance) = super::program_forms::Registry::event_instance(event) {
+                let _ = self.with_program_form(instance, |host| {
+                    if let Some(form) = host.form.as_deref_mut() {
+                        apply(form);
+                    }
+                    Ok(())
+                });
+            } else if let Some(form) = self.form.as_deref_mut() {
+                apply(form);
+            }
+        }
+        true
+    }
+
+    pub(super) fn return_single(&mut self, handle: ObjectHandle) -> Result<&mut f32, HostError> {
+        self.form_scroll_callbacks.get_mut(&(handle.0 & !1))
+            .map(|scroll| &mut scroll.actual[(handle.0 & 1) as usize])
+            .ok_or_else(|| HostError::new(91, "The form event argument is no longer available"))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct FormViewport {
@@ -142,11 +245,11 @@ impl RuntimeForm {
             .unwrap_or_default()
     }
 
-    pub(super) fn scroll_viewport_by_action(
-        &mut self,
+    fn viewport_request(
+        &self,
         parent: Option<usize>,
         arguments: &[Value],
-    ) -> Result<(), HostError> {
+    ) -> Result<([i32; 2], [f64; 2]), HostError> {
         if arguments.len() > 2 {
             return Err(HostError::new(450, "Scroll takes at most two arguments"));
         }
@@ -154,6 +257,7 @@ impl RuntimeForm {
         let size = self.viewport_size(parent);
         let position = viewport.offset(size);
         let limits = viewport.limits(size);
+        let mut actions = [0; 2];
         let mut delta = [0.; 2];
         for (axis, action) in arguments.iter().enumerate() {
             let action = match action {
@@ -163,6 +267,7 @@ impl RuntimeForm {
                     .into_long()
                     .map_err(|(number, message)| HostError::new(number, message))?,
             };
+            actions[axis] = action;
             // The default line increment is 16 logical pixels.
             let line = size[axis].min(12.);
             delta[axis] = match action {
@@ -176,8 +281,7 @@ impl RuntimeForm {
                 _ => return Err(HostError::new(380, "Invalid form scroll action")),
             };
         }
-        self.scroll_viewport(parent, delta);
-        Ok(())
+        Ok((actions, delta))
     }
 
     pub(crate) fn position_viewport(&mut self, parent: Option<usize>, axis: usize, fraction: f64) -> bool {
