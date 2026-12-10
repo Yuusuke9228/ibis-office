@@ -80,7 +80,6 @@ pub(crate) fn only_bracket_directives(mut picture: &str) -> bool {
 }
 
 impl NumericPicture {
-    #[cfg(test)]
     pub(crate) fn parse(picture: &str) -> Option<Self> {
         Self::parse_units(&picture.encode_utf16().collect::<Vec<_>>())
     }
@@ -1062,6 +1061,31 @@ End Sub
                 "{value:?}: {picture}",
             );
         }
+    }
+
+    #[test]
+    fn named_scientific_format_handles_exact_midpoints() {
+        struct French;
+        impl crate::Host for French {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("fr-FR")
+            }
+        }
+        let output = crate::parse_module(r#"
+Sub Main()
+    Debug.Print Format$(CCur(9.995), "Scientific")
+    Debug.Print Format$(CDec("-1,005"), "Scientific")
+    Debug.Print Format$(CDec("0,0000000000000000000000000001"), "Scientific")
+    Debug.Print Format$(0, "Scientific"), Format$("article", "Scientific")
+End Sub
+"#)
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut French)
+        .unwrap()
+        .immediate_output;
+        assert_eq!(output, ["1,00E+01", "-1,01E+00", "1,00E-28", "0,00E+00\tarticle"]);
     }
 
     #[test]

@@ -8379,7 +8379,12 @@ impl Run<'_> {
         let number_style = match style {
             "currency" => NumberStyle::Currency,
             "percent" => NumberStyle::Percent,
-            "general number" | "fixed" | "standard" | "scientific" => NumberStyle::Number,
+            "general number" | "fixed" | "standard" => NumberStyle::Number,
+            "scientific" => {
+                let picture = crate::format_picture::NumericPicture::parse("0.00E+00")
+                    .expect("valid scientific Format picture");
+                return self.format_numeric_picture(value, &picture);
+            }
             "" if value.worksheet_number().is_some() && !matches!(value, Value::Date(_)) => {
                 NumberStyle::Number
             }
@@ -8418,23 +8423,12 @@ impl Run<'_> {
         if !numeric {
             return Ok(value);
         }
-        let render_number = || value.number().map_err(|fault| self.fault(fault));
         let rendered = match style {
             "" | "general number" => crate::format_picture::general_number(
                 &value,
                 self.host.windows_format_conventions(),
             )
             .map_err(|fault| self.fault(fault))?,
-            "scientific" => {
-                let number = render_number()?;
-                if !number.is_finite() {
-                    return Err(self.fault(crate::value::OVERFLOW));
-                }
-                let scientific = format!("{number:.2E}");
-                let (mantissa, exponent) = scientific.split_once('E').expect("finite VBA number");
-                let exponent = exponent.parse::<i32>().expect("valid formatted exponent");
-                format!("{mantissa}E{exponent:+03}")
-            }
             _ => value
                 .format_fixed(2, style == "percent")
                 .map_err(|fault| self.fault(fault))?,
