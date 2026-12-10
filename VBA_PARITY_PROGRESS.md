@@ -1005,6 +1005,8 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 ### Additional statistical and depreciation methods
 
+- WorksheetFunction and Application now expose 26 coupon, bond-price, accrued-interest, duration and Treasury-bill methods backed by the workbook calculator. Automation Date arguments honor the workbook’s date system. The regression covers named arguments, both date systems, par-value price and yield, invalid frequency, missing arguments, and WorksheetFunction versus Application errors (`BondMethodsComplete.log`). Native Excel comparison remains open. See [WorksheetFunction](https://learn.microsoft.com/en-us/dotnet/api/microsoft.office.interop.excel.worksheetfunction?view=excel-pia).
+
 - The worksheet-function host exposes PercentRank, PercentRank_Inc, PercentRank_Exc, Prob, TrimMean and Syd. The existing formula engine supplies the arithmetic, and the workbook regression covers array and range inputs, reordered named arguments, omitted optional arguments, Double returns and Excel error propagation. Windows Excel comparison is pending.
 
 ### Consolidating worksheet ranges from VBA

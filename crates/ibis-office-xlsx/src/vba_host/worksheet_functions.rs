@@ -127,6 +127,8 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "WORKDAY" | "NETWORKDAYS" => &RANGE_COMBINATION_PARAMETERS[..3],
         "WORKDAY.INTL" | "NETWORKDAYS.INTL" => &RANGE_COMBINATION_PARAMETERS[..4],
         "XLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..6],
+        // The Automation member omits the worksheet formula's calculation method argument.
+        "ACCRINT" => &RANGE_COMBINATION_PARAMETERS[..7],
         _ if let Some((info, _)) = catalog::function(function) => {
             &RANGE_COMBINATION_PARAMETERS
                 [..usize::from(info.max_args).min(RANGE_COMBINATION_PARAMETERS.len())]
@@ -184,6 +186,11 @@ fn holiday_range_cell_count(book: &BookView<'_>, range: &RangeObject) -> Result<
 fn calendar_date_argument(function: &str, index: usize) -> bool {
     match function {
         "DAYS" | "DAYS360" | "NETWORKDAYS" | "NETWORKDAYS.INTL" if index < 2 => true,
+        "ACCRINTM" | "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM"
+        | "COUPPCD" | "DISC" | "DURATION" | "INTRATE" | "MDURATION" | "PRICE" | "PRICEDISC"
+        | "RECEIVED" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" | "YIELD" | "YIELDDISC" => index < 2,
+        "ACCRINT" | "PRICEMAT" | "YIELDMAT" | "ODDLPRICE" | "ODDLYIELD" => index < 3,
+        "ODDFPRICE" | "ODDFYIELD" => index < 4,
         "EDATE" | "EOMONTH" | "WORKDAY" | "WORKDAY.INTL" | "ISOWEEKNUM" | "WEEKDAY" | "WEEKNUM"
             if index == 0 => true,
         _ => holiday_argument(function) == Some(index),
@@ -795,6 +802,39 @@ mod tests {
     use super::super::{WorkbookMacroError, run_workbook_macro};
 
     #[test]
+    fn vba_bond_and_treasury_functions_share_date_system_and_error_handling() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub ProbeBonds()
+    Dim wf As WorksheetFunction, settlement As Date, maturity As Date
+    Set wf = Application.WorksheetFunction
+    settlement = DateSerial(2024, 7, 1)
+    maturity = DateSerial(2025, 7, 1)
+    Debug.Print wf.CoupDays(settlement, maturity, 2), wf.CoupNum(Arg3:=2, Arg1:=settlement, Arg2:=maturity)
+    Debug.Print Round(wf.Price(settlement, maturity, 0.05, 0.05, 100, 2), 6)
+    Debug.Print Round(wf.AccrInt(DateSerial(2024, 1, 1), settlement, DateSerial(2024, 4, 1), 0.06, 1000, 2), 6)
+    Debug.Print Round(wf.Yield(settlement, maturity, 0.05, 100, 100, 2), 6)
+    Debug.Print wf.CoupNcd(settlement, maturity, 2) = CDbl(DateSerial(2025, 1, 1))
+    ThisWorkbook.Date1904 = True
+    Debug.Print wf.CoupNcd(settlement, maturity, 2) = DateDiff("d", DateSerial(1904, 1, 1), DateSerial(2025, 1, 1))
+    Debug.Print Round(wf.TBillPrice(settlement, settlement + 180, 0.03), 6)
+    Debug.Print Round(wf.Price(settlement, maturity, 0.05, 0.05, 100, 2), 6)
+    On Error Resume Next
+    Debug.Print wf.CoupNum(settlement, maturity, 3)
+    Debug.Print Err.Number, IsError(Application.CoupNum(settlement, maturity, 3))
+    Err.Clear
+    Debug.Print wf.Price(settlement, maturity, 0.05, 0.05, 100)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "ProbeBonds", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "180\t2", "100", "15", "0.05", "True", "True", "98.5", "100", "1004\tTrue", "449",
+        ]);
+    }
+
+    #[test]
     fn vba_worksheet_functions_convert_text_and_compute_calendar_periods() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
@@ -832,9 +872,10 @@ End Sub
             assert_eq!(super::signature(&member), Some((formula, Some(returns.value_type()))));
             assert!(ibis_calc::functions::lookup(formula).is_some(), "{formula}");
             let (info, _) = super::catalog::function(formula).unwrap();
+            let automation_max = if formula == "ACCRINT" { 7 } else { usize::from(info.max_args) };
             assert_eq!(
                 super::function_parameters(formula).len(),
-                usize::from(info.max_args).min(super::RANGE_COMBINATION_PARAMETERS.len()),
+                automation_max.min(super::RANGE_COMBINATION_PARAMETERS.len()),
                 "{formula}",
             );
         }
