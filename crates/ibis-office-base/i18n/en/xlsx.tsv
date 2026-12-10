@@ -3208,6 +3208,7 @@ xlsx.vba-form-size	Form width and height (pt)
 xlsx.vba-form-resize	Apply form size
 xlsx.vba-form-size-invalid	Enter a numeric width and height.
 xlsx.vba-form-size-changed	Form size updated. Save an XLSM copy to keep it.
+xlsx.vba-form-show-modal	Show modally (save a copy)
 xlsx.vba-form-caption	Form caption
 xlsx.vba-form-rename-caption	Apply form caption
 xlsx.vba-form-caption-changed	Form caption updated. Save an XLSM copy to keep it.

@@ -200,6 +200,7 @@ pub(super) struct FormDesign {
     caption: Option<String>,
     frame_caption: Option<String>,
     frame_tag: Option<String>,
+    pub(super) modeless_by_default: bool,
     caption_layout: Option<CaptionLayout>,
     site_data: Range<usize>,
     depths_end: usize,
@@ -694,6 +695,7 @@ impl FormDesign {
             caption,
             frame_caption: None,
             frame_tag: None,
+            modeless_by_default: false,
             caption_layout,
             site_data: start - 8..start + size,
             depths_end,
@@ -713,6 +715,7 @@ impl FormDesign {
         let mut controls = Vec::new();
         let mut visibility = crate::vba_host::FormVisibility::default();
         self.append_controls(objects, None, &mut controls, &mut visibility)?;
+        visibility.modeless_by_default = self.modeless_by_default;
         Ok(RuntimeForm {
             tag: self.frame_tag.clone().unwrap_or_default(),
             name: name.into(),

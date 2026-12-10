@@ -1770,7 +1770,7 @@ pub(super) fn replace_form_design(
     Ok(result)
 }
 
-pub(super) fn read_frame_text(frame: &[u8], code_page: u16, property: &str) -> Option<String> {
+fn read_frame_property(frame: &[u8], code_page: u16, property: &str) -> Option<String> {
     let encoding = codepage::to_encoding(code_page)?;
     let (decoded, invalid) = encoding.decode_without_bom_handling(frame);
     if invalid {
@@ -1786,9 +1786,52 @@ pub(super) fn read_frame_text(frame: &[u8], code_page: u16, property: &str) -> O
     if values.next().is_some() {
         return None;
     }
-    let end = frame_caption_end(text).ok()?;
+    Some(text.to_owned())
+}
+
+pub(super) fn read_frame_text(frame: &[u8], code_page: u16, property: &str) -> Option<String> {
+    let text = read_frame_property(frame, code_page, property)?;
+    let end = frame_caption_end(&text).ok()?;
     let rest = text[end..].trim_start();
     (rest.is_empty() || rest.starts_with('\'')).then(|| text[1..end - 1].replace("\"\"", "\""))
+}
+
+pub(super) fn frame_modeless(frame: &[u8], code_page: u16) -> bool {
+    read_frame_property(frame, code_page, "ShowModal")
+        .is_some_and(|value| value.split('\'').next().is_some_and(|token| token.trim() == "0"))
+}
+
+pub(super) fn set_form_show_modal(
+    bytes: Vec<u8>, name: &str, modal: bool,
+) -> Result<Vec<u8>, String> {
+    let modules = inspect_project(bytes.clone())?;
+    let form = modules.iter()
+        .find(|module| module.name == name && module.kind == super::ModuleKind::Form && !module.read_only)
+        .and_then(|module| module.design.as_ref()?.as_ref().ok())
+        .ok_or("The UserForm is missing or read-only")?;
+    if form.modeless_by_default != modal {
+        return Ok(bytes);
+    }
+    let project = std::panic::catch_unwind(|| super::open_directory(&bytes))
+        .map_err(|_| "Invalid VBA project directory".to_string())??;
+    let module = project.modules.iter().find(|module| module.name == name)
+        .ok_or("The UserForm is missing")?;
+    if module.stream_name.contains(['/', '\\']) {
+        return Err("Invalid UserForm storage name".into());
+    }
+    let mut file = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    let path = Path::new("/").join(&module.stream_name).join("\u{3}VBFrame");
+    let frame = read_stream(&mut file, &path, MAX_DIRECTORY_BYTES)?;
+    let frame = update_form_frame(
+        &frame, project.information.code_page, &[("ShowModal", if modal { "-1" } else { "0" }.into())],
+    )?;
+    write_stream(&mut file, &path, &frame)?;
+    file.flush().map_err(|error| error.to_string())?;
+    let bytes = file.into_inner().into_inner();
+    if bytes.len() > MAX_PROJECT_BYTES {
+        return Err("Edited VBA project exceeds 4 MiB".into());
+    }
+    Ok(bytes)
 }
 
 fn frame_caption_end(token: &str) -> Result<usize, String> {
@@ -1834,6 +1877,12 @@ fn update_form_frame(
             let token = value.trim_start_matches([' ', '\t']);
             let count = if *name == "Caption" {
                 frame_caption_end(token)?
+            } else if *name == "ShowModal" {
+                let value = token.split('\'').next().unwrap_or_default().trim_end();
+                if !matches!(value, "0" | "-1") {
+                    return Err("Invalid VBFrame ShowModal".into());
+                }
+                value.len()
             } else {
                 let whole = token.bytes().take_while(u8::is_ascii_digit).count();
                 // Excel may serialize a fractional twip value in VBFrame.
@@ -1867,10 +1916,10 @@ fn update_form_frame(
         .map(|(name, value)| {
             if let Some(range) = ranges.remove(name) {
                 Ok((range, value.clone()))
-            } else if *name == "Caption"
+            } else if matches!(*name, "Caption" | "ShowModal")
                 && let Some((end, line_ending)) = frame_end
             {
-                Ok((end..end, format!("   Caption = {value}{line_ending}")))
+                Ok((end..end, format!("   {name} = {value}{line_ending}")))
             } else {
                 Err(format!("Missing VBFrame {name}"))
             }

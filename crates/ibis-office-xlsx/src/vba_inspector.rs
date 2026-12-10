@@ -103,6 +103,7 @@ enum ProjectCopyEdit {
     ImportModule(std::path::PathBuf),
     DescribeModule(String, String),
     EditFormControls(String, form::ControlEdit),
+    FormShowModal(String, bool),
     Reference(references::Edit),
 }
 
@@ -2617,7 +2618,18 @@ impl SlideEditor {
                         ),
                     );
             }
-            if matches!(module.design, Some(Ok(_))) {
+            if let Some(Ok(design)) = &module.design {
+                let name = module.name.clone();
+                let modal = !design.modeless_by_default;
+                body = body.child(crate::shell::chrome::checkbox_button(
+                    "vba-form-show-modal",
+                    text("xlsx.vba-form-show-modal"),
+                    modal,
+                    self.is_read_only() || module.read_only,
+                    cx.listener(move |this, _, window, cx| {
+                        this.save_vba_project_copy(ProjectCopyEdit::FormShowModal(name.clone(), !modal), window, cx);
+                    }),
+                ));
                 body = body.child(
                     crate::shell::chrome::action_button("vba-show-form")
                         .label(text("xlsx.vba-show-form"))
@@ -4905,6 +4917,7 @@ fn save_project_copy(
                 .map_err(|error| error.to_string())?;
             writer::append_module_file(project, kind, &bytes)?
         }
+        ProjectCopyEdit::FormShowModal(name, modal) => writer::set_form_show_modal(project, &name, modal)?,
         ProjectCopyEdit::EditFormControls(name, edit) => {
             writer::edit_form_controls(project, &name, &edit)?
         }
@@ -5077,6 +5090,7 @@ fn read_project(bytes: Vec<u8>) -> Result<Vec<Module>, String> {
                     writer::read_frame_text(&frame, code_page, "Caption"),
                     writer::read_frame_text(&frame, code_page, "Tag"),
                 );
+                design.modeless_by_default = writer::frame_modeless(&frame, code_page);
             }
             design.load_frames(&mut file, &storage, 0);
             Ok(design)
@@ -8585,6 +8599,55 @@ End Sub
         assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Text(expected));
         assert_eq!(document.undo_len(), 1);
         assert!(document.undo());
+    }
+
+    #[test]
+    fn vba_userform_show_modal_comes_from_the_saved_vbframe() {
+        let program = r#"
+Public Sub Main()
+    Dim form As UserForm1
+    Set form = New UserForm1
+    Debug.Print form.ShowModal
+    form.Show
+    Debug.Print form.Visible
+    On Error Resume Next
+    form.Show Modal:=vbModal
+    Debug.Print Err.Number
+    Err.Clear
+    form.ShowModal = True
+    Debug.Print Err.Number, form.ShowModal
+    Unload form
+End Sub
+"#;
+        let original = super::writer::create_workbook_project(program, "ThisWorkbook", &[])
+            .and_then(super::writer::append_blank_form).unwrap();
+        let modeless = super::writer::set_form_show_modal(original.clone(), "UserForm1", false).unwrap();
+        let form_stream = |bytes: &[u8], stream: &str| {
+            let mut compound = cfb::CompoundFile::open(std::io::Cursor::new(bytes)).unwrap();
+            super::read_stream(&mut compound, std::path::Path::new(stream), super::MAX_DIRECTORY_BYTES).unwrap()
+        };
+        for stream in ["/UserForm1/f", "/UserForm1/o", "/VBA/UserForm1", "/VBA/dir", "/PROJECT"] {
+            assert_eq!(form_stream(&original, stream), form_stream(&modeless, stream), "{stream}");
+        }
+        let modules = inspect_project(modeless.clone()).unwrap();
+        let standard = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, standard, &[]).unwrap();
+        runner.allow_modeless_forms(true);
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False", "True", "400", "383\tFalse"]);
+        assert!(runner.modeless_forms().is_empty());
+
+        let modal = super::writer::set_form_show_modal(modeless, "UserForm1", true).unwrap();
+        let modules = inspect_project(modal).unwrap();
+        let form = modules.iter().find(|module| module.kind == super::ModuleKind::Form).unwrap();
+        assert!(!form.design.as_ref().unwrap().as_ref().unwrap().modeless_by_default);
+        let standard = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, standard, &[]).unwrap();
+        runner.allow_modeless_forms(true);
+        let error = runner.invoke(&mut document, sheet, "Main", &[]).unwrap_err();
+        assert!(error.to_string().contains("compatible form window"));
     }
 
     #[test]

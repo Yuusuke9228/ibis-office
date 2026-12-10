@@ -184,7 +184,13 @@ impl Run<'_> {
         if name == "show" {
             let [style] = self.bind_intrinsic_arguments(arguments, &["modal"])?;
             let modal = match style {
-                None | Some(Value::Missing) => true,
+                None | Some(Value::Missing) => {
+                    match self.read_designer_member(identity, "showmodal", Vec::new())? {
+                        Some(Value::Boolean(modal)) => modal,
+                        None => true,
+                        _ => return Err(self.fail(13, "Invalid UserForm.ShowModal property")),
+                    }
+                }
                 Some(value) => {
                     let value = self.scalar(value)?;
                     match self.coerce(value, &Type::Integer)? {
@@ -194,6 +200,16 @@ impl Run<'_> {
                     }
                 }
             };
+            if !modal
+                && self.modal_form.as_ref().is_some_and(|form| {
+                    self.host.project_form_visible(form.0.form_load_order.get())
+                })
+            {
+                return Err(self.fail(
+                    401,
+                    "Cannot show a modeless form while a modal form is displayed",
+                ));
+            }
             if modal && self.host.project_form_visible(identity) {
                 return Err(self.fail(400, "UserForm is already visible"));
             }

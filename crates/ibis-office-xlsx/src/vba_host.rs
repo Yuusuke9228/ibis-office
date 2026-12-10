@@ -702,6 +702,7 @@ pub(crate) struct FormVisibility {
     pub(crate) tab_cycles: BTreeSet<Option<usize>>,
     pub(crate) viewports: BTreeMap<Option<usize>, form_viewport::FormViewport>,
     pub(crate) active: bool,
+    pub(crate) modeless_by_default: bool,
     pub(crate) hide_requested: bool,
     pub(crate) pointer_procedures: BTreeSet<String>,
     pub(crate) page_transitions: BTreeMap<usize, FormPageTransition>,
@@ -2920,6 +2921,7 @@ impl WorksheetHost<'_> {
         if object == FORM_OBJECT {
             match name {
                 "visible" => return Ok(Some(Value::Boolean(form.visibility.visible()))),
+                "showmodal" => return Ok(Some(Value::Boolean(!form.visibility.modeless_by_default))),
                 "tag" => return Ok(Some(Value::Text(form.tag.clone()))),
                 "caption" => return Ok(Some(Value::Text(form.caption.clone()))),
                 "name" => return Ok(Some(Value::Text(form.name.clone()))),
@@ -3217,6 +3219,9 @@ impl WorksheetHost<'_> {
             .form
             .as_deref_mut()
             .ok_or_else(|| HostError::new(91, "UserForm is unavailable"))?;
+        if object == FORM_OBJECT && name == "showmodal" {
+            return Err(HostError::new(383, "UserForm.ShowModal is read-only at run time"));
+        }
         if object == FORM_OBJECT && matches!(name, "caption" | "tag") {
             if let Value::Text(caption) = value {
                 if name == "tag" {
@@ -8108,6 +8113,9 @@ impl Host for WorksheetHost<'_> {
     fn set_project_form_member(
         &mut self, instance: u64, name: &str, arguments: &[Value], value: Value,
     ) -> Result<bool, HostError> {
+        if name == "showmodal" {
+            return Err(HostError::new(383, "UserForm.ShowModal is read-only at run time"));
+        }
         if !matches!(name, "caption" | "tag" | "width" | "height" | "cycle")
             && form_viewport::ScrollProperty::named(name).is_none()
         {

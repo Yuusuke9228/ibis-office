@@ -1072,27 +1072,35 @@ mod tests {
 
     #[test]
     fn vba_debugger_modal_userform_waits_for_action_and_honors_query_close_cancellation() {
-        use super::super::{inspect_project, writer, form::{FormDesign, NewControl}};
+        use super::super::{inspect_project, writer, form::{ControlEdit, NewControl}};
         use super::super::live_form::{ControlAction, ModalFormAction};
 
         let bytes = writer::create_workbook_project(r#"
 Sub Main()
     Dim form As New UserForm1
-    Debug.Print "before"
+    Debug.Print "before", form.ShowModal
     form.Show Modal:=vbModal
     Debug.Print "after", form.Visible
 End Sub
-"#, "ThisWorkbook", &[]).and_then(writer::append_blank_form).unwrap();
+"#, "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form)
+            .and_then(|project| writer::set_form_show_modal(project, "UserForm1", false))
+            .and_then(|project| writer::edit_form_controls(
+                project, "UserForm1", &ControlEdit::Append(NewControl::CommandButton),
+            ))
+            .unwrap();
         let mut modules = inspect_project(bytes).unwrap();
         let form = modules.iter_mut().find(|module| module.kind == ModuleKind::Form).unwrap();
-        let design = form.design.take().unwrap().unwrap();
-        let (bytes, objects) = design.append_control(&[], NewControl::CommandButton).unwrap();
-        form.design = Some(FormDesign::read(bytes));
-        form.form_objects = Some(objects);
+        assert!(form.design.as_ref().unwrap().as_ref().unwrap().modeless_by_default);
         form.draft = Some(r#"
 Private Sub UserForm_Activate()
     Caption = "Ready"
     Debug.Print "activated"
+    Dim other As New UserForm1
+    On Error Resume Next
+    other.Show
+    Debug.Print Err.Number
+    Unload other
 End Sub
 Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
     If CloseMode = 0 Then
@@ -1117,14 +1125,15 @@ End Sub
             super::project_loader(&modules, current, Vec::new(), Default::default()),
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
-        let DebugMessage::UserForm { form, response, .. } = next() else { panic!("Expected a UserForm"); };
+        let first = next();
+        let DebugMessage::UserForm { form, response, .. } = first else { panic!("Expected a UserForm, got {first:?}"); };
         assert_eq!(form.caption, "Ready");
         response.send(ModalFormAction::Close).unwrap();
         let DebugMessage::UserForm { form, response, .. } = next() else { panic!("Expected the cancelled UserForm"); };
         assert_eq!(form.caption, "Close cancelled");
         response.send(ModalFormAction::Control(0, ControlAction::Click)).unwrap();
         assert!(matches!(next(), DebugMessage::Finished(Ok(output))
-            if output == "before\nactivated\ncancelled\nhidden\nafter\tFalse"));
+            if output == "before\tFalse\nactivated\n401\ncancelled\nhidden\nafter\tFalse"));
     }
 
     #[test]

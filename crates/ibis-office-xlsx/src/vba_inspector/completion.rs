@@ -1477,6 +1477,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Hide", "Sub"),
                     property("Visible", "Boolean"),
                     property("Tag", "String"),
+                    property("ShowModal", "Boolean"),
                     property("Caption", "String"),
                     property("Name", "String"),
                     property("Width", "Single"),
