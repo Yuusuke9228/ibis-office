@@ -7,8 +7,8 @@ use ibis_doc_model::{CellRange, Presentation};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeAddress, RangeView, XL_CREATOR_CODE,
-    address_flag, adjusted_range, cell_range_item, corners, excel_index, formula_local,
+    APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeView, XL_CREATOR_CODE, address_flag,
+    adjusted_range, cell_range_item, corners, excel_index, format_range_address, formula_local,
     parse_range_at, range_axis_selection, range_count, range_end_cell, range_geometry_argument,
     read_range_values, workbook_input, worksheet_used_range,
 };
@@ -82,6 +82,26 @@ impl OpenWorkbooks {
             .find_map(|(handle, book)| (book.name.to_lowercase() == name).then_some(*handle))
     }
 
+    pub(super) fn existing_path(
+        &self,
+        workbook_path: Option<&str>,
+        path: &str,
+    ) -> Option<ObjectHandle> {
+        if self.books.is_empty() {
+            return None;
+        }
+        let qualified = workbook_input::qualified_path(workbook_path, path).ok()?;
+        self.books.iter().find_map(|(handle, book)| {
+            let same = if cfg!(windows) {
+                book.path.to_string_lossy().to_lowercase()
+                    == qualified.to_string_lossy().to_lowercase()
+            } else {
+                book.path == qualified
+            };
+            same.then_some(*handle)
+        })
+    }
+
     pub(super) fn open(
         &mut self,
         workbook_path: Option<&str>,
@@ -114,7 +134,10 @@ impl OpenWorkbooks {
         }
         for (index, value) in arguments.iter().enumerate().skip(3) {
             match (index, value) {
-                (_, Value::Missing) | (6, _) => {}
+                (_, Value::Missing) => {}
+                (6, _) => {
+                    address_flag(Some(value), false)?;
+                }
                 (9 | 10 | 12 | 13, _) if !address_flag(Some(value), false)? => {}
                 (14, _) if range_geometry_argument(Some(value))? == Some(0) => {}
                 _ => {
@@ -340,21 +363,12 @@ impl OpenWorkbooks {
                         let region = sheet.current_region(area.first_row, area.first_column);
                         self.register(book, cell_range(index, Arc::from([region])))?
                     }
-                    ("address" | "addresslocal", []) => {
-                        let address = RangeAddress {
-                            row_absolute: true,
-                            column_absolute: true,
-                            r1c1: false,
-                            origin: (0, 0),
-                        };
-                        Value::Text(
-                            areas
-                                .iter()
-                                .map(|area| address.format(*area))
-                                .collect::<Vec<_>>()
-                                .join(","),
-                        )
-                    }
+                    ("address" | "addresslocal", _) => Value::Text(format_range_address(
+                        &areas,
+                        args,
+                        || Ok((state.name.as_str(), model.sheets[index].name.as_str())),
+                        |handle| self.relative_address_origin(handle),
+                    )?),
                     ("parent" | "worksheet", []) => {
                         self.register(book, ObjectKind::Worksheet(index))?
                     }
@@ -577,6 +591,17 @@ impl OpenWorkbooks {
         }
     }
 
+    fn relative_address_origin(&self, handle: ObjectHandle) -> Result<CellRange, HostError> {
+        let Some((book, ObjectKind::Range(_, areas, _))) = self.object(handle) else {
+            return Err(HostError::new(
+                13,
+                "RelativeTo requires a Range from a read-only workbook",
+            ));
+        };
+        self.book(*book)?;
+        Ok(areas[0])
+    }
+
     fn book(&self, book: ObjectHandle) -> Result<&OpenBook, HostError> {
         self.books
             .iter()
@@ -731,6 +756,10 @@ End Sub"#,
     Set external = Workbooks.Open(Filename:="Report.xlsm", ReadOnly:=True, UpdateLinks:=0)
     Set found = Workbooks("report.xlsm")
     Debug.Print (external Is found), Workbooks(2).Name, external.ReadOnly, Workbooks.Count, external.Worksheets.Count
+    Set found = GetObject(PathName:=external.FullName, Class:="Excel.SheetMacroEnabled.12")
+    Debug.Print (external Is found)
+    Set found = GetObject("./Report.xlsm")
+    Debug.Print (external Is found)
     For Each found In Workbooks
         Debug.Print found.Name
     Next found
@@ -742,6 +771,8 @@ End Sub"#,
     Debug.Print data.UsedRange.Rows.Count, data.UsedRange.Columns.Count, data.Rows.Count
     Debug.Print data.Cells(data.Rows.Count, 1).End(xlUp).Address
     Debug.Print data.Range(data.Cells(1, 1), data.Cells(1, 2)).Address
+    Debug.Print data.Range("A1,B2").Address(External:=True)
+    Debug.Print data.Range("A1,B2").Address(RowAbsolute:=False, ColumnAbsolute:=False, ReferenceStyle:=xlR1C1, RelativeTo:=data.Range("B2"))
     Debug.Print data.Range("A1").CurrentRegion.Offset(1).Resize(3, 1).Address
     For Each row In data.UsedRange.Rows
         Debug.Print row.Address
@@ -756,6 +787,9 @@ End Sub"#,
     Err.Clear
     Debug.Print Workbooks("Report.xlsm").Name
     Debug.Print Err.Number
+    Err.Clear
+    Set found = GetObject("Report.xlsm")
+    Debug.Print Err.Number
 End Sub"#,
             "ImportReport", &[],
         ).unwrap();
@@ -763,6 +797,8 @@ End Sub"#,
             result.immediate_output,
             [
                 "True\tReport.xlsm\tTrue\t2\t2",
+                "True",
+                "True",
                 "Dashboard.xlsm",
                 "Report.xlsm",
                 "12\t=A1*2\t$A$1:$B$1",
@@ -771,12 +807,15 @@ End Sub"#,
                 "1\t2\t1048576",
                 "$A$1",
                 "$A$1:$B$1",
+                "[Report.xlsm]Data!$A$1,$B$2",
+                "R[-1]C[-1],RC",
                 "$A$2:$A$4",
                 "$A$1:$B$1",
                 "Dashboard.xlsm\tDashboard.xlsm",
                 "1",
                 "91",
                 "9",
+                "432",
             ]
         );
         let grid = sheet_of_slide(destination.presentation().slide(sheet).unwrap()).unwrap();

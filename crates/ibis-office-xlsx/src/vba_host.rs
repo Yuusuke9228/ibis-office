@@ -4171,16 +4171,18 @@ impl WorksheetHost<'_> {
                     }
                 })
             });
-            if !own_workbook {
-                return Err(HostError::new(432, "The requested workbook object is not loaded in this session"));
-            }
+            let object = if own_workbook {
+                Some(WORKBOOK_OBJECT)
+            } else {
+                self.ranges.opened_workbooks.existing_path(self.book_path.as_deref(), &path)
+            }.ok_or_else(|| HostError::new(432, "The requested workbook object is not loaded in this session"))?;
             let workbook = class.as_deref().is_none_or(|class| {
                 ["Excel.Sheet", "Excel.Sheet.8", "Excel.Sheet.12", "Excel.SheetMacroEnabled.12", "Excel.Workbook"]
                     .iter().any(|name| class.eq_ignore_ascii_case(name))
             });
             return match (app, workbook) {
                 (true, _) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
-                (_, true) => Ok(Some(Value::Object(WORKBOOK_OBJECT))),
+                (_, true) => Ok(Some(Value::Object(object))),
                 _ => Err(HostError::new(429, "The loaded workbook does not provide this Automation class")),
             };
         }
@@ -7430,6 +7432,55 @@ fn range_count(range: CellRange) -> u64 {
         * u64::from(range.last_column - range.first_column + 1)
 }
 
+fn format_range_address<'a>(
+    areas: &[CellRange],
+    arguments: &[Value],
+    workbook_sheet: impl FnOnce() -> Result<(&'a str, &'a str), HostError>,
+    relative_to: impl FnOnce(ObjectHandle) -> Result<CellRange, HostError>,
+) -> Result<String, HostError> {
+    if arguments.len() > 5 {
+        return Err(HostError::new(450, "Range.Address takes at most five arguments"));
+    }
+    let row_absolute = address_flag(arguments.first(), true)?;
+    let column_absolute = address_flag(arguments.get(1), true)?;
+    let r1c1 = match range_geometry_argument(arguments.get(2))? {
+        None | Some(1) => false,
+        Some(-4150) => true,
+        _ => return Err(HostError::new(1004, "Invalid reference style")),
+    };
+    let mut result = if address_flag(arguments.get(3), false)? {
+        let (book, sheet) = workbook_sheet()?;
+        ibis_calc::formula::sheet_prefix(&ibis_calc::formula::SheetRef {
+            first: sheet.into(),
+            last: None,
+            book: Some(book.into()),
+            path: None,
+        })
+    } else {
+        String::new()
+    };
+    let origin = if r1c1 && (!row_absolute || !column_absolute) {
+        match arguments.get(4) {
+            None | Some(Value::Missing) => (0, 0),
+            Some(Value::Object(handle)) => {
+                let area = relative_to(*handle)?;
+                (area.first_row, area.first_column)
+            }
+            _ => return Err(HostError::new(13, "RelativeTo requires a Range")),
+        }
+    } else {
+        (0, 0)
+    };
+    let address = RangeAddress { row_absolute, column_absolute, r1c1, origin };
+    for (index, area) in areas.iter().enumerate() {
+        if index > 0 {
+            result.push(',');
+        }
+        result.push_str(&address.format(*area));
+    }
+    Ok(result)
+}
+
 struct RangeAddress {
     row_absolute: bool,
     column_absolute: bool,
@@ -10113,55 +10164,22 @@ impl Host for WorksheetHost<'_> {
             // The supported editor languages (English and Japanese) use the
             // same A1/R1C1 tokens and range separators as the macro language.
             (false, "address" | "addresslocal", [..]) if arguments.len() <= 5 => {
-                let row_absolute = address_flag(arguments.first(), true)?;
-                let column_absolute = address_flag(arguments.get(1), true)?;
-                let r1c1 = match range_geometry_argument(arguments.get(2))? {
-                    None | Some(1) => false,
-                    Some(-4150) => true,
-                    _ => return Err(HostError::new(1004, "Invalid reference style")),
-                };
-                let prefix = if address_flag(arguments.get(3), false)? {
-                    let presentation = self.staged.presentation();
-                    let sheet = presentation.slide(worksheet)
-                        .and_then(|slide| slide.name.as_deref())
-                        .or_else(|| {
-                            ibis_doc_model::sheet_calc::worksheet_tabs(presentation)
-                                .find_map(|(id, name)| (id == Some(worksheet)).then_some(name))
-                        })
-                        .ok_or_else(|| HostError::new(1004, "The worksheet name is unavailable"))?;
-                    ibis_calc::formula::sheet_prefix(&ibis_calc::formula::SheetRef {
-                        first: sheet.to_owned(),
-                        last: None,
-                        book: Some(self.book_name.clone()),
-                        path: None,
-                    })
-                } else {
-                    String::new()
-                };
-                let origin = if r1c1 && (!row_absolute || !column_absolute) {
-                    match arguments.get(4) {
-                        None | Some(Value::Missing) => (0, 0),
-                        Some(Value::Object(handle)) => {
-                            let origin = self.range(*handle)?;
-                            (origin.areas[0].first_row, origin.areas[0].first_column)
-                        }
-                        _ => return Err(HostError::new(13, "RelativeTo requires a Range")),
-                    }
-                } else {
-                    (0, 0)
-                };
-                let address = RangeAddress {
-                    row_absolute,
-                    column_absolute,
-                    r1c1,
-                    origin,
-                };
-                let local = areas
-                    .iter()
-                    .map(|&area| address.format(area))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                return Ok(Some(Value::Text(prefix + &local)));
+                let address = format_range_address(
+                    &areas, arguments,
+                    || {
+                        let presentation = self.staged.presentation();
+                        let sheet = presentation.slide(worksheet)
+                            .and_then(|slide| slide.name.as_deref())
+                            .or_else(|| {
+                                ibis_doc_model::sheet_calc::worksheet_tabs(presentation)
+                                    .find_map(|(id, name)| (id == Some(worksheet)).then_some(name))
+                            })
+                            .ok_or_else(|| HostError::new(1004, "The worksheet name is unavailable"))?;
+                        Ok((self.book_name.as_str(), sheet))
+                    },
+                    |handle| Ok(self.range(handle)?.areas[0]),
+                )?;
+                return Ok(Some(Value::Text(address)));
             }
             (false, "offset" | "resize", [..]) if arguments.len() <= 2 => {
                 let adjusted = adjusted_range(&areas, name == "resize", arguments)?;
