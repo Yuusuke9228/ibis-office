@@ -7105,6 +7105,39 @@ fn formatted_range_text(
     text
 }
 
+fn range_display_text(
+    sheet: &Sheet,
+    areas: &[CellRange],
+    default_style: &CellStyle,
+    date1904: bool,
+    separators: Option<ibis_calc::numfmt::NumberSeparators>,
+) -> Result<Value, HostError> {
+    if areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
+        return Err(HostError::new(28, "VBA range inspection limit exceeded"));
+    }
+    let cell_style = |row, column| {
+        sheet.cell(row, column)
+            .and_then(|cell| sheet.styles.get(cell.style as usize))
+            .unwrap_or(default_style)
+    };
+    let content = |row, column| {
+        sheet.cell(row, column).map_or((&CellValue::Empty, None, ""), |cell| {
+            (&cell.value, cell.formula.as_deref(), cell.text.as_str())
+        })
+    };
+    let row = areas[0].first_row;
+    let column = areas[0].first_column;
+    let first_content = content(row, column);
+    let first_style = cell_style(row, column);
+    let first_text = formatted_range_text(sheet, sheet.cell(row, column), first_style, default_style, date1904, separators);
+    let same = range_cells(areas).all(|(r, c)| {
+        (r, c) == (row, column)
+            || (content(r, c) == first_content && cell_style(r, c) == first_style
+                && formatted_range_text(sheet, sheet.cell(r, c), first_style, default_style, date1904, separators) == first_text)
+    });
+    Ok(if same { Value::Text(first_text) } else { Value::Null })
+}
+
 fn cell_input(
     value: Value,
     property: &str,
@@ -9647,10 +9680,14 @@ impl Host for WorksheetHost<'_> {
             };
         }
         if self.ranges.opened_workbooks.class(object).is_some() {
-            let separators = (formula_local::canonical_member(name).is_some()
-                || matches!(name, "referstolocal" | "referstor1c1local"))
-                .then(|| formula_local::Separators::for_host(self));
-            return self.ranges.opened_workbooks.member(object, name, arguments, separators);
+            let settings = open_workbooks::ReadSettings {
+                formula: (formula_local::canonical_member(name).is_some()
+                    || matches!(name, "referstolocal" | "referstor1c1local"))
+                    .then(|| formula_local::Separators::for_host(self)),
+                numeric: if name == "text" { self.ranges.number_separators.display(self) } else { None },
+                number_format: (name == "numberformatlocal").then(|| number_format_local::Notation::regional(self)),
+            };
+            return self.ranges.opened_workbooks.member(object, name, arguments, settings);
         }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
@@ -10685,38 +10722,10 @@ impl Host for WorksheetHost<'_> {
                         Value::Null
                     }));
                 }
-                let first_cell = sheet.cell(row, column);
-                let first_style = cell_style(row, column);
                 let date1904 = self.staged.presentation().workbook.as_ref()
                     .is_some_and(|book| book.date1904);
                 let separators = self.ranges.number_separators.display(self);
-                let first_text =
-                    formatted_range_text(sheet, first_cell, first_style, default_style, date1904, separators);
-                let content = |row, column| {
-                    sheet
-                        .cell(row, column)
-                        .map_or((&CellValue::Empty, None, ""), |cell| {
-                            (&cell.value, cell.formula.as_deref(), cell.text.as_str())
-                        })
-                };
-                let same = range_cells(&areas).all(|(r, c)| {
-                    (r, c) == (row, column)
-                        || (content(r, c) == content(row, column)
-                            && cell_style(r, c) == first_style
-                            && formatted_range_text(
-                                sheet,
-                                sheet.cell(r, c),
-                                first_style,
-                                default_style,
-                                date1904,
-                                separators,
-                            ) == first_text)
-                });
-                return Ok(Some(if same {
-                    Value::Text(first_text.into())
-                } else {
-                    Value::Null
-                }));
+                return range_display_text(sheet, &areas, default_style, date1904, separators).map(Some);
             }
             "value" | "value2" | "formula" | "formula2" | "formular1c1" | "formula2r1c1" => {}
             _ => return Ok(None),

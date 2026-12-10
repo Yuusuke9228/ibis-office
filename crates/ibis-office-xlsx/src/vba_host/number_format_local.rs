@@ -17,7 +17,7 @@ const COLORS: [(&str, &str); 8] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Notation {
+pub(super) struct Notation {
     decimal: char,
     group: char,
     japanese: bool,
@@ -30,17 +30,21 @@ impl Notation {
         japanese: false,
     };
 
-    fn regional(host: &impl Host) -> Self {
+    pub(super) fn regional(host: &impl Host) -> Self {
         Self {
             decimal: separator(host, 3, '.'),
             group: separator(host, 4, ','),
             japanese: language() == Language::Japanese,
         }
     }
+
+    pub(super) fn localize(self, format: &str) -> String {
+        translate(format, Self::INVARIANT, self)
+    }
 }
 
 pub(super) fn localize(host: &impl Host, format: &str) -> String {
-    translate(format, Notation::INVARIANT, Notation::regional(host))
+    Notation::regional(host).localize(format)
 }
 
 pub(super) fn invariant(host: &impl Host, format: &str) -> String {

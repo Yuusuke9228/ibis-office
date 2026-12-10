@@ -22,6 +22,13 @@ const MAX_OBJECTS: usize = 8192;
 const MAX_BOOKS: usize = 8;
 const MAX_BOOK_BYTES: u64 = 32 * 1024 * 1024;
 
+#[derive(Default)]
+pub(super) struct ReadSettings {
+    pub(super) formula: Option<formula_local::Separators>,
+    pub(super) numeric: Option<ibis_calc::numfmt::NumberSeparators>,
+    pub(super) number_format: Option<super::number_format_local::Notation>,
+}
+
 pub(super) const OPEN_PARAMETERS: &[&str] = &[
     "filename",
     "updatelinks",
@@ -231,7 +238,7 @@ impl OpenWorkbooks {
         handle: ObjectHandle,
         name: &str,
         args: &[Value],
-        separators: Option<formula_local::Separators>,
+        settings: ReadSettings,
     ) -> Result<Option<Value>, HostError> {
         let Some((book, kind)) = self.object(handle).cloned() else {
             return Ok(None);
@@ -335,7 +342,7 @@ impl OpenWorkbooks {
                 match name {
                     "name" | "namelocal" => Value::Text(qualified_name(model, entry)),
                     "refersto" | "value" | "referstolocal" | "referstor1c1"
-                    | "referstor1c1local" => name_formula(entry, name, separators)?,
+                    | "referstor1c1local" => name_formula(entry, name, settings.formula)?,
                     "visible" => Value::Boolean(!entry.hidden),
                     "parent" => match entry.sheet {
                         Some(index)
@@ -391,7 +398,49 @@ impl OpenWorkbooks {
                             return Err(HostError::new(450, "Range property takes no arguments"));
                         }
                         let name = formula_local::canonical_member(name).unwrap_or(name);
-                        return read_range_values(sheet, Some(model), area, name, separators);
+                        return read_range_values(sheet, Some(model), area, name, settings.formula);
+                    }
+                    ("text", []) => {
+                        let fallback = ibis_doc_model::CellStyle::default();
+                        let default_style = model.default_style.as_ref().unwrap_or(&fallback);
+                        super::range_display_text(
+                            sheet,
+                            &areas,
+                            default_style,
+                            model.date1904,
+                            settings.numeric,
+                        )?
+                    }
+                    ("numberformat" | "numberformatlocal", []) => {
+                        if areas.iter().copied().map(range_count).sum::<u64>()
+                            > super::MAX_RANGE_INSPECT_CELLS
+                        {
+                            return Err(HostError::new(28, "VBA range inspection limit exceeded"));
+                        }
+                        let format_at = |row, column| {
+                            sheet
+                                .cell(row, column)
+                                .and_then(|cell| sheet.styles.get(cell.style as usize))
+                                .or(model.default_style.as_ref())
+                                .map_or("General", |style| style.number_format.as_str())
+                        };
+                        let first = format_at(area.first_row, area.first_column);
+                        if super::range_cells(&areas)
+                            .all(|(row, column)| format_at(row, column) == first)
+                        {
+                            Value::Text(settings.number_format.map_or_else(
+                                || first.to_owned(),
+                                |notation| notation.localize(first),
+                            ))
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    ("text" | "numberformat" | "numberformatlocal", _) => {
+                        return Err(HostError::new(
+                            450,
+                            "Range display properties take no arguments",
+                        ));
                     }
                     ("row", []) => Value::Long(area.first_row as i32 + 1),
                     ("column", []) => Value::Long(area.first_column as i32 + 1),
@@ -577,7 +626,7 @@ impl OpenWorkbooks {
             (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas"), _) => "item",
             _ => return Ok(None),
         };
-        self.member(handle, member, args, None)
+        self.member(handle, member, args, ReadSettings::default())
     }
 
     pub(super) fn enumerate(
@@ -885,6 +934,7 @@ mod tests {
 Sub Seed()
     Worksheets(1).Name = "Input Data"
     Range("A1:B1").Value2 = Array(10, 25)
+    Range("B1").NumberFormat = "0.00"
     ThisWorkbook.Names.Add Name:="Amount", RefersTo:="='Input Data'!$A$1"
     Worksheets(1).Names.Add Name:="Amount", RefersTo:="='Input Data'!$B$1", Visible:=False
     ThisWorkbook.Names.Add Name:="Pair", RefersTo:="='Input Data'!$A$1,'Input Data'!$B$1"
@@ -925,6 +975,11 @@ Sub ReadNames()
     Debug.Print item.RefersTo, scoped.RefersToR1C1, scoped Is book.Names("'Input Data'!Amount")
     Set ref = scoped.RefersToRange
     Debug.Print item.RefersToRange.Value2, ref.Value2, ref.Parent.Name
+    Application.DecimalSeparator = ","
+    Application.UseSystemSeparators = False
+    Debug.Print ref.Text, ref.NumberFormat, ref.NumberFormatLocal
+    Debug.Print IsNull(book.Worksheets(1).Range("A1:B1").Text), IsNull(book.Worksheets(1).Range("A1:B1").NumberFormat)
+    Application.UseSystemSeparators = True
     Debug.Print book.Worksheets(1).Range("Amount").Value2
     Set ref = book.Worksheets(1).Range("Pair")
     Set pieces = ref.Areas
@@ -957,6 +1012,8 @@ End Sub
                 "4\t1\tTrue\tFalse",
                 "='Input Data'!$A$1\t='Input Data'!R1C2\tTrue",
                 "10\t25\tInput Data",
+                "25,00\t0.00\t0,00",
+                "True\tTrue",
                 "25",
                 "2\t2\tTrue\t25",
                 "$A$1\t10",
