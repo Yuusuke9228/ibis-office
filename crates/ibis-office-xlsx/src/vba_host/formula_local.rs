@@ -20,6 +20,7 @@ pub(super) struct Separators {
     list: char,
     column: char,
     row: char,
+    axis_letters: [char; 2],
 }
 
 impl Separators {
@@ -28,6 +29,7 @@ impl Separators {
         list: ',',
         column: ',',
         row: ';',
+        axis_letters: ['R', 'C'],
     };
 
     pub(super) fn for_host(host: &impl Host) -> Self {
@@ -36,7 +38,12 @@ impl Separators {
             list: separator(host, 5, ','),
             column: separator(host, 14, ','),
             row: separator(host, 15, ';'),
+            axis_letters: [separator(host, 6, 'R'), separator(host, 7, 'C')],
         }
+    }
+
+    pub(super) fn axis_letters(self) -> [char; 2] {
+        self.axis_letters
     }
 
     pub(super) fn localize(self, formula: String) -> String {
@@ -47,10 +54,29 @@ impl Separators {
         translate(formula, self, Self::INVARIANT)
     }
 
-    pub(super) fn canonicalize(separators: Option<Self>, value: Value) -> Value {
+    pub(super) fn localize_references(self, mut formula: String, r1c1: bool) -> String {
+        if r1c1 && self.axis_letters != Self::INVARIANT.axis_letters
+            && let Some(relabeled) = ibis_calc::formula::relabel_r1c1_formula(&formula, Self::INVARIANT.axis_letters, self.axis_letters)
+        {
+            formula = relabeled;
+        }
+        self.localize(formula)
+    }
+
+    pub(super) fn invariant_references(self, formula: String, r1c1: bool) -> String {
+        let formula = self.invariant(formula);
+        if r1c1 && self.axis_letters != Self::INVARIANT.axis_letters
+            && let Some(relabeled) = ibis_calc::formula::relabel_r1c1_formula(&formula, self.axis_letters, Self::INVARIANT.axis_letters)
+        {
+            return relabeled;
+        }
+        formula
+    }
+
+    pub(super) fn canonicalize(separators: Option<Self>, value: Value, r1c1: bool) -> Value {
         match (separators, value) {
             (Some(separators), Value::Text(formula)) if formula.starts_with('=') => {
-                Value::Text(separators.invariant(formula))
+                Value::Text(separators.invariant_references(formula, r1c1))
             }
             (_, value) => value,
         }
@@ -141,6 +167,7 @@ mod tests {
             list: ';',
             column: '\\',
             row: ';',
+            axis_letters: ['R', 'C'],
         };
         let canonical =
             r#"=SUM('S''heet;1.2'!R[1]C,0.5,.5,Name.2,Table1[Na',me.2],{1.2,3;4,5},"a,""b")"#;
@@ -167,14 +194,16 @@ Sub Probe()
     Dim formulas As Variant
     Range("A1").Formula2Local = "=SUM(1,25;2,75;SUM({3,5\4,5;5,5\6,5}))"
     Range("A2").Value2 = 8
-    Range("B2").FormulaR1C1Local = "=RC[-1]+0,5"
+    Range("B2").FormulaR1C1Local = "=LC[-1]+0,5"
     Range("A3:B3").FormulaLocal = Array("=10,25+0,75", "'=label,1")
     formulas = Range("A3:B3").FormulaLocal
     Debug.Print Range("A1").Formula2, Range("A1").Formula2Local, Range("A1").Value2
     Debug.Print Range("B2").Formula, Range("B2").FormulaR1C1Local, Range("B2").Value2
     Debug.Print formulas(1, 1), formulas(1, 2), Range("A3").Value2
-    Range("D1").Formula2R1C1Local = "=SEQUENCE(1;2;RC[-3];0,5)"
+    Range("D1").Formula2R1C1Local = "=SEQUENCE(1;2;LC[-3];0,5)"
     Debug.Print Range("D1").Formula2R1C1, Range("D1").Formula2R1C1Local, Range("E1").Value2
+    Debug.Print Application.International(xlUpperCaseRowLetter), Application.International(xlLowerCaseColumnLetter)
+    Debug.Print Range("D1").Address(ReferenceStyle:=xlR1C1), Range("D1").AddressLocal(ReferenceStyle:=xlR1C1), Range("D1").AddressLocal
     On Error Resume Next
     Range("A4:B4").Formula2Local = Array("=1", "=1+")
     Debug.Print Err.Number, IsEmpty(Range("A4").Value2)
@@ -201,9 +230,11 @@ End Sub
             result.immediate_output,
             [
                 "=SUM(1.25,2.75,SUM({3.5,4.5;5.5,6.5}))\t=SUM(1,25;2,75;SUM({3,5\\4,5;5,5\\6,5}))\t24",
-                "=A2+0.5\t=RC[-1]+0,5\t8.5",
+                "=A2+0.5\t=LC[-1]+0,5\t8.5",
                 "=10,25+0,75\t=label,1\t11",
-                "=SEQUENCE(1,2,RC[-3],0.5)\t=SEQUENCE(1;2;RC[-3];0,5)\t24.5",
+                "=SEQUENCE(1,2,RC[-3],0.5)\t=SEQUENCE(1;2;LC[-3];0,5)\t24.5",
+                "L\tc",
+                "R1C4\tL1C4\t$D$1",
                 "1004\tTrue",
             ]
         );

@@ -658,20 +658,83 @@ fn r1c1_axis_part(text: &str) -> Option<(i64, bool, &str)> {
     Some((text[..digits].parse().ok()?, true, &text[digits..]))
 }
 
-fn r1c1_endpoint_shape(text: &str) -> bool {
+fn r1c1_endpoint_parts(text: &str, [row, column]: [char; 2]) -> Option<(bool, Option<usize>)> {
     let upper = text.to_ascii_uppercase();
-    let rest = if let Some(row) = upper.strip_prefix('R') {
-        let Some((_, _, rest)) = r1c1_axis_part(row) else { return false };
+    let (has_row, rest) = if let Some(row) = upper.strip_prefix(row) {
+        let (_, _, rest) = r1c1_axis_part(row)?;
         if rest.is_empty() {
-            return true;
+            return Some((true, None));
         }
-        rest
+        (true, rest)
     } else {
-        &upper
+        (false, upper.as_str())
     };
-    rest.strip_prefix('C')
+    rest.strip_prefix(column)
         .and_then(r1c1_axis_part)
-        .is_some_and(|(_, _, rest)| rest.is_empty())
+        .filter(|(_, _, tail)| tail.is_empty())
+        .map(|_| (has_row, Some(upper.len() - rest.len())))
+}
+
+fn r1c1_endpoint_at(
+    formula: &str,
+    tokens: &[lexer::Spanned],
+    index: usize,
+    letters: [char; 2],
+) -> Option<(usize, usize)> {
+    let first = tokens.get(index)?;
+    if !matches!(&first.token, Token::Word(word) if word.starts_with(|unit: char| letters.contains(&unit.to_ascii_uppercase()))) {
+        return None;
+    }
+    let mut next = index + 1;
+    let mut end = first.end;
+    while let Some(token) = tokens.get(next)
+        && token.start == end
+        && matches!(token.token, Token::Word(_) | Token::Brackets(_))
+    {
+        end = token.end;
+        next += 1;
+    }
+    (r1c1_endpoint_parts(&formula[first.start..end], letters).is_some()
+        && !matches!(tokens.get(next).map(|token| &token.token), Some(Token::LParen)))
+        .then_some((end, next))
+}
+
+/// Exchange R1C1 row and column letters without editing strings or names.
+/// Both alphabets use one ASCII letter for each axis.
+pub fn relabel_r1c1_formula(formula: &str, from: [char; 2], to: [char; 2]) -> Option<String> {
+    if !from.into_iter().chain(to).all(|letter| letter.is_ascii_alphabetic()) {
+        return None;
+    }
+    let from = from.map(|letter| letter.to_ascii_uppercase());
+    let tokens = tokenize(formula).ok()?;
+    let mut output = String::with_capacity(formula.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < tokens.len() {
+        let Some((end, next)) = r1c1_endpoint_at(formula, &tokens, index, from) else {
+            index += 1;
+            continue;
+        };
+        let start = tokens[index].start;
+        let reference = &formula[start..end];
+        let (row, column) = r1c1_endpoint_parts(reference, from)?;
+        output.push_str(&formula[copied..start]);
+        let mut remaining = 0;
+        if row {
+            output.push(to[0]);
+            remaining = 1;
+        }
+        if let Some(column) = column {
+            output.push_str(&reference[remaining..column]);
+            output.push(to[1]);
+            remaining = column + 1;
+        }
+        output.push_str(&reference[remaining..]);
+        copied = end;
+        index = next;
+    }
+    output.push_str(&formula[copied..]);
+    Some(output)
 }
 
 /// Convert a formula from R1C1 to A1 without changing quoted text, function
@@ -679,23 +742,8 @@ fn r1c1_endpoint_shape(text: &str) -> bool {
 pub fn formula_from_r1c1(formula: &str, anchor: (u32, u32)) -> Option<String> {
     let tokens = tokenize(formula).ok()?;
     let endpoint = |index: usize| {
-        let first = tokens.get(index)?;
-        if !matches!(&first.token, Token::Word(word) if word.starts_with(['R', 'r', 'C', 'c'])) {
-            return None;
-        }
-        let mut next = index + 1;
-        let mut end = first.end;
-        while let Some(token) = tokens.get(next)
-            && token.start == end
-            && matches!(token.token, Token::Word(_) | Token::Brackets(_))
-        {
-            end = token.end;
-            next += 1;
-        }
-        let reference = &formula[first.start..end];
-        (r1c1_endpoint_shape(reference)
-            && !matches!(tokens.get(next).map(|token| &token.token), Some(Token::LParen)))
-            .then_some((reference, end, next))
+        let (end, next) = r1c1_endpoint_at(formula, &tokens, index, ['R', 'C'])?;
+        Some((&formula[tokens[index].start..end], end, next))
     };
 
     let mut output = String::with_capacity(formula.len());
@@ -740,7 +788,16 @@ pub fn formula_from_r1c1(formula: &str, anchor: (u32, u32)) -> Option<String> {
 
 #[cfg(test)]
 mod r1c1_conversion_tests {
-    use super::formula_from_r1c1;
+    use super::{formula_from_r1c1, relabel_r1c1_formula};
+
+    #[test]
+    fn translates_only_actual_references_between_r1c1_alphabets() {
+        let invariant = r#"SUM('R1C1'!R[-1]C2:RC[1],R1:R2,C[-2]:C[2],Table1[R1C1],RC(100))&"RC[-1]""#;
+        let german = r#"SUM('R1C1'!Z[-1]S2:ZS[1],Z1:Z2,S[-2]:S[2],Table1[R1C1],RC(100))&"RC[-1]""#;
+        assert_eq!(relabel_r1c1_formula(invariant, ['R', 'C'], ['Z', 'S']).as_deref(), Some(german));
+        assert_eq!(relabel_r1c1_formula(german, ['z', 's'], ['R', 'C']).as_deref(), Some(invariant));
+        assert!(relabel_r1c1_formula("R1C1", ['日', 'C'], ['R', 'C']).is_none());
+    }
 
     #[test]
     fn converts_r1c1_formula_references_without_touching_other_tokens() {

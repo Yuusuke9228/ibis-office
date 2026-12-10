@@ -971,6 +971,16 @@ impl Regional {
             3 => text(number.decimal),
             4 => Value::Text(number.group.map_or_else(String::new, |group| group.to_string())),
             5 | 14 => text(if number.decimal == ',' { if index == 14 { '\\' } else { ';' } } else { ',' }),
+            6..=9 => {
+                let letters = match self.language {
+                    Language::German => ['Z', 'S'],
+                    Language::French => ['L', 'C'],
+                    Language::Spanish => ['F', 'C'],
+                    _ => ['R', 'C'],
+                };
+                let letter = letters[((index - 6) % 2) as usize];
+                text(if index < 8 { letter } else { letter.to_ascii_lowercase() })
+            }
             15 => text(';'),
             17 => text(self.date_separator()),
             18 => text(self.time_separator()),

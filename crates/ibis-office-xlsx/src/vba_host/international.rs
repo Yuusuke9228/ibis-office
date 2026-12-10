@@ -203,10 +203,6 @@ impl WorksheetHost<'_> {
         let text = |value: &str| Value::Text(value.into());
         Ok(match index {
             1 => Value::Long(if japanese { 81 } else { 1 }),
-            6 => text("R"),
-            7 => text("C"),
-            8 => text("r"),
-            9 => text("c"),
             10 => text("["),
             11 => text("]"),
             12 => text("{"),

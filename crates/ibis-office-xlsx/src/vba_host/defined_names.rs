@@ -153,7 +153,8 @@ fn parse_definition(formula: &str) -> Result<Expr, ibis_calc::formula::parser::P
 }
 
 pub(super) fn name_formula(entry: &DefinedName, property: &str, separators: Option<Separators>) -> Result<Value, HostError> {
-    let formula = if matches!(property, "referstor1c1" | "referstor1c1local") {
+    let r1c1 = matches!(property, "referstor1c1" | "referstor1c1local");
+    let formula = if r1c1 {
         parse_definition(&entry.formula)
             .map_err(|_| HostError::new(1004, "Invalid defined name formula"))?;
         let reference = formula_to_r1c1(&entry.formula, None).ok_or_else(|| {
@@ -164,7 +165,7 @@ pub(super) fn name_formula(entry: &DefinedName, property: &str, separators: Opti
         format!("={}", entry.formula)
     };
     Ok(Value::Text(match separators {
-        Some(separators) => separators.localize(formula),
+        Some(separators) => separators.localize_references(formula, r1c1),
         None => formula,
     }))
 }
@@ -388,7 +389,7 @@ impl WorksheetHost<'_> {
         let formula = match position {
             7 => Separators::for_host(self).invariant(formula.clone()),
             9 => absolute_r1c1_formula(formula)?,
-            10 => absolute_r1c1_formula(&Separators::for_host(self).invariant(formula.clone()))?,
+            10 => absolute_r1c1_formula(&Separators::for_host(self).invariant_references(formula.clone(), true))?,
             _ => formula.clone(),
         };
         let visible = address_flag(argument(2), true)?;
@@ -550,7 +551,7 @@ impl WorksheetHost<'_> {
             ));
         };
         let formula = if matches!(property, "referstolocal" | "referstor1c1local") {
-            Separators::for_host(self).invariant(formula)
+            Separators::for_host(self).invariant_references(formula, property == "referstor1c1local")
         } else {
             formula
         };
@@ -657,16 +658,16 @@ Option Explicit
 Sub DefineNames()
     Dim rates As Name, costs As Name
     Set rates = Names.Add(NameLocal:="Rates", RefersToLocal:="=SUM(1,5;2,5)", Visible:=False)
-    Set costs = Names.Add(Name:="Costs", RefersToR1C1Local:="=SUM(Sheet1!R1C1;1,5)")
+    Set costs = Names.Add(Name:="Costs", RefersToR1C1Local:="=SUM(Sheet1!L1C1;1,5)")
     Debug.Print rates.RefersTo, rates.RefersToLocal, rates.Visible
     Debug.Print costs.RefersTo, costs.RefersToR1C1Local
     rates.RefersToLocal = "=MAX(5,25;3,5)"
-    costs.RefersToR1C1Local = "=SUM(Sheet1!R1C1;2,5)"
+    costs.RefersToR1C1Local = "=SUM(Sheet1!L1C1;2,5)"
     Range("A1").Value2 = 10
     Range("B1").Formula = "=Rates+Costs"
     Debug.Print Range("B1").Value2
     On Error Resume Next
-    costs.RefersToR1C1Local = "=SUM(R[1]C;3,5)"
+    costs.RefersToR1C1Local = "=SUM(L[1]C;3,5)"
     Debug.Print Err.Number, costs.RefersToR1C1Local
     Err.Clear
     Names.Add Name:="OtherName", RefersTo:="=10", RefersToLocal:="=20"
@@ -696,9 +697,9 @@ End Sub
             result.immediate_output,
             [
                 "=SUM(1.5,2.5)\t=SUM(1,5;2,5)\tFalse",
-                "=SUM(Sheet1!$A$1,1.5)\t=SUM(Sheet1!R1C1;1,5)",
+                "=SUM(Sheet1!$A$1,1.5)\t=SUM(Sheet1!L1C1;1,5)",
                 "17.75",
-                "1004\t=SUM(Sheet1!R1C1;2,5)",
+                "1004\t=SUM(Sheet1!L1C1;2,5)",
                 "1004\t2",
             ]
         );

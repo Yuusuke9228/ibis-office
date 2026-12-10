@@ -489,6 +489,7 @@ impl OpenWorkbooks {
                     ("address" | "addresslocal", _) => Value::Text(format_range_address(
                         &areas,
                         args,
+                        settings.formula,
                         || Ok((state.name.as_str(), model.sheets[index].name.as_str())),
                         |handle| self.relative_address_origin(handle),
                     )?),

@@ -6843,7 +6843,7 @@ fn read_cell_value(
             };
             let formula = format!("={formula}");
             let formula = match separators {
-                Some(separators) => separators.localize(formula),
+                Some(separators) => separators.localize_references(formula, r1c1),
                 None => formula,
             };
             return Ok(Value::Text(formula));
@@ -7549,6 +7549,7 @@ fn range_count(range: CellRange) -> u64 {
 fn format_range_address<'a>(
     areas: &[CellRange],
     arguments: &[Value],
+    separators: Option<formula_local::Separators>,
     workbook_sheet: impl FnOnce() -> Result<(&'a str, &'a str), HostError>,
     relative_to: impl FnOnce(ObjectHandle) -> Result<CellRange, HostError>,
 ) -> Result<String, HostError> {
@@ -7585,7 +7586,8 @@ fn format_range_address<'a>(
     } else {
         (0, 0)
     };
-    let address = RangeAddress { row_absolute, column_absolute, r1c1, origin };
+    let axis_letters = separators.map_or(['R', 'C'], formula_local::Separators::axis_letters);
+    let address = RangeAddress { row_absolute, column_absolute, r1c1, origin, axis_letters };
     for (index, area) in areas.iter().enumerate() {
         if index > 0 {
             result.push(',');
@@ -7600,6 +7602,7 @@ struct RangeAddress {
     column_absolute: bool,
     r1c1: bool,
     origin: (u32, u32),
+    axis_letters: [char; 2],
 }
 
 impl RangeAddress {
@@ -7610,7 +7613,7 @@ impl RangeAddress {
             self.column_absolute
         };
         if self.r1c1 {
-            let axis = if row { 'R' } else { 'C' };
+            let axis = self.axis_letters[usize::from(!row)];
             if absolute {
                 return format!("{axis}{}", coordinate + 1);
             }
@@ -9685,7 +9688,7 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.opened_workbooks.class(object).is_some() {
             let settings = open_workbooks::ReadSettings {
                 formula: (formula_local::canonical_member(name).is_some()
-                    || matches!(name, "referstolocal" | "referstor1c1local"))
+                    || matches!(name, "referstolocal" | "referstor1c1local" | "addresslocal"))
                     .then(|| formula_local::Separators::for_host(self)),
                 numeric: if name == "text" { self.ranges.number_separators.display(self) } else { None },
                 number_format: (name == "numberformatlocal").then(|| number_format_local::Notation::regional(self)),
@@ -10351,11 +10354,10 @@ impl Host for WorksheetHost<'_> {
                 return Ok(Some(Value::Empty));
             }
             (false, "application", []) => return Ok(Some(Value::Object(APPLICATION_OBJECT))),
-            // The supported editor languages (English and Japanese) use the
-            // same A1/R1C1 tokens and range separators as the macro language.
             (false, "address" | "addresslocal", [..]) if arguments.len() <= 5 => {
                 let address = format_range_address(
                     &areas, arguments,
+                    (name == "addresslocal").then(|| formula_local::Separators::for_host(self)),
                     || {
                         let presentation = self.staged.presentation();
                         let sheet = presentation.slide(worksheet)
@@ -11576,7 +11578,7 @@ impl Host for WorksheetHost<'_> {
                         parse_range_value_text(text, date1904, 7, numbers)
                     });
                 }
-                let value = formula_local::Separators::canonicalize(separators, value);
+                let value = formula_local::Separators::canonicalize(separators, value, r1c1_formula_property(name));
                 let input = cell_input(value, name, date1904, (row, column))?;
                 Ok((input, None))
             });
@@ -11589,7 +11591,7 @@ impl Host for WorksheetHost<'_> {
                 range_value_text_for_format(text, format, || parsed.clone())
             });
         }
-        let value = formula_local::Separators::canonicalize(separators, value);
+        let value = formula_local::Separators::canonicalize(separators, value, r1c1_formula_property(name));
         if r1c1_formula_property(name) {
             return self.write_range(range.worksheet, &range.areas, |_, row, column, _| {
                 let input = cell_input(value.clone(), name, date1904, (row, column))?;

@@ -895,6 +895,7 @@ impl WorksheetHost<'_> {
                     column_absolute: true,
                     r1c1: false,
                     origin: (0, 0),
+                    axis_letters: ['R', 'C'],
                 };
                 let areas = match self.defined_range_on(worksheet, "_xlnm.Print_Area")? {
                     Some((origin, areas)) if origin == worksheet => areas,
