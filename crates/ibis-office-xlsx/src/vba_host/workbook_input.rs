@@ -52,6 +52,29 @@ pub(super) fn append_output(workbook: Option<&str>, input: &str) -> Result<File,
     output(workbook, input, LocalFileMode::Append)
 }
 
+pub(super) fn text_output(
+    workbook: Option<&str>, path: &str, append: bool, create: bool, overwrite: bool,
+) -> Result<File, HostError> {
+    if !append && create && !overwrite {
+        return create_output(workbook, path, false);
+    }
+    let mode = if append {
+        if create { LocalFileMode::Append } else { LocalFileMode::AppendExisting }
+    } else {
+        LocalFileMode::WriteExisting
+    };
+    let file = match output(workbook, path, mode) {
+        Ok(file) => file,
+        Err(error) if error.number == 53 && create => create_output(workbook, path, false)?,
+        Err(error) => return Err(error),
+    };
+    if !append {
+        file.set_len(0).map_err(file_error)?;
+    }
+    Ok(file)
+}
+
+
 pub(super) fn copy_file(
     workbook: Option<&str>,
     source: &str,
@@ -118,7 +141,7 @@ fn output(workbook: Option<&str>, input: &str, mode: LocalFileMode) -> Result<Fi
             file_error(error)
         }
     })?;
-    if matches!(mode, LocalFileMode::Append) {
+    if matches!(mode, LocalFileMode::Append | LocalFileMode::AppendExisting | LocalFileMode::WriteExisting) {
         let info = file.metadata().map_err(file_error)?;
         if !info.is_file()
             || is_reparse_point(&info)
@@ -392,6 +415,8 @@ enum LocalFileMode {
     Create,
     CreateReadWrite,
     Append,
+    AppendExisting,
+    WriteExisting,
 }
 
 #[cfg(unix)]
@@ -410,6 +435,8 @@ fn open_local(root: &Path, filename: &OsStr, mode: LocalFileMode) -> io::Result<
         LocalFileMode::Create => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         LocalFileMode::CreateReadWrite => libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
         LocalFileMode::Append => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+        LocalFileMode::AppendExisting => libc::O_WRONLY | libc::O_APPEND,
+        LocalFileMode::WriteExisting => libc::O_WRONLY,
     };
     // SAFETY: the directory and NUL-terminated name remain live for the call.
     // When creating a file, openat receives the private file mode.
@@ -434,9 +461,10 @@ fn open_local(root: &Path, filename: &OsStr, mode: LocalFileMode) -> io::Result<
 
     // FILE_FLAG_OPEN_REPARSE_POINT prevents following a link at the file name.
     let create = matches!(mode, LocalFileMode::Create | LocalFileMode::CreateReadWrite);
-    let append = matches!(mode, LocalFileMode::Append);
+    let append = matches!(mode, LocalFileMode::Append | LocalFileMode::AppendExisting);
+    let write = create || matches!(mode, LocalFileMode::WriteExisting);
     let mut options = OpenOptions::new();
-    if append {
+    if append || write {
         options.share_mode(1);
     }
     options
@@ -444,9 +472,9 @@ fn open_local(root: &Path, filename: &OsStr, mode: LocalFileMode) -> io::Result<
             mode,
             LocalFileMode::Read | LocalFileMode::CreateReadWrite
         ))
-        .write(create)
+        .write(write)
         .append(append)
-        .create(append)
+        .create(matches!(mode, LocalFileMode::Append))
         .create_new(create)
         .custom_flags(0x0020_0000)
         .open(root.join(filename))

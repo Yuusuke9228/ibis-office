@@ -216,6 +216,7 @@ fn members(kind: Kind) -> &'static [Member] {
             property("GetFileName", "(PathSpec As String) As String"),
             property("GetParentFolderName", "(PathSpec As String) As String"),
             method("OpenTextFile", TextStream, "(FileName, [IOMode], [Create], [Format]) As TextStream"),
+            method("CreateTextFile", TextStream, "(FileName, [Overwrite], [Unicode]) As TextStream"),
         ] },
         TextStream => const { &[
             property("AtEndOfLine", "Boolean"), property("AtEndOfStream", "Boolean"),
@@ -223,6 +224,8 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Read", "(Characters As Long) As String"), property("ReadLine", "() As String"),
             property("ReadAll", "() As String"), property("Skip", "(Characters As Long)"),
             property("SkipLine", "()"), property("Close", "()"),
+            property("Write", "(String As String)"), property("WriteLine", "([String As String])"),
+            property("WriteBlankLines", "(Lines As Long)"),
         ] },
         Err => {
             const {

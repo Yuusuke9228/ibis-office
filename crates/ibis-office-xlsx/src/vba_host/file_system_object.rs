@@ -37,8 +37,10 @@ impl Objects {
     pub(super) fn open_text_file(
         &mut self,
         workbook: Option<&str>,
+        name: &str,
         arguments: &[Value],
         code_page: u16,
+        allow_writes: bool,
     ) -> Result<Option<Value>, HostError> {
         let (path, rest) = arguments
             .split_first()
@@ -56,20 +58,53 @@ impl Objects {
                 .into_long()
                 .map_err(|(number, message)| HostError::new(number, message)),
         };
-        let mode = number(0, 1)?;
-        if mode != 1 {
-            return Err(HostError::new(
-                54,
-                "OpenTextFile requires ForReading in this host",
-            ));
-        }
-        let create = number(1, 0)? != 0;
-        let format = number(2, 0)?;
-        if !matches!(format, -2..=0) {
-            return Err(HostError::new(5, "Invalid OpenTextFile format"));
+        let (mode, create, overwrite, format) = if name == "createtextfile" {
+            if rest.len() > 2 {
+                return Err(HostError::new(450, "CreateTextFile takes three arguments"));
+            }
+            (
+                2,
+                true,
+                number(0, -1)? != 0,
+                if number(1, 0)? == 0 { 0 } else { -1 },
+            )
+        } else {
+            (number(0, 1)?, number(1, 0)? != 0, true, number(2, 0)?)
+        };
+        if !matches!(mode, 1 | 2 | 8) || !matches!(format, -2..=0) {
+            return Err(HostError::new(5, "Invalid TextStream mode or format"));
         }
         if self.streams.len() == MAX_OBJECTS as usize {
             return Err(HostError::new(28, "VBA text stream object limit exceeded"));
+        }
+        if !allow_writes && (mode != 1 || create) {
+            return Err(HostError::new(
+                70,
+                "Workbook copy debugging cannot write files",
+            ));
+        }
+        if mode != 1 {
+            let mut file =
+                super::workbook_input::text_output(workbook, path, mode == 8, create, overwrite)?;
+            let unicode = format == -1;
+            if unicode && file.metadata().map_err(stream_io_error)?.len() == 0 {
+                std::io::Write::write_all(&mut file, &[0xff, 0xfe]).map_err(stream_io_error)?;
+            }
+            let handle = ObjectHandle(STREAM_BASE + self.streams.len() as u64);
+            self.streams.push(Some(TextStream {
+                text: Vec::new(),
+                offset: 0,
+                line: 1,
+                column: 1,
+                writer: Some(StreamWriter {
+                    file,
+                    unicode,
+                    code_page,
+                    written_bytes: 0,
+                    last_cr: false,
+                }),
+            }));
+            return Ok(Some(Value::Object(handle)));
         }
         let bytes =
             match super::workbook_input::read_sibling(workbook, path, MAX_STREAM_BYTES as u64) {
@@ -114,6 +149,7 @@ impl Objects {
             offset: 0,
             line: 1,
             column: 1,
+            writer: None,
         }));
         self.open_units = open_units;
         Ok(Some(Value::Object(handle)))
@@ -129,6 +165,9 @@ impl Objects {
             .as_mut()
             .ok_or_else(|| HostError::new(62, "The TextStream is closed"))?;
         if name == "close" && arguments.is_empty() {
+            if let Some(writer) = &mut stream.writer {
+                std::io::Write::flush(&mut writer.file).map_err(stream_io_error)?;
+            }
             self.open_units -= stream.text.len();
             self.streams[index] = None;
             return Ok(Some(Value::Empty));
@@ -142,6 +181,64 @@ struct TextStream {
     offset: usize,
     line: i32,
     column: i32,
+    writer: Option<StreamWriter>,
+}
+
+struct StreamWriter {
+    file: std::fs::File,
+    unicode: bool,
+    code_page: u16,
+    written_bytes: usize,
+    last_cr: bool,
+}
+
+fn stream_io_error(error: std::io::Error) -> HostError {
+    HostError::new(75, format!("TextStream file write failed: {error}"))
+}
+
+impl StreamWriter {
+    #[cfg(not(target_family = "wasm"))]
+    fn write(&mut self, units: &[u16]) -> Result<(), HostError> {
+        let bytes = if self.unicode {
+            units
+                .iter()
+                .flat_map(|&unit| u16::to_le_bytes(unit))
+                .collect::<Vec<_>>()
+        } else {
+            let encoding = codepage::to_encoding_no_replacement(self.code_page)
+                .ok_or_else(|| HostError::new(5, "The text file code page is unavailable"))?;
+            let text = String::from_utf16_lossy(units);
+            let (bytes, _, replaced) = encoding.encode(&text);
+            if replaced {
+                let mut result = Vec::with_capacity(text.len());
+                for character in text.chars() {
+                    let mut utf8 = [0; 4];
+                    let (encoded, _, replaced) = encoding.encode(character.encode_utf8(&mut utf8));
+                    if replaced {
+                        result.push(b'?');
+                    } else {
+                        result.extend_from_slice(&encoded);
+                    }
+                }
+                result
+            } else {
+                bytes.into_owned()
+            }
+        };
+        let count = self
+            .written_bytes
+            .checked_add(bytes.len())
+            .filter(|&len| len <= MAX_STREAM_BYTES)
+            .ok_or_else(|| HostError::new(28, "VBA TextStream write exceeds the byte limit"))?;
+        std::io::Write::write_all(&mut self.file, &bytes).map_err(stream_io_error)?;
+        self.written_bytes = count;
+        Ok(())
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn write(&mut self, _: &[u16]) -> Result<(), HostError> {
+        Err(HostError::new(70, "The file system is unavailable"))
+    }
 }
 
 impl TextStream {
@@ -167,6 +264,68 @@ impl TextStream {
     }
 
     fn member(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if let Some(writer) = &mut self.writer {
+            if matches!(
+                name,
+                "read"
+                    | "readline"
+                    | "readall"
+                    | "skip"
+                    | "skipline"
+                    | "atendofline"
+                    | "atendofstream"
+            ) {
+                return Err(HostError::new(54, "The TextStream is open for writing"));
+            }
+            if matches!(name, "write" | "writeline" | "writeblanklines") {
+                let mut units = match (name, arguments) {
+                    ("writeblanklines", [count]) => {
+                        let count = count
+                            .clone()
+                            .into_long()
+                            .map_err(|(number, message)| HostError::new(number, message))?;
+                        let count = usize::try_from(count)
+                            .ok()
+                            .filter(|&count| count <= MAX_STREAM_BYTES / 4)
+                            .ok_or_else(|| HostError::new(5, "Invalid line count"))?;
+                        [13_u16, 10].repeat(count)
+                    }
+                    ("writeline", [] | [Value::Missing | Value::Empty]) => Vec::new(),
+                    ("write" | "writeline", [Value::Text(text)]) => text.encode_utf16().collect(),
+                    ("write" | "writeline", [Value::Utf16(text)]) => text.clone(),
+                    ("write", [Value::Empty]) => Vec::new(),
+                    (_, [] | [Value::Missing]) => {
+                        return Err(HostError::new(449, "Missing TextStream write argument"));
+                    }
+                    (_, [Value::Null]) => return Err(HostError::new(94, "Invalid use of Null")),
+                    (_, [_]) => {
+                        return Err(HostError::new(13, "Invalid TextStream write argument"));
+                    }
+                    _ => {
+                        return Err(HostError::new(
+                            450,
+                            "TextStream write methods take one argument",
+                        ));
+                    }
+                };
+                if name == "writeline" {
+                    units.extend([13, 10]);
+                }
+                writer.write(&units)?;
+                for unit in units {
+                    match unit {
+                        10 if writer.last_cr => {}
+                        10 | 13 => {
+                            self.line += 1;
+                            self.column = 1;
+                        }
+                        _ => self.column += 1,
+                    }
+                    writer.last_cr = unit == 13;
+                }
+                return Ok(Some(Value::Empty));
+            }
+        }
         let current = self.offset;
         if matches!(name, "atendofline" | "atendofstream" | "line" | "column") {
             if !arguments.is_empty() {
@@ -247,6 +406,7 @@ pub(super) fn parameters(name: &str) -> &'static [&'static str] {
     match name {
         "buildpath" => &["path", "name"],
         "opentextfile" => &["filename", "iomode", "create", "format"],
+        "createtextfile" => &["filename", "overwrite", "unicode"],
         "fileexists" => &["filespec"],
         "folderexists" => &["folderspec"],
         "getabsolutepathname"
@@ -377,6 +537,62 @@ fn path_exists(_: Option<&str>, _: &str, _: bool) -> bool {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_file_system_object_writes_overwrites_and_appends_workbook_local_text() {
+        let folder = tempfile::tempdir().unwrap();
+        let workbook = folder.path().join("Protected.xlsm");
+        std::fs::write(&workbook, b"original").unwrap();
+        std::fs::write(folder.path().join("older.txt"), b"old data").unwrap();
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(workbook.to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim fs As Object, stream As Object
+    Set fs = CreateObject("Scripting.FileSystemObject")
+    Set stream = fs.CreateTextFile(Unicode:=True, FileName:="unicode.txt")
+    stream.Write "先"
+    Debug.Print stream.Line, stream.Column
+    stream.WriteLine
+    stream.WriteBlankLines 1
+    stream.Close
+    Set stream = fs.OpenTextFile("unicode.txt", 8, False, -1)
+    stream.WriteLine "後"
+    stream.Close
+    Set stream = fs.OpenTextFile("older.txt", 2)
+    stream.Write "new"
+    stream.Close
+    On Error Resume Next
+    Set stream = fs.CreateTextFile("older.txt", False)
+    Debug.Print Err.Number
+    Err.Clear
+    Set stream = fs.CreateTextFile("Protected.xlsm")
+    Debug.Print Err.Number
+    Err.Clear
+    Set stream = fs.OpenTextFile("absent.txt", 8)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\t2", "58", "70", "53"]);
+        let expected: Vec<_> = [0xfeff]
+            .into_iter()
+            .chain("先\r\n\r\n後\r\n".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            std::fs::read(folder.path().join("unicode.txt")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            std::fs::read(folder.path().join("older.txt")).unwrap(),
+            b"new"
+        );
+        assert_eq!(std::fs::read(workbook).unwrap(), b"original");
+        assert!(!folder.path().join("absent.txt").exists());
+    }
 
     #[test]
     fn vba_file_system_object_reads_unicode_text_streams_and_tracks_crlf() {

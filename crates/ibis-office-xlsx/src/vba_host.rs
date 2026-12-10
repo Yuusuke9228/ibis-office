@@ -9010,8 +9010,13 @@ impl Host for WorksheetHost<'_> {
         if object_type == Some("FileSystemObject") {
             return file_system_object::parameters(name);
         }
-        if object_type == Some("TextStream") && matches!(name, "read" | "skip") {
-            return &["characters"];
+        if object_type == Some("TextStream") {
+            return match name {
+                "read" | "skip" => &["characters"],
+                "write" | "writeline" => &["string"],
+                "writeblanklines" => &["lines"],
+                _ => &[],
+            };
         }
         if matches!(object_type, Some("WorksheetFunction" | "Application"))
             && let Some(function) = worksheet_functions::function(name)
@@ -9375,11 +9380,13 @@ impl Host for WorksheetHost<'_> {
             return self.tab_member(object, name, arguments);
         }
         if self.ranges.file_system_objects.contains(object) {
-            if name == "opentextfile" {
+            if matches!(name, "opentextfile" | "createtextfile") {
                 #[cfg(not(target_family = "wasm"))]
                 {
                     let code_page = self.ansi_code_page();
-                    return self.ranges.file_system_objects.open_text_file(self.book_path.as_deref(), arguments, code_page);
+                    return self.ranges.file_system_objects.open_text_file(
+                        self.book_path.as_deref(), name, arguments, code_page, self.debugger.is_none(),
+                    );
                 }
                 #[cfg(target_family = "wasm")]
                 return Err(HostError::new(70, "The file system is unavailable"));
