@@ -91,6 +91,7 @@ pub(crate) enum ControlAction {
     Text(String),
     CancelEdit,
     SelectListRow(usize, ListSelectionGesture),
+    SearchList(char),
     SelectFocusedListRow(ListSelectionGesture),
     MoveListFocus {
         forward: bool,
@@ -643,7 +644,7 @@ impl LiveForm {
             && !control.editing.locked
             && self.model.control_enabled(*index)
             && control.list.as_ref().is_some_and(|list| {
-                list.selected.is_none() && list.text().as_ref() != initial.as_str()
+                !list.has_matching_text() && list.text().as_ref() != initial.as_str()
             })
         {
             return Err(*index);
@@ -1164,7 +1165,12 @@ impl ModalFormPrompt {
                 } else if input.single.read(cx).value().as_str() != text.as_ref() {
                     input
                         .single
-                        .update(cx, |state, cx| state.set_value(text.as_ref(), window, cx));
+                        .update(cx, |state, cx| {
+                            state.set_value(text.as_ref(), window, cx);
+                            if let Some(range) = control.list.as_ref().and_then(|list| list.completion_selection()) {
+                                state.set_selected_range(range, cx);
+                            }
+                        });
                 }
             }
             if let (ControlKind::Numeric(settings), Some(slider)) =
@@ -1372,7 +1378,7 @@ pub(crate) fn apply_control_action(
     }
     let control = &mut model.controls[index];
     if control.editing.locked && matches!(action,
-        ControlAction::Text(_) | ControlAction::SelectListRow(..) | ControlAction::SelectFocusedListRow(_))
+        ControlAction::Text(_) | ControlAction::SelectListRow(..) | ControlAction::SelectFocusedListRow(_) | ControlAction::SearchList(_))
     {
         return Ok(None);
     }
@@ -1400,8 +1406,8 @@ pub(crate) fn apply_control_action(
                     return Ok(None);
                 };
                 control.editing.limit_user_input(&mut value);
-                let changed = list.enter_text(value)?;
-                (if changed { vec![index] } else { Vec::new() }, None)
+                let (changed, confirmed) = list.enter_user_text(value)?;
+                (if changed { vec![index] } else { Vec::new() }, confirmed.then_some("Click"))
             }
             ControlAction::Text(_) => return Ok(None),
             ControlAction::CancelEdit => {
@@ -1425,6 +1431,11 @@ pub(crate) fn apply_control_action(
                     if changed { vec![index] } else { Vec::new() },
                     Some("Click"),
                 )
+            }
+            ControlAction::SearchList(character) => {
+                let Some(list) = &mut control.list else { return Ok(None) };
+                let (changed, confirmed) = list.search_key(character, std::time::Instant::now());
+                (if changed { vec![index] } else { Vec::new() }, confirmed.then_some("Click"))
             }
             ControlAction::MoveListFocus { forward, gesture } => {
                 let changed = control
@@ -2467,7 +2478,12 @@ impl SlideEditor {
                     } else if input.single.read(cx).value().as_str() != text.as_ref() {
                         input
                             .single
-                            .update(cx, |state, cx| state.set_value(text.as_ref(), window, cx));
+                            .update(cx, |state, cx| {
+                                state.set_value(text.as_ref(), window, cx);
+                                if let Some(range) = control.list.as_ref().and_then(|list| list.completion_selection()) {
+                                    state.set_selected_range(range, cx);
+                                }
+                            });
                     }
                 }
                 for (control, slider) in form.model.controls.iter().zip(&form.scrollbars) {
@@ -2539,13 +2555,13 @@ fn list_option_icon(selected: bool, multi: bool) -> &'static str {
     }
 }
 
-fn list_selection_key(key: &Keystroke) -> Option<ControlAction> {
+fn list_selection_key(key: &Keystroke, multi: bool, search: bool) -> Option<ControlAction> {
     if key.modifiers.alt {
         return None;
     }
     let gesture = list_selection_modifiers(key.modifiers);
     Some(match key.key.as_str() {
-        "space" | " " => ControlAction::SelectFocusedListRow(gesture),
+        "space" | " " if multi => ControlAction::SelectFocusedListRow(gesture),
         "up" | "down" => ControlAction::MoveListFocus {
             forward: key.key == "down",
             gesture: if matches!(gesture, ListSelectionGesture::Toggle) {
@@ -2554,6 +2570,14 @@ fn list_selection_key(key: &Keystroke) -> Option<ControlAction> {
                 gesture
             },
         },
+        _ if search && !key.modifiers.control && !key.modifiers.platform => {
+            let mut chars = key.key_char.as_deref()?.chars();
+            let character = chars.next()?;
+            if character.is_control() || chars.next().is_some() {
+                return None;
+            }
+            ControlAction::SearchList(character)
+        }
         _ => return None,
     })
 }
@@ -3376,27 +3400,28 @@ fn render_controls(
                     form.control_focus.get(index).and_then(Option::as_ref),
                     |element, focus| element.track_focus(focus),
                 )
-                .when(
-                    control
-                        .list
-                        .as_ref()
-                        .is_some_and(|list| list.is_multi_select()),
-                    |element| {
+                .when_some(
+                    control.list.as_ref()
+                        .filter(|_| !matches!(control.kind, ControlKind::ComboBox { editable: true }))
+                        .map(|list| (list.is_multi_select(), list.matches_typing())),
+                    |element, (multi, search)| {
                         element
                             .capture_key_down(cx.listener(
                                 move |editor, event: &KeyDownEvent, window, cx| {
-                                    let Some(action) = list_selection_key(&event.keystroke) else {
+                                    let Some(action) = list_selection_key(&event.keystroke, multi, search) else {
                                         return;
                                     };
-                                    if editor.inspected_vba_form_key(
-                                        index,
-                                        &event.keystroke,
-                                        false,
-                                        window,
-                                        cx,
-                                    ) == KeyAction::Continue
-                                    {
-                                        editor.inspected_vba_form_action(index, action, window, cx);
+                                    let returned = editor.inspected_vba_form_key(
+                                        index, &event.keystroke, false, window, cx,
+                                    );
+                                    match (returned, action) {
+                                        (KeyAction::Continue, action) => {
+                                            editor.inspected_vba_form_action(index, action, window, cx);
+                                        }
+                                        (KeyAction::Insert(character), ControlAction::SearchList(_)) => {
+                                            editor.inspected_vba_form_action(index, ControlAction::SearchList(character), window, cx);
+                                        }
+                                        _ => {}
                                     }
                                     window.prevent_default();
                                     cx.stop_propagation();
@@ -3404,7 +3429,7 @@ fn render_controls(
                             ))
                             .on_key_up(cx.listener(
                                 move |editor, event: &KeyUpEvent, window, cx| {
-                                    if list_selection_key(&event.keystroke).is_some() {
+                                    if list_selection_key(&event.keystroke, multi, search).is_some() {
                                         editor.inspected_vba_form_key(
                                             index,
                                             &event.keystroke,

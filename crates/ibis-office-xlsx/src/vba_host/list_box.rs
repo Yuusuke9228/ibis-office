@@ -36,6 +36,25 @@ pub(crate) enum ListSelectionGesture {
     Focus,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MatchEntry {
+    FirstLetter = 0,
+    #[default]
+    Complete = 1,
+    None = 2,
+}
+
+impl MatchEntry {
+    pub(crate) fn from_code(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::FirstLetter),
+            1 => Some(Self::Complete),
+            2 => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ListBox {
     pub items: Vec<Vec<String>>,
@@ -50,6 +69,9 @@ pub(crate) struct ListBox {
     drop_down_rows: Option<u32>,
     drop_down_width: DropDownWidth,
     option_style: bool,
+    match_entry: MatchEntry,
+    search: Option<(std::time::Instant, String, Option<usize>)>,
+    completion_start: Option<usize>,
     multi_selection: Option<MultiSelection>,
     bytes: usize,
 }
@@ -234,6 +256,67 @@ impl ListBox {
 
     pub(crate) fn show_option_buttons(&self) -> bool {
         self.option_style
+    }
+
+    pub(crate) fn with_match_entry(mut self, mode: MatchEntry) -> Self {
+        self.match_entry = mode;
+        self
+    }
+
+    pub(crate) fn matches_typing(&self) -> bool {
+        self.match_entry != MatchEntry::None
+    }
+
+    /// Focus the first matching TextColumn entry. A first-letter search starts
+    /// after the current entry so repeated keys cycle in the list's own order.
+    pub(crate) fn search_key(&mut self, typed: char, now: std::time::Instant) -> (bool, bool) {
+        if !self.matches_typing() || self.items.is_empty() {
+            return (false, false);
+        }
+        let mode = self.match_entry;
+        let (prefix, start, previous_match) = if mode == MatchEntry::FirstLetter {
+            (
+                typed.to_lowercase().collect::<String>(),
+                self.selected.map_or(0, |index| index + 1),
+                self.selected,
+            )
+        } else {
+            let (mut prefix, previous) = self
+                .search
+                .take()
+                .filter(|(last, text, _)| {
+                    now.saturating_duration_since(*last).as_millis() <= 1_000
+                        && text.chars().count() < 128
+                })
+                .map_or((String::new(), None), |(_, text, confirmed)| {
+                    (text, confirmed)
+                });
+            prefix.extend(typed.to_lowercase());
+            (prefix, 0, previous)
+        };
+        let matches = |index| {
+            self.project_text(&self.items, Some(index))
+                .to_lowercase()
+                .starts_with(&prefix)
+        };
+        let row = (start..self.items.len())
+            .chain(0..start)
+            .find(|&row| matches(row));
+        let Some(row) = row else {
+            if mode == MatchEntry::Complete {
+                self.search = Some((now, prefix, None));
+            }
+            return (false, false);
+        };
+        let confirmed = !self.is_multi_select()
+            && (mode == MatchEntry::FirstLetter
+                || row + 1 == self.items.len()
+                || !matches(row + 1));
+        if mode == MatchEntry::Complete {
+            self.search = Some((now, prefix, confirmed.then_some(row)));
+        }
+        let changed = self.choose_row(row, ListSelectionGesture::Focus);
+        (changed, confirmed && previous_match != Some(row))
     }
 
     pub(crate) fn with_multi_selection(mut self, mode: u8) -> Self {
@@ -521,15 +604,75 @@ impl ListBox {
         self.enter_text_matching(text, true)
     }
 
+    pub(crate) fn has_matching_text(&self) -> bool {
+        self.selected.is_some()
+            || self
+                .edit_text
+                .as_ref()
+                .is_some_and(|text| self.find_row(&self.items, text, true, true).is_some())
+    }
+
+    pub(crate) fn completion_selection(&self) -> Option<std::ops::Range<usize>> {
+        Some(self.completion_start?..self.text().len())
+    }
+
+    pub(crate) fn enter_user_text(&mut self, text: String) -> Result<(bool, bool), HostError> {
+        if self.edit_text.is_none() || text.len() > MAX_LIST_BYTES {
+            return self.set_free_text(text).map(|changed| (changed, false));
+        }
+        let shortened = self
+            .completion_start
+            .take()
+            .is_some_and(|start| text.len() <= start);
+        if !shortened && !text.is_empty() && self.matches_typing() {
+            let prefix = text.to_lowercase();
+            let count = text.chars().count();
+            let start = if self.match_entry == MatchEntry::FirstLetter && count == 1 {
+                self.selected.map_or(0, |index| index + 1)
+            } else {
+                0
+            };
+            let matches = |row| {
+                self.project_text(&self.items, Some(row))
+                    .to_lowercase()
+                    .starts_with(&prefix)
+            };
+            if let Some(row) = (start..self.items.len())
+                .chain(0..start)
+                .find(|&row| matches(row))
+            {
+                let complete = self.project_text(&self.items, Some(row));
+                let confirmed = complete.eq_ignore_ascii_case(&text)
+                    || self.match_entry == MatchEntry::FirstLetter && count == 1
+                    || row + 1 == self.items.len()
+                    || !matches(row + 1);
+                if confirmed {
+                    let suffix = complete.char_indices().nth(count).map(|(index, _)| index);
+                    let changed = self.select(Some(row));
+                    self.completion_start = suffix;
+                    return Ok((changed, changed));
+                }
+            }
+        }
+        self.set_free_text(text).map(|changed| (changed, false))
+    }
+
     fn enter_text_matching(&mut self, text: String, by_text: bool) -> Result<bool, HostError> {
+        self.completion_start = None;
+        if self.edit_text.is_some()
+            && let Some(row) = self.find_row(&self.items, &text, by_text, true)
+        {
+            return Ok(self.select(Some(row)));
+        }
+        self.set_free_text(text)
+    }
+
+    fn set_free_text(&mut self, text: String) -> Result<bool, HostError> {
         let Some(edited) = &self.edit_text else {
             return Err(HostError::new(438, "The list does not accept free text"));
         };
         if text.len() > MAX_LIST_BYTES {
             return Err(HostError::new(14, "ComboBox text limit exceeded"));
-        }
-        if let Some(row) = self.find_row(&self.items, &text, by_text, true) {
-            return Ok(self.select(Some(row)));
         }
         let changed = self.selected.is_some() || *edited != text;
         self.selected = None;
@@ -538,6 +681,7 @@ impl ListBox {
     }
 
     pub fn select(&mut self, index: Option<usize>) -> bool {
+        self.completion_start = None;
         let editing = self.edit_text.as_ref().is_some_and(|text| !text.is_empty());
         let changed = self.selected != index || editing;
         self.selected = index;
@@ -560,6 +704,7 @@ impl ListBox {
             ("rowsource", []) => Value::Text(self.row_source.clone()),
             ("listcount", []) => Value::Long(self.items.len() as i32),
             ("liststyle", []) => Value::Integer(i16::from(self.option_style)),
+            ("matchentry", []) => Value::Integer(self.match_entry as i16),
             ("multiselect", []) => Value::Integer(i16::from(self.selection_mode())),
             ("boundcolumn", []) => Value::Integer(self.bound_column()),
             ("textcolumn", []) => Value::Integer(self.text_column()),
@@ -679,7 +824,8 @@ impl ListBox {
             (
                 "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
                 | "rowsource" | "boundcolumn" | "textcolumn" | "columncount" | "columnwidths"
-                | "listwidth" | "liststyle" | "multiselect" | "listindex" | "value" | "text",
+                | "listwidth" | "liststyle" | "matchentry" | "multiselect" | "listindex" | "value"
+                | "text",
                 _,
             ) => return Err(HostError::new(450, "Invalid ListBox arguments")),
             _ => return Ok(None),
@@ -775,6 +921,14 @@ impl ListBox {
                 };
                 false
             }
+            ("matchentry", []) => {
+                self.match_entry = u32::try_from(position(value)?)
+                    .ok()
+                    .and_then(MatchEntry::from_code)
+                    .ok_or_else(|| HostError::new(380, "Invalid UserForm MatchEntry value"))?;
+                self.search = None;
+                false
+            }
             ("liststyle", []) => {
                 self.option_style = match position(value)? {
                     0 => false,
@@ -862,8 +1016,8 @@ impl ListBox {
             )?,
             (
                 "boundcolumn" | "textcolumn" | "columncount" | "columnwidths" | "listwidth"
-                | "liststyle" | "multiselect" | "listindex" | "selected" | "value" | "text"
-                | "list" | "column",
+                | "liststyle" | "matchentry" | "multiselect" | "listindex" | "selected" | "value"
+                | "text" | "list" | "column",
                 _,
             ) => {
                 return Err(HostError::new(450, "Invalid ListBox assignment arguments"));
@@ -990,6 +1144,77 @@ fn item_text(value: &Value) -> Result<String, HostError> {
 #[cfg(test)]
 mod tests {
     use super::{ListBox, ListSelectionGesture, Value};
+
+    #[test]
+    fn match_entry_searches_text_column_and_confirms_the_selected_row() {
+        let mut list = ListBox::default().with_columns(2, 1).with_text_column(2);
+        list.load_source_matrix(
+            "",
+            [
+                vec!["E".into(), "East".into()],
+                vec!["EG".into(), "Egypt".into()],
+                vec!["N".into(), "North".into()],
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let now = std::time::Instant::now();
+        assert_eq!(list.search_key('e', now), (true, false));
+        assert_eq!(list.search_key('a', now), (false, true));
+        assert_eq!(list.text(), "East");
+        assert_eq!(
+            list.call("value", &[]).unwrap().unwrap().0,
+            Value::Text("E".into())
+        );
+        assert_eq!(list.search_key('s', now), (false, false));
+        assert_eq!(
+            list.search_key('n', now + std::time::Duration::from_secs(2)),
+            (true, true)
+        );
+        assert_eq!(list.text(), "North");
+
+        list.set("matchentry", &[], &Value::Integer(0)).unwrap();
+        assert_eq!(list.search_key('e', now), (true, true));
+        assert_eq!(list.text(), "East");
+        assert_eq!(list.search_key('e', now), (true, true));
+        assert_eq!(list.text(), "Egypt");
+        assert_eq!(list.search_key('e', now), (true, true));
+        assert_eq!(list.text(), "East");
+        assert_eq!(
+            list.set("matchentry", &[], &Value::Integer(3))
+                .unwrap_err()
+                .number,
+            380
+        );
+        list.set("matchentry", &[], &Value::Integer(2)).unwrap();
+        assert_eq!(list.search_key('n', now), (false, false));
+        assert_eq!(list.text(), "East");
+    }
+
+    #[test]
+    fn match_entry_completes_editable_text_and_handles_deletion_or_no_matching() {
+        let mut list = ListBox::editable(String::new());
+        list.load_source_rows(
+            "",
+            ["East", "Egypt", "西日本"].into_iter().map(str::to_owned),
+        )
+        .unwrap();
+        assert_eq!(list.enter_user_text("e".into()).unwrap(), (true, false));
+        assert_eq!(list.text(), "e");
+        assert_eq!(list.enter_user_text("ea".into()).unwrap(), (true, true));
+        assert_eq!(list.text(), "East");
+        assert_eq!(list.completion_selection(), Some(2..4));
+        assert_eq!(list.enter_user_text("Ea".into()).unwrap(), (true, false));
+        assert_eq!(list.text(), "Ea");
+        assert_eq!(list.enter_user_text("西".into()).unwrap(), (true, true));
+        assert_eq!(list.completion_selection(), Some(3..9));
+
+        list.set("matchentry", &[], &Value::Integer(2)).unwrap();
+        assert_eq!(list.enter_user_text("East".into()).unwrap(), (true, false));
+        assert!(list.selected.is_none());
+        assert!(list.has_matching_text());
+        assert_eq!(list.completion_selection(), None);
+    }
 
     #[test]
     fn extends_selection_from_the_anchor_and_tracks_inserted_rows() {

@@ -3,7 +3,7 @@
 //! Byte-preserving design edits for the MS-OFORMS Form stream.
 
 use crate::vba_host::{
-    CommandKeys, ControlKind, ControlSource, FormTab, ListBox, NumericControl, RuntimeControl,
+    CommandKeys, ControlKind, ControlSource, FormTab, ListBox, MatchEntry, NumericControl, RuntimeControl,
     RuntimeForm, TextEditing, form_binding, validate_control_name,
 };
 use std::{
@@ -830,6 +830,7 @@ impl FormDesign {
             let mut drop_down_rows = None;
             let mut list_width = 0.;
             let mut option_style = false;
+            let mut match_entry = MatchEntry::default();
             let mut multi_selection = 0;
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
@@ -898,6 +899,7 @@ impl FormDesign {
                     drop_down_rows = settings.drop_down_rows;
                     list_width = settings.list_width;
                     option_style = settings.option_style;
+                    match_entry = settings.match_entry;
                     multi_selection = settings.multi_selection;
                     if !site.control_source.is_empty() {
                         editing.source = Some(ControlSource {
@@ -936,6 +938,7 @@ impl FormDesign {
                     .with_drop_down_rows(drop_down_rows)
                     .with_stored_list_width(list_width)
                     .with_option_style(option_style)
+                    .with_match_entry(match_entry)
                     .with_multi_selection(multi_selection)
             });
             if matches!(site.kind, 21 | 23 | 25) {
@@ -3209,6 +3212,7 @@ struct MorphSettings {
     drop_down_rows: Option<u32>,
     list_width: f64,
     option_style: bool,
+    match_entry: MatchEntry,
     multi_selection: u8,
 }
 
@@ -3441,6 +3445,11 @@ fn read_morph_control(
             drop_down_rows,
             list_width,
             option_style,
+            match_entry: if list && low & (1 << 16) != 0 {
+                MatchEntry::from_code(values[16]).ok_or("Invalid UserForm MatchEntry value")?
+            } else {
+                MatchEntry::default()
+            },
             multi_selection,
         },
     ))
@@ -3473,7 +3482,7 @@ fn read_caption_control<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlKind, FormDesign, NewControl, Reader, SiteBinding, read_morph_control,
+        ControlKind, FormDesign, MatchEntry, NewControl, Reader, SiteBinding, read_morph_control,
         read_numeric_control,
     };
     use std::{
@@ -7840,6 +7849,24 @@ End Sub
         assert!(settings.option_style);
         data[18] = 2;
         assert!(read_morph_control(&mut Reader::new(&data), combo).is_err());
+    }
+
+    #[test]
+    fn reads_match_entry_from_morph_data() {
+        let mut data = Vec::new();
+        let mask = (1u32 << 6) | (1 << 8) | (1 << 16);
+        data.extend(mask.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend([2, 0, 0, 0]);
+        data.extend(5080u32.to_le_bytes());
+        data.extend(635u32.to_le_bytes());
+        for (code, expected) in [(0, MatchEntry::FirstLetter), (1, MatchEntry::Complete), (2, MatchEntry::None)] {
+            data[9] = code;
+            let (_, settings) = read_morph_control(&mut Reader::new(&data), ControlKind::ListBox).unwrap();
+            assert_eq!(settings.match_entry, expected);
+        }
+        data[9] = 3;
+        assert!(read_morph_control(&mut Reader::new(&data), ControlKind::ListBox).is_err());
     }
 
     #[test]

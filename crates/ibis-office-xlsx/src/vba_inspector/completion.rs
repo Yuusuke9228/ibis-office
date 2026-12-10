@@ -1857,6 +1857,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ColumnWidths", "String"),
                     property("BoundColumn", "Integer"),
                     property("TextColumn", "Integer"),
+                    property("MatchEntry", "fmMatchEntry"),
                     property("RowSource", "String"),
                     property("Text", "String"),
                     property("Value", "Variant"),

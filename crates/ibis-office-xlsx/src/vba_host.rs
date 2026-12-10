@@ -27,6 +27,7 @@ use std::{
 #[path = "vba_host/list_box.rs"]
 mod list_box;
 pub(crate) use list_box::{ListBox, ListSelectionGesture};
+pub(crate) use list_box::MatchEntry;
 #[path = "vba_host/defined_names.rs"]
 mod defined_names;
 #[path = "vba_host/legacy_arrays.rs"]
@@ -2965,7 +2966,7 @@ impl WorksheetHost<'_> {
                     control
                         .list
                         .as_ref()
-                        .is_some_and(|list| list.selected.is_some()),
+                        .is_some_and(ListBox::has_matching_text),
                 ))
             }
             "style" if let ControlKind::ComboBox { editable } = control.kind => {

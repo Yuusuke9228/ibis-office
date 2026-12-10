@@ -354,6 +354,7 @@ const FORMS_ENUMS: Enumerations = &[
     ("fmPictureSizeMode", &[
         ("fmPictureSizeModeClip", 0), ("fmPictureSizeModeStretch", 1), ("fmPictureSizeModeZoom", 3),
     ]),
+    ("fmMatchEntry", &[("fmMatchEntryFirstLetter", 0), ("fmMatchEntryComplete", 1), ("fmMatchEntryNone", 2)]),
     ("fmListStyle", &[("fmListStylePlain", 0), ("fmListStyleOption", 1)]),
     ("fmMultiSelect", &[
         ("fmMultiSelectSingle", 0), ("fmMultiSelectMulti", 1), ("fmMultiSelectExtended", 2),
