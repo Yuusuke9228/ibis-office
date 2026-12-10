@@ -16,6 +16,7 @@ pub(super) struct Designer {
     tiles: Vec<Tile>,
     drag: Option<Drag>,
     focus: FocusHandle,
+    pub(super) in_front: bool,
 }
 
 struct Tile {
@@ -33,6 +34,7 @@ impl Designer {
             tiles: Vec::new(),
             drag: None,
             focus: cx.focus_handle(),
+            in_front: false,
         }
     }
 
@@ -41,6 +43,7 @@ impl Designer {
             return;
         }
         self.module = Some(index);
+        self.in_front = false;
         self.drag = None;
         self.tiles.clear();
         let Some(module) = module else { return };
@@ -129,6 +132,12 @@ fn is_view_code(key: &Keystroke) -> bool {
         && !modifiers.platform
 }
 
+pub(super) fn is_view_object(key: &Keystroke) -> bool {
+    key.key.eq_ignore_ascii_case("f7")
+        && key.modifiers.shift
+        && key.modifiers.number_of_modifiers() == 1
+}
+
 fn control_event_offset(source: &str, control: &str) -> Option<usize> {
     let prefix = format!("{}_", control.to_lowercase());
     super::completion::procedure_outline(source)
@@ -196,6 +205,10 @@ pub(super) fn render(
         .border_1()
         .border_color(border)
         .bg(muted)
+        .on_mouse_down(MouseButton::Left, {
+            let focus = panel.form_canvas.focus.clone();
+            move |_, window, cx| focus.focus(window, cx)
+        })
         .on_prepaint({
             let bounds = Rc::clone(&bounds);
             move |rect, window, _| bounds.set(Some(rect.intersect(&window.content_mask().bounds)))
@@ -289,13 +302,14 @@ pub(super) fn render(
 
 #[ibis_office_macros::editor_ext(VbaFormCanvasExt)]
 impl SlideEditor {
-    fn show_selected_form_code(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+    pub(super) fn show_selected_form_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
         let Some(Ok(design)) = &panel.modules[panel.selected].design else {
             return;
         };
+        panel.form_canvas.in_front = false;
         let code = &panel.code;
         let target = design
             .sites
@@ -314,6 +328,18 @@ impl SlideEditor {
             window,
             cx,
         );
+        cx.notify();
+    }
+
+    pub(super) fn show_selected_form_designer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return false; };
+        if !matches!(&panel.modules[panel.selected].design, Some(Ok(_))) {
+            return false;
+        }
+        panel.form_canvas.in_front = true;
+        panel.workspace.focus_designer(&panel.form_canvas.focus, window, cx);
+        cx.notify();
+        true
     }
 
     fn begin_form_design_drag(
@@ -430,6 +456,15 @@ impl SlideEditor {
 mod tests {
     use super::{Drag, FormDesign, display_scale};
     use gpui_kit::{point, px};
+
+    #[test]
+    fn form_designer_view_object_uses_shift_f7_only() {
+        for (key, expected) in [
+            ("shift-f7", true), ("f7", false), ("ctrl-shift-f7", false), ("shift-f8", false),
+        ] {
+            assert_eq!(super::is_view_object(&gpui_kit::Keystroke::parse(key).unwrap()), expected, "{key}");
+        }
+    }
 
     #[test]
     fn form_designer_view_code_picks_the_selected_controls_existing_handler() {

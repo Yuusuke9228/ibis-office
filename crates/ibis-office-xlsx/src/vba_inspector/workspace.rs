@@ -231,6 +231,17 @@ impl Workspace {
         }
     }
 
+    pub(super) fn focus_designer(&self, focus: &FocusHandle, window: &mut Window, cx: &mut App) {
+        if window.window_handle() == self.home {
+            focus.focus(window, cx);
+        } else {
+            let _ = self.home.update(cx, |_, window, cx| {
+                window.activate_window();
+                focus.focus(window, cx);
+            });
+        }
+    }
+
     fn focus_detached_pane(
         &self,
         kind: PaneKind,

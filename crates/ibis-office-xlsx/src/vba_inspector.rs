@@ -6,6 +6,7 @@ use debugging::VbaInspectorDebugExtCrate as _;
 pub(crate) mod embedded_sql;
 pub(crate) mod form;
 mod form_canvas;
+use form_canvas::VbaFormCanvasExtSuper as _;
 mod form_text_options;
 pub(crate) mod formatting;
 mod highlighting;
@@ -2186,7 +2187,8 @@ impl SlideEditor {
                 )
                 .button_width(px(160.))
             });
-            let read_only = panel.modules[panel.selected].read_only || self.is_read_only();
+            let module = &panel.modules[panel.selected];
+            let read_only = module.read_only || self.is_read_only();
             body = body
                 .child(
                     div()
@@ -2195,6 +2197,13 @@ impl SlideEditor {
                         .flex_wrap()
                         .gap_2()
                         .children(module_selector)
+                        .when(!panel.form_canvas.in_front && matches!(module.design, Some(Ok(_))), |row| {
+                            row.child(crate::shell::chrome::action_button("vba-view-form-designer")
+                                .label(text("xlsx.vba-view-form-designer"))
+                                .on_click(cx.listener(|editor, _, window, cx| {
+                                    editor.show_selected_form_designer(window, cx);
+                                })))
+                        })
                         .child(
                             crate::shell::chrome::action_button("vba-code-complete")
                                 .label(text("xlsx.vba-show-completions"))
@@ -2435,7 +2444,17 @@ impl SlideEditor {
                             && !panel.workspace.output_is_detached(cx))
                         .map(|expression| expression.render(cx, debugging::evaluate_expression)),
                 )
-                .child(panel.code_workspace(read_only, self.wb().panels.vba_events.as_ref(), cx))
+                .child(if panel.form_canvas.in_front
+                    && let Some(Ok(design)) = &module.design
+                {
+                    v_flex().gap_2()
+                        .child(crate::shell::chrome::action_button("vba-view-form-code")
+                            .label(text("xlsx.vba-view-form-code"))
+                            .on_click(cx.listener(|editor, _, window, cx| editor.show_selected_form_code(window, cx))))
+                        .child(form_canvas::render(panel, design, read_only, cx))
+                } else {
+                    panel.code_workspace(read_only, self.wb().panels.vba_events.as_ref(), cx)
+                })
                 .children(
                     panel
                         .diagnostic_locations
@@ -2685,6 +2704,11 @@ impl SlideEditor {
                         ),
                     );
             }
+            if !panel.form_canvas.in_front
+                && let Some(Ok(design)) = &module.design
+            {
+                body = body.child(form_canvas::render(panel, design, self.is_read_only() || module.read_only, cx));
+            }
             match &module.design {
                 Some(Ok(design)) if !design.sites.is_empty() => {
                     let display = |site: &form::Site| {
@@ -2712,12 +2736,6 @@ impl SlideEditor {
                         })
                         .collect();
                     body = body
-                        .child(form_canvas::render(
-                            panel,
-                            design,
-                            self.is_read_only() || module.read_only,
-                            cx,
-                        ))
                         .child(text("xlsx.vba-form-controls"))
                         .child(
                             Dropdown::new(

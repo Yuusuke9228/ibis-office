@@ -9,6 +9,7 @@ use gpui_kit::*;
 use ibis_doc_model::{Command, Document, Presentation};
 use ibis_vba::{AutomationClass, DebugAction, MessageBoxResult, SourceRange};
 
+use super::form_canvas::VbaFormCanvasExtSuper as _;
 use super::project_search::{self, VbaProjectSearchExtCrate as _};
 use super::{
     Module, ModuleKind, VbaInspectorExtPrivate,
@@ -789,6 +790,8 @@ pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
         let handled = if is_vba_workspace_key(&event.keystroke) {
             this.focus_handle.focus(window, cx);
             true
+        } else if super::form_canvas::is_view_object(&event.keystroke) {
+            this.show_selected_form_designer(window, cx)
         } else if is_vba_definition_key(&event.keystroke) {
             this.jump_to_inspected_definition(window, cx);
             true

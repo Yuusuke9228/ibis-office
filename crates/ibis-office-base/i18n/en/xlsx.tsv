@@ -3103,6 +3103,8 @@ query.m-error.syntax	Line {line}: The code cannot be read: {message}
 query.m-error.raised	{reason}: {message}
 query.m-error.limit	The code took too long to run or went too deep: {message}
 query.m-error.not-table	The result is not a table (it is a {type}).
+xlsx.vba-view-form-designer	View form designer
+xlsx.vba-view-form-code	View code
 xlsx.vba-inspect	Edit Workbook VBA…
 xlsx.vba-inspect-source	VBA source (read-only)
 xlsx.vba-edit-source	VBA source
