@@ -1010,6 +1010,10 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - Range.Consolidate supports unlinked in-workbook sources with explicit or saved source arrays, positional alignment or row and column labels, and the existing worksheet consolidation functions. Source addresses accept absolute R1C1 notation and quoted worksheet names. The three Consolidation properties expose the retained settings. Tests cover a VeryHidden source, quoted names with both apostrophes and exclamation marks, missing sources and save/reopen through XLSX dataRef records.
 - Linked output and cross-workbook consolidation remain to be implemented. Windows Excel comparison also needs to check defaults, the source strings returned for several workbook types, labels, error numbers and Change/Calculate event delivery.
 
+### Turkish regional fallback
+
+- In the absence of system conventions, tr-TR now uses Turkish Gregorian month and weekday names, date separators, numeric separators, currency and percent placement, and clock designators. Month parsing handles dotted and dotless I, and the runtime regression covers calendar pictures and currency conversion. This fallback uses Unicode CLDR conventions. Native Excel comparison remains open. See [Turkish date patterns](https://www.unicode.org/cldr/charts/latest/verify/dates/tr.html) and [Turkish number patterns](https://www.unicode.org/cldr/charts/latest/verify/numbers/tr.html).
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

@@ -29,6 +29,7 @@ enum Language {
     Persian,
     PortugueseBrazil,
     Spanish,
+    Turkish,
 }
 
 pub(crate) struct Regional {
@@ -474,6 +475,12 @@ impl Regional {
                 ));
             }
             (Language::Spanish, _, false) => "%-d/%-m/%Y",
+            (Language::Turkish, _, true) => {
+                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                let month = self.month_name(date.month(), false);
+                return Ok(format!("{} {month} {} {weekday}", date.day(), date.year()));
+            }
+            (Language::Turkish, _, false) => "%-d/%-m/%Y",
             (_, DateOrder::DayMonthYear, true) => "%A, %-d %B %Y",
             (_, DateOrder::DayMonthYear, false) => "%d/%m/%Y",
             (_, DateOrder::YearMonthDay, false) => "%Y/%m/%d",
@@ -581,6 +588,13 @@ impl Regional {
         const SPANISH_SHORT: [&str; 12] = [
             "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic",
         ];
+        const TURKISH: [&str; 12] = [
+            "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül",
+            "Ekim", "Kasım", "Aralık",
+        ];
+        const TURKISH_SHORT: [&str; 12] = [
+            "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+        ];
         let index = (month - 1) as usize;
         if let Some(settings) = &self.overrides {
             let name = &settings.months[usize::from(abbreviated)][index];
@@ -592,6 +606,8 @@ impl Regional {
             (Language::Japanese, _) => format!("{month}月"),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
+            (Language::Turkish, true) => TURKISH_SHORT[index].into(),
+            (Language::Turkish, false) => TURKISH[index].into(),
             (Language::German, true) => GERMAN_SHORT[index].into(),
             (Language::German, false) => GERMAN[index].into(),
             (Language::French, true) => FRENCH_SHORT[index].into(),
@@ -609,20 +625,29 @@ impl Regional {
         if self.overrides.is_none()
             && !matches!(
                 self.language,
-                Language::French | Language::German | Language::PortugueseBrazil | Language::Spanish
+                Language::French
+                    | Language::German
+                    | Language::PortugueseBrazil
+                    | Language::Spanish
+                    | Language::Turkish
             )
         {
             return None;
         }
-        let text = text.trim_end_matches('.').to_lowercase();
+        let lowercase = |text: &str| {
+            let text = text.trim_end_matches('.');
+            if self.language == Language::Turkish {
+                text.replace('I', "ı").replace('İ', "i").to_lowercase()
+            } else {
+                text.to_lowercase()
+            }
+        };
+        let text = lowercase(text);
         (1..=12)
             .find(|&month| {
-                [false, true].into_iter().any(|abbreviated| {
-                    self.month_name(month, abbreviated)
-                        .trim_end_matches('.')
-                        .to_lowercase()
-                        == text
-                })
+                [false, true]
+                    .into_iter()
+                    .any(|abbreviated| lowercase(&self.month_name(month, abbreviated)) == text)
             })
             .map(|month| month as i32)
     }
@@ -666,6 +691,16 @@ impl Regional {
             "domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado",
         ];
         const SPANISH_SHORT: [&str; 7] = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"];
+        const TURKISH: [&str; 7] = [
+            "Pazar",
+            "Pazartesi",
+            "Salı",
+            "Çarşamba",
+            "Perşembe",
+            "Cuma",
+            "Cumartesi",
+        ];
+        const TURKISH_SHORT: [&str; 7] = ["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"];
         let index = weekday as usize;
         if let Some(settings) = &self.overrides {
             let name = &settings.weekdays[usize::from(abbreviated)][index];
@@ -678,6 +713,8 @@ impl Regional {
             (Language::Japanese, false) => format!("{}曜日", JAPANESE[index]),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
+            (Language::Turkish, true) => TURKISH_SHORT[index].into(),
+            (Language::Turkish, false) => TURKISH[index].into(),
             (Language::German, true) => GERMAN_SHORT[index].into(),
             (Language::German, false) => GERMAN[index].into(),
             (Language::French, true) => FRENCH_SHORT[index].into(),
@@ -735,7 +772,7 @@ impl Regional {
     pub(crate) fn date_separator(&self) -> char {
         self.overrides.as_ref().map_or_else(
             || {
-                if self.language == Language::German {
+                if matches!(self.language, Language::German | Language::Turkish) {
                     '.'
                 } else {
                     '/'
@@ -762,6 +799,8 @@ impl Regional {
             .unwrap_or(match (self.language, afternoon) {
                 (Language::Japanese, false) => "午前",
                 (Language::Japanese, true) => "午後",
+                (Language::Turkish, false) => "ÖÖ",
+                (Language::Turkish, true) => "ÖS",
                 (_, false) => "AM",
                 (_, true) => "PM",
             });
@@ -780,6 +819,8 @@ impl Regional {
             } else {
                 &clock.designators[usize::from(afternoon)]
             }
+        } else if self.language == Language::Turkish {
+            if afternoon { "ÖS" } else { "ÖÖ" }
         } else if matches!(self.date_order, DateOrder::MonthDayYear) {
             if afternoon { "PM" } else { "AM" }
         } else {
@@ -841,7 +882,11 @@ impl Regional {
         let separators = self.separators(currency);
         let (symbol, suffix, space) = self.overrides.as_ref().map_or_else(
             || {
-                let suffix = self.decimal == ',' && self.language != Language::PortugueseBrazil;
+                let suffix = self.decimal == ','
+                    && !matches!(
+                        self.language,
+                        Language::PortugueseBrazil | Language::Turkish
+                    );
                 let space = match (self.language, suffix) {
                     (Language::French, true) | (Language::PortugueseBrazil, false) => {
                         Some('\u{a0}')
@@ -860,9 +905,15 @@ impl Regional {
             },
         );
         let symbol = symbol.filter(|_| currency);
+        let percent = matches!(style, NumberStyle::Percent);
+        let percent_prefix =
+            percent && self.language == Language::Turkish && self.overrides.is_none();
         let mut output = String::with_capacity(rendered.len() + 8);
         if negative {
             output.push(if parentheses { '(' } else { '-' });
+        }
+        if percent_prefix {
+            output.push('%');
         }
         if let Some(symbol) = symbol.filter(|_| !suffix) {
             output.push_str(symbol);
@@ -884,7 +935,7 @@ impl Regional {
             output.extend(space);
             output.push_str(symbol);
         }
-        if matches!(style, NumberStyle::Percent) {
+        if percent && !percent_prefix {
             if self.language == Language::French {
                 output.push('\u{a0}');
             }
@@ -913,6 +964,9 @@ impl Regional {
         }
         if self.language == Language::PortugueseBrazil {
             return (0, 1);
+        }
+        if self.language == Language::Turkish {
+            return (1, 1);
         }
         match self.date_order {
             DateOrder::DayMonthYear => (1, 4),
@@ -1004,6 +1058,13 @@ impl Regional {
                         ',',
                         '.',
                         &["€", "EUR"],
+                    ),
+                    (Some("tr"), Some("TR") | None) => (
+                        Language::Turkish,
+                        DateOrder::DayMonthYear,
+                        ',',
+                        '.',
+                        &["₺", "TRY", "TL"],
                     ),
                     (Some("ar"), Some("SA")) => (
                         Language::Arabic,
@@ -1192,6 +1253,43 @@ mod tests {
             .convert(&Type::Currency)
             .unwrap();
         assert_eq!(value, Value::Currency(12_345_000));
+    }
+
+    #[test]
+    fn turkish_fallback_localizes_dates_numbers_and_currency() {
+        let locale = "tr-TR".parse().unwrap();
+        let mut regional = Regional::from_locale(Some(&locale));
+        regional.overrides = None;
+        let day = NaiveDate::from_ymd_opt(2024, 5, 18).unwrap();
+        assert_eq!(
+            regional.format_date(day, true).unwrap(),
+            "18 Mayıs 2024 Cumartesi"
+        );
+        assert_eq!(regional.format_date(day, false).unwrap(), "18.5.2024");
+        assert_eq!(regional.localized_month("MAYIS"), Some(5));
+        let serial = crate::date::parse_localized("18 MAYIS 2024", &regional).unwrap();
+        assert_eq!(
+            crate::date::DatePicture::parse("ddd dd/mmm/yyyy")
+                .unwrap()
+                .format(serial, &regional, 0, 1)
+                .unwrap(),
+            "Cmt 18.May.2024",
+        );
+        assert_eq!(regional.week_defaults(), (1, 1));
+        assert_eq!(
+            regional.format_number("1234.50", NumberStyle::Currency, true, false, true),
+            "₺1.234,50"
+        );
+        assert_eq!(
+            regional.format_number("12.50", NumberStyle::Percent, true, false, true),
+            "%12,50"
+        );
+        let parsed = regional
+            .prepare_conversion(Value::Text("₺1.234,50".into()), &Type::Currency)
+            .unwrap()
+            .convert(&Type::Currency)
+            .unwrap();
+        assert_eq!(parsed, Value::Currency(12_345_000));
     }
 
     #[test]
