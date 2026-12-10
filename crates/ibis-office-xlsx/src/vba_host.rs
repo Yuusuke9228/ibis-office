@@ -5476,6 +5476,57 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Empty))
     }
 
+    fn adjacent_cell(
+        &self, worksheet: SlideId, row: u32, column: u32, forward: bool,
+    ) -> Result<CellRange, HostError> {
+        let range = |row, column| CellRange {
+            first_row: row, first_column: column, last_row: row, last_column: column,
+        };
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.is_none() {
+            let column = if forward {
+                column.checked_add(1).filter(|&column| column <= MAX_COLUMN)
+            } else {
+                column.checked_sub(1)
+            }.ok_or_else(|| HostError::new(1004, "There is no adjacent column"))?;
+            return Ok(range(row, column));
+        }
+        let cells = sheet.cells_in_rows(0, MAX_ROW);
+        let boundary = cells.partition_point(|cell| {
+            let position = (cell.row, cell.column);
+            if forward { position <= (row, column) } else { position < (row, column) }
+        });
+        let (before, after) = cells.split_at(boundary);
+        let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
+        let mut test = |cell: &ibis_doc_model::SheetCell| -> Result<Option<CellRange>, HostError> {
+            remaining = remaining.checked_sub(1)
+                .ok_or_else(|| HostError::new(28, "VBA adjacent cell inspection limit exceeded"))?;
+            if !sheet.styles.get(cell.style as usize).is_some_and(|style| style.unlocked) {
+                return Ok(None);
+            }
+            remaining = remaining.checked_sub(sheet.merges.len())
+                .ok_or_else(|| HostError::new(28, "VBA adjacent cell inspection limit exceeded"))?;
+            let selectable = sheet.merge_at(cell.row, cell.column).is_none_or(|merge| {
+                (merge.first_row, merge.first_column) == (cell.row, cell.column)
+            });
+            Ok(selectable.then(|| range(cell.row, cell.column)))
+        };
+        if forward {
+            for cell in after.iter().chain(before) {
+                if let Some(candidate) = test(cell)? {
+                    return Ok(candidate);
+                }
+            }
+        } else {
+            for cell in before.iter().rev().chain(after.iter().rev()) {
+                if let Some(candidate) = test(cell)? {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err(HostError::new(1004, "There is no unlocked cell on this worksheet"))
+    }
+
     fn range_endpoint(&mut self, worksheet: SlideId, value: &Value) -> Result<CellRange, HostError> {
         match value {
             Value::Text(address) => {
@@ -8628,6 +8679,7 @@ impl Host for WorksheetHost<'_> {
                 "range" | "rows" | "columns" | "item" | "offset" | "resize" | "find" | "findnext"
                 | "findprevious" | "specialcells" | "cells" | "entirerow" | "entirecolumn"
                 | "mergearea" | "currentregion" | "end" | "spillparent" | "spillingtorange"
+                | "next" | "previous"
                 | "directprecedents" | "directdependents" | "precedents" | "dependents"
                 | "rowdifferences" | "columndifferences",
             )
@@ -9937,6 +9989,10 @@ impl Host for WorksheetHost<'_> {
                 return self
                     .geometry_points(worksheet, areas[0], axis, matches!(name, "top" | "left"))
                     .map(Some);
+            }
+            "next" | "previous" if range.view != RangeView::Areas => {
+                let cell = self.adjacent_cell(worksheet, row, column, name == "next")?;
+                return self.register_range(worksheet, Arc::from([cell]), RangeView::Cells);
             }
             "mergearea" if range.view != RangeView::Areas => {
                 if areas.len() != 1 || range_count(areas[0]) != 1 {
@@ -15778,6 +15834,32 @@ End Sub
         assert!(!enabled);
         let other = sheet_of_slide(document.presentation().slide(second).unwrap()).unwrap();
         assert_eq!(other.cell(0, 0).unwrap().value, CellValue::Number(1.));
+    }
+
+    #[test]
+    fn vba_range_next_and_previous_navigate_the_sheet_without_selecting() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Verify()
+    Range("B2").Select
+    Debug.Print Range("B2").Previous.Address, Range("B2").Next.Address
+    Debug.Print Range("B2:D3,F1").Next.Address, ActiveCell.Address
+    Range("D2,A3,G4").Locked = False
+    ActiveSheet.Protect
+    Debug.Print Range("B2").Next.Address, Range("A3").Previous.Address
+    Debug.Print Range("D2").Next.Address, Range("G4").Next.Address
+    Debug.Print Range("D2").Previous.Address, ActiveCell.Address
+    ActiveSheet.Unprotect
+    On Error Resume Next
+    Debug.Print Range("XFD3").Next.Address
+    Debug.Print Err.Number, ActiveCell.Address
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "$A$2\t$C$2", "$C$2\t$B$2", "$D$2\t$D$2", "$A$3\t$D$2", "$G$4\t$B$2", "1004\t$B$2",
+        ]);
     }
 
     #[test]
