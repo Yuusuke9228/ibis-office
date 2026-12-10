@@ -462,6 +462,9 @@ Sub UpdateTotals()
     Worksheets("North!'24").Range("B3") = 6
     CheckTotals
 End Sub
+Sub ExpandDetails()
+    Worksheets(1).Outline.ShowLevels RowLevels:=2
+End Sub
 "#;
         let result = run_workbook_macro(&mut document, sheet, code, "LinkReports", &[]).unwrap();
         let expected = ["Sales\tNorth!'24\tSouth", "East\t12", "West\t3"];
@@ -470,6 +473,16 @@ End Sub
             .source
             .save(document.presentation(), Default::default())
             .unwrap();
+        let row_state = |bytes: &[u8], row: &str| {
+            let package = ibis_ooxml::Package::open(bytes.to_vec()).unwrap();
+            let doc = package.xml("xl/worksheets/sheet1.xml").unwrap();
+            let data = doc.child(doc.root_element().unwrap(), "sheetData").unwrap();
+            let row = doc.children_named(data, "row").find(|&node| doc.attr(node, "r") == Some(row)).unwrap();
+            (doc.attr(row, "hidden") == Some("1"), doc.attr(row, "collapsed") == Some("1"))
+        };
+        assert_eq!(row_state(&saved, "3"), (true, false));
+        assert_eq!(row_state(&saved, "5"), (false, true));
+        assert_eq!(row_state(&saved, "8"), (false, true));
         let opened = open(saved).unwrap();
         let mut reopened = Document::new(opened.presentation);
         let sheet = reopened.presentation().slides[0].id;
@@ -496,6 +509,11 @@ End Sub
         assert!(reopened.undo());
         let undone = run_workbook_macro(&mut reopened, sheet, code, "CheckTotals", &[]).unwrap();
         assert_eq!(undone.immediate_output, expected);
+        run_workbook_macro(&mut reopened, sheet, code, "ExpandDetails", &[]).unwrap();
+        let expanded = opened.source.save(reopened.presentation(), Default::default()).unwrap();
+        assert_eq!(row_state(&expanded, "3"), (false, false));
+        assert_eq!(row_state(&expanded, "5"), (false, false));
+        assert_eq!(row_state(&expanded, "8"), (false, false));
     }
 
     #[test]

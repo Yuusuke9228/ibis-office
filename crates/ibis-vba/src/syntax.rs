@@ -139,7 +139,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             | "colorscale" | "colorscalecriteria" | "colorscalecriterion" | "formatcolor" | "databar" | "conditionvalue"
             | "iconsetcondition" | "iconcriteria" | "iconcriterion" | "iconsets" | "iconset" | "icon"
             | "validation" | "comment"
-            | "comments" | "worksheetfunction" | "pagesetup" | "cellformat" | "headerfooter" | "graphic"
+            | "comments" | "worksheetfunction" | "pagesetup" | "outline" | "cellformat" | "headerfooter" | "graphic"
             | "commentthreaded" | "commentsthreaded" | "author"
             | "chartobjects" | "chartobject" | "chart" | "charttitle" | "legend" | "series" | "points" | "point" | "chartformat" | "datalabels" | "datalabel"
             | "seriescollection" | "axes" | "axis" | "axistitle" | "gridlines" | "ticklabels"

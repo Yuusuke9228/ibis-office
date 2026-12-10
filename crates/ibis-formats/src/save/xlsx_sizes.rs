@@ -594,6 +594,71 @@ pub(crate) fn write_outline(doc: &mut XmlDocument, old: &Sheet, new: &Sheet, dig
     Ok(())
 }
 
+/// Excel places the collapsed marker on the summary row that follows a
+/// group of hidden detail rows. Recompute markers when linked consolidation
+/// creates or expands a group, preserving unrelated outline attributes.
+pub(crate) fn write_consolidation_outline(doc: &mut XmlDocument, old: &Sheet, new: &Sheet) {
+    use std::collections::BTreeSet;
+
+    fn summaries(sheet: &Sheet) -> BTreeSet<u32> {
+        if !sheet.data_consolidate.as_ref().is_some_and(|settings| settings.link) {
+            return BTreeSet::new();
+        }
+        let mut result = BTreeSet::new();
+        let mut hidden = true;
+        for (&row, &level) in &sheet.outline_rows {
+            if level == 0 {
+                continue;
+            }
+            hidden &= sheet.rows.get(row as usize) == Some(&0);
+            let next = row + 1;
+            if sheet.outline_rows.get(&next).copied().unwrap_or(0) == 0 {
+                if hidden && (next as usize) < sheet.rows.len() {
+                    result.insert(next + 1);
+                }
+                hidden = true;
+            }
+        }
+        result
+    }
+
+    let old = summaries(old);
+    let new = summaries(new);
+    if old == new {
+        return;
+    }
+    let Some(data) = doc.root_element().and_then(|root| doc.child(root, "sheetData")) else { return };
+    let changed: Vec<_> = doc.children_named(data, "row").filter_map(|row| {
+        let number = doc.attr(row, "r")?.parse::<u32>().ok()?;
+        (old.contains(&number) != new.contains(&number)).then(|| (row, new.contains(&number)))
+    }).collect();
+    for (row, collapsed) in changed {
+        if collapsed {
+            doc.set_attr(row, "collapsed", "1");
+        } else {
+            doc.remove_attr(row, "collapsed");
+        }
+    }
+    let prefix = prefix_of(doc, data);
+    for &number in new.difference(&old) {
+        let rows = doc.children_named(data, "row");
+        let next = rows.filter_map(|row| Some((doc.attr(row, "r")?.parse::<u32>().ok()?, row)))
+            .find(|&(index, _)| index >= number);
+        if next.is_some_and(|(index, _)| index == number) {
+            continue;
+        }
+        let summary = detached(doc, &format!("{prefix}row"));
+        doc.set_attr(summary, "r", &number.to_string());
+        doc.set_attr(summary, "collapsed", "1");
+        if let Some((_, next)) = next {
+            doc.insert_before(next, summary);
+        } else {
+            let at = doc.children(data).len();
+            doc.insert(data, at, summary);
+        }
+    }
+}
+
 /// Print settings: `pageMargins`, `pageSetup` (paper, orientation, scale
 /// or fit to pages), `sheetPr/pageSetUpPr/@fitToPage`, `printOptions`
 /// (centred) and `rowBreaks`/`colBreaks`, as the model has them.

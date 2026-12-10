@@ -3,15 +3,17 @@
 use std::collections::BTreeMap;
 
 use ibis_doc_model::{Command, Sheet, SheetCommand, SlideId};
-use ibis_vba::{HostError, Value};
+use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    Axis, MAX_CELL_WRITES, RangeObject, WorksheetHost,
+    APPLICATION_OBJECT, Axis, MAX_CELL_WRITES, RangeObject, WORKSHEET_HANDLE_MASK, WorksheetHost,
+    XL_CREATOR_CODE,
     axis_visibility::{axis_intervals, whole_axis},
     range_geometry_argument,
 };
 
 const MAX_DEPTH: u8 = 7;
+const BASE: u64 = (1 << 43) + (1 << 32);
 
 #[derive(Clone, Copy)]
 pub(super) enum Change {
@@ -21,6 +23,117 @@ pub(super) enum Change {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn worksheet_outline(&mut self, sheet: SlideId) -> Value {
+        let index = self.worksheet_object(sheet).0 ^ WORKSHEET_HANDLE_MASK;
+        Value::Object(ObjectHandle(BASE | index))
+    }
+
+    pub(super) fn outline_worksheet(&self, object: ObjectHandle) -> Option<SlideId> {
+        let index = object
+            .0
+            .checked_sub(BASE)
+            .filter(|&index| u32::try_from(index).is_ok())?;
+        self.bound_worksheet(ObjectHandle(WORKSHEET_HANDLE_MASK | index))
+    }
+
+    pub(super) fn outline_member(
+        &mut self,
+        worksheet: SlideId,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        match (name, args) {
+            ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+            ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+            ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
+            ("showlevels", args) => self.show_outline_levels(worksheet, args).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn show_outline_levels(
+        &mut self,
+        worksheet: SlideId,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        if args.len() > 2 {
+            return Err(HostError::new(
+                450,
+                "Outline.ShowLevels takes at most two arguments",
+            ));
+        }
+        if args.iter().all(|argument| *argument == Value::Missing) {
+            return Err(HostError::new(
+                1004,
+                "Outline.ShowLevels requires RowLevels or ColumnLevels",
+            ));
+        }
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts the outline",
+            ));
+        }
+        let mut commands = Vec::new();
+        let mut affected = 0;
+        for (axis, argument) in [Axis::Rows, Axis::Columns].into_iter().zip(args) {
+            let level = range_geometry_argument(Some(argument))?.unwrap_or(0);
+            if level < 0 {
+                return Err(HostError::new(1004, "Outline levels cannot be negative"));
+            }
+            if level == 0 {
+                continue;
+            }
+            let sizes = match axis {
+                Axis::Rows => &sheet.rows,
+                Axis::Columns => &sheet.columns,
+            };
+            for hide in [true, false] {
+                let changed = outline_levels(sheet, axis)
+                    .iter()
+                    .filter_map(|(&index, &depth)| {
+                        if depth == 0 || (i64::from(depth) >= level) != hide {
+                            return None;
+                        }
+                        let hidden = sizes.get(index as usize) == Some(&0);
+                        (hidden != hide
+                            && (axis != Axis::Rows
+                                || hide
+                                || !sheet.filtered_rows.contains(&index)))
+                        .then_some(index)
+                    });
+                for (first, last) in consecutive_spans(changed) {
+                    affected += (last - first + 1) as usize;
+                    commands.push(Command::Sheet(SheetCommand::SetHidden {
+                        sheet: worksheet,
+                        axis,
+                        first,
+                        last,
+                        hidden: hide,
+                    }));
+                }
+            }
+        }
+        if affected > MAX_CELL_WRITES - self.writes {
+            return Err(HostError::new(28, "VBA row or column write limit exceeded"));
+        }
+        if commands.is_empty() {
+            return Ok(Value::Empty);
+        }
+        let (result, calculated) =
+            ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
+                self.staged.execute(commands.clone())
+            });
+        result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.extend(commands);
+        self.writes += affected;
+        for sheet in calculated {
+            self.queue_calculation(sheet)?;
+        }
+        Ok(Value::Empty)
+    }
+
     pub(super) fn outline_level(&self, range: &RangeObject) -> Result<Value, HostError> {
         let axis = whole_axis(range.view, &range.areas, "Range.OutlineLevel")?;
         let sheet = self.sheet(range.worksheet)?;
@@ -266,6 +379,43 @@ Sub ProbeClearOutline()
     Range("X19").Value2 = result
 End Sub
 "#;
+
+    #[test]
+    fn vba_outline_show_levels_controls_both_axes_without_hiding_ungrouped_cells() {
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"Sub Exercise()
+    Dim layout As Outline
+    Set layout = ActiveSheet.Outline
+    Rows("2:4").Group
+    Rows("3:3").Group
+    Columns("B:C").Group
+    layout.ShowLevels ColumnLevels:=1, RowLevels:=2
+    Debug.Print layout.Parent Is ActiveSheet, Rows(2).Hidden, Rows(3).Hidden, Rows(4).Hidden, Rows(5).Hidden
+    Debug.Print Columns(1).Hidden, Columns(2).Hidden, Columns(3).Hidden
+    layout.ShowLevels RowLevels:=20
+    Debug.Print Rows(3).Hidden, Columns(2).Hidden
+    layout.ShowLevels ColumnLevels:=2
+    Debug.Print Columns(2).Hidden
+    On Error Resume Next
+    layout.ShowLevels RowLevels:=-1
+    Debug.Print Err.Number
+End Sub"#;
+        let result =
+            super::super::run_workbook_macro(&mut document, sheet, source, "Exercise", &[])
+                .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\tFalse\tTrue\tFalse\tFalse",
+                "False\tTrue\tTrue",
+                "False\tTrue",
+                "False",
+                "1004",
+            ]
+        );
+    }
 
     #[test]
     fn vba_range_clear_outline_matches_excel() {

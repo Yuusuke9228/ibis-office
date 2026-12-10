@@ -54,6 +54,7 @@ enum Kind {
     Worksheets,
     Worksheet,
     PageSetup,
+    Outline,
     Graphic,
     WorksheetProtection,
     AllowEditRanges,
@@ -551,6 +552,12 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        Outline => const { &[
+            member("Parent", Worksheet),
+            member("Application", Application),
+            property("Creator", "Long"),
+            property("ShowLevels", "([RowLevels], [ColumnLevels])"),
+        ] },
         PageSetup => {
             const { &[
                 property("Orientation", "XlPageOrientation"),
@@ -595,6 +602,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("PageSetup", PageSetup),
+                    member("Outline", Outline),
                     property("ConsolidationFunction", "XlConsolidationFunction"),
                     property("ConsolidationOptions", "Variant"),
                     property("ConsolidationSources", "Variant"),
@@ -2102,6 +2110,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "worksheets" => Kind::Worksheets,
         "worksheet" => Kind::Worksheet,
         "pagesetup" => Kind::PageSetup,
+        "outline" => Kind::Outline,
         "graphic" => Kind::Graphic,
         "protection" => Kind::WorksheetProtection,
         "alloweditranges" => Kind::AllowEditRanges,

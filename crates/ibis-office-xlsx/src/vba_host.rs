@@ -4640,6 +4640,8 @@ impl WorksheetHost<'_> {
             ("tab", _) => Err(HostError::new(450, "Worksheet.Tab takes no arguments")),
             ("protection", []) => Ok(Some(self.worksheet_protection(sheet))),
             ("protection", _) => Err(HostError::new(450, "Worksheet.Protection takes no arguments")),
+            ("outline", []) => Ok(Some(self.worksheet_outline(sheet))),
+            ("outline", _) => Err(HostError::new(450, "Worksheet.Outline takes no arguments")),
             ("pagesetup", []) => Ok(Some(self.page_setup(sheet))),
             ("pagesetup", _) => Err(HostError::new(
                 450,
@@ -8127,6 +8129,8 @@ impl Host for WorksheetHost<'_> {
             Some("Protection")
         } else if self.worksheet_tab_sheet(object).is_some() {
             Some("Tab")
+        } else if self.outline_worksheet(object).is_some() {
+            Some("Outline")
         } else if self.page_setup_worksheet(object).is_some() {
             Some("PageSetup")
         } else if let Some(page) = self.print_page_object(object) {
@@ -8693,10 +8697,11 @@ impl Host for WorksheetHost<'_> {
             (Some("displayformat"), "borders") => Some(if indexed { "border" } else { "borders" }),
             (Some("displayformat"), "parent") => Some("range"),
             (Some("range"), "parent") => Some("object"),
-            (Some("range"), "worksheet") | (Some("pagesetup"), "parent") => {
+            (Some("range"), "worksheet") | (Some("pagesetup" | "outline"), "parent") => {
                 Some("worksheet")
             }
             (Some("worksheet"), "pagesetup") => Some("pagesetup"),
+            (Some("worksheet"), "outline") => Some("outline"),
             (Some("worksheet"), "protection") => Some("protection"),
             (Some("protection"), "alloweditranges") => Some(if indexed { "alloweditrange" } else { "alloweditranges" }),
             (Some("alloweditranges"), "item" | "add") => Some("alloweditrange"),
@@ -8763,6 +8768,9 @@ impl Host for WorksheetHost<'_> {
             return convert_formula::PARAMETERS;
         }
         let object_type = self.object_type(object);
+        if object_type == Some("Outline") && name == "showlevels" {
+            return &["rowlevels", "columnlevels"];
+        }
         if matches!(object_type, Some("WorksheetFunction" | "Application"))
             && let Some(function) = worksheet_functions::function(name)
         {
@@ -9358,6 +9366,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(worksheet) = self.worksheet_tab_sheet(object) {
             return self.worksheet_tab_member(worksheet, name, arguments);
+        }
+        if let Some(worksheet) = self.outline_worksheet(object) {
+            return self.outline_member(worksheet, name, arguments);
         }
         if let Some(worksheet) = self.page_setup_worksheet(object) {
             return self.page_setup_member(worksheet, name, arguments);

@@ -4861,9 +4861,16 @@ fn apply_consolidate(
         for details in outline {
             for row in details {
                 sheet.outline_rows.entry(row).or_insert(1);
+                if let Some(height) = sheet.rows.get_mut(row as usize)
+                    && *height > 0
+                {
+                    sheet.hidden_rows.insert(row, *height);
+                    *height = 0;
+                }
             }
         }
         sheet.data_consolidate = Some(consolidate);
+        fit_frame(presentation, slide);
         return Ok(inverse);
     }
 

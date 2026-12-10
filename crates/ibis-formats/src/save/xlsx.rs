@@ -1276,6 +1276,12 @@ impl Writer<'_> {
             let doc = self.package.xml_mut(part)?;
             sizes::write_outline(doc, old, new, digit)?;
         }
+        if (old.data_consolidate.as_ref().is_some_and(|settings| settings.link)
+            || new.data_consolidate.as_ref().is_some_and(|settings| settings.link))
+            && (old.outline_rows != new.outline_rows || old.hidden_rows != new.hidden_rows)
+        {
+            sizes::write_consolidation_outline(self.package.xml_mut(part)?, old, new);
+        }
         if old.print != new.print {
             let doc = self.package.xml_mut(part)?;
             sizes::write_print(doc, &new.print)?;
