@@ -143,9 +143,7 @@ impl WorksheetHost<'_> {
         };
         let top_labels = address_flag(arguments.get(2), false)?;
         let left_labels = address_flag(arguments.get(3), false)?;
-        if address_flag(arguments.get(4), false)? {
-            return Err(HostError::new(1004, "Linked consolidation is unavailable"));
-        }
+        let link = address_flag(arguments.get(4), false)?;
         let mut input_cells = 0u64;
         let mut max_rows = 0u64;
         let mut max_columns = 0u64;
@@ -176,7 +174,7 @@ impl WorksheetHost<'_> {
             function,
             top_labels,
             left_labels,
-            link: false,
+            link,
             data_refs,
         };
         let destination = (area.first_row, area.first_column);
@@ -185,9 +183,13 @@ impl WorksheetHost<'_> {
             range.worksheet,
             destination,
             &settings,
-        );
+        ).map_err(|_| invalid())?;
+        if output.len() as u64 > available {
+            return Err(HostError::new(28, "VBA consolidation cell limit exceeded"));
+        }
         let mut changed: Option<CellRange> = None;
-        for &((row, column), _) in &output {
+        for edit in &output {
+            let (row, column) = (edit.row, edit.column);
             if row > super::MAX_ROW
                 || column > super::MAX_COLUMN
                 || target.merge_at(row, column).is_some()
@@ -271,6 +273,61 @@ End Sub
     }
 
     #[test]
+    fn vba_consolidates_with_live_links_and_an_outline() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub LinkReports()
+    Dim first As Worksheet, second As Worksheet
+    Set first = Worksheets.Add(After:=Worksheets(1))
+    first.Name = "North!'24"
+    first.Range("A1:B1").Value2 = Array("Region", "Sales")
+    first.Range("A2:B2").Value2 = Array("East", 4)
+    first.Range("A3").Value2 = "West"
+    first.Visible = xlSheetVeryHidden
+    Set second = Worksheets.Add(After:=Worksheets(1))
+    second.Name = "South"
+    second.Range("A1:B1").Value2 = Array("Region", "Sales")
+    second.Range("A2:B2").Value2 = Array("West", 3)
+    second.Range("A3:B3").Value2 = Array("East", 8)
+    Worksheets(1).Range("D2").Consolidate _
+        Sources:=Array("'North!''24'!R1C1:R3C2", "South!R1C1:R3C2"), _
+        Function:=xlSum, TopRow:=True, LeftColumn:=True, CreateLinks:=True
+    CheckTotals
+End Sub
+Sub CheckTotals()
+    With Worksheets(1)
+        Debug.Print .Range("F2").Value2, .Range("E3").Value2, .Range("E4").Value2
+        Debug.Print .Range("D5").Value2, .Range("F5").Value2
+        Debug.Print .Range("D8").Value2, .Range("F8").Value2
+    End With
+End Sub
+Sub UpdateTotals()
+    Worksheets("North!'24").Range("B2") = 40
+    Worksheets("North!'24").Range("B3") = 6
+    CheckTotals
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, code, "LinkReports", &[]).unwrap();
+        let expected = ["Sales\tNorth!'24\tSouth", "East\t12", "West\t3"];
+        assert_eq!(result.immediate_output, expected);
+        let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let opened = open(saved).unwrap();
+        let mut reopened = Document::new(opened.presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let grid = ibis_doc_model::sheet_calc::sheet_of_slide(&reopened.presentation().slides[0]).unwrap();
+        assert!(grid.data_consolidate.as_ref().unwrap().link);
+        assert_eq!(grid.outline_rows.keys().copied().collect::<Vec<_>>(), [2, 3, 5, 6]);
+        assert!(grid.cell(2, 5).unwrap().formula.as_ref().unwrap().contains("'North!''24'!B2"));
+        let updated = run_workbook_macro(&mut reopened, sheet, code, "UpdateTotals", &[]).unwrap();
+        assert_eq!(updated.immediate_output, ["Sales\tNorth!'24\tSouth", "East\t48", "West\t9"]);
+        assert!(reopened.undo());
+        let undone = run_workbook_macro(&mut reopened, sheet, code, "CheckTotals", &[]).unwrap();
+        assert_eq!(undone.immediate_output, expected);
+    }
+
+    #[test]
     fn vba_consolidates_qualified_sources_and_reopens_the_saved_settings() {
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut document = Document::new(opened.presentation);
@@ -298,7 +355,7 @@ Sub CreateTotals()
     Worksheets(1).Range("D2").Consolidate Sources:=Array("Unknown!R1C1")
     Debug.Print Err.Number
     Err.Clear
-    Worksheets(1).Range("D2").Consolidate CreateLinks:=True
+    Worksheets(1).Range("D2").Consolidate Sources:=Array("Sheet1!R1C1"), CreateLinks:=True
     Debug.Print Err.Number
 End Sub
 Sub InspectTotals()

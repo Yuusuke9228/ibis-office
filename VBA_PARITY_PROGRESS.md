@@ -1008,7 +1008,8 @@ Windows Excel comparison for these changes is deferred until the implementation 
 ### Consolidating worksheet ranges from VBA
 
 - Range.Consolidate supports unlinked in-workbook sources with explicit or saved source arrays, positional alignment or row and column labels, and the existing worksheet consolidation functions. Source addresses accept absolute R1C1 notation and quoted worksheet names. The three Consolidation properties expose the retained settings. Tests cover a VeryHidden source, quoted names with both apostrophes and exclamation marks, missing sources and save/reopen through XLSX dataRef records. Category consolidation also aligns reordered labels and preserves numeric header values as numbers.
-- Linked output and cross-workbook consolidation remain to be implemented. Windows Excel comparison also needs to check defaults, the source strings returned for several workbook types, labels, error numbers and Change/Calculate event delivery.
+- CreateLinks now writes formulas for in-workbook source cells and inserts outlined detail rows followed by live totals. The Rust regression combines reordered labels and a VeryHidden source, fills an originally blank source cell, reopens the XLSX, and verifies dependency recalculation and Undo. All three targeted consolidation tests passed (`target/vba-gates-14/LinkedConsolidate.log`).
+- Cross-workbook sources and the native default collapse state remain open. Windows Excel comparison also needs to check linked layout and formulas, defaults, the source strings returned for several workbook types, labels, error numbers and Change/Calculate event delivery. See [Range.Consolidate](https://learn.microsoft.com/en-us/office/vba/api/excel.range.consolidate).
 
 ### Turkish regional fallback
 

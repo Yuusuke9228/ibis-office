@@ -4458,8 +4458,19 @@ pub fn consolidation_cells(
     slide: SlideId,
     destination: (u32, u32),
     consolidate: &crate::sheet::DataConsolidate,
-) -> Vec<((u32, u32), CellValue)> {
+) -> Result<Vec<CellEdit>, EditError> {
+    Ok(consolidation_plan(presentation, slide, destination, consolidate)?.0)
+}
+
+fn consolidation_plan(
+    presentation: &Presentation,
+    slide: SlideId,
+    destination: (u32, u32),
+    consolidate: &crate::sheet::DataConsolidate,
+) -> Result<(Vec<CellEdit>, Vec<std::ops::Range<u32>>), EditError> {
     struct SourceData {
+        qualifier: String,
+        label: String,
         cells: std::collections::BTreeMap<(u32, u32), CellValue>,
         range: CellRange,
     }
@@ -4509,7 +4520,13 @@ pub fn consolidation_cells(
         };
 
         let Some(tslide) = target_slide else { continue };
+        if consolidate.link && tslide == slide {
+            return Err(EditError::IndexOutOfRange);
+        }
         let Ok(sh) = sheet_of(presentation, tslide) else { continue };
+        let name = presentation.workbook.as_ref().and_then(|book| {
+            book.sheets.iter().find(|entry| entry.worksheet_id() == Some(tslide))
+        }).map(|entry| entry.name.as_str()).unwrap_or_default();
 
         let clean = cell_part.replace('$', "");
         let Some(range) = parse_range_spec(&clean) else { continue };
@@ -4524,11 +4541,16 @@ pub fn consolidation_cells(
                 }
             }
         }
-        sources.push(SourceData { cells, range });
+        sources.push(SourceData {
+            qualifier: ibis_calc::formula::quote_sheet(name),
+            label: name.to_owned(),
+            cells,
+            range,
+        });
     }
 
     if sources.is_empty() {
-        return Vec::new();
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let aggregate = |nums: &[f64], func: crate::sheet::ConsolidateFunction| -> f64 {
@@ -4578,6 +4600,15 @@ pub fn consolidation_cells(
 
     let (dest_row, dest_col) = destination;
     let mut outputs: Vec<((u32, u32), CellValue)> = Vec::new();
+    let mut links = std::collections::BTreeMap::<(u32, u32), Vec<(usize, u32, u32)>>::new();
+    let mut collect = |samples: &mut Vec<f64>, destination, index, source: &SourceData, address| {
+        if consolidate.link {
+            let (row, column) = address;
+            links.entry(destination).or_default().push((index, row, column));
+        } else if let Some(n) = source.cells.get(&address).and_then(sample) {
+            samples.push(n);
+        }
+    };
 
     if consolidate.top_labels || consolidate.left_labels {
         let mut col_labels: Vec<(String, CellValue)> = Vec::new();
@@ -4620,12 +4651,10 @@ pub fn consolidation_cells(
             for (i, (rlabel, _)) in row_labels.iter().enumerate() {
                 for (j, (clabel, _)) in col_labels.iter().enumerate() {
                     let mut nums = Vec::new();
-                    for src in &sources {
+                    for (index, src) in sources.iter().enumerate() {
                         for mr in src.rows_for(rlabel, true) {
                             for mc in src.columns_for(clabel, true) {
-                                if let Some(n) = src.cells.get(&(mr, mc)).and_then(sample) {
-                                    nums.push(n);
-                                }
+                                collect(&mut nums, (dest_row + 1 + i as u32, dest_col + 1 + j as u32), index, src, (mr, mc));
                             }
                         }
                     }
@@ -4643,14 +4672,12 @@ pub fn consolidation_cells(
             for rel_r in 1..=max_data_rows {
                 for (j, (clabel, _)) in col_labels.iter().enumerate() {
                     let mut nums = Vec::new();
-                    for src in &sources {
+                    for (index, src) in sources.iter().enumerate() {
                         let r0 = src.range.first_row;
                         let row = r0 + rel_r;
                         if row <= src.range.last_row {
                             for mc in src.columns_for(clabel, false) {
-                                if let Some(n) = src.cells.get(&(row, mc)).and_then(sample) {
-                                    nums.push(n);
-                                }
+                                collect(&mut nums, (dest_row + rel_r, dest_col + j as u32), index, src, (row, mc));
                             }
                         }
                     }
@@ -4668,14 +4695,12 @@ pub fn consolidation_cells(
             for rel_c in 1..=max_data_cols {
                 for (i, (rlabel, _)) in row_labels.iter().enumerate() {
                     let mut nums = Vec::new();
-                    for src in &sources {
+                    for (index, src) in sources.iter().enumerate() {
                         let c0 = src.range.first_column;
                         let col = c0 + rel_c;
                         if col <= src.range.last_column {
                             for mr in src.rows_for(rlabel, false) {
-                                if let Some(n) = src.cells.get(&(mr, col)).and_then(sample) {
-                                    nums.push(n);
-                                }
+                                collect(&mut nums, (dest_row + i as u32, dest_col + rel_c), index, src, (mr, col));
                             }
                         }
                     }
@@ -4693,10 +4718,10 @@ pub fn consolidation_cells(
         for r in 0..max_r {
             for c in 0..max_c {
                 let mut nums = Vec::new();
-                for src in &sources {
+                for (index, src) in sources.iter().enumerate() {
                     let target = (src.range.first_row + r, src.range.first_column + c);
-                    if let Some(n) = src.cells.get(&target).and_then(sample) {
-                        nums.push(n);
+                    if target.0 <= src.range.last_row && target.1 <= src.range.last_column {
+                        collect(&mut nums, (dest_row + r, dest_col + c), index, src, target);
                     }
                 }
                 if !nums.is_empty() {
@@ -4707,7 +4732,82 @@ pub fn consolidation_cells(
         }
     }
 
-    outputs
+    if !consolidate.link {
+        return Ok((outputs.into_iter().map(|((row, column), value)| {
+            CellEdit { row, column, input: CellInput::Value(value) }
+        }).collect(), Vec::new()));
+    }
+
+    // Group the contributing cells by source row. Repeated matching column
+    // labels in one source row take separate detail rows for that output column.
+    use std::collections::BTreeMap;
+    let mut rows = BTreeMap::<u32, (Vec<CellEdit>, BTreeMap<(usize, u32, usize), Vec<(u32, u32)>>)>::new();
+    let data_start = dest_col + u32::from(consolidate.left_labels);
+    for ((row, column), value) in outputs {
+        rows.entry(row).or_default().0.push(CellEdit {
+            row,
+            column: column + u32::from(column >= data_start),
+            input: CellInput::Value(value),
+        });
+    }
+    for ((row, column), inputs) in links {
+        let details = &mut rows.entry(row).or_default().1;
+        let mut repeats = BTreeMap::<_, usize>::new();
+        for (source, row, input) in inputs {
+            let count = repeats.entry((source, row)).or_default();
+            details.entry((source, row, *count)).or_default().push((column + 1, input));
+            *count += 1;
+        }
+    }
+
+    let function = match consolidate.function {
+        crate::sheet::ConsolidateFunction::Sum => "SUM",
+        crate::sheet::ConsolidateFunction::Average => "AVERAGE",
+        crate::sheet::ConsolidateFunction::Count => "COUNTIF",
+        crate::sheet::ConsolidateFunction::CountNums => "COUNT",
+        crate::sheet::ConsolidateFunction::Max => "MAX",
+        crate::sheet::ConsolidateFunction::Min => "MIN",
+        crate::sheet::ConsolidateFunction::Product => "PRODUCT",
+        crate::sheet::ConsolidateFunction::StdDev => "STDEV",
+        crate::sheet::ConsolidateFunction::StdDevp => "STDEVP",
+        crate::sheet::ConsolidateFunction::Var => "VAR",
+        crate::sheet::ConsolidateFunction::Varp => "VARP",
+    };
+    let mut edits = Vec::new();
+    let mut outline = Vec::new();
+    let mut inserted = 0u32;
+    for (row, (labels, details)) in rows {
+        let start = row.checked_add(inserted).ok_or(EditError::IndexOutOfRange)?;
+        let mut next = start;
+        let mut totals = std::collections::BTreeSet::new();
+        for ((source, source_row, _), values) in details {
+            let source = &sources[source];
+            edits.push(CellEdit { row: next, column: data_start, input: CellInput::Value(CellValue::Text(source.label.clone())) });
+            for (column, input) in values {
+                let address = format!("{}!{}", source.qualifier, crate::sheet::cell_name(input, source_row));
+                let formula = format!("IF(ISBLANK({address}),\"\",{address})");
+                edits.push(CellEdit { row: next, column, input: CellInput::Formula(formula) });
+                totals.insert(column);
+            }
+            next = next.checked_add(1).ok_or(EditError::IndexOutOfRange)?;
+        }
+        if start != next {
+            outline.push(start..next);
+        }
+        inserted = inserted.checked_add(next - start).ok_or(EditError::IndexOutOfRange)?;
+        for mut label in labels {
+            label.row = next;
+            edits.push(label);
+        }
+        for column in totals {
+            let first = crate::sheet::cell_name(column, start);
+            let last = crate::sheet::cell_name(column, next - 1);
+            let extra = if function == "COUNTIF" { ",\"<>\"" } else { "" };
+            let formula = format!("{function}({first}:{last}{extra})");
+            edits.push(CellEdit { row: next, column, input: CellInput::Formula(formula) });
+        }
+    }
+    Ok((edits, outline))
 }
 
 fn apply_consolidate(
@@ -4717,12 +4817,24 @@ fn apply_consolidate(
     consolidate: crate::sheet::DataConsolidate,
 ) -> Result<Command, EditError> {
     let inverse = snapshot(presentation);
+    let (outputs, outline) = consolidation_plan(presentation, slide, destination, &consolidate)?;
+    if consolidate.link {
+        set_cells(presentation, slide, outputs)?;
+        let sheet = sheet_mut(presentation, slide)?;
+        for details in outline {
+            for row in details {
+                sheet.outline_rows.entry(row).or_insert(1);
+            }
+        }
+        sheet.data_consolidate = Some(consolidate);
+        return Ok(inverse);
+    }
+
     let index = workbook_index(presentation, slide)?;
     let d1904 = date1904(presentation);
-    let outputs = consolidation_cells(presentation, slide, destination, &consolidate);
     let sheet = sheet_of(presentation, slide)?;
-    for &((row, column), _) in &outputs {
-        check_bounds(sheet, row, column)?;
+    for edit in &outputs {
+        check_bounds(sheet, edit.row, edit.column)?;
     }
     sheet_mut(presentation, slide)?.data_consolidate = Some(consolidate);
 
@@ -4730,8 +4842,9 @@ fn apply_consolidate(
     {
         let sheet = sheet_mut(presentation, slide)?;
         let default_idx = sheet.style_index(default.clone());
-        for &((r, c), ref val) in &outputs {
-            check_bounds(sheet, r, c)?;
+        for CellEdit { row: r, column: c, input } in &outputs {
+            let (&r, &c) = (r, c);
+            let CellInput::Value(val) = input else { unreachable!() };
             let text = display_text(val, &default, d1904);
             let kind = CellKind::of(val);
             sheet.put_cell(
@@ -4754,8 +4867,8 @@ fn apply_consolidate(
     }
 
     let mut changed = Vec::new();
-    for &((r, c), _) in &outputs {
-        changed.push((index, r, c));
+    for edit in outputs {
+        changed.push((index, edit.row, edit.column));
     }
     recalculate_cells(presentation, &changed)?;
     Ok(inverse)
