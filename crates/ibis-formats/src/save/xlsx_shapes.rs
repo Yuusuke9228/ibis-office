@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ibis_doc_model::{MediaFormat, MediaId, ObjectPlacement, Presentation, Shape, ShapeId, ShapeKind, Slide};
+use ibis_doc_model::{EmuRect, GroupMember, ShapeGroup, MediaFormat, MediaId, ObjectPlacement, Presentation, Shape, ShapeId, ShapeKind, Slide};
 use ibis_ooxml::{NodeId, Package};
 
 use super::{SourceMap, create_drawing, sheet_of, unsupported};
@@ -39,24 +39,39 @@ pub(super) fn write_shape_edits(package: &mut Package, original: &Package, map: 
         let expected = old_slide.shapes.iter().filter(|shape| is_floating(shape) && new_slide.shape(shape.id).is_some())
             .map(|shape| shape.id).chain(added.iter().map(|shape| shape.id));
         let reordered = !expected.eq(new_slide.shapes.iter().filter(|shape| is_floating(shape)).map(|shape| shape.id));
-        if added.is_empty() && removed.is_empty() && !reordered {
+        let write_groups = old_slide.groups.is_empty() && !new_slide.groups.is_empty();
+        if added.is_empty() && removed.is_empty() && !reordered && !write_groups {
             continue;
         }
         let index = workbook.sheets.iter().position(|s| s.slide == Some(new_slide.id)).ok_or_else(|| unsupported("このシートの変更"))?;
         let sheet_part = map.sheet_parts.get(index).cloned().flatten().ok_or_else(|| unsupported("このシートの変更"))?;
+        let mut retained_groups = HashSet::new();
+        if !removed.is_empty() {
+            fn collect_group_ids<'a>(group: &'a ShapeGroup, ids: &mut HashSet<&'a str>) {
+                ids.insert(&group.native_id);
+                for member in &group.children {
+                    if let GroupMember::Group(group) = member {
+                        collect_group_ids(group, ids);
+                    }
+                }
+            }
+            for group in &new_slide.groups {
+                collect_group_ids(group, &mut retained_groups);
+            }
+        }
         for shape in &removed {
             match &shape.kind {
                 // Slicers, timelines, and form controls are removed with their parts, apart.
                 ShapeKind::Slicer(_) | ShapeKind::Timeline(_) | ShapeKind::Control(_) => {}
                 ShapeKind::Chart(_) => {
                     let source = map.charts.iter().find(|s| s.shape == shape.id).ok_or_else(|| unsupported("このグラフの削除"))?;
-                    remove_anchor(package, &source.drawing, source.frame_id.as_deref().unwrap_or(""), "graphicFrame")?;
+                    remove_anchor(package, &source.drawing, source.frame_id.as_deref().unwrap_or(""), "graphicFrame", &retained_groups)?;
                     remove_chart_parts(package, &source.drawing, &source.chart)?;
                     handled.insert(shape.id);
                 }
                 _ => {
                     let source = map.shapes.iter().find(|s| s.shape == shape.id).ok_or_else(|| unsupported("この図形の削除"))?;
-                    remove_anchor(package, &source.drawing, &source.c_nv_pr_id, "")?;
+                    remove_anchor(package, &source.drawing, &source.c_nv_pr_id, "", &retained_groups)?;
                     handled.insert(shape.id);
                 }
             }
@@ -87,7 +102,7 @@ pub(super) fn write_shape_edits(package: &mut Package, original: &Package, map: 
                 None => create_drawing(package, &sheet_part)?,
             };
             let id = add_shape(package, original, &drawing, new_sheet, shape, new_slide, current, &mut media, new_charts, chart_data)?;
-            if reordered {
+            if reordered || write_groups {
                 new_ids.insert(shape.id, (drawing, id.to_string()));
             }
             handled.insert(shape.id);
@@ -106,8 +121,122 @@ pub(super) fn write_shape_edits(package: &mut Package, original: &Package, map: 
                 reorder_anchors(package, &drawing, &by_id)?;
             }
         }
+        if write_groups {
+            write_added_groups(package, new_sheet, new_slide, &new_ids)?;
+        }
     }
     Ok(handled)
+}
+
+/// New groups are assembled from their serialized leaves so their picture and
+/// chart relationships stay attached to the drawing.
+fn write_added_groups(
+    package: &mut Package,
+    sheet: &ibis_doc_model::Sheet,
+    slide: &Slide,
+    ids: &HashMap<ShapeId, (String, String)>,
+) -> Result<(), Error> {
+    use ibis_ooxml::XmlDocument;
+
+    let fail = || unsupported("この図形グループの複製");
+    let leaves: Vec<_> = slide.groups.iter().flat_map(ShapeGroup::leaf_shape_ids).collect();
+    let first = *leaves.first().ok_or_else(fail)?;
+    let (drawing, _) = ids.get(&first).ok_or_else(fail)?;
+    let document = package.xml_mut(drawing)?;
+    let root = document.root_element().ok_or_else(fail)?;
+    let prefixes = Prefixes::drawing(document, root);
+    let mut next_id = document.descendants(root).into_iter()
+        .filter(|&node| document.local_name(node) == "cNvPr")
+        .filter_map(|node| document.attr(node, "id")?.parse::<u32>().ok()).max().unwrap_or(0);
+    let anchors: HashMap<_, _> = document.elements(root).enumerate()
+        .filter(|&(_, anchor)| ANCHORS.contains(&document.local_name(anchor)))
+        .filter_map(|(order, anchor)| {
+            let properties = document.descendants(anchor).into_iter()
+                .find(|&node| document.local_name(node) == "cNvPr")?;
+            Some((document.attr(properties, "id")?.to_owned(), (anchor, order)))
+        }).collect();
+    let anchor_by_shape: HashMap<_, _> = leaves.iter().map(|id| {
+        let (_, native) = ids.get(id).filter(|(part, _)| part == drawing).ok_or_else(fail)?;
+        let (anchor, order) = *anchors.get(native).ok_or_else(fail)?;
+        let child = document.elements(anchor).find(|&node| {
+            matches!(document.local_name(node), "sp" | "pic" | "cxnSp" | "graphicFrame" | "AlternateContent")
+        }).ok_or_else(fail)?;
+        Ok((*id, (anchor, child, order)))
+    }).collect::<Result<_, Error>>()?;
+
+    fn bounds(slide: &Slide, group: &ShapeGroup) -> Option<EmuRect> {
+        let leaves = group.leaf_shape_ids();
+        let mut frames = leaves.iter().map(|id| slide.shape(*id).map(super::worksheet_anchor_frame));
+        let first = frames.next()??;
+        frames.try_fold(first, |old, next| {
+            let next = next?;
+            let x = old.x.min(next.x);
+            let y = old.y.min(next.y);
+            Some(EmuRect::new(x, y, (old.x + old.width).max(next.x + next.width) - x,
+                (old.y + old.height).max(next.y + next.height) - y))
+        })
+    }
+
+    fn materialize(
+        document: &mut XmlDocument, prefixes: &Prefixes, slide: &Slide, group: &ShapeGroup,
+        anchors: &HashMap<ShapeId, (NodeId, NodeId, usize)>, next_id: &mut u32,
+    ) -> Result<NodeId, Error> {
+        let fail = || unsupported("この図形グループの複製");
+        let frame = bounds(slide, group).ok_or_else(fail)?;
+        *next_id = next_id.checked_add(1).ok_or_else(fail)?;
+        let (p, a) = (&prefixes.p, &prefixes.a);
+        let (x, y, w, h) = (frame.x, frame.y, frame.width.max(1), frame.height.max(1));
+        // The child coordinate system matches sheet coordinates. The source
+        // transforms have already been applied to the individual leaf frames.
+        let soft_edge = group.soft_edge.map_or_else(String::new, |radius| {
+            format!("<{a}effectLst><{a}softEdge rad=\"{radius}\"/></{a}effectLst>")
+        });
+        let group_node = prefixes.import(document, &format!(
+            "<{p}grpSp><{p}nvGrpSpPr><{p}cNvPr id=\"{}\" name=\"{}\"/><{p}cNvGrpSpPr/></{p}nvGrpSpPr><{p}grpSpPr><{a}xfrm><{a}off x=\"{x}\" y=\"{y}\"/><{a}ext cx=\"{w}\" cy=\"{h}\"/><{a}chOff x=\"{x}\" y=\"{y}\"/><{a}chExt cx=\"{w}\" cy=\"{h}\"/></{a}xfrm>{soft_edge}</{p}grpSpPr></{p}grpSp>",
+            *next_id, escape(&group.name),
+        ))?;
+        for member in &group.children {
+            let child = match member {
+                GroupMember::Shape(id) => {
+                    let (_, child, _) = anchors.get(id).ok_or_else(fail)?;
+                    document.detach(*child);
+                    *child
+                }
+                GroupMember::Group(group) => materialize(document, prefixes, slide, group, anchors, next_id)?,
+            };
+            document.insert(group_node, document.children(group_node).len(), child);
+        }
+        Ok(group_node)
+    }
+
+    for group in &slide.groups {
+        let leaves = group.leaf_shape_ids();
+        let first = *leaves.first().ok_or_else(fail)?;
+        let placement = slide.shape_placements.get(&first).copied().unwrap_or_default();
+        let print = slide.shape_prints.get(&first).copied().unwrap_or(true);
+        if leaves.iter().any(|id| slide.shape_placements.get(id).copied().unwrap_or_default() != placement
+            || slide.shape_prints.get(id).copied().unwrap_or(true) != print)
+        {
+            return Err(fail());
+        }
+        let frame = bounds(slide, group).ok_or_else(fail)?;
+        let xml = drawing_anchor_xml(sheet, &prefixes.p, frame, placement, false, "");
+        let group_anchor = prefixes.import(document, &xml)?;
+        let group_node = materialize(document, &prefixes, slide, group, &anchor_by_shape, &mut next_id)?;
+        let client = document.child(group_anchor, "clientData").ok_or_else(fail)?;
+        document.insert_before(client, group_node);
+        if !print {
+            document.set_attr(client, "fPrintsWithSheet", "0");
+        }
+        let first_anchor = leaves.iter().filter_map(|id| anchor_by_shape.get(id))
+            .min_by_key(|(_, _, order)| *order).ok_or_else(fail)?.0;
+        document.insert_before(first_anchor, group_anchor);
+        for id in leaves {
+            let (anchor, _, _) = anchor_by_shape.get(&id).ok_or_else(fail)?;
+            document.detach(*anchor);
+        }
+    }
+    Ok(())
 }
 
 fn reorder_anchors(package: &mut Package, drawing: &str, positions: &HashMap<String, usize>) -> Result<(), Error> {
@@ -133,12 +262,38 @@ fn reorder_anchors(package: &mut Package, drawing: &str, positions: &HashMap<Str
 
 /// The anchor holding the element with `cNvPr` id `id` (of local name
 /// `kind` if given) detached.
-fn remove_anchor(package: &mut Package, drawing: &str, id: &str, kind: &str) -> Result<(), Error> {
+fn remove_anchor(
+    package: &mut Package, drawing: &str, id: &str, kind: &str, retained_groups: &HashSet<&str>,
+) -> Result<(), Error> {
     let doc = package.xml_mut(drawing)?;
     let root = doc.root_element().ok_or_else(|| Error::new("描画の XML が空です"))?;
     let c_nv_pr = doc.descendants(root).into_iter().find(|&n| doc.local_name(n) == "cNvPr" && doc.attr(n, "id") == Some(id) && (kind.is_empty() || doc.parent(n).and_then(|p| doc.parent(p)).is_some_and(|f| doc.local_name(f) == kind)));
     let mut at = c_nv_pr;
     while let Some(n) = at {
+        if let Some(group) = doc.parent(n).filter(|&parent| doc.local_name(parent) == "grpSp") {
+            doc.detach(n);
+            // Remove only now-empty groups. Preserve extension or fallback
+            // children the model could not read.
+            let mut node = group;
+            while doc.elements(node).all(|child| matches!(doc.local_name(child), "nvGrpSpPr" | "grpSpPr")) {
+                let native_id = doc.path(node, &["nvGrpSpPr", "cNvPr"])
+                    .and_then(|properties| doc.attr(properties, "id"));
+                if native_id.is_some_and(|id| retained_groups.contains(id)) {
+                    break;
+                }
+                let Some(parent) = doc.parent(node) else { break };
+                doc.detach(node);
+                if ANCHORS.contains(&doc.local_name(parent)) {
+                    doc.detach(parent);
+                    break;
+                }
+                if doc.local_name(parent) != "grpSp" {
+                    break;
+                }
+                node = parent;
+            }
+            return Ok(());
+        }
         if ANCHORS.contains(&doc.local_name(n)) {
             doc.detach(n);
             return Ok(());
@@ -418,32 +573,78 @@ fn ex_cells(current: &Presentation, refs: &[super::super::pptx_chart_data::Serie
     })
 }
 
+fn drawing_anchor_xml(
+    sheet: &ibis_doc_model::Sheet, xdr: &str, frame: EmuRect, placement: ObjectPlacement,
+    picture: bool, body: &str,
+) -> String {
+    let (xs, ys) = (sheet.column_offsets(), sheet.row_offsets());
+    let cell = |offsets: &[i64], v: i64| -> (usize, i64) {
+        let i = offsets.partition_point(|&o| o <= v).saturating_sub(1).min(offsets.len().saturating_sub(2));
+        (i, v - offsets.get(i).copied().unwrap_or(0))
+    };
+    let ((c0, co0), (r0, ro0)) = (cell(&xs, frame.x), cell(&ys, frame.y));
+    let ((c1, co1), (r1, ro1)) = (cell(&xs, frame.x + frame.width), cell(&ys, frame.y + frame.height));
+    let corner = |name: &str, c: usize, co: i64, r: usize, ro: i64| format!("<{xdr}{name}><{xdr}col>{c}</{xdr}col><{xdr}colOff>{co}</{xdr}colOff><{xdr}row>{r}</{xdr}row><{xdr}rowOff>{ro}</{xdr}rowOff></{xdr}{name}>");
+    match placement {
+        ObjectPlacement::MoveOnly if picture => {
+            format!("<{xdr}oneCellAnchor>{}<{xdr}ext cx=\"{}\" cy=\"{}\"/>{body}<{xdr}clientData/></{xdr}oneCellAnchor>", corner("from", c0, co0, r0, ro0), frame.width, frame.height)
+        }
+        ObjectPlacement::MoveOnly => {
+            format!("<{xdr}twoCellAnchor editAs=\"oneCell\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
+        }
+        ObjectPlacement::Free => {
+            format!("<{xdr}absoluteAnchor><{xdr}pos x=\"{}\" y=\"{}\"/><{xdr}ext cx=\"{}\" cy=\"{}\"/>{body}<{xdr}clientData/></{xdr}absoluteAnchor>", frame.x, frame.y, frame.width, frame.height)
+        }
+        ObjectPlacement::MoveAndSize => {
+            format!("<{xdr}twoCellAnchor editAs=\"twoCell\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
+        }
+    }
+}
+
 /// A new shape's anchor in the sheet's drawing, at its frame: a chart (`ex`: a chartEx one, in its alternate-content
 /// wrapper) or a picture or another shape, with the relationship `rel` it shows.
 fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Sheet, shape: &Shape, slide: &Slide, rel: Option<String>, ex: bool) -> Result<u32, Error> {
+    use crate::save::pptx_links;
+
+    let link = slide.shape_links.get(&shape.id);
+    let mut links: Vec<_> = link.into_iter().cloned().collect();
+    if let Some(body) = shape.text_body() {
+        links.extend(body.paragraphs.iter().flat_map(|paragraph| &paragraph.runs)
+            .filter_map(|run| run.style.link.clone()));
+    }
+    links.sort_by_key(|link| format!("{link:?}"));
+    links.dedup();
+    let link_ids = if links.is_empty() {
+        HashMap::new()
+    } else {
+        let ids = pptx_links::link_rels(package, drawing, &links, &HashMap::new())?;
+        if links.iter().any(|link| !ids.contains_key(link)) {
+            return Err(unsupported("この図形のハイパーリンク"));
+        }
+        ids
+    };
     let formula = slide.shape_formulas.get(&shape.id).map(String::as_str);
     let placement = slide.shape_placements.get(&shape.id).copied().unwrap_or(if matches!(shape.kind, ShapeKind::Picture(_)) {
         ObjectPlacement::MoveOnly
     } else {
         ObjectPlacement::MoveAndSize
     });
-    let (xs, ys) = (sheet.column_offsets(), sheet.row_offsets());
-    let cell = |offsets: &[i64], v: i64| -> (usize, i64) {
-        let i = offsets.partition_point(|&o| o <= v).saturating_sub(1).min(offsets.len().saturating_sub(2));
-        (i, v - offsets.get(i).copied().unwrap_or(0))
-    };
     let frame = shape.frame;
     let doc = package.xml_mut(drawing)?;
     let root = doc.root_element().ok_or_else(|| Error::new("描画の XML が空です"))?;
     let id = 1 + doc.descendants(root).into_iter().filter(|&n| doc.local_name(n) == "cNvPr").filter_map(|n| doc.attr(n, "id")?.parse::<u32>().ok()).max().unwrap_or(0);
     let x = Prefixes::drawing(doc, root);
     let xdr = x.p.clone();
-    let body = match &shape.kind {
-        ShapeKind::Chart(_) if ex => super::super::pptx_new_chart::frame_ex_sheet_xml(&x.p, &x.a, &x.r, id, &crate::chart_name(id - 1), rel.as_deref().unwrap_or("")),
-        ShapeKind::Chart(_) => super::super::pptx_new_chart::frame_xml(&x.p, &x.a, &x.r, id, &crate::chart_name(id - 1), frame, rel.as_deref().unwrap_or("")),
-        _ => shape_xml(&x, shape, id, rel.as_deref())?,
-    }
-    .replace(&format!("<{xdr}nvPr/>"), "");
+    let (body, link_xml) = pptx_links::with_link_ids(link_ids, || {
+        let body = match &shape.kind {
+            ShapeKind::Chart(_) if ex => super::super::pptx_new_chart::frame_ex_sheet_xml(&x.p, &x.a, &x.r, id, &crate::chart_name(id - 1), rel.as_deref().unwrap_or("")),
+            ShapeKind::Chart(_) => super::super::pptx_new_chart::frame_xml(&x.p, &x.a, &x.r, id, &crate::chart_name(id - 1), frame, rel.as_deref().unwrap_or("")),
+            _ => shape_xml(&x, shape, id, rel.as_deref())?,
+        };
+        let tooltip = slide.shape_link_tooltips.get(&shape.id).map(String::as_str);
+        Ok::<_, Error>((body, link.and_then(|link| pptx_links::hlink_xml(&x, link, tooltip))))
+    })?;
+    let body = body.replace(&format!("<{xdr}nvPr/>"), "");
     let body = if let Some(f) = formula {
         if matches!(shape.kind, ShapeKind::Picture(_)) {
             let f_tag = format!("<{xdr}f>{}</{xdr}f></{xdr}pic>", escape(f));
@@ -456,23 +657,7 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
         body
     };
     let frame = if super::has_regular_anchor(shape) { super::worksheet_anchor_frame(shape) } else { frame };
-    let ((c0, co0), (r0, ro0)) = (cell(&xs, frame.x), cell(&ys, frame.y));
-    let ((c1, co1), (r1, ro1)) = (cell(&xs, frame.x + frame.width), cell(&ys, frame.y + frame.height));
-    let corner = |name: &str, c: usize, co: i64, r: usize, ro: i64| format!("<{xdr}{name}><{xdr}col>{c}</{xdr}col><{xdr}colOff>{co}</{xdr}colOff><{xdr}row>{r}</{xdr}row><{xdr}rowOff>{ro}</{xdr}rowOff></{xdr}{name}>");
-    let anchor = match placement {
-        ObjectPlacement::MoveOnly if matches!(shape.kind, ShapeKind::Picture(_)) => {
-            format!("<{xdr}oneCellAnchor>{}<{xdr}ext cx=\"{}\" cy=\"{}\"/>{body}<{xdr}clientData/></{xdr}oneCellAnchor>", corner("from", c0, co0, r0, ro0), frame.width, frame.height)
-        }
-        ObjectPlacement::MoveOnly => {
-            format!("<{xdr}twoCellAnchor editAs=\"oneCell\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
-        }
-        ObjectPlacement::Free => {
-            format!("<{xdr}absoluteAnchor><{xdr}pos x=\"{}\" y=\"{}\"/><{xdr}ext cx=\"{}\" cy=\"{}\"/>{body}<{xdr}clientData/></{xdr}absoluteAnchor>", frame.x, frame.y, frame.width, frame.height)
-        }
-        ObjectPlacement::MoveAndSize => {
-            format!("<{xdr}twoCellAnchor editAs=\"twoCell\">{}{}{body}<{xdr}clientData/></{xdr}twoCellAnchor>", corner("from", c0, co0, r0, ro0), corner("to", c1, co1, r1, ro1))
-        }
-    };
+    let anchor = drawing_anchor_xml(sheet, &xdr, frame, placement, matches!(shape.kind, ShapeKind::Picture(_)), &body);
     let node: NodeId = x.import(doc, &anchor)?;
     if let Some(properties) = doc.descendants(node).into_iter().find(|&n| doc.local_name(n) == "cNvPr") {
         // The shape's own name is kept (an ink stroke's `インク N` is what 「すべてのインクを消去」 finds again after the file is opened).
@@ -486,6 +671,16 @@ fn add_anchor(package: &mut Package, drawing: &str, sheet: &ibis_doc_model::Shee
             if !alt.description.is_empty() {
                 doc.set_attr(properties, "descr", &alt.description);
             }
+        }
+        if let Some(xml) = link_xml {
+            let link = x.import(doc, &xml)?;
+            doc.insert(properties, 0, link);
+        }
+        if slide.decorative_shapes.contains(&shape.id) {
+            let a = &x.a;
+            let xml = format!("<{a}extLst><{a}ext uri=\"{{C183D7F6-B498-43B3-948B-1728B52AA6E4}}\"><adec:decorative xmlns:adec=\"http://schemas.microsoft.com/office/drawing/2016/11/main\" val=\"1\"/></{a}ext></{a}extLst>");
+            let ext = x.import(doc, &xml)?;
+            doc.insert(properties, doc.children(properties).len(), ext);
         }
         if slide.aspect_locked.contains(&shape.id) {
             super::super::pptx::write_aspect_lock(doc, properties, true);

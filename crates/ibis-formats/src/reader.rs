@@ -1349,6 +1349,32 @@ fn drawing_groups(
                             && matches!(child.tag_name().name(), "sp" | "cxnSp" | "pic" | "graphicFrame" | "contentPart")
                             && !paths.contains_key(&crate::xml::element_path(child)))
                 });
+                // The worksheet copy writer normalizes geometry already applied
+                // to the leaves. Group properties it cannot reproduce stay opaque.
+                let unsupported_worksheet_metadata = if namespace.ends_with("/spreadsheetDrawing") {
+                    let nonvisual = namespace_child(node, namespace, "nvGrpSpPr");
+                    let group_properties = namespace_child(node, namespace, "grpSpPr");
+                    node.attributes().len() != 0
+                        || nonvisual.is_some_and(|node| elements(node).any(|child| {
+                            match child.tag_name().name() {
+                                "cNvPr" => elements(child).next().is_some()
+                                    || child.attributes().any(|attr| !matches!(attr.name(), "id" | "name")),
+                                "cNvGrpSpPr" => elements(child).next().is_some() || child.attributes().len() != 0,
+                                _ => true,
+                            }
+                        }))
+                        || group_properties.is_some_and(|node| {
+                            node.attributes().len() != 0 || elements(node).any(|child| {
+                                match child.tag_name().name() {
+                                    "xfrm" => false,
+                                    "effectLst" => elements(child).any(|effect| effect.tag_name().name() != "softEdge"),
+                                    _ => true,
+                                }
+                            })
+                        })
+                } else {
+                    false
+                };
                 let soft_edge = namespace_child(node, namespace, "grpSpPr")
                     .and_then(|node| namespace_child(node, DRAWING, "effectLst"))
                     .and_then(|node| namespace_child(node, DRAWING, "softEdge"))
@@ -1356,7 +1382,9 @@ fn drawing_groups(
                     .and_then(|radius| radius.parse::<i64>().ok())
                     .filter(|&radius| radius > 0);
                 output.push(GroupMember::Group(Box::new(ShapeGroup {
-                    native_id, name, has_unmodelled_children, soft_edge,
+                    native_id, name,
+                    has_unmodelled_children: has_unmodelled_children || unsupported_worksheet_metadata,
+                    soft_edge,
                     children: members(node, namespace, paths),
                 })));
             } else if let Some(&id) = paths.get(&crate::xml::element_path(node)) {

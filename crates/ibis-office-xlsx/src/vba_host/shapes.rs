@@ -1554,7 +1554,7 @@ End Sub
     }
 
     #[test]
-    fn vba_hides_worksheet_with_native_group_without_flattening_the_drawing() {
+    fn vba_hides_and_copies_worksheet_without_flattening_drawing_groups() {
         let bytes = ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap();
         let opened = ibis_formats::open(bytes).unwrap();
         let mut document = Document::new(opened.presentation);
@@ -1578,10 +1578,14 @@ End Sub
     </xdr:spPr>
 </xdr:sp>"#);
         let first = child(2, "First in group", 0);
-        let second = child(3, "Second in group", 100_000);
+        let second = child(3, "Second in group", 100_000).replace(
+            "name=\"Second in group\"/>",
+            r#"name="Second in group"><a:hlinkClick r:id="rId1" tooltip="Source website"/><a:extLst><a:ext uri="{C183D7F6-B498-43B3-948B-1728B52AA6E4}"><adec:decorative xmlns:adec="http://schemas.microsoft.com/office/drawing/2016/11/main" val="1"/></a:ext></a:extLst></xdr:cNvPr>"#,
+        );
         let group = format!(r#"
 <xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
-          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
     <xdr:absoluteAnchor>
         <xdr:pos x="100000" y="100000"/>
         <xdr:ext cx="200000" cy="100000"/>
@@ -1590,12 +1594,23 @@ End Sub
             <xdr:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="200000" cy="100000"/>
                 <a:chOff x="0" y="0"/><a:chExt cx="200000" cy="100000"/>
             </a:xfrm></xdr:grpSpPr>
-            {first}{second}
+            {first}
+            <xdr:grpSp>
+                <xdr:nvGrpSpPr><xdr:cNvPr id="4" name="Nested"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr>
+                <xdr:grpSpPr><a:xfrm><a:off x="100000" y="0"/><a:ext cx="100000" cy="100000"/>
+                    <a:chOff x="100000" y="0"/><a:chExt cx="100000" cy="100000"/>
+                </a:xfrm></xdr:grpSpPr>
+                {second}
+            </xdr:grpSp>
         </xdr:grpSp>
         <xdr:clientData/>
     </xdr:absoluteAnchor>
 </xdr:wsDr>"#);
         package.set_bytes(drawing, group.as_bytes().to_vec());
+        assert_eq!(package.add_relationship(
+            drawing, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+            "https://example.org/", true,
+        ).unwrap(), "rId1");
         let grouped = ibis_formats::open(package.save(Default::default()).unwrap()).unwrap();
         let mut document = Document::new(grouped.presentation);
         let first_sheet = document.presentation().slides[0].id;
@@ -1609,21 +1624,58 @@ Sub HideGroup()
     Set original = Worksheets(1)
     Set anchor = Worksheets.Add(After:=original)
     original.Visible = xlSheetVeryHidden
-    On Error Resume Next
     original.Copy After:=anchor
-    Debug.Print Err.Number, original.Visible, ThisWorkbook.Worksheets.Count
+    Debug.Print original.Visible, Worksheets("Sheet1 (2)").Visible, ThisWorkbook.Worksheets.Count
 End Sub
 "#;
         let result = crate::vba_host::run_workbook_macro(&mut document, first_sheet, code, "HideGroup", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["1004\t2\t2"]);
+        assert_eq!(result.immediate_output, ["2\t2\t3"]);
         let saved = grouped.source.save(document.presentation(), Default::default()).unwrap();
         let saved_package = ibis_ooxml::Package::open(saved.clone()).unwrap();
         assert_eq!(&*saved_package.read(drawing).unwrap(), group.as_bytes());
         let reread = ibis_formats::open(saved).unwrap();
-        let sheet = &reread.presentation.workbook.as_ref().unwrap().sheets[0];
-        let canvas = &sheet.hidden.as_ref().unwrap().detached_worksheet.as_ref().unwrap().canvas;
-        assert_eq!(canvas.groups[0].name, "Native pair");
-        assert_eq!(canvas.groups[0].leaf_shape_ids().len(), 2);
+        let book = reread.presentation.workbook.as_ref().unwrap();
+        let canvas = |name| {
+            &book.sheets.iter().find(|sheet| sheet.name == name).unwrap()
+                .hidden.as_ref().unwrap().detached_worksheet.as_ref().unwrap().canvas
+        };
+        let original = canvas("Sheet1");
+        let duplicate = canvas("Sheet1 (2)");
+        assert_eq!(original.groups[0].name, "Native pair");
+        assert_eq!(duplicate.groups[0].name, "Native pair");
+        let ibis_doc_model::GroupMember::Group(nested) = &duplicate.groups[0].children[1] else {
+            panic!("expected nested drawing group");
+        };
+        assert_eq!(nested.name, "Nested");
+        let original_ids = original.groups[0].leaf_shape_ids();
+        let copied_ids = duplicate.groups[0].leaf_shape_ids();
+        assert_eq!(original_ids.len(), 2);
+        assert_eq!(copied_ids.len(), 2);
+        let linked = copied_ids[1];
+        assert_eq!(duplicate.shape_links[&linked], ibis_doc_model::SlideLink::Url("https://example.org/".into()));
+        assert_eq!(duplicate.shape_link_tooltips[&linked], "Source website");
+        assert!(duplicate.decorative_shapes.contains(&linked));
+        for (before, after) in original_ids.into_iter().zip(copied_ids) {
+            assert_ne!(before, after);
+            assert_eq!(original.shape(before).unwrap().frame, duplicate.shape(after).unwrap().frame);
+            assert_eq!(original.shape_names[&before], duplicate.shape_names[&after]);
+        }
+
+        let mut document = Document::new(reread.presentation);
+        let visible = document.presentation().slides[0].id;
+        let delete = r#"
+Sub RemoveLeaf()
+    Worksheets("Sheet1 (2)").Shapes("Second in group").Delete
+End Sub
+"#;
+        crate::vba_host::run_workbook_macro(&mut document, visible, delete, "RemoveLeaf", &[]).unwrap();
+        let saved = reread.source.save(document.presentation(), Default::default()).unwrap();
+        let removed = ibis_formats::read(&saved).unwrap();
+        let copied = removed.workbook.as_deref().unwrap().sheets.iter()
+            .find(|sheet| sheet.name == "Sheet1 (2)").unwrap();
+        let canvas = &copied.hidden.as_ref().unwrap().detached_worksheet.as_ref().unwrap().canvas;
+        assert_eq!(canvas.groups[0].children.len(), 1);
+        assert_eq!(canvas.shape_names[&canvas.groups[0].leaf_shape_ids()[0]], "First in group");
     }
 
     #[test]

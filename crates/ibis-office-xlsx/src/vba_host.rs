@@ -4300,15 +4300,17 @@ impl WorksheetHost<'_> {
         sheet_names: (&str, &str),
         pending_charts: &mut Vec<charts::PendingChart>,
     ) -> Result<Vec<Command>, HostError> {
-        use ibis_doc_model::ShapeKind;
+        use ibis_doc_model::{GroupMember, ShapeGroup, ShapeId, ShapeKind};
+        use std::collections::HashMap;
 
         let unsupported = || HostError::new(1004, "Worksheet.Copy cannot preserve the sheet drawings");
-        if !original.groups.is_empty() || !original.shape_glues.is_empty() {
+        if !original.shape_glues.is_empty() || !original.group_links.is_empty() {
             return Err(unsupported());
         }
         let drawings = original.shapes.iter().filter(|shape| !matches!(shape.kind, ShapeKind::Sheet(_)));
         let mut commands = Vec::new();
         let mut shapes = Vec::new();
+        let mut copied_ids = HashMap::new();
         for (index, shape) in drawings.enumerate() {
             if index >= MAX_RANGE_OBJECTS || !matches!(shape.kind, ShapeKind::TextBox(_) | ShapeKind::Auto(_) | ShapeKind::Line(_) | ShapeKind::Picture(_) | ShapeKind::Chart(_)) {
                 return Err(unsupported());
@@ -4317,6 +4319,7 @@ impl WorksheetHost<'_> {
             let mut clone = shape.clone();
             clone.id = ids.new_shape_id();
             let shape = clone.id;
+            copied_ids.insert(previous, shape);
             if let ShapeKind::Chart(chart) = &mut clone.kind {
                 let source = source.ok_or_else(unsupported)?;
                 source.duplicate_sheet_chart(previous, shape, chart, sheet_names.0, sheet_names.1)
@@ -4344,7 +4347,8 @@ impl WorksheetHost<'_> {
                 commands.push(Command::SetShapeLinkTooltip { slide, shape, tooltip: Some(tooltip.clone()) });
             }
             if let Some(formula) = original.shape_formulas.get(&previous) {
-                commands.push(Command::SetShapeFormula { slide, shape, formula: Some(formula.clone()) });
+                let formula = ibis_calc::formula::rename_sheet(formula, sheet_names.0, sheet_names.1);
+                commands.push(Command::SetShapeFormula { slide, shape, formula: Some(formula) });
             }
             if original.hidden_shapes.contains(&previous) {
                 commands.push(Command::SetShapeHidden { slide, shape, hidden: true });
@@ -4358,6 +4362,35 @@ impl WorksheetHost<'_> {
         }
         if !shapes.is_empty() {
             commands.insert(0, Command::InsertShape { slide: destination, shapes });
+        }
+        fn copy_group(
+            group: &ShapeGroup, copied_ids: &HashMap<ShapeId, ShapeId>,
+        ) -> Option<ShapeGroup> {
+            if group.has_unmodelled_children || group.children.is_empty() {
+                return None;
+            }
+            let mut copy = group.clone();
+            copy.children = group.children.iter().map(|member| match member {
+                GroupMember::Shape(id) => copied_ids.get(id).copied().map(GroupMember::Shape),
+                GroupMember::Group(group) => Some(GroupMember::Group(Box::new(copy_group(group, copied_ids)?))),
+            }).collect::<Option<_>>()?;
+            Some(copy)
+        }
+        if !original.groups.is_empty() {
+            for group in &original.groups {
+                let leaves = group.leaf_shape_ids();
+                let mut properties = leaves.iter().map(|id| (
+                    original.shape_placements.get(id).copied().unwrap_or_default(),
+                    original.shape_prints.get(id).copied().unwrap_or(true),
+                ));
+                let first = properties.next().ok_or_else(unsupported)?;
+                if properties.any(|properties| properties != first) {
+                    return Err(unsupported());
+                }
+            }
+            let groups = original.groups.iter().map(|group| copy_group(group, &copied_ids))
+                .collect::<Option<_>>().ok_or_else(unsupported)?;
+            commands.push(Command::SetShapeGroups { slide: destination, groups });
         }
         Ok(commands)
     }
