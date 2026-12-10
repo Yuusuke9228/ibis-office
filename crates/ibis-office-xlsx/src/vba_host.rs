@@ -8500,6 +8500,7 @@ impl Host for WorksheetHost<'_> {
             | ("pivotcache", "sourcetype") => Some(3),
             ("pivottable", "name") | ("pivotfield", "name" | "caption" | "sourcename")
             | ("pivotitem", "name" | "caption" | "sourcename" | "value") => Some(8),
+            ("hyperlink", "address" | "subaddress" | "screentip" | "texttodisplay") => Some(8),
             ("pivottable", "refreshtable") | ("pivotfield", "showdetail")
             | ("pivotitem", "visible") => Some(11),
             ("pivotitem", "showdetail") => Some(12),
@@ -10548,6 +10549,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(pivot) = self.ranges.pivots.get(object).cloned() {
             return self.set_pivot_member(pivot, name, arguments, value);
+        }
+        if let Some(range) = self.hyperlink_range(object) {
+            return self.set_hyperlink_member(range, name, arguments, value);
         }
         if let Some(shape) = self.ranges.shapes.get(object) {
             return self.set_shape_member(shape, name, arguments, value);

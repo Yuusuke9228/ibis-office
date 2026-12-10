@@ -140,14 +140,20 @@ impl WorksheetHost<'_> {
                     .cell(area.first_row, area.first_column)
                     .map(|cell| cell.text.clone())
                     .or_else(|| link.display.clone())
+                    .or_else(|| link.target.clone())
+                    .or_else(|| link.location.clone())
                     .unwrap_or_default(),
             ),
             ("range", []) => Value::Object(range),
             ("application", []) => Value::Object(APPLICATION_OBJECT),
             ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            ("delete", []) => {
+                self.delete_hyperlinks(range_object.worksheet, vec![area])?;
+                Value::Empty
+            }
             (
                 "address" | "subaddress" | "screentip" | "texttodisplay" | "range" | "application"
-                | "creator",
+                | "creator" | "delete",
                 _,
             ) => {
                 return Err(HostError::new(450, "Wrong number of Hyperlink arguments"));
@@ -155,6 +161,104 @@ impl WorksheetHost<'_> {
             _ => return Ok(None),
         };
         Ok(Some(value))
+    }
+
+    pub(super) fn set_hyperlink_member(
+        &mut self,
+        range: ObjectHandle,
+        name: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(
+                450,
+                "Hyperlink properties take no arguments",
+            ));
+        }
+        let range = self.range(range)?;
+        let worksheet = range.worksheet;
+        let area = range.areas[0];
+        let sheet = self.sheet(worksheet)?;
+        let (row, column) = (area.first_row, area.first_column);
+        ensure_writable(sheet, row, column)?;
+        if sheet
+            .protection
+            .as_ref()
+            .is_some_and(|protection| !protection.allowed.insert_hyperlinks)
+            || sheet
+                .hyperlinks
+                .iter()
+                .any(|link| link.range != area && link.range.intersection(area).is_some())
+        {
+            return Err(HostError::new(
+                1004,
+                "Cannot update this worksheet hyperlink",
+            ));
+        }
+        let original = sheet
+            .hyperlinks
+            .iter()
+            .find(|link| link.range == area)
+            .ok_or_else(|| HostError::new(1004, "The worksheet hyperlink is unavailable"))?;
+        let text = hyperlink_text(Some(&value))?
+            .ok_or_else(|| HostError::new(449, "Hyperlink property requires a value"))?;
+        let nonempty = (!text.is_empty()).then(|| text.to_owned());
+        let mut link = original.clone();
+        let mut edits = Vec::new();
+        match name {
+            "address" => link.target = nonempty,
+            "subaddress" => link.location = nonempty,
+            "screentip" => link.tooltip = nonempty,
+            "texttodisplay" => {
+                link.display = Some(text.to_owned());
+                let value = CellValue::Text(text.to_owned());
+                if sheet
+                    .cell(row, column)
+                    .is_none_or(|cell| cell.formula.is_some() || cell.value != value)
+                {
+                    edits.push(CellEdit {
+                        row,
+                        column,
+                        input: CellInput::Value(value),
+                    });
+                }
+            }
+            _ => {
+                return Err(HostError::new(
+                    438,
+                    "The Hyperlink property is read-only or unavailable",
+                ));
+            }
+        }
+        if link.target.is_none() && link.location.is_none() {
+            return Err(HostError::new(1004, "The hyperlink target is empty"));
+        }
+        if link == *original && edits.is_empty() {
+            return Ok(());
+        }
+        if self.writes >= MAX_CELL_WRITES || text.len() > MAX_CELL_TEXT_BYTES - self.text_bytes {
+            return Err(HostError::new(28, "VBA hyperlink write limit exceeded"));
+        }
+        let label_cell = [CellRange {
+            last_row: row,
+            last_column: column,
+            ..area
+        }];
+        let value_changed = !edits.is_empty();
+        self.apply_cell_edits(
+            worksheet,
+            value_changed.then_some(&label_cell[..]),
+            edits,
+            text.len(),
+            vec![Command::Sheet(SheetCommand::SetHyperlink {
+                sheet: worksheet,
+                range: area,
+                link: Some(link),
+            })],
+        )?;
+        self.writes += usize::from(!value_changed);
+        Ok(())
     }
 
     pub(super) fn enumerate_hyperlinks(
@@ -417,6 +521,62 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, SaveOptions, blank_file, open};
+
+    #[test]
+    fn vba_hyperlink_properties_update_in_place_and_delete_preserves_the_cell() {
+        let book = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(book.presentation);
+        let source = r#"
+Sub SeedLinks()
+    ActiveSheet.Hyperlinks.Add Range("B2"), "https://example.org/original"
+    ActiveSheet.Hyperlinks.Add Range("C2"), "https://example.org/other"
+End Sub
+Sub EditLink()
+    Dim item As Excel.Hyperlink
+    Set item = Range("B2").Hyperlinks(1)
+    item.Address = "https://example.org/revised"
+    item.SubAddress = "Sheet1!D2"
+    item.ScreenTip = "明細"
+    item.TextToDisplay = "=report"
+    item.Address = ""
+    On Error Resume Next
+    item.SubAddress = ""
+    Debug.Print Err.Number, item.Range.Address
+End Sub
+Sub InspectLink()
+    Dim item As Excel.Hyperlink
+    Set item = Range("B2").Hyperlinks(1)
+    Debug.Print item.Address, item.SubAddress, item.ScreenTip, item.TextToDisplay
+    Debug.Print Range("B2").Value2, Range("C2").Hyperlinks(1).Address
+End Sub
+Sub DeleteLink()
+    Range("B2").Hyperlinks(1).Delete
+    Debug.Print Range("B2").Value2, Range("B2").Hyperlinks.Count, Range("C2").Hyperlinks.Count
+End Sub
+"#;
+        let run = |document: &mut Document, procedure| {
+            let worksheet = document.presentation().slides[0].id;
+            run_workbook_macro(document, worksheet, source, procedure, &[])
+                .unwrap()
+                .immediate_output
+        };
+        run(&mut document, "SeedLinks");
+        assert_eq!(run(&mut document, "EditLink"), ["1004\t$B$2"]);
+        let expected = [
+            "\tSheet1!D2\t明細\t=report",
+            "=report\thttps://example.org/other",
+        ];
+        assert_eq!(run(&mut document, "InspectLink"), expected);
+        let saved = book
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        assert_eq!(run(&mut reopened, "InspectLink"), expected);
+        assert_eq!(run(&mut reopened, "DeleteLink"), ["=report\t0\t1"]);
+        assert!(reopened.undo());
+        assert_eq!(run(&mut reopened, "InspectLink"), expected);
+    }
 
     #[test]
     fn vba_hyperlinks_add_and_enumerate_real_external_and_internal_links() {

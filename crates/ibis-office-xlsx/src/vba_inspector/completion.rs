@@ -1573,6 +1573,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("SubAddress", "String"),
                     property("ScreenTip", "String"),
                     property("TextToDisplay", "String"),
+                    property("Delete", "Sub"),
                     member("Range", Range),
                     member("Application", Application),
                     property("Creator", "Long"),
