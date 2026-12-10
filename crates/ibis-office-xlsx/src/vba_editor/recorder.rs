@@ -309,6 +309,13 @@ impl Recording {
                     }
                     continue;
                 }
+                Command::Sheet(SheetCommand::SetComment { sheet, row, column, comment }) => {
+                    capture.record_note(book, *sheet, *row, *column, comment.as_ref());
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
                 Command::Sheet(SheetCommand::SetHyperlink { sheet, range, link }) => {
                     capture.record_hyperlink(book, *sheet, *range, link.as_ref());
                     if capture.overflowed {
@@ -1071,6 +1078,59 @@ impl Recording {
                 |range| format!("{}.Address", self.receiver(sheet, range)),
             );
             self.write_statement(&format!("{worksheet}.PageSetup.PrintArea = {address}"));
+        }
+    }
+
+    fn record_note(
+        &mut self,
+        book: &Presentation,
+        worksheet: SlideId,
+        row: u32,
+        column: u32,
+        note: Option<&ibis_doc_model::sheet::SheetComment>,
+    ) {
+        let Some(sheet) = ibis_doc_model::sheet_calc::worksheet_by_id(book, worksheet) else {
+            self.skipped += 1;
+            return;
+        };
+        let previous = sheet.comment_at(row, column);
+        if sheet.threads.iter().any(|thread| thread.row == row && thread.column == column) {
+            self.skipped += 1;
+            return;
+        }
+        if let Some(note) = note {
+            let has_custom_layout = if let Some(previous) = previous {
+                note.rect != previous.rect || note.author != previous.author || !previous.runs.is_empty()
+            } else {
+                note.rect.is_some_and(|rect| {
+                    let top = sheet.row_offsets().get(row as usize).copied().unwrap_or_default();
+                    rect != ibis_doc_model::sheet::NoteRect::default_for(top)
+                })
+            };
+            if !note.runs.is_empty() || has_custom_layout {
+                self.skipped += 1;
+                return;
+            }
+        }
+        if !self.select_sheet(book, worksheet) || !self.reserve_writes(1) {
+            return;
+        }
+        let receiver = self.receiver(worksheet, CellRange {
+            first_row: row,
+            first_column: column,
+            last_row: row,
+            last_column: column,
+        });
+        let comment = format!("{receiver}.Comment");
+        if let Some(note) = note {
+            self.write_text(&note.text);
+            self.write_statement(&format!("If {comment} Is Nothing Then"));
+            self.write_statement(&format!("    {receiver}.AddComment Text:=recordedText"));
+            self.write_statement("Else");
+            self.write_statement(&format!("    {comment}.Text Text:=recordedText"));
+            self.write_statement("End If");
+        } else {
+            self.write_statement(&format!("If Not ({comment} Is Nothing) Then {comment}.Delete"));
         }
     }
 
@@ -2661,6 +2721,40 @@ End Sub"#;
         assert_eq!(actual.undo_len(), 1);
         assert!(actual.undo());
         assert_eq!(actual.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_recorder_replays_plain_note_add_replace_and_delete() {
+        let mut original = Document::new(blank(Kind::Workbook));
+        let sheet = original.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(
+            &mut original, sheet,
+            "Sub Seed()\nRange(\"B2\").AddComment \"old long note\"\nRange(\"C3\").AddComment \"remove\"\nEnd Sub",
+            "Seed", &[],
+        ).unwrap();
+        let model = ibis_doc_model::sheet_calc::worksheet_by_id(original.presentation(), sheet).unwrap();
+        let mut replaced = model.comment_at(1, 1).unwrap().clone();
+        replaced.text = "更新".into();
+        let created = ibis_doc_model::sheet::SheetComment {
+            row: 3, column: 3, text: "一行目\n二行目".into(), ..Default::default()
+        };
+        let edits = [
+            SheetCommand::SetComment { sheet, row: 1, column: 1, comment: Some(replaced.clone()) },
+            SheetCommand::SetComment { sheet, row: 2, column: 2, comment: None },
+            SheetCommand::SetComment { sheet, row: 3, column: 3, comment: Some(created.clone()) },
+        ].into_iter().map(Command::Sheet).collect::<Vec<_>>();
+        let capture = Recording::default().capture(&edits, original.presentation());
+        assert_eq!(capture.skipped(), 0);
+        let (procedure, source) = capture.draft("").unwrap();
+        let mut replay = Document::new(original.presentation().clone());
+        crate::vba_host::run_workbook_macro(&mut replay, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        let model = ibis_doc_model::sheet_calc::worksheet_by_id(replay.presentation(), sheet).unwrap();
+        assert_eq!(model.comment_at(1, 1), Some(&replaced));
+        assert!(model.comment_at(2, 2).is_none());
+        assert_eq!(model.comment_at(3, 3).unwrap().text, created.text);
+        assert!(replay.undo());
+        assert_eq!(replay.presentation(), original.presentation());
     }
 
     #[test]

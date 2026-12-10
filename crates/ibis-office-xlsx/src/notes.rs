@@ -234,7 +234,7 @@ impl SlideEditor {
         let runs = edit.runs.clone().filter(|r| r.iter().map(|x| x.text.as_str()).collect::<String>() == edit.text).unwrap_or_default();
         let comment = (!edit.text.trim().is_empty()).then(|| SheetComment { row, column, author: note.author.clone(), text: edit.text.clone(), runs, rect: Some(note.rect) });
         if comment != note.original {
-            if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetComment { sheet: slide, row, column, comment })]) {
+            if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SetComment { sheet: slide, row, column, comment })], cx) {
                 self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into());
             }
         }
@@ -257,7 +257,7 @@ impl SlideEditor {
         if commands.is_empty() {
             return;
         }
-        if let Err(err) = self.document.execute(commands) {
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into());
         }
         if let Some(s) = self.sheet_state_mut() {
