@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, collections::BTreeSet, ops::Range};
 
 use crate::code_highlighting::{Ink, Span};
 
@@ -267,7 +267,7 @@ fn sql_tokens(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
         let end = if word_char(first) {
             rest.find(|ch| !word_char(ch) && ch != '$')
                 .unwrap_or(rest.len())
-        } else if let Some(name) = temp_table_suffix(rest) {
+        } else if let Some(name) = temp_table_suffix(rest).or_else(|| sql_variable_suffix(rest)) {
             rest.len() - name.len() + name.find(|ch| !word_char(ch)).unwrap_or(name.len())
         } else if let Some(tag) = dollar_quote_tag(rest) {
             dollar_quote_end(rest, tag).unwrap_or(rest.len())
@@ -627,7 +627,7 @@ pub(crate) fn raw_completion_edits(
     let range = editable.start + start
         ..caret + suffix.find(|ch| !word_char(ch)).unwrap_or(suffix.len());
     let batch = &full_sql[..caret];
-    let statement = sql_statement(full_sql, caret);
+    let statement = sql_statement(full_sql, caret, dialect);
     let batch_tables = batch_table_schema(&full_sql[..statement.start], tables, dialect);
     let tables = batch_tables.as_ref();
     let context = &full_sql[statement.start..caret];
@@ -684,7 +684,14 @@ pub(crate) fn raw_completion_edits(
         }
     }
     if let Some(before_marker) = before[..start].strip_suffix('@') {
-        let items = if dialect.allows("DECLARE") && !before_marker.ends_with('@') {
+        let items = if dialect == Dialect::SqlServer
+            && !before_marker.ends_with('@')
+            && previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"]))
+        {
+            let name_prefix = format!("@{prefix}");
+            tables.values().filter(|(name, _)| starts_with_name(name, &name_prefix))
+                .map(|(name, _)| (name.clone(), SuggestionKind::Query)).collect()
+        } else if dialect.allows("DECLARE") && !before_marker.ends_with('@') {
             sql_server_variables(&batch[..batch.len() - prefix.len() - 1], prefix)
         } else {
             Vec::new()
@@ -871,14 +878,39 @@ fn quoted_column(
     Some((range.start, open, close))
 }
 
-fn sql_statement(sql: &str, caret: usize) -> Range<usize> {
+fn sql_batch_end(sql: &str, offset: &Range<usize>, token: &str) -> Option<usize> {
+    if !token.eq_ignore_ascii_case("GO")
+        || !sql[..offset.start].rsplit(['\n', '\r']).next()?.trim().is_empty()
+    {
+        return None;
+    }
+    let end = sql[offset.end..].find(['\r', '\n']).map_or(sql.len(), |end| offset.end + end);
+    let trailer = &sql[offset.end..end];
+    let count = trailer.split_once("--").map_or(trailer, |(count, _)| count).trim();
+    count.bytes().all(|byte| byte.is_ascii_digit()).then_some(end)
+}
+
+fn sql_statement(sql: &str, caret: usize, dialect: Dialect) -> Range<usize> {
     let mut start = 0;
     for (offset, token) in sql_tokens(sql) {
-        if token == ";" {
+        if offset.start < start {
+            continue;
+        }
+        let end = if token == ";" {
+            Some(offset.end)
+        } else if matches!(dialect, Dialect::Generic | Dialect::SqlServer) {
+            sql_batch_end(sql, &offset, token)
+        } else {
+            None
+        };
+        if let Some(end) = end {
             if offset.start >= caret {
                 return start..offset.start;
             }
-            start = offset.end;
+            if caret < end {
+                return offset.start..end;
+            }
+            start = end;
         }
     }
     start..sql.len()
@@ -900,232 +932,295 @@ fn batch_table_schema<'a>(
     dialect: Dialect,
 ) -> Cow<'a, TableSchema> {
     let mut tables = Cow::Borrowed(catalog);
+    const BATCH_END: &str = "\0GO";
+    let mut skip_until = 0;
     let tokens: Vec<_> = sql_tokens(sql)
         .filter_map(|(offset, token)| {
-            if is_comment(token) {
+            if offset.start < skip_until || is_comment(token) {
                 return None;
             }
-            if matches!(dialect, Dialect::Generic | Dialect::SqlServer) && token.eq_ignore_ascii_case("GO") {
-                let start = sql[..offset.start].rfind('\n').map_or(0, |index| index + 1);
-                let end = sql[offset.end..]
-                    .find('\n')
-                    .map_or(sql.len(), |index| offset.end + index);
-                if sql[start..offset.start].trim().is_empty()
-                    && sql[offset.end..end].trim().is_empty()
-                {
-                    return Some(";");
-                }
+            if matches!(dialect, Dialect::Generic | Dialect::SqlServer)
+                && let Some(end) = sql_batch_end(sql, &offset, token)
+            {
+                skip_until = end;
+                return Some(BATCH_END);
             }
             Some(token)
         })
         .collect();
-    for statement in tokens.split(|token| *token == ";") {
-        let Some((&verb, mut rest)) = statement.split_first() else {
-            continue;
+    let mut table_variables = std::collections::BTreeSet::new();
+    for entry in tokens.split_inclusive(|token| matches!(*token, ";" | BATCH_END)) {
+        let (statement, clears_variables) = match entry.split_last() {
+            Some((&BATCH_END, statement)) => (statement, true),
+            Some((&";", statement)) => (statement, false),
+            _ => (entry, false),
         };
-        if matches_any(verb, &["SELECT", "WITH"])
-            && let Some(name) = select_into_table(statement, dialect)
-        {
-            let key = name.to_lowercase();
-            if !tables.contains_key(&key) {
-                let mut ctes = TableSchema::new();
-                cte_schema(statement, &tables, &mut ctes);
-                let columns = projection_names(statement, &tables, &ctes, 0);
-                if !columns.is_empty() {
-                    tables.to_mut().insert(key, (name, columns));
-                }
+        update_schema_statement(statement, dialect, &mut tables, &mut table_variables);
+        if clears_variables {
+            for table in std::mem::take(&mut table_variables) {
+                tables.to_mut().remove(&table);
             }
-            continue;
-        }
-        let create = verb.eq_ignore_ascii_case("CREATE");
-        let alter = verb.eq_ignore_ascii_case("ALTER");
-        if !create && !alter && !verb.eq_ignore_ascii_case("DROP") {
-            continue;
-        }
-        let mut replaces_view = false;
-        if create && let [or_word, action, tail @ ..] = rest
-            && or_word.eq_ignore_ascii_case("OR")
-        {
-            replaces_view = match dialect {
-                Dialect::Generic => matches_any(action, &["REPLACE", "ALTER"]),
-                Dialect::PostgreSql | Dialect::MySql => action.eq_ignore_ascii_case("REPLACE"),
-                Dialect::SqlServer => action.eq_ignore_ascii_case("ALTER"),
-                _ => false,
-            };
-            if !replaces_view {
-                continue;
-            }
-            rest = tail;
-        }
-        if create
-            && rest
-                .first()
-                .is_some_and(|word| matches_any(word, &["TEMP", "TEMPORARY"]))
-        {
-            rest = &rest[1..];
-        }
-        let Some((kind, mut rest)) = rest.split_first() else {
-            continue;
-        };
-        let view = kind.eq_ignore_ascii_case("VIEW");
-        if !view && (replaces_view || !kind.eq_ignore_ascii_case("TABLE")) {
-            continue;
-        }
-        let guard: &[&str] = if create {
-            &["IF", "NOT", "EXISTS"]
-        } else {
-            &["IF", "EXISTS"]
-        };
-        let guarded = rest.len() >= guard.len()
-            && rest
-                .iter()
-                .zip(guard)
-                .all(|(a, b)| a.eq_ignore_ascii_case(b));
-        if guarded {
-            rest = &rest[guard.len()..];
-        }
-        if !create && !alter {
-            if let Some(names) = dropped_relations(rest, dialect) {
-                for name in names {
-                    let key = name.to_lowercase();
-                    if tables.contains_key(&key) {
-                        tables.to_mut().remove(&key);
-                    }
-                }
-            }
-            continue;
-        }
-        let Some((name, rest)) = schema_relation_name(rest) else {
-            continue;
-        };
-        let key = name.to_lowercase();
-        if alter && !view {
-            alter_table_schema(&mut tables, &key, rest, dialect);
-            continue;
-        }
-        if alter && view {
-            if matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
-                && rest.first().is_some_and(|verb| verb.eq_ignore_ascii_case("RENAME"))
-            {
-                alter_table_schema(&mut tables, &key, rest, dialect);
-                continue;
-            }
-            if let [set, schema, to] = rest
-                && matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
-                && set.eq_ignore_ascii_case("SET")
-                && schema.eq_ignore_ascii_case("SCHEMA")
-                && is_source_name(to)
-            {
-                if let Some((name, _)) = tables.get(&key) {
-                    let basename = name.rsplit_once('.').map_or(name.as_str(), |(_, name)| name);
-                    let name = format!("{}.{basename}", identifier_text(to));
-                    move_schema_relation(&mut tables, &key, name);
-                }
-                continue;
-            }
-            if !matches!(dialect, Dialect::Generic | Dialect::SqlServer | Dialect::MySql) {
-                continue;
-            }
-        }
-        if guarded && tables.contains_key(&key) {
-            continue;
-        }
-        if view {
-            let (names, mut rest) = parenthesized(rest)
-                .map_or((None, rest), |(names, rest)| (Some(names), rest));
-            if let [with, arguments @ ..] = rest
-                && with.eq_ignore_ascii_case("WITH")
-            {
-                if matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
-                    && let Some((_, tail)) = parenthesized(arguments)
-                {
-                    rest = tail;
-                } else if matches!(dialect, Dialect::Generic | Dialect::SqlServer)
-                    && let Some(position) = arguments.iter().position(|word| word.eq_ignore_ascii_case("AS"))
-                    && arguments[..position].split(|word| *word == ",").all(|option| {
-                        matches!(option, [name] if matches_any(name, &["ENCRYPTION", "SCHEMABINDING", "VIEW_METADATA"]))
-                    })
-                {
-                    rest = &arguments[position..];
-                }
-            }
-            let [as_word, query @ ..] = rest else {
-                continue;
-            };
-            if !as_word.eq_ignore_ascii_case("AS") || query.is_empty() {
-                continue;
-            }
-            let columns = if let Some(names) = names {
-                let Some(columns) = names.split(|token| *token == ",")
-                    .map(|part| match part {
-                        [name] if is_source_name(name) => Some(identifier_text(name).into_owned()),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>() else {
-                        continue;
-                    };
-                columns
-            } else {
-                let mut ctes = TableSchema::new();
-                cte_schema(query, &tables, &mut ctes);
-                projection_names(query, &tables, &ctes, 0)
-            };
-            if replaces_view && dialect == Dialect::PostgreSql
-                && let Some((_, existing)) = tables.get(&key)
-                && !columns.starts_with(existing)
-            {
-                continue;
-            }
-            if !columns.is_empty() {
-                tables.to_mut().insert(key, (name, columns));
-            }
-            continue;
-        }
-        if let [as_word, query @ ..] = rest
-            && as_word.eq_ignore_ascii_case("AS")
-            && matches!(
-                dialect,
-                Dialect::Generic | Dialect::Sqlite | Dialect::PostgreSql | Dialect::MySql
-            )
-        {
-            let mut ctes = TableSchema::new();
-            cte_schema(query, &tables, &mut ctes);
-            let columns = projection_names(query, &tables, &ctes, 0);
-            if !columns.is_empty() {
-                tables.to_mut().insert(key, (name, columns));
-            }
-            continue;
-        }
-        let Some((fields, _)) = parenthesized(rest) else {
-            continue;
-        };
-        let outer: Vec<_> = top_level_tokens(fields.iter().copied()).collect();
-        let columns: Vec<_> = outer
-            .split(|token| *token == ",")
-            .filter_map(|field| field.first().copied())
-            .filter(|name| {
-                is_source_name(name)
-                    && !matches_any(
-                        name,
-                        &[
-                            "CONSTRAINT",
-                            "PRIMARY",
-                            "UNIQUE",
-                            "CHECK",
-                            "FOREIGN",
-                            "KEY",
-                            "INDEX",
-                            "EXCLUDE",
-                        ],
-                    )
-            })
-            .map(|name| identifier_text(name).into_owned())
-            .collect();
-        if !columns.is_empty() {
-            tables.to_mut().insert(key, (name, columns));
         }
     }
     tables
+}
+
+fn update_schema_statement(
+    statement: &[&str],
+    dialect: Dialect,
+    tables: &mut Cow<'_, TableSchema>,
+    table_variables: &mut BTreeSet<String>,
+) {
+    let Some((&verb, mut rest)) = statement.split_first() else {
+        return;
+    };
+    if matches_any(verb, &["SELECT", "WITH"])
+        && let Some(name) = select_into_table(statement, dialect)
+    {
+        let key = name.to_lowercase();
+        if !tables.contains_key(&key) {
+            let mut ctes = TableSchema::new();
+            cte_schema(statement, &tables, &mut ctes);
+            let columns = projection_names(statement, &tables, &ctes, 0);
+            if !columns.is_empty() {
+                tables.to_mut().insert(key, (name, columns));
+            }
+        }
+        return;
+    }
+    if dialect == Dialect::SqlServer && verb.eq_ignore_ascii_case("DECLARE") {
+        for (name, columns) in declared_table_variables(rest) {
+            let key = name.to_lowercase();
+            if !columns.is_empty() && !tables.contains_key(&key) {
+                tables.to_mut().insert(key.clone(), (name.into(), columns));
+                table_variables.insert(key);
+            }
+        }
+        return;
+    }
+    let create = verb.eq_ignore_ascii_case("CREATE");
+    let alter = verb.eq_ignore_ascii_case("ALTER");
+    if !create && !alter && !verb.eq_ignore_ascii_case("DROP") {
+        return;
+    }
+    let mut replaces_view = false;
+    if create && let [or_word, action, tail @ ..] = rest
+        && or_word.eq_ignore_ascii_case("OR")
+    {
+        replaces_view = match dialect {
+            Dialect::Generic => matches_any(action, &["REPLACE", "ALTER"]),
+            Dialect::PostgreSql | Dialect::MySql => action.eq_ignore_ascii_case("REPLACE"),
+            Dialect::SqlServer => action.eq_ignore_ascii_case("ALTER"),
+            _ => false,
+        };
+        if !replaces_view {
+            return;
+        }
+        rest = tail;
+    }
+    if create
+        && rest
+            .first()
+            .is_some_and(|word| matches_any(word, &["TEMP", "TEMPORARY"]))
+    {
+        rest = &rest[1..];
+    }
+    let Some((kind, mut rest)) = rest.split_first() else {
+        return;
+    };
+    let view = kind.eq_ignore_ascii_case("VIEW");
+    if !view && (replaces_view || !kind.eq_ignore_ascii_case("TABLE")) {
+        return;
+    }
+    let guard: &[&str] = if create {
+        &["IF", "NOT", "EXISTS"]
+    } else {
+        &["IF", "EXISTS"]
+    };
+    let guarded = rest.len() >= guard.len()
+        && rest
+            .iter()
+            .zip(guard)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b));
+    if guarded {
+        rest = &rest[guard.len()..];
+    }
+    if !create && !alter {
+        if let Some(names) = dropped_relations(rest, dialect) {
+            for name in names {
+                let key = name.to_lowercase();
+                if tables.contains_key(&key) {
+                    tables.to_mut().remove(&key);
+                }
+            }
+        }
+        return;
+    }
+    let Some((name, rest)) = schema_relation_name(rest) else {
+        return;
+    };
+    let key = name.to_lowercase();
+    if alter && !view {
+        alter_table_schema(tables, &key, rest, dialect);
+        return;
+    }
+    if alter && view {
+        if matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+            && rest.first().is_some_and(|verb| verb.eq_ignore_ascii_case("RENAME"))
+        {
+            alter_table_schema(tables, &key, rest, dialect);
+            return;
+        }
+        if let [set, schema, to] = rest
+            && matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+            && set.eq_ignore_ascii_case("SET")
+            && schema.eq_ignore_ascii_case("SCHEMA")
+            && is_source_name(to)
+        {
+            if let Some((name, _)) = tables.get(&key) {
+                let basename = name.rsplit_once('.').map_or(name.as_str(), |(_, name)| name);
+                let name = format!("{}.{basename}", identifier_text(to));
+                move_schema_relation(tables, &key, name);
+            }
+            return;
+        }
+        if !matches!(dialect, Dialect::Generic | Dialect::SqlServer | Dialect::MySql) {
+            return;
+        }
+    }
+    if guarded && tables.contains_key(&key) {
+        return;
+    }
+    if view {
+        let (names, mut rest) = parenthesized(rest)
+            .map_or((None, rest), |(names, rest)| (Some(names), rest));
+        if let [with, arguments @ ..] = rest
+            && with.eq_ignore_ascii_case("WITH")
+        {
+            if matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+                && let Some((_, tail)) = parenthesized(arguments)
+            {
+                rest = tail;
+            } else if matches!(dialect, Dialect::Generic | Dialect::SqlServer)
+                && let Some(position) = arguments.iter().position(|word| word.eq_ignore_ascii_case("AS"))
+                && arguments[..position].split(|word| *word == ",").all(|option| {
+                    matches!(option, [name] if matches_any(name, &["ENCRYPTION", "SCHEMABINDING", "VIEW_METADATA"]))
+                })
+            {
+                rest = &arguments[position..];
+            }
+        }
+        let [as_word, query @ ..] = rest else {
+            return;
+        };
+        if !as_word.eq_ignore_ascii_case("AS") || query.is_empty() {
+            return;
+        }
+        let columns = if let Some(names) = names {
+            let Some(columns) = names.split(|token| *token == ",")
+                .map(|part| match part {
+                    [name] if is_source_name(name) => Some(identifier_text(name).into_owned()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>() else {
+                    return;
+                };
+            columns
+        } else {
+            let mut ctes = TableSchema::new();
+            cte_schema(query, &tables, &mut ctes);
+            projection_names(query, &tables, &ctes, 0)
+        };
+        if replaces_view && dialect == Dialect::PostgreSql
+            && let Some((_, existing)) = tables.get(&key)
+            && !columns.starts_with(existing)
+        {
+            return;
+        }
+        if !columns.is_empty() {
+            tables.to_mut().insert(key, (name, columns));
+        }
+        return;
+    }
+    if let [as_word, query @ ..] = rest
+        && as_word.eq_ignore_ascii_case("AS")
+        && matches!(
+            dialect,
+            Dialect::Generic | Dialect::Sqlite | Dialect::PostgreSql | Dialect::MySql
+        )
+    {
+        let mut ctes = TableSchema::new();
+        cte_schema(query, &tables, &mut ctes);
+        let columns = projection_names(query, &tables, &ctes, 0);
+        if !columns.is_empty() {
+            tables.to_mut().insert(key, (name, columns));
+        }
+        return;
+    }
+    let Some((fields, _)) = parenthesized(rest) else {
+        return;
+    };
+    let columns = declared_columns(fields);
+    if !columns.is_empty() {
+        tables.to_mut().insert(key, (name, columns));
+    }
+}
+
+fn declared_table_variables<'a, 'sql>(
+    tokens: &'a [&'sql str],
+) -> impl Iterator<Item = (&'sql str, Vec<String>)> + 'a {
+    let commas = tokens.iter().enumerate().scan(0usize, |depth, (index, token)| {
+        let boundary = match *token {
+            "(" => { *depth += 1; None }
+            ")" => { *depth = depth.saturating_sub(1); None }
+            "," if *depth == 0 => Some(index),
+            _ => None,
+        };
+        Some(boundary)
+    }).flatten();
+    let mut start = 0;
+    commas.chain(std::iter::once(tokens.len())).filter_map(move |end| {
+        let declaration = &tokens[start..end];
+        start = end + 1;
+        let (&name, mut rest) = declaration.split_first()?;
+        if !is_sql_variable(name) {
+            return None;
+        }
+        if rest.first().is_some_and(|word| word.eq_ignore_ascii_case("AS")) {
+            rest = &rest[1..];
+        }
+        let (&table, rest) = rest.split_first()?;
+        if !table.eq_ignore_ascii_case("TABLE") {
+            return None;
+        }
+        let (fields, []) = parenthesized(rest)? else { return None; };
+        Some((name, declared_columns(fields)))
+    })
+}
+
+fn declared_columns(fields: &[&str]) -> Vec<String> {
+    let outer: Vec<_> = top_level_tokens(fields.iter().copied()).collect();
+    outer
+        .split(|token| *token == ",")
+        .filter_map(|field| field.first().copied())
+        .filter(|name| {
+            is_source_name(name)
+                && !matches_any(
+                    name,
+                    &[
+                        "CONSTRAINT",
+                        "PRIMARY",
+                        "UNIQUE",
+                        "CHECK",
+                        "FOREIGN",
+                        "KEY",
+                        "INDEX",
+                        "EXCLUDE",
+                    ],
+                )
+        })
+        .map(|name| identifier_text(name).into_owned())
+        .collect()
 }
 
 fn select_into_table(statement: &[&str], dialect: Dialect) -> Option<String> {
@@ -1151,6 +1246,9 @@ fn select_into_table(statement: &[&str], dialect: Dialect) -> Option<String> {
         if tail.first().is_some_and(|word| word.eq_ignore_ascii_case("TABLE")) {
             tail = &tail[1..];
         }
+    }
+    if tail.first().is_some_and(|word| is_sql_variable(word)) {
+        return None;
     }
     let (name, rest) = schema_relation_name(tail)?;
     if rest.first().is_some_and(|word| {
@@ -1301,35 +1399,16 @@ fn sql_server_variables(sql: &str, prefix: &str) -> Vec<(String, SuggestionKind)
             "(" => depth += 1,
             ")" => depth = depth.saturating_sub(1),
             _ if depth != 0 => {}
-            _ if token.eq_ignore_ascii_case("GO")
-                && sql[..position.start]
-                    .rsplit(['\n', '\r'])
-                    .next()
-                    .is_some_and(|line| line.trim().is_empty())
-                && sql[position.end..]
-                    .split(['\n', '\r'])
-                    .next()
-                    .is_some_and(|line| {
-                        let line = line
-                            .split_once("--")
-                            .map_or(line, |(before_comment, _)| before_comment)
-                            .trim();
-                        line.bytes().all(|byte| byte.is_ascii_digit())
-                    }) =>
-            {
+            _ if sql_batch_end(sql, &position, token).is_some() => {
                 declaring = false;
                 variables.clear();
             }
             _ if token.eq_ignore_ascii_case("DECLARE") || token == "," && declaring => {
                 declaring = true;
-                if let Some((marker, _)) = tokens.next_if(|(_, token)| *token == "@")
-                    && let Some((_, name)) = tokens.next_if(|(name, token)| {
-                        name.start == marker.end
-                            && token.starts_with(|ch: char| ch.is_alphabetic() || ch == '_')
-                    })
-                    && starts_with_name(name, prefix)
+                if let Some((_, name)) = tokens.next_if(|(_, token)| is_sql_variable(token))
+                    && starts_with_name(&name[1..], prefix)
                 {
-                    variables.insert(name.to_lowercase(), format!("@{name}"));
+                    variables.insert(name.to_lowercase(), name.to_owned());
                 }
             }
             ";" => declaring = false,
@@ -2020,7 +2099,7 @@ fn is_source_name(token: &str) -> bool {
     if name != token {
         !name.is_empty()
     } else {
-        is_identifier(&name) || is_temp_table(&name)
+        is_identifier(&name) || is_temp_table(&name) || is_sql_variable(&name)
     }
 }
 
@@ -2337,8 +2416,19 @@ fn is_temp_table(name: &str) -> bool {
     temp_table_suffix(name).is_some_and(|name| name.chars().all(word_char))
 }
 
+fn sql_variable_suffix(name: &str) -> Option<&str> {
+    let name = name.strip_prefix('@')?;
+    name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_').then_some(name)
+}
+
+fn is_sql_variable(name: &str) -> bool {
+    sql_variable_suffix(name).is_some_and(|name| name.chars().all(word_char))
+}
+
 fn identifier(name: &str, dialect: Dialect) -> String {
-    if is_identifier(name) || dialect == Dialect::SqlServer && is_temp_table(name) {
+    if is_identifier(name)
+        || dialect == Dialect::SqlServer && (is_temp_table(name) || is_sql_variable(name))
+    {
         name.into()
     } else {
         match dialect {
@@ -3283,6 +3373,33 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             ),
             [("a".into(), SuggestionKind::Column)],
         );
+    }
+
+    #[test]
+    fn embedded_sql_resolves_sql_server_table_variables_within_their_batch() {
+        let suggestions = |sql: &str, dialect: super::Dialect| {
+            let caret = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            let (range, candidates) = super::raw_completion_edits(
+                &sql, caret, 0..sql.len(), true, dialect, &super::TableSchema::new(),
+            ).unwrap();
+            (sql[range].to_owned(), candidates)
+        };
+        let server = super::Dialect::SqlServer;
+        let declaration = "DECLARE @n INT = 0, @summary AS TABLE (sku INT, total DECIMAL(12,2), CONSTRAINT ck CHECK (total >= 0));";
+        let query = format!("{declaration} SELECT s.| FROM @summary s");
+        assert_eq!(suggestions(&query, server).1,
+            [("sku".into(), SuggestionKind::Column), ("total".into(), SuggestionKind::Column)]);
+        assert!(suggestions(&query, super::Dialect::PostgreSql).1.is_empty());
+        let completion = format!("{declaration} DECLARE @scalar AS INT; SELECT * FROM @su|m");
+        assert_eq!(suggestions(&completion, server),
+            ("@sum".into(), vec![("@summary".into(), SuggestionKind::Query)]));
+        let next_batch = format!("{declaration}\nGO 2 -- run the batch twice\nSELECT s.| FROM @summary s");
+        assert!(suggestions(&next_batch, server).1.is_empty());
+        let temp = "SELECT 1 AS prior INTO #temp\nGO -- local temp table remains in the connection\nSELECT t.| FROM #temp t";
+        assert_eq!(suggestions(temp, server).1, [("prior".into(), SuggestionKind::Column)]);
+        let quoted = format!("{declaration} SELECT 'GO'; SELECT s.| FROM @summary s");
+        assert!(suggestions(&quoted, server).1.iter().any(|(name, _)| name == "sku"));
     }
 
     #[test]
