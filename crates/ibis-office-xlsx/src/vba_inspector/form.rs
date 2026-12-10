@@ -3837,6 +3837,7 @@ fn read_morph_control(
         TextEditing {
             caption_wrap: text_box.then_some(flags & MORPH_WORD_WRAP != 0),
             multiline: text_box && flags & MORPH_MULTI_LINE != 0,
+            password_char: if text_box && low & (1 << 9) != 0 { values[9] as u16 } else { 0 },
             enter_key_behavior: text_box && flags & MORPH_ENTER_KEY != 0,
             tab_key_behavior: text_box && flags & MORPH_TAB_KEY != 0,
             auto_tab: flags & MORPH_AUTO_TAB != 0,
@@ -8499,6 +8500,19 @@ End Sub
         }
         data[9] = 3;
         assert!(read_morph_control(&mut Reader::new(&data), ControlKind::ListBox).is_err());
+    }
+
+    #[test]
+    fn reads_password_character_from_morph_data() {
+        let mask = (1_u32 << 8) | (1 << 9);
+        let mut data = mask.to_le_bytes().to_vec();
+        data.extend(0_u32.to_le_bytes());
+        data.extend(('※' as u16).to_le_bytes());
+        data.extend([0, 0]);
+        data.extend(5080_u32.to_le_bytes());
+        data.extend(635_u32.to_le_bytes());
+        let (_, settings) = read_morph_control(&mut Reader::new(&data), ControlKind::TextBox).unwrap();
+        assert_eq!(settings.editing.password_char, '※' as u16);
     }
 
     #[test]

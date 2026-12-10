@@ -2301,6 +2301,7 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Global", "Boolean"),
             property("IgnoreCase", "Boolean"),
             property("MultiLine", "Boolean"),
+            property("PasswordChar", "String"),
             method("Execute", RegExpMatches, "(SourceString As String) As MatchCollection"),
             property("Replace", "(SourceString As String, ReplaceString As String) As String"),
             property("Test", "(SourceString As String) As Boolean"),

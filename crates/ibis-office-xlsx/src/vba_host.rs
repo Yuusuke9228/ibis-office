@@ -426,6 +426,7 @@ pub(crate) struct TextEditing {
     pub text_align: FormTextAlign,
     pub(crate) font: Option<form_fonts::FormFont>,
     pub multiline: bool,
+    pub password_char: u16,
     pub enter_key_behavior: bool,
     pub tab_key_behavior: bool,
     pub auto_tab: bool,
@@ -3087,6 +3088,10 @@ impl WorksheetHost<'_> {
             "enterkeybehavior" if control.kind == ControlKind::TextBox => {
                 return Ok(Some(Value::Boolean(control.editing.enter_key_behavior)));
             }
+            "passwordchar" if control.kind == ControlKind::TextBox => {
+                let unit = control.editing.password_char;
+                Some(if unit == 0 { Value::Text(String::new()) } else { Value::from_utf16(vec![unit]) })
+            }
             "tabkeybehavior" if control.kind == ControlKind::TextBox => {
                 return Ok(Some(Value::Boolean(control.editing.tab_key_behavior)));
             }
@@ -3537,6 +3542,20 @@ impl WorksheetHost<'_> {
                 }
                 ("enterkeybehavior", value) if control.kind == ControlKind::TextBox => {
                     control.editing.enter_key_behavior = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("passwordchar", value) if control.kind == ControlKind::TextBox => {
+                    let units = match value {
+                        Value::Text(text) => text.encode_utf16().collect::<Vec<_>>(),
+                        Value::Utf16(units) => units,
+                        Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+                        _ => return Err(HostError::new(13, "PasswordChar requires a string")),
+                    };
+                    control.editing.password_char = match units.as_slice() {
+                        [] => 0,
+                        [unit] => *unit,
+                        _ => return Err(HostError::new(380, "PasswordChar requires one UTF-16 code unit")),
+                    };
                     Vec::new()
                 }
                 ("tabkeybehavior", value) if control.kind == ControlKind::TextBox => {

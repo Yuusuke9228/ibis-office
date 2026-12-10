@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- MSForms TextBox now reads its saved PasswordChar code unit, exposes the property to VBA and uses the input system's secure mask in live and modeless forms. The headless window test checks the mask on both input modes and that VBA still reads the underlying text. Both tests passed (`target/vba-gates-14/VbaUserFormPasswordMaskRetry.log`). The display currently uses the input system's standard bullet. Selecting the exact glyph in the input widget and editing PasswordChar in the designer remain open. See [MSForms PasswordChar](https://learn.microsoft.com/en-us/office/vba/language/concepts/forms/passwordchar-property).
+
 - Pie series now load, save and expose HasLeaderLines. The renderer connects a moved outside label to its slice and stops at the label edge. Four VBA data-label tests and the renderer geometry test passed (`target/vba-gates-14/VbaPieLeaderLines.log`, `VbaPieLeaderGeometry.log`). LeaderLines formatting, other chart types and Excel placement comparison remain open. See [Series.HasLeaderLines](https://learn.microsoft.com/en-us/office/vba/api/excel.series.hasleaderlines).
 
 - The macro recorder now replays freeze, unfreeze and split-pane changes on the recorded worksheet. Split creation, removal and dragging use the recorded edit path. Generated VBA activates the target before applying window settings, and a regression checks that another sheet keeps its view while the target is changed and Undo restores it. All 23 recorder tests passed (`target/vba-gates-14/VbaRecordingPaneChanges.log`). Native Excel replay comparison is pending.

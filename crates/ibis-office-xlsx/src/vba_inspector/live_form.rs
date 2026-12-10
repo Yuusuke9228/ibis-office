@@ -59,6 +59,17 @@ struct FormInput {
 }
 
 impl FormInput {
+    fn update_mask(&self, masked: bool, window: &mut Window, cx: &mut App) {
+        if self.single.read(cx).presentation().is_masked() != masked {
+            self.single.update(cx, |input, cx| input.set_masked(masked, window, cx));
+        }
+        if let Some(textarea) = &self.multiline
+            && textarea.read(cx).presentation().is_masked() != masked
+        {
+            textarea.update(cx, |input, cx| input.toggle_masked(window, cx));
+        }
+    }
+
     fn active(&self, multiline: bool) -> AnyInputState {
         if multiline && let Some(input) = &self.multiline {
             return input.clone().into();
@@ -558,6 +569,11 @@ impl LiveForm {
     fn sync_control_widgets(&mut self, window: &mut Window, cx: &mut Context<SlideEditor>) {
         self.sync_control_focus(cx);
         append_control_widgets(&self.model, &mut self.inputs, &mut self.scrollbars, &mut self._subscriptions, window, cx);
+        for (control, input) in self.model.controls.iter().zip(&self.inputs) {
+            if let Some(input) = input {
+                input.update_mask(control.editing.password_char != 0, window, cx);
+            }
+        }
     }
 
     fn control_focus_at(&self, index: usize, cx: &App) -> Option<FocusHandle> {
@@ -1012,7 +1028,7 @@ fn append_control_widgets(
         let control = &model.controls[index];
         let input = control.input_text().map(|initial| {
             let input = cx.new(|cx| {
-                let mut state = InputState::new(window, cx);
+                let mut state = InputState::new(window, cx).masked(control.editing.password_char != 0);
                 state.set_value(initial.as_ref(), window, cx);
                 state
             });
@@ -1044,6 +1060,9 @@ fn append_control_widgets(
                 let textarea = cx.new(|cx| {
                     let mut field = TextareaState::new(window, cx)
                         .soft_wrap(control.editing.caption_wrap.unwrap_or(true));
+                    if control.editing.password_char != 0 {
+                        field.toggle_masked(window, cx);
+                    }
                     field.set_value(normalized_lines(&initial), window, cx);
                     field
                 });
@@ -1214,6 +1233,9 @@ impl ModalFormPrompt {
             );
         }
         for (index, control) in self.model.controls.iter().enumerate() {
+            if let Some(input) = &self.inputs[index] {
+                input.update_mask(control.editing.password_char != 0, window, cx);
+            }
             if self.pending.iter().any(|action| {
                 matches!(action, ModalFormAction::FocusedControl {
                     index: pending, action: ControlAction::Text(_), ..
@@ -4282,6 +4304,11 @@ Sub Main()
     Range("A1").Value2 = "old value"
     Set list = first.Controls.Add("Forms.ListBox.1", "ListBox1")
     list.RowSource = "A1:A1"
+    Dim input As Object
+    Set input = first.Controls.Add("Forms.TextBox.1", "MaskedEntry")
+    input.PasswordChar = "*"
+    input.Text = "fixture"
+    Debug.Print input.PasswordChar, input.Text
     first.Show vbModeless
     Set second = New UserForm1
     second.Caption = "Second"
@@ -4313,7 +4340,8 @@ End Sub
             home.update(cx, |editor, window, cx| {
                 editor.open_vba_inspector(window, cx);
                 runner.allow_modeless_forms(true);
-                runner.invoke(&mut editor.document, editor.current_slide, "Main", &[]).unwrap();
+                let result = runner.invoke(&mut editor.document, editor.current_slide, "Main", &[]).unwrap();
+                assert_eq!(result.immediate_output, ["*\tfixture"]);
                 runner.allow_modeless_forms(false);
                 editor.wb_mut().panels.vba_inspector.as_mut().unwrap().loaded = Some((entry, runner, Default::default()));
                 editor.refresh_modeless_vba_forms(window, cx);
@@ -4348,6 +4376,10 @@ End Sub
             let first = &panel.modeless_forms[&forms[0].0];
             let list = first.model.controls[0].list.as_ref().unwrap();
             assert_eq!(list.row_cell(0, 0), "new value");
+            let input = first.inputs[1].as_ref().unwrap();
+            assert!(input.single.read(cx).presentation().is_masked());
+            assert!(input.multiline.as_ref().unwrap().read(cx).presentation().is_masked());
+            assert_eq!(input.single.read(cx).value().as_str(), "fixture");
             assert!(first.row_source_problem.is_none());
         });
         for (id, handle, caption) in forms {
