@@ -2,7 +2,10 @@
 
 use std::rc::Rc;
 
-use ibis_doc_model::{CellRange, Command, Hyperlink, SheetCommand, SlideId, sheet::ranges_from_cells};
+use ibis_doc_model::{
+    CellRange, Command, Hyperlink, SheetCommand, SlideId,
+    sheet::{CfKind, CfValue, ConditionalFormat, ranges_from_cells},
+};
 use ibis_vba::{HostError, Value};
 
 use crate::clipboard::{
@@ -30,6 +33,7 @@ pub(super) enum RangeClipboard {
 pub(super) struct CopiedRange {
     clip: Clip,
     hyperlinks: Vec<Hyperlink>,
+    conditional: Vec<ConditionalFormat>,
 }
 
 impl RangeClipboard {
@@ -44,6 +48,8 @@ impl RangeClipboard {
 const PASTE_TYPES: &[(&str, i32, PasteType)] = &[
     ("xlpasteall", -4104, PasteType::All),
     ("xlpasteallexceptborders", 7, PasteType::AllExceptBorders),
+    ("xlpasteallusingsourcetheme", 13, PasteType::All),
+    ("xlpasteallmergingconditionalformats", 14, PasteType::All),
     ("xlpastecolumnwidths", 8, PasteType::ColumnWidths),
     ("xlpastecomments", -4144, PasteType::Comments),
     ("xlpasteformats", -4122, PasteType::Formats),
@@ -93,7 +99,7 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         .find_map(|(symbol, value)| (symbol == name).then_some(value))
 }
 
-fn paste_options(arguments: &[Value]) -> Result<PasteSpecialOptions, HostError> {
+fn paste_options(arguments: &[Value]) -> Result<(PasteSpecialOptions, bool), HostError> {
     let paste = range_geometry_argument(arguments.first())?.unwrap_or(-4104);
     let operation = range_geometry_argument(arguments.get(1))?.unwrap_or(-4142);
     let paste_type = PASTE_TYPES
@@ -104,12 +110,13 @@ fn paste_options(arguments: &[Value]) -> Result<PasteSpecialOptions, HostError> 
         .iter()
         .find_map(|&(_, value, kind)| (i64::from(value) == operation).then_some(kind))
         .ok_or_else(|| HostError::new(1004, "Invalid Paste Special operation"))?;
-    Ok(PasteSpecialOptions {
+    let options = PasteSpecialOptions {
         paste_type,
         operation,
         skip_blanks: address_flag(arguments.get(2), false)?,
         transpose: address_flag(arguments.get(3), false)?,
-    })
+    };
+    Ok((options, paste == 14))
 }
 
 fn fill_edge(area: CellRange, direction: FillDirection) -> Option<(CellRange, CellRange)> {
@@ -237,6 +244,7 @@ impl WorksheetHost<'_> {
                     &target.areas,
                     &clip,
                     PasteSpecialOptions::default(),
+                    false,
                 )?;
             }
             Some(Value::Nothing) => return Err(HostError::new(91, "Object variable not set")),
@@ -262,7 +270,8 @@ impl WorksheetHost<'_> {
                 "Range.PasteSpecial requires a copied range",
             ));
         };
-        self.paste_clip(worksheet, areas, &clip, paste_options(arguments)?)?;
+        let (options, merge_formats) = paste_options(arguments)?;
+        self.paste_clip(worksheet, areas, &clip, options, merge_formats)?;
         Ok(Some(Value::Empty))
     }
 
@@ -336,6 +345,7 @@ impl WorksheetHost<'_> {
                     &destination.areas,
                     &clip,
                     PasteSpecialOptions::default(),
+                    false,
                 )?;
             }
             Some(RangeClipboard::Cut {
@@ -508,7 +518,16 @@ impl WorksheetHost<'_> {
             cut_elsewhere: false,
             spill_ghosts,
         };
-        Ok(CopiedRange { clip, hyperlinks })
+        let conditional = sheet
+            .conditional
+            .iter()
+            .filter(|format| {
+                !format.rules.is_empty()
+                    && format.ranges.iter().any(|&area| range.intersection(area).is_some())
+            })
+            .cloned()
+            .collect();
+        Ok(CopiedRange { clip, hyperlinks, conditional })
     }
 
     fn paste_clip(
@@ -517,6 +536,7 @@ impl WorksheetHost<'_> {
         areas: &[CellRange],
         copied: &CopiedRange,
         options: PasteSpecialOptions,
+        merge_formats: bool,
     ) -> Result<(), HostError> {
         let max = (MAX_CELL_WRITES - self.writes) as u64;
         let source_count = range_count(copied.clip.range);
@@ -550,7 +570,7 @@ impl WorksheetHost<'_> {
             self.commands.extend(commands);
             return Ok(());
         }
-        let (plan, text_bytes) = self.prepare_paste_clip(
+        let (mut plan, text_bytes) = self.prepare_paste_clip(
             worksheet,
             areas,
             copied,
@@ -558,6 +578,14 @@ impl WorksheetHost<'_> {
             budget,
             MAX_CELL_TEXT_BYTES - self.text_bytes,
         )?;
+        if merge_formats && !copied.conditional.is_empty() {
+            let sheet = self.sheet(worksheet)?;
+            if sheet.protection.as_ref().is_some_and(|protection| !protection.allowed.format_cells) {
+                return Err(HostError::new(1004, "Worksheet protection restricts conditional formatting"));
+            }
+            let formats = paste_conditional_formats(copied, worksheet, &plan.areas, options.transpose)?;
+            plan.append_metadata(formats);
+        }
         if plan.is_empty() {
             return Ok(());
         }
@@ -629,6 +657,79 @@ impl WorksheetHost<'_> {
         }
         Ok((plan, text_bytes))
     }
+}
+
+fn paste_conditional_formats(
+    copied: &CopiedRange,
+    worksheet: SlideId,
+    areas: &[CellRange],
+    transpose: bool,
+) -> Result<Vec<Command>, HostError> {
+    let source = copied.clip.range;
+    let height = source.last_row - source.first_row + 1;
+    let width = source.last_column - source.first_column + 1;
+    let (height, width) = if transpose { (width, height) } else { (height, width) };
+    let (tiles, _) = crate::clipboard::paste_tiles(areas, height, width, false, false)
+        .ok_or_else(|| HostError::new(1004, "Cannot merge conditional formatting into this selection"))?;
+    let work = copied.conditional.iter().map(|format| {
+        format.rules.len().saturating_mul(format.ranges.len() + 1)
+    }).sum::<usize>();
+    if work.saturating_mul(tiles.len()) > MAX_RANGE_COMBINATION_CHECKS {
+        return Err(HostError::new(28, "VBA conditional format paste limit exceeded"));
+    }
+    let mut formats = Vec::new();
+    for format in &copied.conditional {
+        if format.rules.iter().any(|rule| matches!(rule.kind, CfKind::Other)) {
+            return Err(HostError::new(1004, "The conditional rule cannot be copied safely"));
+        }
+        let Some(anchor) = format.ranges.first() else { continue; };
+        let clipped = format.ranges.iter().filter_map(|&range| range.intersection(source)).collect::<Vec<_>>();
+        for tile in &tiles {
+            let map = |row: u32, column: u32| {
+                let (row, column) = (row - source.first_row, column - source.first_column);
+                let (row, column) = if transpose { (column, row) } else { (row, column) };
+                (tile.row + row, tile.column + column)
+            };
+            let ranges = clipped.iter().map(|range| {
+                let (first_row, first_column) = map(range.first_row, range.first_column);
+                let (last_row, last_column) = map(range.last_row, range.last_column);
+                CellRange { first_row, first_column, last_row, last_column }
+            }).collect::<Vec<_>>();
+            let Some(target) = ranges.first() else { continue; };
+            let rows = i64::from(target.first_row) - i64::from(anchor.first_row);
+            let columns = i64::from(target.first_column) - i64::from(anchor.first_column);
+            let shift = |formula: &mut String| *formula = ibis_calc::formula::shift(formula, rows, columns);
+            let shift_value = |value: &mut CfValue| {
+                if value.kind.eq_ignore_ascii_case("formula")
+                    && let Some(formula) = &mut value.value
+                {
+                    shift(formula);
+                }
+            };
+            for mut rule in format.rules.iter().cloned() {
+                match &mut rule.kind {
+                    CfKind::Expression(formula) | CfKind::TimePeriod { formula, .. } => shift(formula),
+                    CfKind::CellIs { formulas, .. } => formulas.iter_mut().for_each(shift),
+                    CfKind::ColorScale(points) => points.iter_mut().for_each(|(value, _)| shift_value(value)),
+                    CfKind::DataBar { min, max, .. } => {
+                        shift_value(min);
+                        shift_value(max);
+                    }
+                    CfKind::IconSet { values, .. } => values.iter_mut().for_each(shift_value),
+                    _ => {}
+                }
+                formats.push((rule.priority, ConditionalFormat {
+                    source_index: None,
+                    ranges: ranges.clone(),
+                    rules: vec![rule],
+                }));
+            }
+        }
+    }
+    formats.sort_by_key(|(priority, _)| *priority);
+    Ok(formats.into_iter().map(|(_, format)| {
+        Command::Sheet(SheetCommand::AddConditional { sheet: worksheet, format })
+    }).collect())
 }
 
 fn link_text_bytes(link: &Hyperlink) -> usize {
@@ -771,6 +872,49 @@ End Sub
         let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
         let mut reopened = Document::new(ibis_formats::open(bytes).unwrap().presentation);
         assert_eq!(run(&mut reopened, "InspectLinks"), expected);
+        assert!(document.undo());
+        assert_eq!(document.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_paste_special_merges_conditional_formats_in_repeated_tiles() {
+        use ibis_doc_model::sheet::CfKind;
+
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet_id = document.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Range("B2:C2").Value2 = 7
+    Range("A2:B2").FormatConditions.Add Type:=xlExpression, Formula1:="=A2>$A$1"
+    Range("E4:H4").FormatConditions.Add Type:=xlExpression, Formula1:="=E4=0"
+End Sub
+Sub PasteWithRules()
+    Range("B2:C2").Copy
+    Range("E4:H4").PasteSpecial Paste:=xlPasteAllMergingConditionalFormats
+    Range("E8").PasteSpecial Paste:=xlPasteAllUsingSourceTheme
+    Debug.Print Range("E4").Value2, Range("H4").Value2, Range("F8").Value2
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet_id, source, "Seed", &[]).unwrap();
+        let original = document.presentation().clone();
+        let result = run_workbook_macro(&mut document, sheet_id, source, "PasteWithRules", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["7\t7\t7"]);
+        let check = |presentation: &ibis_doc_model::Presentation| {
+            let formats = &ibis_doc_model::sheet_calc::sheet_of_slide(&presentation.slides[0]).unwrap().conditional;
+            assert_eq!(formats.len(), 4);
+            for (format, column, formula) in [(&formats[2], 4, "E4>$A$1"), (&formats[3], 6, "G4>$A$1")] {
+                assert_eq!((format.ranges[0].first_row, format.ranges[0].first_column), (3, column));
+                assert_eq!(format.ranges[0].first_column, format.ranges[0].last_column);
+                let CfKind::Expression(expression) = &format.rules[0].kind else { panic!("expected copied formula"); };
+                assert_eq!(expression.trim_start_matches('='), formula);
+            }
+            assert_eq!(formats[1].ranges[0].last_column, 7);
+            assert!(formats[2].rules[0].priority < formats[3].rules[0].priority);
+        };
+        check(document.presentation());
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        check(&ibis_formats::open(bytes).unwrap().presentation);
         assert!(document.undo());
         assert_eq!(document.presentation(), &original);
     }
