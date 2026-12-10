@@ -185,7 +185,8 @@ fn holiday_range_cell_count(book: &BookView<'_>, range: &RangeObject) -> Result<
 
 fn calendar_date_argument(function: &str, index: usize) -> bool {
     match function {
-        "DAYS" | "DAYS360" | "NETWORKDAYS" | "NETWORKDAYS.INTL" if index < 2 => true,
+        "DAYS" | "DAYS360" | "NETWORKDAYS" | "NETWORKDAYS.INTL" | "YEARFRAC" => index < 2,
+        "AMORDEGRC" | "AMORLINC" => (1..=2).contains(&index),
         "ACCRINTM" | "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM"
         | "COUPPCD" | "DISC" | "DURATION" | "INTRATE" | "MDURATION" | "PRICE" | "PRICEDISC"
         | "RECEIVED" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" | "YIELD" | "YIELDDISC" => index < 2,
@@ -443,7 +444,9 @@ impl WorksheetHost<'_> {
                 }
                 let convert_date = book.date1904() && calendar_date_argument(function, index);
                 let scalar = |value: &Value| {
-                    if function == "TRANSPOSE" {
+                    if function == "FIXED" && index == 1 && *value == Value::Empty {
+                        Expr::Number(0.0)
+                    } else if function == "TRANSPOSE" {
                         transpose_scalar_argument(value)
                     } else if convert_date && let Value::Date(serial) = value {
                         // Automation Date has its own epoch; a numeric argument already uses the workbook epoch.
@@ -800,6 +803,43 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_calls_forecasting_depreciation_and_text_worksheet_functions() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Check()
+    Dim wf As WorksheetFunction, historical As Variant, timeline As Variant
+    Set wf = WorksheetFunction
+    historical = Array(2, 4, 6, 8, 10, 12, 14, 16, 18, 20)
+    timeline = Array(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    Debug.Print Round(wf.Forecast_ETS(Arg2:=historical, Arg3:=timeline, Arg1:=11, Arg4:=0), 4)
+    Debug.Print wf.Forecast_ETS_Seasonality(historical, timeline)
+    Debug.Print wf.Forecast_ETS_ConfInt(11, historical, timeline, 0.95, 0) >= 0
+    Debug.Print wf.Forecast_ETS_STAT(historical, timeline, 8, 0)
+    Debug.Print wf.Vdb(1000, 100, 5, 0, 1), wf.ISO_Ceiling(-4.1, 2)
+    Debug.Print wf.SeriesSum(2, 0, 1, Array(1, 2, 3))
+    Debug.Print wf.Fixed(1234.568, Arg3:=True), wf.Fixed(1.575, Empty)
+    Debug.Print wf.BahtText(21)
+    Debug.Print Round(wf.YearFrac(#1/1/2024#, #1/1/2025#, 3), 10)
+    Debug.Print wf.AmorLinc(1000, #1/1/2024#, #12/31/2024#, 100, 1, 0.2), wf.AmorDegrc(1000, #1/1/2024#, #12/31/2024#, 100, 0, 0.2)
+    ThisWorkbook.Date1904 = True
+    Debug.Print Round(wf.YearFrac(#1/1/2024#, #1/1/2025#, 3), 10), Round(wf.YearFrac(0, 366, 3), 10)
+    On Error Resume Next
+    Debug.Print wf.Forecast_ETS(11, historical, Array(1, 2))
+    Debug.Print Err.Number, IsError(Application.Forecast_ETS(11, historical, Array(1, 2)))
+    Err.Clear
+    Debug.Print wf.YearFrac(#1/1/2024#, #1/1/2025#, 5)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Check", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "22", "0", "True", "1", "400\t-4", "17", "1234.57\t2", "ยี่สิบเอ็ดบาทถ้วน",
+            "1.002739726", "200\t400", "1.002739726\t1.002739726", "1004\tTrue", "1004",
+        ]);
+    }
 
     #[test]
     fn vba_bond_and_treasury_functions_share_date_system_and_error_handling() {

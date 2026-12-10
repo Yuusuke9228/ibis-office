@@ -944,20 +944,19 @@ pub(crate) fn with_separators(n: f64, decimals: i32, commas: bool) -> String {
 
 fn fixed(c: &mut Ctx, a: &[Expr]) -> Value {
     let n = a.len();
+    let default_digits = a.get(1).is_none_or(|expr| matches!(expr, Expr::Missing));
     c.map_args(a, |c, v| {
         let x = match to_number(&v[0], c.date1904()) {
             Ok(x) => x,
             Err(e) => return err(e),
         };
-        let d = if n > 1 && !matches!(v[1], Value::Empty) {
+        let d = if default_digits {
+            2.0
+        } else {
             match to_number(&v[1], c.date1904()) {
                 Ok(d) => d.trunc(),
                 Err(e) => return err(e),
             }
-        } else if n > 1 {
-            0.0
-        } else {
-            2.0
         };
         if d > 127.0 {
             return err(CellError::Value);
