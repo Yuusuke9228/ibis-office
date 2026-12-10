@@ -1071,6 +1071,35 @@ mod tests {
     }
 
     #[test]
+    fn vba_debugger_reports_the_interpreter_limit_for_recursive_modal_forms() {
+        use super::super::{inspect_project, writer};
+
+        let project = writer::create_workbook_project(
+            "Sub Main()\nUserForm1.Show\nEnd Sub", "ThisWorkbook", &[],
+        ).and_then(writer::append_blank_form).unwrap();
+        let mut modules = inspect_project(project).unwrap();
+        let form = modules.iter_mut().find(|module| module.kind == ModuleKind::Form).unwrap();
+        form.draft = Some(r#"
+Private Sub UserForm_Activate()
+    Dim nested As New UserForm1
+    nested.Show
+End Sub
+"#.into());
+        let current = modules.iter().position(|module| module.kind == ModuleKind::Standard).unwrap();
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let id = document.presentation().slides[0].id;
+        let (_run, updates) = debugger::start_project(
+            document, id, None, "Main".into(),
+            debugger::Breakpoints::default(), debugger::Launch::Continue,
+            super::project_loader(&modules, current, Vec::new(), Default::default()),
+        ).unwrap();
+        let message = updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            &message, DebugMessage::Finished(Err(error)) if error.contains("VBA error 28")
+        ), "{message:?}");
+    }
+
+    #[test]
     fn vba_debugger_modal_userform_waits_for_action_and_honors_query_close_cancellation() {
         use super::super::{inspect_project, writer, form::{ControlEdit, NewControl}};
         use super::super::live_form::{ControlAction, ModalFormAction};

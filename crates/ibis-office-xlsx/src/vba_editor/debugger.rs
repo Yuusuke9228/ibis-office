@@ -675,6 +675,8 @@ pub(crate) fn start_run(
     let worker_break = Arc::clone(&break_requested);
     std::thread::Builder::new()
         .name("VBA debugger".into())
+        // Nested form callbacks must reach the interpreter's call-depth check.
+        .stack_size(8 * 1024 * 1024)
         .spawn(move || {
             let mut debugger = WorkerDebugger {
                 stop: worker_stop,
