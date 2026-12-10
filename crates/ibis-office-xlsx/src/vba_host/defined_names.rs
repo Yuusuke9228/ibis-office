@@ -9,6 +9,7 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 use super::{
     APPLICATION_OBJECT, MAX_RANGE_AREAS, MAX_RANGE_OBJECTS, RangeObject, RangeView, WORKBOOK_NAMES,
     WORKBOOK_OBJECT, WORKSHEET_HANDLE_MASK, WorksheetHost, address_flag, corners, excel_index,
+    formula_local::Separators,
 };
 
 const SHEET_NAMES_BASE: u64 = 1 << 59;
@@ -258,13 +259,13 @@ impl WorksheetHost<'_> {
             args.get(index)
                 .filter(|value| !matches!(value, Value::Missing))
         };
-        if [3, 4, 5, 7, 8, 10]
+        if [3, 4, 5, 8]
             .into_iter()
             .any(|index| argument(index).is_some())
         {
             return Err(HostError::new(
                 445,
-                "Unsupported Names.Add macro or localized formula metadata",
+                "Unsupported Names.Add macro metadata",
             ));
         }
         let name = argument(0)
@@ -280,22 +281,23 @@ impl WorksheetHost<'_> {
         if !valid_defined_name(name) {
             return Err(invalid_name());
         }
-        let formula = match (argument(1), argument(9)) {
-            (Some(Value::Text(formula)), None) => formula.clone(),
-            (None, Some(Value::Text(formula))) => absolute_r1c1_formula(formula)?,
-            (None, None) => {
-                return Err(HostError::new(
-                    449,
-                    "Names.Add requires a reference formula",
-                ));
-            }
-            (Some(_), Some(_)) => return Err(HostError::new(1004, "Supply one reference formula")),
-            _ => {
-                return Err(HostError::new(
-                    13,
-                    "Names.Add requires a text reference formula",
-                ));
-            }
+        let mut references = [1, 7, 9, 10]
+            .into_iter()
+            .filter_map(|index| argument(index).map(|value| (index, value)));
+        let (position, formula) = references.next().ok_or_else(|| {
+            HostError::new(449, "Names.Add requires a reference formula")
+        })?;
+        if references.next().is_some() {
+            return Err(HostError::new(1004, "Supply one reference formula"));
+        }
+        let Value::Text(formula) = formula else {
+            return Err(HostError::new(13, "Names.Add requires a text reference formula"));
+        };
+        let formula = match position {
+            7 => Separators::for_host(self).invariant(formula.clone()),
+            9 => absolute_r1c1_formula(formula)?,
+            10 => absolute_r1c1_formula(&Separators::for_host(self).invariant(formula.clone()))?,
+            _ => formula.clone(),
         };
         let visible = address_flag(argument(2), true)?;
         let key = NameKey {
@@ -383,13 +385,21 @@ impl WorksheetHost<'_> {
         Ok(match name {
             "name" | "namelocal" => Some(Value::Text(qualified_name(book, entry))),
             "refersto" | "value" => Some(Value::Text(format!("={}", entry.formula))),
-            "referstor1c1" => {
+            "referstolocal" => Some(Value::Text(
+                Separators::for_host(self).localize(format!("={}", entry.formula)),
+            )),
+            "referstor1c1" | "referstor1c1local" => {
                 parse_definition(&entry.formula)
                     .map_err(|_| HostError::new(1004, "Invalid defined name formula"))?;
                 let formula = formula_to_r1c1(&entry.formula, None).ok_or_else(|| {
                     HostError::new(1004, "Relative defined names require an active cell")
                 })?;
-                Some(Value::Text(format!("={formula}")))
+                let formula = format!("={formula}");
+                Some(Value::Text(if name == "referstor1c1local" {
+                    Separators::for_host(self).localize(formula)
+                } else {
+                    formula
+                }))
             }
             "visible" => Some(Value::Boolean(!entry.hidden)),
             "application" => Some(Value::Object(APPLICATION_OBJECT)),
@@ -420,7 +430,8 @@ impl WorksheetHost<'_> {
     ) -> Result<(), HostError> {
         if !matches!(
             property,
-            "name" | "namelocal" | "refersto" | "referstor1c1" | "value" | "visible"
+            "name" | "namelocal" | "refersto" | "referstolocal"
+                | "referstor1c1" | "referstor1c1local" | "value" | "visible"
         ) || !args.is_empty()
         {
             return Err(HostError::new(
@@ -459,7 +470,12 @@ impl WorksheetHost<'_> {
                 "Name.RefersTo requires a formula string",
             ));
         };
-        let formula = if property == "referstor1c1" {
+        let formula = if matches!(property, "referstolocal" | "referstor1c1local") {
+            Separators::for_host(self).invariant(formula)
+        } else {
+            formula
+        };
+        let formula = if matches!(property, "referstor1c1" | "referstor1c1local") {
             absolute_r1c1_formula(&formula)?
         } else {
             formula
@@ -619,7 +635,71 @@ mod tests {
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank_file, open};
 
-    use super::super::run_workbook_macro;
+    use super::super::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, run_workbook_macro};
+
+    #[test]
+    fn vba_defined_names_round_trip_localized_formulas_in_both_notations() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub DefineNames()
+    Dim rates As Name, costs As Name
+    Set rates = Names.Add(NameLocal:="Rates", RefersToLocal:="=SUM(1,5;2,5)", Visible:=False)
+    Set costs = Names.Add(Name:="Costs", RefersToR1C1Local:="=SUM(Sheet1!R1C1;1,5)")
+    Debug.Print rates.RefersTo, rates.RefersToLocal, rates.Visible
+    Debug.Print costs.RefersTo, costs.RefersToR1C1Local
+    rates.RefersToLocal = "=MAX(5,25;3,5)"
+    costs.RefersToR1C1Local = "=SUM(Sheet1!R1C1;2,5)"
+    Range("A1").Value2 = 10
+    Range("B1").Formula = "=Rates+Costs"
+    Debug.Print Range("B1").Value2
+    On Error Resume Next
+    costs.RefersToR1C1Local = "=SUM(R[1]C;3,5)"
+    Debug.Print Err.Number, costs.RefersToR1C1Local
+    Err.Clear
+    Names.Add Name:="OtherName", RefersTo:="=10", RefersToLocal:="=20"
+    Debug.Print Err.Number, Names.Count
+End Sub
+Sub ReadBack()
+    Debug.Print Names("Rates").RefersTo, Names("Costs").RefersTo, Range("B1").Value2
+End Sub
+"#;
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        let mut runtime = WorkbookEventRuntime::default();
+        runtime.set_regional_test_profile("fr-CA", true);
+        let result = runtime.dispatch(
+            &mut workbook,
+            sheet,
+            WorkbookExecution::Procedure {
+                runner: &mut runner,
+                procedure: "DefineNames",
+                form: None,
+                arguments: &mut [],
+            },
+            &mut Default::default(),
+            None,
+            &mut true,
+        ).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "=SUM(1.5,2.5)\t=SUM(1,5;2,5)\tFalse",
+                "=SUM(Sheet1!$A$1,1.5)\t=SUM(Sheet1!R1C1;1,5)",
+                "17.75",
+                "1004\t=SUM(Sheet1!R1C1;2,5)",
+                "1004\t2",
+            ]
+        );
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reloaded = Document::new(open(saved).unwrap().presentation);
+        let sheet = reloaded.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reloaded, sheet, source, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["=MAX(5.25,3.5)\t=SUM(Sheet1!$A$1,2.5)\t17.75"]);
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
+    }
 
     #[test]
     fn vba_renaming_a_defined_name_preserves_its_handle_and_the_formulas_using_it() {
