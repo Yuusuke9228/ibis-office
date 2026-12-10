@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ibis_doc_model::{
     Border, BorderColor, BorderLine, CellRange, CellStyle, Command, Edge, Rgb, Sheet, SheetCommand,
@@ -133,15 +133,14 @@ impl Borders {
         }
     }
 
-    fn targets(self, range: &RangeObject) -> Result<Vec<(Edge, CellRange)>, HostError> {
-        let [area] = range.areas.as_ref() else {
-            return Err(HostError::new(1004, "Borders requires a contiguous range"));
-        };
+    fn targets(self, range: &RangeObject) -> Vec<(Edge, CellRange)> {
         let mut targets = Vec::new();
-        for index in self.index.map_or(7..=12, |index| index..=index) {
-            targets.extend(edge_range(*area, index));
+        for &area in range.areas.iter() {
+            for index in self.index.map_or(7..=12, |index| index..=index) {
+                targets.extend(edge_range(area, index));
+            }
         }
-        Ok(targets)
+        targets
     }
 }
 
@@ -472,7 +471,7 @@ impl WorksheetHost<'_> {
             _ => return Err(HostError::new(450, "Invalid Borders arguments")),
         }
         let range = self.range(borders.range)?;
-        let targets = borders.targets(&range)?;
+        let targets = borders.targets(&range);
         let count: u64 = targets.iter().map(|&(_, area)| range_count(area)).sum();
         if count > MAX_RANGE_INSPECT_CELLS {
             return Err(HostError::new(28, "VBA border inspection limit exceeded"));
@@ -582,7 +581,7 @@ impl WorksheetHost<'_> {
             BorderEdit::from_property(name, &value)?
         };
         let range = self.range(borders.range)?;
-        let targets = borders.targets(&range)?;
+        let targets = borders.targets(&range);
         self.write_border_targets(range.worksheet, targets, edit)
     }
 
@@ -596,6 +595,13 @@ impl WorksheetHost<'_> {
         self.check_format_count(worksheet, count)?;
         let sheet = self.sheet(worksheet)?;
         let palette = self.border_theme_palette();
+        let selected: BTreeSet<_> = targets
+            .iter()
+            .flat_map(|(edge, area)| {
+                range_cells(std::slice::from_ref(area))
+                    .map(move |(row, col)| (row, col, *edge as u8))
+            })
+            .collect();
         let mut commands = Vec::new();
         for (edge, area) in targets {
             let mut groups = BTreeMap::<_, (Option<Border>, Vec<_>)>::new();
@@ -611,6 +617,7 @@ impl WorksheetHost<'_> {
                 );
                 if let Some(((r, c, e), prior)) = neighboring
                     && Some(prior) != new
+                    && !selected.contains(&(r, c, e as u8))
                 {
                     // A visible edge can be stored on either of its adjoining cells.
                     let (_, cells) = opposite.get_or_insert_with(|| (e, Vec::new()));
@@ -673,6 +680,51 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::{Document, sheet::DEFAULT_LEGACY_PALETTE};
     use ibis_formats::{Kind, SaveOptions, blank_file, open};
+
+    #[test]
+    fn vba_multi_area_borders_edit_disjoint_and_adjoining_cells() {
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Range("A1").Borders(xlEdgeRight).LineStyle = xlContinuous
+    Range("A1").Borders(xlEdgeRight).Color = RGB(255, 0, 0)
+    Range("B1").Borders(xlEdgeLeft).LineStyle = xlDash
+    Range("C1").Borders(xlEdgeTop).LineStyle = xlDouble
+End Sub
+Sub EditBorders()
+    With Range("A1,B1,H3:I3")
+        .Borders.LineStyle = xlContinuous
+        .Borders.Color = RGB(0, 255, 0)
+    End With
+End Sub
+Sub ReadBorders()
+    Debug.Print Range("A1,B1,H3:I3").Borders.Color
+    Debug.Print Range("A1").Borders(xlEdgeRight).Color, Range("B1").Borders(xlEdgeLeft).Color
+    Debug.Print Range("H3:I3").Borders(xlInsideVertical).Color, Range("C1").Borders(xlEdgeTop).LineStyle
+    Debug.Print Range("D1").Borders(xlEdgeTop).LineStyle
+End Sub
+"#;
+        let run = |document: &mut Document, procedure| {
+            run_workbook_macro(document, worksheet, source, procedure, &[])
+                .unwrap()
+                .immediate_output
+        };
+        run(&mut document, "Seed");
+        let before = run(&mut document, "ReadBorders");
+        run(&mut document, "EditBorders");
+        let expected = ["65280", "65280\t65280", "65280\t-4119", "-4142"];
+        assert_eq!(run(&mut document, "ReadBorders"), expected);
+        let bytes = workbook
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        assert_eq!(run(&mut reopened, "ReadBorders"), expected);
+        assert!(document.undo());
+        assert_eq!(run(&mut document, "ReadBorders"), before);
+    }
 
     #[test]
     fn vba_hyperlink_theme_border_survives_a_workbook_without_a_theme_part() {
