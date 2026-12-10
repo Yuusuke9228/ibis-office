@@ -121,6 +121,8 @@ mod fixed_format;
 mod program_settings;
 #[cfg(windows)]
 mod recordset;
+#[path = "vba_host/international.rs"]
+pub(crate) mod international;
 #[path = "vba_host/file_system_object.rs"]
 mod file_system_object;
 #[path = "vba_host/webservice.rs"]
@@ -7635,6 +7637,9 @@ fn localized_vba_error(
 }
 
 fn workbook_library_constant(name: &str) -> Option<Value> {
+    if let Some(value) = international::constant(name) {
+        return Some(Value::Long(value));
+    }
     if let Some(value) = charts::constant(name).or_else(|| charts::labels::constant(name)).or_else(|| format_conditions::constant(name)).or_else(|| shapes::constant(name)).or_else(|| list_objects::totals::constant(name)) {
         return Some(Value::Long(value));
     }
@@ -8690,6 +8695,7 @@ impl Host for WorksheetHost<'_> {
     fn member_result_vartype(&self, class: &str, name: &str) -> Option<i16> {
         match (class, name) {
             ("worksheetfunction", "creator") => Some(3),
+            ("application", "international") => Some(12),
             ("worksheetfunction", function) => worksheet_function_vartype(function),
             ("pivottables" | "pivotfields" | "pivotitems", "count")
             | ("pivotfield", "position" | "orientation" | "function")
@@ -8999,6 +9005,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "move" && self.form_control_index(object).is_some() {
             return &["left", "top", "width", "height", "layout"];
+        }
+        if object == APPLICATION_OBJECT && name == "international" {
+            return &["index"];
         }
         if object == APPLICATION_OBJECT && name == "convertformula" {
             return convert_formula::PARAMETERS;
@@ -9482,6 +9491,7 @@ impl Host for WorksheetHost<'_> {
                         .as_ref()
                         .map_or(Value::Boolean(false), range_clipboard::RangeClipboard::mode),
                 )),
+                ("international", arguments) => self.international(arguments).map(Some),
                 ("calculatebeforesave", []) => Ok(Some(Value::Boolean(
                     self.staged.presentation().workbook.as_deref()
                         .is_some_and(|book| book.calc_on_save),

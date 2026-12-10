@@ -191,6 +191,28 @@ fn two_digit_year_max(locale: PCWSTR) -> Option<i32> {
     (read > 0 && (99..=9999).contains(&year)).then_some(year as i32)
 }
 
+pub(super) fn worksheet_international(index: i32) -> Option<crate::value::Value> {
+    use crate::value::Value;
+    use windows::Win32::Globalization::{
+        LOCALE_ICOUNTRY, LOCALE_IDIGITS, LOCALE_ILZERO, LOCALE_IMEASURE, LOCALE_INEGCURR, LOCALE_SLIST,
+    };
+
+    let setting = |kind| locale_text(PCWSTR::null(), kind);
+    Some(match index {
+        2 => Value::Long(setting(LOCALE_ICOUNTRY)?.parse().ok()?),
+        5 => Value::Text(setting(LOCALE_SLIST)?),
+        28 | 38 => {
+            let pattern = setting(LOCALE_INEGCURR)?.parse::<usize>().ok()?;
+            let style = *[0, 1, 2, 3, 0, 1, 2, 3, 1, 1, 3, 3, 2, 2, 0, 0].get(pattern)?;
+            if index == 28 { Value::Long(style) } else { Value::Boolean(style != 0) }
+        }
+        29 => Value::Long(setting(LOCALE_IDIGITS)?.parse().ok()?),
+        35 => Value::Boolean(setting(LOCALE_IMEASURE)?.as_str() == "0"),
+        40 => Value::Boolean(setting(LOCALE_ILZERO)?.as_str() == "1"),
+        _ => return None,
+    })
+}
+
 fn locale_text(name: PCWSTR, kind: u32) -> Option<String> {
     let mut buffer = [0u16; 128];
     // SAFETY: name is null or points to a NUL-terminated string owned by the caller.

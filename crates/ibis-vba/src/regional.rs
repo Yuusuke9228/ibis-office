@@ -900,6 +900,62 @@ impl Regional {
         self.language == Language::German && self.currency_symbols.first() == Some(&"CHF")
     }
 
+    #[cfg(windows)]
+    pub(crate) fn windows_worksheet_international(index: i32) -> Option<Value> {
+        windows::worksheet_international(index)
+    }
+
+    pub(crate) fn worksheet_international(&self, index: i32) -> Option<Value> {
+        let text = |character: char| Value::Text(character.to_string());
+        let number = self.separators(false);
+        Some(match index {
+            3 => text(number.decimal),
+            4 => Value::Text(number.group.map_or_else(String::new, |group| group.to_string())),
+            5 | 14 => text(if number.decimal == ',' { if index == 14 { '\\' } else { ';' } } else { ',' }),
+            15 => text(';'),
+            17 => text(self.date_separator()),
+            18 => text(self.time_separator()),
+            25 => Value::Text(self.overrides.as_ref().map_or_else(
+                || self.currency_symbols.first().copied().unwrap_or_default(),
+                |settings| settings.currency_symbol.as_str(),
+            ).to_owned()),
+            27 => Value::Long(self.currency_digits() as i32),
+            28 => Value::Long(self.negative_currency_style()),
+            30 | 31 => Value::Long(3),
+            32 => Value::Long(match self.date_order {
+                DateOrder::MonthDayYear => 0, DateOrder::DayMonthYear => 1, DateOrder::YearMonthDay => 2,
+            }),
+            33 => Value::Boolean(self.overrides.as_ref().and_then(|settings| settings.clock.as_ref())
+                .map_or(!matches!(self.language, Language::English | Language::Japanese), |clock| clock.twenty_four_hour)),
+            36 | 37 => {
+                let money = self.format_worksheet_currency("1");
+                let (left, right) = money.split_once('1')?;
+                Value::Boolean(if index == 37 { !left.trim().is_empty() }
+                    else { left.ends_with(char::is_whitespace) || right.starts_with(char::is_whitespace) })
+            }
+            38 => Value::Boolean(self.negative_currency_style() != 0),
+            39 => Value::Boolean(self.currency_digits() > 0),
+            40 => Value::Boolean(true),
+            41..=43 => {
+                let sample = NaiveDate::from_ymd_opt(2004, 1, 2)?;
+                let rendered = self.format_date(sample, false).ok()?;
+                Value::Boolean(rendered.contains(match index { 41 => "01", 42 => "02", _ => "2004" }))
+            }
+            44 => Value::Boolean(matches!(self.date_order, DateOrder::MonthDayYear)),
+            45 => Value::Boolean(self.overrides.as_ref().and_then(|settings| settings.clock.as_ref())
+                .map_or(!matches!(self.language, Language::English), |clock| clock.leading_zero)),
+            _ => return None,
+        })
+    }
+
+    fn negative_currency_style(&self) -> i32 {
+        let amount = self.format_worksheet_currency("-1");
+        if amount.starts_with('(') { 0 }
+        else if amount.starts_with('-') { 1 }
+        else if amount.ends_with('-') { 3 }
+        else { 2 }
+    }
+
     pub(crate) fn format_worksheet_currency(&self, number: &str) -> String {
         let parentheses = self.language == Language::English && self.currency_symbols == ["$"];
         self.format_number(number, NumberStyle::Currency, true, parentheses, true)

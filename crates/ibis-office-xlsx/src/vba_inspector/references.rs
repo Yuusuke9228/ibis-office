@@ -305,6 +305,7 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
 }
 
 const EXCEL_ENUMS: Enumerations = &[
+    ("XlApplicationInternational", crate::vba_host::international::SETTINGS),
     ("XlSheetVisibility", &[("xlSheetHidden", 0), ("xlSheetVeryHidden", 2), ("xlSheetVisible", -1)]),
     ("XlCalculation", &[
         ("xlCalculationAutomatic", -4105), ("xlCalculationManual", -4135),

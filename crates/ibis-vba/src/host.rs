@@ -169,6 +169,22 @@ pub trait Host {
         regional.format_worksheet_currency(number)
     }
 
+    /// Regional settings for the worksheet host's International property.
+    fn worksheet_international(&self, index: i32) -> Option<Value> {
+        #[cfg(windows)]
+        if self.comparison_locale().is_none()
+            && let Some(value) = crate::regional::Regional::windows_worksheet_international(index)
+        {
+            return Some(value);
+        }
+        let locale = crate::collation::system_locale(self.comparison_locale());
+        let regional = match self.comparison_locale() {
+            Some(_) => crate::regional::Regional::from_locale(locale.as_ref()),
+            None => crate::regional::Regional::from_system_locale(locale.as_ref()),
+        };
+        regional.worksheet_international(index)
+    }
+
     /// Whether named date formats should use Windows Office conventions.
     fn windows_format_conventions(&self) -> bool {
         cfg!(windows)
