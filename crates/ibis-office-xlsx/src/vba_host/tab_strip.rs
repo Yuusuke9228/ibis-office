@@ -387,7 +387,7 @@ impl WorksheetHost<'_> {
             .enumerate()
             .find(|(_, tab)| tab.id == id)
             .ok_or_else(missing_tab)?;
-        if (matches!(member, "controls" | "activecontrol" | "cycle") || ScrollProperty::named(member).is_some())
+        if (matches!(member, "controls" | "activecontrol" | "cycle" | "scroll") || ScrollProperty::named(member).is_some())
             && let Some(page) = tab.page
         {
             return self.form_member(

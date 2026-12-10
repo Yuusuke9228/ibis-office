@@ -356,6 +356,11 @@ const EXCEL_ENUMS: Enumerations = &[
 ];
 
 const FORMS_ENUMS: Enumerations = &[
+    ("fmScrollAction", &[
+        ("fmScrollActionNoChange", 0), ("fmScrollActionLineUp", 1),
+        ("fmScrollActionLineDown", 2), ("fmScrollActionPageUp", 3),
+        ("fmScrollActionPageDown", 4), ("fmScrollActionBegin", 5), ("fmScrollActionEnd", 6),
+    ]),
     ("fmScrollBars", &[
         ("fmScrollBarsNone", 0), ("fmScrollBarsHorizontal", 1),
         ("fmScrollBarsVertical", 2), ("fmScrollBarsBoth", 3),

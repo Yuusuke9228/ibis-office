@@ -142,6 +142,44 @@ impl RuntimeForm {
             .unwrap_or_default()
     }
 
+    pub(super) fn scroll_viewport_by_action(
+        &mut self,
+        parent: Option<usize>,
+        arguments: &[Value],
+    ) -> Result<(), HostError> {
+        if arguments.len() > 2 {
+            return Err(HostError::new(450, "Scroll takes at most two arguments"));
+        }
+        let viewport = self.viewport(parent);
+        let size = self.viewport_size(parent);
+        let position = viewport.offset(size);
+        let limits = viewport.limits(size);
+        let mut delta = [0.; 2];
+        for (axis, action) in arguments.iter().enumerate() {
+            let action = match action {
+                Value::Missing => 0,
+                value => value
+                    .clone()
+                    .into_long()
+                    .map_err(|(number, message)| HostError::new(number, message))?,
+            };
+            // The default line increment is 16 logical pixels.
+            let line = size[axis].min(12.);
+            delta[axis] = match action {
+                0 => 0.,
+                1 => -line,
+                2 => line,
+                3 => -size[axis],
+                4 => size[axis],
+                5 => -position[axis],
+                6 => limits[axis] - position[axis],
+                _ => return Err(HostError::new(380, "Invalid form scroll action")),
+            };
+        }
+        self.scroll_viewport(parent, delta);
+        Ok(())
+    }
+
     pub(crate) fn scroll_viewport(&mut self, parent: Option<usize>, delta: [f64; 2]) -> bool {
         if parent.is_some_and(|index| !self.control_enabled(index)) {
             return false;

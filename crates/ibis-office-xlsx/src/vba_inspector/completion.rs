@@ -1390,6 +1390,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Controls", Controls),
                     member("ActiveControl", Control),
                     property("Cycle", "fmCycle"),
+                    property("Scroll", "([ActionX], [ActionY])"),
                     property("ScrollBars", "fmScrollBars"),
                     property("KeepScrollBarsVisible", "fmScrollBars"),
                     property("ScrollHeight", "Single"),
@@ -1412,6 +1413,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Controls", Controls),
                     member("ActiveControl", Control),
                     property("Cycle", "fmCycle"),
+                    property("Scroll", "([ActionX], [ActionY])"),
                     property("ScrollBars", "fmScrollBars"),
                     property("KeepScrollBarsVisible", "fmScrollBars"),
                     property("ScrollHeight", "Single"),
@@ -2002,6 +2004,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Controls", Controls),
                     member("ActiveControl", Control),
                     property("Cycle", "fmCycle"),
+                    property("Scroll", "([ActionX], [ActionY])"),
                     property("ScrollBars", "fmScrollBars"),
                     property("KeepScrollBarsVisible", "fmScrollBars"),
                     property("ScrollHeight", "Single"),
@@ -5140,7 +5143,7 @@ mod tests {
         assert_eq!(suggest("Sub Main()\nUserForm1.TextBox1.Tex"), ["Text", "TextAlign", "TextLength"]);
         assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.DataCell.Val"), ["Validation", "Value", "Value2"]);
         assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.Con"), ["Controls"]);
-        assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.Scroll"), ["ScrollBars", "ScrollHeight", "ScrollLeft", "ScrollTop", "ScrollWidth"]);
+        assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.Scrol"), ["Scroll", "ScrollBars", "ScrollHeight", "ScrollLeft", "ScrollTop", "ScrollWidth"]);
     }
 
     #[test]

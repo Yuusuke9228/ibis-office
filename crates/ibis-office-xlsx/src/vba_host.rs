@@ -2728,6 +2728,17 @@ impl WorksheetHost<'_> {
         }
         let parent = self.form_control_index(object);
         let attached = parent.filter(|&index| self.form.as_ref().unwrap().contains_control(index));
+        if name == "scroll"
+            && let Some(form) = self.form.as_deref_mut()
+            && let Some(container) = form.form_container(object, parent)
+            && (container.is_some() || !arguments.is_empty()
+                || !form.controls.iter().enumerate().any(|(index, control)| {
+                    control.name.eq_ignore_ascii_case(name) && form.contains_control(index)
+                }))
+        {
+            form.scroll_viewport_by_action(container, arguments)?;
+            return Ok(Some(Value::Empty));
+        }
         if name == "setfocus"
             && let Some(index) = attached
             && let Some(form) = self.form.as_deref_mut()
@@ -7604,6 +7615,13 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmstyledropdowncombo" => Value::Integer(0),
         "fmliststyleplain" => Value::Integer(0),
         "fmliststyleoption" => Value::Integer(1),
+        "fmscrollactionnochange" => Value::Long(0),
+        "fmscrollactionlineup" => Value::Long(1),
+        "fmscrollactionlinedown" => Value::Long(2),
+        "fmscrollactionpageup" => Value::Long(3),
+        "fmscrollactionpagedown" => Value::Long(4),
+        "fmscrollactionbegin" => Value::Long(5),
+        "fmscrollactionend" => Value::Long(6),
         "fmscrollbarsnone" => Value::Long(0),
         "fmscrollbarshorizontal" => Value::Long(1),
         "fmscrollbarsvertical" => Value::Long(2),
@@ -8864,6 +8882,7 @@ impl Host for WorksheetHost<'_> {
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("add", Some("Controls")) => &["progid", "name", "visible"],
             ("move", Some("Controls")) => &["x", "y"],
+            ("scroll", Some("UserForm" | "Frame" | "Page")) => &["actionx", "actiony"],
             ("item", Some("Controls" | "Tabs" | "Pages"))
             | ("controls", Some("UserForm" | "Frame" | "Page"))
             | ("tabs", Some("TabStrip"))
@@ -11318,6 +11337,14 @@ Sub ScrollContainers()
     Debug.Print Err.Number, Me.ScrollBars
     Me.ScrollWidth = 0
     Debug.Print Me.ScrollLeft, Me.ScrollWidth = Me.Width
+    On Error GoTo 0
+    Me.Scroll ActionY:=fmScrollActionEnd
+    Debug.Print Me.ScrollTop
+    MultiPage1.Pages(0).Scroll , fmScrollActionBegin
+    Debug.Print MultiPage1.Pages(0).ScrollTop
+    On Error Resume Next
+    Me.Scroll 0, 7
+    Debug.Print Err.Number, Me.ScrollTop
 End Sub
 Sub FocusControls()
     Input1.SetFocus
@@ -11388,7 +11415,7 @@ End Sub
         )
         .unwrap();
         let scroll = macro_.invoke_form(&mut document, worksheet, "ScrollContainers", &mut form, &mut true).unwrap();
-        assert_eq!(scroll.immediate_output, ["3\t2\t40\t12.5", "5\t25", "380\t12.5", "380\t3", "0\tTrue"]);
+        assert_eq!(scroll.immediate_output, ["3\t2\t40\t12.5", "5\t25", "380\t12.5", "380\t3", "0\tTrue", "30", "0", "380\t30"]);
         let aligned = macro_.invoke_form(&mut document, worksheet, "Align", &mut form, &mut true).unwrap();
         assert_eq!(aligned.immediate_output, ["1\t1", "root\tAlignmentProbe\tTrue", "2", "380\t2\t3"]);
         assert_eq!(form.controls[1].editing.text_align, super::FormTextAlign::Center);
