@@ -146,7 +146,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             | "chartarea" | "plotarea" | "autofilter" | "filters" | "filter" | "hyperlink"
             | "sort" | "sortfields" | "sortfield"
             | "hyperlinks" | "listobject" | "listobjects" | "listcolumns" | "listcolumn"
-            | "listrows" | "listrow" | "pivottable" | "pivottables" | "pivotfield" | "pivotfields"
+            | "listrows" | "listrow" | "pivotlayout" | "pivottable" | "pivottables" | "pivotfield" | "pivotfields"
             | "pivotitem" | "pivotitems"
             | "pivotcache" | "pivotcaches" | "shape" | "shapes" | "shaperange" | "textframe" | "characters"
             | "protection" | "alloweditranges" | "alloweditrange",

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use ibis_doc_model::{
-    CellRange, CellValue, Command, PivotAxis, PivotSource, PivotTable, SheetCommand, SlideId,
+    CellRange, CellValue, Command, PivotAxis, PivotSource, PivotTable, ShapeId, ShapeKind, SheetCommand, SlideId,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
@@ -51,6 +51,7 @@ const MAX_SOURCE_CELLS: u64 = 1_000_000;
 pub(super) enum Object {
     Collection(SlideId),
     Caches,
+    Layout(SlideId, ShapeId),
     Cache(usize),
     Table(SlideId, String),
     Fields(SlideId, String),
@@ -66,6 +67,7 @@ impl Object {
         match self {
             Self::Collection(_) => "PivotTables",
             Self::Caches => "PivotCaches",
+            Self::Layout(..) => "PivotLayout",
             Self::Cache(_) => "PivotCache",
             Self::Table(_, _) => "PivotTable",
             Self::Fields(..) | Self::DataFields(..) => "PivotFields",
@@ -610,6 +612,62 @@ impl WorksheetHost<'_> {
         self.ranges.pivots.table(range.worksheet, &name)
     }
 
+    pub(super) fn chart_pivot_layout(&mut self, sheet: SlideId, shape: ShapeId) -> Result<Value, HostError> {
+        let chart = self.drawing_slide(sheet)?.shape(shape).and_then(|shape| match &shape.kind {
+            ShapeKind::Chart(chart) => Some(chart),
+            _ => None,
+        }).ok_or_else(missing_table)?;
+        if !chart.is_pivot_chart() {
+            return Ok(Value::Nothing);
+        }
+        self.ranges.pivots.register(Object::Layout(sheet, shape))
+    }
+
+    fn pivot_layout_member(
+        &mut self,
+        chart_sheet: SlideId,
+        shape: ShapeId,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let source = self.drawing_slide(chart_sheet)?.shape(shape).and_then(|shape| match &shape.kind {
+            ShapeKind::Chart(chart) => chart.pivot_source.as_deref(),
+            _ => None,
+        }).ok_or_else(missing_table)?;
+        let value = match (name, arguments) {
+            ("parent", []) => self.shape_chart(chart_sheet, shape)?,
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            ("pivottable", []) | ("pivotfields", _) => {
+                let presentation = self.staged.presentation();
+                let workbook = presentation.workbook.as_ref().ok_or_else(missing_table)?;
+                let mut matches = workbook.sheets.iter().filter_map(|tab| {
+                    let sheet_id = tab.slide.or_else(|| tab.hidden.as_ref()?.detached_slide)?;
+                    let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(presentation, sheet_id)?;
+                    let pivot = sheet.pivots.iter().find(|pivot| {
+                        ibis_doc_model::pivot::pivot_source_matches(Some(source), Some(&tab.name), &pivot.name)
+                    })?;
+                    Some((sheet_id, &pivot.name))
+                });
+                let direct = matches.clone().find(|(sheet, _)| *sheet == chart_sheet);
+                let (sheet, report) = direct.or_else(|| {
+                    let first = matches.next()?;
+                    matches.next().is_none().then_some(first)
+                }).ok_or_else(missing_table)?;
+                let key = report.to_lowercase();
+                if name == "pivottable" {
+                    self.ranges.pivots.table(sheet, &key)?
+                } else if matches!(arguments, [] | [Value::Missing]) {
+                    self.ranges.pivots.register(Object::Fields(sheet, key))?
+                } else {
+                    return self.pivot_fields_member(sheet, key, "item", arguments);
+                }
+            }
+            _ => return unrecognized(name, &["parent", "application", "creator", "pivottable"]),
+        };
+        Ok(Some(value))
+    }
+
     pub(super) fn pivot_member(
         &mut self,
         object: Object,
@@ -617,6 +675,9 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         match object {
+            Object::Layout(sheet, shape) => {
+                return self.pivot_layout_member(sheet, shape, name, arguments);
+            }
             Object::Caches | Object::Cache(_) => {
                 return self.pivot_cache_member(object, name, arguments);
             }
@@ -1850,12 +1911,17 @@ Sub Report()
         Debug.Print .Visible, .PivotTables.Count, .PivotTables(1).Name, .ChartObjects.Count
         Debug.Print .PivotTables(1).PivotCache Is Worksheets("Sheet1").PivotTables(1).PivotCache
         Debug.Print .PivotTables(1).GetPivotData("Total", "Region", "West").Value
+        Dim plot As Chart, layout As PivotLayout
+        Set plot = .ChartObjects(1).Chart
+        Set layout = plot.PivotLayout
+        Debug.Print layout.Parent Is plot, layout.PivotTable Is .PivotTables(1)
+        Debug.Print layout.PivotFields.Count, layout.PivotFields(Index:="Region").Name
     End With
 End Sub"#;
         let mut runner = super::super::WorkbookMacro::load(code).unwrap();
         runner.set_workbook_source(Some(source.clone()));
         let result = runner.invoke(&mut document, sheet, "CopyReport", &[]).unwrap();
-        let expected = ["2\t1\tPivotTable1\t1", "True", "15"];
+        let expected = ["2\t1\tPivotTable1\t1", "True", "15", "True\tTrue", "2\tRegion"];
         assert_eq!(result.immediate_output, expected);
 
         let saved = source.save(document.presentation(), Default::default()).unwrap();

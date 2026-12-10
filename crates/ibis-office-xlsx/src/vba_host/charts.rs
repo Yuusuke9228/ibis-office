@@ -804,10 +804,16 @@ impl WorksheetHost<'_> {
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if matches!(kind, Kind::Chart) {
+            if matches!(name, "pie3dgroup" | "surfacegroup") {
+                return self.chart_three_dimensional_group((object.0 - OBJECT_BASE) / 4, name, args);
+            }
             let family = groups::GroupFamily::from_method(name);
             if name == "chartgroups" || family.is_some() {
                 return self.chart_groups((object.0 - OBJECT_BASE) / 4, family, args);
             }
+        }
+        if matches!(kind, Kind::Chart) && name == "pivotlayout" && args.is_empty() {
+            return self.chart_pivot_layout(sheet, id).map(Some);
         }
         if matches!(kind, Kind::Chart) && name == "axes" {
             return self.chart_axes((object.0 - OBJECT_BASE) / 4, args);
@@ -2870,6 +2876,67 @@ End Sub
         assert_eq!(result.immediate_output, [
             "2\t1", "1\t1\t0", "True\tTrue", "True", "Right\tTrue\tTrue", "Right", "1004",
         ]);
+    }
+
+    #[test]
+    fn vba_chart_groups_find_radar_scatter_and_three_dimensional_groups() {
+        use ibis_doc_model::ChartType;
+
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Pie3D)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let slide = &workbook.presentation().slides[0];
+        let sheet = slide.id;
+        let shape = super::chart_shapes(slide).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        let mut chart = chart.clone();
+        for kind in [
+            ChartType::Scatter { smooth: false },
+            ChartType::Radar { style: None },
+            ChartType::Bubble { scale: 100 },
+            ChartType::Surface { is_3d: true, wireframe: false },
+        ] {
+            let mut group = chart.groups[0].clone();
+            group.kind = kind;
+            group.three_d = None;
+            chart.groups.push(group);
+        }
+        workbook.execute(vec![Command::SetShapeKind {
+            slide: sheet,
+            shape: shape.id,
+            kind: Box::new(ShapeKind::Chart(chart)),
+        }]).unwrap();
+        let result = run_workbook_macro(&mut workbook, sheet, r#"
+Sub InspectGroups()
+    Dim plot As Chart, member As ChartGroup
+    Set plot = ActiveSheet.ChartObjects(1).Chart
+    Debug.Print plot.XYGroups.Count, plot.RadarGroups.Count
+    Set member = plot.XYGroups(Index:=1)
+    Debug.Print member Is plot.ChartGroups(2)
+    For Each member In plot.RadarGroups
+        Debug.Print member Is plot.ChartGroups(3)
+    Next
+    Debug.Print plot.Pie3DGroup Is plot.ChartGroups(1), plot.SurfaceGroup Is plot.ChartGroups(5)
+    On Error Resume Next
+    Set member = plot.RadarGroups(2)
+    Debug.Print Err.Number
+End Sub
+"#, "InspectGroups", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\t1", "True", "True", "True\tTrue", "1004"]);
+    }
+
+    #[test]
+    fn vba_pivot_layout_returns_nothing_for_a_regular_chart() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, r#"
+Sub InspectLayout()
+    Dim layout As PivotLayout
+    Set layout = ActiveSheet.ChartObjects(1).Chart.PivotLayout
+    Debug.Print layout Is Nothing
+End Sub
+"#, "InspectLayout", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True"]);
     }
 
     #[test]

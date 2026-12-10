@@ -20,16 +20,20 @@ pub(super) enum GroupFamily {
     Doughnut,
     Line,
     Pie,
+    Radar,
+    Scatter,
 }
 
 impl GroupFamily {
-    const SHORTCUTS: [(&'static str, Self); 6] = [
+    const SHORTCUTS: [(&'static str, Self); 8] = [
         ("areagroups", Self::Area),
         ("bargroups", Self::Bar),
         ("columngroups", Self::Column),
         ("doughnutgroups", Self::Doughnut),
         ("linegroups", Self::Line),
         ("piegroups", Self::Pie),
+        ("radargroups", Self::Radar),
+        ("xygroups", Self::Scatter),
     ];
 
     pub(super) fn from_method(name: &str) -> Option<Self> {
@@ -45,6 +49,8 @@ impl GroupFamily {
                 | (Self::Doughnut, ChartType::Doughnut { .. })
                 | (Self::Line, ChartType::Line)
                 | (Self::Pie, ChartType::Pie { .. } | ChartType::OfPie { .. })
+                | (Self::Radar, ChartType::Radar { .. })
+                | (Self::Scatter, ChartType::Scatter { .. })
         )
     }
 }
@@ -97,6 +103,27 @@ impl WorksheetHost<'_> {
             return Ok(Some(scope.value()));
         }
         self.chart_group_collection_member(scope, "item", args)
+    }
+
+    pub(super) fn chart_three_dimensional_group(
+        &self,
+        slot: u64,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Chart group properties take no arguments"));
+        }
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let index = chart.groups.iter().position(|group| match name {
+            "pie3dgroup" => matches!(group.kind, ChartType::Pie { .. }) && group.three_d.is_some(),
+            "surfacegroup" => matches!(group.kind, ChartType::Surface { is_3d: true, .. }),
+            _ => false,
+        }).ok_or_else(|| HostError::new(1004, "Chart group is unavailable for this chart type"))?;
+        if index as u64 + 1 >= SLOTS {
+            return Err(HostError::new(28, "Chart group limit exceeded"));
+        }
+        Ok(Some(object(slot, index + 1)))
     }
 
     pub(in crate::vba_host) fn chart_group_collection(&self, handle: ObjectHandle) -> Option<GroupScope> {

@@ -9268,9 +9268,14 @@ impl Host for WorksheetHost<'_> {
             (Some("chart"), "parent") => Some("chartobject"),
             (Some("chart"), "charttitle") => Some("charttitle"),
             (Some("chart"), "legend") => Some("legend"),
-            (Some("chart"), "chartgroups" | "areagroups" | "bargroups" | "columngroups" | "doughnutgroups" | "linegroups" | "piegroups") => {
+            (Some("chart"), "pivotlayout") => Some("pivotlayout"),
+            (Some("pivotlayout"), "pivottable") => Some("pivottable"),
+            (Some("pivotlayout"), "parent") => Some("chart"),
+            (Some("pivotlayout"), "pivotfields") => Some(if indexed { "pivotfield" } else { "pivotfields" }),
+            (Some("chart"), "chartgroups" | "areagroups" | "bargroups" | "columngroups" | "doughnutgroups" | "linegroups" | "piegroups" | "radargroups" | "xygroups") => {
                 Some(if indexed { "chartgroup" } else { "chartgroups" })
             }
+            (Some("chart"), "pie3dgroup" | "surfacegroup") => Some("chartgroup"),
             (Some("chartgroups"), "item") => Some("chartgroup"),
             (Some("chartgroup"), "seriescollection") => Some(if indexed { "series" } else { "seriescollection" }),
             (Some("chartgroup" | "chartgroups"), "parent") => Some("chart"),
@@ -9482,7 +9487,8 @@ impl Host for WorksheetHost<'_> {
             ("shapes", Some("Worksheet")) | ("item", Some("Shapes" | "ShapeRange"))
             | ("range", Some("Shapes")) => &["index"],
             ("pivottables", Some("Worksheet")) | ("item", Some("PivotTables" | "PivotFields"))
-            | ("pivotfields" | "datafields", Some("PivotTable")) => &["index"],
+            | ("pivotfields" | "datafields", Some("PivotTable"))
+            | ("pivotfields", Some("PivotLayout")) => &["index"],
             ("pivotitems", Some("PivotField")) | ("item", Some("PivotItems")) => &["index"],
             ("item", Some("FormatConditions")) | ("formatconditions", Some("Range")) => &["index"],
             ("modifyappliestorange", Some("FormatCondition" | "Top10" | "UniqueValues" | "AboveAverage" | "ColorScale" | "Databar")) => &["range"],
@@ -9499,7 +9505,7 @@ impl Host for WorksheetHost<'_> {
             ("item", Some("Worksheets" | "Areas" | "Names"))
             | ("item", Some("ChartObjects" | "SeriesCollection" | "ChartGroups"))
             | ("chartobjects", Some("Worksheet"))
-            | ("seriescollection" | "chartgroups" | "areagroups" | "bargroups" | "columngroups" | "doughnutgroups" | "linegroups" | "piegroups", Some("Chart"))
+            | ("seriescollection" | "chartgroups" | "areagroups" | "bargroups" | "columngroups" | "doughnutgroups" | "linegroups" | "piegroups" | "radargroups" | "xygroups", Some("Chart"))
             | ("seriescollection", Some("ChartGroup"))
             | ("areas", Some("Range")) => &["index"],
             ("add", Some("Sheets" | "Worksheets")) => &["before", "after", "count", "type"],
