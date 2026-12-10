@@ -66,6 +66,7 @@ enum Kind {
     Sort,
     SortFields,
     SortField,
+    SortOnValue,
     ChartObjects,
     ChartObject,
     Chart,
@@ -778,8 +779,11 @@ fn members(kind: Kind) -> &'static [Member] {
             property("DataOption", "XlSortDataOption"),
             property("CustomOrder", "Variant"),
             property("Priority", "Long"),
+            member("SortOnValue", SortOnValue),
+            property("SetIcon", "(Icon As Icon)"),
             property("Delete", "()"),
         ] },
+        SortOnValue => const { &[property("Color", "Long")] },
         Filters => {
             const {
                 &[
@@ -2251,6 +2255,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "sort" => Kind::Sort,
         "sortfields" => Kind::SortFields,
         "sortfield" => Kind::SortField,
+        "sortonvalue" => Kind::SortOnValue,
         "chartobjects" => Kind::ChartObjects,
         "chartobject" => Kind::ChartObject,
         "chart" => Kind::Chart,

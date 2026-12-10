@@ -152,6 +152,14 @@ fn icon_number(set: &str, point: usize) -> Option<i32> {
     SET_ICONS.get(icon_set_id(set)?)?.get(point).copied()
 }
 
+pub(super) fn sort_icon(value: &Value) -> Option<(String, u32)> {
+    let Value::Object(handle) = value else { return None };
+    let ConditionObject::Icon(set, icon) = ConditionObject::decode(*handle)? else {
+        return None;
+    };
+    Some((ICON_SETS[set].1.to_owned(), icon as u32))
+}
+
 fn icon_set_values(id: usize) -> Vec<CfValue> {
     let size = icon_set_size(id);
     (0..size)
