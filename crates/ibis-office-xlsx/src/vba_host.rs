@@ -868,6 +868,26 @@ impl RuntimeForm {
         }
     }
 
+    pub(crate) fn refresh_row_sources(
+        &mut self,
+        presentation: &ibis_doc_model::Presentation,
+    ) -> (bool, Option<String>) {
+        let mut changed = false;
+        let mut problem = None;
+        for control in &mut self.controls {
+            if let Some(list) = &mut control.list {
+                match form_binding::refresh_rows(presentation, list) {
+                    Ok(refreshed) => changed |= refreshed,
+                    Err(error) if problem.is_none() => {
+                        problem = Some(format!("{}.RowSource: {}", control.name, error.message));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        (changed, problem)
+    }
+
     pub(crate) fn begin_key_event(&mut self, code: i16) -> Result<Value, HostError> {
         let identity = NEXT_RETURN_INTEGER
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {

@@ -304,6 +304,9 @@ impl WorksheetHost<'_> {
             if !form.control_enabled(index) {
                 return Ok(());
             }
+            if let Some(list) = &mut form.controls[index].list {
+                super::form_binding::refresh_rows(host.staged.presentation(), list)?;
+            }
             let control = &form.controls[index];
             let input = if control.editing.source.is_some() {
                 match &mut action {

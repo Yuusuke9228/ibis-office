@@ -1115,6 +1115,7 @@ pub(super) struct ModalFormPrompt {
     pub(super) instance: u64,
     model: RuntimeForm,
     native_window: Option<AnyWindowHandle>,
+    row_source_problem: Option<String>,
     inputs: Vec<Option<FormInput>>,
     scrollbars: Vec<Option<Entity<SliderState>>>,
     subscriptions: Vec<Subscription>,
@@ -1144,6 +1145,7 @@ impl ModalFormPrompt {
             instance,
             model,
             native_window: None,
+            row_source_problem: None,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             subscriptions: Vec::new(),
@@ -1187,6 +1189,13 @@ impl ModalFormPrompt {
         if let Some(action) = self.pending.pop_front() {
             self.respond(action);
         }
+    }
+
+    fn update_row_sources(&mut self, workbook: &ibis_doc_model::Presentation) -> bool {
+        let (changed, problem) = self.model.refresh_row_sources(workbook);
+        let status_changed = self.row_source_problem != problem;
+        self.row_source_problem = problem;
+        status_changed || changed
     }
 
     fn sync_widgets(&mut self, window: &mut Window, cx: &mut Context<SlideEditor>) {
@@ -1406,6 +1415,9 @@ impl ModalFormPrompt {
             });
         v_flex()
             .children(choices)
+            .children(self.row_source_problem.as_ref().map(|problem| {
+                div().px_2().py_1().child(problem.clone())
+            }))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
                 if editor.program_form_command_key(&event.keystroke, window, cx) {
@@ -1680,34 +1692,62 @@ impl Render for ModelessFormWindow {
 #[ibis_office_macros::editor_ext(LiveFormExt)]
 impl SlideEditor {
     pub(crate) fn sync_modeless_control_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return; };
-        let changes = panel.modeless_forms.iter().filter_map(|(&id, prompt)| {
-            let changes = prompt.model.control_source_changes(self.document.presentation());
-            (!changes.is_empty()).then_some((id, changes))
-        }).collect::<Vec<_>>();
-        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
-            for (id, changes) in changes {
-                if let Some(prompt) = panel.modeless_forms.get_mut(&id) {
-                    for (index, value) in changes {
-                        prompt.model.controls[index].value = value;
-                    }
-                    prompt.sync_widgets(window, cx);
-                }
+        if !self.wb().panels.vba_inspector.as_ref().is_some_and(|panel| {
+            !panel.modeless_forms.is_empty()
+        }) {
+            return;
+        }
+        let workbook = self.document.presentation().clone();
+        let current = window.window_handle();
+        let owner = cx.weak_entity();
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        for (&id, prompt) in &mut panel.modeless_forms {
+            let row_source_changed = prompt.update_row_sources(&workbook);
+            let changes = prompt.model.control_source_changes(&workbook);
+            if changes.is_empty() && !row_source_changed {
+                continue;
+            }
+            for (index, value) in changes {
+                prompt.model.controls[index].value = value;
+            }
+            if let Some(handle) = prompt.native_window.filter(|&handle| handle != current) {
+                let owner = owner.clone();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, native, cx| {
+                        let _ = owner.update(cx, |editor, cx| {
+                            if let Some(prompt) = editor.wb_mut().panels.vba_inspector.as_mut()
+                                .and_then(|panel| panel.modeless_forms.get_mut(&id))
+                                .filter(|prompt| prompt.native_window == Some(handle))
+                            {
+                                prompt.sync_widgets(native, cx);
+                                cx.notify();
+                            }
+                        });
+                    });
+                });
+            } else {
+                prompt.sync_widgets(window, cx);
+                cx.notify();
             }
         }
     }
 
     pub(crate) fn refresh_modeless_vba_forms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return };
-        let mut snapshots = panel.loaded.as_ref().map_or_else(Vec::new, |(_, runner, _)| runner.modeless_forms());
-        for (_, form) in &mut snapshots {
-            form.refresh_control_sources(self.document.presentation());
-        }
+        let snapshots = panel.loaded.as_ref().map_or_else(Vec::new, |(_, runner, _)| runner.modeless_forms());
+        let snapshots = snapshots.into_iter().map(|(id, mut form)| {
+            let workbook = self.document.presentation();
+            form.refresh_control_sources(workbook);
+            let (_, problem) = form.refresh_row_sources(workbook);
+            (id, form, problem)
+        }).collect::<Vec<_>>();
         let owner = cx.weak_entity();
         let current = window.window_handle();
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
         panel.modeless_forms.retain(|id, form| {
-            if snapshots.iter().any(|(current, _)| id == current) {
+            if snapshots.iter().any(|(current, _, _)| id == current) {
                 return true;
             }
             if let Some(handle) = form.native_window {
@@ -1717,7 +1757,7 @@ impl SlideEditor {
             }
             false
         });
-        for (id, model) in snapshots {
+        for (id, model, problem) in snapshots {
             if let Some(form) = panel.modeless_forms.get_mut(&id) {
                 if let Some(handle) = form.native_window.filter(|handle| *handle != current) {
                     let owner = owner.clone();
@@ -1729,6 +1769,7 @@ impl SlideEditor {
                                     .filter(|form| form.native_window == Some(handle))
                                 else { return };
                                 native.set_window_title(&model.caption);
+                                form.row_source_problem = problem;
                                 form.refresh(model, None, native, cx);
                                 cx.notify();
                             });
@@ -1738,10 +1779,13 @@ impl SlideEditor {
                     if form.native_window.is_some() {
                         window.set_window_title(&model.caption);
                     }
+                    form.row_source_problem = problem;
                     form.refresh(model, None, window, cx);
                 }
             } else {
-                panel.modeless_forms.insert(id, ModalFormPrompt::new(id, model, None, window, cx));
+                let mut prompt = ModalFormPrompt::new(id, model, None, window, cx);
+                prompt.row_source_problem = problem;
+                panel.modeless_forms.insert(id, prompt);
                 panel.active_modeless_form = Some(id);
                 if !cfg!(target_family = "wasm") {
                     let owner = owner.clone();
@@ -4234,6 +4278,10 @@ Private second As UserForm1
 Sub Main()
     Set first = New UserForm1
     first.Caption = "First"
+    Dim list As Object
+    Range("A1").Value2 = "old value"
+    Set list = first.Controls.Add("Forms.ListBox.1", "ListBox1")
+    list.RowSource = "A1:A1"
     first.Show vbModeless
     Set second = New UserForm1
     second.Caption = "Second"
@@ -4283,6 +4331,25 @@ End Sub
         });
         assert_eq!(forms.len(), 2);
         assert_eq!((&*forms[0].2, &*forms[1].2), ("First", "Second"));
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                crate::vba_host::run_workbook_macro(
+                    &mut editor.document, editor.current_slide,
+                    "Sub EditCell()\nRange(\"A1\").Value2 = \"new value\"\nEnd Sub",
+                    "EditCell", &[],
+                ).unwrap();
+                editor.sync_modeless_control_sources(window, cx);
+            }).unwrap();
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let editor = home.entity(cx).unwrap();
+            let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+            let first = &panel.modeless_forms[&forms[0].0];
+            let list = first.model.controls[0].list.as_ref().unwrap();
+            assert_eq!(list.row_cell(0, 0), "new value");
+            assert!(first.row_source_problem.is_none());
+        });
         for (id, handle, caption) in forms {
             if caption == "First" {
                 app.update_window(handle, |_, window, cx| {

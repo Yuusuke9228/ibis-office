@@ -374,7 +374,9 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
-- VBA reads and selections on MSForms ListBox and ComboBox now pick up changes to a bound RowSource without reassigning it. Relative references stay scoped to the sheet on which they were bound. Valid selection indices are retained after edits. All 27 selected tests passed with the Excel-authored fixtures (`target/vba-gates-14/VbaLiveRowSource.log`). Live UI refresh and Excel comparison of event ordering remain open. See [RowSource property](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/rowsource-property).
+- Modeless UserForms refresh the visible bound lists when their workbook changes and synchronize input widgets in the window that owns them. VBA actions read the current source, and an invalid binding is shown on the form. The headless multiwindow test changed a source cell, verified the updated list, and checked independent closing and QueryClose. All 27 selected fixture-enabled tests passed (`target/vba-gates-14/VbaLiveRowSourceWidgets.log`). Native Excel event comparison remains open.
+
+- VBA reads and selections on MSForms ListBox and ComboBox now pick up changes to a bound RowSource without reassigning it. Relative references stay scoped to the sheet on which they were bound. Valid selection indices are retained after edits. All 27 selected tests passed with the Excel-authored fixtures (`target/vba-gates-14/VbaLiveRowSource.log`). Excel comparison of event ordering remains open. See [RowSource property](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/rowsource-property).
 
 - Desktop modeless UserForms now open independent windows for each VBA form instance. Input and closing route to the owning instance. The headless UI regression verifies multiple windows and QueryClose cancellation. The fixture-enabled modeless/live-form run passed all 19 tests (`target/vba-gates-14/VbaNativeModelessWindowsWithFixtures.log`). Native GUI comparison and modal VBA execution remain open.
 

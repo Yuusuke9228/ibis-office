@@ -23,13 +23,13 @@ pub(super) struct RowSourceSnapshot {
 pub(super) fn refresh_rows(
     presentation: &Presentation,
     list: &mut ListBox,
-) -> Result<(), HostError> {
+) -> Result<bool, HostError> {
     let Some(snapshot) = &list.row_source_snapshot else {
-        return Ok(());
+        return Ok(false);
     };
     let origin = snapshot.origin;
     let address = list.row_source().to_owned();
-    update_rows(presentation, origin, &address, list, true).map(|_| ())
+    update_rows(presentation, origin, &address, list, true)
 }
 
 pub(crate) fn populate_rows(
@@ -120,7 +120,7 @@ fn update_rows(
         label[..end].to_owned()
     }).collect();
     list.set_source_headers(headers);
-    Ok(changed)
+    Ok(refresh || changed)
 }
 
 pub(super) fn source_address(value: Value, property: &str) -> Result<String, HostError> {
