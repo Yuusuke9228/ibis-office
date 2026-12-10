@@ -48,7 +48,7 @@ impl SlideEditor {
                 let Some(sheet) = self.presentation().slide(slide).and_then(ibis_doc_model::sheet_calc::sheet_of_slide) else { return };
                 let Some(t) = sheet.tables.get(index) else { return };
                 let Some(column) = table_column(t, field) else { return };
-                let mut filter = t.filter.clone().unwrap_or(AutoFilter { range: CellRange { last_row: t.range.last_row.saturating_sub(t.totals_rows), ..t.range }, columns: Vec::new() });
+                let mut filter = t.filter.clone().unwrap_or(AutoFilter { buttons: Default::default(), range: CellRange { last_row: t.range.last_row.saturating_sub(t.totals_rows), ..t.range }, columns: Vec::new() });
                 filter.columns.retain(|(c, _)| *c != column);
                 if !all {
                     let kept = slicer.items.iter().zip(selected).filter(|(_, s)| **s).map(|(i, _)| i.label.clone()).collect();

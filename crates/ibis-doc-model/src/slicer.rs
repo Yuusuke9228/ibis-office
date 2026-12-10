@@ -162,8 +162,8 @@ pub fn table_column(table: &crate::sheet::SheetTable, field: &str) -> Option<u32
 fn table_items(sheet: &Sheet, index: usize, column: u32, date1904: bool, descending: bool) -> Vec<SlicerItem> {
     let t = &sheet.tables[index];
     let range = crate::CellRange { last_row: t.range.last_row.saturating_sub(t.totals_rows), ..t.range };
-    let filter = t.filter.clone().unwrap_or(AutoFilter { range, columns: Vec::new() });
-    let others = AutoFilter { range: filter.range, columns: filter.columns.iter().filter(|(c, _)| *c != column).cloned().collect() };
+    let filter = t.filter.clone().unwrap_or(AutoFilter { buttons: Default::default(), range, columns: Vec::new() });
+    let others = AutoFilter { buttons: Default::default(), range: filter.range, columns: filter.columns.iter().filter(|(c, _)| *c != column).cloned().collect() };
     let hidden_by_others = crate::sheet_command::filtered_rows(sheet, &others, date1904);
     let current = filter.columns.iter().find(|(c, _)| *c == column).map(|(_, f)| f);
     let last = filter.range.last_row.min(sheet.rows.len().saturating_sub(1) as u32);

@@ -384,11 +384,7 @@ impl WorksheetHost<'_> {
                 table.totals.insert(ordinal, Default::default());
             }
             if let Some(filter) = table.filter.as_mut() {
-                for (field, _) in &mut filter.columns {
-                    if *field >= column {
-                        *field += 1;
-                    }
-                }
+                filter.remap_columns(|field| Some(field + u32::from(field >= column)));
             }
             self.prepare_partial_insert(worksheet, changed, false, ordinal == 0, Some(table_index))?
         } else {
@@ -401,12 +397,7 @@ impl WorksheetHost<'_> {
                 table.totals.remove(ordinal);
             }
             if let Some(filter) = table.filter.as_mut() {
-                filter.columns.retain(|(field, _)| *field != column);
-                for (field, _) in &mut filter.columns {
-                    if *field > column {
-                        *field -= 1;
-                    }
-                }
+                filter.remap_columns(|field| (field != column).then(|| field - u32::from(field > column)));
             }
             let writes = delete_cost(
                 sheet,

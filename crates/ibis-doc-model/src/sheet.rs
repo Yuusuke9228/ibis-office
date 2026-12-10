@@ -1915,6 +1915,42 @@ pub struct ThreadPost {
 pub struct AutoFilter {
     pub range: CellRange,
     pub columns: Vec<(u32, ColumnFilter)>,
+    /// Non-default button flags, keyed by absolute worksheet column.
+    pub buttons: std::collections::BTreeMap<u32, FilterButton>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilterButton {
+    pub hidden: bool,
+    pub suppressed: bool,
+}
+
+impl AutoFilter {
+    pub fn button_visible(&self, column: u32) -> bool {
+        self.buttons.get(&column).is_none_or(|button| !button.hidden && !button.suppressed)
+    }
+
+    pub fn set_button_hidden(&mut self, column: u32, hidden: bool) {
+        let mut button = self.buttons.get(&column).copied().unwrap_or_default();
+        button.hidden = hidden;
+        if button == FilterButton::default() {
+            self.buttons.remove(&column);
+        } else {
+            self.buttons.insert(column, button);
+        }
+    }
+
+    pub fn remap_columns(&mut self, map: impl Fn(u32) -> Option<u32>) {
+        self.columns.retain_mut(|(column, _)| {
+            let Some(new) = map(*column) else { return false };
+            *column = new;
+            true
+        });
+        self.buttons = std::mem::take(&mut self.buttons)
+            .into_iter()
+            .filter_map(|(column, button)| Some((map(column)?, button)))
+            .collect();
+    }
 }
 
 /// What a filtered column keeps.

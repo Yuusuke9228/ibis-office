@@ -128,6 +128,7 @@ fn refilter_preserves_independent_row_hiding_and_subtotals() {
         };
         let filter = |kept: &[&str]| {
             Some(AutoFilter {
+                buttons: Default::default(),
                 range,
                 columns: vec![(
                     0,

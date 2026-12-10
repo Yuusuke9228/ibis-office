@@ -270,7 +270,7 @@ impl SlideEditor {
             columns,
             style: Some(TableStyleInfo { name: "TableStyleMedium2".into(), row_stripes: true, ..Default::default() }),
             // The headings' ▼, as Excel makes a table.
-            filter: Some(ibis_doc_model::AutoFilter { range, columns: Vec::new() }),
+            filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range, columns: Vec::new() }),
             totals: Vec::new(),
         };
         let cells = styled_cells(&sheet, &sheet, &table, &theme, &contents);

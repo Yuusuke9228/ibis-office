@@ -435,7 +435,7 @@ impl WorksheetHost<'_> {
             FilterOwner::Table(object) => {
                 let (sheet, index, table) = self.table_from_handle(object).map_err(|_| missing())?;
                 let filter = table.filter.as_ref().map(Cow::Borrowed).unwrap_or_else(|| {
-                    Cow::Owned(AutoFilter { range: table_filter_area(table), columns: Vec::new() })
+                    Cow::Owned(AutoFilter { buttons: Default::default(), range: table_filter_area(table), columns: Vec::new() })
                 });
                 Ok((sheet, Some(index), filter))
             }
@@ -685,10 +685,10 @@ impl WorksheetHost<'_> {
                 "Range.AutoFilter accepts at most six arguments",
             ));
         }
-        if argument(arguments, 4).is_some() || !address_flag(argument(arguments, 5), true)? {
+        if argument(arguments, 4).is_some() {
             return Err(HostError::new(
                 1004,
-                "AutoFilter SubField and hidden field arrows are unavailable",
+                "AutoFilter SubField requires a linked data type",
             ));
         }
         let &[mut area] = &*range.areas else {
@@ -753,6 +753,7 @@ impl WorksheetHost<'_> {
         {
             self.allow_filter(sheet, false)?;
             let filter = active_area.is_none().then(|| AutoFilter {
+                buttons: Default::default(),
                 range: area,
                 columns: Vec::new(),
             });
@@ -768,9 +769,12 @@ impl WorksheetHost<'_> {
             - 1
             + area.first_column;
         let mut filter = active_area.cloned().unwrap_or_else(|| AutoFilter {
+            buttons: Default::default(),
             range: area,
             columns: Vec::new(),
         });
+        let visible_dropdown = address_flag(argument(arguments, 5), true)?;
+        filter.set_button_hidden(field, !visible_dropdown);
         filter.columns.retain(|(column, _)| *column != field);
         if let Some(criteria) = field_filter(arguments)? {
             filter.columns.push((field, criteria));
@@ -1054,7 +1058,7 @@ Sub Setup()
     For Each field In filter.Filters
         Debug.Print field.On
     Next
-    first.Range.AutoFilter Field:=1, Criteria1:=">15"
+    first.Range.AutoFilter Field:=1, Criteria1:=">15", VisibleDropDown:=False
     second.Range.AutoFilter Field:=1, Criteria1:=">1"
     Range("G14:G16").AutoFilter Field:=1, Criteria1:=">100"
     Set field = filter.Filters.Item(Index:=1)
@@ -1095,8 +1099,48 @@ End Sub
         assert!(loaded.auto_filter.as_ref().is_some_and(|filter| !filter.columns.is_empty()));
         assert_eq!(loaded.tables.len(), 1);
         assert!(loaded.tables[0].filter.as_ref().is_none_or(|filter| filter.columns.is_empty()));
+        let table_filter = loaded.tables[0].filter.as_ref().unwrap();
+        assert!(!table_filter.button_visible(2));
+        assert_eq!(table_filter.buttons.len(), 1);
         assert_eq!(workbook.undo_len(), 1);
         assert!(workbook.undo());
+    }
+
+    #[test]
+    fn vba_auto_filter_button_visibility_round_trips_without_creating_criteria() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Configure()
+    Range("C1:C3").Value2 = Application.Transpose(Array("Item", "Otis", "Leo"))
+    Range("D1:D3").Value2 = Application.Transpose(Array("Amount", 1, 2))
+    Range("C1:D3").AutoFilter Field:=1, Criteria1:="Otis", VisibleDropDown:=False
+    Range("C1:D3").AutoFilter Field:=2, VisibleDropDown:=False
+    Debug.Print ActiveSheet.AutoFilterMode, ActiveSheet.FilterMode, Rows(3).Hidden
+    Debug.Print ActiveSheet.AutoFilter.Filters(2).On
+End Sub
+Sub Restore()
+    Range("C1:D3").AutoFilter Field:=2, VisibleDropDown:=True
+    Debug.Print ActiveSheet.AutoFilter.Filters(1).Criteria1, Rows(3).Hidden
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Configure", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue\tTrue", "False"]);
+        let bytes = opened.source.save(workbook.presentation(), SaveOptions::default()).unwrap();
+        let loaded = open(bytes).unwrap();
+        let mut workbook = Document::new(loaded.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let before = sheet_of_slide(&workbook.presentation().slides[0]).unwrap().auto_filter.as_ref().unwrap();
+        assert!(!before.button_visible(2) && !before.button_visible(3));
+        assert_eq!(before.columns.len(), 1);
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Restore", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["=Otis\tTrue"]);
+        let after = sheet_of_slide(&workbook.presentation().slides[0]).unwrap().auto_filter.as_ref().unwrap();
+        assert!(!after.button_visible(2) && after.button_visible(3));
+        assert!(workbook.undo());
+        let restored = sheet_of_slide(&workbook.presentation().slides[0]).unwrap().auto_filter.as_ref().unwrap();
+        assert!(!restored.button_visible(2) && !restored.button_visible(3));
     }
 
     #[test]

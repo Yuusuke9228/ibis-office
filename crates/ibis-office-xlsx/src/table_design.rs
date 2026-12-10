@@ -376,7 +376,7 @@ impl SlideEditor {
             let row = r.first_row - 1;
             t.range.first_row = row;
             t.header_rows = 1;
-            t.filter = Some(ibis_doc_model::AutoFilter { range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() });
+            t.filter = Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() });
             Ok(t.columns.iter().enumerate().map(|(i, name)| (row, r.first_column + i as u32, CellInput::Value(CellValue::Text(name.clone())))).collect())
         }, cx);
     }
@@ -389,7 +389,7 @@ impl SlideEditor {
             }
             t.filter = match t.filter {
                 Some(_) => None,
-                None => Some(ibis_doc_model::AutoFilter { range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() }),
+                None => Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() }),
             };
             Ok(Vec::new())
         }, cx);
@@ -678,6 +678,7 @@ impl SlideEditor {
             }
             if t.header_rows > 0 {
                 t.filter = Some(ibis_doc_model::AutoFilter {
+                    buttons: Default::default(),
                     range: CellRange {
                         last_row: t.range.last_row - t.totals_rows,
                         ..t.range
@@ -756,6 +757,7 @@ impl SlideEditor {
                     t.range.last_row += count;
                     if t.header_rows > 0 {
                         t.filter = Some(ibis_doc_model::AutoFilter {
+                            buttons: t.filter.as_ref().map_or_else(Default::default, |f| f.buttons.clone()),
                             range: CellRange {
                                 last_row: t.range.last_row - t.totals_rows,
                                 ..t.range
@@ -850,6 +852,7 @@ impl SlideEditor {
                     }
                     if t.header_rows > 0 {
                         t.filter = Some(ibis_doc_model::AutoFilter {
+                            buttons: t.filter.as_ref().map_or_else(Default::default, |f| f.buttons.clone()),
                             range: CellRange {
                                 last_row: t.range.last_row - t.totals_rows,
                                 ..t.range

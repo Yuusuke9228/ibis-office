@@ -174,7 +174,7 @@ pub(crate) fn workbook_from_chart(chart: &Chart) -> Result<ChartData, Error> {
             totals_rows: 0,
             columns: headings,
             style: None,
-            filter: Some(ibis_doc_model::AutoFilter { range, columns: Vec::new() }),
+            filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range, columns: Vec::new() }),
             totals: Vec::new(),
         };
         doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;

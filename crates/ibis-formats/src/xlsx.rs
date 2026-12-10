@@ -829,7 +829,7 @@ pub(crate) fn read_custom_sheet_views(root: Node) -> Vec<ibis_doc_model::CustomS
             };
             let auto_filter = child(v, "autoFilter").and_then(|f| {
                 let range = attr(f, "ref").and_then(parse_range)?;
-                Some(ibis_doc_model::AutoFilter { range, columns: Vec::new() })
+                Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range, columns: Vec::new() })
             });
             let show_formulas = attr_bool(v, "showFormulas").unwrap_or(false);
             let show_zeros = attr_bool(v, "showZeros").unwrap_or(true);
@@ -864,10 +864,29 @@ pub(crate) fn read_custom_sheet_views(root: Node) -> Vec<ibis_doc_model::CustomS
 fn read_auto_filter(root: Node, dxfs: &[ibis_doc_model::CfStyle]) -> Option<ibis_doc_model::AutoFilter> {
     let f = child(root, "autoFilter")?;
     let range = attr(f, "ref").and_then(parse_range)?;
-    let columns = children(f, "filterColumn")
-        .filter_map(|fc| Some((range.first_column + attr_i64(fc, "colId")?.max(0) as u32, column_filter(fc, dxfs)?)))
-        .collect();
-    Some(ibis_doc_model::AutoFilter { range, columns })
+    Some(decode_auto_filter(f, range, dxfs))
+}
+
+fn decode_auto_filter(f: Node, range: CellRange, dxfs: &[ibis_doc_model::CfStyle]) -> ibis_doc_model::AutoFilter {
+    let mut filter = ibis_doc_model::AutoFilter { range, columns: Vec::new(), buttons: Default::default() };
+    for element in children(f, "filterColumn") {
+        let Some(column) = attr_i64(element, "colId")
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| range.first_column.checked_add(id))
+            .filter(|&column| column <= range.last_column)
+        else {
+            continue;
+        };
+        let hidden = matches!(attr(element, "hiddenButton"), Some("1" | "true"));
+        let suppressed = matches!(attr(element, "showButton"), Some("0" | "false"));
+        if hidden || suppressed {
+            filter.buttons.insert(column, ibis_doc_model::sheet::FilterButton { hidden, suppressed });
+        }
+        if let Some(criteria) = column_filter(element, dxfs) {
+            filter.columns.push((column, criteria));
+        }
+    }
+    filter
 }
 
 /// One `filterColumn`'s filter, if it is one the model has.
@@ -2828,10 +2847,7 @@ pub(crate) fn apply_tables(sheet: &mut Sheet, table_xmls: &[&str], dxfs: &[ibis_
             },
             filter: child(root, "autoFilter").map(|f| {
                 let r = attr(f, "ref").and_then(parse_range).map(close).unwrap_or(CellRange { last_row: range.last_row.saturating_sub(totals_row_count), ..range });
-                ibis_doc_model::AutoFilter {
-                    range: r,
-                    columns: children(f, "filterColumn").filter_map(|fc| Some((r.first_column + attr_i64(fc, "colId")?.max(0) as u32, column_filter(fc, dxfs)?))).collect(),
-                }
+                decode_auto_filter(f, r, dxfs)
             }),
             style: child(root, "tableStyleInfo").map(|i| {
                 let flag = |n: &str| matches!(attr(i, n), Some("1" | "true"));

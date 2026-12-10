@@ -188,6 +188,7 @@ impl WorksheetHost<'_> {
                 ..Default::default()
             }),
             filter: Some(AutoFilter {
+                buttons: Default::default(),
                 range,
                 columns: Vec::new(),
             }),

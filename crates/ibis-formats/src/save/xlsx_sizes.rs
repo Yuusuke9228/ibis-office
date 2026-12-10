@@ -1209,16 +1209,34 @@ pub(crate) fn fill_auto_filter(doc: &mut XmlDocument, e: NodeId, f: &ibis_doc_mo
     let r = f.range;
     doc.set_attr(e, "ref", &format!("{}:{}", cell_name(r.first_column, r.first_row), cell_name(r.last_column, r.last_row)));
     // In column order, as Excel writes them.
-    let mut columns: Vec<&(u32, ColumnFilter)> = f.columns.iter().collect();
-    columns.sort_by_key(|(c, _)| *c);
+    let mut columns: std::collections::BTreeMap<_, _> =
+        f.columns.iter().map(|(column, filter)| (*column, Some(filter))).collect();
+    for &column in f.buttons.keys() {
+        columns.entry(column).or_insert(None);
+    }
     let element = |doc: &mut XmlDocument, name: &str| detached(doc, &format!("{prefix}{name}"));
     let append = |doc: &mut XmlDocument, parent: NodeId, child: NodeId| {
         let n = doc.children(parent).len();
         doc.insert(parent, n, child);
     };
     for (column, filter) in columns {
+        if !(r.first_column..=r.last_column).contains(&column) {
+            continue;
+        }
         let fc = element(doc, "filterColumn");
         doc.set_attr(fc, "colId", &(column - r.first_column).to_string());
+        if let Some(button) = f.buttons.get(&column) {
+            if button.hidden {
+                doc.set_attr(fc, "hiddenButton", "1");
+            }
+            if button.suppressed {
+                doc.set_attr(fc, "showButton", "0");
+            }
+        }
+        let Some(filter) = filter else {
+            append(doc, e, fc);
+            continue;
+        };
         let inner = match filter {
             ColumnFilter::Values(values) | ColumnFilter::Dates { values, .. } => {
                 let list = element(doc, "filters");
@@ -1283,7 +1301,7 @@ pub(crate) fn fill_auto_filter(doc: &mut XmlDocument, e: NodeId, f: &ibis_doc_mo
             }
             ColumnFilter::Color { cell, .. } => {
                 let c = element(doc, "colorFilter");
-                if let Some(id) = colors.get(column) {
+                if let Some(id) = colors.get(&column) {
                     doc.set_attr(c, "dxfId", &id.to_string());
                 }
                 if !*cell {

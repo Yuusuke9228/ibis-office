@@ -7565,7 +7565,7 @@ mod tests {
         for (row,code) in [9,109,2,102,3,103].into_iter().enumerate(){set(&mut d,s,row as u32,1,CellInput::Formula(format!("SUBTOTAL({code},A2:A4)")));}
         d.execute(vec![Command::Sheet(SheetCommand::SetHidden {sheet:s,axis:Axis::Rows,first:2,last:2,hidden:true})]).unwrap();
         assert_eq!(cell(&d,s,0,1).unwrap().value,CellValue::Number(12.0));assert_eq!(cell(&d,s,1,1).unwrap().value,CellValue::Number(8.0));
-        d.execute(vec![Command::Sheet(SheetCommand::SetAutoFilter {sheet:s,filter:Some(crate::sheet::AutoFilter {range:CellRange {first_row:0,last_row:3,first_column:0,last_column:0},columns:vec![(0,crate::sheet::ColumnFilter::Values(vec!["4".into(),"6".into()]))]})})]).unwrap();
+        d.execute(vec![Command::Sheet(SheetCommand::SetAutoFilter {sheet:s,filter:Some(crate::sheet::AutoFilter {buttons: Default::default(),range:CellRange {first_row:0,last_row:3,first_column:0,last_column:0},columns:vec![(0,crate::sheet::ColumnFilter::Values(vec!["4".into(),"6".into()]))]})})]).unwrap();
         let check=|d:&Document|{for (row,n) in [10.0,6.0,2.0,1.0,2.0,1.0].into_iter().enumerate(){assert_eq!(cell(d,s,row as u32,1).unwrap().value,CellValue::Number(n),"row {row}");}};check(&d);
         assert!(d.undo());assert_eq!(cell(&d,s,0,1).unwrap().value,CellValue::Number(12.0));assert!(d.redo());check(&d);
         // Editing an input does not reapply the filter.
@@ -8556,7 +8556,7 @@ mod tests {
     /// The rows (1 = the first under the heading) a filter keeps.
     fn kept(sheet: &Sheet, filter: crate::sheet::ColumnFilter, today: Option<i64>) -> Vec<u32> {
         let range = CellRange { first_row: 0, last_row: sheet.rows.len() as u32 - 1, first_column: 0, last_column: 0 };
-        let out = filtered_rows_on(sheet, &crate::sheet::AutoFilter { range, columns: vec![(0, filter)] }, today, false);
+        let out = filtered_rows_on(sheet, &crate::sheet::AutoFilter { buttons: Default::default(), range, columns: vec![(0, filter)] }, today, false);
         (1..sheet.rows.len() as u32).filter(|r| !out.contains(r)).collect()
     }
 
@@ -8762,6 +8762,7 @@ mod tests {
         }
         let sheet = sheet_mut(&mut p, s).unwrap();
         let filter = crate::sheet::AutoFilter {
+            buttons: Default::default(),
             range: CellRange { first_row: 0, last_row: 5, first_column: 0, last_column: 0 },
             columns: vec![(0, crate::sheet::ColumnFilter::Icon { icon_set: "3TrafficLights1".into(), icon_id: 2 })],
         };
