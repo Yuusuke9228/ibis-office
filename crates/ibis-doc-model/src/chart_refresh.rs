@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::chart::{Chart, Number, SeriesCells};
 use crate::sheet::Sheet;
-use crate::sheet_calc::sheet_of_slide;
+use crate::sheet_calc::{BookView, sheet_of_slide};
 use crate::{CellRange, CellValue, Presentation, ShapeKind, Workbook};
 
 /// A sheet and a range: `Sheet1!$A$2:$A$5`, `'Sheet 1'!B2`.
@@ -21,10 +21,22 @@ fn parse(reference: &str) -> Option<(String, (u32, u32, u32, u32))> {
     Some((name, (r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1))))
 }
 
-/// Resolve a worksheet-qualified chart source name to its absolute cell range.
+/// Resolve a worksheet-qualified chart source name to its current cell range.
 pub fn resolve_series_name<'a>(
+    presentation: &'a Presentation,
+    formula: &str,
+) -> Option<(&'a str, CellRange, &'a str)> {
+    resolve_name(
+        presentation.workbook.as_deref()?,
+        formula,
+        || BookView::new(presentation),
+    )
+}
+
+fn resolve_name<'a>(
     workbook: &'a Workbook,
     formula: &str,
+    book: impl FnOnce() -> BookView<'a>,
 ) -> Option<(&'a str, CellRange, &'a str)> {
     use ibis_calc::formula::{Expr, SheetRef, parse};
 
@@ -41,25 +53,36 @@ pub fn resolve_series_name<'a>(
         .filter(|entry| entry.name.to_lowercase() == key
             && (entry.sheet.is_none() || entry.sheet == Some(scope)))
         .max_by_key(|entry| entry.sheet.is_some())?;
-    let Expr::Ref(area) = parse(entry.formula.trim_start_matches('=')).ok()? else {
-        return None;
+    let expr = parse(entry.formula.trim_start_matches('=')).ok()?;
+    let base = entry.sheet.unwrap_or(scope);
+    let (index, range) = if let Expr::Ref(area) = &expr {
+        if area.whole_rows || area.whole_columns || !area.start.row_fixed || !area.start.column_fixed
+            || !area.end.row_fixed || !area.end.column_fixed
+        {
+            return None;
+        }
+        let index = match area.sheet.as_ref() {
+            Some(sheet) => workbook.sheet_index(local_sheet(sheet)?)?,
+            None => base,
+        };
+        (index, CellRange {
+            first_row: area.start.row.min(area.end.row),
+            first_column: area.start.column.min(area.end.column),
+            last_row: area.start.row.max(area.end.row),
+            last_column: area.start.column.max(area.end.column),
+        })
+    } else {
+        let area = ibis_calc::recalc::evaluate_area(&book(), (base, 0, 0), &expr)?;
+        (area.sheet, CellRange {
+            first_row: area.first_row,
+            first_column: area.first_column,
+            last_row: area.last_row,
+            last_column: area.last_column,
+        })
     };
-    if area.whole_rows || area.whole_columns || !area.start.row_fixed || !area.start.column_fixed
-        || !area.end.row_fixed || !area.end.column_fixed
-    {
-        return None;
-    }
-    let index = match area.sheet.as_ref() {
-        Some(sheet) => workbook.sheet_index(local_sheet(sheet)?)?,
-        None => entry.sheet.unwrap_or(scope),
-    };
+
     let target = workbook.sheets.get(index).filter(|sheet| !sheet.other)?;
-    Some((&target.name, CellRange {
-        first_row: area.start.row.min(area.end.row),
-        first_column: area.start.column.min(area.end.column),
-        last_row: area.start.row.max(area.end.row),
-        last_column: area.start.column.max(area.end.column),
-    }, &entry.name))
+    Some((&target.name, range, &entry.name))
 }
 
 /// A cell address `$B$12` as (column, row), 0-based.
@@ -80,7 +103,7 @@ fn address(text: &str) -> Option<(u32, u32)> {
 /// What the cells of `reference` show, in order (down a column, then across); cells of hidden rows and columns left
 /// out when `visible_only`. `None` where the reference names no sheet of the workbook.
 fn cells<'a>(
-    workbook: &Workbook,
+    workbook: &Presentation,
     sheets: &'a [(String, Arc<Sheet>)],
     reference: &str,
     visible_only: bool,
@@ -120,7 +143,7 @@ fn number(cell: Option<&crate::sheet::SheetCell>) -> Option<Number> {
 }
 
 /// `chart` read again from the cells its series name, `None` if nothing changed.
-fn refreshed(chart: &Chart, workbook: &Workbook, sheets: &[(String, Arc<Sheet>)]) -> Option<Chart> {
+fn refreshed(chart: &Chart, workbook: &Presentation, sheets: &[(String, Arc<Sheet>)]) -> Option<Chart> {
     let total: usize = chart.groups.iter().map(|g| g.series.len()).sum();
     if chart.ex.is_some() || chart.pivot_source.is_some() || chart.cell_refs.len() != total {
         return None;
@@ -204,8 +227,7 @@ pub fn rebuilt_ex(presentation: &Presentation, chart: &Chart) -> Chart {
 
 /// Refresh a classic chart's cached points after its source data settings change.
 pub fn rebuilt_linked(presentation: &Presentation, chart: Chart) -> Chart {
-    let Some(workbook) = presentation.workbook.as_ref() else { return chart };
-    refreshed(&chart, workbook, &sheets_of(presentation)).unwrap_or(chart)
+    refreshed(&chart, presentation, &sheets_of(presentation)).unwrap_or(chart)
 }
 
 fn hidden_chart_canvas(sheet: &Sheet) -> Option<&crate::Slide> {
@@ -235,13 +257,25 @@ pub fn refresh_charts(presentation: &mut Presentation) {
         return;
     }
     let sheets = sheets_of(presentation);
-    let workbook = Arc::clone(book);
+    let hidden = book.sheets.iter().filter_map(|entry| hidden_chart_canvas(entry.hidden.as_deref()?));
+    let mut changes = std::collections::BTreeMap::new();
+    for slide in presentation.slides.iter().chain(hidden) {
+        for shape in &slide.shapes {
+            if let ShapeKind::Chart(chart) = &shape.kind
+                && let Some(updated) = refreshed(chart, presentation, &sheets)
+                    .or_else(|| refreshed_ex(chart, &sheets))
+            {
+                changes.insert((slide.id, shape.id), updated);
+            }
+        }
+    }
+    if changes.is_empty() {
+        return;
+    }
     for slide in chart_canvases_mut(presentation) {
         for shape in &mut slide.shapes {
-            if let ShapeKind::Chart(chart) = &mut shape.kind
-                && let Some(new) = refreshed(chart, &workbook, &sheets).or_else(|| refreshed_ex(chart, &sheets))
-            {
-                **chart = new;
+            if let Some(updated) = changes.remove(&(slide.id, shape.id)) {
+                shape.kind = ShapeKind::Chart(Box::new(updated));
             }
         }
     }
@@ -250,7 +284,7 @@ pub fn refresh_charts(presentation: &mut Presentation) {
 /// The charts of a sheet that a file wrote without the data they draw (no `c:numCache` or `c:strCache`, as some programs
 /// leave them out), read from the cells they name; the other charts are left as the file has them.
 pub fn fill_charts_without_data(presentation: &mut Presentation) {
-    let Some(workbook) = presentation.workbook.as_ref() else { return };
+    if presentation.workbook.is_none() { return; }
     let empty = |c: &Chart| {
         c.cell_refs.iter().zip(c.groups.iter().flat_map(|g| &g.series)).any(|(r, s)| (r.values.is_some() && s.values.iter().all(Option::is_none)) || (r.categories.is_some() && s.categories.is_empty() && s.x_values.is_empty()))
     };
@@ -264,7 +298,7 @@ pub fn fill_charts_without_data(presentation: &mut Presentation) {
         for (hi, shape) in slide.shapes.iter().enumerate() {
             if let ShapeKind::Chart(chart) = &shape.kind
                 && empty(chart)
-                && let Some(new) = refreshed(chart, workbook, &sheets)
+                && let Some(new) = refreshed(chart, presentation, &sheets)
             {
                 changes.push((si, hi, new));
             }

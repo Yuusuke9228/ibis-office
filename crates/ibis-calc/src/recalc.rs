@@ -856,6 +856,14 @@ pub fn evaluate(book: &dyn Book, cell: CellId, formula: &str) -> (CellValue, boo
     }
 }
 
+/// Resolve a reference-producing expression without materializing its cells.
+pub fn evaluate_area(book: &dyn Book, cell: CellId, expr: &Expr) -> Option<Area> {
+    let mut ctx = Ctx::new(book, &crate::eval::Stored, cell.0, cell.1, cell.2);
+    let crate::eval::Value::Ref(areas) = ctx.eval(expr) else { return None };
+    let [area] = areas.as_slice() else { return None };
+    (!ctx.unsupported && !ctx.aborted && area.sheet == area.last_sheet).then_some(*area)
+}
+
 /// The values a formula gives for a cell, as a list (a range's or an array's values row by row, blank ones left out; one value as
 /// one): what a data validation list takes from a formula such as `OFFSET(A1,0,0,3,1)` or `INDIRECT("B1:B3")`. `None` when the
 /// engine cannot work it out or it gives an error.

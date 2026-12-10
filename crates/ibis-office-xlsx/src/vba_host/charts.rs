@@ -3061,6 +3061,41 @@ End Sub
     }
 
     #[test]
+    fn vba_chart_series_formula_tracks_dynamic_named_ranges() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Configure()
+    Dim data As Series
+    Range("H2:H3").Value2 = Application.Transpose(Array(12, 15))
+    Names.Add Name:="MetricData", RefersTo:="=OFFSET(Sheet1!$H$2,0,0,COUNTA(Sheet1!$H$2:$H$4),1)"
+    Set data = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    data.Formula = "=SERIES(""Revenue"",,Sheet1!MetricData,1)"
+    Call ReadBack
+    Range("H4").Value2 = 25
+    Call ReadBack
+End Sub
+
+Sub ReadBack()
+    Dim data As Series, points As Variant
+    Set data = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    points = data.Values
+    Debug.Print data.Formula
+    Debug.Print UBound(points), points(UBound(points))
+End Sub
+"#;
+        let linked = r#"=SERIES("Revenue",,Sheet1!MetricData,1)"#;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "Configure", &[]).unwrap();
+        assert_eq!(result.immediate_output, [linked, "2\t15", linked, "3\t25"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut workbook = Document::new(open(saved).unwrap().presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, [linked, "3\t25"]);
+    }
+
+    #[test]
     fn vba_chart_series_formula_local_uses_absolute_r1c1_and_bubble_sizes() {
         use super::super::{WorkbookEventRuntime, WorkbookExecution};
 

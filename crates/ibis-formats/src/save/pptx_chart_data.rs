@@ -79,7 +79,7 @@ pub fn sheet_of<'a>(workbook: &'a Presentation, sheet: &str) -> Option<&'a Sheet
 pub(super) fn cells<'a>(workbook: &'a Presentation, formula: &str) -> Option<Vec<Option<&'a SheetCell>>> {
     let (sheet, range) = parse_ref(formula).or_else(|| {
         let (sheet, range, _) = ibis_doc_model::chart_refresh::resolve_series_name(
-            workbook.workbook.as_deref()?, formula,
+            workbook, formula,
         )?;
         Some((crate::quote_sheet(sheet), range))
     })?;

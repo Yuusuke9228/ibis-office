@@ -132,7 +132,7 @@ fn name_reference(
     let quoted = ibis_formats::quote_sheet(&scope.first);
     let reference = format!("{quoted}!{name}");
     let (_, range, actual_name) = ibis_doc_model::chart_refresh::resolve_series_name(
-        book.workbook.as_deref().ok_or_else(invalid)?, &reference,
+        book, &reference,
     ).ok_or_else(invalid)?;
     if (range.first_row != range.last_row && range.first_column != range.last_column)
         || range_count(range) > MAX_RANGE_INSPECT_CELLS
