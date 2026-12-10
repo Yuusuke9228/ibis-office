@@ -86,22 +86,41 @@ impl<'a> Reader<'a> {
         Ok(Self::new(self.take(size)?))
     }
 
-    fn skip_form_font(&mut self) -> Result<(), String> {
-        match self.take(16)? {
+    fn form_font(&mut self) -> Result<Option<crate::vba_host::form_fonts::FormFont>, String> {
+        use crate::vba_host::form_fonts::FormFont;
+
+        Ok(match self.take(16)? {
             guid if guid == STD_FONT => {
                 if self.packed_word(1)? != 1 {
                     return Err(invalid());
                 }
-                self.take(9)?;
+                let charset = self.packed_word(2)? as i16;
+                let effects = self.packed_word(1)?;
+                let weight = self.packed_word(2)? as i16;
+                let size = i64::from(self.packed_word(4)?);
                 let length = self.packed_word(1)? as usize;
-                self.take(length)?;
+                let family = self.take(length)?;
+                if (1..32).contains(&length) && family.is_ascii() && !family.contains(&0)
+                    && (0..=1000).contains(&weight) && (1..=655_350_000).contains(&size)
+                {
+                    Some(FormFont {
+                        family: family.iter().copied().map(char::from).collect(),
+                        charset,
+                        weight,
+                        size,
+                        italic: effects & 2 != 0,
+                        underline: effects & 4 != 0,
+                        strikethrough: effects & 8 != 0,
+                    })
+                } else {
+                    None
+                }
             }
             guid if guid == TEXT_PROPS => {
-                self.record(0x0200)?;
+                text_props_font(self.record(0x0200)?).ok()
             }
             _ => return Err("Unknown UserForm font format".into()),
-        }
-        Ok(())
+        })
     }
 
     fn skip_picture(&mut self) -> Result<(), String> {
@@ -198,6 +217,7 @@ pub(super) struct FormDesign {
     cycle_within: bool,
     viewport: crate::vba_host::form_viewport::FormViewport,
     caption: Option<String>,
+    font: Option<crate::vba_host::form_fonts::FormFont>,
     frame_caption: Option<String>,
     frame_tag: Option<String>,
     pub(super) modeless_by_default: bool,
@@ -591,9 +611,7 @@ impl FormDesign {
         if mask & (1 << 15) != 0 {
             stream.skip_picture()?;
         }
-        if mask & (1 << 20) != 0 {
-            stream.skip_form_font()?;
-        }
+        let font = if mask & (1 << 20) != 0 { stream.form_font()? } else { None };
         if mask & (1 << 21) != 0 {
             stream.skip_picture()?;
         }
@@ -699,6 +717,7 @@ impl FormDesign {
             cycle_within: data[16] == 2,
             viewport,
             caption,
+            font,
             frame_caption: None,
             frame_tag: None,
             modeless_by_default: false,
@@ -723,6 +742,7 @@ impl FormDesign {
         self.append_controls(objects, None, &mut controls, &mut visibility)?;
         visibility.modeless_by_default = self.modeless_by_default;
         Ok(RuntimeForm {
+            font: self.font.clone(),
             tag: self.frame_tag.clone().unwrap_or_default(),
             name: name.into(),
             caption: self.caption().unwrap_or(name).into(),
@@ -830,7 +850,7 @@ impl FormDesign {
                     tag: site.tag.clone(),
                     tooltip: site.tooltip.clone(),
                     list: None,
-                    editing: Default::default(),
+                    editing: TextEditing { font: frame.font.clone(), ..TextEditing::default() },
                     tab_index: site.tab_index,
                     tab_stop: site.tab_stop,
                     picture: None,
@@ -3384,9 +3404,13 @@ fn control_text_props(bytes: &[u8], class: u16) -> Result<(std::ops::Range<usize
 }
 
 fn read_control_font(bytes: &[u8], class: u16) -> Result<crate::vba_host::form_fonts::FormFont, String> {
+    let (_, text) = control_text_props(bytes, class)?;
+    text_props_font(text)
+}
+
+fn text_props_font(mut text: Reader<'_>) -> Result<crate::vba_host::form_fonts::FormFont, String> {
     use crate::vba_host::form_fonts::FormFont;
 
-    let (_, mut text) = control_text_props(bytes, class)?;
     let (mask, fields) = text.fields(&TEXT_PROPS_FIELDS)?;
     let mut font = FormFont::default();
     if mask & FONT_NAME != 0 {
@@ -8184,6 +8208,23 @@ End Sub
         assert!(settings.option_style);
         data[18] = 2;
         assert!(read_morph_control(&mut Reader::new(&data), combo).is_err());
+    }
+
+    #[test]
+    fn vba_userform_reads_container_std_font_without_consuming_the_next_record() {
+        let mut bytes = super::STD_FONT.to_vec();
+        bytes.push(1);
+        bytes.extend(128_i16.to_le_bytes());
+        bytes.push(0x0e);
+        bytes.extend(700_i16.to_le_bytes());
+        bytes.extend(92_500_u32.to_le_bytes());
+        bytes.extend([5, b'A', b'r', b'i', b'a', b'l', 0x7b]);
+        let mut reader = super::Reader::new(&bytes);
+        let font = reader.form_font().unwrap().unwrap();
+        assert_eq!((font.family.as_str(), font.charset, font.weight, font.size), ("Arial", 128, 700, 92_500));
+        assert!(font.italic && font.underline && font.strikethrough);
+        assert_eq!(reader.packed_word(1).unwrap(), 0x7b);
+        assert!(super::Reader::new(&bytes[..bytes.len() - 2]).form_font().is_err());
     }
 
     #[test]

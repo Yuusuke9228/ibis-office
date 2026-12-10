@@ -1527,6 +1527,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Visible", "Boolean"),
                     property("Tag", "String"),
                     property("ShowModal", "Boolean"),
+                    member("Font", StdFont),
                     property("Caption", "String"),
                     property("Name", "String"),
                     property("Width", "Single"),
@@ -1538,6 +1539,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Controls", Controls),
+                    member("Font", StdFont),
                     member("ActiveControl", Control),
                     property("Cycle", "fmCycle"),
                     property("Scroll", "([ActionX], [ActionY])"),

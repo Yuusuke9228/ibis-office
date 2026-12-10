@@ -8793,6 +8793,35 @@ End Sub
     }
 
     #[test]
+    fn vba_userform_and_frame_fonts_follow_their_own_form_instance() {
+        let project = super::writer::create_workbook_project(r#"
+Sub Main()
+    Dim first As New UserForm1, second As New UserForm1, held As Object
+    Set held = first.Font
+    Debug.Print held.Name, VarType(held.Size), TypeName(held)
+    first.Font.Size = 12.5
+    first.Frame1.Font.Name = "Arial"
+    Debug.Print held.Size, first.Frame1.Font.Name, second.Font.Size, second.Frame1.Font.Name
+    Debug.Print first.Font Is held, first.Frame1.Font Is held, first.Font Is second.Font
+End Sub
+"#, "ThisWorkbook", &[]).and_then(super::writer::append_blank_form)
+            .and_then(|project| super::writer::edit_form_controls(
+                project,
+                "UserForm1",
+                &super::form::ControlEdit::Append(super::form::NewControl::Frame),
+            )).unwrap();
+        let modules = inspect_project(project).unwrap();
+        let module = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, module, &[]).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "MS Sans Serif\t6\tStdFont", "12.5\tArial\t8\tMS Sans Serif", "True\tFalse\tFalse",
+        ]);
+    }
+
+    #[test]
     fn vba_userform_designer_persists_child_fonts_in_their_container_streams() {
         use super::form::{ControlEdit, ControlTarget, NewControl};
 
@@ -9148,6 +9177,7 @@ End Sub
             enabled: true,
         };
         let mut form = RuntimeForm {
+            font: None,
             tag: String::new(),
             name: "Form1".into(),
             caption: "Original".into(),

@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- UserForm and Frame now expose instance-local `Font` objects from the saved Form `StdFont` or `TextProps` stream. Frame captions render the font. Rust verifies truncation handling, exact font height and style, and independent font properties on two loaded instances. All nine UserForm tests passed (`target/vba-gates-14/VbaUserFormContainerFonts.log`). Native font substitution and container font designer writes remain open. See [MS-OFORMS StdFont](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/e219ce61-420f-403b-8216-63890c935aa1).
+
 - Read-only workbook snapshots now expose `Range.Text`, `NumberFormat` and `NumberFormatLocal`. The read path uses the snapshot's calculation date base and cell styling with the caller's custom separators. The regression checks localized display and mixed-cell Null. Three opened-workbook and seven range-text selections passed (`VbaOpenedDisplay.log`, `VbaRangeTextShared.log`).
 
 - Reading a range in an opened workbook snapshot now resolves the local or global name in that worksheet and exposes stable Areas collections, each area, and CountLarge. Rust verifies local shadowing, a two-area name, indexed and `For Each` lookups and original-file preservation. All three opened-workbook tests passed (`target/vba-gates-14/VbaOpenedNamedAreas.log`).

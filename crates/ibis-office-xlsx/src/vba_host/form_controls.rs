@@ -480,6 +480,7 @@ mod tests {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let mut form = RuntimeForm {
+            font: None,
             tag: String::new(),
             name: "RuntimeForm".into(),
             caption: String::new(),
@@ -545,6 +546,7 @@ End Sub
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         let mut form = RuntimeForm {
+            font: None,
             tag: String::new(),
             name: "RuntimeForm".into(),
             caption: String::new(),

@@ -186,9 +186,8 @@ impl Registry {
         if target.local == FORM_OBJECT {
             return Some("UserForm");
         }
-        if let Some(index) = form_fonts::index(target.local) {
-            return (form.contains_control(index) && form_fonts::supports_font(form.controls[index].kind))
-                .then_some("StdFont");
+        if form_fonts::Owner::find(form, target.local).is_some() {
+            return Some("StdFont");
         }
         if let Some(id) = tab_strip::collection(target.local) {
             return Some(if form.controls.get(id)?.kind == ControlKind::MultiPage {

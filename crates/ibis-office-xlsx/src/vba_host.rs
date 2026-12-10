@@ -681,6 +681,7 @@ pub(crate) struct FormTab {
 #[derive(Clone)]
 pub(crate) struct RuntimeForm {
     pub tag: String,
+    pub(crate) font: Option<form_fonts::FormFont>,
     pub name: String,
     pub caption: String,
     pub width: f64,
@@ -2713,11 +2714,8 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
-    fn form_font_index(&self, object: ObjectHandle) -> Option<usize> {
-        let index = form_fonts::index(object)?;
-        let form = self.form.as_ref()?;
-        (form.contains_control(index) && form_fonts::supports_font(form.controls.get(index)?.kind))
-            .then_some(index)
+    fn form_font_owner(&self, object: ObjectHandle) -> Option<form_fonts::Owner> {
+        form_fonts::Owner::find(self.form.as_ref()?, object)
     }
 
     fn form_control_index(&self, object: ObjectHandle) -> Option<usize> {
@@ -2960,6 +2958,7 @@ impl WorksheetHost<'_> {
             match name {
                 "visible" => return Ok(Some(Value::Boolean(form.visibility.visible()))),
                 "showmodal" => return Ok(Some(Value::Boolean(!form.visibility.modeless_by_default))),
+                "font" => return Ok(Some(form_fonts::root())),
                 "tag" => return Ok(Some(Value::Text(form.tag.clone()))),
                 "caption" => return Ok(Some(Value::Text(form.caption.clone()))),
                 "name" => return Ok(Some(Value::Text(form.name.clone()))),
@@ -8544,7 +8543,7 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
-        if self.form_font_index(object).is_some() {
+        if self.form_font_owner(object).is_some() {
             return Some("StdFont");
         }
         if let Some(class) = self.ranges.opened_workbooks.class(object) {
@@ -9077,7 +9076,7 @@ impl Host for WorksheetHost<'_> {
     ) -> Option<&'static str> {
         match (receiver, name) {
             (Some("image"), "picture") if !indexed => Some("picture"),
-            (Some("label" | "commandbutton" | "togglebutton"), "font") if !indexed => Some("stdfont"),
+            (Some("label" | "commandbutton" | "togglebutton" | "userform" | "frame"), "font") if !indexed => Some("stdfont"),
             (Some("filesystemobject"), "getfile") => Some("file"),
             (Some("filesystemobject"), "getfolder")
             | (Some("file" | "folder"), "parentfolder")
@@ -9672,9 +9671,8 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if let Some(index) = self.form_font_index(object) {
-            let editing = &self.form.as_ref().expect("font parent form").controls[index].editing;
-            return match &editing.font {
+        if let Some(owner) = self.form_font_owner(object) {
+            return match owner.font(self.form.as_ref().expect("font parent form")) {
                 Some(font) => font.member(name, arguments),
                 None => form_fonts::FormFont::default().member(name, arguments),
             };
@@ -11110,11 +11108,11 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
-        if let Some(index) = self.form_font_index(object) {
-            let editing = &mut self.form.as_deref_mut().expect("font parent form").controls[index].editing;
-            let mut font = editing.font.clone().unwrap_or_default();
+        if let Some(owner) = self.form_font_owner(object) {
+            let target = owner.font_mut(self.form.as_deref_mut().expect("font parent form"));
+            let mut font = target.clone().unwrap_or_default();
             font.set_member(name, arguments, value)?;
-            editing.font = Some(font);
+            *target = Some(font);
             return Ok(());
         }
         if self.ranges.opened_workbooks.class(object).is_some() {
@@ -11686,6 +11684,7 @@ End Sub
             fixed_height: 0.,
         });
         let mut form = RuntimeForm {
+            font: None,
             tag: String::new(),
             name: "Probe".into(),
             caption: "Probe".into(),

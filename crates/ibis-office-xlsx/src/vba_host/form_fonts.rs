@@ -3,9 +3,10 @@
 use gpui_kit::{FontWeight, Styled, prelude::FluentBuilder, px};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
-use super::{CONTROL_HANDLE_MASK, ControlKind, address_flag, range_geometry_argument};
+use super::{CONTROL_HANDLE_MASK, ControlKind, RuntimeForm, address_flag, range_geometry_argument};
 
 const BASE: u64 = CONTROL_HANDLE_MASK | (1 << 48);
+const ROOT: u64 = BASE + 1024;
 pub(super) const BOLD_WEIGHT: i16 = 700;
 pub(super) const NORMAL_WEIGHT: i16 = 400;
 
@@ -37,7 +38,10 @@ impl Default for FormFont {
 pub(super) fn supports_font(kind: ControlKind) -> bool {
     matches!(
         kind,
-        ControlKind::Label | ControlKind::Button(_) | ControlKind::ToggleButton
+        ControlKind::Label
+            | ControlKind::Button(_)
+            | ControlKind::ToggleButton
+            | ControlKind::Frame
     )
 }
 
@@ -45,9 +49,38 @@ pub(super) fn value(index: usize) -> Value {
     Value::Object(ObjectHandle(BASE + index as u64))
 }
 
-pub(super) fn index(handle: ObjectHandle) -> Option<usize> {
-    let index = handle.0.checked_sub(BASE)?;
-    (index < 1024).then_some(index as usize)
+pub(super) fn root() -> Value {
+    Value::Object(ObjectHandle(ROOT))
+}
+
+pub(super) enum Owner {
+    Form,
+    Control(usize),
+}
+
+impl Owner {
+    pub(super) fn find(form: &RuntimeForm, handle: ObjectHandle) -> Option<Self> {
+        if handle.0 == ROOT {
+            return Some(Self::Form);
+        }
+        let index = usize::try_from(handle.0.checked_sub(BASE)?).ok()?;
+        (index < 1024 && form.contains_control(index) && supports_font(form.controls[index].kind))
+            .then_some(Self::Control(index))
+    }
+
+    pub(super) fn font<'a>(&self, form: &'a RuntimeForm) -> &'a Option<FormFont> {
+        match *self {
+            Self::Form => &form.font,
+            Self::Control(index) => &form.controls[index].editing.font,
+        }
+    }
+
+    pub(super) fn font_mut<'a>(&self, form: &'a mut RuntimeForm) -> &'a mut Option<FormFont> {
+        match *self {
+            Self::Form => &mut form.font,
+            Self::Control(index) => &mut form.controls[index].editing.font,
+        }
+    }
 }
 
 impl FormFont {

@@ -3034,7 +3034,9 @@ fn render_controls(
                     .overflow_hidden()
                     .border_1()
                     .border_color(rgb(0x929292))
-                    .child(div().text_xs().child(control.caption.clone())),
+                    .child(div().text_xs()
+                        .when_some(control.editing.font.as_ref(), |caption, font| font.caption(caption, 4. / 3.))
+                        .child(control.caption.clone())),
                 pointer,
                 cx,
             )
@@ -4003,6 +4005,7 @@ End Sub
         .unwrap();
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "KeepState".into(),
                 caption: "Keep State".into(),
@@ -4226,6 +4229,7 @@ End Sub
         .unwrap();
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "Keys".into(),
                 caption: "Keys".into(),
@@ -4443,6 +4447,7 @@ End Sub
         ).unwrap();
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "PointerProbe".into(),
                 caption: "PointerProbe".into(),
@@ -4662,6 +4667,7 @@ End Sub
         };
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "NumericProbe".into(),
                 caption: "NumericProbe".into(),
@@ -4796,6 +4802,7 @@ End Sub
         let worksheet = document.presentation().slides[0].id;
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "Form1".into(),
                 caption: "Choose".into(),
@@ -5083,6 +5090,7 @@ End Sub
         let worksheet = document.presentation().slides[0].id;
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "Form1".into(),
                 caption: "List".into(),
@@ -5390,6 +5398,7 @@ End Sub
         };
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "Probe".into(),
                 caption: "Probe".into(),
@@ -5743,6 +5752,7 @@ End Sub
         .unwrap();
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "Probe".into(),
                 caption: "Probe".into(),
@@ -5994,6 +6004,7 @@ End Sub
             let worksheet = document.presentation().slides[0].id;
             let mut form = LiveForm {
                 model: RuntimeForm {
+                    font: None,
                     tag: String::new(),
                     name: "Probe".into(),
                     caption: caption.into(),
@@ -6079,6 +6090,7 @@ End Sub
         });
         let mut form = LiveForm {
             model: RuntimeForm {
+                font: None,
                 tag: String::new(),
                 name: "Probe".into(),
                 caption: "Probe".into(),
