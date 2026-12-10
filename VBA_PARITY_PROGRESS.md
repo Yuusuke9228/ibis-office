@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Range.Formula2R1C1Local shares the R1C1 dynamic array read/write path and the caller's formula separators, including reads from opened workbook snapshots. Typed completion exposes the property. The two formula locale regressions passed, including a relative SEQUENCE formula that spills into its neighboring cell (`target/vba-gates-14/VbaFormula2R1C1Local.log`). Localized reference letters and function names still need compatibility work. See [Range.Formula2R1C1Local](https://learn.microsoft.com/en-us/office/vba/api/excel.range.formula2r1c1local).
+
 - The VBA runtime's Korean fallback formats dates and clock designators, parses Korean calendar text and dotted dates, and uses won formatting with zero fractional digits. Native Windows locale conventions still take priority. The runtime suite and strict Clippy passed (`target/vba-gates-14/VbaKoreanLocaleRuntime.log`, `VbaKoreanLocaleClippy.log`). Native Excel comparison remains pending. See [Unicode CLDR Korean data](https://unicode.org/cldr/charts/49/summary/ko.html).
 
 - Both VBA editors also support persistent break-on-change watches. Each invocation gets its own bounded scalar snapshot and releases it on exit. Equal writes do not stop the debugger, and a changed value is reported before the next statement. All eighteen selected debugger regressions passed (`target/vba-gates-14/VbaPersistentChangeWatch.log`). Native scope and interaction comparisons remain open.

@@ -9,6 +9,7 @@ pub(super) fn canonical_member(name: &str) -> Option<&'static str> {
         "formulalocal" => Some("formula"),
         "formula2local" => Some("formula2"),
         "formular1c1local" => Some("formular1c1"),
+        "formula2r1c1local" => Some("formula2r1c1"),
         _ => None,
     }
 }
@@ -172,6 +173,8 @@ Sub Probe()
     Debug.Print Range("A1").Formula2, Range("A1").Formula2Local, Range("A1").Value2
     Debug.Print Range("B2").Formula, Range("B2").FormulaR1C1Local, Range("B2").Value2
     Debug.Print formulas(1, 1), formulas(1, 2), Range("A3").Value2
+    Range("D1").Formula2R1C1Local = "=SEQUENCE(1;2;RC[-3];0,5)"
+    Debug.Print Range("D1").Formula2R1C1, Range("D1").Formula2R1C1Local, Range("E1").Value2
     On Error Resume Next
     Range("A4:B4").Formula2Local = Array("=1", "=1+")
     Debug.Print Err.Number, IsEmpty(Range("A4").Value2)
@@ -200,6 +203,7 @@ End Sub
                 "=SUM(1.25,2.75,SUM({3.5,4.5;5.5,6.5}))\t=SUM(1,25;2,75;SUM({3,5\\4,5;5,5\\6,5}))\t24",
                 "=A2+0.5\t=RC[-1]+0,5\t8.5",
                 "=10,25+0,75\t=label,1\t11",
+                "=SEQUENCE(1,2,RC[-3],0.5)\t=SEQUENCE(1;2;RC[-3];0,5)\t24.5",
                 "1004\tTrue",
             ]
         );

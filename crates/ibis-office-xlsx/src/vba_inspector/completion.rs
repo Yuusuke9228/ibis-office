@@ -1192,6 +1192,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("FormulaLocal", "Variant"),
                     property("Formula2Local", "Variant"),
                     property("FormulaR1C1Local", "Variant"),
+                    property("Formula2R1C1Local", "Variant"),
                     property(
                         "AutoFill",
                         "(Destination As Range, [Type As XlAutoFillType]) As Variant",

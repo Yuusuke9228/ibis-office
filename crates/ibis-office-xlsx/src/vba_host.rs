@@ -9004,6 +9004,7 @@ impl Host for WorksheetHost<'_> {
                         | "formulalocal"
                         | "formula2local"
                         | "formular1c1local"
+                        | "formula2r1c1local"
                         | "numberformat"
                         | "numberformatlocal"
                         | "horizontalalignment"
