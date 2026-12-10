@@ -98,6 +98,7 @@ pub(crate) enum Dialect {
     SqlServer,
     PostgreSql,
     MySql,
+    Oracle,
     Sqlite,
     Access,
 }
@@ -137,6 +138,10 @@ impl Dialect {
                     Self::PostgreSql
                 } else if value.starts_with("mysql odbc") || value.starts_with("mariadb odbc") {
                     Self::MySql
+                } else if key.eq_ignore_ascii_case("provider") && value == "oraoledb.oracle"
+                    || key.eq_ignore_ascii_case("driver") && value.starts_with("oracle in ")
+                {
+                    Self::Oracle
                 } else if value.starts_with("sqlite") {
                     Self::Sqlite
                 } else if (key.eq_ignore_ascii_case("provider")
@@ -185,6 +190,21 @@ impl Dialect {
                 "JSON_EXTRACT",
                 "NOW",
             ],
+            Self::Oracle => &[
+                "ADD_MONTHS",
+                "DECODE",
+                "LISTAGG",
+                "MONTHS_BETWEEN",
+                "NVL",
+                "NVL2",
+                "REGEXP_LIKE",
+                "SUBSTR",
+                "TO_CHAR",
+                "TO_DATE",
+                "TO_NUMBER",
+                "TO_TIMESTAMP",
+                "TRUNC",
+            ],
             Self::Sqlite => &[
                 "CHANGES",
                 "DATETIME",
@@ -221,9 +241,30 @@ impl Dialect {
             Self::SqlServer => &["CROSS APPLY", "OUTER APPLY", "OUTPUT", "WITH TIES"],
             Self::PostgreSql => &["ILIKE", "ON CONFLICT", "RETURNING"],
             Self::MySql => &["ON DUPLICATE KEY UPDATE"],
+            Self::Oracle => &[
+                "CONNECT BY",
+                "LEVEL",
+                "MINUS",
+                "NULLS FIRST",
+                "NULLS LAST",
+                "ORDER SIBLINGS BY",
+                "PRIOR",
+                "ROWNUM",
+                "START WITH",
+                "SYSDATE",
+                "SYSTIMESTAMP",
+            ],
             Self::Sqlite => &["GLOB", "ON CONFLICT", "RETURNING"],
             Self::Access => &["DISTINCTROW", "PIVOT", "WITH OWNERACCESS OPTION"],
         }
+    }
+
+    fn recognizes_keyword(self, word: &str) -> bool {
+        matches_any(word, self.functions())
+            || self.clauses()
+                .iter()
+                .flat_map(|clause| clause.split_ascii_whitespace())
+                .any(|part| part.eq_ignore_ascii_case(word))
     }
 
     fn allows(self, name: &str) -> bool {
@@ -232,7 +273,8 @@ impl Dialect {
             "EXEC" => matches!(self, Self::Generic | Self::SqlServer),
             "DECLARE" => matches!(self, Self::Generic | Self::SqlServer),
             "EXECUTE" => !matches!(self, Self::Sqlite | Self::Access),
-            "LIMIT" | "LENGTH" => !matches!(self, Self::SqlServer | Self::Access),
+            "LIMIT" => !matches!(self, Self::Oracle | Self::SqlServer | Self::Access),
+            "LENGTH" => !matches!(self, Self::SqlServer | Self::Access),
             "FULL JOIN" => !matches!(self, Self::MySql | Self::Access),
             "USING" => !matches!(self, Self::SqlServer | Self::Access),
             "PRAGMA" => matches!(self, Self::Generic | Self::Sqlite),
@@ -366,14 +408,7 @@ pub(super) fn keyword(word: &str) -> bool {
             Dialect::Access,
         ]
         .iter()
-        .any(|dialect| {
-            matches_any(word, dialect.functions())
-                || dialect
-                    .clauses()
-                    .iter()
-                    .flat_map(|clause| clause.split_ascii_whitespace())
-                    .any(|part| part.eq_ignore_ascii_case(word))
-        })
+        .any(|dialect| dialect.recognizes_keyword(word))
 }
 
 pub(super) struct Fragment {
@@ -536,7 +571,11 @@ pub(super) fn highlight_spans(source: &str, fragments: &[Fragment]) -> Vec<Span>
     for statement in fragments.chunk_by(|left, right| left.statement_start == right.statement_start)
     {
         let (sql, ranges) = joined_sql(source, statement, None);
-        for (token_range, ink) in literal_highlights(&sql) {
+        if sql.is_empty() {
+            continue;
+        }
+        let dialect = Dialect::from_connections(source, fragments, statement[0].contents.start);
+        for (token_range, ink) in dialect_highlights(&sql, dialect) {
             let first = ranges.partition_point(|(_, range)| range.end <= token_range.start);
             for (index, range) in &ranges[first..] {
                 if range.start >= token_range.end {
@@ -555,10 +594,14 @@ pub(super) fn highlight_spans(source: &str, fragments: &[Fragment]) -> Vec<Span>
 }
 
 pub(crate) fn literal_highlights(sql: &str) -> impl Iterator<Item = Span> + '_ {
-    sql_tokens(sql).filter_map(|(range, token)| {
+    dialect_highlights(sql, Dialect::Generic)
+}
+
+fn dialect_highlights(sql: &str, dialect: Dialect) -> impl Iterator<Item = Span> + '_ {
+    sql_tokens(sql).filter_map(move |(range, token)| {
         if is_comment(token) {
             Some((range, Ink::Comment))
-        } else if keyword(token) {
+        } else if keyword(token) || dialect.recognizes_keyword(token) {
             Some((range, Ink::Sql))
         } else {
             None
@@ -786,6 +829,9 @@ pub(crate) fn raw_completion_edits(
         }
     }
     let clause: Option<&[&str]> = match previous.map(str::to_ascii_uppercase).as_deref() {
+        Some("ORDER") if dialect == Dialect::Oracle => Some(&["BY", "SIBLINGS BY"]),
+        Some("SIBLINGS" | "CONNECT") if dialect == Dialect::Oracle => Some(&["BY"]),
+        Some("START") if dialect == Dialect::Oracle => Some(&["WITH"]),
         Some("GROUP" | "ORDER") => Some(&["BY"]),
         Some("LEFT" | "RIGHT") if dialect != Dialect::Access => Some(&["JOIN", "OUTER JOIN"]),
         Some("FULL") if dialect.allows("FULL JOIN") => Some(&["JOIN", "OUTER JOIN"]),
@@ -1009,7 +1055,7 @@ fn update_schema_statement(
     {
         replaces_view = match dialect {
             Dialect::Generic => matches_any(action, &["REPLACE", "ALTER"]),
-            Dialect::PostgreSql | Dialect::MySql => action.eq_ignore_ascii_case("REPLACE"),
+            Dialect::PostgreSql | Dialect::MySql | Dialect::Oracle => action.eq_ignore_ascii_case("REPLACE"),
             Dialect::SqlServer => action.eq_ignore_ascii_case("ALTER"),
             _ => false,
         };
@@ -2432,7 +2478,7 @@ fn identifier(name: &str, dialect: Dialect) -> String {
         name.into()
     } else {
         match dialect {
-            Dialect::PostgreSql => format!(r#"""{}"""#, name.replace('"', "\"\"\"\"")),
+            Dialect::PostgreSql | Dialect::Oracle => format!(r#"""{}"""#, name.replace('"', "\"\"\"\"")),
             Dialect::MySql => format!("`{}`", name.replace('`', "``")),
             _ => format!("[{}]", name.replace(']', "]]")),
         }
@@ -3814,6 +3860,31 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
                 [(spelling.into(), SuggestionKind::Column)]
             );
         }
+    }
+
+    #[test]
+    fn oracle_sql_completion_follows_adodb_connection_and_schema() {
+        let candidates = |connection, query| {
+            let source = format!("cn = \"{connection}\"\nq = \"{query}");
+            complete(&source, source.len()).unwrap().1
+        };
+        for connection in ["Provider=OraOLEDB.Oracle;Data Source=Example", "Driver={Oracle in OraClient19Home1}"] {
+            assert!(candidates(connection, "SELECT NV").contains(&("NVL".into(), SuggestionKind::Function)));
+            assert!(candidates(connection, "SELECT * FROM Employee CONN").contains(&("CONNECT BY".into(), SuggestionKind::Keyword)));
+            assert!(candidates(connection, "SELECT * FROM Employee ORDER SIB").contains(&("SIBLINGS BY".into(), SuggestionKind::Keyword)));
+            assert!(!candidates(connection, "SELECT * FROM Employee LIM").iter().any(|(name, _)| name == "LIMIT"));
+        }
+
+        let tables = TableSchema::from([(
+            "orders".into(),
+            ("Orders".into(), vec!["Order Date".into()]),
+        )]);
+        let source = "cn = \"Provider=OraOLEDB.Oracle\"\nq = \"SELECT o.Or FROM Orders o\"";
+        let offset = source.find("o.Or").unwrap() + "o.Or".len();
+        assert_eq!(
+            complete_with_schema(source, offset, &tables).unwrap().1,
+            [(r#"""Order Date"""#.into(), SuggestionKind::Column)],
+        );
     }
 
     #[test]
