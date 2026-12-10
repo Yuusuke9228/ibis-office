@@ -4147,7 +4147,7 @@ impl EditorCompletions {
         Some((module, link.target_selection_range.start))
     }
 
-    pub(super) fn reference_definition_at(&self, editor: &EditorState) -> Option<String> {
+    pub(crate) fn reference_definition_at(&self, editor: &EditorState) -> Option<String> {
         let source = editor.text();
         let offset = source.position_to_offset(&editor.cursor_position());
         reference_definition(&source.to_string(), offset, &self.context.borrow())

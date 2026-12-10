@@ -8,13 +8,14 @@ pub(crate) mod debug_input;
 pub(crate) mod debugger;
 pub(crate) mod recorder;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{
-    Editor, EditorState, InputState, Rope, RopeExt as _, TextDecoration, TextDecorationCollection,
+    Editor, EditorState, InputEvent, InputState, Rope, RopeExt as _, TextDecoration, TextDecorationCollection,
     Textarea, TextareaState,
 };
 use gpui_kit::component::menu::DropdownMenu as _;
@@ -148,13 +149,43 @@ pub(crate) fn select_sub_at_cursor(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SourceHistory(VecDeque<(usize, lsp_types::Position)>);
+
+impl SourceHistory {
+    pub(crate) fn record(&mut self, module: usize, position: lsp_types::Position) {
+        if let Some((last_module, last)) = self.0.back_mut()
+            && *last_module == module && last.line == position.line
+        {
+            *last = position;
+            return;
+        }
+        if self.0.len() == 8 {
+            self.0.pop_front();
+        }
+        self.0.push_back((module, position));
+    }
+
+    pub(crate) fn previous(
+        &mut self, module: usize, position: lsp_types::Position,
+    ) -> Option<(usize, lsp_types::Position)> {
+        while let Some((candidate, prior)) = self.0.pop_back() {
+            if candidate != module || prior.line != position.line {
+                return Some((candidate, prior));
+            }
+        }
+        None
+    }
+}
+
 pub(crate) struct VbaEditor {
     pub(crate) open: bool,
     docked: bool,
     wrap_lines: bool,
     source: Entity<EditorState>,
     completions: Rc<EditorCompletions>,
-    last_definition_position: Option<lsp_types::Position>,
+    source_history: SourceHistory,
+    _source_subscription: Subscription,
     procedure: Entity<InputState>,
     output: Entity<TextareaState>,
     trace_display: bool,
@@ -183,6 +214,17 @@ impl VbaEditor {
             editor.set_value("Sub Main()\n    \nEnd Sub", window, cx);
             editor
         });
+        let source_subscription = cx.subscribe_in(
+            &source, window,
+            |editor, source, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(panel) = editor.sheet_state_mut().and_then(|state| state.panels.vba.as_mut())
+                    && panel.source.entity_id() == source.entity_id()
+                {
+                    panel.source_history.record(0, source.read(cx).cursor_position());
+                }
+            },
+        );
         let procedure = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
             input.set_value("Main", window, cx);
@@ -201,7 +243,8 @@ impl VbaEditor {
             wrap_lines,
             source,
             completions,
-            last_definition_position: None,
+            source_history: SourceHistory::default(),
+            _source_subscription: source_subscription,
             procedure,
             output: cx.new(|cx| TextareaState::new(window, cx)),
             trace_display: false,
@@ -1123,15 +1166,21 @@ impl SlideEditor {
         {
             let origin = panel.source.read(cx).cursor_position();
             if origin != position {
-                panel.last_definition_position = Some(origin);
+                panel.source_history.record(0, origin);
             }
             panel.source.update(cx, |editor, cx| {
                 editor.set_cursor_position(position, window, cx);
                 editor.focus(window, cx);
             });
         } else {
+            let details = panel.completions.reference_definition_at(panel.source.read(cx));
             panel.output.update(cx, |field, cx| {
-                field.set_value(text("xlsx.vba-definition-not-found"), window, cx);
+                if let Some(details) = details {
+                    field.set_value(details, window, cx);
+                    field.focus(window, cx);
+                } else {
+                    field.set_value(text("xlsx.vba-definition-not-found"), window, cx);
+                }
             });
         }
     }
@@ -1140,10 +1189,9 @@ impl SlideEditor {
         let Some(panel) = self.sheet_state_mut().and_then(|state| state.panels.vba.as_mut()) else {
             return;
         };
-        let Some(position) = panel.last_definition_position else {
+        let Some((_, position)) = panel.source_history.previous(0, panel.source.read(cx).cursor_position()) else {
             return;
         };
-        panel.last_definition_position = Some(panel.source.read(cx).cursor_position());
         panel.source.update(cx, |editor, cx| {
             editor.set_cursor_position(position, window, cx);
             editor.focus(window, cx);
@@ -1909,6 +1957,23 @@ mod tests {
             let stroke = gpui_kit::Keystroke::parse(key).unwrap();
             assert_eq!(is_vba_definition_key(&stroke), expected, "{key}");
         }
+    }
+
+    #[test]
+    fn vba_definition_history_keeps_eight_distinct_recent_lines_across_modules() {
+        let mut history = super::SourceHistory::default();
+        let at = lsp_types::Position::new;
+        for line in 1..=8 {
+            history.record(0, at(line, 0));
+        }
+        history.record(0, at(8, 9));
+        history.record(1, at(8, 1));
+        assert_eq!(history.previous(1, at(20, 2)), Some((1, at(8, 1))));
+        assert_eq!(history.previous(1, at(8, 1)), Some((0, at(8, 9))));
+        for line in (2..=7).rev() {
+            assert_eq!(history.previous(0, at(line + 1, 0)), Some((0, at(line, 0))));
+        }
+        assert_eq!(history.previous(0, at(2, 0)), None);
     }
 
     #[test]

@@ -192,7 +192,7 @@ pub(crate) struct VbaInspector {
     selected: usize,
     code: Entity<EditorState>,
     completions: std::rc::Rc<completion::EditorCompletions>,
-    last_definition_position: Option<(usize, lsp_types::Position)>,
+    source_history: crate::vba_editor::SourceHistory,
     _code_subscription: Subscription,
     diagnostics_task: Option<Task<()>>,
     diagnostic_locations: Vec<(usize, ibis_vba::SourceRange)>,
@@ -329,8 +329,14 @@ impl SlideEditor {
                     let _ = owner.update(cx, |this, cx| {
                         if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
                             && panel.code.entity_id() == editor_id
-                            && panel.select_module(module, window, cx)
                         {
+                            let origin = (panel.selected, panel.code.read(cx).cursor_position());
+                            if !panel.select_module(module, window, cx) {
+                                return;
+                            }
+                            if origin != (module, position) {
+                                panel.source_history.record(origin.0, origin.1);
+                            }
                             panel.code.update(cx, |editor, cx| {
                                 editor.set_cursor_position(position, window, cx)
                             });
@@ -346,6 +352,11 @@ impl SlideEditor {
             window,
             |editor, code, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
+                    if let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut()
+                        && panel.code.entity_id() == code.entity_id()
+                    {
+                        panel.source_history.record(panel.selected, code.read(cx).cursor_position());
+                    }
                     editor.schedule_vba_diagnostics(code.clone(), window, cx);
                 }
             },
@@ -432,7 +443,7 @@ impl SlideEditor {
             selected: 0,
             code,
             completions,
-            last_definition_position: None,
+            source_history: Default::default(),
             _code_subscription: code_subscription,
             diagnostics_task: None,
             diagnostic_locations: Vec::new(),
@@ -631,7 +642,7 @@ impl SlideEditor {
             return;
         }
         if origin != (panel.selected, position) {
-            panel.last_definition_position = Some(origin);
+            panel.source_history.record(origin.0, origin.1);
         }
         panel.code.update(cx, |editor, cx| {
             editor.set_cursor_position(position, window, cx);
@@ -644,14 +655,12 @@ impl SlideEditor {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
-        let Some((module, position)) = panel.last_definition_position else {
+        let Some((module, position)) = panel.source_history.previous(panel.selected, panel.code.read(cx).cursor_position()) else {
             return;
         };
-        let origin = (panel.selected, panel.code.read(cx).cursor_position());
         if module != panel.selected && !panel.select_module(module, window, cx) {
             return;
         }
-        panel.last_definition_position = Some(origin);
         panel.code.update(cx, |editor, cx| {
             editor.set_cursor_position(position, window, cx);
             editor.focus(window, cx);
