@@ -1302,6 +1302,27 @@ End Sub
     }
 
     #[test]
+    fn vba_worksheet_declining_balance_functions_cover_partial_and_long_lives() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub AssetSchedule()
+    Dim wf As WorksheetFunction, late As Double
+    Set wf = Application.WorksheetFunction
+    Debug.Print wf.Db(Arg5:=6, Arg4:=1, Arg3:=5, Arg2:=100, Arg1:=1000)
+    Debug.Print wf.Ddb(1000, 100, 5, 1), wf.Ddb(Arg5:=1.5, Arg4:=1, Arg1:=1000, Arg2:=100, Arg3:=5)
+    Debug.Print wf.Ddb(1000, 900, 5, 1), wf.Ddb(1000, 900, 5, 2)
+    Debug.Print wf.Db(1000, 100, 1000000000000#, 1000000000000#)
+    late = wf.Ddb(1000, 100, 1000000000000#, 1000000000000#)
+    Debug.Print late > 0 And late < 0.00000001
+    Debug.Print CStr(Application.Db(1000, 100, 5, 1, 13))
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "AssetSchedule", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["184.5", "400\t300", "100\t0", "0", "True", "Error 2036"]);
+    }
+
+    #[test]
     fn vba_worksheet_conversion_functions_bind_arguments_and_return_typed_values() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;

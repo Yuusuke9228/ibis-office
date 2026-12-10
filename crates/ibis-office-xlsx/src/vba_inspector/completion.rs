@@ -4580,7 +4580,7 @@ mod tests {
         assert_eq!(labels("v = Application.X"), ["Xirr", "XLookup", "XMatch", "Xnpv"]);
         assert_eq!(
             labels("v = Application.WorksheetFunction.Tr"),
-            ["Transpose", "Trend", "Trim"]
+            ["Transpose", "Trend", "Trim", "TrimMean"]
         );
         assert_eq!(
             labels("Sub Demo()\nDim wf As Excel.WorksheetFunction\nv = wf.XM"),

@@ -1014,6 +1014,12 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 - In the absence of system conventions, tr-TR now uses Turkish Gregorian month and weekday names, date separators, numeric separators, currency and percent placement, and clock designators. Month parsing handles dotted and dotless I, and the runtime regression covers calendar pictures and currency conversion. This fallback uses Unicode CLDR conventions. Native Excel comparison remains open. See [Turkish date patterns](https://www.unicode.org/cldr/charts/latest/verify/dates/tr.html) and [Turkish number patterns](https://www.unicode.org/cldr/charts/latest/verify/numbers/tr.html).
 
+### Declining-balance depreciation and implementation batch
+
+- WorksheetFunction.Db and Ddb bind named and positional arguments and share the workbook's financial calculator. The geometric balance calculation avoids walking all prior periods. Rust covers optional first-year months and depreciation factors, salvage limits, financial errors and very long lives. The calculator's existing depreciation regression also passed. See [WorksheetFunction.Db](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.db) and [WorksheetFunction.Ddb](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.ddb).
+- The batch XLSX library run passed 931 tests with the existing opt-in fixtures enabled and no failures or ignored cases (`target/vba-gates-14/BatchAfterImplementation.log`). Strict VBA Clippy and the financial calculator regression passed (`BatchStrictClippy.log`, `BatchDepreciation.log`). These are local regressions. Native Windows Excel comparison and the upstream completion report remain deferred until implementation is complete.
+- The seven aggregate acceptance gates remain open. Resume workbook APIs with a copy of the source PivotChart cache and drawing relationships, then add linked consolidation detail rows and external workbook resolution. Resume the other gates from the source files in the handoff below.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

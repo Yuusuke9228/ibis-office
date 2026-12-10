@@ -909,36 +909,27 @@ fn db(cost: f64, salvage: f64, life: f64, period: f64, month: f64) -> Value {
     }
     // The rate, rounded to three decimals.
     let rate = ((1.0 - (salvage / cost).powf(1.0 / life)) * 1000.0).round() / 1000.0;
-    let mut book_value = cost;
-    let mut dep = book_value * rate * month / 12.0;
+    let first = cost * rate * month / 12.0;
     if period == 1.0 {
-        return number(dep);
+        return number(first);
     }
-    book_value -= dep;
-    let mut p = 2.0;
-    while p <= period {
-        dep = if p == life + 1.0 { book_value * rate * (12.0 - month) / 12.0 } else { book_value * rate };
-        if p < period {
-            book_value -= dep;
-        }
-        p += 1.0;
-    }
-    number(dep)
+    // The value before this period is geometric after the partial first year.
+    let before = (cost - first) * (1.0 - rate).powf(period - 2.0);
+    let fraction = if period == life + 1.0 { (12.0 - month) / 12.0 } else { 1.0 };
+    number(before * rate * fraction)
 }
 
 fn ddb(cost: f64, salvage: f64, life: f64, period: f64, factor: f64) -> f64 {
     let rate = (factor / life).min(1.0);
-    let mut total = 0.0;
-    let mut dep = 0.0;
-    let mut p = 1.0;
-    // Period by period (a fractional period counts as the whole one), never
-    // below the salvage.
-    while p <= period.ceil() {
-        dep = ((cost - total) * rate).min(cost - salvage - total).max(0.0);
-        total += dep;
-        p += 1.0;
-    }
-    dep
+    // A fractional period counts as a whole period. Once depreciation
+    // reaches salvage, later periods stay there.
+    let elapsed = period.ceil() - 1.0;
+    let before = if elapsed == 0.0 {
+        cost
+    } else {
+        cost * (elapsed * (-rate).ln_1p()).exp()
+    };
+    (before * rate).min(before - salvage).max(0.0)
 }
 
 fn vdb(c: &mut Ctx, a: &[Expr]) -> Value {
