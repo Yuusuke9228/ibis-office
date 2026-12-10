@@ -7,9 +7,10 @@ use ibis_doc_model::{CellRange, Presentation};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeAddress, XL_CREATOR_CODE, address_flag,
-    cell_range_item, corners, excel_index, formula_local, parse_range_at, range_count,
-    range_geometry_argument, read_range_values, workbook_input,
+    APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeAddress, RangeView, XL_CREATOR_CODE,
+    address_flag, adjusted_range, cell_range_item, corners, excel_index, formula_local,
+    parse_range_at, range_axis_selection, range_count, range_end_cell, range_geometry_argument,
+    read_range_values, workbook_input, worksheet_used_range,
 };
 
 const BASE: u64 = 1 << 37;
@@ -51,15 +52,17 @@ struct OpenBook {
 #[derive(Clone, PartialEq, Eq)]
 enum ObjectKind {
     Workbook,
+    Sheets,
     Worksheets,
     Worksheet(usize),
-    Range(usize, Arc<[CellRange]>),
+    Range(usize, Arc<[CellRange]>, RangeView),
 }
 
 impl ObjectKind {
     fn class(&self) -> &'static str {
         match self {
             Self::Workbook => "Workbook",
+            Self::Sheets => "Sheets",
             Self::Worksheets => "Worksheets",
             Self::Worksheet(_) => "Worksheet",
             Self::Range(..) => "Range",
@@ -237,9 +240,10 @@ impl OpenWorkbooks {
                 ("readonly" | "saved", []) => Value::Boolean(true),
                 ("date1904", []) => Value::Boolean(model.date1904),
                 ("parent", []) => Value::Object(APPLICATION_OBJECT),
+                ("sheets", []) => self.register(book, ObjectKind::Sheets)?,
                 ("worksheets", []) => self.register(book, ObjectKind::Worksheets)?,
-                ("worksheets", _) => {
-                    let index = worksheet_index(model, args)?;
+                ("worksheets" | "sheets", _) => {
+                    let index = worksheet_index(model, args, name == "sheets")?;
                     self.register(book, ObjectKind::Worksheet(index))?
                 }
                 ("activesheet", []) => {
@@ -251,13 +255,17 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
-            ObjectKind::Worksheets => match (name, args) {
-                ("count", []) => {
-                    Value::Long(model.sheets.iter().filter(|sheet| !sheet.other).count() as i32)
-                }
+            ObjectKind::Worksheets | ObjectKind::Sheets => match (name, args) {
+                ("count", []) => Value::Long(
+                    model
+                        .sheets
+                        .iter()
+                        .filter(|sheet| kind == ObjectKind::Sheets || !sheet.other)
+                        .count() as i32,
+                ),
                 ("parent", []) => Value::Object(book),
                 ("item", _) => {
-                    let index = worksheet_index(model, args)?;
+                    let index = worksheet_index(model, args, kind == ObjectKind::Sheets)?;
                     self.register(book, ObjectKind::Worksheet(index))?
                 }
                 _ => return Ok(None),
@@ -267,18 +275,21 @@ impl OpenWorkbooks {
                 ("index", []) => Value::Long(index as i32 + 1),
                 ("parent", []) => Value::Object(book),
                 ("cells", _) => self.cells(book, index, args)?,
+                ("rows" | "columns", _) => {
+                    self.axis(book, index, corners(0, 0, MAX_ROW, MAX_COLUMN), name, args)?
+                }
+                ("usedrange", []) => {
+                    let used = worksheet_used_range(sheet(state, index)?);
+                    self.register(book, cell_range(index, Arc::from([used])))?
+                }
                 ("range", _) => {
-                    let areas = read_address(args)?;
-                    self.register(book, ObjectKind::Range(index, areas))?
+                    let areas = self.read_address(book, index, args)?;
+                    self.register(book, cell_range(index, areas))?
                 }
                 _ => return Ok(None),
             },
-            ObjectKind::Range(index, areas) => {
-                let sheet_id = model.sheets[index]
-                    .worksheet_id()
-                    .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
-                let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(&state.model, sheet_id)
-                    .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+            ObjectKind::Range(index, areas, view) => {
+                let sheet = sheet(state, index)?;
                 let area = areas[0];
                 match (name, args) {
                     (
@@ -297,10 +308,38 @@ impl OpenWorkbooks {
                     }
                     ("row", []) => Value::Long(area.first_row as i32 + 1),
                     ("column", []) => Value::Long(area.first_column as i32 + 1),
-                    ("count", []) => Value::Long(
-                        i32::try_from(areas.iter().copied().map(range_count).sum::<u64>())
-                            .map_err(|_| HostError::new(6, "Range.Count overflow"))?,
-                    ),
+                    ("count", []) => {
+                        let count = match view {
+                            RangeView::Rows => u64::from(area.last_row - area.first_row + 1),
+                            RangeView::Columns => {
+                                u64::from(area.last_column - area.first_column + 1)
+                            }
+                            _ => areas.iter().copied().map(range_count).sum(),
+                        };
+                        Value::Long(
+                            i32::try_from(count)
+                                .map_err(|_| HostError::new(6, "Range.Count overflow"))?,
+                        )
+                    }
+                    ("rows" | "columns", _) => self.axis(book, index, area, name, args)?,
+                    ("end", _) => {
+                        let cell = range_end_cell(sheet, area, args)?;
+                        self.register(book, cell_range(index, Arc::from([cell])))?
+                    }
+                    ("offset" | "resize", _) => {
+                        let areas = adjusted_range(&areas, name == "resize", args)?;
+                        self.register(book, cell_range(index, areas.into()))?
+                    }
+                    ("currentregion", []) => {
+                        if sheet.protection.is_some() {
+                            return Err(HostError::new(
+                                1004,
+                                "CurrentRegion requires an unprotected worksheet",
+                            ));
+                        }
+                        let region = sheet.current_region(area.first_row, area.first_column);
+                        self.register(book, cell_range(index, Arc::from([region])))?
+                    }
                     ("address" | "addresslocal", []) => {
                         let address = RangeAddress {
                             row_absolute: true,
@@ -319,9 +358,26 @@ impl OpenWorkbooks {
                     ("parent" | "worksheet", []) => {
                         self.register(book, ObjectKind::Worksheet(index))?
                     }
-                    ("item", _) => {
-                        let cell = cell_range_item(area, args)?;
-                        self.register(book, ObjectKind::Range(index, Arc::from([cell])))?
+                    ("item", _) if view != RangeView::Cells => {
+                        let dimension = if view == RangeView::Rows {
+                            "rows"
+                        } else {
+                            "columns"
+                        };
+                        match args {
+                            [] | [Value::Missing] => {
+                                return Err(HostError::new(449, "An axis index is required"));
+                            }
+                            _ => self.axis(book, index, area, dimension, args)?,
+                        }
+                    }
+                    ("item" | "cells", _) => {
+                        if name == "cells" && args.is_empty() {
+                            self.register(book, cell_range(index, areas))?
+                        } else {
+                            let cell = cell_range_item(area, args)?;
+                            self.register(book, cell_range(index, Arc::from([cell])))?
+                        }
                     }
                     _ => return Ok(None),
                 }
@@ -342,7 +398,24 @@ impl OpenWorkbooks {
         } else {
             cell_range_item(area, args)?
         };
-        self.register(book, ObjectKind::Range(index, Arc::from([area])))
+        self.register(book, cell_range(index, Arc::from([area])))
+    }
+
+    fn axis(
+        &mut self,
+        book: ObjectHandle,
+        index: usize,
+        area: CellRange,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        let view = if name == "rows" {
+            RangeView::Rows
+        } else {
+            RangeView::Columns
+        };
+        let (area, view) = range_axis_selection(area, view, args)?;
+        self.register(book, ObjectKind::Range(index, Arc::from([area]), view))
     }
 
     pub(super) fn default_member(
@@ -352,7 +425,7 @@ impl OpenWorkbooks {
     ) -> Result<Option<Value>, HostError> {
         let member = match (self.class(handle), args) {
             (Some("Range"), []) => "value",
-            (Some("Worksheets" | "Range"), _) => "item",
+            (Some("Worksheets" | "Sheets" | "Range"), _) => "item",
             _ => return Ok(None),
         };
         self.member(handle, member, args, None)
@@ -372,21 +445,64 @@ impl OpenWorkbooks {
             .as_deref()
             .expect("validated at open");
         let kinds: Vec<_> = match kind {
-            ObjectKind::Worksheets => model
-                .sheets
-                .iter()
-                .enumerate()
-                .filter_map(|(index, sheet)| (!sheet.other).then_some(ObjectKind::Worksheet(index)))
-                .collect(),
-            ObjectKind::Range(index, areas) => {
-                if areas.iter().copied().map(range_count).sum::<u64>() > MAX_OBJECTS as u64 {
-                    return Err(HostError::new(28, "Too many cells to enumerate"));
+            ObjectKind::Worksheets | ObjectKind::Sheets => {
+                if kind == ObjectKind::Sheets && model.sheets.iter().any(|sheet| sheet.other) {
+                    return Err(chart_sheet_unavailable());
                 }
-                super::range_cells(&areas)
-                    .map(|(row, col)| {
-                        ObjectKind::Range(index, Arc::from([corners(row, col, row, col)]))
+                model
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, sheet)| {
+                        (!sheet.other).then_some(ObjectKind::Worksheet(index))
                     })
                     .collect()
+            }
+            ObjectKind::Range(index, areas, view) => {
+                let area = areas[0];
+                if view == RangeView::Rows {
+                    let rows = area.first_row..=area.last_row;
+                    if u64::from(area.last_row - area.first_row) + 1 > MAX_OBJECTS as u64 {
+                        return Err(HostError::new(28, "Too many rows to enumerate"));
+                    }
+                    rows.map(|row| {
+                        cell_range(
+                            index,
+                            Arc::from([CellRange {
+                                first_row: row,
+                                last_row: row,
+                                ..area
+                            }]),
+                        )
+                    })
+                    .collect()
+                } else if view == RangeView::Columns {
+                    let columns = area.first_column..=area.last_column;
+                    if u64::from(area.last_column - area.first_column) + 1 > MAX_OBJECTS as u64 {
+                        return Err(HostError::new(28, "Too many columns to enumerate"));
+                    }
+                    columns
+                        .map(|column| {
+                            cell_range(
+                                index,
+                                Arc::from([CellRange {
+                                    first_column: column,
+                                    last_column: column,
+                                    ..area
+                                }]),
+                            )
+                        })
+                        .collect()
+                } else {
+                    if areas.iter().copied().map(range_count).sum::<u64>() > MAX_OBJECTS as u64 {
+                        return Err(HostError::new(28, "Too many cells to enumerate"));
+                    }
+                    super::range_cells(&areas)
+                        .map(|(row, col)| {
+                            cell_range(index, Arc::from([corners(row, col, row, col)]))
+                        })
+                        .collect()
+                }
             }
             _ => return Ok(None),
         };
@@ -395,6 +511,70 @@ impl OpenWorkbooks {
             .map(|kind| self.register(book, kind))
             .collect::<Result<_, _>>()
             .map(Some)
+    }
+
+    fn read_address(
+        &self,
+        book: ObjectHandle,
+        index: usize,
+        args: &[Value],
+    ) -> Result<Arc<[CellRange]>, HostError> {
+        let address = match args {
+            [Value::Text(address)] | [Value::Text(address), Value::Missing] => address,
+            [Value::Object(_)] | [Value::Object(_), Value::Missing] => {
+                return self
+                    .endpoint(book, index, &args[0])
+                    .map(|area| Arc::from([area]));
+            }
+            [] | [Value::Missing] | [Value::Missing, _] => {
+                return Err(HostError::new(449, "Cell1 is required"));
+            }
+            [first, last] => {
+                let first = self.endpoint(book, index, first)?;
+                let last = self.endpoint(book, index, last)?;
+                return Ok(Arc::from([corners(
+                    first.first_row.min(last.first_row),
+                    first.first_column.min(last.first_column),
+                    first.last_row.max(last.last_row),
+                    first.last_column.max(last.last_column),
+                )]));
+            }
+            _ => return Err(HostError::new(450, "Invalid worksheet Range arguments")),
+        };
+        if address.len() > 4096 {
+            return Err(HostError::new(
+                28,
+                "The worksheet address exceeds the size limit",
+            ));
+        }
+        address
+            .split(',')
+            .map(|part| parse_range_at(part, None))
+            .collect()
+    }
+
+    fn endpoint(
+        &self,
+        book: ObjectHandle,
+        index: usize,
+        value: &Value,
+    ) -> Result<CellRange, HostError> {
+        let wrong_sheet =
+            || HostError::new(1004, "Range endpoints must be on the receiving worksheet");
+        match value {
+            Value::Text(address) => parse_range_at(address, None),
+            Value::Object(handle) => {
+                let Some((owner, ObjectKind::Range(sheet, areas, _))) = self.object(*handle) else {
+                    return Err(wrong_sheet());
+                };
+                self.book(*owner)?;
+                match areas.as_ref() {
+                    [area] if *owner == book && *sheet == index => Ok(*area),
+                    _ => Err(wrong_sheet()),
+                }
+            }
+            _ => Err(HostError::new(13, "Expected a Range or address")),
+        }
     }
 
     fn book(&self, book: ObjectHandle) -> Result<&OpenBook, HostError> {
@@ -437,14 +617,38 @@ fn closed() -> HostError {
     HostError::new(91, "The VBA workbook has been closed")
 }
 
-fn worksheet_index(model: &ibis_doc_model::Workbook, args: &[Value]) -> Result<usize, HostError> {
+fn cell_range(index: usize, areas: Arc<[CellRange]>) -> ObjectKind {
+    ObjectKind::Range(index, areas, RangeView::Cells)
+}
+
+fn sheet(state: &OpenBook, index: usize) -> Result<&ibis_doc_model::Sheet, HostError> {
+    let unavailable = || HostError::new(1004, "Worksheet is unavailable");
+    let book = state.model.workbook.as_deref().expect("validated at open");
+    let id = book.sheets[index].worksheet_id().ok_or_else(unavailable)?;
+    ibis_doc_model::sheet_calc::worksheet_by_id(&state.model, id)
+        .map(Arc::as_ref)
+        .ok_or_else(unavailable)
+}
+
+fn chart_sheet_unavailable() -> HostError {
+    HostError::new(
+        438,
+        "Chart and legacy sheets are unavailable in a read-only VBA workbook",
+    )
+}
+
+fn worksheet_index(
+    model: &ibis_doc_model::Workbook,
+    args: &[Value],
+    all_sheets: bool,
+) -> Result<usize, HostError> {
     let worksheets = model
         .sheets
         .iter()
         .enumerate()
-        .filter(|(_, sheet)| !sheet.other);
+        .filter(|(_, sheet)| all_sheets || !sheet.other);
     let not_found = || HostError::new(9, "Worksheet is not in the workbook");
-    match args {
+    let index = match args {
         [] | [Value::Missing] => Err(HostError::new(449, "Worksheet Index is required")),
         [Value::Text(name)] => {
             let name = name.to_lowercase();
@@ -468,32 +672,11 @@ fn worksheet_index(model: &ibis_doc_model::Workbook, args: &[Value]) -> Result<u
                 .ok_or_else(not_found)
         }
         _ => Err(HostError::new(450, "Worksheets.Item takes one argument")),
+    }?;
+    if model.sheets[index].other {
+        return Err(chart_sheet_unavailable());
     }
-}
-
-fn read_address(args: &[Value]) -> Result<Arc<[CellRange]>, HostError> {
-    let address = match args {
-        [Value::Text(address)] | [Value::Text(address), Value::Missing] => address,
-        [] | [Value::Missing] | [Value::Missing, _] => {
-            return Err(HostError::new(449, "Cell1 is required"));
-        }
-        _ => {
-            return Err(HostError::new(
-                1004,
-                "A read-only worksheet range requires an A1 address",
-            ));
-        }
-    };
-    if address.len() > 4096 {
-        return Err(HostError::new(
-            28,
-            "The worksheet address exceeds the size limit",
-        ));
-    }
-    address
-        .split(',')
-        .map(|part| parse_range_at(part, None))
-        .collect::<Result<_, _>>()
+    Ok(index)
 }
 
 #[cfg(test)]
@@ -544,7 +727,7 @@ End Sub"#,
         let result = run_workbook_macro(
             &mut destination, sheet,
             r#"Sub ImportReport()
-    Dim external As Workbook, found As Workbook, data As Worksheet, values As Variant
+    Dim external As Workbook, found As Workbook, data As Worksheet, values As Variant, row As Range
     Set external = Workbooks.Open(Filename:="Report.xlsm", ReadOnly:=True, UpdateLinks:=0)
     Set found = Workbooks("report.xlsm")
     Debug.Print (external Is found), Workbooks(2).Name, external.ReadOnly, Workbooks.Count, external.Worksheets.Count
@@ -555,6 +738,14 @@ End Sub"#,
     values = data.Range("A1:B1").Value2
     Debug.Print data.Cells(1, "A").Value, data.Range("B1").Formula, data.Range("A1:B1").Address
     Debug.Print external.Worksheets("Private Data").Cells(1, 1).Value2
+    Debug.Print external.Sheets.Count, external.Sheets(2).Name
+    Debug.Print data.UsedRange.Rows.Count, data.UsedRange.Columns.Count, data.Rows.Count
+    Debug.Print data.Cells(data.Rows.Count, 1).End(xlUp).Address
+    Debug.Print data.Range(data.Cells(1, 1), data.Cells(1, 2)).Address
+    Debug.Print data.Range("A1").CurrentRegion.Offset(1).Resize(3, 1).Address
+    For Each row In data.UsedRange.Rows
+        Debug.Print row.Address
+    Next row
     Debug.Print ThisWorkbook.Name, ActiveWorkbook.Name
     ThisWorkbook.Worksheets(1).Range("A1:B1").Value2 = values
     external.Close SaveChanges:=False
@@ -576,6 +767,12 @@ End Sub"#,
                 "Report.xlsm",
                 "12\t=A1*2\t$A$1:$B$1",
                 "hidden data",
+                "2\tPrivate Data",
+                "1\t2\t1048576",
+                "$A$1",
+                "$A$1:$B$1",
+                "$A$2:$A$4",
+                "$A$1:$B$1",
                 "Dashboard.xlsm\tDashboard.xlsm",
                 "1",
                 "91",

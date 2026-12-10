@@ -4868,17 +4868,7 @@ impl WorksheetHost<'_> {
                 "Worksheet.Next and Previous take no arguments",
             )),
             ("usedrange", []) => {
-                let cells = &self.sheet(sheet)?.cells;
-                let used = cells
-                    .iter()
-                    .map(|cell| corners(cell.row, cell.column, cell.row, cell.column))
-                    .reduce(|bounds, cell| CellRange {
-                        first_row: bounds.first_row.min(cell.first_row),
-                        first_column: bounds.first_column.min(cell.first_column),
-                        last_row: bounds.last_row.max(cell.last_row),
-                        last_column: bounds.last_column.max(cell.last_column),
-                    })
-                    .unwrap_or_else(|| corners(0, 0, 0, 0));
+                let used = worksheet_used_range(self.sheet(sheet)?);
                 self.register_range(sheet, Arc::from([used]), RangeView::Cells)
             }
             ("standardheight", []) => Ok(Some(Value::Double(
@@ -5314,52 +5304,8 @@ impl WorksheetHost<'_> {
         view: RangeView,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let index = |value: &Value| {
-            if view == RangeView::Columns {
-                range_column_index(value)
-            } else {
-                range_geometry_argument(Some(value))?
-                    .ok_or_else(|| HostError::new(449, "An axis index is required"))
-            }
-        };
-        let (first, last) = if let [Value::Text(interval)] = arguments
-            && let Some((first, last)) = interval.split_once(':')
-        {
-            let endpoint = |value: &str| {
-                let value = value.trim();
-                index(&Value::Text(
-                    value.strip_prefix('$').unwrap_or(value).into(),
-                ))
-            };
-            (endpoint(first)?, endpoint(last)?)
-        } else {
-            match arguments {
-                [] => return self.register_range(worksheet, Arc::from([area]), view),
-                [value] => {
-                    let index = index(value)?;
-                    (index, index)
-                }
-                _ => return Err(HostError::new(450, "Expected one axis index")),
-            }
-        };
-        let area = if view == RangeView::Rows {
-            let start = bounded_coordinate(i64::from(area.first_row) + first - 1, MAX_ROW)?;
-            let end = bounded_coordinate(i64::from(area.first_row) + last - 1, MAX_ROW)?;
-            CellRange {
-                first_row: start.min(end),
-                last_row: start.max(end),
-                ..area
-            }
-        } else {
-            let start = bounded_coordinate(i64::from(area.first_column) + first - 1, MAX_COLUMN)?;
-            let end = bounded_coordinate(i64::from(area.first_column) + last - 1, MAX_COLUMN)?;
-            CellRange {
-                first_column: start.min(end),
-                last_column: start.max(end),
-                ..area
-            }
-        };
-        self.register_range(worksheet, Arc::from([area]), RangeView::Cells)
+        let (area, view) = range_axis_selection(area, view, arguments)?;
+        self.register_range(worksheet, Arc::from([area]), view)
     }
 
     fn range_item(
@@ -7202,6 +7148,55 @@ fn range_value_arguments(arguments: &[Value]) -> Result<(), HostError> {
     }
 }
 
+fn adjusted_range(areas: &[CellRange], resize: bool, arguments: &[Value]) -> Result<Vec<CellRange>, HostError> {
+    if arguments.len() > 2 {
+        return Err(HostError::new(450, "Range.Offset and Resize take at most two arguments"));
+    }
+    let rows = range_geometry_argument(arguments.first())?;
+    let columns = range_geometry_argument(arguments.get(1))?;
+    let adjusted = if !resize {
+        let rows = rows.unwrap_or(0);
+        let columns = columns.unwrap_or(0);
+        areas
+            .iter()
+            .map(|&area| shift_range(area, rows, columns))
+            .collect::<Result<Vec<_>, HostError>>()?
+    } else {
+        let [area] = areas else {
+            return Err(HostError::new(1004, "Resize requires a contiguous Range"));
+        };
+        if rows.is_some_and(|rows| rows <= 0)
+            || columns.is_some_and(|columns| columns <= 0)
+        {
+            return Err(HostError::new(1004, "Resize requires positive dimensions"));
+        }
+        let last_row = rows.map_or(i64::from(area.last_row), |rows| {
+            i64::from(area.first_row) + rows - 1
+        });
+        let last_column = columns.map_or(i64::from(area.last_column), |columns| {
+            i64::from(area.first_column) + columns - 1
+        });
+        vec![CellRange {
+            last_row: bounded_coordinate(last_row, MAX_ROW)?,
+            last_column: bounded_coordinate(last_column, MAX_COLUMN)?,
+            ..*area
+        }]
+    };
+    Ok(adjusted)
+}
+
+fn worksheet_used_range(sheet: &Sheet) -> CellRange {
+    sheet.cells.iter()
+        .map(|cell| corners(cell.row, cell.column, cell.row, cell.column))
+        .reduce(|bounds, cell| CellRange {
+            first_row: bounds.first_row.min(cell.first_row),
+            first_column: bounds.first_column.min(cell.first_column),
+            last_row: bounds.last_row.max(cell.last_row),
+            last_column: bounds.last_column.max(cell.last_column),
+        })
+        .unwrap_or_else(|| corners(0, 0, 0, 0))
+}
+
 fn corners(row: u32, column: u32, end_row: u32, end_column: u32) -> CellRange {
     CellRange {
         first_row: row.min(end_row),
@@ -7209,6 +7204,23 @@ fn corners(row: u32, column: u32, end_row: u32, end_column: u32) -> CellRange {
         last_row: row.max(end_row),
         last_column: column.max(end_column),
     }
+}
+
+fn range_end_cell(sheet: &Sheet, area: CellRange, arguments: &[Value]) -> Result<CellRange, HostError> {
+    let direction = match arguments {
+        [] | [Value::Missing] => return Err(HostError::new(449, "Range.End requires Direction")),
+        [direction] => range_geometry_argument(Some(direction))?,
+        _ => return Err(HostError::new(450, "Range.End takes one argument")),
+    };
+    let (vertical, forward) = match direction {
+        Some(XL_UP) => (true, false),
+        Some(XL_DOWN) => (true, true),
+        Some(XL_TO_LEFT) => (false, false),
+        Some(XL_TO_RIGHT) => (false, true),
+        _ => return Err(HostError::new(1004, "Invalid Range.End direction")),
+    };
+    let (row, column) = range_end(sheet, area.first_row, area.first_column, vertical, forward);
+    Ok(corners(row, column, row, column))
 }
 
 fn range_end(sheet: &Sheet, row: u32, column: u32, vertical: bool, forward: bool) -> (u32, u32) {
@@ -7600,6 +7612,59 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
     } else {
         Err(HostError::new(1004, "Cell index is outside the worksheet"))
     }
+}
+
+fn range_axis_selection(
+    area: CellRange,
+    view: RangeView,
+    arguments: &[Value],
+) -> Result<(CellRange, RangeView), HostError> {
+    let index = |value: &Value| {
+        if view == RangeView::Columns {
+            range_column_index(value)
+        } else {
+            range_geometry_argument(Some(value))?
+                .ok_or_else(|| HostError::new(449, "An axis index is required"))
+        }
+    };
+    let (first, last) = if let [Value::Text(interval)] = arguments
+        && let Some((first, last)) = interval.split_once(':')
+    {
+        let endpoint = |value: &str| {
+            let value = value.trim();
+            index(&Value::Text(
+                value.strip_prefix('$').unwrap_or(value).into(),
+            ))
+        };
+        (endpoint(first)?, endpoint(last)?)
+    } else {
+        match arguments {
+            [] => return Ok((area, view)),
+            [value] => {
+                let index = index(value)?;
+                (index, index)
+            }
+            _ => return Err(HostError::new(450, "Expected one axis index")),
+        }
+    };
+    let area = if view == RangeView::Rows {
+        let start = bounded_coordinate(i64::from(area.first_row) + first - 1, MAX_ROW)?;
+        let end = bounded_coordinate(i64::from(area.first_row) + last - 1, MAX_ROW)?;
+        CellRange {
+            first_row: start.min(end),
+            last_row: start.max(end),
+            ..area
+        }
+    } else {
+        let start = bounded_coordinate(i64::from(area.first_column) + first - 1, MAX_COLUMN)?;
+        let end = bounded_coordinate(i64::from(area.first_column) + last - 1, MAX_COLUMN)?;
+        CellRange {
+            first_column: start.min(end),
+            last_column: start.max(end),
+            ..area
+        }
+    };
+    Ok((area, RangeView::Cells))
 }
 
 fn cell_range_item(area: CellRange, arguments: &[Value]) -> Result<CellRange, HostError> {
@@ -9951,30 +10016,9 @@ impl Host for WorksheetHost<'_> {
             _ => {}
         }
         match (range.view == RangeView::Areas, name, arguments) {
-            (false, "end", [] | [Value::Missing]) => {
-                return Err(HostError::new(449, "Range.End requires Direction"));
-            }
-            (false, "end", [direction]) => {
-                let (vertical, forward) = match range_geometry_argument(Some(direction))? {
-                    Some(XL_UP) => (true, false),
-                    Some(XL_DOWN) => (true, true),
-                    Some(XL_TO_LEFT) => (false, false),
-                    Some(XL_TO_RIGHT) => (false, true),
-                    _ => return Err(HostError::new(1004, "Invalid Range.End direction")),
-                };
-                let source = areas[0];
-                let (row, column) = range_end(
-                    self.sheet(worksheet)?,
-                    source.first_row,
-                    source.first_column,
-                    vertical,
-                    forward,
-                );
-                return self.register_range(
-                    worksheet,
-                    Arc::from([corners(row, column, row, column)]),
-                    RangeView::Cells,
-                );
+            (false, "end", arguments) => {
+                let cell = range_end_cell(self.sheet(worksheet)?, areas[0], arguments)?;
+                return self.register_range(worksheet, Arc::from([cell]), RangeView::Cells);
             }
             (true, "count", []) => return Ok(Some(Value::Long(areas.len() as i32))),
             (true, "creator", []) => return Ok(Some(Value::Long(XL_CREATOR_CODE))),
@@ -10112,36 +10156,7 @@ impl Host for WorksheetHost<'_> {
                 return Ok(Some(Value::Text(prefix + &local)));
             }
             (false, "offset" | "resize", [..]) if arguments.len() <= 2 => {
-                let rows = range_geometry_argument(arguments.first())?;
-                let columns = range_geometry_argument(arguments.get(1))?;
-                let adjusted = if name == "offset" {
-                    let rows = rows.unwrap_or(0);
-                    let columns = columns.unwrap_or(0);
-                    areas
-                        .iter()
-                        .map(|&area| shift_range(area, rows, columns))
-                        .collect::<Result<Vec<_>, HostError>>()?
-                } else {
-                    let [area] = areas.as_ref() else {
-                        return Err(HostError::new(1004, "Resize requires a contiguous Range"));
-                    };
-                    if rows.is_some_and(|rows| rows <= 0)
-                        || columns.is_some_and(|columns| columns <= 0)
-                    {
-                        return Err(HostError::new(1004, "Resize requires positive dimensions"));
-                    }
-                    let last_row = rows.map_or(i64::from(area.last_row), |rows| {
-                        i64::from(area.first_row) + rows - 1
-                    });
-                    let last_column = columns.map_or(i64::from(area.last_column), |columns| {
-                        i64::from(area.first_column) + columns - 1
-                    });
-                    vec![CellRange {
-                        last_row: bounded_coordinate(last_row, MAX_ROW)?,
-                        last_column: bounded_coordinate(last_column, MAX_COLUMN)?,
-                        ..*area
-                    }]
-                };
+                let adjusted = adjusted_range(&areas, name == "resize", arguments)?;
                 return self.register_range(worksheet, adjusted.into(), RangeView::Cells);
             }
             (false, "formatconditions", arguments) => {
