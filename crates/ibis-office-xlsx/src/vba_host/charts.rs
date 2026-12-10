@@ -3718,6 +3718,48 @@ End Sub
     }
 
     #[test]
+    fn vba_axis_crossing_updates_the_intersecting_axis_and_round_trips() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let macro_source = r#"
+Sub Configure()
+    Dim chart As Chart, values As Axis, categories As Axis
+    Set chart = ActiveSheet.ChartObjects(1).Chart
+    Set values = chart.Axes(xlValue)
+    Set categories = chart.Axes(xlCategory)
+    categories.Crosses = xlAxisCrossesMaximum
+    values.Crosses = xlAxisCrossesMinimum
+    Debug.Print categories.Crosses, values.Crosses
+    values.CrossesAt = 3.5
+    Debug.Print values.Crosses, VarType(values.CrossesAt)
+    On Error Resume Next
+    categories.CrossesAt = 2
+    Debug.Print Err.Number
+    Err.Clear
+    values.Crosses = 999
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Call ReadBack
+End Sub
+
+Sub ReadBack()
+    Dim chart As Chart
+    Set chart = ActiveSheet.ChartObjects(1).Chart
+    Debug.Print chart.Axes(xlValue).CrossesAt
+    Debug.Print chart.Axes(xlCategory).Crosses
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, macro_source, "Configure", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["2\t4", "-4114\t5", "1004", "1004", "3.5", "2"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, macro_source, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["3.5", "2"]);
+    }
+
+    #[test]
     fn vba_embedded_chart_tick_label_number_format_unlinks_only_the_edited_axis() {
         let mut package = ibis_ooxml::Package::open(chart_workbook_bytes()).unwrap();
         let part = package

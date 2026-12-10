@@ -1063,6 +1063,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Type", "XlAxisType"),
                     property("AxisGroup", "XlAxisGroup"),
                     property("ReversePlotOrder", "Boolean"),
+                    property("Crosses", "Long"),
+                    property("CrossesAt", "Double"),
                     property("HasMajorGridlines", "Boolean"),
                     property("HasMinorGridlines", "Boolean"),
                     property("HasTitle", "Boolean"),

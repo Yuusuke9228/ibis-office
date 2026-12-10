@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::{
-    AxisKind, Chart, ChartText, ChartTitle, ChartType, Color, Command, LineDash, Rgb, ShapeKind,
-    Stroke,
+    Axis, AxisCrosses, AxisKind, Chart, ChartText, ChartTitle, ChartType, Color, Command, LineDash,
+    Number, Rgb, ShapeKind, Stroke,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
@@ -27,6 +27,11 @@ const XL_DASH: i32 = -4115;
 const XL_DASH_DOT: i32 = 4;
 const XL_DASH_DOT_DOT: i32 = 5;
 const XL_DOT: i32 = -4118;
+const XL_CROSSES_AUTOMATIC: i32 = -4105;
+const XL_CROSSES_CUSTOM: i32 = -4114;
+const XL_CROSSES_MAXIMUM: i32 = 2;
+const XL_CROSSES_MINIMUM: i32 = 4;
+
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AxisPart {
@@ -71,6 +76,10 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         "xlseriesaxis" => XL_SERIES_AXIS,
         "xlprimary" => XL_PRIMARY,
         "xlsecondary" => XL_SECONDARY,
+        "xlaxiscrossesautomatic" => XL_CROSSES_AUTOMATIC,
+        "xlaxiscrossescustom" => XL_CROSSES_CUSTOM,
+        "xlaxiscrossesmaximum" | "xlmaximum" => XL_CROSSES_MAXIMUM,
+        "xlaxiscrossesminimum" | "xlminimum" => XL_CROSSES_MINIMUM,
         _ => return None,
     })
 }
@@ -104,6 +113,35 @@ fn axes(chart: &Chart) -> impl Iterator<Item = (usize, i32, i32)> + '_ {
 
 fn axis_error() -> HostError {
     HostError::new(1004, "The requested chart axis is unavailable")
+}
+
+fn crossing_axis(chart: &Chart, index: usize, kind: i32, custom_position: bool) -> Result<usize, HostError> {
+    if chart.ex.is_some() || kind == XL_SERIES_AXIS
+        || (kind != XL_VALUE && (custom_position || chart.groups.iter().any(|group| group.three_d.is_some())))
+        || chart.groups.iter().any(|group| matches!(group.kind, ChartType::Radar { .. }))
+    {
+        return Err(axis_error());
+    }
+    let axis = &chart.axes[index];
+    // The file stores a crossing on the intersecting axis, while VBA exposes it on this axis's scale.
+    let id = axis.cross_axis_id.ok_or_else(axis_error)?;
+    chart.axes.iter().position(|axis| axis.id == id || axis.source_id == Some(id))
+        .filter(|&other| other != index)
+        .ok_or_else(axis_error)
+}
+
+fn crossing_position(scale: &Axis, other: &Axis) -> Result<Number, HostError> {
+    if let Some(position) = other.crosses_at {
+        return Ok(position);
+    }
+    match other.crosses {
+        Some(AxisCrosses::Maximum) => scale.max.ok_or_else(axis_error),
+        Some(AxisCrosses::Minimum) => scale.min.ok_or_else(axis_error),
+        _ => Ok(Number(
+            0_f64.max(scale.min.map_or(f64::NEG_INFINITY, |min| min.0))
+                .min(scale.max.map_or(f64::INFINITY, |max| max.0))
+        )),
+    }
 }
 
 fn axis_object(slot: u64, index: usize, part: AxisPart) -> Result<Value, HostError> {
@@ -317,6 +355,20 @@ impl WorksheetHost<'_> {
             "parent" => Value::Object(ObjectHandle(OBJECT_BASE + slot * 4 + 1)),
             "type" => Value::Long(kind),
             "axisgroup" => Value::Long(group),
+            "crosses" | "crossesat" => {
+                let position = name == "crossesat";
+                let other = &chart.axes[crossing_axis(chart, index, kind, position)?];
+                if position {
+                    Value::Double(crossing_position(axis, other)?.0)
+                } else {
+                    Value::Long(match (other.crosses_at, other.crosses) {
+                        (Some(_), _) => XL_CROSSES_CUSTOM,
+                        (None, Some(AxisCrosses::Maximum)) => XL_CROSSES_MAXIMUM,
+                        (None, Some(AxisCrosses::Minimum)) => XL_CROSSES_MINIMUM,
+                        _ => XL_CROSSES_AUTOMATIC,
+                    })
+                }
+            }
             "reverseplotorder" => Value::Boolean(axis.reversed),
             "hasmajorgridlines" => Value::Boolean(axis.gridlines.is_some()),
             "hasminorgridlines" => Value::Boolean(axis.minor_gridlines.is_some()),
@@ -356,7 +408,7 @@ impl WorksheetHost<'_> {
         let (sheet, id) = self.ranges.charts[slot as usize];
         self.require_drawing_edit(sheet)?;
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
-        let (_, _, group) = axes(chart)
+        let (_, kind, group) = axes(chart)
             .find(|&(axis, _, _)| axis == index)
             .ok_or_else(axis_error)?;
         if chart.ex.is_some() {
@@ -455,6 +507,32 @@ impl WorksheetHost<'_> {
                     };
                     stroke.dashed = stroke.dash != LineDash::Solid;
                 }
+            }
+            (AxisPart::Axis, "crosses" | "crossesat") => {
+                let position = name == "crossesat";
+                let other = crossing_axis(chart, index, kind, position)?;
+                let scale = &chart.axes[index];
+                let prior = &chart.axes[other];
+                let (crosses, crosses_at) = if position {
+                    let point = value.worksheet_number()
+                        .ok_or_else(|| HostError::new(13, "CrossesAt requires a number"))?;
+                    if !point.is_finite() || scale.log_base.is_some() && point <= 0. {
+                        return Err(axis_error());
+                    }
+                    (None, Some(Number(point)))
+                } else {
+                    match range_geometry_argument(Some(&value))? {
+                        Some(n) if n == i64::from(XL_CROSSES_AUTOMATIC) => (Some(AxisCrosses::AutoZero), None),
+                        Some(n) if n == i64::from(XL_CROSSES_MAXIMUM) => (Some(AxisCrosses::Maximum), None),
+                        Some(n) if n == i64::from(XL_CROSSES_MINIMUM) => (Some(AxisCrosses::Minimum), None),
+                        Some(n) if n == i64::from(XL_CROSSES_CUSTOM) => {
+                            (None, Some(crossing_position(scale, prior)?))
+                        }
+                        _ => return Err(axis_error()),
+                    }
+                };
+                updated.axes[other].crosses = crosses;
+                updated.axes[other].crosses_at = crosses_at;
             }
             (AxisPart::Axis, "reverseplotorder") => {
                 axis.reversed = address_flag(Some(&value), false)?
