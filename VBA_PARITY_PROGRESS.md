@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Both VBA editor surfaces retain procedure-scoped expression and break watches across debugger launches within the same editor. Only watch source and mode are shared. Each execution starts with fresh per-frame values. A new regression exercises restoring and removing a change watch, and all 19 debugger tests passed (`target/vba-gates-14/VbaWatchesAcrossRuns.log`). Native UI comparison remains pending.
+
 - Writable COM integer parameters now preserve native signed-byte and unsigned integer tags while using VBA types with sufficient range. The UInt64 path retains the full value in Decimal and rejects fractional or out-of-range input. The portable Automation integration suite passed all four tests, and the Windows ARM64 sources cross-checked with a native pointer-tag stub (`target/vba-gates-14/VbaAutomationExtendedIntegerReferences.log`, `VbaAutomationExtendedIntegerWindowsSources.log`). Native execution remains pending.
 
 - The localized R1C1 formula, defined name and Range.AddressLocal paths now share the regional row and column letters exposed by Application.International. French uses LC, German ZS, and Spanish FC. The formula scanner keeps quoted labels, sheet names, structured references and function identifiers intact. Two calculator and six VBA/XLSX regressions passed (`target/vba-gates-14/VbaLocalizedReferenceAlphabetCalc.log`, `VbaLocalizedReferenceAlphabetXlsxFinal.log`). Localized function names and native Excel comparison remain open. See [Application.International](https://learn.microsoft.com/en-us/office/vba/api/excel.application.international).

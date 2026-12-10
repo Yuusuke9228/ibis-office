@@ -95,7 +95,7 @@ impl InspectorMarks {
     pub(super) fn refresh_breakpoints(
         &self,
         code: &Entity<EditorState>,
-        breakpoints: &debugger::Breakpoints,
+        breakpoints: &debugger::DebugSettings,
         module: &str,
         cx: &App,
     ) {
@@ -114,7 +114,7 @@ impl InspectorMarks {
     pub(super) fn show(
         &self,
         code: &Entity<EditorState>,
-        breakpoints: &debugger::Breakpoints,
+        breakpoints: &debugger::DebugSettings,
         module: &str,
         cx: &mut App,
     ) {
@@ -248,7 +248,7 @@ impl SlideEditor {
         panel.store_draft(cx);
         let procedure = panel.procedure.read(cx).value().trim().to_owned();
         let references = panel.completions.reference_bindings();
-        let breakpoints = Arc::clone(&panel.breakpoints);
+        let breakpoints = panel.breakpoints.clone();
         let started = if change_event {
             let names = source.as_ref().and_then(|source| source.worksheet_vba_code_names().ok()).unwrap_or_default();
             let workbook_name = source.as_ref().and_then(|source| source.workbook_vba_code_name().ok().flatten());
@@ -1040,7 +1040,7 @@ mod tests {
             draft: None, read_only: false, design: None, form_objects: None,
         };
         let (mut run, updates) = debugger::start_run(
-            debugger::Breakpoints::default(),
+            debugger::DebugSettings::default(),
             debugger::Launch::Step,
             move |debugger, dialogs| {
                 let mut events = super::super::build_workbook_events(
@@ -1090,7 +1090,7 @@ End Sub
         let id = document.presentation().slides[0].id;
         let (_run, updates) = debugger::start_project(
             document, id, None, "Main".into(),
-            debugger::Breakpoints::default(), debugger::Launch::Continue,
+            debugger::DebugSettings::default(), debugger::Launch::Continue,
             super::project_loader(&modules, current, Vec::new(), Default::default()),
         ).unwrap();
         let message = updates.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1150,7 +1150,7 @@ End Sub
         let sheet = document.presentation().slides[0].id;
         let (_run, updates) = debugger::start_project(
             document, sheet, None, "Main".into(),
-            debugger::Breakpoints::default(), debugger::Launch::Continue,
+            debugger::DebugSettings::default(), debugger::Launch::Continue,
             super::project_loader(&modules, current, Vec::new(), Default::default()),
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1195,13 +1195,13 @@ End Sub
             debugger::Launch::RunToLine(Some("runner".into()), 3),
         ] {
             let started_at_entry = matches!(launch, debugger::Launch::Step);
-            let breakpoints = debugger::Breakpoints::default();
+            let breakpoints = debugger::DebugSettings::default();
             let (mut run, updates) = debugger::start_project(
                 Document::new(original.presentation().clone()),
                 sheet,
                 None,
                 "Main".into(),
-                Arc::clone(&breakpoints),
+                breakpoints.clone(),
                 launch,
                 project_loader(&modules, 0, Vec::new(), Default::default()),
             )
@@ -1265,7 +1265,7 @@ End Sub
             ]
             .into(),
         );
-        let breakpoints = debugger::Breakpoints::default();
+        let breakpoints = debugger::DebugSettings::default();
         breakpoints
             .lock()
             .unwrap()

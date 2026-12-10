@@ -61,7 +61,26 @@ pub(crate) enum DebugMessage {
     Finished(Result<String, String>),
 }
 
-pub(crate) type Breakpoints = Arc<Mutex<BTreeMap<String, BTreeSet<u32>>>>;
+type BreakpointLines = BTreeMap<String, BTreeSet<u32>>;
+type WatchKey = (Option<String>, String, String);
+
+#[derive(Clone, Default)]
+pub(crate) struct DebugSettings {
+    lines: Arc<Mutex<BreakpointLines>>,
+    watches: Arc<Mutex<WatchDefinitions>>,
+}
+
+#[derive(Clone, Default)]
+struct WatchDefinitions {
+    expressions: BTreeSet<WatchKey>,
+    breaks: BTreeMap<WatchKey, bool>,
+}
+
+impl DebugSettings {
+    pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BreakpointLines>> {
+        self.lines.lock()
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct WatchStop {
@@ -223,7 +242,7 @@ pub(crate) fn pause_output(
 }
 
 struct WorkerDebugger {
-    breakpoints: Breakpoints,
+    breakpoints: DebugSettings,
     messages: Sender<DebugMessage>,
     actions: Receiver<WorkerCommand>,
     stop: Arc<AtomicBool>,
@@ -233,9 +252,8 @@ struct WorkerDebugger {
     watch: Option<(u64, String)>,
     condition: Option<(u64, String, DebugCondition)>,
     condition_source: Option<String>,
-    // Expression watches belong to a procedure and survive repeated calls within a run.
-    expressions: BTreeSet<(Option<String>, String, String)>,
-    break_watches: BTreeMap<(Option<String>, String, String), BreakWatch>,
+    expressions: BTreeSet<WatchKey>,
+    break_watches: BTreeMap<WatchKey, BreakWatch>,
 }
 
 struct BreakWatch {
@@ -407,9 +425,16 @@ impl Debugger for WorkerDebugger {
                         Err(text("xlsx.vba-debug-watch-limit").to_string())
                     } else {
                         stop.evaluate_expression(&source).inspect(|_| {
-                            self.expressions.insert(key);
+                            self.expressions.insert(key.clone());
                         })
                     };
+                    if result.is_ok() && let Ok(mut definitions) = self.breakpoints.watches.lock() {
+                        if self.expressions.contains(&key) {
+                            definitions.expressions.insert(key);
+                        } else {
+                            definitions.expressions.remove(&key);
+                        }
+                    }
                     if self
                         .messages
                         .send(DebugMessage::Expression { source, result })
@@ -435,10 +460,17 @@ impl Debugger for WorkerDebugger {
                                 condition.matches_value(value)?;
                                 (None, "xlsx.vba-debug-break-watch-added")
                             };
-                            self.break_watches.insert(key, BreakWatch { condition, previous });
+                            self.break_watches.insert(key.clone(), BreakWatch { condition, previous });
                             Ok(text(message).to_string())
                         })
                     };
+                    if result.is_ok() && let Ok(mut definitions) = self.breakpoints.watches.lock() {
+                        if self.break_watches.contains_key(&key) {
+                            definitions.breaks.insert(key, changed);
+                        } else {
+                            definitions.breaks.remove(&key);
+                        }
+                    }
                     if self.messages.send(DebugMessage::Expression { source, result }).is_err() {
                         return DebugAction::Stop;
                     }
@@ -704,7 +736,7 @@ pub(super) fn start(
     selection: Option<WorkbookSelection>,
     source: String,
     procedure: String,
-    breakpoints: Breakpoints,
+    breakpoints: DebugSettings,
     launch: Launch,
 ) -> std::io::Result<(DebugRun, Receiver<DebugMessage>)> {
     start_project(
@@ -723,7 +755,7 @@ pub(crate) fn start_project(
     sheet: SlideId,
     selection: Option<WorkbookSelection>,
     procedure: String,
-    breakpoints: Breakpoints,
+    breakpoints: DebugSettings,
     launch: Launch,
     load: impl FnOnce() -> Result<WorkbookMacro, String> + Send + 'static,
 ) -> std::io::Result<(DebugRun, Receiver<DebugMessage>)> {
@@ -737,7 +769,7 @@ pub(crate) fn start_project(
 }
 
 pub(crate) fn start_run(
-    breakpoints: Breakpoints,
+    breakpoints: DebugSettings,
     launch: Launch,
     execute: impl FnOnce(
         &mut (dyn ibis_vba::Debugger + 'static),
@@ -755,6 +787,13 @@ pub(crate) fn start_run(
         // Nested form callbacks must reach the interpreter's call-depth check.
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
+            // Only sources and modes cross runs. Each worker owns its parsed conditions and
+            // starts with fresh per-frame baselines, including any automation values.
+            let definitions = breakpoints.watches.lock().map(|watches| watches.clone()).unwrap_or_default();
+            let break_watches = definitions.breaks.into_iter().filter_map(|(key, changed)| {
+                let condition = DebugCondition::compile(&key.2).ok()?;
+                Some((key, BreakWatch { condition, previous: changed.then(BTreeMap::new) }))
+            }).collect();
             let mut debugger = WorkerDebugger {
                 stop: worker_stop,
                 break_requested: worker_break,
@@ -764,8 +803,8 @@ pub(crate) fn start_run(
                 start_paused: matches!(&launch, Launch::Step),
                 watch: None,
                 condition: None,
-                expressions: BTreeSet::new(),
-                break_watches: BTreeMap::new(),
+                expressions: definitions.expressions,
+                break_watches,
                 condition_source: None,
                 run_to_line: match launch {
                     Launch::RunToLine(module, line) => Some((module, line)),
@@ -866,7 +905,7 @@ impl WorkerDialogs {
 #[cfg(test)]
 mod tests {
     use super::{
-        Breakpoints, DebugAction, DebugMessage, DebugRun, Launch, Navigation, Shortcut, shortcut,
+        DebugSettings, DebugAction, DebugMessage, DebugRun, Launch, Navigation, Shortcut, shortcut,
         start,
     };
     use ibis_doc_model::{Document, sheet_calc::sheet_of_slide};
@@ -940,7 +979,7 @@ mod tests {
             None,
             "Sub Main()\nDim count As Long\ncount = 12\nDebug.Print count\nEnd Sub".into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::RunToLine(None, 4),
         )
         .unwrap();
@@ -982,7 +1021,7 @@ mod tests {
             None,
             source.into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::Continue,
         )
         .unwrap();
@@ -1009,7 +1048,7 @@ mod tests {
         let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
         let code = "Sub Main()\nDim n As Long\nn = 2\nHelper\nn = 7\nDebug.Print n\nn = 9\nDebug.Print n\nEnd Sub\nSub Helper()\nDim n As Long\nDebug.Print n\nEnd Sub";
-        let breaks = Breakpoints::default();
+        let breaks = DebugSettings::default();
         breaks
             .lock()
             .unwrap()
@@ -1090,7 +1129,7 @@ n = 1
 Debug.Print 9
 End Sub"#;
         let (mut run, updates) = start(
-            document, sheet, None, code.into(), "Main".into(), Breakpoints::default(),
+            document, sheet, None, code.into(), "Main".into(), DebugSettings::default(),
             Launch::RunToLine(None, 7),
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1134,7 +1173,7 @@ label = "second"
 Debug.Print label
 End Sub"#;
         let (mut run, updates) = start(
-            document, sheet, None, code.into(), "Main".into(), Breakpoints::default(),
+            document, sheet, None, code.into(), "Main".into(), DebugSettings::default(),
             Launch::RunToLine(None, 7),
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1156,6 +1195,52 @@ End Sub"#;
             assert!(run.control(DebugAction::Continue));
         }
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "second\nsecond"));
+    }
+
+    #[test]
+    fn vba_debugger_restores_project_watches_between_runs() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let settings = DebugSettings::default();
+        let code = "Sub Main()\nDim n As Long\nn = 2\nDebug.Print n\nEnd Sub";
+        let launch = |settings, mode| {
+            start(document.clone(), sheet, None, code.into(), "Main".into(), settings, mode)
+                .unwrap()
+        };
+        let (mut run, updates) = launch(settings.clone(), Launch::RunToLine(None, 3));
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused { range, module, call_stack, .. } = next() else {
+            panic!("expected Run To Cursor to pause");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.toggle_expression_watch("n + 1".into()));
+        assert!(matches!(next(), DebugMessage::Expression { result: Ok(_), .. }));
+        assert!(run.toggle_break_watch("n".into(), true));
+        assert!(matches!(next(), DebugMessage::Expression { result: Ok(_), .. }));
+        assert!(run.control(DebugAction::Stop));
+        assert!(matches!(next(), DebugMessage::Finished(_)));
+
+        let (mut run, updates) = launch(settings.clone(), Launch::Continue);
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused { range, module, call_stack, watch, .. } = next() else {
+            panic!("expected a restored watch to pause");
+        };
+        assert_eq!(range.line, 4);
+        assert_eq!(watch.condition, Some(("n".into(), Ok(()))));
+        assert_eq!(watch.expressions, [("n".into(), Ok("2".into())), ("n + 1".into(), Ok("3".into()))]);
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.toggle_break_watch("n".into(), true));
+        assert!(matches!(next(), DebugMessage::Expression { result: Ok(_), .. }));
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "2"));
+
+        for project in [settings, DebugSettings::default()] {
+            let (_run, updates) = launch(project, Launch::Continue);
+            assert!(matches!(
+                updates.recv_timeout(Duration::from_secs(5)).unwrap(),
+                DebugMessage::Finished(Ok(output)) if output == "2"
+            ));
+        }
     }
 
     #[test]
@@ -1183,7 +1268,7 @@ End Sub"#;
             None,
             code.into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::RunToLine(None, 3),
         )
         .unwrap();
@@ -1237,7 +1322,7 @@ End Sub"#;
             None,
             source.into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::RunToLine(None, 4),
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1281,7 +1366,7 @@ Sub Main()
 End Sub"#;
         let (mut run, updates) = start(
             document, sheet, None, source.into(), "Main".into(),
-            Breakpoints::default(), Launch::RunToLine(None, 12),
+            DebugSettings::default(), Launch::RunToLine(None, 12),
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
         let DebugMessage::Paused { range, module, call_stack, .. } = next() else {
@@ -1315,7 +1400,7 @@ End Sub"#;
             None,
             code.into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::RunToLine(None, 4),
         )
         .unwrap();
@@ -1361,7 +1446,7 @@ End Sub"#;
             None,
             code.into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::RunToLine(None, 6),
         )
         .unwrap();
@@ -1420,7 +1505,7 @@ End Sub"#;
             None,
             source.into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::RunToLine(None, 3),
         )
         .unwrap();
@@ -1457,7 +1542,7 @@ End Sub"#;
     fn vba_draft_debugger_steps_and_reads_writes_in_an_isolated_workbook() {
         let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
-        let breakpoints = Breakpoints::default();
+        let breakpoints = DebugSettings::default();
         breakpoints
             .lock()
             .unwrap()
@@ -1502,7 +1587,7 @@ End Sub"#;
             None,
             "Sub Main()\nRange(\"A1\") = InputBox(\"Name\", \"Title\", \"Default\")\nDebug.Print Range(\"A1\").Value2\nDebug.Print Len(InputBox(\"Cancel this\"))\nEnd Sub".into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::Continue,
         )
         .unwrap();
@@ -1554,7 +1639,7 @@ Debug.Print Err.Number
 End Sub"#
                 .into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::Continue,
         )
         .unwrap();
@@ -1588,7 +1673,7 @@ End Sub"#
             None,
             "Sub Main()\nOn Error Resume Next\nMsgBox \"Waiting\"\nEnd Sub".into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::Continue,
         )
         .unwrap();
@@ -1627,7 +1712,7 @@ Debug.Print IsError(Application.InputBox(String(256, "a")))
 End Sub"#
                 .into(),
             "Main".into(),
-            Breakpoints::default(),
+            DebugSettings::default(),
             Launch::Continue,
         )
         .unwrap();
@@ -1674,7 +1759,7 @@ End Sub"#
                 None,
                 "Sub Main()\nOn Error Resume Next\nRange(\"A1\") = 42\nDebug.Print InputBox(\"Wait\")\nEnd Sub".into(),
                 "Main".into(),
-                Breakpoints::default(),
+                DebugSettings::default(),
                 Launch::Continue,
             )
             .unwrap();
@@ -1701,7 +1786,7 @@ End Sub"#
     fn vba_debugger_run_to_cursor_stops_once_without_changing_permanent_breakpoints() {
         let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
-        let breakpoints = Breakpoints::default();
+        let breakpoints = DebugSettings::default();
         breakpoints
             .lock()
             .unwrap()
@@ -1761,7 +1846,7 @@ End Sub"#
         for (launch, first_pause) in [(Launch::RunToLine(None, 3), 3), (Launch::Continue, 4)] {
             let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
             let sheet = document.presentation().slides[0].id;
-            let breakpoints = Breakpoints::default();
+            let breakpoints = DebugSettings::default();
             breakpoints
                 .lock()
                 .unwrap()

@@ -212,7 +212,7 @@ pub(crate) struct VbaInspector {
     modeless_forms: std::collections::BTreeMap<u64, live_form::ModalFormPrompt>,
     active_modeless_form: Option<u64>,
     debug_expression: Option<crate::vba_editor::debug_expression::ExpressionInput>,
-    breakpoints: crate::vba_editor::debugger::Breakpoints,
+    breakpoints: crate::vba_editor::debugger::DebugSettings,
     debug_marks: debugging::InspectorMarks,
     workbook_module: Option<usize>,
     loaded: Option<(usize, WorkbookMacro, references::ReferenceEnumNames)>,

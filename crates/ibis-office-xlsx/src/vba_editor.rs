@@ -37,7 +37,7 @@ use crate::vba_inspector::{
     completion::{EditorCompletions, procedure_outline, sub_at_offset},
     format_execution_trace, formatting,
 };
-use debugger::{Breakpoints, DebugMessage, DebugRun};
+use debugger::{DebugSettings, DebugMessage, DebugRun};
 
 const DRAFT_PLACEMENT: &str = "vba.draft.placement";
 const DRAFT_WRAP: &str = "vba.draft.wrap-lines";
@@ -194,7 +194,7 @@ pub(crate) struct VbaEditor {
     debug_input: Option<debug_input::Prompt>,
     debug_message: Option<debug_input::MessagePrompt>,
     debug_expression: Option<debug_expression::ExpressionInput>,
-    breakpoints: Breakpoints,
+    breakpoints: DebugSettings,
     breakpoint_marks: TextDecorationCollection,
     execution_mark: TextDecorationCollection,
     recording: Option<recorder::Recording>,
@@ -253,7 +253,7 @@ impl VbaEditor {
             debug_input: None,
             debug_message: None,
             debug_expression: None,
-            breakpoints: Breakpoints::default(),
+            breakpoints: DebugSettings::default(),
             breakpoint_marks,
             execution_mark,
             recording: None,
@@ -850,7 +850,7 @@ impl SlideEditor {
             selection,
             source.to_string(),
             procedure.trim().to_string(),
-            Arc::clone(&panel.breakpoints),
+            panel.breakpoints.clone(),
             launch,
         );
         let (run, updates) = match started {
