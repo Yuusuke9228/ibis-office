@@ -207,6 +207,7 @@ impl SlideEditor {
         let default_size = work.workbook.as_ref().and_then(|w| w.default_style.as_ref()).map_or(11.0, |s| s.font_size as f32 / 100.0);
         let ts = cx.text_system().clone();
         let mut changed: Vec<SlideId> = Vec::new();
+        let mut updated_reports = Vec::new();
         for (slide, index) in targets {
             let Some(mut sheet) = ibis_formats::refreshed_pivot(&work, slide, index) else { continue };
             let before = work.slide(slide).and_then(|s| s.shapes.iter().find_map(|sh| if let ShapeKind::Sheet(s) = &sh.kind { Some(s.clone()) } else { None }));
@@ -214,10 +215,11 @@ impl SlideEditor {
                 return self.refuse_overlap(cx);
             }
             let fitted_widths = fitted_for(&sheet, &[index], default_size, &self.resources, &ts);
-        set_fitted_widths(&mut sheet, fitted_widths);
+            set_fitted_widths(&mut sheet, fitted_widths);
             if let Some(s) = work.slide_mut(slide)
                 && let Some(ShapeKind::Sheet(target)) = s.shapes.iter_mut().map(|sh| &mut sh.kind).find(|k| matches!(k, ShapeKind::Sheet(_)))
             {
+                updated_reports.push((slide, sheet.pivots[index].name.clone()));
                 *target = Arc::new(sheet);
             }
             if !changed.contains(&slide) {
@@ -240,10 +242,13 @@ impl SlideEditor {
                 }
             }
         }
-        self.status = match self.document.execute(commands) {
-            Ok(_) => None,
-            Err(err) => Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
-        };
+        match self.document.execute(commands) {
+            Ok(_) => {
+                self.status = None;
+                self.dispatch_vba_pivot_updates(updated_reports, cx);
+            }
+            Err(err) => self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
+        }
         cx.notify();
     }
 
@@ -1405,13 +1410,18 @@ impl SlideEditor {
         set_fitted_widths(&mut sheet, fitted_widths);
         }
         let mut commands = vec![Command::Sheet(SheetCommand::ReplaceSheet { sheet: slide, replacement: Box::new(sheet.clone()) })];
+        let mut updated_reports = Vec::new();
         if let Some(p) = sheet.pivots.get(index) {
             commands.extend(self.sync_pivot_charts_commands(slide, &sheet, p));
+            updated_reports.push((slide, p.name.clone()));
         }
-        self.status = match self.document.execute(commands) {
-            Ok(_) => None,
-            Err(err) => Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
-        };
+        match self.document.execute(commands) {
+            Ok(_) => {
+                self.status = None;
+                self.dispatch_vba_pivot_updates(updated_reports, cx);
+            }
+            Err(err) => self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
+        }
         let message = self.status.clone().unwrap_or_default();
         self.pivot_message(message, cx);
     }

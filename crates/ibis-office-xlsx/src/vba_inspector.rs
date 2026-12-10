@@ -1580,6 +1580,35 @@ impl SlideEditor {
         self.sync_shape_formulas(cx);
     }
 
+    pub(crate) fn dispatch_vba_pivot_updates(
+        &mut self,
+        targets: Vec<(ibis_doc_model::SlideId, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if targets.is_empty() || self.is_read_only() {
+            return;
+        }
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
+            return;
+        };
+        events.runtime.set_selection(self.vba_current_selection());
+        let result = events.runtime.dispatch(
+            &mut self.document,
+            self.current_slide,
+            WorkbookExecution::PivotUpdates(targets),
+            &mut events.sheets,
+            events.workbook.as_mut(),
+            &mut events.enabled,
+        );
+        self.apply_vba_selection(events.runtime.selection());
+        self.wb_mut().panels.vba_events = Some(events);
+        if let Err(error) = result {
+            self.status = Some(error.to_string().into());
+        }
+        self.sync_shape_formulas(cx);
+        self.sync_peers(cx);
+    }
+
     pub(crate) fn vba_current_selection(&self) -> Option<WorkbookSelection> {
         let (column, row) = self.current_cell()?;
         let areas = self.selected_ranges();
@@ -8326,6 +8355,8 @@ End Sub
 
     #[test]
     fn vba_pivot_update_events_share_the_refreshed_report_across_routes() {
+        use ibis_doc_model::{CellValue, sheet_calc::sheet_of_slide};
+
         let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
         crate::vba_host::run_workbook_macro(&mut document, worksheet, r#"
@@ -8372,6 +8403,7 @@ End Sub
         let mut sheets = [(worksheet, super::WorkbookMacro::load(r#"
 Private Sub Worksheet_PivotTableUpdate(ByVal Target As PivotTable)
     Debug.Print "sheet", Target.Name, Target.GetPivotData("Amount", "Category", "North").Value2
+    Range("C1").Value2 = Target.GetPivotData("Amount", "Category", "North").Value2
 End Sub
 "#).unwrap())].into();
         let mut workbook = super::WorkbookMacro::load(r#"
@@ -8396,6 +8428,24 @@ End Sub
         let pivot_events = lines.iter().filter(|line| line.contains('\t')).map(String::as_str).collect::<Vec<_>>();
         assert_eq!(pivot_events, ["sheet\tRevenue\t15", "book\tSheet1\tRevenue", "app\tSheet1\tRevenue"]);
         assert_eq!(lines.iter().filter(|line| *line == "True").count(), 2);
+
+        let before = document.undo_len();
+        crate::vba_host::run_workbook_macro(&mut document, worksheet,
+            "Sub Edit()\nRange(\"D1\").Value2 = 7\nEnd Sub", "Edit", &[]).unwrap();
+        let result = runtime.dispatch(
+            &mut document,
+            worksheet,
+            super::WorkbookExecution::PivotUpdates(vec![(worksheet, "Revenue".into())]),
+            &mut sheets,
+            Some(&mut workbook),
+            &mut true,
+        ).unwrap();
+        assert_eq!(result.immediate_output, ["sheet\tRevenue\t23", "book\tSheet1\tRevenue", "app\tSheet1\tRevenue"]);
+        assert_eq!(document.undo_len(), before + 1);
+        assert!(document.undo());
+        let restored = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(restored.cell(0, 2).unwrap().value, CellValue::Number(15.));
+        assert!(restored.cell(0, 3).is_none());
     }
 
     #[test]

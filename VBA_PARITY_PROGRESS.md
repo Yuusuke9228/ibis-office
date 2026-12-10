@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Editor PivotTable refresh and field-change commands now deliver the same linked VBA update events after committing a successful rebuild. The regression covers the editor dispatch path, shared report, and a callback edit restored with the initiating action by one Undo. All four targeted PivotTable tests passed (`target/vba-gates-14/VbaPivotEditorEvents2.log`). Native GUI and Excel event comparison remain open.
+
 - Successful VBA PivotTable rebuilds now route `Worksheet_PivotTableUpdate`, `Workbook_SheetPivotTableUpdate` and the Application connection point with the rebuilt report. The regression reads updated values in the worksheet callback and checks ordering and `EnableEvents` suppression. All four selected `vba_pivot` tests passed (`target/vba-gates-14/VbaPivotUpdateEvents.log`). Native event ordering and editor-initiated rebuilds remain open. See [Worksheet.PivotTableUpdate](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.pivottableupdate).
 
 - UserForm designer font family and point size can be saved for Label, CommandButton and ToggleButton in root and nested containers. The updated workbook copy retains other text fields, unknown trailing data and unrelated object streams. The serial `vba_userform` selection passed all seven tests (`target/vba-gates-14/VbaDesignerFontEdit2.log`). Native Excel designer and resave comparisons remain pending. See [MS-OFORMS TextProps](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/ebe980dd-676b-4940-b978-5c7c4644a520).

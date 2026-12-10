@@ -1365,16 +1365,7 @@ impl WorksheetHost<'_> {
             &refreshed,
             &refreshed.pivots[index],
         );
-        let sheet_route = self.pivot_update_routes.get(&slide).copied();
-        let workbook_event = self.workbook_pivot_update;
-        let application_event = self.application_events.then_some("SheetPivotTableUpdate");
-        let event_target = if *self.events_enabled
-            && (sheet_route.is_some() || workbook_event || application_event.is_some())
-        {
-            Some(self.ranges.pivots.table(slide, &refreshed.pivots[index].name)?)
-        } else {
-            None
-        };
+        let event_target = self.pivot_update_target(slide, &refreshed.pivots[index].name)?;
         let mut commands = vec![Command::Sheet(SheetCommand::ReplaceSheet {
             sheet: slide,
             replacement: Box::new(refreshed),
@@ -1390,17 +1381,30 @@ impl WorksheetHost<'_> {
         for sheet in calculated {
             self.queue_calculation(sheet)?;
         }
-        if let Some(target) = event_target {
+        self.queue_pivot_update(slide, event_target);
+        Ok(())
+    }
+
+    pub(super) fn pivot_update_target(&mut self, slide: SlideId, name: &str) -> Result<Option<Value>, HostError> {
+        if !*self.events_enabled || !(self.pivot_update_routes.contains_key(&slide)
+            || self.workbook_pivot_update || self.application_events)
+        {
+            return Ok(None);
+        }
+        self.ranges.pivots.table(slide, name).map(Some)
+    }
+
+    pub(super) fn queue_pivot_update(&mut self, slide: SlideId, target: Option<Value>) {
+        if let Some(target) = target {
             self.queue_sheet_event_arguments(
                 slide,
-                sheet_route,
-                workbook_event,
+                self.pivot_update_routes.get(&slide).copied(),
+                self.workbook_pivot_update,
                 ("Worksheet_PivotTableUpdate", "Workbook_SheetPivotTableUpdate"),
                 vec![target],
-                application_event,
+                self.application_events.then_some("SheetPivotTableUpdate"),
             );
         }
-        Ok(())
     }
     pub(super) fn pivot_range_detail(
         &mut self,

@@ -1501,6 +1501,7 @@ fn boolean_control_value(value: Value) -> Result<Option<bool>, HostError> {
 
 pub(crate) enum WorkbookExecution<'a> {
     ConfirmedSheetDelete,
+    PivotUpdates(Vec<(SlideId, String)>),
     UnloadProject { manual_runner: Option<&'a mut WorkbookMacro> },
     StandardEntry {
         module: String,
@@ -1801,7 +1802,8 @@ impl WorkbookEventRuntime {
     ) -> Result<Evaluation, WorkbookMacroError> {
         let record_output = matches!(&execution, WorkbookExecution::Event { .. }
             | WorkbookExecution::CancellableEvent { .. } | WorkbookExecution::WorkbookCallback { .. }
-            | WorkbookExecution::ConfirmedSheetDelete | WorkbookExecution::UnloadProject { .. });
+            | WorkbookExecution::ConfirmedSheetDelete | WorkbookExecution::PivotUpdates(_)
+            | WorkbookExecution::UnloadProject { .. });
         let application_events = self.may_handle_application_events()
             || sheets.values().any(WorkbookMacro::may_handle_application_events)
             || workbook.as_ref().is_some_and(|runner| runner.may_handle_application_events())
@@ -1818,6 +1820,7 @@ impl WorkbookEventRuntime {
             | WorkbookExecution::CancellableEvent { procedures, .. } => *procedures,
             WorkbookExecution::WorkbookCallback { procedure, .. } => ("", *procedure),
             WorkbookExecution::ConfirmedSheetDelete
+            | WorkbookExecution::PivotUpdates(_)
             | WorkbookExecution::UnloadProject { .. }
             | WorkbookExecution::StandardEntry { .. }
             | WorkbookExecution::Procedure { .. }
@@ -1982,6 +1985,15 @@ impl WorkbookEventRuntime {
                     ))
                 })?;
         }
+        if let WorkbookExecution::PivotUpdates(targets) = &execution {
+            for (sheet, name) in targets {
+                let target = host.pivot_update_target(*sheet, name)
+                    .map_err(|error| WorkbookMacroError::Runtime(RuntimeError::new(
+                        i32::from(error.number), None, error.message,
+                    )))?;
+                host.queue_pivot_update(*sheet, target);
+            }
+        }
         if let WorkbookExecution::WorkbookCallback { procedure, arguments, .. } = &execution
             && *host.events_enabled
         {
@@ -2004,7 +2016,8 @@ impl WorkbookEventRuntime {
                 });
             }
         }
-        let amend_event = matches!(execution, WorkbookExecution::Event { amend: true, .. });
+        let amend_event = matches!(execution, WorkbookExecution::Event { amend: true, .. }
+            | WorkbookExecution::PivotUpdates(_));
         let (evaluation, amend) = match execution {
             WorkbookExecution::StandardEntry { module, procedure, mut arguments, .. } => {
                 let project = standards.as_deref_mut().ok_or_else(|| {
@@ -2100,7 +2113,8 @@ impl WorkbookEventRuntime {
                     false,
                 )
             }
-            WorkbookExecution::Event { .. } | WorkbookExecution::ConfirmedSheetDelete => {
+            WorkbookExecution::Event { .. } | WorkbookExecution::ConfirmedSheetDelete
+            | WorkbookExecution::PivotUpdates(_) => {
                 let mut empty = BTreeMap::new();
                 let project = standards
                     .as_deref_mut()
