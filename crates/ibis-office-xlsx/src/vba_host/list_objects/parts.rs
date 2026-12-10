@@ -385,7 +385,7 @@ impl WorksheetHost<'_> {
             }
             if let Some(filter) = table.filter.as_mut() {
                 for (field, _) in &mut filter.columns {
-                    if *field >= index {
+                    if *field >= column {
                         *field += 1;
                     }
                 }
@@ -401,9 +401,9 @@ impl WorksheetHost<'_> {
                 table.totals.remove(ordinal);
             }
             if let Some(filter) = table.filter.as_mut() {
-                filter.columns.retain(|(field, _)| *field != index);
+                filter.columns.retain(|(field, _)| *field != column);
                 for (field, _) in &mut filter.columns {
-                    if *field > index {
+                    if *field > column {
                         *field -= 1;
                     }
                 }

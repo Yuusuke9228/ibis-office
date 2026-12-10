@@ -8986,7 +8986,7 @@ impl Host for WorksheetHost<'_> {
             (Some("excel.tab"), "parent") => Some("worksheet"),
             (Some("excel.tab"), "application") => Some("application"),
             (Some("worksheet"), "next" | "previous") => Some("worksheet"),
-            (Some("worksheet"), "autofilter") => Some("autofilter"),
+            (Some("worksheet" | "listobject"), "autofilter") => Some("autofilter"),
             (Some("autofilter"), "range") => Some("range"),
             (Some("autofilter"), "filters") => Some(if indexed { "filter" } else { "filters" }),
             (Some("filters"), "item") => Some("filter"),
@@ -9361,8 +9361,8 @@ impl Host for WorksheetHost<'_> {
         if let Some(index) = document_properties::property_index(object) {
             return self.document_property_member(index, name, arguments);
         }
-        if let Some((sheet, kind)) = self.filter_object(object) {
-            return self.filter_member(sheet, kind, name, arguments);
+        if let Some((owner, kind)) = self.filter_object(object) {
+            return self.filter_member(owner, kind, name, arguments);
         }
         if let Some(key) = self.ranges.notes.key(object) {
             return self.comment_member(object, key, name, arguments);
@@ -10584,8 +10584,8 @@ impl Host for WorksheetHost<'_> {
         if let Some(chart) = self.axis_collection(object) {
             return self.enumerate_chart_axes(chart);
         }
-        if let Some((sheet, auto_filter::FilterObject::Filters)) = self.filter_object(object) {
-            return self.enumerate_filters(sheet);
+        if let Some((owner, auto_filter::FilterObject::Filters)) = self.filter_object(object) {
+            return self.enumerate_filters(owner);
         }
         if let Some(strip) = tab_strip::collection(object) {
             return self.enumerate_tabs(strip);

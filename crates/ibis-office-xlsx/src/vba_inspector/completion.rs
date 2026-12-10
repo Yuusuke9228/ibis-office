@@ -741,11 +741,12 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Application", Application),
-                    member("Parent", Worksheet),
+                    property("Parent", "Object"),
                     member("Range", Range),
                     method("Filters", Filters, "([Index]) As Object"),
                     property("FilterMode", "Boolean"),
                     property("ShowAllData", "()"),
+                    property("ApplyFilter", "()"),
                 ]
             }
         }
@@ -1812,6 +1813,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("HeaderRowRange", Range),
                     member("DataBodyRange", Range),
                     member("TotalsRowRange", Range),
+                    member("AutoFilter", AutoFilter),
                     method("ListColumns", ListColumns, "([Index]) As Object"),
                     method("ListRows", ListRows, "([Index]) As Object"),
                     property("Unlist", "Sub"),
@@ -4935,7 +4937,7 @@ mod tests {
         let source = "Sub Main()\r\nDim data As Excel.Range\r\nDebug.Print data. _\r\n    Val";
         assert_eq!(labels(source), ["Validation", "Value", "Value2"]);
         let source = "Sub Main()\nDim sheet As Excel.Worksheet\nDebug.Print sheet _\u{2028} .Range(\"A1\"). _\n Num";
-        assert_eq!(labels(source), ["NumberFormat"]);
+        assert_eq!(labels(source), ["NumberFormat", "NumberFormatLocal"]);
         let source = "Sub Main()\nDim data As Excel.Range\nDebug.Print data. _\n";
         let items = labels(source);
         assert!(items.contains(&"Address".into()));

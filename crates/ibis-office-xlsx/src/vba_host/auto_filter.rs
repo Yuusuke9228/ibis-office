@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{AutoFilter, CellRange, ColumnFilter, SheetCommand, SlideId};
+use std::borrow::Cow;
+
+use ibis_doc_model::{AutoFilter, CellRange, ColumnFilter, SheetCommand, SheetTable, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
 use super::{
@@ -8,8 +10,10 @@ use super::{
     WORKSHEET_HANDLE_MASK, WorksheetHost, XL_CREATOR_CODE, address_flag, range_count,
     range_geometry_argument,
 };
+use super::list_objects::TABLE_BASE;
 
 const FILTER_OBJECT_BASE: u64 = 1 << 47;
+const FILTER_TABLE_BASE: u64 = FILTER_OBJECT_BASE + (1 << 46);
 const FILTER_SHEET_SLOTS: u64 = MAX_COLUMN as u64 + 3;
 pub(super) const ADVANCED_PARAMETERS: &[&str] =
     &["action", "criteriarange", "copytorange", "unique"];
@@ -19,6 +23,19 @@ pub(super) enum FilterObject {
     AutoFilter,
     Filters,
     Field(u32),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FilterOwner {
+    Worksheet(SlideId),
+    Table(ObjectHandle),
+}
+
+fn table_filter_area(table: &SheetTable) -> CellRange {
+    CellRange {
+        last_row: table.range.last_row.saturating_sub(table.totals_rows),
+        ..table.range
+    }
 }
 
 pub(super) const PARAMETERS: &[&str] = &[
@@ -354,31 +371,47 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Empty))
     }
 
-    fn filter_handle(&mut self, sheet: SlideId, kind: FilterObject) -> Value {
-        let sheet_index = self.worksheet_object(sheet).0 ^ WORKSHEET_HANDLE_MASK;
+    fn filter_handle(&mut self, owner: FilterOwner, kind: FilterObject) -> Value {
+        let (base, index) = match owner {
+            FilterOwner::Worksheet(sheet) => {
+                (FILTER_OBJECT_BASE, self.worksheet_object(sheet).0 ^ WORKSHEET_HANDLE_MASK)
+            }
+            FilterOwner::Table(table) => (FILTER_TABLE_BASE, table.0 - TABLE_BASE),
+        };
         let slot = match kind {
             FilterObject::AutoFilter => 0,
             FilterObject::Filters => 1,
             FilterObject::Field(column) => u64::from(column) + 2,
         };
         Value::Object(ObjectHandle(
-            FILTER_OBJECT_BASE + sheet_index * FILTER_SHEET_SLOTS + slot,
+            base + index * FILTER_SHEET_SLOTS + slot,
         ))
     }
 
-    pub(super) fn filter_object(&self, object: ObjectHandle) -> Option<(SlideId, FilterObject)> {
-        let encoded = object.0.checked_sub(FILTER_OBJECT_BASE)?;
-        if encoded >= FILTER_OBJECT_BASE {
+    pub(super) fn filter_object(&self, object: ObjectHandle) -> Option<(FilterOwner, FilterObject)> {
+        if object.0 >= FILTER_OBJECT_BASE * 2 {
             return None;
         }
-        let sheet_index = encoded / FILTER_SHEET_SLOTS;
-        let sheet = self.bound_worksheet(ObjectHandle(WORKSHEET_HANDLE_MASK | sheet_index))?;
+        let (owner, encoded) = if let Some(encoded) = object.0.checked_sub(FILTER_TABLE_BASE) {
+            let table = ObjectHandle(TABLE_BASE + encoded / FILTER_SHEET_SLOTS);
+            self.ranges.tables.key(table)?;
+            (FilterOwner::Table(table), encoded)
+        } else {
+            let encoded = object.0.checked_sub(FILTER_OBJECT_BASE)?;
+            let sheet_index = encoded / FILTER_SHEET_SLOTS;
+            let sheet = self.bound_worksheet(ObjectHandle(WORKSHEET_HANDLE_MASK | sheet_index))?;
+            (FilterOwner::Worksheet(sheet), encoded)
+        };
         let kind = match encoded % FILTER_SHEET_SLOTS {
             0 => FilterObject::AutoFilter,
             1 => FilterObject::Filters,
             field => FilterObject::Field(field as u32 - 2),
         };
-        Some((sheet, kind))
+        Some((owner, kind))
+    }
+
+    pub(super) fn table_auto_filter(&mut self, table: ObjectHandle) -> Value {
+        self.filter_handle(FilterOwner::Table(table), FilterObject::AutoFilter)
     }
 
     pub(super) fn worksheet_auto_filter(
@@ -386,48 +419,61 @@ impl WorksheetHost<'_> {
         sheet: SlideId,
     ) -> Result<Option<Value>, HostError> {
         Ok(Some(if self.sheet(sheet)?.auto_filter.is_some() {
-            self.filter_handle(sheet, FilterObject::AutoFilter)
+            self.filter_handle(FilterOwner::Worksheet(sheet), FilterObject::AutoFilter)
         } else {
             Value::Nothing
         }))
     }
 
-    fn existing_filter(&self, sheet: SlideId) -> Result<&AutoFilter, HostError> {
-        self.sheet(sheet)?
-            .auto_filter
-            .as_ref()
-            .ok_or_else(|| HostError::new(91, "The AutoFilter is no longer available"))
+    fn existing_filter(&self, owner: FilterOwner) -> Result<(SlideId, Option<usize>, Cow<'_, AutoFilter>), HostError> {
+        let missing = || HostError::new(91, "The AutoFilter is no longer available");
+        match owner {
+            FilterOwner::Worksheet(sheet) => {
+                let filter = self.sheet(sheet)?.auto_filter.as_ref().ok_or_else(missing)?;
+                Ok((sheet, None, Cow::Borrowed(filter)))
+            }
+            FilterOwner::Table(object) => {
+                let (sheet, index, table) = self.table_from_handle(object).map_err(|_| missing())?;
+                let filter = table.filter.as_ref().map(Cow::Borrowed).unwrap_or_else(|| {
+                    Cow::Owned(AutoFilter { range: table_filter_area(table), columns: Vec::new() })
+                });
+                Ok((sheet, Some(index), filter))
+            }
+        }
     }
 
     pub(super) fn enumerate_filters(
         &mut self,
-        sheet: SlideId,
+        owner: FilterOwner,
     ) -> Result<Option<Vec<Value>>, HostError> {
-        let range = self.existing_filter(sheet)?.range;
+        let range = self.existing_filter(owner)?.2.range;
         Ok(Some(
             (0..=range.last_column - range.first_column)
-                .map(|column| self.filter_handle(sheet, FilterObject::Field(column)))
+                .map(|column| self.filter_handle(owner, FilterObject::Field(column)))
                 .collect(),
         ))
     }
 
     pub(super) fn filter_member(
         &mut self,
-        sheet: SlideId,
+        owner: FilterOwner,
         kind: FilterObject,
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let filter = self.existing_filter(sheet)?;
+        let (sheet, table, filter) = self.existing_filter(owner)?;
         let value = match (kind, name, arguments) {
             (_, "application", []) => Value::Object(APPLICATION_OBJECT),
             (_, "creator", []) => Value::Long(XL_CREATOR_CODE),
-            (FilterObject::AutoFilter, "parent", []) => Value::Object(self.worksheet_object(sheet)),
+            (FilterObject::AutoFilter, "parent", []) => Value::Object(match owner {
+                FilterOwner::Worksheet(sheet) => self.worksheet_object(sheet),
+                FilterOwner::Table(table) => table,
+            }),
             (FilterObject::Filters, "parent", []) => {
-                self.filter_handle(sheet, FilterObject::AutoFilter)
+                self.filter_handle(owner, FilterObject::AutoFilter)
             }
             (FilterObject::Field(_), "parent", []) => {
-                self.filter_handle(sheet, FilterObject::Filters)
+                self.filter_handle(owner, FilterObject::Filters)
             }
             (FilterObject::AutoFilter, "range", []) => {
                 return self.register_range(
@@ -440,7 +486,14 @@ impl WorksheetHost<'_> {
                 Value::Boolean(!filter.columns.is_empty())
             }
             (FilterObject::AutoFilter, "filters", []) => {
-                self.filter_handle(sheet, FilterObject::Filters)
+                self.filter_handle(owner, FilterObject::Filters)
+            }
+            (FilterObject::AutoFilter, "applyfilter", []) => {
+                if !filter.columns.is_empty() {
+                    self.allow_filter(sheet, true)?;
+                    self.write_auto_filter(sheet, table, Some(filter.into_owned()))?;
+                }
+                Value::Empty
             }
             (FilterObject::AutoFilter, "showalldata", []) => {
                 if filter.columns.is_empty() {
@@ -450,9 +503,9 @@ impl WorksheetHost<'_> {
                     ));
                 }
                 self.allow_filter(sheet, true)?;
-                let mut filter = filter.clone();
+                let mut filter = filter.into_owned();
                 filter.columns.clear();
-                self.write_auto_filter(sheet, None, Some(filter))?;
+                self.write_auto_filter(sheet, table, Some(filter))?;
                 Value::Empty
             }
             (FilterObject::AutoFilter, "filters", [index])
@@ -476,7 +529,7 @@ impl WorksheetHost<'_> {
                         .map(|i| i as u32 - 1)
                 }
                 .ok_or_else(|| HostError::new(1004, "Invalid filter column"))?;
-                self.filter_handle(sheet, FilterObject::Field(column))
+                self.filter_handle(owner, FilterObject::Field(column))
             }
             (FilterObject::Filters, "count", []) => {
                 Value::Long((filter.range.last_column - filter.range.first_column + 1) as i32)
@@ -491,7 +544,7 @@ impl WorksheetHost<'_> {
                 let active = filter
                     .columns
                     .iter()
-                    .find(|(index, _)| *index == column)
+                    .find(|(index, _)| *index == filter.range.first_column + column)
                     .map(|(_, rule)| rule);
                 if name == "on" {
                     Value::Boolean(active.is_some())
@@ -653,10 +706,7 @@ impl WorksheetHost<'_> {
             .enumerate()
             .find(|(_, table)| table.range.intersection(area).is_some());
         let (table, existing) = if let Some((index, table)) = table {
-            let filter_area = CellRange {
-                last_row: table.range.last_row.saturating_sub(table.totals_rows),
-                ..table.range
-            };
+            let filter_area = table_filter_area(table);
             if table.header_rows != 1
                 || filter_area.last_row < filter_area.first_row
                 || (!is_cell && area != table.range && area != filter_area)
@@ -715,7 +765,8 @@ impl WorksheetHost<'_> {
             .filter(|field| (1..=width).contains(field))
             .ok_or_else(|| HostError::new(1004, "Invalid AutoFilter field"))?
             as u32
-            - 1;
+            - 1
+            + area.first_column;
         let mut filter = active_area.cloned().unwrap_or_else(|| AutoFilter {
             range: area,
             columns: Vec::new(),
@@ -980,6 +1031,72 @@ End Sub
             &[],
         ).unwrap();
         assert_eq!(result.immediate_output, ["True", "False"]);
+    }
+
+    #[test]
+    fn vba_list_object_auto_filter_keeps_table_and_worksheet_filters_separate() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Setup()
+    Dim first As ListObject, second As ListObject
+    Dim filter As AutoFilter, other As AutoFilter, field As Filter
+    Range("C1:C4").Value2 = Application.Transpose(Array("Amount", 10, 20, 30))
+    Range("E7:E10").Value2 = Application.Transpose(Array("Price", 1, 2, 3))
+    Range("G14:G16").Value2 = Application.Transpose(Array("Units", 100, 200))
+    Set first = ActiveSheet.ListObjects.Add(xlSrcRange, Range("C1:C4"), , xlYes)
+    Set second = ActiveSheet.ListObjects.Add(xlSrcRange, Range("E7:E10"), , xlYes)
+    Set filter = first.AutoFilter
+    Set other = second.AutoFilter
+    Debug.Print filter.Parent Is first, filter Is other, filter.Range.Address, filter.Filters.Count
+    For Each field In filter.Filters
+        Debug.Print field.On
+    Next
+    first.Range.AutoFilter Field:=1, Criteria1:=">15"
+    second.Range.AutoFilter Field:=1, Criteria1:=">1"
+    Range("G14:G16").AutoFilter Field:=1, Criteria1:=">100"
+    Set field = filter.Filters.Item(Index:=1)
+    Debug.Print Rows(2).Hidden, Rows(8).Hidden, Rows(15).Hidden
+    Debug.Print filter Is first.AutoFilter, field.On, field.Criteria1
+    first.ListColumns.Add 1
+    Debug.Print filter.Filters(2).Criteria1, Rows(2).Hidden
+    first.ListColumns(1).Delete
+    Debug.Print filter.Filters(1).Criteria1, Rows(2).Hidden
+    Range("C2").Value2 = 25
+    filter.ApplyFilter
+    Debug.Print Rows(2).Hidden, filter.Filters(1).Criteria1, Rows(8).Hidden
+    filter.ShowAllData
+    Debug.Print filter.FilterMode, field.On, other.FilterMode, ActiveSheet.AutoFilter.FilterMode
+    Debug.Print Rows(2).Hidden, Rows(8).Hidden, Rows(15).Hidden
+    second.Unlist
+    On Error Resume Next
+    Debug.Print other.FilterMode
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Setup", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "True\tFalse\t$C$1:$C$4\t1",
+            "False",
+            "True\tTrue\tTrue",
+            "True\tTrue\t>15",
+            ">15\tTrue",
+            ">15\tTrue",
+            "False\t>15\tTrue",
+            "False\tFalse\tTrue\tTrue",
+            "False\tTrue\tTrue",
+            "91",
+        ]);
+        let bytes = opened.source.save(workbook.presentation(), SaveOptions::default()).unwrap();
+        let presentation = read(&bytes).unwrap();
+        let loaded = sheet_of_slide(&presentation.slides[0]).unwrap();
+        assert!(loaded.auto_filter.as_ref().is_some_and(|filter| !filter.columns.is_empty()));
+        assert_eq!(loaded.tables.len(), 1);
+        assert!(loaded.tables[0].filter.as_ref().is_none_or(|filter| filter.columns.is_empty()));
+        assert_eq!(workbook.undo_len(), 1);
+        assert!(workbook.undo());
     }
 
     #[test]

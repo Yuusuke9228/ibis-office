@@ -11,7 +11,7 @@ use super::{
 };
 
 const COLLECTION_BASE: u64 = 1 << 44;
-const TABLE_BASE: u64 = COLLECTION_BASE + MAX_RANGE_OBJECTS as u64;
+pub(super) const TABLE_BASE: u64 = COLLECTION_BASE + MAX_RANGE_OBJECTS as u64;
 
 #[path = "list_objects/create.rs"]
 mod create;
@@ -189,6 +189,7 @@ impl WorksheetHost<'_> {
             ("listrows", args) => self.list_part_collection(object, parts::Kind::Rows, args),
             ("showheaders", []) => Ok(Some(Value::Boolean(table.header_rows != 0))),
             ("showtotals", []) => Ok(Some(Value::Boolean(table.totals_rows != 0))),
+            ("autofilter", []) => Ok(Some(self.table_auto_filter(object))),
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
@@ -219,7 +220,8 @@ impl WorksheetHost<'_> {
             }
             (
                 "name" | "displayname" | "showheaders" | "showtotals" | "parent" | "application"
-                | "creator" | "range" | "headerrowrange" | "databodyrange" | "totalsrowrange",
+                | "creator" | "range" | "headerrowrange" | "databodyrange" | "totalsrowrange"
+                | "autofilter",
                 _,
             ) => Err(HostError::new(
                 450,
@@ -342,7 +344,7 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Empty))
     }
 
-    fn table_from_handle(
+    pub(super) fn table_from_handle(
         &self,
         object: ObjectHandle,
     ) -> Result<(SlideId, usize, &SheetTable), HostError> {
