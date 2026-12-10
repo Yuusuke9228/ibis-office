@@ -73,6 +73,8 @@ enum Kind {
     ChartTitle,
     Legend,
     SeriesCollection,
+    ChartGroups,
+    ChartGroup,
     Series,
     DataLabels,
     DataLabel,
@@ -892,6 +894,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("PlotArea", PlotArea),
                     member("Legend", Legend),
                     method("SeriesCollection", SeriesCollection, "([Index]) As Object"),
+                    method("ChartGroups", ChartGroups, "([Index]) As Object"),
                     method(
                         "Axes",
                         Axes,
@@ -928,6 +931,20 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        ChartGroups => const { &[
+            member("Application", Application),
+            member("Parent", Chart),
+            method("Item", ChartGroup, "(Index) As ChartGroup"),
+            property("Count", "Long"),
+            property("Creator", "Long"),
+        ] },
+        ChartGroup => const { &[
+            member("Application", Application),
+            member("Parent", Chart),
+            property("GapWidth", "Long"),
+            property("Overlap", "Long"),
+            property("Creator", "Long"),
+        ] },
         SeriesCollection => {
             const {
                 &[
@@ -2300,6 +2317,8 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "charttitle" => Kind::ChartTitle,
         "legend" => Kind::Legend,
         "seriescollection" => Kind::SeriesCollection,
+        "chartgroups" => Kind::ChartGroups,
+        "chartgroup" => Kind::ChartGroup,
         "series" => Kind::Series,
         "datalabels" => Kind::DataLabels,
         "datalabel" => Kind::DataLabel,
@@ -3521,6 +3540,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::Filters => Kind::Filter,
         Kind::SortFields => Kind::SortField,
         Kind::SeriesCollection => Kind::Series,
+        Kind::ChartGroups => Kind::ChartGroup,
         Kind::Points => Kind::Point,
         Kind::DataLabels => Kind::DataLabel,
         Kind::RegExpMatches => Kind::RegExpMatch,

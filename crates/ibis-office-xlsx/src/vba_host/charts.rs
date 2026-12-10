@@ -19,6 +19,8 @@ use super::{
 mod areas;
 #[path = "charts/axes.rs"]
 mod axes;
+#[path = "charts/groups.rs"]
+mod groups;
 #[path = "charts/points.rs"]
 pub(super) mod points;
 #[path = "charts/labels.rs"]
@@ -287,6 +289,9 @@ impl WorksheetHost<'_> {
         }
         if let Some((_, part)) = self.chart_area_identity(object) {
             return Some(part.object_type());
+        }
+        if let Some((_, index)) = self.chart_group_identity(object) {
+            return Some(if index == 0 { "ChartGroups" } else { "ChartGroup" });
         }
         Some(match self.chart_identity(object)?.1 {
             Kind::Embedded => "ChartObject",
@@ -740,7 +745,13 @@ impl WorksheetHost<'_> {
         if let Some(area) = self.chart_area_identity(object) {
             return self.chart_area_member(area, name, args);
         }
+        if let Some(group) = self.chart_group_identity(object) {
+            return self.chart_group_member(group, name, args);
+        }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
+        if matches!(kind, Kind::Chart) && name == "chartgroups" {
+            return self.chart_groups((object.0 - OBJECT_BASE) / 4, args);
+        }
         if matches!(kind, Kind::Chart) && name == "axes" {
             return self.chart_axes((object.0 - OBJECT_BASE) / 4, args);
         }
@@ -998,6 +1009,9 @@ impl WorksheetHost<'_> {
         }
         if let Some(area) = self.chart_area_identity(object) {
             return self.set_chart_area_member(area, name, args, value);
+        }
+        if let Some(group) = self.chart_group_identity(object) {
+            return self.set_chart_group_member(group, name, args, value);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if !args.is_empty() {
@@ -2651,6 +2665,72 @@ End Sub
         let charts: Vec<_> = super::chart_shapes(slide).collect();
         assert_eq!(charts.len(), 1);
         assert_eq!(super::chart_name(slide, 0, charts[0].id), "Still here");
+    }
+
+    #[test]
+    fn vba_chart_groups_change_bar_layout_and_round_trip() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub FormatGroup()
+    Dim plot As Excel.Chart, collection As Excel.ChartGroups, item As Excel.ChartGroup
+    Set plot = ActiveSheet.ChartObjects(1).Chart
+    Set collection = plot.ChartGroups
+    Set item = plot.ChartGroups(Index:=1)
+    Debug.Print collection.Count, collection.Item(Index:=1) Is item, collection(1) Is item, item.Parent Is plot
+    item.GapWidth = 72
+    item.Overlap = -33
+    For Each item In collection
+        Debug.Print VarType(item.GapWidth), item.GapWidth, item.Overlap
+    Next
+    Set item = collection(1)
+    On Error Resume Next
+    item.GapWidth = 501
+    Debug.Print Err.Number, item.GapWidth
+    Err.Clear
+    Set item = collection.Item(2)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "FormatGroup", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\tTrue\tTrue\tTrue", "3\t72\t-33", "1004\t72", "1004"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let shape = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        assert!(matches!(chart.groups[0].kind, ibis_doc_model::ChartType::Bar {
+            horizontal: false, gap_width: 72, overlap: -33,
+        }));
+        assert_eq!(chart.groups[0].series.len(), 1);
+        assert!(workbook.undo());
+        let shape = super::chart_shapes(&workbook.presentation().slides[0]).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        assert!(!matches!(chart.groups[0].kind, ibis_doc_model::ChartType::Bar { gap_width: 72, .. }));
+    }
+
+    #[test]
+    fn vba_chart_groups_persist_of_pie_gap_and_reject_overlap() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::PieOfPie)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, r#"
+Sub UpdateGap()
+    With ActiveSheet.ChartObjects(1).Chart.ChartGroups(1)
+        .GapWidth = 500
+        Debug.Print .GapWidth
+        On Error Resume Next
+        .Overlap = 10
+        Debug.Print Err.Number
+    End With
+End Sub
+"#, "UpdateGap", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["500", "1004"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let shape = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        assert_eq!(chart.groups[0].of_pie.as_ref().unwrap().gap_width, Some(500));
     }
 
     #[test]

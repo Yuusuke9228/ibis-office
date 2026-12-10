@@ -9232,6 +9232,9 @@ impl Host for WorksheetHost<'_> {
             (Some("chart"), "parent") => Some("chartobject"),
             (Some("chart"), "charttitle") => Some("charttitle"),
             (Some("chart"), "legend") => Some("legend"),
+            (Some("chart"), "chartgroups") => Some(if indexed { "chartgroup" } else { "chartgroups" }),
+            (Some("chartgroups"), "item") => Some("chartgroup"),
+            (Some("chartgroup" | "chartgroups"), "parent") => Some("chart"),
             (Some("series"), "datalabels") => Some(if indexed { "datalabel" } else { "datalabels" }),
             (Some("datalabels"), "parent") => Some("series"),
             (Some("datalabels"), "item") | (Some("point"), "datalabel") => Some("datalabel"),
@@ -9455,9 +9458,9 @@ impl Host for WorksheetHost<'_> {
             ("add", Some("AllowEditRanges")) => &["title", "range", "password"],
             ("changepassword", Some("AllowEditRange")) => &["password"],
             ("item", Some("Worksheets" | "Areas" | "Names"))
-            | ("item", Some("ChartObjects" | "SeriesCollection"))
+            | ("item", Some("ChartObjects" | "SeriesCollection" | "ChartGroups"))
             | ("chartobjects", Some("Worksheet"))
-            | ("seriescollection", Some("Chart"))
+            | ("seriescollection" | "chartgroups", Some("Chart"))
             | ("areas", Some("Range")) => &["index"],
             ("add", Some("Sheets" | "Worksheets")) => &["before", "after", "count", "type"],
             ("add", Some("ChartObjects")) => &["left", "top", "width", "height"],
@@ -10843,6 +10846,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(chart) = self.series_collection_chart(object) {
             return self.enumerate_chart_series(chart);
         }
+        if let Some(chart) = self.chart_group_collection(object) {
+            return self.enumerate_chart_groups(chart);
+        }
         if let Some(chart) = self.axis_collection(object) {
             return self.enumerate_chart_axes(chart);
         }
@@ -10976,6 +10982,7 @@ impl Host for WorksheetHost<'_> {
                 .is_some_and(|part| part.kind.is_collection())
             || self.chart_collection_sheet(object).is_some()
             || self.series_collection_chart(object).is_some()
+            || self.chart_group_collection(object).is_some()
             || self.axis_collection(object).is_some()
             || matches!(
                 self.filter_object(object),
