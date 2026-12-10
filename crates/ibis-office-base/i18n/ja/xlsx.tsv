@@ -3143,6 +3143,8 @@ xlsx.vba-form-insert-tab-strip	TabStrip を追加してコピーを保存
 xlsx.vba-form-tab-caption	タブのキャプション
 xlsx.vba-form-save-tab-control-tip	タブの ControlTipText をコピーに保存
 xlsx.vba-form-tab-accelerator	タブのアクセスキー
+xlsx.vba-form-control-accelerator	アクセスキー
+xlsx.vba-form-save-control-accelerator	アクセスキーを保存
 xlsx.vba-form-save-tab-accelerator	タブのアクセスキーをコピーに保存
 xlsx.vba-form-tab-visible	タブの表示状態をコピーに保存
 xlsx.vba-form-tab-enabled	タブの有効状態をコピーに保存

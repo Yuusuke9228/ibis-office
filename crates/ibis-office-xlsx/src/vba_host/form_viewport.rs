@@ -101,7 +101,7 @@ impl WorksheetHost<'_> {
         };
         let procedure = format!("{name}_Scroll");
         let id = NEXT_RETURN_SINGLE
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
                 |id| (id < RETURN_SINGLE_END - 1).then_some(id + 2),

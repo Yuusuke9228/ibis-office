@@ -269,6 +269,10 @@ pub(crate) struct CommandKeys {
 }
 
 impl ControlKind {
+    fn has_caption_accelerator(self) -> bool {
+        matches!(self, Self::Label | Self::Button(_))
+    }
+
     fn class_name(self) -> &'static str {
         match self {
                     ControlKind::Label => "Label",
@@ -412,6 +416,7 @@ impl FormTextAlign {
 #[derive(Clone, Default)]
 pub(crate) struct TextEditing {
     pub caption_wrap: Option<bool>,
+    pub accelerator: u16,
     pub text_align: FormTextAlign,
     pub multiline: bool,
     pub enter_key_behavior: bool,
@@ -3070,6 +3075,14 @@ impl WorksheetHost<'_> {
             "takefocusonclick" if let ControlKind::Button(keys) = control.kind => {
                 Some(Value::Boolean(!keys.keep_focus_on_click))
             }
+            "accelerator" if control.kind.has_caption_accelerator() => {
+                let units = if control.editing.accelerator == 0 {
+                    Vec::new()
+                } else {
+                    vec![control.editing.accelerator]
+                };
+                Some(Value::from_utf16(units))
+            }
             "name" => Some(Value::Text(control.name.clone())),
             "tag" => Some(Value::Text(control.tag.clone())),
             "controltiptext" => Some(Value::Text(control.tooltip.clone())),
@@ -3280,6 +3293,14 @@ impl WorksheetHost<'_> {
                 return Ok(());
             }
             let changed = match (name, value) {
+                ("accelerator", value) if control.kind.has_caption_accelerator() => {
+                    control.editing.accelerator = match value {
+                        Value::Text(text) => text.encode_utf16().next().unwrap_or(0),
+                        Value::Utf16(units) => units.first().copied().unwrap_or(0),
+                        _ => return Err(HostError::new(13, "Accelerator requires a string")),
+                    };
+                    Vec::new()
+                }
                 ("tabstop", value) if control.kind != ControlKind::Page => {
                     control.tab_stop = address_flag(Some(&value), false)?;
                     Vec::new()

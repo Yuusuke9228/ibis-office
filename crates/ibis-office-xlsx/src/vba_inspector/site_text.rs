@@ -18,6 +18,7 @@ pub(super) struct Editor {
     tag: Entity<TextareaState>,
     tooltip: Entity<TextareaState>,
     source: Entity<InputState>,
+    accelerator: Entity<InputState>,
 }
 
 impl Editor {
@@ -27,7 +28,16 @@ impl Editor {
             tag: cx.new(|cx| TextareaState::new(window, cx)),
             tooltip: cx.new(|cx| TextareaState::new(window, cx)),
             source: cx.new(|cx| InputState::new(window, cx)),
+            accelerator: cx.new(|cx| InputState::new(window, cx)),
         }
+    }
+
+    pub(super) fn load_accelerator(&self, key: Option<u16>, window: &mut Window, cx: &mut App) {
+        let value = key
+            .filter(|&unit| unit != 0)
+            .and_then(|unit| char::from_u32(u32::from(unit)))
+            .map_or_else(String::new, |character| character.to_string());
+        self.accelerator.update(cx, |field, cx| field.set_value(value, window, cx));
     }
 
     pub(super) fn set(
@@ -55,6 +65,7 @@ impl Editor {
         module: &str,
         target: ControlTarget,
         binding: Option<SiteBinding>,
+        accelerator: Option<u16>,
         cx: &mut Context<SlideEditor>,
     ) -> impl IntoElement {
         let module = module.to_owned();
@@ -107,6 +118,32 @@ impl Editor {
                     .h(px(32.))
                     .aria_label(text("xlsx.vba-form-control-tip-text")),
             )
+            .when_some(accelerator, |body, current| {
+                let module = module.clone();
+                let target = target.clone();
+                let field = self.accelerator.clone();
+                body.child(text("xlsx.vba-form-control-accelerator"))
+                    .child(text_field(&self.accelerator))
+                    .child(
+                        action_button("vba-form-save-control-accelerator")
+                            .label(text("xlsx.vba-form-save-control-accelerator"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let value = field.read(cx).value();
+                                let key = value.encode_utf16().next().unwrap_or(0);
+                                if key == current || (key == 0 && char::from_u32(u32::from(current)).is_none()) {
+                                    return;
+                                }
+                                this.save_vba_project_copy(
+                                    ProjectCopyEdit::EditFormControls(
+                                        module.clone(),
+                                        ControlEdit::Accelerator { target: target.clone(), key },
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+            })
             .when_some(binding, |body, binding| {
                 let target = target.clone();
                 let module = module.clone();

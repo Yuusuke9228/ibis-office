@@ -84,6 +84,7 @@ pub(super) fn render(
             let name = child.name.to_owned();
             let (visible, tab_stop) = (child.visible, child.tab_stop);
             let text_options = child.text_options;
+            let accelerator = child.accelerator;
             DropdownItem::new(child.name)
                 .checked(editor.selected == Some(index))
                 .on_select(Rc::new(move |this, window, cx| {
@@ -113,6 +114,7 @@ pub(super) fn render(
                         editor
                             .site_text
                             .set(&name, &tag, &tooltip, source.as_deref(), window, cx);
+                        editor.site_text.load_accelerator(accelerator, window, cx);
                         editor.text_options.load(text_options, window, cx);
                         cx.notify();
                     }
@@ -205,6 +207,7 @@ pub(super) fn render(
                 child: child.name.to_owned(),
             },
             child.source.map(|(binding, _)| binding),
+            child.accelerator,
             cx,
         ));
     }

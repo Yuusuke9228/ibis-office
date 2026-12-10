@@ -3146,6 +3146,8 @@ xlsx.vba-form-insert-tab-strip	Add TabStrip and save a copy
 xlsx.vba-form-tab-caption	Tab caption
 xlsx.vba-form-save-tab-control-tip	Save the tab’s ControlTipText in a copy
 xlsx.vba-form-tab-accelerator	Tab accelerator key
+xlsx.vba-form-control-accelerator	Accelerator key
+xlsx.vba-form-save-control-accelerator	Save accelerator key
 xlsx.vba-form-save-tab-accelerator	Save the tab accelerator to a copy
 xlsx.vba-form-tab-visible	Save tab visibility to a copy
 xlsx.vba-form-tab-enabled	Save tab enabled state to a copy

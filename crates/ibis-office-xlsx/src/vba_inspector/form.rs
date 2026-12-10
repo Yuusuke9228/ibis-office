@@ -293,6 +293,7 @@ pub(super) enum ControlEdit {
         bytes: Option<Vec<u8>>,
     },
     CaptionWrap { target: ControlTarget, enabled: bool },
+    Accelerator { target: ControlTarget, key: u16 },
     TextAlignment { target: ControlTarget, alignment: crate::vba_host::FormTextAlign },
     TextOptions {
         target: ControlTarget,
@@ -479,6 +480,7 @@ pub(super) struct ChildGeometry<'a> {
     pub text_options: Option<TextOptions>,
     pub command_keys: Option<CommandKeys>,
     pub caption_wrap: Option<bool>,
+    pub accelerator: Option<u16>,
     pub text_alignment: Option<crate::vba_host::FormTextAlign>,
 }
 
@@ -871,7 +873,9 @@ impl FormDesign {
                         keep_focus_on_click: mask & COMMAND_KEEP_FOCUS != 0,
                         ..site.command_keys
                     };
-                    read_caption_control(&mut record, ControlKind::Button(keys), &COMMAND_FIELDS)?
+                    read_caption_control(
+                        &mut record, ControlKind::Button(keys), &COMMAND_FIELDS, COMMAND_ACCELERATOR, &mut editing,
+                    )?
                 }
                 18 => {
                     let (rendered, tab_strip) = tab_strip::read(bytes)?;
@@ -880,7 +884,9 @@ impl FormDesign {
                 }
                 21 => {
                     editing.caption_wrap = Some(caption_wrap(bytes, true)?);
-                    read_caption_control(&mut record, ControlKind::Label, &LABEL_FIELDS)?
+                    read_caption_control(
+                        &mut record, ControlKind::Label, &LABEL_FIELDS, LABEL_ACCELERATOR, &mut editing,
+                    )?
                 }
                 _ if site.refedit && site.streamed && site.control_source.is_empty() => {
                     let (rendered, settings) =
@@ -1572,6 +1578,7 @@ impl FormDesign {
                     tab_order,
                     command_keys: design.control_command_keys(objects, index),
                     caption_wrap: design.control_caption_wrap(objects, index),
+                    accelerator: design.control_accelerator(objects, index),
                     text_alignment: design.control_text_alignment(objects, index),
                 })
             })
@@ -1688,6 +1695,30 @@ impl FormDesign {
         }
         let range = self.streamed_object(objects, index).ok()?;
         caption_wrap(&objects[range], kind == 21).ok()
+    }
+
+    pub(super) fn control_accelerator(&self, objects: &[u8], index: usize) -> Option<u16> {
+        let kind = self.sites.get(index)?.kind;
+        let range = self.streamed_object(objects, index).ok()?;
+        let mut record = Reader::new(&objects[range]).record(0x0200).ok()?;
+        Some(match kind {
+            17 => record.fields(&COMMAND_FIELDS).ok()?.1[COMMAND_ACCELERATOR] as u16,
+            21 => record.fields(&LABEL_FIELDS).ok()?.1[LABEL_ACCELERATOR] as u16,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn edit_accelerator(
+        &self,
+        objects: &[u8],
+        target: &ControlTarget,
+        key: u16,
+    ) -> Result<ControlObjectChange, String> {
+        self.edit_target_object(objects, target, |kind, bytes| match kind {
+            17 => write_caption_accelerator(bytes, &COMMAND_FIELDS, COMMAND_ACCELERATOR, key),
+            21 => write_caption_accelerator(bytes, &LABEL_FIELDS, LABEL_ACCELERATOR, key),
+            _ => Err("Accelerator requires a Label or CommandButton".into()),
+        })
     }
 
     pub(super) fn edit_caption_wrap(
@@ -3097,6 +3128,61 @@ fn write_caption_wrap(bytes: &[u8], label: bool, enabled: bool) -> Result<Vec<u8
 
 const COMMAND_FIELDS: [usize; 11] = [4, 4, 4, 4, 4, 0, 1, 2, 2, 0, 2];
 const LABEL_FIELDS: [usize; 13] = [4, 4, 4, 4, 4, 0, 1, 4, 2, 2, 2, 2, 2];
+const COMMAND_ACCELERATOR: usize = 8;
+const LABEL_ACCELERATOR: usize = 11;
+
+fn write_caption_accelerator(
+    bytes: &[u8],
+    fields: &[usize],
+    accelerator_field: usize,
+    key: u16,
+) -> Result<Vec<u8>, String> {
+    let mut record = Reader::new(bytes).record(0x0200)?;
+    let old_mask = record.word(4)?;
+    if old_mask >> fields.len() != 0 {
+        return Err(invalid());
+    }
+    let accelerator_bit = 1 << accelerator_field;
+    let mask = if key == 0 { old_mask & !accelerator_bit } else { old_mask | accelerator_bit };
+    let mut edited = bytes[..8].to_vec();
+    edited[4..8].copy_from_slice(&mask.to_le_bytes());
+    for (index, &width) in fields.iter().enumerate() {
+        if width == 0 {
+            continue;
+        }
+        let data = if old_mask & (1 << index) != 0 {
+            record.align(width)?;
+            record.take(width)?
+        } else {
+            &[]
+        };
+        if mask == old_mask && index == accelerator_field {
+            let mut copy = bytes.to_vec();
+            if key != 0 {
+                let end = 4 + record.cursor;
+                copy[end - 2..end].copy_from_slice(&key.to_le_bytes());
+            }
+            return Ok(copy);
+        }
+        if mask & (1 << index) == 0 {
+            continue;
+        }
+        edited.resize(edited.len().next_multiple_of(width), 0);
+        if index == accelerator_field {
+            edited.extend_from_slice(&key.to_le_bytes());
+        } else {
+            edited.extend_from_slice(data);
+        }
+    }
+    record.align(4)?;
+    edited.resize(edited.len().next_multiple_of(4), 0);
+    let tail = &bytes[4 + record.cursor..];
+    let size = u16::try_from(edited.len() - 4 + record.bytes.len() - record.cursor)
+        .map_err(|_| invalid())?;
+    edited[2..4].copy_from_slice(&size.to_le_bytes());
+    edited.extend_from_slice(tail);
+    Ok(edited)
+}
 const SPIN_FIELDS: [usize; 15] = [4, 4, 4, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 2, 1];
 const SCROLL_FIELDS: [usize; 17] = [4, 4, 4, 0, 1, 4, 4, 4, 0, 4, 4, 4, 4, 4, 2, 4, 2];
 const MORPH_FIELDS: [usize; 33] = [
@@ -3476,8 +3562,11 @@ fn read_caption_control<const N: usize>(
     record: &mut Reader<'_>,
     kind: ControlKind,
     fields: &[usize; N],
+    accelerator_field: usize,
+    editing: &mut TextEditing,
 ) -> Result<ControlRendering, String> {
     let (mask, data) = record.fields(fields)?;
+    editing.accelerator = data[accelerator_field] as u16;
     let caption = if mask & (1 << 3) != 0 {
         record.string(data[3])?
     } else {
@@ -7273,6 +7362,79 @@ End Sub
         assert_eq!(center.len(), right.len());
         assert_eq!(center.iter().zip(&right).filter(|(old, new)| old != new).count(), 1);
         assert_eq!(super::read_control_text_alignment(&right, 21), Ok(FormTextAlign::Right));
+    }
+
+    #[test]
+    fn vba_caption_accelerator_preserves_neighboring_controls_and_round_trips() {
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let design = FormDesign::read(blank).unwrap();
+        let (bytes, objects) = design.append_control(&[], NewControl::Label).unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        let (bytes, objects) = design.append_control(&objects, NewControl::CommandButton).unwrap();
+        let design = FormDesign::read(bytes).unwrap();
+        for index in [0, 1] {
+            let target = super::ControlTarget::Root(design.sites[index].name.clone());
+            let untouched = design.streamed_object(&objects, 1 - index).unwrap();
+            let change = design.edit_accelerator(&objects, &target, 0x00c9).unwrap();
+            let edited = FormDesign::read(change.design).unwrap();
+            let sibling = edited.streamed_object(&change.objects, 1 - index).unwrap();
+            assert_eq!(change.objects[sibling], objects[untouched]);
+            let instance = edited.instantiate("Probe", &change.objects).unwrap();
+            assert_eq!(instance.controls[index].editing.accelerator, 0x00c9);
+            let replaced = edited.edit_accelerator(&change.objects, &target, 0x00e9).unwrap();
+            assert_eq!(replaced.objects.len(), change.objects.len());
+            assert_eq!(
+                replaced.objects.iter().zip(&change.objects).filter(|(a, b)| a != b).count(),
+                1
+            );
+            let replaced_design = FormDesign::read(replaced.design).unwrap();
+            assert_eq!(replaced_design.control_accelerator(&replaced.objects, index), Some(0x00e9));
+            let removed = replaced_design.edit_accelerator(&replaced.objects, &target, 0).unwrap();
+            assert_eq!(removed.design, design.bytes);
+            assert_eq!(removed.objects, objects);
+        }
+    }
+
+    #[test]
+    fn vba_caption_accelerator_project_writer_updates_only_the_target_page() {
+        use super::super::{inspect_project, writer};
+        use super::{ControlEdit, ControlTarget};
+
+        let source = "Sub Main()\nDebug.Print 42\nEnd Sub";
+        let project = writer::create_workbook_project(source, "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form)
+            .unwrap();
+        let edit = |bytes, action| writer::edit_form_controls(bytes, "UserForm1", &action).unwrap();
+        let project = edit(project, ControlEdit::Append(NewControl::MultiPage));
+        let form = |bytes| {
+            inspect_project(bytes).unwrap().into_iter().find(|module| module.name == "UserForm1").unwrap()
+        };
+        let layout = form(project.clone()).design.unwrap().unwrap();
+        let (container, _) = super::named_site(&layout.sites, "MultiPage1").unwrap();
+        let page_id = layout.editable_pages(container).first().unwrap().0;
+        let project = edit(project, ControlEdit::AppendInPage {
+            multi_page: "MultiPage1".into(),
+            page_id,
+            control: NewControl::CommandButton,
+        });
+        let prior = form(project.clone());
+        let project = edit(project, ControlEdit::Accelerator {
+            target: ControlTarget::Nested {
+                container: "MultiPage1".into(),
+                page_id: Some(page_id),
+                child: "CommandButton1".into(),
+            },
+            key: u16::from(b'C'),
+        });
+        let modules = inspect_project(project.clone()).unwrap();
+        assert!(modules.iter().any(|module| module.source.contains("Debug.Print 42")));
+        let saved = form(project);
+        assert_eq!(prior.form_objects, saved.form_objects);
+        let model = saved.design.unwrap().unwrap().instantiate("UserForm1", &saved.form_objects.unwrap()).unwrap();
+        assert_eq!(model.controls.iter().filter(|control| control.kind == ControlKind::Page).count(), 2);
+        let button = model.controls.iter().find(|control| control.name == "CommandButton1").unwrap();
+        assert_eq!(button.editing.accelerator, u16::from(b'C'));
     }
 
     #[test]

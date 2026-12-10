@@ -1460,6 +1460,9 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::CaptionWrap { target, enabled } => {
             Some(original.edit_caption_wrap(objects, target, *enabled)?)
         }
+        super::form::ControlEdit::Accelerator { target, key } => {
+            Some(original.edit_accelerator(objects, target, *key)?)
+        }
         super::form::ControlEdit::TextAlignment { target, alignment } => {
             Some(original.edit_text_alignment(objects, target, *alignment)?)
         }
@@ -1656,6 +1659,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::NestedText { .. }
         | super::form::ControlEdit::Picture { .. }
         | super::form::ControlEdit::CaptionWrap { .. }
+        | super::form::ControlEdit::Accelerator { .. }
         | super::form::ControlEdit::TextAlignment { .. }
         | super::form::ControlEdit::TextOptions { .. }
         | super::form::ControlEdit::TabProperty { .. }

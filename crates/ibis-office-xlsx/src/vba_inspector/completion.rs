@@ -2123,6 +2123,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("Visible", "Boolean"),
                 property("Parent", "Object"),
                 property("WordWrap", "Boolean"),
+                property("Accelerator", "String"),
                 property("TabIndex", "Integer"),
                 property("TabStop", "Boolean"),
                 property("Default", "Boolean"),
@@ -2131,7 +2132,7 @@ fn members(kind: Kind) -> &'static [Member] {
             ];
             match kind {
                 CommandButton => CONTROL_MEMBERS,
-                Label => &CONTROL_MEMBERS[..6],
+                Label => &CONTROL_MEMBERS[..7],
                 _ => &CONTROL_MEMBERS[..5],
             }
         }

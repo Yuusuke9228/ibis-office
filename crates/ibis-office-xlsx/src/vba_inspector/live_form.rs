@@ -88,6 +88,7 @@ fn replace_form_input(input: &AnyInputState, character: char, window: &mut Windo
 
 pub(crate) enum ControlAction {
     Click,
+    Accelerator { click: bool },
     Text(String),
     CancelEdit,
     SelectListRow(usize, ListSelectionGesture),
@@ -276,15 +277,17 @@ fn forms_character(key: &Keystroke) -> Option<i16> {
     byte.is_ascii().then_some(i16::from(*byte))
 }
 
-fn tab_accelerator_target(form: &RuntimeForm, key: &Keystroke) -> Option<(usize, usize)> {
+fn accelerator_key(key: &Keystroke) -> Option<char> {
     if !key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
         return None;
     }
     let mut characters = key.key.chars();
     let letter = characters.next()?;
-    if characters.next().is_some() {
-        return None;
-    }
+    characters.next().is_none().then_some(letter)
+}
+
+fn tab_accelerator_target(form: &RuntimeForm, key: &Keystroke) -> Option<(usize, usize)> {
+    let letter = accelerator_key(key)?;
     form
         .controls
         .iter()
@@ -309,14 +312,63 @@ fn tab_accelerator_target(form: &RuntimeForm, key: &Keystroke) -> Option<(usize,
         })
 }
 
+fn form_accelerator_action(form: &RuntimeForm, key: &Keystroke) -> Option<(usize, ControlAction)> {
+    let letter = accelerator_key(key)?;
+    let controls = form.controls.iter().enumerate().filter(|(index, control)| {
+        char::from_u32(u32::from(control.editing.accelerator))
+            .is_some_and(|character| character.to_lowercase().eq(letter.to_lowercase()))
+            && form.control_enabled(*index)
+    });
+    for (index, control) in controls {
+        match control.kind {
+            ControlKind::Button(_) => return Some((index, ControlAction::Accelerator { click: true })),
+            ControlKind::Label => {
+                if let Some(target) = form_tab_target(form, Some(index), false) {
+                    return Some((target, ControlAction::Accelerator { click: false }));
+                }
+            }
+            _ => {}
+        }
+    }
+    tab_accelerator_target(form, key).map(|(index, row)| {
+        (index, ControlAction::SelectTab { row, focus: true })
+    })
+}
+
 fn tab_accelerator_range(caption: &str, accelerator: &str) -> Option<std::ops::Range<usize>> {
     let accelerator = form_tab_accelerator(accelerator)?.chars().next()?;
+    accelerator_range(caption, accelerator)
+}
+
+fn accelerator_range(caption: &str, accelerator: char) -> Option<std::ops::Range<usize>> {
     caption.char_indices().find_map(|(offset, character)| {
         character
             .to_lowercase()
             .eq(accelerator.to_lowercase())
             .then_some(offset..offset + character.len_utf8())
     })
+}
+
+fn accelerated_caption(caption: &str, accelerator: u16) -> StyledText {
+    let styled = StyledText::new(caption.to_owned());
+    if let Some(range) = char::from_u32(u32::from(accelerator))
+        .and_then(|key| accelerator_range(caption, key))
+    {
+        styled.with_highlights([(range, accelerator_highlight())])
+    } else {
+        styled
+    }
+}
+
+fn accelerator_highlight() -> HighlightStyle {
+    HighlightStyle {
+        underline: Some(UnderlineStyle {
+            thickness: px(1.),
+            color: None,
+            wavy: false,
+        }),
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -416,6 +468,17 @@ fn form_tab_route(
         std::iter::successors(model.controls[index].parent, |&index| model.controls[index].parent)
             .find(|index| model.visibility.tab_cycles.contains(&Some(*index)))
     });
+    let tab_path = |index| {
+        let mut path = Vec::new();
+        let mut next = Some(index);
+        while let Some(index) = next {
+            let control: &crate::vba_host::RuntimeControl = &model.controls[index];
+            path.push((control.tab_index < 0, control.tab_index, index));
+            next = control.parent;
+        }
+        path.reverse();
+        path
+    };
     let mut order: Vec<_> = model
         .controls
         .iter()
@@ -427,17 +490,10 @@ fn form_tab_route(
                 && model.control_enabled(*index)
         })
         .filter_map(|(index, _)| {
-            let mut path = Vec::new();
-            let mut next = Some(index);
-            while let Some(index) = next {
-                let control = &model.controls[index];
-                path.push((control.tab_index < 0, control.tab_index, index));
-                next = control.parent;
-            }
+            let path = tab_path(index);
             if container.is_some_and(|container| !path.iter().any(|&(_, _, index)| index == container)) {
                 return None;
             }
-            path.reverse();
             Some((path, index))
         })
         .collect();
@@ -446,8 +502,12 @@ fn form_tab_route(
         order.reverse();
     }
     let start = focused
-        .and_then(|focus| order.iter().position(|(_, index)| *index == focus))
-        .map_or(0, |position| position + 1);
+        .map_or(0, |focus| {
+            let path = tab_path(focus);
+            order.partition_point(|(candidate, _)| {
+                if backwards { candidate >= &path } else { candidate <= &path }
+            })
+        });
     let next_tabbable = |order: &[(Vec<_>, usize)]| {
         order.iter().find_map(|(_, index)| model.controls[*index].tab_stop.then_some(*index))
     };
@@ -1387,6 +1447,11 @@ pub(crate) fn apply_control_action(
     if index >= model.controls.len() || !model.control_enabled(index) {
         return Ok(None);
     }
+    if let ControlAction::Accelerator { click } = action
+        && (!model.request_control_focus(index) || !click)
+    {
+        return Ok(None);
+    }
     let control = &mut model.controls[index];
     if control.editing.locked && matches!(action,
         ControlAction::Text(_) | ControlAction::SelectListRow(..) | ControlAction::SelectFocusedListRow(_) | ControlAction::SearchList(_))
@@ -1538,7 +1603,7 @@ pub(crate) fn apply_control_action(
                     selected.map(|_| "Click"),
                 )
             }
-            ControlAction::Click => (Vec::new(), Some("Click")),
+            ControlAction::Click | ControlAction::Accelerator { .. } => (Vec::new(), Some("Click")),
         };
     if auto_tab {
         model.schedule_auto_tab(index);
@@ -1804,15 +1869,10 @@ impl SlideEditor {
             return false;
         }
         if key.modifiers.alt {
-            let Some((index, row)) = tab_accelerator_target(&form.model, key) else {
+            let Some((index, action)) = form_accelerator_action(&form.model, key) else {
                 return false;
             };
-            self.inspected_vba_form_action(
-                index,
-                ControlAction::SelectTab { row, focus: true },
-                window,
-                cx,
-            );
+            self.inspected_vba_form_action(index, action, window, cx);
             window.prevent_default();
             return true;
         }
@@ -2262,15 +2322,15 @@ impl SlideEditor {
             }
         }
         if key.modifiers.alt {
-            let Some((index, row)) = tab_accelerator_target(&form.model, key) else {
+            let Some((index, action)) = form_accelerator_action(&form.model, key) else {
                 return false;
             };
-            if let Some(handle) = form.control_focus_at(index, cx) {
+            if matches!(action, ControlAction::SelectTab { .. })
+                && let Some(handle) = form.control_focus_at(index, cx)
+            {
                 handle.focus(window, cx);
             }
-            self.inspected_vba_form_action(
-                index, ControlAction::SelectTab { row, focus: true }, window, cx,
-            );
+            self.inspected_vba_form_action(index, action, window, cx);
             return true;
         }
         if let Some(index) = form_command_button(&form.model, key.key.as_str(), focused) {
@@ -2987,7 +3047,7 @@ fn render_controls(
                 .when(control.editing.caption_wrap == Some(false), |label| {
                     label.whitespace_nowrap()
                 })
-                .child(control.caption.clone())
+                .child(accelerated_caption(&control.caption, control.editing.accelerator))
                 .when(!disabled, |element| {
                     element.on_click(cx.listener(move |editor, _, window, cx| {
                         editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
@@ -3049,7 +3109,7 @@ fn render_controls(
                         .when(control.editing.caption_wrap != Some(true), |label| {
                             label.whitespace_nowrap()
                         })
-                        .child(control.caption.clone()),
+                        .child(accelerated_caption(&control.caption, control.editing.accelerator)),
                 )
                 .disabled(disabled)
                 .w_full()
@@ -3283,17 +3343,9 @@ fn render_controls(
                         let button = if let Some(range) =
                             tab_accelerator_range(&tab.caption, &tab.accelerator)
                         {
-                            let highlight = HighlightStyle {
-                                underline: Some(UnderlineStyle {
-                                    thickness: px(1.),
-                                    color: None,
-                                    wavy: false,
-                                }),
-                                ..Default::default()
-                            };
                             button.accessibility_label(tab.caption.clone()).child(
                                 StyledText::new(tab.caption.clone())
-                                    .with_highlights([(range, highlight)]),
+                                    .with_highlights([(range, accelerator_highlight())]),
                             )
                         } else {
                             button.label(tab.caption.clone())
@@ -5486,6 +5538,74 @@ End Sub
         assert_eq!(sheet.cell(3, 0).unwrap().value, CellValue::Number(2.));
         assert_eq!(sheet.cell(3, 1).unwrap().value, CellValue::Number(3.));
     }
+    #[test]
+    fn vba_caption_accelerator_focuses_the_next_tab_stop_or_dispatches_button_click() {
+        use super::super::form::{FormDesign, NewControl};
+        use gpui_kit::{Keystroke, Modifiers};
+
+        let mut bytes = vec![0, 4, 4, 0];
+        bytes.extend([0; 14]);
+        let mut objects = Vec::new();
+        for control in [NewControl::CommandButton, NewControl::Label, NewControl::TextBox] {
+            (bytes, objects) = FormDesign::read(bytes).unwrap().append_control(&objects, control).unwrap();
+        }
+        let model = FormDesign::read(bytes).unwrap().instantiate("Probe", &objects).unwrap();
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let runner = WorkbookMacro::load(r#"
+Option Explicit
+Private Sub Prepare()
+    Dim button As MSForms.CommandButton, caption As MSForms.Label
+    Set button = Me.CommandButton1
+    Set caption = Me.Label1
+    button.Accelerator = "Go"
+    button.TakeFocusOnClick = False
+    caption.Accelerator = "Étage"
+    button.TabIndex = 0
+    caption.TabIndex = 1
+    Me.TextBox1.TabIndex = 2
+    Range("A1") = button.Accelerator & caption.Accelerator
+End Sub
+Private Sub CommandButton1_Click()
+    Range("B1") = Me.ActiveControl.Name
+End Sub
+"#).unwrap();
+        let mut form = LiveForm {
+            model,
+            runner,
+            worksheet,
+            inputs: Vec::new(),
+            scrollbars: Vec::new(),
+            step_repeat: None,
+            scroll_drag: None,
+            _subscriptions: Vec::new(),
+            message: String::new(),
+            combo_edit: None,
+            workbook_events_enabled: true,
+            pointer_capture: None,
+            control_focus: Vec::new(),
+            command_release: None,
+        };
+        let key = |letter: &str| Keystroke {
+            key: letter.into(),
+            key_char: None,
+            modifiers: Modifiers { alt: true, ..Default::default() },
+        };
+        form.event(&mut document, "Prepare", &mut None).unwrap();
+        let (input, action) = super::form_accelerator_action(&form.model, &key("é")).unwrap();
+        assert_eq!(form.model.controls[input].name, "TextBox1");
+        form.control_action(&mut document, input, action, &mut None).unwrap();
+        assert_eq!(form.model.take_requested_focus(), Some(input));
+        let (button, action) = super::form_accelerator_action(&form.model, &key("g")).unwrap();
+        form.control_action(&mut document, button, action, &mut None).unwrap();
+        assert_eq!(form.model.take_requested_focus(), Some(button));
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Text("GÉ".into()));
+        assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Text("CommandButton1".into()));
+        form.model.controls[button].enabled = false;
+        assert!(super::form_accelerator_action(&form.model, &key("g")).is_none());
+    }
+
     #[test]
     fn tab_accelerator_underlines_one_visible_character_without_changing_caption() {
         let caption = "前Étage É";

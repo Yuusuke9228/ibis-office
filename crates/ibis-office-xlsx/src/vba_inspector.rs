@@ -2817,6 +2817,9 @@ impl SlideEditor {
                                 design
                                     .site_source(panel.form_site)
                                     .map(|(binding, _)| binding),
+                                module.form_objects.as_deref().and_then(|objects| {
+                                    design.control_accelerator(objects, panel.form_site)
+                                }),
                                 cx,
                             ),
                         );
@@ -3739,6 +3742,10 @@ impl VbaInspector {
             window,
             cx,
         );
+        let control_accelerator = self.modules.get(self.selected).and_then(|module| {
+            design?.control_accelerator(module.form_objects.as_deref()?, index)
+        });
+        self.nested_geometry.root_site_text.load_accelerator(control_accelerator, window, cx);
         let (caption, tooltip, accelerator) = self
             .modules
             .get(self.selected)
