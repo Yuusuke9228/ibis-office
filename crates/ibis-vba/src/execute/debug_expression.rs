@@ -45,17 +45,11 @@ impl<'a> DebugExpressionContext<'a> {
     }
 
     pub(super) fn test(&self, condition: &DebugCondition) -> Result<bool, String> {
-        let value = self.scalar(&condition.expression)?.0;
-        if let Some(initial) = &condition.initial {
-            return Ok(!watched_value_eq(initial, &value));
-        }
-        match value {
-            Value::Boolean(value) => Ok(value),
-            Value::Empty => Ok(false),
-            value => value.worksheet_number()
-                .map(|number| number != 0.0)
-                .ok_or_else(|| "Debugger break condition must return a Boolean or number".into()),
-        }
+        condition.matches_value(self.condition_value(condition)?)
+    }
+
+    pub(super) fn condition_value(&self, condition: &DebugCondition) -> Result<Value, String> {
+        self.scalar(&condition.expression).map(|(value, _)| value)
     }
 
     pub(super) fn break_on_change(&self, source: &str) -> Result<DebugCondition, String> {
@@ -297,6 +291,25 @@ impl DebugCondition {
             expression: parse(source)?,
             initial: None,
         })
+    }
+
+    /// Test a previously evaluated scalar using the same rules as Run Until.
+    pub fn matches_value(&self, value: Value) -> Result<bool, String> {
+        if let Some(initial) = &self.initial {
+            return Ok(Self::value_changed(initial, &value));
+        }
+        match value {
+            Value::Boolean(value) => Ok(value),
+            Value::Empty => Ok(false),
+            value => value.worksheet_number()
+                .map(|number| number != 0.0)
+                .ok_or_else(|| "Debugger break condition must return a Boolean or number".into()),
+        }
+    }
+
+    /// Compare debugger snapshots using the same subtype-aware rules as a local watch.
+    pub fn value_changed(before: &Value, after: &Value) -> bool {
+        !watched_value_eq(before, after)
     }
 }
 

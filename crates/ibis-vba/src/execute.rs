@@ -455,6 +455,10 @@ impl DebugStop<'_> {
     pub fn test_condition(&self, condition: &DebugCondition) -> Result<bool, String> {
         self.expressions.test(condition)
     }
+
+    pub fn condition_value(&self, condition: &DebugCondition) -> Result<Value, String> {
+        self.expressions.condition_value(condition)
+    }
 }
 
 /// A host can block in `stopped` while its debug controls decide how to resume.
@@ -480,15 +484,17 @@ pub trait Debugger {
     fn check_break_conditions(
         &mut self,
         location: DebugLocation<'_>,
-        evaluate: &mut dyn FnMut(&DebugCondition) -> Result<bool, String>,
+        evaluate: &mut dyn FnMut(&DebugCondition) -> Result<Value, String>,
     ) -> Option<Result<(), String>> {
         self.break_condition(location)
-            .and_then(|condition| match evaluate(condition) {
+            .and_then(|condition| match evaluate(condition).and_then(|value| condition.matches_value(value)) {
                 Ok(false) => None,
                 Ok(true) => Some(Ok(())),
                 Err(error) => Some(Err(error)),
             })
     }
+
+    fn frame_exited(&mut self, _frame_id: u64) {}
 
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction;
 
@@ -5230,6 +5236,9 @@ impl Run<'_> {
         let result = self.call_procedure(procedure, arguments, &mut release);
         if self.debugging {
             self.debug_stack.pop();
+            if let Some(debugger) = self.host.debugger() {
+                debugger.frame_exited(self.debug_frame);
+            }
             if self
                 .debug_watch
                 .as_ref()
@@ -11174,7 +11183,7 @@ impl Run<'_> {
             )
         };
         let mut conditional_stop =
-            debugger.check_break_conditions(location, &mut |condition| expressions().test(condition));
+            debugger.check_break_conditions(location, &mut |condition| expressions().condition_value(condition));
         if !forced && !breakpoint && !stepping && changed.is_none() && conditional_stop.is_none() {
             return Ok(None);
         }

@@ -578,6 +578,8 @@ xlsx.vba-debug-expression-too-long	The expression exceeds the debugger input lim
 xlsx.vba-debug-toggle-expression-watch	Toggle Watch Expression
 xlsx.vba-debug-toggle-break-watch	Toggle Break When True
 xlsx.vba-debug-break-watch-added	The debugger will stop when this expression is true.
+xlsx.vba-debug-toggle-break-on-change-watch	Toggle Break When Value Changes
+xlsx.vba-debug-break-on-change-watch-added	The debugger will stop when this expression changes.
 xlsx.vba-debug-watch-removed	Watch removed
 xlsx.vba-debug-watch-limit	Up to 32 expressions can be watched.
 xlsx.vba-debug-run-until-expression	Run Until True

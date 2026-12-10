@@ -182,6 +182,8 @@ xlsx.vba-debug-expression-too-long	式がデバッガーの入力上限を超え
 xlsx.vba-debug-toggle-expression-watch	ウォッチ式を追加・削除
 xlsx.vba-debug-toggle-break-watch	条件付きウォッチを追加・削除
 xlsx.vba-debug-break-watch-added	この式が真の場合に一時停止します。
+xlsx.vba-debug-toggle-break-on-change-watch	値の変化で停止するウォッチを追加・削除
+xlsx.vba-debug-break-on-change-watch-added	この式の値が変わったときに一時停止します。
 xlsx.vba-debug-watch-removed	ウォッチ式を削除しました
 xlsx.vba-debug-watch-limit	登録できるウォッチ式は32件までです。
 xlsx.vba-debug-run-until-expression	条件が真になるまで実行

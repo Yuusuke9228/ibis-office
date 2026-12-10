@@ -14,7 +14,7 @@ use ibis_doc_model::{Document, SlideId};
 use ibis_vba::{
     DebugAction, DebugCallFrame, DebugCondition, DebugLocalWatch, DebugLocation, DebugStop,
     Debugger, HostError, InputBoxRequest, MessageBoxRequest, MessageBoxResult, SourceRange,
-    TraceLocal,
+    TraceLocal, Value,
 };
 
 use crate::shell::chrome::{MenuItem, action_button, fill_menu};
@@ -235,7 +235,23 @@ struct WorkerDebugger {
     condition_source: Option<String>,
     // Expression watches belong to a procedure and survive repeated calls within a run.
     expressions: BTreeSet<(Option<String>, String, String)>,
-    break_watches: BTreeMap<(Option<String>, String, String), DebugCondition>,
+    break_watches: BTreeMap<(Option<String>, String, String), BreakWatch>,
+}
+
+struct BreakWatch {
+    condition: DebugCondition,
+    previous: Option<BTreeMap<u64, Value>>,
+}
+
+impl BreakWatch {
+    fn test(&mut self, value: Value, frame: u64) -> Result<bool, String> {
+        let Some(previous) = &mut self.previous else {
+            return self.condition.matches_value(value);
+        };
+        let changed = previous.get(&frame).is_some_and(|prior| DebugCondition::value_changed(prior, &value));
+        previous.insert(frame, value);
+        Ok(changed)
+    }
 }
 
 pub(crate) enum Launch {
@@ -250,7 +266,7 @@ enum WorkerCommand {
     SetWatch(Option<(u64, String)>),
     Evaluate(String),
     ToggleExpressionWatch(String),
-    ToggleBreakWatch(String),
+    ToggleBreakWatch { source: String, changed: bool },
     RunUntil { source: String, changed: bool },
 }
 
@@ -293,24 +309,35 @@ impl Debugger for WorkerDebugger {
     fn check_break_conditions(
         &mut self,
         location: DebugLocation<'_>,
-        evaluate: &mut dyn FnMut(&DebugCondition) -> Result<bool, String>,
+        evaluate: &mut dyn FnMut(&DebugCondition) -> Result<Value, String>,
     ) -> Option<Result<(), String>> {
         if let Some((frame, _, condition)) = self.condition.as_ref()
             && *frame == location.frame_id
-            && let result @ (Ok(true) | Err(_)) = evaluate(condition)
+            && let result @ (Ok(true) | Err(_)) = evaluate(condition).and_then(|value| condition.matches_value(value))
         {
             self.condition_source = self.condition.take().map(|(_, source, _)| source);
             return Some(result.map(|_| ()));
         }
-        for ((module, procedure, source), condition) in &self.break_watches {
+        for ((module, procedure, source), watch) in &mut self.break_watches {
             if module.as_deref() == location.module && procedure == location.procedure
-                && let result @ (Ok(true) | Err(_)) = evaluate(condition)
+                && let result @ (Ok(true) | Err(_)) = evaluate(&watch.condition).and_then(|value| watch.test(value, location.frame_id))
             {
                 self.condition_source = Some(source.clone());
                 return Some(result.map(|_| ()));
             }
         }
         None
+    }
+
+    fn frame_exited(&mut self, frame_id: u64) {
+        for watch in self.break_watches.values_mut() {
+            if let Some(previous) = &mut watch.previous {
+                previous.remove(&frame_id);
+            }
+        }
+        if self.condition.as_ref().is_some_and(|(frame, _, _)| *frame == frame_id) {
+            self.condition = None;
+        }
     }
 
     fn stopped(&mut self, mut stop: DebugStop<'_>) -> DebugAction {
@@ -391,17 +418,25 @@ impl Debugger for WorkerDebugger {
                         return DebugAction::Stop;
                     }
                 }
-                Ok(WorkerCommand::ToggleBreakWatch(source)) => {
+                Ok(WorkerCommand::ToggleBreakWatch { source, changed }) => {
                     let key = (module.clone(), procedure.to_owned(), source.clone());
-                    let result = if self.break_watches.remove(&key).is_some() {
+                    let existing = self.break_watches.get(&key);
+                    let result = if existing.is_some_and(|watch| watch.previous.is_some() == changed) {
+                        self.break_watches.remove(&key);
                         Ok(text("xlsx.vba-debug-watch-removed").to_string())
-                    } else if self.break_watches.len() >= 32 {
+                    } else if existing.is_none() && self.break_watches.len() >= 32 {
                         Err(text("xlsx.vba-debug-watch-limit").to_string())
                     } else {
                         DebugCondition::compile(&source).and_then(|condition| {
-                            stop.test_condition(&condition)?;
-                            self.break_watches.insert(key, condition);
-                            Ok(text("xlsx.vba-debug-break-watch-added").to_string())
+                            let value = stop.condition_value(&condition)?;
+                            let (previous, message) = if changed {
+                                (Some(BTreeMap::from([(stop.location.frame_id, value)])), "xlsx.vba-debug-break-on-change-watch-added")
+                            } else {
+                                condition.matches_value(value)?;
+                                (None, "xlsx.vba-debug-break-watch-added")
+                            };
+                            self.break_watches.insert(key, BreakWatch { condition, previous });
+                            Ok(text(message).to_string())
                         })
                     };
                     if self.messages.send(DebugMessage::Expression { source, result }).is_err() {
@@ -487,8 +522,8 @@ impl DebugRun {
                 .is_ok()
     }
 
-    pub(crate) fn toggle_break_watch(&self, source: String) -> bool {
-        self.paused && self.actions.send(WorkerCommand::ToggleBreakWatch(source)).is_ok()
+    pub(crate) fn toggle_break_watch(&self, source: String, changed: bool) -> bool {
+        self.paused && self.actions.send(WorkerCommand::ToggleBreakWatch { source, changed }).is_ok()
     }
 
     pub(crate) fn run_until(&mut self, source: String, changed: bool) -> bool {
@@ -1064,10 +1099,10 @@ End Sub"#;
         };
         assert_eq!(range.line, 7);
         run.remember_stop(module.as_deref(), range, &call_stack);
-        assert!(run.toggle_break_watch("Helper()".into()));
+        assert!(run.toggle_break_watch("Helper()".into(), false));
         assert!(matches!(next(), DebugMessage::Expression { result: Err(_), .. }));
         let expression = "n = 1";
-        assert!(run.toggle_break_watch(expression.into()));
+        assert!(run.toggle_break_watch(expression.into(), false));
         assert!(matches!(next(), DebugMessage::Expression { result: Ok(_), .. }));
         assert!(run.control(DebugAction::Continue));
         for line in [10, 11, 12, 14, 10, 11, 12, 14] {
@@ -1080,6 +1115,47 @@ End Sub"#;
             assert!(run.control(DebugAction::Continue));
         }
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "9\n1\n1\n1\n9\n1\n1\n1"));
+    }
+
+    #[test]
+    fn vba_debugger_change_watch_keeps_distinct_baselines_for_calls() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"Sub Main()
+Probe
+Probe
+End Sub
+Sub Probe()
+Dim label As String
+label = "first"
+label = "first"
+label = "second"
+label = "second"
+Debug.Print label
+End Sub"#;
+        let (mut run, updates) = start(
+            document, sheet, None, code.into(), "Main".into(), Breakpoints::default(),
+            Launch::RunToLine(None, 7),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused { range, module, call_stack, .. } = next() else {
+            panic!("expected to enter Probe");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        let expression = "label";
+        assert!(run.toggle_break_watch(expression.into(), true));
+        assert!(matches!(next(), DebugMessage::Expression { result: Ok(_), .. }));
+        assert!(run.control(DebugAction::Continue));
+        for line in [8, 10, 8, 10] {
+            let DebugMessage::Paused { range, module, call_stack, watch, .. } = next() else {
+                panic!("expected a changed value");
+            };
+            assert_eq!(range.line, line);
+            assert_eq!(watch.condition, Some((expression.into(), Ok(()))));
+            run.remember_stop(module.as_deref(), range, &call_stack);
+            assert!(run.control(DebugAction::Continue));
+        }
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "second\nsecond"));
     }
 
     #[test]
