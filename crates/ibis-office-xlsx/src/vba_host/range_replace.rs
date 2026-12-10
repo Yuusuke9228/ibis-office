@@ -111,6 +111,7 @@ impl WorksheetHost<'_> {
         let worksheet = range.worksheet;
         let sheet = self.sheet(worksheet)?;
         let date1904 = sheet.book_context.date1904;
+        let numbers = self.ranges.number_separators.input(self);
         let fallback_style = CellStyle::default();
         let default_style = self
             .staged
@@ -173,7 +174,7 @@ impl WorksheetHost<'_> {
                         continue;
                     };
                     let format = style.map_or("General", |style| style.number_format.as_str());
-                    let parse = || parse_range_value_text(&output, date1904, 1004);
+                    let parse = || parse_range_value_text(&output, date1904, 1004, numbers);
                     // Excel retains the original cell if the substituted formula
                     // cannot be parsed and continues with the other cells.
                     let parsed = if output.is_empty() || cell.formula.is_some() {

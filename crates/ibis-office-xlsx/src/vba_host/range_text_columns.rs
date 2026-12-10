@@ -103,7 +103,7 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        let numbers = number_options(arguments)?;
+        let numbers = number_options(arguments, self.ranges.number_separators.input(self))?;
         let fixed = match range_geometry_argument(arguments.get(1))?.unwrap_or(1) {
             1 => false,
             2 => true,
@@ -261,7 +261,10 @@ impl WorksheetHost<'_> {
     }
 }
 
-fn number_options(arguments: &[Value]) -> Result<Option<ImportNumberOptions>, HostError> {
+fn number_options(
+    arguments: &[Value],
+    application: Option<ImportNumberOptions>,
+) -> Result<Option<ImportNumberOptions>, HostError> {
     let separator = |index| match arguments.get(index) {
         None | Some(Value::Missing) => Ok(None),
         Some(Value::Text(text)) => {
@@ -296,9 +299,9 @@ fn number_options(arguments: &[Value]) -> Result<Option<ImportNumberOptions>, Ho
         ));
     }
     Ok(
-        (decimal.is_some() || group.is_some() || trailing_minus).then_some(ImportNumberOptions {
-            decimal: decimal.unwrap_or('.'),
-            group: group.unwrap_or(','),
+        (decimal.is_some() || group.is_some() || trailing_minus || application.is_some()).then_some(ImportNumberOptions {
+            decimal: decimal.unwrap_or_else(|| application.map_or('.', |options| options.decimal)),
+            group: group.unwrap_or_else(|| application.map_or(',', |options| options.group)),
             trailing_minus,
         }),
     )

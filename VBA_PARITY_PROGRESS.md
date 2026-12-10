@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Custom worksheet separators also apply when VBA assigns numeric text through `Range.Value` or `Value2` (including arrays), replaces cell text, or uses `TextToColumns`. Its explicit separator arguments take precedence. Text-formatted cells retain the original characters. Both separator regressions passed (`target/vba-gates-14/VbaSeparatorRangeReadWrite.log`). The grid typing and external import paths are separate.
+
 - `Range.Text` applies the active custom decimal and grouping characters during numeric formatting and width fitting. Quoted literals, calendar formats and numeric storage are preserved. Twelve calculation-format tests and the VBA workbook regression passed (`VbaSeparatorNumfmt.log`, `VbaSeparatorRangeText.log` in `target/vba-gates-14`). Native UI and Excel comparison are pending.
 
 - The Excel Application separator properties now retain custom numeric separators across VBA calls in a workbook session. `International`, localized formulas and localized format codes use the effective worksheet separators, while VBA `Format$` retains its regional setting. The seven `vba_application_` tests passed (`target/vba-gates-14/VbaAppSeparators.log`). Worksheet display and input, cross-workbook Application settings, and native comparison remain open.

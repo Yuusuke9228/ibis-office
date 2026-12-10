@@ -7139,13 +7139,18 @@ fn parse_range_value_text(
     text: &str,
     date1904: bool,
     formula_error: u16,
+    numbers: Option<ibis_calc::input::ImportNumberOptions>,
 ) -> Result<(CellInput, Option<&'static str>), HostError> {
-    use ibis_calc::input::{Typed, parse_imported};
+    use ibis_calc::input::{Typed, parse_imported, parse_imported_with_numbers};
 
     if text.is_empty() {
         return Ok((CellInput::Clear, None));
     }
-    Ok(match parse_imported(text, date1904) {
+    let parsed = match numbers {
+        Some(numbers) => parse_imported_with_numbers(text, date1904, numbers),
+        None => parse_imported(text, date1904),
+    };
+    Ok(match parsed {
         Typed::Formula(formula) => {
             ibis_calc::formula::parse(&formula)
                 .map_err(|_| HostError::new(formula_error, "Invalid worksheet formula"))?;
@@ -11483,6 +11488,7 @@ impl Host for WorksheetHost<'_> {
             name
         };
         let separators = canonical_name.map(|_| formula_local::Separators::for_host(self));
+        let numbers = self.ranges.number_separators.input(self);
         if let Value::Array(array) = value {
             let (row_base, column_base) = match *array.bounds() {
                 [(column_base, _)] => (None, column_base),
@@ -11508,7 +11514,7 @@ impl Host for WorksheetHost<'_> {
                     && let Value::Text(text) = &value
                 {
                     return range_value_text_for_format(text, format, || {
-                        parse_range_value_text(text, date1904, 7)
+                        parse_range_value_text(text, date1904, 7, numbers)
                     });
                 }
                 let value = formula_local::Separators::canonicalize(separators, value);
@@ -11519,7 +11525,7 @@ impl Host for WorksheetHost<'_> {
         if matches!(name, "value" | "value2")
             && let Value::Text(text) = &value
         {
-            let parsed = parse_range_value_text(text, date1904, 1004);
+            let parsed = parse_range_value_text(text, date1904, 1004, numbers);
             return self.write_range(range.worksheet, &range.areas, |_, _, _, format| {
                 range_value_text_for_format(text, format, || parsed.clone())
             });

@@ -19,6 +19,15 @@ pub(super) fn is_separator_setting(name: &str) -> bool {
 }
 
 impl NumberSeparators {
+    pub(super) fn input(&self, host: &impl Host) -> Option<ibis_calc::input::ImportNumberOptions> {
+        self.display(host)
+            .map(|separators| ibis_calc::input::ImportNumberOptions {
+                decimal: separators.decimal,
+                group: separators.grouping,
+                trailing_minus: false,
+            })
+    }
+
     pub(super) fn display(&self, host: &impl Host) -> Option<ibis_calc::numfmt::NumberSeparators> {
         self.custom.then(|| ibis_calc::numfmt::NumberSeparators {
             decimal: separator(host, 3, '.'),
@@ -219,6 +228,43 @@ impl WorksheetHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+
+    #[test]
+    fn vba_application_separator_overrides_parse_range_values_and_delimited_text() {
+        let source = r#"
+Sub Probe()
+    Application.DecimalSeparator = ","
+    Application.ThousandsSeparator = " "
+    Application.UseSystemSeparators = False
+    Range("A1").Value2 = "1 234,5"
+    Range("A2:C2").Value2 = Array("-2,5", "not numeric,7", "2 400,25")
+    Range("A3").NumberFormat = "@"
+    Range("A3").Value2 = "1 234,5"
+    Range("A4").Value2 = "'987"
+    Range("A4").Replace What:="987", Replacement:="5 678,25", LookAt:=xlWhole
+    Range("A5").Value2 = "'4 567,89|label"
+    Range("A5").TextToColumns Destination:=Range("B5"), Other:=True, OtherChar:="|"
+    Range("A6").Value2 = "'1.234;item"
+    Range("A6").TextToColumns Destination:=Range("B6"), Semicolon:=True, DecimalSeparator:="."
+    Debug.Print Range("A1").Value2, Range("A2").Value2, Range("B2").Value2, Range("C2").Value2
+    Debug.Print Range("A3").Value2, VarType(Range("A3").Value2), Range("A4").Value2
+    Debug.Print Range("B5").Value2, Range("C5").Value2, Range("B6").Value2, Range("C6").Value2
+End Sub
+"#;
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result =
+            super::super::run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1234.5\t-2.5\tnot numeric,7\t2400.25",
+                "1 234,5\t8\t5678.25",
+                "4567.89\tlabel\t1.234\titem",
+            ]
+        );
+    }
 
     #[test]
     fn vba_application_separator_overrides_follow_the_workbook_session() {
