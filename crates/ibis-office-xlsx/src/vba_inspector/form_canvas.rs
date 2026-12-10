@@ -4,6 +4,7 @@ use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::input::RopeExt as _;
 use gpui_kit::*;
 
 use super::{Module, VbaInspector, form::FormDesign};
@@ -72,7 +73,8 @@ impl Designer {
                     Tile {
                         site: index,
                         caption: caption.to_owned(),
-                        text_alignment: control.map_or_else(Default::default, |control| control.editing.text_align),
+                        text_alignment: control
+                            .map_or_else(Default::default, |control| control.editing.text_align),
                         width,
                         height,
                     }
@@ -118,6 +120,52 @@ fn display_scale(width: f64, height: f64) -> f64 {
     (420. / width).min(230. / height).min(4. / 3.)
 }
 
+fn is_view_code(key: &Keystroke) -> bool {
+    let modifiers = key.modifiers;
+    key.key.eq_ignore_ascii_case("f7")
+        && !modifiers.alt
+        && !modifiers.control
+        && !modifiers.shift
+        && !modifiers.platform
+}
+
+fn control_event_offset(source: &str, control: &str) -> Option<usize> {
+    let prefix = format!("{}_", control.to_lowercase());
+    super::completion::procedure_outline(source)
+        .into_iter()
+        .find_map(|(name, offset)| {
+            let lower = name.to_lowercase();
+            let event = lower.strip_prefix(&prefix)?;
+            matches!(
+                event,
+                "afterupdate"
+                    | "beforeupdate"
+                    | "change"
+                    | "click"
+                    | "dblclick"
+                    | "enter"
+                    | "exit"
+                    | "keydown"
+                    | "keypress"
+                    | "keyup"
+                    | "mousedown"
+                    | "mousemove"
+                    | "mouseup"
+                    | "scroll"
+                    | "spinup"
+                    | "spindown"
+                    | "dropbuttonclick"
+                    | "beforedragover"
+                    | "beforedroporpaste"
+                    | "addcontrol"
+                    | "removecontrol"
+                    | "layout"
+                    | "error"
+            )
+            .then_some(offset)
+        })
+}
+
 pub(super) fn render(
     panel: &VbaInspector,
     design: &FormDesign,
@@ -153,7 +201,13 @@ pub(super) fn render(
             move |rect, window, _| bounds.set(Some(rect.intersect(&window.content_mask().bounds)))
         })
         .capture_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" && editor.cancel_form_design_drag(cx) {
+            let handled = if is_view_code(&event.keystroke) {
+                editor.show_selected_form_code(window, cx);
+                true
+            } else {
+                event.keystroke.key == "escape" && editor.cancel_form_design_drag(cx)
+            };
+            if handled {
                 window.prevent_default();
                 cx.stop_propagation();
             }
@@ -235,6 +289,33 @@ pub(super) fn render(
 
 #[ibis_office_macros::editor_ext(VbaFormCanvasExt)]
 impl SlideEditor {
+    fn show_selected_form_code(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
+            return;
+        };
+        let Some(Ok(design)) = &panel.modules[panel.selected].design else {
+            return;
+        };
+        let code = &panel.code;
+        let target = design
+            .sites
+            .get(panel.form_site)
+            .and_then(|site| control_event_offset(&code.read(cx).value(), &site.name));
+        panel.workspace.reveal_code(
+            |window, cx| {
+                code.update(cx, |editor, cx| {
+                    if let Some(offset) = target {
+                        let position = editor.text().offset_to_position(offset);
+                        editor.set_cursor_position(position, window, cx);
+                    }
+                    editor.focus(window, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
     fn begin_form_design_drag(
         &mut self,
         site: usize,
@@ -349,6 +430,27 @@ impl SlideEditor {
 mod tests {
     use super::{Drag, FormDesign, display_scale};
     use gpui_kit::{point, px};
+
+    #[test]
+    fn form_designer_view_code_picks_the_selected_controls_existing_handler() {
+        let code = "Private Sub TextBox10_Change()\nEnd Sub\nPrivate Sub TextBox1_Helper()\nEnd Sub\nPrivate Sub TextBox1_Change()\nEnd Sub\n";
+        assert_eq!(
+            super::control_event_offset(code, "textbox1"),
+            code.find("TextBox1_Change")
+        );
+        assert!(super::control_event_offset(code, "Label1").is_none());
+        for (key, expected) in [
+            ("f7", true),
+            ("shift-f7", false),
+            ("ctrl-f7", false),
+            ("f8", false),
+        ] {
+            assert_eq!(
+                super::is_view_code(&gpui_kit::Keystroke::parse(key).unwrap()),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn scaled_drag_changes_only_the_selected_sites_position() {

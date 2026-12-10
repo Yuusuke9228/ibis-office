@@ -214,7 +214,30 @@ impl Workspace {
         focus: impl FnOnce(&mut Window, &mut App),
         cx: &mut App,
     ) -> bool {
-        self.detached.read(cx).windows[PaneKind::Output as usize].is_some_and(|handle| {
+        self.focus_detached_pane(PaneKind::Output, focus, cx)
+    }
+
+    pub(super) fn reveal_code(
+        &self,
+        focus: impl Fn(&mut Window, &mut App),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !self.focus_detached_pane(PaneKind::Code, &focus, cx) {
+            self.area.update(cx, |area, cx| {
+                reveal_panel(area, self.panes[PaneKind::Code as usize], window, cx);
+            });
+            focus(window, cx);
+        }
+    }
+
+    fn focus_detached_pane(
+        &self,
+        kind: PaneKind,
+        focus: impl FnOnce(&mut Window, &mut App),
+        cx: &mut App,
+    ) -> bool {
+        self.detached.read(cx).windows[kind as usize].is_some_and(|handle| {
             handle
                 .update(cx, |_, window, cx| {
                     window.activate_window();

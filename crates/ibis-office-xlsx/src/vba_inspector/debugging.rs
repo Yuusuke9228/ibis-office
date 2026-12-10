@@ -26,7 +26,8 @@ use crate::vba_editor::{
     debug_input,
     debugger::{self, DebugMessage},
     execution_decoration, is_vba_definition_key, is_vba_format_key, is_vba_immediate_key,
-    is_vba_workspace_key, is_vba_wrap_key, select_sub_at_cursor,
+    is_vba_workspace_key, is_vba_wrap_key, navigate_vba_procedures, select_sub_at_cursor,
+    vba_procedure_direction,
 };
 
 struct DebugEdits {
@@ -790,6 +791,11 @@ pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
             true
         } else if is_vba_definition_key(&event.keystroke) {
             this.jump_to_inspected_definition(window, cx);
+            true
+        } else if let Some(forward) = vba_procedure_direction(&event.keystroke) {
+            if let Some(panel) = this.wb().panels.vba_inspector.as_ref() {
+                navigate_vba_procedures(&panel.code, forward, window, cx);
+            }
             true
         } else if is_vba_format_key(&event.keystroke) {
             this.format_vba_code(window, cx);

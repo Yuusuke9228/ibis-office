@@ -110,6 +110,31 @@ pub(crate) fn procedure_outline_entries(source: &Entity<EditorState>, cx: &App) 
     items
 }
 
+fn adjacent_procedure_offset(source: &str, cursor: usize, forward: bool) -> Option<usize> {
+    let outline = procedure_outline(source);
+    if forward {
+        outline.into_iter().find_map(|(_, offset)| (offset > cursor).then_some(offset))
+    } else {
+        outline.into_iter().rev().find_map(|(_, offset)| (offset < cursor).then_some(offset))
+    }
+}
+
+pub(crate) fn navigate_vba_procedures(
+    source: &Entity<EditorState>,
+    forward: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    source.update(cx, |editor, cx| {
+        let cursor = editor.text().position_to_offset(&editor.cursor_position());
+        if let Some(offset) = adjacent_procedure_offset(&editor.value(), cursor, forward) {
+            let position = editor.text().offset_to_position(offset);
+            editor.set_cursor_position(position, window, cx);
+            editor.focus(window, cx);
+        }
+    });
+}
+
 pub(crate) fn select_sub_at_cursor(
     source: &Entity<EditorState>,
     procedure: &Entity<InputState>,
@@ -266,11 +291,22 @@ pub(crate) fn is_vba_workspace_key(key: &Keystroke) -> bool {
 }
 
 pub(crate) fn is_vba_definition_key(key: &Keystroke) -> bool {
-    key.key.eq_ignore_ascii_case("f12")
-        && !key.modifiers.alt
-        && !key.modifiers.control
-        && !key.modifiers.shift
-        && !key.modifiers.platform
+    let modifiers = key.modifiers;
+    !modifiers.alt && !modifiers.control && !modifiers.platform
+        && (key.key.eq_ignore_ascii_case("f12") && !modifiers.shift
+            || key.key.eq_ignore_ascii_case("f2") && modifiers.shift)
+}
+
+pub(crate) fn vba_procedure_direction(key: &Keystroke) -> Option<bool> {
+    let modifiers = key.modifiers;
+    if !modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform {
+        return None;
+    }
+    match key.key.as_str() {
+        "up" => Some(false),
+        "down" => Some(true),
+        _ => None,
+    }
 }
 
 pub(crate) fn saved_source_wrap(key: &str, default: bool) -> bool {
@@ -1505,6 +1541,11 @@ impl SlideEditor {
                         } else if is_vba_definition_key(&event.keystroke) {
                             this.jump_to_vba_draft_definition(window, cx);
                             true
+                        } else if let Some(forward) = vba_procedure_direction(&event.keystroke) {
+                            if let Some(panel) = this.sheet_state().and_then(|state| state.panels.vba.as_ref()) {
+                                navigate_vba_procedures(&panel.source, forward, window, cx);
+                            }
+                            true
                         } else if is_vba_format_key(&event.keystroke) {
                             this.format_vba_draft(window, cx);
                             true
@@ -1825,16 +1866,38 @@ mod tests {
     }
 
     #[test]
-    fn vba_definition_shortcut_requires_unmodified_f12() {
+    fn vba_definition_shortcut_supports_modern_and_vbe_keys() {
         for (key, expected) in [
             ("f12", true),
             ("shift-f12", false),
             ("alt-f12", false),
             ("ctrl-f12", false),
+            ("shift-f2", true),
+            ("f2", false),
+            ("ctrl-shift-f2", false),
             ("f11", false),
         ] {
             let stroke = gpui_kit::Keystroke::parse(key).unwrap();
             assert_eq!(is_vba_definition_key(&stroke), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn vba_procedure_navigation_uses_adjacent_declarations_and_preserves_modified_keys() {
+        let code = "Sub Alpha()\n    Debug.Print 1\nEnd Sub\nFunction Beta() As Long\nEnd Function\n";
+        let alpha = code.find("Alpha").unwrap();
+        let beta = code.find("Beta").unwrap();
+        let body = code.find("Debug").unwrap();
+        assert_eq!(super::adjacent_procedure_offset(code, body, true), Some(beta));
+        assert_eq!(super::adjacent_procedure_offset(code, body, false), Some(alpha));
+        assert_eq!(super::adjacent_procedure_offset(code, beta, false), Some(alpha));
+        assert_eq!(super::adjacent_procedure_offset(code, beta, true), None);
+        for (key, expected) in [
+            ("ctrl-up", Some(false)), ("ctrl-down", Some(true)), ("up", None),
+            ("ctrl-shift-down", None), ("ctrl-alt-up", None),
+        ] {
+            let stroke = gpui_kit::Keystroke::parse(key).unwrap();
+            assert_eq!(super::vba_procedure_direction(&stroke), expected);
         }
     }
 }
