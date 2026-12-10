@@ -522,9 +522,9 @@ impl WorksheetHost<'_> {
         };
         let result = if matches!(function, "FINDB" | "SEARCHB" | "REPLACEB") {
             let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
-            ctx.dbcs_text = self.ranges.regional_test_profile.map_or_else(
+            ctx.dbcs_text = ibis_vba::Host::comparison_locale(self).map_or_else(
                 || crate::shell::i18n::language() == crate::shell::i18n::Language::Japanese,
-                |(locale, _)| matches!(locale.split(['-', '_']).next(), Some("ja" | "zh" | "ko")),
+                |locale| matches!(locale.split(['-', '_']).next(), Some("ja" | "zh" | "ko")),
             );
             let result = ctx.eval(&call);
             ctx.cell_result(result)
