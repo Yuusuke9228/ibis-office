@@ -657,17 +657,17 @@ mod tests {
 Option Explicit
 Sub DefineNames()
     Dim rates As Name, costs As Name
-    Set rates = Names.Add(NameLocal:="Rates", RefersToLocal:="=SUM(1,5;2,5)", Visible:=False)
+    Set rates = Names.Add(NameLocal:="Rates", RefersToLocal:="=SOMME(1,5;2,5)", Visible:=False)
     Set costs = Names.Add(Name:="Costs", RefersToR1C1Local:="=SUM(Sheet1!L1C1;1,5)")
     Debug.Print rates.RefersTo, rates.RefersToLocal, rates.Visible
     Debug.Print costs.RefersTo, costs.RefersToR1C1Local
     rates.RefersToLocal = "=MAX(5,25;3,5)"
-    costs.RefersToR1C1Local = "=SUM(Sheet1!L1C1;2,5)"
+    costs.RefersToR1C1Local = "=SOMME(Sheet1!L1C1;2,5)"
     Range("A1").Value2 = 10
     Range("B1").Formula = "=Rates+Costs"
     Debug.Print Range("B1").Value2
     On Error Resume Next
-    costs.RefersToR1C1Local = "=SUM(L[1]C;3,5)"
+    costs.RefersToR1C1Local = "=SOMME(L[1]C;3,5)"
     Debug.Print Err.Number, costs.RefersToR1C1Local
     Err.Clear
     Names.Add Name:="OtherName", RefersTo:="=10", RefersToLocal:="=20"
@@ -696,10 +696,10 @@ End Sub
         assert_eq!(
             result.immediate_output,
             [
-                "=SUM(1.5,2.5)\t=SUM(1,5;2,5)\tFalse",
-                "=SUM(Sheet1!$A$1,1.5)\t=SUM(Sheet1!L1C1;1,5)",
+                "=SUM(1.5,2.5)\t=SOMME(1,5;2,5)\tFalse",
+                "=SUM(Sheet1!$A$1,1.5)\t=SOMME(Sheet1!L1C1;1,5)",
                 "17.75",
-                "1004\t=SUM(Sheet1!L1C1;2,5)",
+                "1004\t=SOMME(Sheet1!L1C1;2,5)",
                 "1004\t2",
             ]
         );

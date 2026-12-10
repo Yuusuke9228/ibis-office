@@ -249,6 +249,38 @@ fn takes_functions(tokens: &[lexer::Spanned], i: usize) -> bool {
     false
 }
 
+/// Translate built-in call names in formula text with invariant separators.
+/// Qualified calls and procedure parameters may be workbook-defined functions.
+pub fn rewrite_builtin_calls<'a>(
+    formula: &str,
+    mut translate: impl FnMut(&str) -> Option<&'a str>,
+) -> String {
+    let (prefix, text) = formula.strip_prefix('=').map_or(("", formula), |text| ("=", text));
+    let Ok(tokens) = tokenize(text) else {
+        return formula.to_string();
+    };
+    let (parameters, _) = lambda_parameters(&tokens);
+    let mut output = String::with_capacity(formula.len());
+    output.push_str(prefix);
+    let mut at = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        let Token::Word(word) = &token.token else { continue };
+        if tokens.get(index + 1).map(|next| &next.token) != Some(&Token::LParen)
+            || index.checked_sub(1).is_some_and(|before| matches!(tokens[before].token, Token::Sheet { .. }))
+            || parameters.iter().any(|parameter| parameter.eq_ignore_ascii_case(word))
+        {
+            continue;
+        }
+        if let Some(translated) = translate(word) {
+            output.push_str(&text[at..token.start]);
+            output.push_str(translated);
+            at = token.end;
+        }
+    }
+    output.push_str(&text[at..]);
+    output
+}
+
 /// Rewrite only parser-recognised @ operators, never @ inside strings or table brackets.
 fn implicit_to_single_calls(text: &str) -> String {
     if !text.contains('@') { return text.to_string(); }
@@ -1809,6 +1841,18 @@ mod name_scope_tests {
         assert_eq!(rewrite_name_uses("Rate*2+Other", "rate", to_sheet), "'Data 2'!Rate*2+Other");
         let to_book = |s: Option<&str>| s.map(|_| None);
         assert_eq!(rewrite_name_uses("Sheet1!Rate+Rate+SUM(Sheet1!A1)", "Rate", to_book), "Rate+Rate+SUM(Sheet1!A1)");
+    }
+
+    #[test]
+    fn localized_function_calls_respect_formula_tokens_and_local_names() {
+        let translate = |name: &str| name.eq_ignore_ascii_case("SUM").then_some("SOMME");
+        let formula = r#"=SUM(0.5,'SUM'!A1,Table[SUM],OtherBook!SUM(4),"SUM(2)")"#;
+        assert_eq!(
+            super::rewrite_builtin_calls(formula, translate),
+            r#"=SOMME(0.5,'SUM'!A1,Table[SUM],OtherBook!SUM(4),"SUM(2)")"#,
+        );
+        let scoped = "=LET(SUM,LAMBDA(x,x*2),SUM(4))";
+        assert_eq!(super::rewrite_builtin_calls(scoped, translate), scoped);
     }
 
     #[test]
