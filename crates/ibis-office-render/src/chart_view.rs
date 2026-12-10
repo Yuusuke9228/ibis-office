@@ -1857,7 +1857,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                     .filter_map(|(_, v)| v.as_ref().map(|n| n.0.max(0.0)))
                     .sum();
 
-                let second_size_pct = op.and_then(|o| o.second_size).unwrap_or(75).clamp(30, 200) as f32;
+                let second_size_pct = op.and_then(|o| o.second_size).unwrap_or(75).clamp(5, 200) as f32;
                 let size_ratio = second_size_pct / 100.0;
                 let gap_pct = op.and_then(|o| o.gap_width).unwrap_or(100).clamp(20, 400) as f32;
                 let gap_ratio = gap_pct / 100.0;

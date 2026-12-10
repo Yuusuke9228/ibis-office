@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- ChartGroup now reads and writes FirstSliceAngle for 2-D pie and doughnut charts, DoughnutHoleSize for doughnut charts, and SecondPlotSize for Pie of Pie and Bar of Pie. The three chart-group regressions passed, including VBA type and error checks and workbook save/reopen (`target/vba-gates-14/VbaChartGroupPieLayout.log`). 3-D pie rotation and Excel comparison remain open. See [FirstSliceAngle](https://learn.microsoft.com/en-us/office/vba/api/excel.chartgroup.firstsliceangle), [DoughnutHoleSize](https://learn.microsoft.com/en-us/office/vba/api/excel.chartgroup.doughnutholesize) and [SecondPlotSize](https://learn.microsoft.com/en-us/office/vba/api/excel.chartgroup.secondplotsize).
+
 - TabStrip and MultiPage captions render their stored fonts. The designer edits only the TextProps record and updates the owning site's object length, including the internal TabStrip in a MultiPage storage. VBA exposes a separate Font for each control. The save and reload regression verifies captions, page order and independent VBA writes. Twelve UserForm tests passed (`target/vba-gates-14/VbaUserFormTabFonts.log`). See [MS-OFORMS TabStrip TextProps](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/2e122f64-b818-446f-97e2-bb2fa4761a65).
 
 - TextBox, ComboBox and ListBox retain their saved fonts in the designer and preview and expose instance-local Font properties to VBA. The XLSM round-trip regression verifies control contents and font settings. Eleven UserForm tests passed (`target/vba-gates-14/VbaUserFormInputFonts.log`). Native GUI comparison remains pending.

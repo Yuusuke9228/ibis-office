@@ -2718,19 +2718,60 @@ End Sub
 Sub UpdateGap()
     With ActiveSheet.ChartObjects(1).Chart.ChartGroups(1)
         .GapWidth = 500
-        Debug.Print .GapWidth
+        .SecondPlotSize = 5
+        Debug.Print .GapWidth, .SecondPlotSize
         On Error Resume Next
         .Overlap = 10
         Debug.Print Err.Number
+        Err.Clear
+        .SecondPlotSize = 4
+        Debug.Print Err.Number, .SecondPlotSize
     End With
 End Sub
 "#, "UpdateGap", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["500", "1004"]);
+        assert_eq!(result.immediate_output, ["500\t5", "1004", "1004\t5"]);
         let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
         let reopened = open(saved).unwrap();
         let shape = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
         let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
         assert_eq!(chart.groups[0].of_pie.as_ref().unwrap().gap_width, Some(500));
+        assert_eq!(chart.groups[0].of_pie.as_ref().unwrap().second_size, Some(5));
+    }
+
+    #[test]
+    fn vba_chart_groups_round_trip_flat_pie_and_doughnut_layout() {
+        for (kind, has_hole) in [(NewChartKind::Pie, false), (NewChartKind::Doughnut, true)] {
+            let opened = open(chart_workbook_bytes_with_kind(kind)).unwrap();
+            let mut workbook = Document::new(opened.presentation);
+            let sheet = workbook.presentation().slides[0].id;
+            let result = run_workbook_macro(&mut workbook, sheet, r#"
+Sub Layout()
+    With ActiveSheet.ChartObjects(1).Chart.ChartGroups(1)
+        .FirstSliceAngle = 235
+        Debug.Print VarType(.FirstSliceAngle), .FirstSliceAngle
+        On Error Resume Next
+        .FirstSliceAngle = 361
+        Debug.Print Err.Number, .FirstSliceAngle
+        Err.Clear
+        .DoughnutHoleSize = 90
+        Debug.Print Err.Number
+    End With
+End Sub
+"#, "Layout", &[]).unwrap();
+            assert_eq!(result.immediate_output, ["3\t235", "1004\t235", if has_hole { "0" } else { "1004" }]);
+            let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+            let reopened = open(saved).unwrap();
+            let shape = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
+            let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+            use ibis_doc_model::ChartType::{Doughnut, Pie};
+            let expected = if has_hole {
+                Doughnut { first_angle: 235, hole: 90 }
+            } else {
+                Pie { first_angle: 235 }
+            };
+            assert_eq!(chart.groups[0].kind, expected);
+            assert_eq!(chart.groups[0].series.len(), 1);
+        }
     }
 
     #[test]

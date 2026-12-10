@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::ops::RangeInclusive;
+
 use ibis_doc_model::{ChartGroup, ChartType, Command, ShapeKind};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
@@ -89,7 +91,7 @@ impl WorksheetHost<'_> {
             (_, "application") => Value::Object(APPLICATION_OBJECT),
             (_, "creator") => Value::Long(XL_CREATOR_CODE),
             (0, "count") => Value::Long(chart.groups.len() as i32),
-            (1.., "gapwidth" | "overlap") => {
+            (1.., name) if layout_limits(name).is_some() => {
                 let group = chart.groups.get(index - 1).ok_or_else(missing_group)?;
                 Value::Long(layout_property(group, name)?)
             }
@@ -111,9 +113,9 @@ impl WorksheetHost<'_> {
                 "Chart group properties take no arguments",
             ));
         }
-        if index == 0 || !matches!(name, "gapwidth" | "overlap") {
-            return Err(HostError::new(438, "Unknown writable chart group property"));
-        }
+        let limits = layout_limits(name)
+            .filter(|_| index != 0)
+            .ok_or_else(|| HostError::new(438, "Unknown writable chart group property"))?;
         let (sheet, id) = self.ranges.charts[slot as usize];
         self.require_drawing_edit(sheet)?;
         let mut chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?.clone();
@@ -122,12 +124,7 @@ impl WorksheetHost<'_> {
         let value = value
             .into_long()
             .map_err(|(number, message)| HostError::new(number, message))?;
-        let valid = if name == "gapwidth" {
-            0..=500
-        } else {
-            -100..=100
-        };
-        if !valid.contains(&value) {
+        if !limits.contains(&value) {
             return Err(HostError::new(
                 1004,
                 "Chart group layout value is out of range",
@@ -138,9 +135,16 @@ impl WorksheetHost<'_> {
         }
         match (&mut group.kind, name) {
             (ChartType::Bar { gap_width, .. }, "gapwidth") => *gap_width = value as u32,
-            (ChartType::Bar { overlap, .. }, _) => *overlap = value,
+            (ChartType::Bar { overlap, .. }, "overlap") => *overlap = value,
+            (ChartType::Pie { first_angle } | ChartType::Doughnut { first_angle, .. }, "firstsliceangle") => {
+                *first_angle = value as u32;
+            }
+            (ChartType::Doughnut { hole, .. }, "doughnutholesize") => *hole = value as u32,
             (ChartType::OfPie { .. }, "gapwidth") => {
                 group.of_pie.get_or_insert_with(Default::default).gap_width = Some(value as u16);
+            }
+            (ChartType::OfPie { .. }, "secondplotsize") => {
+                group.of_pie.get_or_insert_with(Default::default).second_size = Some(value as u16);
             }
             _ => unreachable!("layout property already validated"),
         }
@@ -155,15 +159,34 @@ impl WorksheetHost<'_> {
     }
 }
 
+fn layout_limits(name: &str) -> Option<RangeInclusive<i32>> {
+    Some(match name {
+        "gapwidth" => 0..=500,
+        "overlap" => -100..=100,
+        "firstsliceangle" => 0..=360,
+        "doughnutholesize" => 10..=90,
+        "secondplotsize" => 5..=200,
+        _ => return None,
+    })
+}
+
 fn layout_property(group: &ChartGroup, name: &str) -> Result<i32, HostError> {
     match (group.kind, name) {
         (ChartType::Bar { gap_width, .. }, "gapwidth") => Ok(gap_width as i32),
         (ChartType::Bar { overlap, .. }, "overlap") if group.three_d.is_none() => Ok(overlap),
+        (ChartType::Pie { first_angle } | ChartType::Doughnut { first_angle, .. }, "firstsliceangle")
+            if group.three_d.is_none() => Ok(first_angle as i32),
+        (ChartType::Doughnut { hole, .. }, "doughnutholesize") => Ok(hole as i32),
         (ChartType::OfPie { .. }, "gapwidth") => Ok(group
             .of_pie
             .as_ref()
             .and_then(|group| group.gap_width)
             .unwrap_or(150) as i32),
+        (ChartType::OfPie { .. }, "secondplotsize") => Ok(group
+            .of_pie
+            .as_ref()
+            .and_then(|group| group.second_size)
+            .unwrap_or(75) as i32),
         _ => Err(HostError::new(
             1004,
             "This chart type does not expose that layout property",

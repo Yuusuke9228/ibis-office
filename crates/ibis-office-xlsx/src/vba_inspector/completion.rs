@@ -943,6 +943,9 @@ fn members(kind: Kind) -> &'static [Member] {
             member("Parent", Chart),
             property("GapWidth", "Long"),
             property("Overlap", "Long"),
+            property("FirstSliceAngle", "Long"),
+            property("DoughnutHoleSize", "Long"),
+            property("SecondPlotSize", "Long"),
             property("Creator", "Long"),
         ] },
         SeriesCollection => {

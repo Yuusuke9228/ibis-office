@@ -4474,6 +4474,13 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
         if let (ibis_doc_model::ChartType::Radar { .. }, ibis_doc_model::ChartType::Radar { style: n_style }) = (&eg.kind, &ng.kind) {
             eg.kind = ibis_doc_model::ChartType::Radar { style: *n_style };
         }
+        if matches!(
+            (eg.kind, ng.kind),
+            (ibis_doc_model::ChartType::Pie { .. }, ibis_doc_model::ChartType::Pie { .. })
+                | (ibis_doc_model::ChartType::Doughnut { .. }, ibis_doc_model::ChartType::Doughnut { .. })
+        ) {
+            eg.kind = ng.kind;
+        }
         if let (ibis_doc_model::ChartType::OfPie { .. }, ibis_doc_model::ChartType::OfPie { kind: n_kind }) = (&eg.kind, &ng.kind) {
             eg.kind = ibis_doc_model::ChartType::OfPie { kind: *n_kind };
             if let (Some(eo), Some(no)) = (eg.of_pie.as_mut(), ng.of_pie.as_ref()) {
@@ -4945,7 +4952,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
             }
         }
     }
-    // Update gapWidth, overlap, and data labels for each group / series if changed.
+    // Update layout settings and data labels for each group and series.
     let mut old_series = old.groups.iter().flat_map(|g| &g.series);
     let mut new_series = new.groups.iter().flat_map(|g| &g.series);
     let group_elements: Vec<NodeId> = doc.elements(plot).filter(|&x| {
@@ -4980,6 +4987,30 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                         place(doc, g_el, e, &["serLines", "axId", "extLst"]);
                     }
                 }
+            }
+            let mut update_layout_value = |name, old, new: u32, before: &[&str]| {
+                if old == new {
+                    return;
+                }
+                if let Some(element) = doc.child(g_el, name) {
+                    doc.set_attr(element, "val", &new.to_string());
+                } else {
+                    let element = valued(doc, name, &new.to_string());
+                    place(doc, g_el, element, before);
+                }
+            };
+            use ibis_doc_model::ChartType::{Doughnut, Pie};
+            match (old_g.kind, new_g.kind) {
+                (Pie { first_angle: old }, Pie { first_angle: new })
+                    if new_g.three_d.is_none() =>
+                {
+                    update_layout_value("firstSliceAng", old, new, &["extLst"]);
+                }
+                (Doughnut { first_angle: old, hole: old_hole }, Doughnut { first_angle: new, hole: new_hole }) => {
+                    update_layout_value("firstSliceAng", old, new, &["holeSize", "extLst"]);
+                    update_layout_value("holeSize", old_hole, new_hole, &["extLst"]);
+                }
+                _ => {}
             }
             if let (ibis_doc_model::ChartType::Radar { style: o_style }, ibis_doc_model::ChartType::Radar { style: n_style }) = (&old_g.kind, &new_g.kind) {
                 if o_style != n_style {
