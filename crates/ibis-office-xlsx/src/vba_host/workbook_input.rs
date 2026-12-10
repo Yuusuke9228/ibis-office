@@ -177,6 +177,17 @@ fn writable_name<'a>(
     Ok(filename)
 }
 
+pub(super) fn file_info(
+    workbook: Option<&str>,
+    input: &str,
+) -> Result<(PathBuf, Metadata, i16), HostError> {
+    let path = qualified_path(workbook, input)?;
+    let (_file, metadata) = open_permitted(workbook, input)?;
+    let name = path.file_name().ok_or_else(permission_denied)?;
+    let attributes = attribute_bits(name, &metadata);
+    Ok((path, metadata, attributes))
+}
+
 pub(super) fn modified_time(workbook: Option<&str>, input: &str) -> Result<SystemTime, HostError> {
     let (_file, metadata) = open_permitted(workbook, input)?;
     metadata

@@ -168,6 +168,7 @@ enum Kind {
     Control,
     Dictionary,
     FileSystemObject,
+    File,
     TextStream,
     RegExp,
     RegExpMatches,
@@ -212,6 +213,7 @@ fn members(kind: Kind) -> &'static [Member] {
         FileSystemObject => const { &[
             property("BuildPath", "(Path As String, Name As String) As String"),
             property("FileExists", "(FileSpec As String) As Boolean"),
+            method("GetFile", File, "(FileSpec As String) As File"),
             property("FolderExists", "(FolderSpec As String) As Boolean"),
             property("GetAbsolutePathName", "(PathSpec As String) As String"),
             property("GetBaseName", "(PathSpec As String) As String"),
@@ -221,6 +223,13 @@ fn members(kind: Kind) -> &'static [Member] {
             property("GetParentFolderName", "(PathSpec As String) As String"),
             method("OpenTextFile", TextStream, "(FileName, [IOMode], [Create], [Format]) As TextStream"),
             method("CreateTextFile", TextStream, "(FileName, [Overwrite], [Unicode]) As TextStream"),
+        ] },
+        File => const { &[
+            property("Name", "String"), property("Path", "String"),
+            property("Size", "Variant"), property("Attributes", "Long"),
+            property("DateCreated", "Date"), property("DateLastAccessed", "Date"),
+            property("DateLastModified", "Date"),
+            method("OpenAsTextStream", TextStream, "([IOMode], [Format]) As TextStream"),
         ] },
         TextStream => const { &[
             property("AtEndOfLine", "Boolean"), property("AtEndOfStream", "Boolean"),
@@ -2361,6 +2370,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "collection" => Kind::Collection,
         "dictionary" => Kind::Dictionary,
         "filesystemobject" => Kind::FileSystemObject,
+        "file" => Kind::File,
         "textstream" => Kind::TextStream,
         "regexp" => Kind::RegExp,
         "matchcollection" => Kind::RegExpMatches,

@@ -9212,22 +9212,29 @@ End Sub
         classes.sort_unstable();
         assert_eq!(classes, [
             ("Dictionary", "Scripting.Dictionary"),
+            ("File", ""),
             ("FileSystemObject", "Scripting.FileSystemObject"),
             ("ScriptTools.Dictionary", "Scripting.Dictionary"),
+            ("ScriptTools.File", ""),
             ("ScriptTools.FileSystemObject", "Scripting.FileSystemObject"),
             ("ScriptTools.TextStream", ""),
             ("TextStream", ""),
         ]);
         let mut runner = super::WorkbookMacro::load_with_bindings(r#"
 Sub Probe()
-    Dim fs As ScriptTools.FileSystemObject, stream As ScriptTools.TextStream
+    Dim fs As ScriptTools.FileSystemObject, stream As ScriptTools.TextStream, localFile As ScriptTools.File
     Set fs = New ScriptTools.FileSystemObject
-    Debug.Print fs.GetBaseName("table.csv"), stream Is Nothing
+    Set localFile = fs.GetFile(FileSpec:="table.csv")
+    Set stream = localFile.OpenAsTextStream()
+    Debug.Print fs.GetBaseName(localFile.Name), TypeName(localFile), stream.ReadAll
+    stream.Close
 End Sub
 "#, &[], &bindings).unwrap();
         let mut document = ibis_doc_model::Document::new(reopened.presentation.clone());
+        document.set_file(Some(folder.path().join("ReferenceProbe.xlsm").to_str().unwrap().into()));
+        std::fs::write(folder.path().join("table.csv"), "sample").unwrap();
         let sheet = document.presentation().slides[0].id;
-        assert_eq!(runner.invoke(&mut document, sheet, "Probe", &[]).unwrap().immediate_output, ["table\tTrue"]);
+        assert_eq!(runner.invoke(&mut document, sheet, "Probe", &[]).unwrap().immediate_output, ["table\tFile\tsample"]);
 
         assert!(super::writer::edit_references(new_project.clone(), &change()).is_err());
         let builtin = entries

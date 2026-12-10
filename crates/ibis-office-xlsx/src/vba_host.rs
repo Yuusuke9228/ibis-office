@@ -8434,6 +8434,9 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.file_system_objects.stream_index(object).is_some() {
             return Some("TextStream");
         }
+        if self.ranges.file_system_objects.file_index(object).is_some() {
+            return Some("File");
+        }
         if self.header_footer_picture_object(object).is_some() {
             return Some("Graphic");
         }
@@ -8916,6 +8919,10 @@ impl Host for WorksheetHost<'_> {
         match (class, name) {
             ("worksheetfunction", "creator") => Some(3),
             ("application", "international") => Some(12),
+            ("file", "datecreated" | "datelastmodified" | "datelastaccessed") => Some(7),
+            ("file", "name" | "path") => Some(8),
+            ("file", "attributes") => Some(3),
+            ("file", "size") => Some(12),
             ("worksheetfunction", function) => worksheet_function_vartype(function),
             ("pivottables" | "pivotfields" | "pivotitems", "count")
             | ("pivotfield", "position" | "orientation" | "function")
@@ -8941,6 +8948,9 @@ impl Host for WorksheetHost<'_> {
     ) -> Option<&'static str> {
         match (receiver, name) {
             (Some("image"), "picture") if !indexed => Some("picture"),
+            (Some("filesystemobject"), "getfile") => Some("file"),
+            (Some("file"), "openastextstream")
+            | (Some("filesystemobject"), "opentextfile" | "createtextfile") => Some("textstream"),
             (None, "me") if !indexed => self.me.map(|object| {
                 if object == WORKBOOK_OBJECT { "workbook" } else { "worksheet" }
             }),
@@ -9243,6 +9253,9 @@ impl Host for WorksheetHost<'_> {
         }
         if object_type == Some("FileSystemObject") {
             return file_system_object::parameters(name);
+        }
+        if object_type == Some("File") && name == "openastextstream" {
+            return &["iomode", "format"];
         }
         if object_type == Some("TextStream") {
             return match name {
@@ -9631,6 +9644,9 @@ impl Host for WorksheetHost<'_> {
             return self.tab_member(object, name, arguments);
         }
         if self.ranges.file_system_objects.contains(object) {
+            if name == "getfile" {
+                return self.ranges.file_system_objects.file(self.book_path.as_deref(), arguments);
+            }
             if matches!(name, "opentextfile" | "createtextfile") {
                 #[cfg(not(target_family = "wasm"))]
                 {
@@ -9646,6 +9662,12 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(index) = self.ranges.file_system_objects.stream_index(object) {
             return self.ranges.file_system_objects.stream_member(index, name, arguments);
+        }
+        if let Some(index) = self.ranges.file_system_objects.file_index(object) {
+            let code_page = self.ansi_code_page();
+            return self.ranges.file_system_objects.file_member(
+                index, self.book_path.as_deref(), name, arguments, code_page, self.debugger.is_none(),
+            );
         }
         if object == WORKSHEET_FUNCTION_OBJECT {
             return match (name, arguments) {

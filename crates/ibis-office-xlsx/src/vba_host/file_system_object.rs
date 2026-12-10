@@ -5,12 +5,14 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 const BASE: u64 = (1 << 58) | (1 << 49);
 const MAX_OBJECTS: u64 = 4096;
 const STREAM_BASE: u64 = BASE | (1 << 32);
+const FILE_BASE: u64 = BASE | (1 << 33);
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Objects {
     roots: u64,
     streams: Vec<Option<TextStream>>,
+    files: Vec<std::path::PathBuf>,
     open_units: usize,
 }
 
@@ -26,6 +28,97 @@ impl Objects {
 
     pub(super) fn contains(&self, handle: ObjectHandle) -> bool {
         (BASE..BASE + self.roots).contains(&handle.0)
+    }
+
+    pub(super) fn file_index(&self, handle: ObjectHandle) -> Option<usize> {
+        let index = usize::try_from(handle.0.checked_sub(FILE_BASE)?).ok()?;
+        (index < self.files.len()).then_some(index)
+    }
+
+    pub(super) fn file(
+        &mut self,
+        workbook: Option<&str>,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let input = match arguments {
+            [] | [Value::Missing] => return Err(HostError::new(449, "GetFile requires FileSpec")),
+            [Value::Text(path)] => path,
+            [_] => return Err(HostError::new(13, "GetFile requires a file path")),
+            _ => return Err(HostError::new(450, "GetFile takes one argument")),
+        };
+        let (path, _, _) = super::workbook_input::file_info(workbook, input)?;
+        if self.files.len() == MAX_OBJECTS as usize {
+            return Err(HostError::new(28, "VBA File object limit exceeded"));
+        }
+        let handle = ObjectHandle(FILE_BASE + self.files.len() as u64);
+        self.files.push(path);
+        Ok(Some(Value::Object(handle)))
+    }
+
+    pub(super) fn file_member(
+        &mut self,
+        index: usize,
+        workbook: Option<&str>,
+        name: &str,
+        arguments: &[Value],
+        code_page: u16,
+        allow_writes: bool,
+    ) -> Result<Option<Value>, HostError> {
+        let input = self.files[index]
+            .to_str()
+            .ok_or_else(|| HostError::new(75, "Invalid file name"))?;
+        if name == "openastextstream" {
+            if arguments.len() > 2 {
+                return Err(HostError::new(
+                    450,
+                    "OpenAsTextStream takes at most two arguments",
+                ));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            return self.open_text_file(
+                workbook,
+                "opentextfile",
+                &[
+                    Value::Text(input.to_owned()),
+                    arguments.first().cloned().unwrap_or(Value::Missing),
+                    Value::Boolean(false),
+                    arguments.get(1).cloned().unwrap_or(Value::Missing),
+                ],
+                code_page,
+                allow_writes,
+            );
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = (code_page, allow_writes);
+                return Err(HostError::new(70, "The file system is unavailable"));
+            }
+        }
+        let (path, metadata, attributes) = super::workbook_input::file_info(workbook, input)?;
+        let timestamp = |time: std::io::Result<std::time::SystemTime>| {
+            let time = time.map_err(|error| HostError::new(75, error.to_string()))?;
+            Value::from_system_time(time)
+                .map_err(|(number, message)| HostError::new(number, message))
+        };
+        let value = match name {
+            "name" => Value::Text(
+                path.file_name()
+                    .ok_or_else(|| HostError::new(75, "Invalid file name"))?
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            "path" => Value::Text(path.to_string_lossy().into_owned()),
+            "size" => i32::try_from(metadata.len())
+                .map_or_else(|_| Value::Double(metadata.len() as f64), Value::Long),
+            "attributes" => Value::Long(i32::from(attributes)),
+            "datecreated" => timestamp(metadata.created())?,
+            "datelastmodified" => timestamp(metadata.modified())?,
+            "datelastaccessed" => timestamp(metadata.accessed())?,
+            _ => return Ok(None),
+        };
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "File properties take no arguments"));
+        }
+        Ok(Some(value))
     }
 
     pub(super) fn stream_index(&self, handle: ObjectHandle) -> Option<usize> {
@@ -407,7 +500,7 @@ pub(super) fn parameters(name: &str) -> &'static [&'static str] {
         "buildpath" => &["path", "name"],
         "opentextfile" => &["filename", "iomode", "create", "format"],
         "createtextfile" => &["filename", "overwrite", "unicode"],
-        "fileexists" => &["filespec"],
+        "fileexists" | "getfile" => &["filespec"],
         "folderexists" => &["folderspec"],
         "getabsolutepathname"
         | "getbasename"
@@ -650,6 +743,69 @@ End Sub
                 "62"
             ]
         );
+    }
+
+    #[test]
+    fn vba_file_system_object_getfile_reads_live_properties_and_opens_text_stream() {
+        let directory = tempfile::tempdir().unwrap();
+        let workbook = directory.path().join("Book.xlsm");
+        let data = directory.path().join("Report.txt");
+        std::fs::write(&data, "stage").unwrap();
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(workbook.to_str().unwrap().into()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private item As Object
+Sub Remember()
+    Dim fs As Object, stream As Object
+    Set fs = CreateObject("Scripting.FileSystemObject")
+    Set item = fs.GetFile(FileSpec:="Report.txt")
+    Debug.Print TypeName(item), item.Name, item.Size, VarType(item.DateLastModified)
+    Debug.Print item.DateLastModified = FileDateTime("Report.txt")
+    Set stream = item.OpenAsTextStream(IOMode:=1)
+    Debug.Print stream.ReadAll()
+    stream.Close
+    On Error Resume Next
+    Set item = fs.GetFile("Missing.txt")
+    Debug.Print Err.Number
+    Err.Clear
+    Set stream = fs.GetFile("../Private.txt")
+    Debug.Print Err.Number
+End Sub
+Sub CheckSize()
+    Debug.Print item.Size
+End Sub
+Sub CheckDenied()
+    On Error Resume Next
+    Dim size As Long
+    size = item.Size
+    Debug.Print Err.Number
+End Sub
+"#;
+        let mut runner = super::super::WorkbookMacro::load(source).unwrap();
+        let first = runner
+            .invoke(&mut document, sheet, "Remember", &[])
+            .unwrap();
+        assert_eq!(
+            first.immediate_output,
+            ["File\tReport.txt\t5\t7", "True", "stage", "53", "70"]
+        );
+        std::fs::write(&data, "updated report").unwrap();
+        let changed = runner
+            .invoke(&mut document, sheet, "CheckSize", &[])
+            .unwrap();
+        assert_eq!(changed.immediate_output, ["14"]);
+        #[cfg(unix)]
+        {
+            let outside = tempfile::NamedTempFile::new().unwrap();
+            std::fs::remove_file(&data).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &data).unwrap();
+            let denied = runner
+                .invoke(&mut document, sheet, "CheckDenied", &[])
+                .unwrap();
+            assert_eq!(denied.immediate_output, ["70"]);
+        }
     }
 
     #[test]

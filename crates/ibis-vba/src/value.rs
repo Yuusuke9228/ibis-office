@@ -430,6 +430,10 @@ impl VbaRecord {
 }
 
 impl Value {
+    /// Convert a system timestamp to a VBA Date in the system time zone.
+    pub fn from_system_time(time: std::time::SystemTime) -> Result<Self, (u16, &'static str)> {
+        crate::date::from_system_time(time).map(Self::Date)
+    }
 
 }
 
