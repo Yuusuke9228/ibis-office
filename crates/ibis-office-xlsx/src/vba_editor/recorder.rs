@@ -44,6 +44,10 @@ pub(crate) struct Recording {
     copied_from: Option<(SlideId, CellRange, Arc<ibis_doc_model::Sheet>)>,
 }
 
+fn worksheet_order(book: &Presentation) -> Vec<Option<SlideId>> {
+    book.workbook.iter().flat_map(|workbook| workbook.sheets.iter().map(|entry| entry.slide)).collect()
+}
+
 impl Recording {
     pub(super) fn relative(selection: &WorkbookSelection) -> Self {
         Self {
@@ -120,13 +124,16 @@ impl Recording {
                     continue;
                 }
                 Command::Sheet(SheetCommand::MoveSheet { sheet, to }) => {
-                    let order = sheet_order.get_or_insert_with(|| {
-                        book.workbook
-                            .iter()
-                            .flat_map(|workbook| workbook.sheets.iter().map(|entry| entry.slide))
-                            .collect::<Vec<_>>()
-                    });
+                    let order = sheet_order.get_or_insert_with(|| worksheet_order(book));
                     capture.record_sheet_move(book, order, *sheet, *to);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::CopySheet { sheet, name, new_slide, .. }) => {
+                    let order = sheet_order.get_or_insert_with(|| worksheet_order(book));
+                    capture.record_sheet_copy(book, order, *sheet, *new_slide, name);
                     if capture.overflowed {
                         return capture;
                     }
@@ -1164,6 +1171,39 @@ impl Recording {
         } else {
             Some("ThisWorkbook")
         }
+    }
+
+    fn record_sheet_copy(
+        &mut self,
+        book: &Presentation,
+        order: &mut Vec<Option<SlideId>>,
+        source: SlideId,
+        copy: SlideId,
+        name: &str,
+    ) {
+        let Some(index) = order.iter().position(|entry| *entry == Some(source)) else {
+            self.skipped += 1;
+            return;
+        };
+        // The grid's CopySheet command copies worksheet data. VBA also copies
+        // drawing objects, so only record this operation for an ordinary grid.
+        if book.slide(source).is_none_or(|slide| {
+            slide.shapes.iter().any(|shape| !matches!(shape.kind, ibis_doc_model::ShapeKind::Sheet(_)))
+        }) {
+            self.skipped += 1;
+            return;
+        }
+        if !self.select_sheet(book, source) || !self.reserve_writes(2) {
+            return;
+        }
+        let receiver = self.worksheet_receiver(source);
+        self.write_statement(&format!("{receiver}.Copy After:={receiver}"));
+        self.write_statement(&format!("Set recordedSheet = ThisWorkbook.Sheets({receiver}.Index + 1)"));
+        self.current_sheet = Some(copy);
+        self.write_text(name);
+        self.write_statement("recordedSheet.Name = recordedText");
+        self.renamed_in_batch.insert(copy, name.to_owned());
+        order.insert(index + 1, Some(copy));
     }
 
     fn record_sheet_move(
@@ -2788,6 +2828,51 @@ End Sub"#;
             assert!(actual.undo());
             assert_eq!(actual.presentation(), &original);
         }
+    }
+
+    #[test]
+    fn vba_recorder_replays_copied_sheets_and_edits_the_new_worksheet() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let first = expected.presentation().slides[0].id;
+        let copy = expected.ids().new_slide_id();
+        let shape = expected.ids().new_shape_id();
+        expected.execute(vec![Command::Sheet(SheetCommand::SetCells {
+            sheet: first,
+            edits: vec![CellEdit {
+                row: 0, column: 0, input: CellInput::Value(CellValue::Number(42.)),
+            }],
+        })]).unwrap();
+        let original = expected.presentation().clone();
+        let commands = [
+            SheetCommand::CopySheet { sheet: first, name: "月次控え".into(), new_slide: copy, shape },
+            SheetCommand::SetCells {
+                sheet: copy,
+                edits: vec![CellEdit {
+                    row: 0, column: 1, input: CellInput::Formula("A1+1".into()),
+                }],
+            },
+            SheetCommand::MoveSheet { sheet: copy, to: 0 },
+        ].map(Command::Sheet);
+        expected.execute(commands.to_vec()).unwrap();
+        let mut recording = Recording::default();
+        recording.append(recording.capture(&commands, &original));
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains(".Copy After:="));
+        let mut actual = Document::new(original.clone());
+        crate::vba_host::run_workbook_macro(&mut actual, first, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        let book = actual.presentation().workbook.as_ref().unwrap();
+        assert_eq!(book.sheets[0].name, "月次控え");
+        let copied = ibis_doc_model::sheet_calc::worksheet_by_id(
+            actual.presentation(), book.sheets[0].worksheet_id().unwrap(),
+        ).unwrap();
+        assert_eq!(copied.cell(0, 0).unwrap().value, CellValue::Number(42.));
+        assert_eq!(copied.cell(0, 1).unwrap().value, CellValue::Number(43.));
+        assert_eq!(actual.undo_len(), 1);
+        assert!(actual.undo());
+        assert_eq!(actual.presentation().slides, original.slides);
+        assert_eq!(actual.presentation().workbook, original.workbook);
     }
 
     #[test]
