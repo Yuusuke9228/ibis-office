@@ -2775,6 +2775,34 @@ End Sub
     }
 
     #[test]
+    fn vba_chart_groups_round_trip_three_dimensional_pie_rotation() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Pie3D)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let slide = &workbook.presentation().slides[0];
+        let sheet = slide.id;
+        let shape = super::chart_shapes(slide).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        let mut expected_view = chart.groups[0].three_d.unwrap();
+        let result = run_workbook_macro(&mut workbook, sheet, r#"
+Sub Layout()
+    With ActiveSheet.ChartObjects(1).Chart.ChartGroups(1)
+        Debug.Print .FirstSliceAngle
+        .FirstSliceAngle = 360
+        Debug.Print .FirstSliceAngle
+    End With
+End Sub
+"#, "Layout", &[]).unwrap();
+        assert_eq!(result.immediate_output, [expected_view.rot_y.to_string(), "360".into()]);
+        expected_view.rot_y = 360;
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let shape = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        assert_eq!(chart.groups[0].three_d, Some(expected_view));
+        assert!(matches!(chart.groups[0].kind, ibis_doc_model::ChartType::Pie { first_angle: 0 }));
+    }
+
+    #[test]
     fn vba_embedded_chart_plot_options_refresh_hidden_data_and_round_trip() {
         let opened = open(chart_workbook_bytes()).unwrap();
         let mut workbook = Document::new(opened.presentation);

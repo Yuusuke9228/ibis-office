@@ -136,9 +136,11 @@ impl WorksheetHost<'_> {
         match (&mut group.kind, name) {
             (ChartType::Bar { gap_width, .. }, "gapwidth") => *gap_width = value as u32,
             (ChartType::Bar { overlap, .. }, "overlap") => *overlap = value,
-            (ChartType::Pie { first_angle } | ChartType::Doughnut { first_angle, .. }, "firstsliceangle") => {
-                *first_angle = value as u32;
-            }
+            (ChartType::Pie { first_angle }, "firstsliceangle") => match group.three_d.as_mut() {
+                Some(view) => view.rot_y = value,
+                None => *first_angle = value as u32,
+            },
+            (ChartType::Doughnut { first_angle, .. }, "firstsliceangle") => *first_angle = value as u32,
             (ChartType::Doughnut { hole, .. }, "doughnutholesize") => *hole = value as u32,
             (ChartType::OfPie { .. }, "gapwidth") => {
                 group.of_pie.get_or_insert_with(Default::default).gap_width = Some(value as u16);
@@ -174,8 +176,10 @@ fn layout_property(group: &ChartGroup, name: &str) -> Result<i32, HostError> {
     match (group.kind, name) {
         (ChartType::Bar { gap_width, .. }, "gapwidth") => Ok(gap_width as i32),
         (ChartType::Bar { overlap, .. }, "overlap") if group.three_d.is_none() => Ok(overlap),
-        (ChartType::Pie { first_angle } | ChartType::Doughnut { first_angle, .. }, "firstsliceangle")
-            if group.three_d.is_none() => Ok(first_angle as i32),
+        (ChartType::Pie { first_angle }, "firstsliceangle") => {
+            Ok(group.three_d.map_or(first_angle as i32, |view| view.rot_y))
+        }
+        (ChartType::Doughnut { first_angle, .. }, "firstsliceangle") => Ok(first_angle as i32),
         (ChartType::Doughnut { hole, .. }, "doughnutholesize") => Ok(hole as i32),
         (ChartType::OfPie { .. }, "gapwidth") => Ok(group
             .of_pie

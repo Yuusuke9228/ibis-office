@@ -4623,19 +4623,23 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                         node
                     }
                 };
-                let set_or_insert = |doc: &mut XmlDocument, parent: NodeId, name: &str, val: &str, order: &[&str]| {
-                    if let Some(child) = doc.child(parent, name) {
-                        doc.set_attr(child, "val", val);
+                const VIEW3D_ORDER: &[&str] = &["rotX", "hPercent", "rotY", "depthPercent", "rAngAx", "perspective", "extLst"];
+                let mut update = |index: usize, old: Option<i32>, new: i32| {
+                    if old == Some(new) {
+                        return;
+                    }
+                    let name = VIEW3D_ORDER[index];
+                    if let Some(child) = doc.child(v, name) {
+                        doc.set_attr(child, "val", &new.to_string());
                     } else {
-                        let child = valued(doc, name, val);
-                        place(doc, parent, child, order);
+                        let child = valued(doc, name, &new.to_string());
+                        place(doc, v, child, &VIEW3D_ORDER[index + 1..]);
                     }
                 };
-                const VIEW3D_ORDER: &[&str] = &["rotX", "hPercent", "rotY", "depthPercent", "rAngAx", "perspective", "extLst"];
-                set_or_insert(doc, v, "rotX", &v3d.rot_x.to_string(), VIEW3D_ORDER);
-                set_or_insert(doc, v, "rotY", &v3d.rot_y.to_string(), VIEW3D_ORDER);
-                set_or_insert(doc, v, "rAngAx", if v3d.right_angle_axes { "1" } else { "0" }, VIEW3D_ORDER);
-                set_or_insert(doc, v, "depthPercent", &v3d.depth_percent.to_string(), VIEW3D_ORDER);
+                update(0, old_v3d.map(|view| view.rot_x), v3d.rot_x);
+                update(2, old_v3d.map(|view| view.rot_y), v3d.rot_y);
+                update(3, old_v3d.map(|view| view.depth_percent as i32), v3d.depth_percent as i32);
+                update(4, old_v3d.map(|view| i32::from(view.right_angle_axes)), i32::from(v3d.right_angle_axes));
             }
             None => {
                 if let Some(node) = existing {

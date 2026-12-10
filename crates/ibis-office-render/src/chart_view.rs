@@ -1710,7 +1710,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                     } else { 0.0 };
                     let radius = radius / (1.0 + most);
                     let label_radius = label_radius / (1.0 + most);
-                    let mut angle = first_angle as f32;
+                    let mut angle = tilt.map_or(first_angle as f32, |view| view.rot_y as f32);
                     for (ci, value) in series.values.iter().enumerate() {
                         let Some(value) = value.map(|n| n.0).filter(|v| *v > 0.0) else { continue };
                         let sweep = (value / total) as f32 * 360.0;
