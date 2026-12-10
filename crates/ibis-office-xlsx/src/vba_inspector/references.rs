@@ -319,6 +319,23 @@ const EXCEL_ENUMS: Enumerations = &[
     ("XlLookAt", &[("xlWhole", 1), ("xlPart", 2)]),
     ("XlSearchOrder", &[("xlByRows", 1), ("xlByColumns", 2)]),
     ("XlSearchDirection", &[("xlNext", 1), ("xlPrevious", 2)]),
+    ("XlLink", &[("xlExcelLinks", 1), ("xlOLELinks", 2), ("xlPublishers", 5), ("xlSubscribers", 6)]),
+    ("XlLinkType", &[("xlLinkTypeExcelLinks", 1), ("xlLinkTypeOLELinks", 2)]),
+    ("XlColorIndex", &[("xlColorIndexAutomatic", -4105), ("xlColorIndexNone", -4142)]),
+    ("XlBordersIndex", &[
+        ("xlDiagonalDown", 5), ("xlDiagonalUp", 6), ("xlEdgeLeft", 7), ("xlEdgeTop", 8),
+        ("xlEdgeBottom", 9), ("xlEdgeRight", 10), ("xlInsideVertical", 11), ("xlInsideHorizontal", 12),
+    ]),
+    ("XlBorderWeight", &[("xlHairline", 1), ("xlThin", 2), ("xlMedium", -4138), ("xlThick", 4)]),
+    ("XlThemeColor", &[
+        ("xlThemeColorDark1", 1), ("xlThemeColorLight1", 2), ("xlThemeColorDark2", 3), ("xlThemeColorLight2", 4),
+        ("xlThemeColorAccent1", 5), ("xlThemeColorAccent2", 6), ("xlThemeColorAccent3", 7), ("xlThemeColorAccent4", 8),
+        ("xlThemeColorAccent5", 9), ("xlThemeColorAccent6", 10), ("xlThemeColorHyperlink", 11), ("xlThemeColorFollowedHyperlink", 12),
+    ]),
+    ("XlDataLabelsType", &[
+        ("xlDataLabelsShowNone", -4142), ("xlDataLabelsShowValue", 2), ("xlDataLabelsShowPercent", 3),
+        ("xlDataLabelsShowLabel", 4), ("xlDataLabelsShowLabelAndPercent", 5), ("xlDataLabelsShowBubbleSizes", 6),
+    ]),
     ("XlConsolidationFunction", &[
         ("xlAverage", -4106), ("xlCount", -4112), ("xlCountNums", -4113),
         ("xlDistinctCount", 11), ("xlMax", -4136), ("xlMin", -4139),
@@ -1713,6 +1730,8 @@ Sub Main()
     Dim pageOrder As Excel.XlOrder
     Dim printedErrors As Excel.XlPrintErrors
     Dim breakType As Excel.XlPageBreak
+    Dim linked As Excel.XlLinkType, theme As Excel.XlThemeColor
+    Dim labelType As Excel.XlDataLabelsType
     calc = Excel.XlCalculation.xlCalculationManual
     ref = Excel.XlReferenceStyle.xlR1C1
     kind = Excel.XlFindLookIn.xlValues
@@ -1733,6 +1752,11 @@ Sub Main()
         .PrintErrors = printedErrors
         Debug.Print .Orientation, .Order, .PrintErrors, .PaperSize
     End With
+    linked = Excel.XlLinkType.xlLinkTypeExcelLinks
+    theme = Excel.XlThemeColor.xlThemeColorHyperlink
+    labelType = Excel.XlDataLabelsType.xlDataLabelsShowBubbleSizes
+    Range("H2").BorderAround ThemeColor:=theme
+    Debug.Print IsEmpty(ThisWorkbook.LinkSources(Type:=linked)), Range("H2").Borders(xlEdgeTop).ThemeColor, labelType
 End Sub
 "#, &[], &[], &constants).unwrap();
         let mut runner = crate::vba_host::WorkbookMacro::load_parsed_with_bindings(&module, &[], &[]).unwrap();
@@ -1740,7 +1764,7 @@ End Sub
         let mut book = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = book.presentation().slides[0].id;
         let result = runner.invoke(&mut book, sheet, "Main", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["-4135\tR2C2", "2\t2\t2\t8"]);
+        assert_eq!(result.immediate_output, ["-4135\tR2C2", "2\t2\t2\t8", "True\t11\t6"]);
         let ibis_doc_model::ShapeKind::Sheet(sheet) = &book.presentation().slides[0].shapes[0].kind else {
             panic!("expected a worksheet");
         };

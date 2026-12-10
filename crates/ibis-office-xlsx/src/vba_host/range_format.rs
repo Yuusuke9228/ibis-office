@@ -182,7 +182,7 @@ impl RangeStyleProperty {
     }
 }
 const TINT_SCALE: f64 = 1_000_000.;
-pub(super) const XL_THEME_COLORS: [(&str, u8, u8); 10] = [
+pub(super) const XL_THEME_COLORS: [(&str, u8, u8); 12] = [
     ("xlthemecolordark1", 1, 1),
     ("xlthemecolorlight1", 2, 0),
     ("xlthemecolordark2", 3, 3),
@@ -193,6 +193,8 @@ pub(super) const XL_THEME_COLORS: [(&str, u8, u8); 10] = [
     ("xlthemecoloraccent4", 8, 7),
     ("xlthemecoloraccent5", 9, 8),
     ("xlthemecoloraccent6", 10, 9),
+    ("xlthemecolorhyperlink", 11, 10),
+    ("xlthemecolorfollowedhyperlink", 12, 11),
 ];
 pub(super) const XL_UNDERLINES: [(&str, i32, CellUnderline); 5] = [
     ("xlunderlinestylenone", -4142, CellUnderline::None),
@@ -662,7 +664,7 @@ impl WorksheetHost<'_> {
         let count = self.format_count(range)?;
         let sheet = self.sheet(range.worksheet)?;
         let book = self.staged.presentation().workbook.as_deref();
-        let palette = ibis_formats::workbook_theme_colors_from_slice(
+        let palette = ibis_formats::workbook_theme_palette(
             book.map_or(&[][..], |book| &book.theme_colors),
         );
         let default = book.and_then(|book| book.default_style.as_ref());

@@ -542,14 +542,14 @@ impl WorksheetHost<'_> {
         Ok(Some(value))
     }
 
-    fn border_theme_palette(&self) -> [Rgb; 10] {
+    fn border_theme_palette(&self) -> [Rgb; 12] {
         let colors = self
             .staged
             .presentation()
             .workbook
             .as_deref()
             .map_or(&[][..], |book| book.theme_colors.as_slice());
-        ibis_formats::workbook_theme_colors_from_slice(colors)
+        ibis_formats::workbook_theme_palette(colors)
     }
 
     fn border_palette_edit(&self, value: &Value) -> Result<BorderEdit, HostError> {
@@ -673,6 +673,31 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::{Document, sheet::DEFAULT_LEGACY_PALETTE};
     use ibis_formats::{Kind, SaveOptions, blank_file, open};
+
+    #[test]
+    fn vba_hyperlink_theme_border_survives_a_workbook_without_a_theme_part() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub ApplyColor()
+    Range("A1").BorderAround ThemeColor:=xlThemeColorFollowedHyperlink
+End Sub
+Sub ReadColor()
+    With Range("A1").Borders(xlEdgeTop)
+        Debug.Print .ThemeColor, .Color
+    End With
+End Sub"#;
+        run_workbook_macro(&mut workbook, sheet, source, "ApplyColor", &[]).unwrap();
+        let bytes = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let mut workbook = Document::new(open(bytes).unwrap().presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "ReadColor", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["12\t7491477"]);
+    }
 
     #[test]
     fn vba_border_theme_and_rgb_tints_round_trip_and_follow_palette_changes() {
@@ -888,6 +913,9 @@ End Sub
         let mut imported = Document::new(open(legacy).unwrap().presentation);
         let worksheet = imported.presentation().slides[0].id;
         assert_eq!(run(&mut imported, worksheet, "Palette"), expected);
-        assert_eq!(run(&mut imported, worksheet, "Inspect"), ["6307872\t4\t3", "-4105\t-4142"]);
+        assert_eq!(
+            run(&mut imported, worksheet, "Inspect"),
+            ["6307872\t4\t3", "-4105\t-4142"]
+        );
     }
 }

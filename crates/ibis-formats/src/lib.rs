@@ -295,7 +295,7 @@ pub use xlsb::to_xlsx as xlsb_to_xlsx;
 pub use xls::to_xlsx as xls_to_xlsx;
 pub use cell_style::{
     PresetCellStyle, preset_cell_styles, preset_cell_styles_of, preset_cell_styles_with_theme, tinted,
-    workbook_theme_colors, workbook_theme_colors_from_slice,
+    workbook_theme_colors, workbook_theme_colors_from_slice, workbook_theme_palette,
 };
 
 /// An empty document of `kind`, as a new one looks: one blank slide, an

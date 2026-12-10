@@ -304,7 +304,7 @@ pub struct ThemeColor {
 }
 
 impl ThemeColor {
-    pub const NAMES: [&'static str; 10] = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"];
+    pub const NAMES: [&'static str; 12] = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
 
     pub fn resolve(&self, colors: &[(String, Rgb)]) -> Option<Rgb> {
         let name = Self::NAMES.get(self.index as usize)?;

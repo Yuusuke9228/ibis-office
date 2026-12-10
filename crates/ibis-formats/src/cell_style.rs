@@ -143,9 +143,15 @@ pub fn preset_cell_styles_of(source: Option<&crate::Source>) -> Vec<PresetCellSt
 
 /// The colours of the theme in SpreadsheetML's order (lt1, dk1, lt2, dk2, accent1–6).
 pub fn workbook_theme_colors_from_slice(colors: &[(String, ibis_doc_model::Rgb)]) -> [ibis_doc_model::Rgb; 10] {
+    let palette = workbook_theme_palette(colors);
+    std::array::from_fn(|index| palette[index])
+}
+
+/// All theme roles, including hyperlink colors that are not shown in the palette grid.
+pub fn workbook_theme_palette(colors: &[(String, ibis_doc_model::Rgb)]) -> [ibis_doc_model::Rgb; 12] {
     use ibis_doc_model::Rgb;
-    let office = [0xFFFFFF, 0x000000, 0xE7E6E6, 0x44546A, 0x4472C4, 0xED7D31, 0xA5A5A5, 0xFFC000, 0x5B9BD5, 0x70AD47];
-    let names = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"];
+    let office = [0xFFFFFF, 0x000000, 0xE7E6E6, 0x44546A, 0x4472C4, 0xED7D31, 0xA5A5A5, 0xFFC000, 0x5B9BD5, 0x70AD47, 0x0563C1, 0x954F72];
+    let names = ibis_doc_model::ThemeColor::NAMES;
     std::array::from_fn(|i| colors.iter().find(|(n, _)| n == names[i]).map(|(_, c)| *c).unwrap_or(Rgb(office[i])))
 }
 

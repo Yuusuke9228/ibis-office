@@ -22,8 +22,7 @@ use crate::xml::{attr, attr_bool, attr_i64, child, children, elements};
 use ibis_doc_model::sheet::DEFAULT_LEGACY_PALETTE;
 
 /// Theme colour names in the order of SpreadsheetML's `theme` index.
-const THEME_ORDER: [&str; 12] =
-    ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
+const THEME_ORDER: [&str; 12] = ibis_doc_model::ThemeColor::NAMES;
 
 /// Built-in number formats (the Japanese locale's).
 pub(crate) fn builtin_format(id: i64) -> Option<&'static str> {
@@ -95,7 +94,7 @@ impl<'t> SheetColors<'t> {
         } else if let Some(index) = attr_i64(node, "theme") {
             let index = usize::try_from(index).ok()?;
             let name = THEME_ORDER.get(index)?;
-            Some(self.theme.color(name).unwrap_or_else(|| crate::workbook_theme_colors_from_slice(&[])[index]))
+            Some(self.theme.color(name).unwrap_or_else(|| crate::workbook_theme_palette(&[])[index]))
         } else if let Some(index) = attr_i64(node, "indexed") {
             let index = index.max(0) as usize;
             self.palette.get(index).copied().flatten().or_else(|| match index {
