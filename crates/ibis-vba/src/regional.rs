@@ -27,6 +27,7 @@ enum Language {
     German,
     Italian,
     Japanese,
+    Korean,
     Persian,
     PortugueseBrazil,
     Spanish,
@@ -432,6 +433,9 @@ impl Regional {
         day: u32,
         windows_formats: bool,
     ) -> String {
+        if self.language == Language::Korean && self.overrides.is_none() && self.hijri.is_none() {
+            return format!("{year}. {month}. {day}.");
+        }
         let year = year.rem_euclid(100);
         if windows_formats && self.language == Language::Japanese {
             return format!("{year:02}-{month:02}-{day:02}");
@@ -481,6 +485,8 @@ impl Regional {
                 return Ok(format!("{} {weekday}", date.format("%Y年%-m月%-d日")));
             }
             (Language::Japanese, _, false) => "%Y/%m/%d",
+            (Language::Korean, _, true) => "%Y년 %-m월 %-d일",
+            (Language::Korean, _, false) => "%y. %-m. %-d.",
             (Language::German, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
@@ -652,6 +658,7 @@ impl Regional {
         }
         match (self.language, abbreviated) {
             (Language::Japanese, _) => format!("{month}月"),
+            (Language::Korean, _) => format!("{month}월"),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
             (Language::Italian, true) => ITALIAN_SHORT[index].into(),
@@ -766,6 +773,8 @@ impl Regional {
         match (self.language, abbreviated) {
             (Language::Japanese, true) => JAPANESE[index].into(),
             (Language::Japanese, false) => format!("{}曜日", JAPANESE[index]),
+            (Language::Korean, true) => ["일", "월", "화", "수", "목", "금", "토"][index].into(),
+            (Language::Korean, false) => ["일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"][index].into(),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
             (Language::Italian, true) => ITALIAN_SHORT[index].into(),
@@ -816,6 +825,10 @@ impl Regional {
                 format!("{time_text} {marker}")
             };
         }
+        if self.language == Language::Korean && long {
+            let (afternoon, hour) = time.hour12();
+            return format!("{} {hour}:{:02}:{:02}", self.clock_designator(afternoon), time.minute(), time.second());
+        }
         let pattern = match (self.date_order, long) {
             (_, false) => "%H:%M",
             (DateOrder::MonthDayYear, true) => "%-I:%M:%S %p",
@@ -830,7 +843,7 @@ impl Regional {
         self.overrides.as_ref().map_or_else(
             || {
                 match (self.language, self.date_order) {
-                    (Language::German | Language::Turkish, _) => '.',
+                    (Language::German | Language::Korean | Language::Turkish, _) => '.',
                     (Language::French, DateOrder::YearMonthDay) => '-',
                     _ => '/',
                 }
@@ -856,6 +869,8 @@ impl Regional {
             .unwrap_or(match (self.language, afternoon) {
                 (Language::Japanese, false) => "午前",
                 (Language::Japanese, true) => "午後",
+                (Language::Korean, false) => "오전",
+                (Language::Korean, true) => "오후",
                 (Language::Turkish, false) => "ÖÖ",
                 (Language::Turkish, true) => "ÖS",
                 (_, false) => "AM",
@@ -864,6 +879,9 @@ impl Regional {
         let width = if self.language == Language::Japanese { 2 } else { 1 };
         let separator = self.time_separator();
         let minute = time.minute();
+        if self.language == Language::Korean && self.overrides.is_none() {
+            return format!("{marker} {hour}{separator}{minute:02}");
+        }
         format!("{hour:0width$}{separator}{minute:02} {marker}")
     }
 
@@ -878,11 +896,17 @@ impl Regional {
             }
         } else if self.language == Language::Turkish {
             if afternoon { "ÖS" } else { "ÖÖ" }
+        } else if self.language == Language::Korean {
+            if afternoon { "오후" } else { "오전" }
         } else if matches!(self.date_order, DateOrder::MonthDayYear) {
             if afternoon { "PM" } else { "AM" }
         } else {
             ""
         }
+    }
+
+    pub(crate) fn uses_korean_date_syntax(&self) -> bool {
+        self.language == Language::Korean && self.hijri.is_none()
     }
 
     pub(crate) fn date_connective(&self, text: &str) -> bool {
@@ -894,7 +918,7 @@ impl Regional {
         if let Some(settings) = &self.overrides {
             return settings.currency_digits;
         }
-        if matches!(self.language, Language::Japanese | Language::Persian) {
+        if matches!(self.language, Language::Japanese | Language::Korean | Language::Persian) {
             0
         } else {
             2
@@ -962,7 +986,7 @@ impl Regional {
                 DateOrder::MonthDayYear => 0, DateOrder::DayMonthYear => 1, DateOrder::YearMonthDay => 2,
             }),
             33 => Value::Boolean(self.overrides.as_ref().and_then(|settings| settings.clock.as_ref())
-                .map_or(!matches!(self.language, Language::English | Language::Japanese), |clock| clock.twenty_four_hour)),
+                .map_or(!matches!(self.language, Language::English | Language::Japanese | Language::Korean), |clock| clock.twenty_four_hour)),
             36 | 37 => {
                 let money = self.format_worksheet_currency("1");
                 let (left, right) = money.split_once('1')?;
@@ -979,7 +1003,7 @@ impl Regional {
             }
             44 => Value::Boolean(matches!(self.date_order, DateOrder::MonthDayYear)),
             45 => Value::Boolean(self.overrides.as_ref().and_then(|settings| settings.clock.as_ref())
-                .map_or(!matches!(self.language, Language::English), |clock| clock.leading_zero)),
+                .map_or(!matches!(self.language, Language::English | Language::Korean), |clock| clock.leading_zero)),
             _ => return None,
         })
     }
@@ -1235,6 +1259,13 @@ impl Regional {
                         ',',
                         '.',
                         &["€", "EUR"],
+                    ),
+                    (Some("ko"), _) => (
+                        Language::Korean,
+                        DateOrder::YearMonthDay,
+                        '.',
+                        ',',
+                        &["₩", "원", "KRW"],
                     ),
                     (Some("es"), Some("ES") | None) => (
                         Language::Spanish,

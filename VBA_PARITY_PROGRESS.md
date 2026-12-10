@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- The VBA runtime's Korean fallback formats dates and clock designators, parses Korean calendar text and dotted dates, and uses won formatting with zero fractional digits. Native Windows locale conventions still take priority. The runtime suite and strict Clippy passed (`target/vba-gates-14/VbaKoreanLocaleRuntime.log`, `VbaKoreanLocaleClippy.log`). Native Excel comparison remains pending. See [Unicode CLDR Korean data](https://unicode.org/cldr/charts/49/summary/ko.html).
+
 - Both VBA editors also support persistent break-on-change watches. Each invocation gets its own bounded scalar snapshot and releases it on exit. Equal writes do not stop the debugger, and a changed value is reported before the next statement. All eighteen selected debugger regressions passed (`target/vba-gates-14/VbaPersistentChangeWatch.log`). Native scope and interaction comparisons remain open.
 
 - Both editor surfaces support persistent break-when-true watches scoped to the selected procedure and module. The debugger checks them on subsequent invocations, displays them with expression watches, and does not run project or host methods in an expression. The regression exercises repeated stops while true, false states, later invocations and a nested procedure with the same local name. Seventeen debugger tests passed on retry (`target/vba-gates-14/VbaPersistentTrueWatchRetry.log`). The previous run timed out in the existing manual Break case. Native matching of watch scope and timing remains pending. See [Add Watch](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/add-watch-dialog-box).

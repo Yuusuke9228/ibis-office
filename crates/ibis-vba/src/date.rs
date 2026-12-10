@@ -104,6 +104,13 @@ fn parse_date(
     today: impl FnOnce() -> Option<NaiveDate>,
 ) -> Option<NaiveDate> {
     let adjustment = regional.and_then(|regional| regional.hijri);
+    let text = if regional.is_some_and(Regional::uses_korean_date_syntax)
+        && text.matches('.').count() == 3
+    {
+        text.strip_suffix('.').unwrap_or(text).trim_end()
+    } else {
+        text
+    };
     let hijri = adjustment.is_some();
     let window_end = regional.map_or(2029, Regional::two_digit_year_max);
     let regional_separator = regional.map(Regional::date_separator);
@@ -325,6 +332,10 @@ pub(crate) fn parse_localized_with_date(
 ) -> Result<f64, Fault> {
     let order = regional.date_order;
     let text = regional.normalize_local_digits(text, regional.hijri.is_some());
+    if regional.uses_korean_date_syntax() && ['년', '월', '일'].iter().all(|&unit| text.contains(unit)) {
+        let text = text.replace(['년', '월'], "/").replace('일', " ");
+        return parse_with_order(&text, order, Some(regional), today);
+    }
     if matches!(order, DateOrder::YearMonthDay) && text.contains(['年', '月', '日']) {
         let text = text.replace(['年', '月'], "/").replace('日', " ");
         return parse_with_order(&text, order, Some(regional), today);
@@ -925,6 +936,32 @@ pub(crate) fn text(serial: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn korean_regional_formatting_and_date_parsing_use_local_conventions() {
+        let regional = Regional::from_locale(Some(&"ko-KR".parse().unwrap()));
+        let serial = parse("9/18/2024 14:05:06").unwrap();
+        for local in [
+            "24. 9. 18. 오후 2:05:06",
+            "2024년 9월 18일 오후 2:05:06",
+            "2024년9월18일 오후 2:05:06",
+        ] {
+            assert_eq!(parse_localized(local, &regional).unwrap(), serial, "{local}");
+        }
+        assert!(parse_localized("2024. 9.. 18.", &regional).is_err());
+        let date = calendar_day(serial).unwrap();
+        assert_eq!(regional.format_date(date, false).unwrap(), "24. 9. 18.");
+        assert_eq!(regional.format_date(date, true).unwrap(), "2024년 9월 18일");
+        assert_eq!(format_medium_date(serial, &regional, false).unwrap(), "2024. 9. 18.");
+        assert_eq!(format_medium_time(serial, &regional), "오후 2:05");
+        assert_eq!(
+            DatePicture::parse("mmmm dddd ampm h:nn:ss").unwrap().format(serial, &regional, 0, 1).unwrap(),
+            "9월 수요일 오후 2:05:06",
+        );
+        assert_eq!(regional.currency_digits(), 0);
+        assert_eq!(regional.format_worksheet_currency("1234"), "₩1,234");
+    }
 
     #[test]
     fn localized_dates_without_a_year_use_the_local_calendar_date() {
