@@ -4295,21 +4295,9 @@ impl WorkbookEvents {
         automation: &[ibis_vba::AutomationClass],
         references: references::ReferenceBindings,
     ) -> Result<(), String> {
-        let types = project_types(modules, automation);
-        let (enums, issues) = project_enum_catalog(modules);
-        if let Some(issue) = issues.into_iter().next() {
+        let report = project_diagnostic_report(modules, automation, references.clone());
+        if let Some(issue) = report.messages.into_iter().next() {
             return Err(issue);
-        }
-        let constants = project_constant_catalog_with_references(modules, &enums, &types, references.clone());
-        for module in modules.iter().filter(|module| module.draft.is_some()) {
-            diagnose_module(
-                module_source(module),
-                &module.compiler_constants,
-                &types,
-                &enums,
-                &constants,
-            )
-            .map_err(|error| format!("{}: {error}", module.name))?;
         }
         let mut updated = build_workbook_events(modules, sheets, workbook, automation, references)?;
         updated.runtime.share_objects_from(&self.runtime);
@@ -7295,8 +7283,12 @@ End Sub
 "#
             )
         };
+        let sheet_source = handler(4).replace(
+            "    If Target.Address",
+            "    If TypeOf Helpers.Result Is Collection Then Stop\n    If Target.Address",
+        );
         let mut modules = [
-            module("Sheet1", handler(4)),
+            module("Sheet1", sheet_source),
             module(
                 "ThisWorkbook",
                 r#"
@@ -7306,6 +7298,10 @@ End Sub
 "#
                 .into(),
             ),
+            super::Module {
+                kind: super::ModuleKind::Standard,
+                ..module("Helpers", "Public Result As Variant".into())
+            },
         ];
         let mut events = super::build_workbook_events(&modules, &names, Some(1), &[], Default::default()).unwrap();
         let target = || {
@@ -7322,6 +7318,13 @@ End Sub
                 .cell(0, column)
                 .map(|cell| cell.value.clone())
         };
+
+        modules[2].draft = Some("Public Result As Integer".into());
+        let issue = events.apply_drafts(&modules, &names, Some(1), &[], Default::default()).unwrap_err();
+        assert!(issue.contains("Sheet1") && issue.to_lowercase().contains("object"), "{issue}");
+        events.change(&mut document, worksheet, target()).unwrap();
+        assert_eq!(cell(&document, 1), Some(CellValue::Number(4.)));
+        modules[2].draft = None;
 
         modules[0].draft = Some("Private Sub Incomplete(".into());
         assert!(events.apply_drafts(&modules, &names, Some(1), &[], Default::default()).is_err());
