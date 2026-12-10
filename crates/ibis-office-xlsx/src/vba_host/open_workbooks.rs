@@ -7,7 +7,8 @@ use ibis_doc_model::{CellRange, Presentation};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::defined_names::{
-    name_formula, name_item, names_indices, qualified_name, resolve_name_range, unknown_name,
+    name_formula, name_item, names_indices, qualified_name, range_name_in_scope,
+    resolve_name_range, unknown_name,
 };
 use super::{
     APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeView, XL_CREATOR_CODE, address_flag,
@@ -60,6 +61,7 @@ enum ObjectKind {
     Worksheet(usize),
     Names(Option<usize>),
     Name(usize),
+    Areas(ObjectHandle),
     Range(usize, Arc<[CellRange]>, RangeView),
 }
 
@@ -72,6 +74,7 @@ impl ObjectKind {
             Self::Worksheet(_) => "Worksheet",
             Self::Names(_) => "Names",
             Self::Name(_) => "Name",
+            Self::Areas(_) => "Areas",
             Self::Range(..) => "Range",
         }
     }
@@ -360,6 +363,18 @@ impl OpenWorkbooks {
                     _ => return Ok(None),
                 }
             }
+            ObjectKind::Areas(parent) => {
+                let (index, areas) = self.areas_parent(parent)?;
+                match (name, args) {
+                    ("count", []) => Value::Long(areas.len() as i32),
+                    ("parent", []) => Value::Object(parent),
+                    ("item", _) => self.area_item(book, index, &areas, args)?,
+                    ("count" | "parent", _) => {
+                        return Err(HostError::new(450, "Invalid Areas arguments"));
+                    }
+                    _ => return Ok(None),
+                }
+            }
             ObjectKind::Range(index, areas, view) => {
                 let sheet = sheet(state, index)?;
                 let area = areas[0];
@@ -380,7 +395,7 @@ impl OpenWorkbooks {
                     }
                     ("row", []) => Value::Long(area.first_row as i32 + 1),
                     ("column", []) => Value::Long(area.first_column as i32 + 1),
-                    ("count", []) => {
+                    ("count" | "countlarge", []) => {
                         let count = match view {
                             RangeView::Rows => u64::from(area.last_row - area.first_row + 1),
                             RangeView::Columns => {
@@ -388,11 +403,21 @@ impl OpenWorkbooks {
                             }
                             _ => areas.iter().copied().map(range_count).sum(),
                         };
-                        Value::Long(
-                            i32::try_from(count)
-                                .map_err(|_| HostError::new(6, "Range.Count overflow"))?,
-                        )
+                        if name == "countlarge" {
+                            #[cfg(target_pointer_width = "64")]
+                            let value = Value::LongLong(count as i64);
+                            #[cfg(not(target_pointer_width = "64"))]
+                            let value = Value::Double(count as f64);
+                            value
+                        } else {
+                            Value::Long(
+                                i32::try_from(count)
+                                    .map_err(|_| HostError::new(6, "Range.Count overflow"))?,
+                            )
+                        }
                     }
+                    ("areas", []) => self.register(book, ObjectKind::Areas(handle))?,
+                    ("areas", _) => self.area_item(book, index, &areas, args)?,
                     ("rows" | "columns", _) => self.axis(book, index, area, name, args)?,
                     ("end", _) => {
                         let cell = range_end_cell(sheet, area, args)?;
@@ -447,6 +472,30 @@ impl OpenWorkbooks {
             }
         };
         Ok(Some(value))
+    }
+
+    fn areas_parent(&self, parent: ObjectHandle) -> Result<(usize, Arc<[CellRange]>), HostError> {
+        match self.object(parent) {
+            Some((_, ObjectKind::Range(index, areas, _))) => Ok((*index, Arc::clone(areas))),
+            _ => Err(HostError::new(91, "The parent Range is unavailable")),
+        }
+    }
+
+    fn area_item(
+        &mut self,
+        book: ObjectHandle,
+        sheet: usize,
+        areas: &[CellRange],
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        match args {
+            [] | [Value::Missing] => Err(HostError::new(449, "Areas.Item requires Index")),
+            [selector] => {
+                let index = excel_index(selector, areas.len() as u32 - 1)? as usize;
+                self.register(book, cell_range(sheet, Arc::from([areas[index]])))
+            }
+            _ => Err(HostError::new(450, "Areas.Item takes one argument")),
+        }
     }
 
     fn names(
@@ -525,7 +574,7 @@ impl OpenWorkbooks {
         let member = match (self.class(handle), args) {
             (Some("Range"), []) => "value",
             (Some("Name"), []) => "value",
-            (Some("Worksheets" | "Sheets" | "Range" | "Names"), _) => "item",
+            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas"), _) => "item",
             _ => return Ok(None),
         };
         self.member(handle, member, args, None)
@@ -545,6 +594,13 @@ impl OpenWorkbooks {
             .as_deref()
             .expect("validated at open");
         let kinds: Vec<_> = match kind {
+            ObjectKind::Areas(parent) => {
+                let (sheet, areas) = self.areas_parent(parent)?;
+                areas
+                    .iter()
+                    .map(|&area| cell_range(sheet, Arc::from([area])))
+                    .collect()
+            }
             ObjectKind::Names(scope) => names_indices(model, scope)?
                 .into_iter()
                 .map(ObjectKind::Name)
@@ -650,6 +706,18 @@ impl OpenWorkbooks {
                 28,
                 "The worksheet address exceeds the size limit",
             ));
+        }
+        let state = self.book(book)?;
+        let model = state.model.workbook.as_deref().expect("validated at open");
+        if let Some(entry) = range_name_in_scope(model, Some(index), address) {
+            let worksheet = model.sheets[index]
+                .worksheet_id()
+                .ok_or_else(chart_sheet_unavailable)?;
+            let (owner, areas) = resolve_name_range(model, entry, worksheet)?;
+            if owner != worksheet {
+                return Err(HostError::new(1004, "The name refers to another worksheet"));
+            }
+            return Ok(areas.into());
         }
         address
             .split(',')
@@ -819,6 +887,7 @@ Sub Seed()
     Range("A1:B1").Value2 = Array(10, 25)
     ThisWorkbook.Names.Add Name:="Amount", RefersTo:="='Input Data'!$A$1"
     Worksheets(1).Names.Add Name:="Amount", RefersTo:="='Input Data'!$B$1", Visible:=False
+    ThisWorkbook.Names.Add Name:="Pair", RefersTo:="='Input Data'!$A$1,'Input Data'!$B$1"
     ThisWorkbook.Names.Add Name:="Scalar", RefersTo:="=42"
 End Sub
 "#,
@@ -847,6 +916,7 @@ End Sub
             r#"
 Sub ReadNames()
     Dim book As Workbook, entries As Names, item As Name, scoped As Name, ref As Range
+    Dim pieces As Areas, piece As Range
     Set book = Workbooks.Open("Data.xlsx")
     Set entries = book.Names
     Set item = entries.Item(Index:="Amount")
@@ -855,6 +925,13 @@ Sub ReadNames()
     Debug.Print item.RefersTo, scoped.RefersToR1C1, scoped Is book.Names("'Input Data'!Amount")
     Set ref = scoped.RefersToRange
     Debug.Print item.RefersToRange.Value2, ref.Value2, ref.Parent.Name
+    Debug.Print book.Worksheets(1).Range("Amount").Value2
+    Set ref = book.Worksheets(1).Range("Pair")
+    Set pieces = ref.Areas
+    Debug.Print ref.CountLarge, pieces.Count, pieces.Parent Is ref, pieces.Item(Index:=2).Value2
+    For Each piece In pieces
+        Debug.Print piece.Address, piece.Value2
+    Next
     For Each item In entries
         Debug.Print item.Name
     Next
@@ -877,11 +954,16 @@ End Sub
         assert_eq!(
             result.immediate_output,
             [
-                "3\t1\tTrue\tFalse",
+                "4\t1\tTrue\tFalse",
                 "='Input Data'!$A$1\t='Input Data'!R1C2\tTrue",
                 "10\t25\tInput Data",
+                "25",
+                "2\t2\tTrue\t25",
+                "$A$1\t10",
+                "$B$1\t25",
                 "'Input Data'!Amount",
                 "Amount",
+                "Pair",
                 "Scalar",
                 "1004",
                 "1004",

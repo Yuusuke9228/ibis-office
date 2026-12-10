@@ -140,6 +140,13 @@ pub(super) fn name_item(book: &Workbook, scope: Option<usize>, selector: &Value)
     index.ok_or_else(unknown_name)
 }
 
+pub(super) fn range_name_in_scope<'a>(book: &'a Workbook, scope: Option<usize>, name: &str) -> Option<&'a DefinedName> {
+    let name = name.trim().to_lowercase();
+    book.names.iter()
+        .filter(|entry| entry.name.to_lowercase() == name && (entry.sheet.is_none() || entry.sheet == scope))
+        .max_by_key(|entry| entry.sheet.is_some())
+}
+
 fn parse_definition(formula: &str) -> Result<Expr, ibis_calc::formula::parser::ParseError> {
     let formula = formula.trim().trim_start_matches('=');
     parse(formula).or_else(|_| parse(&format!("({formula})")))
@@ -627,15 +634,7 @@ impl WorksheetHost<'_> {
             .sheets
             .iter()
             .position(|entry| entry.worksheet_id() == Some(worksheet));
-        let name = name.trim().to_lowercase();
-        let entry = book
-            .names
-            .iter()
-            .filter(|entry| {
-                entry.name.to_lowercase() == name && (entry.sheet.is_none() || entry.sheet == scope)
-            })
-            .max_by_key(|entry| entry.sheet.is_some());
-        entry
+        range_name_in_scope(book, scope, name)
             .map(|entry| resolve_name_range(book, entry, worksheet))
             .transpose()
     }

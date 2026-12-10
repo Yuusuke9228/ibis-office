@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Reading a range in an opened workbook snapshot now resolves the local or global name in that worksheet and exposes stable Areas collections, each area, and CountLarge. Rust verifies local shadowing, a two-area name, indexed and `For Each` lookups and original-file preservation. All three opened-workbook tests passed (`target/vba-gates-14/VbaOpenedNamedAreas.log`).
+
 - Read-only workbooks opened from VBA now expose workbook and worksheet Names collections and stable Name references. A1 and R1C1 formulas, visibility, enumeration, and absolute `RefersToRange` resolve inside the correct workbook. The regression verifies scope shadowing, scalar rejection, denied changes, handle invalidation on close, and byte-for-byte preservation. Three opened-workbook and two local defined-name tests passed (`VbaOpenWorkbookNames2.log`, `VbaSharedWorkbookNames.log`). Native Excel comparison and references outside the opened snapshot remain open. See [Workbook.Names](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.names) and [Name.RefersToRange](https://learn.microsoft.com/en-us/office/vba/api/excel.name.referstorange).
 
 - Grid and command edits now collect change targets when a trusted VBA project only subscribes to `Application.SheetChange`. The recording and Undo transaction are unchanged. The connection-point regression passed with enabled and disabled events (`target/vba-gates-14/VbaApplicationGridChange.log`). Editor PivotTable event calls also use the desktop-only VBA configuration.
