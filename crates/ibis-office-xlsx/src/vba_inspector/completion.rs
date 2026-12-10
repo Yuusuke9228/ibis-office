@@ -1098,6 +1098,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("FormulaHidden", "Variant"),
                     property("Hidden", "Variant"),
                     property("OutlineLevel", "Variant"),
+                    property("ShowDetail", "Variant"),
                     property("Group", "Sub"),
                     property("Ungroup", "Sub"),
                     property("Top", "Variant"),

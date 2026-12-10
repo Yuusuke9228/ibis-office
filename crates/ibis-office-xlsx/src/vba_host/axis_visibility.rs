@@ -82,7 +82,7 @@ pub(super) fn axis_intervals(areas: &[CellRange], axis: Axis) -> Vec<(u32, u32)>
     intervals
 }
 
-fn index_is_hidden(sheet: &Sheet, axis: Axis, index: u32) -> bool {
+pub(super) fn index_is_hidden(sheet: &Sheet, axis: Axis, index: u32) -> bool {
     match axis {
         Axis::Rows => sheet.is_row_hidden(index),
         Axis::Columns => sheet.is_col_hidden(index),
@@ -348,7 +348,22 @@ impl WorksheetHost<'_> {
         hidden: bool,
     ) -> Result<(), HostError> {
         let axis = whole_axis(range.view, &range.areas, "Range.Hidden")?;
-        let sheet = self.sheet(range.worksheet)?;
+        self.set_axis_interval_visibility(
+            range.worksheet,
+            axis,
+            axis_intervals(&range.areas, axis),
+            hidden,
+        )
+    }
+
+    pub(super) fn set_axis_interval_visibility(
+        &mut self,
+        worksheet: SlideId,
+        axis: Axis,
+        intervals: Vec<(u32, u32)>,
+        hidden: bool,
+    ) -> Result<(), HostError> {
+        let sheet = self.sheet(worksheet)?;
         if sheet
             .protection
             .as_ref()
@@ -362,7 +377,6 @@ impl WorksheetHost<'_> {
                 "Worksheet protection restricts hiding or showing rows and columns",
             ));
         }
-        let intervals = axis_intervals(&range.areas, axis);
         let count: u64 = intervals
             .iter()
             .map(|&(first, last)| u64::from(last - first + 1))
@@ -376,7 +390,7 @@ impl WorksheetHost<'_> {
                 index_is_hidden(sheet, axis, index) == hidden
             }) {
                 commands.push(Command::Sheet(SheetCommand::SetHidden {
-                    sheet: range.worksheet,
+                    sheet: worksheet,
                     axis,
                     first,
                     last,

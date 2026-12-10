@@ -8449,6 +8449,7 @@ impl Host for WorksheetHost<'_> {
                         | "formulahidden"
                         | "hidden"
                         | "outlinelevel"
+                        | "showdetail"
                         | "rowheight"
                         | "columnwidth"
                         | "countlarge"
@@ -9912,6 +9913,12 @@ impl Host for WorksheetHost<'_> {
                     .outline_level(&RangeObject { areas, ..range })
                     .map(Some);
             }
+            "showdetail" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "Range.ShowDetail takes no arguments"));
+                }
+                return self.outline_detail(&RangeObject { areas, ..range }, None).map(Some);
+            }
             "clearoutline" if range.view != RangeView::Areas => {
                 if !arguments.is_empty() {
                     return Err(HostError::new(450, "Range.ClearOutline takes no arguments"));
@@ -10788,6 +10795,7 @@ impl Host for WorksheetHost<'_> {
                 | "formulahidden"
                 | "hidden"
                 | "outlinelevel"
+                | "showdetail"
                 | "rowheight"
                 | "columnwidth"
                 | "pagebreak"
@@ -10820,6 +10828,10 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "outlinelevel" {
             return self.set_outline_level(&range, &value);
+        }
+        if name == "showdetail" {
+            let show = address_flag(Some(&value), false)?;
+            return self.outline_detail(&range, Some(show)).map(|_| ());
         }
         if name == "pagebreak" {
             return self.set_manual_page_break(&range, &value);

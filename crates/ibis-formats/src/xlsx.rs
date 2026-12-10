@@ -2063,6 +2063,7 @@ fn cells_of_rows<'a, 'i>(rows: &[Node<'a, 'i>]) -> Vec<Node<'a, 'i>> {
 
 pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras: &SharedExtras, digit: f64, colors: &SheetColors, dynamic_metadata: &HashSet<u32>) -> Sheet {
     let format = child(root, "sheetFormatPr");
+    let outline = child(root, "sheetPr").and_then(|properties| child(properties, "outlinePr"));
     let default_row_pt = default_row_height(format, (&styles.default_font.0, styles.default_font.1));
     // What the estimates of the rows read from the file are made against: the height the file declares.
     let stored_row_pt = default_row_height_stored(format, (&styles.default_font.0, styles.default_font.1));
@@ -2674,6 +2675,8 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
         comments: Vec::new(),
         outline_rows,
         outline_columns,
+        outline_summary_below: outline.and_then(|node| attr_bool(node, "summaryBelow")).unwrap_or(true),
+        outline_summary_right: outline.and_then(|node| attr_bool(node, "summaryRight")).unwrap_or(true),
         auto_filter: read_auto_filter(root, &styles.dxfs),
         filtered_rows: Default::default(),
         manual_filter_overlaps: Default::default(),

@@ -1206,6 +1206,9 @@ pub struct Sheet {
     /// Outline (group) levels of rows and columns (`outlineLevel`, 1–7).
     pub outline_rows: std::collections::BTreeMap<u32, u8>,
     pub outline_columns: std::collections::BTreeMap<u32, u8>,
+    /// Placement of the summary relative to its detail rows and columns.
+    pub outline_summary_below: bool,
+    pub outline_summary_right: bool,
     /// The filter over a table (`autoFilter`), if one is set.
     pub auto_filter: Option<AutoFilter>,
     /// Rows excluded when the filter was applied; edits do not reapply it.
@@ -1316,6 +1319,8 @@ impl Default for Sheet {
             comments: Vec::new(),
             outline_rows: std::collections::BTreeMap::new(),
             outline_columns: std::collections::BTreeMap::new(),
+            outline_summary_below: true,
+            outline_summary_right: true,
             auto_filter: None,
             filtered_rows: std::collections::BTreeSet::new(),
             manual_filter_overlaps: Unsaved::default(),

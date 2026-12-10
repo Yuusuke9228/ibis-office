@@ -6,9 +6,9 @@ use ibis_doc_model::{Command, Sheet, SheetCommand, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, Axis, MAX_CELL_WRITES, RangeObject, WORKSHEET_HANDLE_MASK, WorksheetHost,
-    XL_CREATOR_CODE,
-    axis_visibility::{axis_intervals, whole_axis},
+    APPLICATION_OBJECT, Axis, MAX_CELL_WRITES, RangeObject, RangeView, WORKSHEET_HANDLE_MASK,
+    WorksheetHost, XL_CREATOR_CODE,
+    axis_visibility::{axis_intervals, index_is_hidden, whole_axis},
     range_geometry_argument,
 };
 
@@ -150,6 +150,63 @@ impl WorksheetHost<'_> {
                 Value::Null
             },
         )
+    }
+
+    pub(super) fn outline_detail(
+        &mut self,
+        range: &RangeObject,
+        show: Option<bool>,
+    ) -> Result<Value, HostError> {
+        let [area] = range.areas.as_ref() else {
+            return Err(HostError::new(
+                1004,
+                "ShowDetail requires a single summary row or column",
+            ));
+        };
+        let sheet = self.sheet(range.worksheet)?;
+        if sheet.pivots.iter().any(|pivot| {
+            let location = pivot.location;
+            location.first_row <= area.last_row
+                && area.first_row <= location.last_row
+                && location.first_column <= area.last_column
+                && area.first_column <= location.last_column
+        }) && area.first_row == area.last_row
+            && area.first_column == area.last_column
+        {
+            return Err(HostError::new(1004, "PivotTable ShowDetail is unavailable"));
+        }
+        let detail = [Axis::Rows, Axis::Columns].into_iter().find_map(|axis| {
+            let (summary, last, after) = match axis {
+                Axis::Rows if range.view != RangeView::Columns => {
+                    (area.first_row, area.last_row, sheet.outline_summary_below)
+                }
+                Axis::Columns if range.view != RangeView::Rows => (
+                    area.first_column,
+                    area.last_column,
+                    sheet.outline_summary_right,
+                ),
+                _ => return None,
+            };
+            if summary != last {
+                return None;
+            }
+            outline_children(outline_levels(sheet, axis), summary, after)
+                .map(|(first, last)| (axis, first, last))
+        });
+        let Some((axis, first, last)) = detail else {
+            return Err(HostError::new(
+                1004,
+                "ShowDetail requires a single summary row or column",
+            ));
+        };
+        if let Some(show) = show {
+            self.set_axis_interval_visibility(range.worksheet, axis, vec![(first, last)], !show)?;
+            Ok(Value::Empty)
+        } else {
+            Ok(Value::Boolean(
+                !(first..=last).any(|index| index_is_hidden(sheet, axis, index)),
+            ))
+        }
     }
 
     pub(super) fn set_outline_level(
@@ -303,6 +360,31 @@ impl WorksheetHost<'_> {
     }
 }
 
+fn outline_children(
+    levels: &BTreeMap<u32, u8>,
+    summary: u32,
+    summary_after: bool,
+) -> Option<(u32, u32)> {
+    let depth = levels.get(&summary).copied().unwrap_or(0);
+    let step = |index: u32| {
+        if summary_after {
+            index.checked_sub(1)
+        } else {
+            index.checked_add(1)
+        }
+    };
+    let first = step(summary)?;
+    if levels.get(&first).copied().unwrap_or(0) <= depth {
+        return None;
+    }
+    let mut last = first;
+    while let Some(next) = step(last).filter(|next| levels.get(next).copied().unwrap_or(0) > depth)
+    {
+        last = next;
+    }
+    Some((first.min(last), first.max(last)))
+}
+
 fn consecutive_spans(indices: impl Iterator<Item = u32>) -> Vec<(u32, u32)> {
     let mut spans: Vec<(u32, u32)> = Vec::new();
     for index in indices {
@@ -338,6 +420,73 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, SaveOptions, blank_file, open};
+
+    #[test]
+    fn vba_show_detail_reopens_nested_and_reverse_outline_ranges() {
+        let mut package = ibis_ooxml::Package::open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let part = package.xml_mut("xl/worksheets/sheet1.xml").unwrap();
+        let root = part.root_element().unwrap();
+        let properties = part.child(root, "sheetPr").unwrap_or_else(|| {
+            let data = part.child(root, "sheetData").unwrap();
+            let properties = part.append_element(root, "sheetPr");
+            part.insert_before(data, properties);
+            properties
+        });
+        let outline = part.append_element(properties, "outlinePr");
+        part.set_attr(outline, "summaryBelow", "0");
+        part.set_attr(outline, "summaryRight", "0");
+        let opened = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let source = r#"
+Sub Setup()
+    Rows("2:4").Group
+    Rows("3:4").Group
+    Columns("B:C").Group
+    Rows(6).Hidden = True
+    Range("A2:C2").ShowDetail = False
+    Range("A10:A12").ShowDetail = False
+End Sub
+Sub InspectDetail()
+    Debug.Print Rows(1).ShowDetail, Rows(2).ShowDetail, Columns(1).ShowDetail
+    Debug.Print Rows(3).Hidden, Rows(4).Hidden, Rows(6).Hidden, Columns(2).Hidden
+End Sub
+Sub ExpandDetail()
+    Range("B1:D1").ShowDetail = True
+    Columns(1).ShowDetail = True
+End Sub
+Sub RejectDetail()
+    On Error Resume Next
+    Rows(6).ShowDetail = False
+    Debug.Print Err.Number
+    Err.Clear
+    Rows("1:2").ShowDetail = True
+    Debug.Print Err.Number
+End Sub
+"#;
+        let run = |document: &mut Document, procedure| {
+            let sheet = document.presentation().slides[0].id;
+            run_workbook_macro(document, sheet, source, procedure, &[])
+                .unwrap()
+                .immediate_output
+        };
+        run(&mut document, "Setup");
+        let collapsed = ["False\tFalse\tFalse", "True\tTrue\tTrue\tTrue"];
+        assert_eq!(run(&mut document, "InspectDetail"), collapsed);
+        assert_eq!(run(&mut document, "RejectDetail"), ["1004", "1004"]);
+        let bytes = opened
+            .source
+            .save(document.presentation(), SaveOptions::default())
+            .unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        assert_eq!(run(&mut reopened, "InspectDetail"), collapsed);
+        run(&mut reopened, "ExpandDetail");
+        assert_eq!(
+            run(&mut reopened, "InspectDetail"),
+            ["True\tTrue\tTrue", "False\tFalse\tTrue\tFalse"]
+        );
+        assert!(reopened.undo());
+        assert_eq!(run(&mut reopened, "InspectDetail"), collapsed);
+    }
 
     const CLEAR_OUTLINE_PROBE: &str = r#"
 Sub ProbeClearOutline()
