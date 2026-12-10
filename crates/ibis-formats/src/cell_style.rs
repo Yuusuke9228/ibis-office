@@ -14,7 +14,7 @@
 //! style sheet; its second `cellStyleXfs/xf` is the style.
 
 use ibis_doc_model::sheet_command::{Edge, StyleChange};
-use ibis_doc_model::{Border, BorderLine, CellUnderline};
+use ibis_doc_model::{BorderLine, CellUnderline};
 use roxmltree::Node;
 
 use crate::theme::Theme;
@@ -228,7 +228,7 @@ fn style_changes(sheet: Node, colors: &SheetColors, normal: bool) -> Vec<StyleCh
         for (name, edge) in [("left", Edge::Left), ("right", Edge::Right), ("top", Edge::Top), ("bottom", Edge::Bottom)] {
             let side = border.and_then(|b| child(b, name)).and_then(|e| {
                 let line = BorderLine::from_ooxml(attr(e, "style")?)?;
-                Some(Border { line, color: child(e, "color").and_then(|c| colors.color(c)).unwrap_or(ibis_doc_model::Rgb::BLACK) })
+                Some(crate::xlsx::read_border_color(e, line, colors))
             });
             out.push(StyleChange::Border(edge, side));
         }

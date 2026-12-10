@@ -1238,7 +1238,8 @@ fn emit(book: &Book) -> Result<Vec<u8>, Error> {
         let side = |name: &str, (style, color): (u8, u16), ext: &Option<String>| -> String {
             match border_style(style) {
                 Some(s) => {
-                    let c = ext.clone().or_else(|| book.color(color).map(|c| format!("rgb=\"{c}\""))).unwrap_or_else(|| "auto=\"1\"".into());
+                    let c = ext.clone().or_else(|| (color <= 65).then(|| format!("indexed=\"{color}\"")))
+                        .or_else(|| book.color(color).map(|c| format!("rgb=\"{c}\""))).unwrap_or_else(|| "auto=\"1\"".into());
                     let c = format!("<color {c}/>");
                     format!("<{name} style=\"{s}\">{c}</{name}>")
                 }

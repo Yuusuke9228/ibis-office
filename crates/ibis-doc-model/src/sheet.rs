@@ -96,6 +96,23 @@ impl BorderLine {
 pub struct Border {
     pub line: BorderLine,
     pub color: Rgb,
+    pub color_source: Option<BorderColor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BorderColor {
+    Theme(ThemeColor),
+    TintedRgb { base: Rgb, tint: i32 },
+    Indexed { index: u8, base: Rgb, tint: i32 },
+}
+
+impl BorderColor {
+    pub fn tint(self) -> i32 {
+        match self {
+            Self::Theme(color) => color.tint,
+            Self::TintedRgb { tint, .. } | Self::Indexed { tint, .. } => tint,
+        }
+    }
 }
 
 /// SpreadsheetML font underline variants.
@@ -237,6 +254,16 @@ impl CellStyle {
         if let Some(ct) = self.color_theme {
             if let Some(rgb) = ct.resolve(colors) {
                 self.color = rgb;
+            }
+        }
+        for border in [
+            &mut self.left, &mut self.right, &mut self.top, &mut self.bottom,
+            &mut self.diagonal_up, &mut self.diagonal_down,
+        ].into_iter().flatten() {
+            if let Some(BorderColor::Theme(theme)) = border.color_source
+                && let Some(rgb) = theme.resolve(colors)
+            {
+                border.color = rgb;
             }
         }
     }

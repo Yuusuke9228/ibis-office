@@ -1438,8 +1438,11 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("Item", Border, "(Index) As Border"),
                     property("Count", "Long"),
                     property("Color", "Variant"),
+                    property("ColorIndex", "Variant"),
                     property("LineStyle", "Variant"),
                     property("Weight", "Variant"),
+                    property("ThemeColor", "XlThemeColor"),
+                    property("TintAndShade", "Single"),
                     member("Parent", Range),
                 ]
             }
@@ -1448,8 +1451,11 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Color", "Variant"),
+                    property("ColorIndex", "Variant"),
                     property("LineStyle", "Variant"),
                     property("Weight", "Variant"),
+                    property("ThemeColor", "XlThemeColor"),
+                    property("TintAndShade", "Single"),
                     member("Parent", Range),
                 ]
             }

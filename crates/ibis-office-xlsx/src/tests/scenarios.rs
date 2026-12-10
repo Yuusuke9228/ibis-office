@@ -11344,7 +11344,7 @@ fn xsc13_border_styles() {
             s.toolbar_menu("borders", line.ooxml());
             s.toolbar_menu("borders", &crate::shell::i18n::text(label));
             s.toolbar_menu("borders", "xlsx.border-bottom");
-            let border = Some(Border { line, color: Rgb(color) });
+            let border = Some(Border { line, color: Rgb(color), color_source: None });
             assert_eq!(style_at(&mut s, &address).bottom, border);
             s.key("cmd-z"); assert_eq!(style_at(&mut s, &address).bottom, None);
             s.key("cmd-shift-z"); assert_eq!(style_at(&mut s, &address).bottom, border);
@@ -24792,7 +24792,7 @@ fn sheet012_paste_special_dialog_and_options() {
     // G1 に太枠罫線（Thick）を設定
     s.click_cell("G1");
     s.update(|e, _, cx| {
-        let border = Some(ibis_doc_model::Border { line: ibis_doc_model::BorderLine::Thick, color: ibis_doc_model::Rgb(0x000000) });
+        let border = Some(ibis_doc_model::Border { line: ibis_doc_model::BorderLine::Thick, color: ibis_doc_model::Rgb(0x000000), color_source: None });
         e.format_cells(ibis_doc_model::StyleChange::Border(ibis_doc_model::Edge::Top, border), cx);
     });
     // E1（背景色あり、罫線なし）をコピーし、G1 に AllExceptBorders を適用

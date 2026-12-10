@@ -4614,7 +4614,7 @@ mod tests {
         use super::{draw_contiguous_borders, Quad};
         use ibis_doc_model::{Border, BorderLine, Rgb};
 
-        let border = Border { line: BorderLine::Thin, color: Rgb(0x000000) };
+        let border = Border { line: BorderLine::Thin, color: Rgb(0x000000), color_source: None };
         let coords = [0.0, 50.0, 100.0, 150.0];
         let mut quads: Vec<Quad> = Vec::new();
 
@@ -4644,8 +4644,8 @@ mod tests {
         use super::{draw_contiguous_borders, Quad};
         use ibis_doc_model::{Border, BorderLine, Rgb};
 
-        let b1 = Border { line: BorderLine::Thin, color: Rgb(0x111111) };
-        let b2 = Border { line: BorderLine::Double, color: Rgb(0x222222) };
+        let b1 = Border { line: BorderLine::Thin, color: Rgb(0x111111), color_source: None };
+        let b2 = Border { line: BorderLine::Double, color: Rgb(0x222222), color_source: None };
         let coords = [0.0, 50.0, 100.0, 150.0, 200.0];
         let mut quads: Vec<Quad> = Vec::new();
 
@@ -4954,7 +4954,7 @@ mod tests {
         BORDER_DASHES.with(|d| d.borrow_mut().clear());
         PRINT_GRID.with(|g| g.set(printed.then_some((1.0, 0.0, 0.0))));
         let mut quads = Vec::new();
-        let border = ibis_doc_model::Border { line, color: ibis_doc_model::Rgb(0x808080) };
+        let border = ibis_doc_model::Border { line, color: ibis_doc_model::Rgb(0x808080), color_source: None };
         border_quads(&border, horizontal, false, 100.0 * scale, 10.0 * scale, (10.0 + length) * scale, scale, &mut quads);
         PRINT_GRID.with(|g| g.set(None));
         (quads.len(), BORDER_DASHES.with(|d| std::mem::take(&mut *d.borrow_mut())))
@@ -4999,7 +4999,7 @@ mod tests {
                 let draw = |line| {
                     PRINT_GRID.with(|g| g.set(Some((scale, 0.0, 0.0))));
                     let mut quads = Vec::new();
-                    let border = ibis_doc_model::Border { line, color: ibis_doc_model::Rgb(0) };
+                    let border = ibis_doc_model::Border { line, color: ibis_doc_model::Rgb(0), color_source: None };
                     // A sheet point is 10 pixels (a 10 times larger picture) so that the thin part is not under a floor.
                     border_quads(&border, horizontal, false, 1000.0, 100.0, 600.0, 10.0, &mut quads);
                     PRINT_GRID.with(|g| g.set(None));
@@ -5075,6 +5075,7 @@ mod tests {
         let thin = Border {
             line: BorderLine::Thin,
             color: Rgb(0x000000),
+            color_source: None,
         };
         let to_bounds = |(x, y, w, h): (f32, f32, f32, f32)| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
 

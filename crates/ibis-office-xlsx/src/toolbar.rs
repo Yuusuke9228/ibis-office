@@ -732,7 +732,7 @@ impl SlideEditor {
         self.commit_cell_edit(cx);
         let Some(r) = self.selected_range() else { return };
         let slide = self.current_slide;
-        let chosen = Border { line: self.wb().border_line, color: self.wb().border_color };
+        let chosen = Border { line: self.wb().border_line, color: self.wb().border_color, color_source: None };
         let line = (!remove).then_some(chosen);
         let edge = |ranges: Vec<CellRange>, e: Edge, b: Option<Border>| Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges, change: StyleChange::Border(e, b) });
         let row = |i: u32| CellRange { first_row: i, last_row: i, ..r };

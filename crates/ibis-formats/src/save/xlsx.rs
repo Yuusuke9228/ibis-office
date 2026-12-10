@@ -467,8 +467,14 @@ fn write_theme(package: &mut Package, workbook: &str, colors: &[(String, Rgb)], 
             }
         }
     }
-    if parts.is_empty() && package.contains("xl/theme/theme1.xml") {
-        parts.push("xl/theme/theme1.xml".to_string());
+    if parts.is_empty() {
+        let part = "xl/theme/theme1.xml";
+        if !package.contains(part) {
+            package.set_bytes(part, crate::new_file::theme().into_bytes());
+            package.set_override(part, "application/vnd.openxmlformats-officedocument.theme+xml")?;
+        }
+        package.add_relationship(workbook, crate::package::REL_THEME, &super::pptx::relative(workbook, part), false)?;
+        parts.push(part.to_owned());
     }
     for part in parts {
         let doc = package.xml_mut(&part)?;
@@ -6868,7 +6874,22 @@ fn write_border(doc: &mut XmlDocument, border: NodeId, base: &CellStyle, style: 
             Some(b) => {
                 doc.set_attr(e, "style", border_style(b.line));
                 let c = doc.append_element(e, &format!("{prefix}color"));
-                doc.set_attr(c, "rgb", &argb(b.color));
+                match b.color_source {
+                    Some(ibis_doc_model::BorderColor::Theme(theme)) => set_theme_color(doc, c, theme),
+                    Some(ibis_doc_model::BorderColor::TintedRgb { base, tint }) => {
+                        doc.set_attr(c, "rgb", &argb(base));
+                        if tint != 0 {
+                            doc.set_attr(c, "tint", &number_to_xml(f64::from(tint) / 1_000_000.));
+                        }
+                    }
+                    Some(ibis_doc_model::BorderColor::Indexed { index, tint, .. }) => {
+                        doc.set_attr(c, "indexed", &index.to_string());
+                        if tint != 0 {
+                            doc.set_attr(c, "tint", &number_to_xml(f64::from(tint) / 1_000_000.));
+                        }
+                    }
+                    None => doc.set_attr(c, "rgb", &argb(b.color)),
+                }
             }
         }
     };

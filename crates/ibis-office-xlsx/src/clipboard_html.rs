@@ -544,7 +544,7 @@ fn border(value: &str) -> Option<Border> {
         _ if width >= 1.0 => BorderLine::Medium,
         _ => BorderLine::Thin,
     };
-    Some(Border { line, color: rgb })
+    Some(Border { line, color: rgb, color_source: None })
 }
 
 fn unescape_css(value: &str) -> String {

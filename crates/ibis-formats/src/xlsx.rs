@@ -84,11 +84,18 @@ impl<'t> SheetColors<'t> {
 
     /// The colour of a `color` / `fgColor` element; `None` for automatic.
     pub(crate) fn color(&self, node: Node) -> Option<Rgb> {
-        let base = if let Some(rgb) = attr(node, "rgb") {
-            argb(rgb)?
+        let base = self.color_base(node)?;
+        let tint = attr(node, "tint").and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+        Some(if tint == 0.0 { base } else { apply_tint(base, tint) })
+    }
+
+    fn color_base(&self, node: Node) -> Option<Rgb> {
+        if let Some(rgb) = attr(node, "rgb") {
+            argb(rgb)
         } else if let Some(index) = attr_i64(node, "theme") {
-            let name = THEME_ORDER.get(index.max(0) as usize)?;
-            self.theme.color(name)?
+            let index = usize::try_from(index).ok()?;
+            let name = THEME_ORDER.get(index)?;
+            Some(self.theme.color(name).unwrap_or_else(|| crate::workbook_theme_colors_from_slice(&[])[index]))
         } else if let Some(index) = attr_i64(node, "indexed") {
             let index = index.max(0) as usize;
             self.palette.get(index).copied().flatten().or_else(|| match index {
@@ -97,12 +104,10 @@ impl<'t> SheetColors<'t> {
                 64 => Some(Rgb::BLACK),
                 65 => Some(Rgb::WHITE),
                 _ => None,
-            })?
+            })
         } else {
-            return None;
-        };
-        let tint = attr(node, "tint").and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
-        Some(if tint == 0.0 { base } else { apply_tint(base, tint) })
+            None
+        }
     }
 }
 
@@ -251,10 +256,35 @@ fn parse_border_edge(b: Node, name: &str, colors: &SheetColors) -> Option<Border
         return None;
     }
     let line = BorderLine::from_ooxml(name).unwrap_or(BorderLine::Thin);
-    Some(Border {
+    Some(read_border_color(e, line, colors))
+}
+
+pub(crate) fn read_border_color(edge: Node, line: BorderLine, colors: &SheetColors) -> Border {
+    use ibis_doc_model::BorderColor;
+    let color = child(edge, "color");
+    let color_source = color.and_then(|node| {
+        if let Some(theme) = colors.theme_color(node) {
+            return Some(BorderColor::Theme(theme));
+        }
+        let tint = attr(node, "tint").and_then(|tint| tint.parse::<f64>().ok()).unwrap_or(0.).clamp(-1., 1.);
+        let tint = (tint * 1_000_000.).round() as i32;
+        let automatic = attr_bool(node, "auto") == Some(true);
+        let base = colors.color_base(node).or(automatic.then_some(Rgb::BLACK))?;
+        if attr(node, "rgb").is_none()
+            && let Some(index) = attr(node, "indexed").and_then(|index| index.parse::<u8>().ok())
+        {
+            return Some(BorderColor::Indexed { index, base, tint });
+        }
+        if automatic {
+            return Some(BorderColor::Indexed { index: 64, base, tint });
+        }
+        (tint != 0).then_some(BorderColor::TintedRgb { base, tint })
+    });
+    Border {
         line,
-        color: child(e, "color").and_then(|c| colors.color(c)).unwrap_or(Rgb::BLACK),
-    })
+        color: color.and_then(|node| colors.color(node)).unwrap_or(Rgb::BLACK),
+        color_source,
+    }
 }
 
 fn parse_dxf(d: Node, colors: &SheetColors) -> ibis_doc_model::CfStyle {
@@ -3753,7 +3783,7 @@ mod tests {
                 <tableColumn id="1" name="Name" dataDxfId="2"/>
             </tableColumns>
         </table>"#;
-        let thin_border = Border { line: BorderLine::Thin, color: Rgb::BLACK };
+        let thin_border = Border { line: BorderLine::Thin, color: Rgb::BLACK, color_source: None };
         let dxfs = vec![
             ibis_doc_model::CfStyle { borders: [Some(thin_border), Some(thin_border), Some(thin_border), Some(thin_border)], ..Default::default() },
             ibis_doc_model::CfStyle { borders: [None, None, None, Some(thin_border)], ..Default::default() },
@@ -3778,7 +3808,7 @@ mod tests {
         let mut sheet = Sheet { styles: vec![CellStyle::default()], ..Default::default() };
         let columns: String = (1..=300).map(|i| format!(r#"<tableColumn id="{i}" name="c{i}"/>"#)).collect();
         let plain = format!(r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ref="5:679" displayName="t"><autoFilter ref="5:679"/><tableColumns count="300">{columns}</tableColumns></table>"#);
-        let thin = Border { line: BorderLine::Thin, color: Rgb::BLACK };
+        let thin = Border { line: BorderLine::Thin, color: Rgb::BLACK, color_source: None };
         let dxfs = vec![ibis_doc_model::CfStyle { borders: [Some(thin), Some(thin), Some(thin), Some(thin)], ..Default::default() }];
         let bordered = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ref="2:3" displayName="u" tableBorderDxfId="0"><tableColumns count="2"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/></tableColumns></table>"#;
         apply_tables(&mut sheet, &[plain.as_str(), bordered], &dxfs);

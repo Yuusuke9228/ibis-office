@@ -317,7 +317,7 @@ fn formula_rule(formula: &str, fill: u32, stop: bool) -> ibis_doc_model::Conditi
         source_index: None,
         ranges: vec![CellRange { first_row: 3, last_row: 7, first_column: 1, last_column: 3 }],
         rules: vec![CfRule { kind: CfKind::Expression(formula.into()), priority: 99, stop,
-            style: Some(CfStyle { fill: Some(Rgb(fill)), bold: Some(false), italic: Some(true), underline: Some(ibis_doc_model::CellUnderline::None), strike: Some(false), color: Some(Rgb(0x9C0006)), number_format: Some("#,##0.00".into()), borders: [Some(ibis_doc_model::Border { line: ibis_doc_model::BorderLine::Double, color: Rgb(0x123456) }), None, None, None], ..Default::default() }) }],
+            style: Some(CfStyle { fill: Some(Rgb(fill)), bold: Some(false), italic: Some(true), underline: Some(ibis_doc_model::CellUnderline::None), strike: Some(false), color: Some(Rgb(0x9C0006)), number_format: Some("#,##0.00".into()), borders: [Some(ibis_doc_model::Border { line: ibis_doc_model::BorderLine::Double, color: Rgb(0x123456), color_source: None }), None, None, None], ..Default::default() }) }],
     }
 }
 
@@ -660,7 +660,7 @@ fn all_border_styles_colors_and_edges_save_and_undo() {
                 let row = expected.len() as u32 / 26;
                 let column = expected.len() as u32 % 26;
                 let range = CellRange { first_row: row, last_row: row, first_column: column, last_column: column };
-                let border = Border { line, color: Rgb(color) };
+                let border = Border { line, color: Rgb(color), color_source: None };
                 commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: s, ranges: vec![range], change: StyleChange::Border(edge, Some(border)) }));
                 expected.push((row, column, edge, border));
             }

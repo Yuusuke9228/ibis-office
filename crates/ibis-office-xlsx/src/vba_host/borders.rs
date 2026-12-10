@@ -3,15 +3,15 @@
 use std::collections::BTreeMap;
 
 use ibis_doc_model::{
-    Border, BorderLine, CellRange, CellStyle, Command, Edge, Rgb, Sheet, SheetCommand, StyleChange,
-    sheet::ranges_from_cells,
+    Border, BorderColor, BorderLine, CellRange, CellStyle, Command, Edge, Rgb, Sheet, SheetCommand,
+    StyleChange, ThemeColor, sheet::ranges_from_cells,
 };
 use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
 use super::{
     APPLICATION_OBJECT, MAX_COLUMN, MAX_RANGE_INSPECT_CELLS, MAX_RANGE_OBJECTS, MAX_ROW,
     RangeObject, WorksheetHost, range_cells, range_count,
-    range_format::{color_long, from_color_long},
+    range_format::{XL_THEME_COLORS, color_long, format_number, from_color_long},
     range_geometry_argument,
 };
 
@@ -19,6 +19,7 @@ const BASE: u64 = 1 << 55;
 const SLOTS: u64 = 9;
 const DISPLAY_OFFSET: u64 = MAX_RANGE_OBJECTS as u64 * SLOTS;
 const NONE: i32 = -4142;
+const AUTOMATIC: i32 = -4105;
 const MEDIUM: i32 = -4138;
 pub(super) const AROUND_PARAMETERS: &[&str] =
     &["linestyle", "weight", "colorindex", "color", "themecolor"];
@@ -48,6 +49,11 @@ const STYLE_NAMES: [(&str, i32); 12] = [
 ];
 
 pub(super) fn constant(name: &str) -> Option<i32> {
+    match name {
+        "xlcolorindexautomatic" => return Some(AUTOMATIC),
+        "xlcolorindexnone" => return Some(NONE),
+        _ => {}
+    }
     INDEX_NAMES
         .iter()
         .position(|entry| *entry == name)
@@ -69,11 +75,18 @@ pub(super) struct Borders {
 
 impl Borders {
     pub(super) fn new(range: ObjectHandle) -> Self {
-        Self { range, index: None, display: false }
+        Self {
+            range,
+            index: None,
+            display: false,
+        }
     }
 
     pub(super) fn display(range: ObjectHandle) -> Self {
-        Self { display: true, ..Self::new(range) }
+        Self {
+            display: true,
+            ..Self::new(range)
+        }
     }
 
     pub(super) fn from_object(object: ObjectHandle) -> Option<Self> {
@@ -100,7 +113,9 @@ impl Borders {
 
     fn value(self) -> Value {
         let slot = self.index.map_or(0, |index| (index - 4) as u64);
-        Value::Object(ObjectHandle(BASE + u64::from(self.display) * DISPLAY_OFFSET + self.range.0 * SLOTS + slot))
+        Value::Object(ObjectHandle(
+            BASE + u64::from(self.display) * DISPLAY_OFFSET + self.range.0 * SLOTS + slot,
+        ))
     }
 
     pub(super) fn indexed(self, args: &[Value]) -> Result<Value, HostError> {
@@ -240,6 +255,9 @@ enum BorderEdit {
     Remove,
     Set(Border),
     Color(Rgb),
+    Indexed(u8, Rgb),
+    Theme(u8),
+    Tint(i32),
     Style(i32),
     Weight(i32),
 }
@@ -248,6 +266,17 @@ impl BorderEdit {
     fn from_property(name: &str, value: &Value) -> Result<Self, HostError> {
         match name {
             "color" => Ok(Self::Color(from_color_long(value)?)),
+            "themecolor" => Ok(Self::Theme(theme_index(value)?)),
+            "tintandshade" => {
+                let value = format_number(value)?;
+                if !(-1.0..=1.0).contains(&value) {
+                    return Err(HostError::new(
+                        1004,
+                        "TintAndShade must be between -1 and 1",
+                    ));
+                }
+                Ok(Self::Tint((value * 1_000_000.).round() as i32))
+            }
             "linestyle" | "weight" => {
                 let number = range_geometry_argument(Some(value))?
                     .and_then(|value| i32::try_from(value).ok())
@@ -263,15 +292,53 @@ impl BorderEdit {
         }
     }
 
-    fn apply(&self, old: Option<Border>) -> Option<Border> {
+    fn apply(&self, old: Option<Border>, palette: &[Rgb]) -> Option<Border> {
         let mut border = old.unwrap_or(Border {
             line: BorderLine::Thin,
             color: Rgb(0),
+            color_source: None,
         });
         match *self {
             Self::Remove => return None,
             Self::Set(value) => return Some(value),
-            Self::Color(color) => border.color = color,
+            Self::Color(color) => {
+                border.color = color;
+                border.color_source = None;
+            }
+            Self::Indexed(index, base) => {
+                border.color = base;
+                border.color_source = Some(BorderColor::Indexed {
+                    index,
+                    base,
+                    tint: 0,
+                });
+            }
+            Self::Theme(index) => {
+                let tint = border.color_source.map_or(0, BorderColor::tint);
+                border.color = ibis_formats::tinted(*palette.get(usize::from(index))?, tint);
+                border.color_source = Some(BorderColor::Theme(ThemeColor { index, tint }));
+            }
+            Self::Tint(tint) => match border.color_source {
+                Some(BorderColor::Theme(mut source)) => {
+                    source.tint = tint;
+                    border.color =
+                        ibis_formats::tinted(*palette.get(usize::from(source.index))?, tint);
+                    border.color_source = Some(BorderColor::Theme(source));
+                }
+                Some(BorderColor::Indexed { index, base, .. }) => {
+                    border.color = ibis_formats::tinted(base, tint);
+                    border.color_source = Some(BorderColor::Indexed { index, base, tint });
+                }
+                source => {
+                    let base = match source {
+                        Some(BorderColor::TintedRgb { base, .. }) => base,
+                        _ => border.color,
+                    };
+                    border.color = ibis_formats::tinted(base, tint);
+                    border.color_source =
+                        (tint != 0).then_some(BorderColor::TintedRgb { base, tint });
+                }
+            },
             Self::Style(style) => border.line = border_line(style, line_weight(border.line))?,
             Self::Weight(weight) => {
                 border.line = border_line(line_style(border.line), weight)
@@ -281,6 +348,15 @@ impl BorderEdit {
         }
         Some(border)
     }
+}
+
+fn theme_index(value: &Value) -> Result<u8, HostError> {
+    let number = range_geometry_argument(Some(value))?;
+    XL_THEME_COLORS
+        .iter()
+        .find(|entry| Some(i64::from(entry.1)) == number)
+        .map(|entry| entry.2)
+        .ok_or_else(|| HostError::new(1004, "Unsupported border theme color"))
 }
 
 impl WorksheetHost<'_> {
@@ -334,33 +410,36 @@ impl WorksheetHost<'_> {
         if (2..=4).filter(|&index| argument(index).is_some()).count() > 1 {
             return Err(HostError::new(1004, "Specify one border color argument"));
         }
-        if argument(4).is_some() {
-            return Err(HostError::new(
-                1004,
-                "ThemeColor border references are unavailable",
-            ));
-        }
         let line = match (argument(0), argument(1)) {
             (Some(value), _) => BorderEdit::from_property("linestyle", value)?,
             (None, Some(value)) => BorderEdit::from_property("weight", value)?,
             _ => BorderEdit::Style(1),
         }
-        .apply(None)
+        .apply(None, &[])
         .ok_or_else(|| HostError::new(1004, "BorderAround requires a visible line style"))?
         .line;
-        let color = match (argument(2), argument(3)) {
-            (Some(index), _) => self.workbook_palette_color(palette_index(index)?)?,
-            (_, Some(rgb)) => from_color_long(rgb)?,
-            _ => Rgb(0),
+        let palette = self.border_theme_palette();
+        let mut border = Border {
+            line,
+            color: Rgb(0),
+            color_source: None,
         };
+        if let Some(theme) = argument(4) {
+            border = BorderEdit::Theme(theme_index(theme)?)
+                .apply(Some(border), &palette)
+                .ok_or_else(|| HostError::new(1004, "Unsupported border theme color"))?;
+        } else if let Some(index) = argument(2) {
+            border = self
+                .border_palette_edit(index)?
+                .apply(Some(border), &palette)
+                .ok_or_else(|| HostError::new(1004, "BorderAround requires a visible border"))?;
+        } else if let Some(rgb) = argument(3) {
+            border.color = from_color_long(rgb)?;
+        }
         let targets = (7..=10)
             .filter_map(|index| edge_range(*area, index))
             .collect();
-        self.write_border_targets(
-            range.worksheet,
-            targets,
-            BorderEdit::Set(Border { line, color }),
-        )?;
+        self.write_border_targets(range.worksheet, targets, BorderEdit::Set(border))?;
         Ok(Some(Value::Empty))
     }
 
@@ -378,10 +457,17 @@ impl WorksheetHost<'_> {
                 return Err(HostError::new(449, "Borders.Item requires an index"));
             }
             ("count", []) if borders.is_collection() => return Ok(Some(Value::Long(4))),
-            ("parent", []) if borders.display => return Ok(Some(super::range_format::display_format_object(borders.range))),
+            ("parent", []) if borders.display => {
+                return Ok(Some(super::range_format::display_format_object(
+                    borders.range,
+                )));
+            }
             ("parent", []) => return Ok(Some(Value::Object(borders.range))),
             ("application", []) => return Ok(Some(Value::Object(APPLICATION_OBJECT))),
-            ("linestyle" | "color" | "weight", []) => {}
+            (
+                "linestyle" | "color" | "colorindex" | "weight" | "themecolor" | "tintandshade",
+                [],
+            ) => {}
             (_, []) => return Ok(None),
             _ => return Err(HostError::new(450, "Invalid Borders arguments")),
         }
@@ -392,11 +478,44 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(28, "VBA border inspection limit exceeded"));
         }
         let base = self.sheet(range.worksheet)?;
-        let formatted = if borders.display { self.effective_format(base)? } else { None };
+        let formatted = if borders.display {
+            self.effective_format(base)?
+        } else {
+            None
+        };
         let sheet = formatted.as_ref().map_or(base, |(sheet, _)| sheet);
+        let workbook = self.staged.presentation().workbook.as_ref();
         let property = |border: Option<Border>| match name {
             "linestyle" => Value::Long(border.map_or(NONE, |border| line_style(border.line))),
             "weight" => Value::Long(border.map_or(2, |border| line_weight(border.line))),
+            "colorindex" => Value::Long(border.map_or(NONE, |border| {
+                match border.color_source {
+                    Some(BorderColor::Indexed {
+                        index: index @ 0..=7,
+                        ..
+                    }) => i32::from(index) + 1,
+                    Some(BorderColor::Indexed {
+                        index: index @ 8..=63,
+                        ..
+                    }) => i32::from(index) - 7,
+                    Some(BorderColor::Indexed { .. }) => AUTOMATIC,
+                    _ => workbook
+                        .and_then(|book| book.nearest_legacy_color(border.color))
+                        .map_or(AUTOMATIC, |index| index as i32),
+                }
+            })),
+            "themecolor" => match border.and_then(|border| border.color_source) {
+                Some(BorderColor::Theme(theme)) => XL_THEME_COLORS
+                    .iter()
+                    .find(|entry| entry.2 == theme.index)
+                    .map_or(Value::Null, |entry| Value::Long(i32::from(entry.1))),
+                _ => Value::Null,
+            },
+            "tintandshade" => Value::Single(
+                border
+                    .and_then(|border| border.color_source)
+                    .map_or(0., |source| source.tint() as f32 / 1_000_000.),
+            ),
             _ => color_long(border.map_or(Rgb(0), |border| border.color)),
         };
         let mut common = None;
@@ -416,7 +535,35 @@ impl WorksheetHost<'_> {
                 common = Some(value);
             }
         }
-        Ok(Some(common.unwrap_or_else(|| property(None))))
+        let value = common.unwrap_or_else(|| property(None));
+        if name == "themecolor" && value == Value::Null {
+            return Err(HostError::new(1004, "The border has no theme color"));
+        }
+        Ok(Some(value))
+    }
+
+    fn border_theme_palette(&self) -> [Rgb; 10] {
+        let colors = self
+            .staged
+            .presentation()
+            .workbook
+            .as_deref()
+            .map_or(&[][..], |book| book.theme_colors.as_slice());
+        ibis_formats::workbook_theme_colors_from_slice(colors)
+    }
+
+    fn border_palette_edit(&self, value: &Value) -> Result<BorderEdit, HostError> {
+        match range_geometry_argument(Some(value))? {
+            Some(number) if number == i64::from(NONE) => Ok(BorderEdit::Remove),
+            Some(number) if number == i64::from(AUTOMATIC) => {
+                Ok(BorderEdit::Indexed(64, Rgb::BLACK))
+            }
+            Some(index @ 1..=56) => Ok(BorderEdit::Indexed(
+                index as u8 + 7,
+                self.workbook_palette_color(index as usize)?,
+            )),
+            _ => Err(HostError::new(1004, "Invalid border ColorIndex")),
+        }
     }
 
     pub(super) fn set_border_member(
@@ -429,7 +576,11 @@ impl WorksheetHost<'_> {
         if !args.is_empty() {
             return Err(HostError::new(450, "Border properties take no arguments"));
         }
-        let edit = BorderEdit::from_property(name, &value)?;
+        let edit = if name == "colorindex" {
+            self.border_palette_edit(&value)?
+        } else {
+            BorderEdit::from_property(name, &value)?
+        };
         let range = self.range(borders.range)?;
         let targets = borders.targets(&range)?;
         self.write_border_targets(range.worksheet, targets, edit)
@@ -444,6 +595,7 @@ impl WorksheetHost<'_> {
         let mut count: u64 = targets.iter().map(|&(_, area)| range_count(area)).sum();
         self.check_format_count(worksheet, count)?;
         let sheet = self.sheet(worksheet)?;
+        let palette = self.border_theme_palette();
         let mut commands = Vec::new();
         for (edge, area) in targets {
             let mut groups = BTreeMap::<_, (Option<Border>, Vec<_>)>::new();
@@ -453,7 +605,10 @@ impl WorksheetHost<'_> {
                 let neighboring = opposite_cell(row, col, edge).and_then(|(r, c, e)| {
                     cell_border(sheet, r, c, e).map(|border| ((r, c, e), border))
                 });
-                let new = edit.apply(old.or_else(|| neighboring.map(|(_, value)| value)));
+                let new = edit.apply(
+                    old.or_else(|| neighboring.map(|(_, value)| value)),
+                    &palette,
+                );
                 if let Some(((r, c, e), prior)) = neighboring
                     && Some(prior) != new
                 {
@@ -463,7 +618,19 @@ impl WorksheetHost<'_> {
                     count += 1;
                 }
                 if old != new {
-                    let key = new.map(|border| (border.line as u8, border.color.0));
+                    let key = new.map(|border| {
+                        let source = match border.color_source {
+                            Some(BorderColor::Theme(theme)) => {
+                                (1, u32::from(theme.index), theme.tint)
+                            }
+                            Some(BorderColor::TintedRgb { base, tint }) => (2, base.0, tint),
+                            Some(BorderColor::Indexed { index, tint, .. }) => {
+                                (3, u32::from(index), tint)
+                            }
+                            None => (0, 0, 0),
+                        };
+                        (border.line as u8, border.color.0, source)
+                    });
                     groups
                         .entry(key)
                         .or_insert_with(|| (new, Vec::new()))
@@ -506,6 +673,66 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::{Document, sheet::DEFAULT_LEGACY_PALETTE};
     use ibis_formats::{Kind, SaveOptions, blank_file, open};
+
+    #[test]
+    fn vba_border_theme_and_rgb_tints_round_trip_and_follow_palette_changes() {
+        use ibis_doc_model::{Command, Rgb};
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut book = Document::new(opened.presentation);
+        let sheet = book.presentation().slides[0].id;
+        let source = r#"
+Sub ApplyBorders()
+    Range("B2:D4").BorderAround ThemeColor:=xlThemeColorAccent2
+    With Range("B2:D4").Borders(xlEdgeTop)
+        .TintAndShade = -0.25
+        Debug.Print .ThemeColor, .TintAndShade
+    End With
+    With Range("F2").Borders(xlEdgeTop)
+        .Color = RGB(80, 100, 120)
+        .TintAndShade = 0.5
+        Debug.Print .TintAndShade, .Color <> RGB(80, 100, 120)
+    End With
+End Sub
+Sub ReadBorders()
+    With Range("B2:D4").Borders(xlEdgeTop)
+        Debug.Print .ThemeColor, Abs(.TintAndShade + 0.25) < 0.0001, .Color
+    End With
+    With Range("F2").Borders(xlEdgeTop)
+        Debug.Print .TintAndShade, .Color <> RGB(80, 100, 120)
+        .TintAndShade = 0
+        Debug.Print .Color = RGB(80, 100, 120)
+        On Error Resume Next
+        Debug.Print .ThemeColor
+        Debug.Print Err.Number
+    End With
+End Sub"#;
+        let result = run_workbook_macro(&mut book, sheet, source, "ApplyBorders", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["6\t-0.25", "0.5\tTrue"]);
+        let colors = vec![("accent2".to_owned(), Rgb(0x00afff))];
+        let fonts = book.presentation().theme_fonts.clone();
+        book.execute(vec![Command::SetTheme { colors, fonts }])
+            .unwrap();
+        let bytes = opened
+            .source
+            .save(book.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(bytes.clone()).unwrap();
+        let xml = String::from_utf8(package.read("xl/styles.xml").unwrap()).unwrap();
+        assert!(xml.contains("theme=\"5\"") && xml.contains("rgb=\"FF506478\" tint=\"0.5\""));
+
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, source, "ReadBorders", &[]).unwrap();
+        let tinted = ibis_formats::tinted(Rgb(0x00afff), -250_000);
+        let expected = format!(
+            "6\tTrue\t{}",
+            (u32::from(tinted.b()) << 16) | (u32::from(tinted.g()) << 8) | u32::from(tinted.r())
+        );
+        assert_eq!(
+            result.immediate_output,
+            [expected, "0.5\tTrue".into(), "True".into(), "1004".into()]
+        );
+    }
 
     #[test]
     fn vba_range_border_around_preserves_inner_grid_and_updates_perimeter_atomically() {
@@ -610,9 +837,13 @@ Sub Palette()
 End Sub
 Sub Draw()
     Range("B2:C3").BorderAround ColorIndex:=3, Weight:=xlThick
+    Range("D4").Borders(xlEdgeLeft).ColorIndex = xlColorIndexAutomatic
+    Range("E5").Borders(xlEdgeTop).ColorIndex = 3
+    Range("E5").Borders(xlEdgeTop).ColorIndex = xlColorIndexNone
 End Sub
 Sub Inspect()
-    Debug.Print Range("B2:C3").Borders(xlEdgeTop).Color, Range("B2:C3").Borders(xlEdgeLeft).Weight
+    Debug.Print Range("B2:C3").Borders(xlEdgeTop).Color, Range("B2:C3").Borders(xlEdgeLeft).Weight, Range("B2:C3").Borders(xlEdgeTop).ColorIndex
+    Debug.Print Range("D4").Borders(xlEdgeLeft).ColorIndex, Range("E5").Borders(xlEdgeTop).ColorIndex
 End Sub
 "#;
         let run = |doc: &mut Document, sheet, name: &str| {
@@ -629,7 +860,10 @@ End Sub
         let expected = ["1\t56\t6307872\t6307872\t3355443"];
         assert_eq!(run(&mut document, worksheet, "Palette"), expected);
         run(&mut document, worksheet, "Draw");
-        assert_eq!(run(&mut document, worksheet, "Inspect"), ["6307872\t4"]);
+        assert_eq!(
+            run(&mut document, worksheet, "Inspect"),
+            ["6307872\t4\t3", "-4105\t-4142"]
+        );
         let bytes = workbook
             .source
             .save(document.presentation(), SaveOptions::default())
@@ -645,12 +879,15 @@ End Sub
         let mut reopened = Document::new(open(bytes).unwrap().presentation);
         let worksheet = reopened.presentation().slides[0].id;
         assert_eq!(run(&mut reopened, worksheet, "Palette"), expected);
-        assert_eq!(run(&mut reopened, worksheet, "Inspect"), ["6307872\t4"]);
+        assert_eq!(
+            run(&mut reopened, worksheet, "Inspect"),
+            ["6307872\t4\t3", "-4105\t-4142"]
+        );
 
         let legacy = ibis_formats::write_xls(reopened.presentation()).unwrap();
         let mut imported = Document::new(open(legacy).unwrap().presentation);
         let worksheet = imported.presentation().slides[0].id;
         assert_eq!(run(&mut imported, worksheet, "Palette"), expected);
-        assert_eq!(run(&mut imported, worksheet, "Inspect"), ["6307872\t4"]);
+        assert_eq!(run(&mut imported, worksheet, "Inspect"), ["6307872\t4\t3", "-4105\t-4142"]);
     }
 }

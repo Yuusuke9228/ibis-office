@@ -52,7 +52,7 @@ fn element_format(dxf: Node, colors: &SheetColors) -> ElementFormat {
             return None;
         }
         let line = BorderLine::from_ooxml(style).unwrap_or(BorderLine::Thin);
-        Some(Border { line, color: child(e, "color").and_then(|c| colors.color(c)).unwrap_or(Rgb::BLACK) })
+        Some(crate::xlsx::read_border_color(e, line, colors))
     };
     ElementFormat {
         bold: font.and_then(|f| child(f, "b")).map(|b| attr_bool(b, "val").unwrap_or(true)),

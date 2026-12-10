@@ -75,7 +75,7 @@ pub(super) fn setup_deco(s: &mut Scenario, preset: &str, deco: &str) {
         edits.push(num(6, 6, 9.0));
         let mut commands = vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits })];
         let fmt = |r: CellRange, change: StyleChange| Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges: vec![r], change });
-        let line = Some(Border { line: BorderLine::Thin, color: Rgb(0) });
+        let line = Some(Border { line: BorderLine::Thin, color: Rgb(0), color_source: None });
         let a1 = range(0, 0, 0, 0);
         commands.push(fmt(a1, StyleChange::Bold(true)));
         commands.push(fmt(a1, StyleChange::Fill(Some(Rgb(0xFF0000)))));

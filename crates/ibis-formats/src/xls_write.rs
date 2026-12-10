@@ -309,7 +309,10 @@ impl Book {
         // All attributes are this format's own (number, font, alignment, borders, pattern, protection).
         x.push(0xFC);
         let side = |b: &Option<ibis_doc_model::Border>| b.as_ref().map(|b| border_style(b.line)).unwrap_or(0);
-        let icv = |b: &Option<ibis_doc_model::Border>, pal: &mut Palette| b.as_ref().map(|b| pal.index(b.color.0)).unwrap_or(0);
+        let icv = |b: &Option<ibis_doc_model::Border>, pal: &mut Palette| b.as_ref().map(|b| match b.color_source {
+            Some(ibis_doc_model::BorderColor::Indexed { index, tint: 0, .. }) => u16::from(index),
+            _ => pal.index(b.color.0),
+        }).unwrap_or(0);
         let borders = u16::from(side(&st.left)) | u16::from(side(&st.right)) << 4 | u16::from(side(&st.top)) << 8 | u16::from(side(&st.bottom)) << 12;
         x.extend(borders.to_le_bytes());
         let (l, r) = (icv(&st.left, &mut self.palette), icv(&st.right, &mut self.palette));
@@ -317,7 +320,7 @@ impl Book {
         x.extend((l | r << 7 | diag).to_le_bytes());
         let (t, b) = (icv(&st.top, &mut self.palette), icv(&st.bottom, &mut self.palette));
         let diagonal = st.diagonal_up.as_ref().or(st.diagonal_down.as_ref());
-        let (dc, dg) = diagonal.map(|d| (self.palette.index(d.color.0), border_style(d.line))).unwrap_or((0, 0));
+        let (dc, dg) = diagonal.map(|d| (icv(&Some(*d), &mut self.palette), border_style(d.line))).unwrap_or((0, 0));
         // The fill: a solid colour, or a pattern of two.
         let (fls, fore, back) = match (&st.pattern, st.fill) {
             (Some((name, fg, bg)), _) if pattern_number(name) > 0 => (pattern_number(name), self.palette.index(fg.0), self.palette.index(bg.0)),
