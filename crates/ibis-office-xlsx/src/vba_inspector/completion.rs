@@ -3406,6 +3406,23 @@ fn candidates(
 
     let symbols = symbols(source, offset);
     let tokens = tokenize(before.get(line_start..start)?).ok()?;
+    if let Some((resume, on_error)) = branch_target(&tokens[..tokens.len().checked_sub(1)?])
+        && let Some(body) = symbols.procedure_body.clone()
+    {
+        if resume {
+            insert("Next", "Resume", CompletionItemKind::KEYWORD);
+        }
+        if on_error {
+            insert("0", "On Error GoTo", CompletionItemKind::KEYWORD);
+        }
+        for (_, line) in logical_lines(source.get(body)?) {
+            if let Some(label) = declaration_label(line) {
+                let spelling = &line[label.range.start..label.range.end];
+                insert(spelling, "VBA", CompletionItemKind::REFERENCE);
+            }
+        }
+        return Some((start, result.into_values().collect()));
+    }
     let receiver_prefix = tokens[..tokens.len().checked_sub(1)?].split_last();
     let bang = receiver_prefix.and_then(|(last, _)| match last.kind {
         TokenKind::Punctuation('!') => Some(last.range.start),
@@ -4256,20 +4273,104 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
     registered_return(context, &result)?.member_detail(&lookup.name)
 }
 
+fn label_token(token: &Token<'_>) -> Option<String> {
+    match token.kind {
+        TokenKind::Word(name) => Some(name.to_lowercase()),
+        TokenKind::Number(number) => {
+            let digits = number.strip_suffix(['%', '&', '^']).unwrap_or(number);
+            if !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+                return None;
+            }
+            digits.parse::<i32>().ok().map(|number| number.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn branch_label_at(source: &str, offset: usize) -> Option<(String, Range<usize>)> {
+    let (start, line) = logical_line_at(source, offset)?;
+    let tokens = tokenize(line).ok()?;
+    let index = tokens.iter().position(|token| {
+        (start + token.range.start..=start + token.range.end).contains(&offset)
+            && label_token(token).is_some()
+    })?;
+    let operand = &tokens[index];
+    let name = label_token(operand)?;
+    let (resume, on_error) = branch_target(&tokens[..index])?;
+    if (resume && name == "next") || (on_error && name == "0") {
+        return None;
+    }
+    Some((name, start + operand.range.start..start + operand.range.end))
+}
+
+fn branch_target(prefix: &[Token<'_>]) -> Option<(bool, bool)> {
+    let statement = prefix.rsplit(|token| token.kind == TokenKind::Punctuation(':')
+        || token.kind == TokenKind::EndLine).next()?;
+    let branch = statement.iter().rposition(|token| {
+        ["GoTo", "GoSub", "Resume"].iter().any(|keyword| is_word(token, keyword))
+    })?;
+    if branch > 0 && statement[branch - 1].kind == TokenKind::Punctuation('.') {
+        return None;
+    }
+    let operator = &statement[branch];
+    let args = &statement[branch + 1..];
+    let on = statement[..branch].iter().rposition(|token| is_word(token, "On"));
+    let on_error = on.is_some_and(|on| statement.get(on + 1).is_some_and(|token| is_word(token, "Error")));
+    let resume = is_word(operator, "Resume");
+    if !args.is_empty()
+        && (on.is_none() || on_error || resume
+            || !args.chunks(2).all(|pair| matches!(pair, [label, comma]
+                if label_token(label).is_some() && comma.kind == TokenKind::Punctuation(','))))
+    {
+        return None;
+    }
+    Some((resume, on_error))
+}
+
+fn declaration_label(line: &str) -> Option<Token<'_>> {
+    let tokens = tokenize(line).ok()?;
+    if ibis_vba::line_label_prefix(&tokens) == 0 {
+        return None;
+    }
+    tokens.into_iter().next().filter(|token| label_token(token).is_some())
+}
+
+fn branch_label_definition(source: &str, body: Range<usize>, name: &str) -> Option<Range<usize>> {
+    let scoped = source.get(body.clone())?;
+    let mut declarations = logical_lines(scoped).filter_map(|(start, line)| {
+        let target = declaration_label(line)?;
+        (label_token(&target)?.as_str() == name).then_some(
+            body.start + start + target.range.start..body.start + start + target.range.end,
+        )
+    });
+    let first = declarations.next()?;
+    declarations.next().is_none().then_some(first)
+}
+
 fn definition_link(
     source: &ropey::Rope,
     offset: usize,
     context: &ModuleContext,
 ) -> Option<lsp_types::LocationLink> {
     let text = source.to_string();
-    let lookup = definition_use(&text, offset)?;
-    let symbols = symbols(&text, offset);
     let to_lsp = |rope: &ropey::Rope, range: &Range<usize>| {
         lsp_types::Range::new(
             rope.offset_to_position(range.start),
             rope.offset_to_position(range.end),
         )
     };
+    if let Some((name, origin)) = branch_label_at(&text, offset) {
+        let body = procedure_body_at(&text, offset)?;
+        let target = to_lsp(source, &branch_label_definition(&text, body, &name)?);
+        return Some(lsp_types::LocationLink {
+            origin_selection_range: Some(to_lsp(source, &origin)),
+            target_uri: "vba://current-module".parse().ok()?,
+            target_range: target,
+            target_selection_range: target,
+        });
+    }
+    let lookup = definition_use(&text, offset)?;
+    let symbols = symbols(&text, offset);
     let current = |symbol: &Symbol| {
         (
             "vba://current-module".to_owned(),
@@ -5686,6 +5787,43 @@ Call Helpers.Build()", "Helpers").unwrap();
         assert!(link_at("Dim Helpers As Object\nCall Helpers.Build()", "Build").is_none());
         assert!(link_at("Call Obj.Helpers.Build()", "Build").is_none());
         assert!(link_at("Call Helpers.Old()", "Old").is_none());
+    }
+
+    #[test]
+    fn definition_navigates_procedure_local_named_and_numbered_branch_labels() {
+        let text = "Sub First()\r\nGoTo Finish\r\nOn route GoSub Ready, _\r\n    0010\r\nOn Error GoTo rEaDy\r\nResume 10\r\nReady: Return\r\n10 Exit Sub\r\nFinish:\r\nEnd Sub\r\nSub Second()\r\nFinish:\r\nGoTo Ready\r\nEnd Sub\r\n";
+        let rope = ropey::Rope::from_str(text);
+        for (reference, name, destination) in [
+            ("GoTo Finish", "Finish", "Finish:"),
+            ("GoSub Ready", "Ready", "Ready:"),
+            ("    0010", "0010", "10 Exit"),
+            ("GoTo rEaDy", "rEaDy", "Ready:"),
+            ("Resume 10", "10", "10 Exit"),
+        ] {
+            let caret = text.find(reference).unwrap() + reference.find(name).unwrap() + 1;
+            let link = super::definition_link(&rope, caret, &ModuleContext::default()).unwrap();
+            assert_eq!(link.target_uri.as_str(), "vba://current-module");
+            assert_eq!(
+                rope.position_to_offset(&link.target_selection_range.start),
+                text.find(destination).unwrap(),
+            );
+        }
+        let missing = text.rfind("GoTo Ready").unwrap() + "GoTo ".len();
+        assert!(super::definition_link(&rope, missing, &ModuleContext::default()).is_none());
+    }
+
+    #[test]
+    fn completion_offers_only_labels_in_the_active_procedure() {
+        let text = "Sub First()\nDim RetryLimit As Long\nOn Error GoTo Re\nOn route GoSub Finish, \nResume \nRetry: Return\n100 Return\nFinish: Exit Sub\nEnd Sub\nSub Second()\nRest: Exit Sub\nEnd Sub\n";
+        for (location, expected) in [
+            ("GoTo Re", vec!["Retry"]),
+            ("GoSub Finish, ", vec!["100", "Finish", "Retry"]),
+            ("Resume ", vec!["100", "Finish", "Next", "Retry"]),
+        ] {
+            let offset = text.find(location).unwrap() + location.len();
+            let (_, items) = super::candidates(text, offset, &ModuleContext::default()).unwrap();
+            assert_eq!(items.into_iter().map(|(name, _, _)| name).collect::<Vec<_>>(), expected);
+        }
     }
 
     #[test]
