@@ -1968,6 +1968,8 @@ pub struct Hyperlink {
     /// A place in the workbook (`Sheet1!A1`, a name).
     pub location: Option<String>,
     pub tooltip: Option<String>,
+    /// Optional display text persisted independently from the linked cell.
+    pub display: Option<String>,
 }
 
 /// A data validation rule (`dataValidation`) over its ranges.

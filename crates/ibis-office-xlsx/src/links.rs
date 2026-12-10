@@ -84,8 +84,8 @@ impl SlideEditor {
         }
         let tip = tooltip.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let link = match address.strip_prefix('#') {
-            Some(place) => Hyperlink { range, target: None, location: Some(place.to_string()), tooltip: tip },
-            None => Hyperlink { range, target: Some(address.to_string()), location: None, tooltip: tip },
+            Some(place) => Hyperlink { range, target: None, location: Some(place.to_string()), tooltip: tip, display: None },
+            None => Hyperlink { range, target: Some(address.to_string()), location: None, tooltip: tip, display: None },
         };
         let slide = self.current_slide;
         let mut commands = vec![

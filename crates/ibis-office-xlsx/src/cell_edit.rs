@@ -793,7 +793,7 @@ impl SlideEditor {
             && let Some(target) = link_target_of_typed(t)
         {
             let range = CellRange { first_row: edit.row, first_column: edit.column, last_row: edit.row, last_column: edit.column };
-            let link = ibis_doc_model::Hyperlink { range, target: Some(target), location: None, tooltip: None };
+            let link = ibis_doc_model::Hyperlink { range, target: Some(target), location: None, tooltip: None, display: None };
             commands.push(Command::Sheet(SheetCommand::SetHyperlink { sheet: edit.slide, range, link: Some(link) }));
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: edit.slide, ranges: vec![range], change: StyleChange::Color(ibis_doc_model::Rgb(0x0563C1)) }));
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: edit.slide, ranges: vec![range], change: StyleChange::Underline(true) }));

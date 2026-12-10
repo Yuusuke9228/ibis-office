@@ -2656,13 +2656,18 @@ fn patch_conditional_fill(doc: &mut XmlDocument, dxf: NodeId, color: Rgb, prefix
 /// same target used again).
 fn write_hyperlinks(package: &mut Package, part: &str, links: &[ibis_doc_model::Hyperlink]) -> Result<(), Error> {
     const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
-    let existing = package.relationships(part)?;
+    let mut existing: HashMap<_, _> = package.relationships(part)?.into_iter()
+        .filter(|relationship| relationship.kind == REL && relationship.external)
+        .map(|relationship| (relationship.target, relationship.id))
+        .collect();
     let mut ids: Vec<Option<String>> = Vec::new();
     for l in links {
         ids.push(match &l.target {
-            Some(t) => Some(match existing.iter().find(|r| r.kind == REL && &r.target == t) {
-                Some(r) => r.id.clone(),
-                None => package.add_relationship(part, REL, t, true)?,
+            Some(t) => Some(match existing.entry(t.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(package.add_relationship(part, REL, t, true)?).clone()
+                }
             }),
             None => None,
         });
@@ -2694,6 +2699,9 @@ fn write_hyperlinks(package: &mut Package, part: &str, links: &[ibis_doc_model::
         }
         if let Some(t) = &l.tooltip {
             doc.set_attr(e, "tooltip", t);
+        }
+        if let Some(display) = &l.display {
+            doc.set_attr(e, "display", display);
         }
         let n = doc.children(list).len();
         doc.insert(list, n, e);

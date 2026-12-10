@@ -1594,6 +1594,7 @@ mod tests {
             target: None,
             location: Some("Sheet1!D5".into()),
             tooltip: Some("明細を参照".into()),
+            display: None,
         };
         let commands = [
             SheetCommand::SetCells {

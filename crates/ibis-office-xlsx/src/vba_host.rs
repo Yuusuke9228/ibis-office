@@ -7199,15 +7199,14 @@ pub(crate) fn validate_cut_move(
     }) {
         return Err(HostError::new(1004, "Range.Cut would change a PivotTable"));
     }
-    if sheet.hyperlinks.iter().any(|link| affected(link.range))
-        || sheet.threads.iter().any(|thread| {
+    if sheet.threads.iter().any(|thread| {
             source.contains_cell(thread.row, thread.column)
                 || to.contains_cell(thread.row, thread.column)
         })
     {
         return Err(HostError::new(
             1004,
-            "Range.Cut cannot move hyperlinks or threaded comments",
+            "Range.Cut cannot move threaded comments",
         ));
     }
     for (row, column) in range_cells(&[source, to]) {
@@ -13827,6 +13826,7 @@ End Sub
                         location: Some("Sheet1!F1".into()),
                         target: None,
                         tooltip: None,
+                        display: None,
                     }),
                 }),
                 Command::Sheet(SheetCommand::SetComment {
@@ -14027,6 +14027,7 @@ End Sub
                         location: Some("Sheet1!F7".into()),
                         target: None,
                         tooltip: None,
+                        display: None,
                     }),
                 }),
                 Command::Sheet(SheetCommand::SetComment {
@@ -17434,6 +17435,56 @@ End Sub
         )
         .unwrap();
         assert_eq!(result.immediate_output, ["True\tTrue"]);
+    }
+
+    #[test]
+    fn vba_cut_moves_hyperlinks_and_retains_unaffected_fragments() {
+        use ibis_doc_model::{Command, Hyperlink, SheetCommand};
+
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let source = Hyperlink {
+            range: super::corners(0, 0, 2, 0),
+            target: Some("https://example.com/book.xlsx".into()),
+            location: Some("Sheet1!D3".into()),
+            tooltip: Some("元のリンク".into()),
+            display: Some("明細".into()),
+        };
+        let destination = Hyperlink {
+            range: super::corners(1, 2, 3, 2),
+            target: None,
+            location: Some("Sheet1!F1".into()),
+            tooltip: None,
+            display: None,
+        };
+        document.execute([source.clone(), destination.clone()].into_iter().map(|link| {
+            Command::Sheet(SheetCommand::SetHyperlink {
+                sheet: worksheet, range: link.range, link: Some(link),
+            })
+        }).collect()).unwrap();
+        let result = run_workbook_macro(
+            &mut document, worksheet, r#"
+Sub MoveLink()
+    Range("A1:B2").Cut Destination:=Range("B2")
+    Debug.Print Range("A1").Hyperlinks.Count, Range("A3").Hyperlinks.Count, Range("C2").Hyperlinks.Count
+    Debug.Print Range("B2").Hyperlinks(1).Address, Range("B3").Hyperlinks(1).SubAddress, Range("B2").Hyperlinks(1).TextToDisplay
+End Sub"#, "MoveLink", &[],
+        ).unwrap();
+        assert_eq!(result.immediate_output, ["0\t1\t0", "https://example.com/book.xlsx\tSheet1!D3\t明細"]);
+        let expected = [
+            Hyperlink {range: super::corners(2, 0, 2, 0), ..source.clone()},
+            Hyperlink {range: super::corners(1, 1, 2, 1), ..source.clone()},
+            Hyperlink {range: super::corners(3, 2, 3, 2), ..destination.clone()},
+        ];
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.hyperlinks, expected);
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = ibis_formats::open(bytes).unwrap();
+        assert_eq!(sheet_of_slide(&reopened.presentation.slides[0]).unwrap().hyperlinks, expected);
+        assert!(document.undo());
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.hyperlinks, [source, destination]);
     }
 
     #[test]

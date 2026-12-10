@@ -3381,6 +3381,7 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
                     target: attr_rid(h).and_then(|rid| sheet_rels.get(rid)).map(|r| r.target.clone()),
                     location: attr(h, "location").map(str::to_string),
                     tooltip: attr(h, "tooltip").map(str::to_string),
+                    display: attr(h, "display").map(str::to_string),
                 })
             })
             .collect();

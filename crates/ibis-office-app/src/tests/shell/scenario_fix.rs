@@ -4070,6 +4070,7 @@ fn fix_xlsx_sec021_accessibility_check() {
                     target: Some("https://example.com".into()),
                     location: None,
                     tooltip: None,
+                    display: None,
                 });
                 break;
             }

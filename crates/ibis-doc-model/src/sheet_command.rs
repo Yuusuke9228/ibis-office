@@ -6802,6 +6802,26 @@ fn move_cells(presentation: &mut Presentation, slide: SlideId, from: CellRange, 
             let (r, col) = ((c.row as i64 + dr) as u32, (c.column as i64 + dc) as u32);
             sheet.put_cell(r, col, Some(SheetCell { row: r, column: col, ..c }));
         }
+        if from != to {
+            let links = std::mem::take(&mut sheet.hyperlinks);
+            for link in links {
+                if link.range.intersection(from).is_none() && link.range.intersection(to).is_none() {
+                    sheet.hyperlinks.push(link);
+                    continue;
+                }
+                let moved = link.range.intersection(from).map(|range| CellRange {
+                    first_row: (i64::from(range.first_row) + dr) as u32,
+                    last_row: (i64::from(range.last_row) + dr) as u32,
+                    first_column: (i64::from(range.first_column) + dc) as u32,
+                    last_column: (i64::from(range.last_column) + dc) as u32,
+                });
+                let retained = cell_range_difference(link.range, from).into_iter()
+                    .flat_map(|range| cell_range_difference(range, to));
+                sheet.hyperlinks.extend(retained.chain(moved).map(|range| {
+                    crate::sheet::Hyperlink { range, ..link.clone() }
+                }));
+            }
+        }
         // Dynamic arrays inside go with their cells.
         let spills: Vec<((u32, u32), CellRange)> = sheet.spills.iter().filter(|(a, _)| (from.first_row..=from.last_row).contains(&a.0) && (from.first_column..=from.last_column).contains(&a.1)).map(|(a, r)| (*a, *r)).collect();
         for (a, r) in spills {
@@ -8609,7 +8629,7 @@ mod tests {
             let sheet = sheet_mut(&mut p, s).unwrap();
             *sheet = Sheet { rows: vec![100; 4], columns: vec![100; 2], ..filter_sheet(&[("3", 0), ("1", 0), ("2", 0)]) };
             for (row, n) in [(1u32, 3), (2, 1), (3, 2)] {
-                sheet.hyperlinks.push(crate::Hyperlink { range: CellRange { first_row: row, last_row: row, first_column: 0, last_column: 0 }, target: Some(format!("https://example.com/{n}")), location: None, tooltip: None });
+                sheet.hyperlinks.push(crate::Hyperlink { range: CellRange { first_row: row, last_row: row, first_column: 0, last_column: 0 }, target: Some(format!("https://example.com/{n}")), location: None, tooltip: None, display: None });
             }
         }
         let mut d = Document::new(p);

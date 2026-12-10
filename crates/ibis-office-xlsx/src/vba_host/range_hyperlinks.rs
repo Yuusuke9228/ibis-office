@@ -139,6 +139,7 @@ impl WorksheetHost<'_> {
                 sheet
                     .cell(area.first_row, area.first_column)
                     .map(|cell| cell.text.clone())
+                    .or_else(|| link.display.clone())
                     .unwrap_or_default(),
             ),
             ("range", []) => Value::Object(range),
@@ -356,6 +357,7 @@ impl WorksheetHost<'_> {
                     target: (!address.is_empty()).then(|| address.to_owned()),
                     location: location.map(str::to_owned),
                     tooltip: tooltip.map(str::to_owned),
+                    display: display.map(str::to_owned),
                 }),
             }),
             Command::Sheet(SheetCommand::SetFormat {
