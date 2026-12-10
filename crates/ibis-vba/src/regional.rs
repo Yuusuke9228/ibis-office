@@ -801,10 +801,10 @@ impl Regional {
     pub(crate) fn date_separator(&self) -> char {
         self.overrides.as_ref().map_or_else(
             || {
-                if matches!(self.language, Language::German | Language::Turkish) {
-                    '.'
-                } else {
-                    '/'
+                match (self.language, self.date_order) {
+                    (Language::German | Language::Turkish, _) => '.',
+                    (Language::French, DateOrder::YearMonthDay) => '-',
+                    _ => '/',
                 }
             },
             |settings| settings.date_separator,
@@ -866,7 +866,7 @@ impl Regional {
         if let Some(settings) = &self.overrides {
             return settings.currency_digits;
         }
-        if matches!(self.date_order, DateOrder::YearMonthDay) {
+        if matches!(self.language, Language::Japanese | Language::Persian) {
             0
         } else {
             2
@@ -1081,6 +1081,13 @@ impl Regional {
                     _,
                     &'static [&'static str],
                 ) = match (language, region) {
+                    (Some("fr"), Some("CA")) => (
+                        Language::French,
+                        DateOrder::YearMonthDay,
+                        ',',
+                        '\u{a0}',
+                        &["$", "$ CA", "CAD"],
+                    ),
                     (Some("it"), Some("IT") | None) => (
                         Language::Italian,
                         DateOrder::DayMonthYear,
@@ -1288,6 +1295,31 @@ mod tests {
             .unwrap()
             .convert(&Type::Currency)
             .unwrap();
+        assert_eq!(value, Value::Currency(12_345_000));
+    }
+
+    #[test]
+    fn french_canadian_fallback_keeps_iso_dates_and_currency_precision() {
+        let locale = "fr-CA".parse().unwrap();
+        let mut regional = Regional::from_locale(Some(&locale));
+        regional.overrides = None;
+        let date = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
+        let short = regional.format_date(date, false).unwrap();
+        assert_eq!(short, "2024-09-18");
+        assert_eq!(regional.format_date(date, true).unwrap(), "mercredi 18 septembre 2024");
+        let serial = crate::date::parse_localized(&short, &regional).unwrap();
+        assert_eq!(
+            crate::date::DatePicture::parse("ddd yyyy/mm/dd")
+                .unwrap()
+                .format(serial, &regional, 0, 1)
+                .unwrap(),
+            "mer. 2024-09-18",
+        );
+        assert_eq!(regional.currency_digits(), 2);
+        let money = regional.format_number("1234.50", NumberStyle::Currency, true, false, true);
+        assert_eq!(money, "1\u{a0}234,50\u{a0}$");
+        let value = regional.prepare_conversion(Value::Text(money), &Type::Currency).unwrap()
+            .convert(&Type::Currency).unwrap();
         assert_eq!(value, Value::Currency(12_345_000));
     }
 
