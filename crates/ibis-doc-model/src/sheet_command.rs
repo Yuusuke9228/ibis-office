@@ -4452,6 +4452,26 @@ fn advanced_filter(
     Ok(inverse)
 }
 
+/// The external workbook qualifier of a rectangular consolidation source.
+pub fn consolidation_external_reference(reference: &str) -> Option<ibis_calc::formula::SheetRef> {
+    let ibis_calc::formula::Expr::Ref(area) = ibis_calc::formula::parse(reference).ok()? else {
+        return None;
+    };
+    area.sheet.filter(|sheet| sheet.book.is_some() && sheet.last.is_none())
+}
+
+/// Find a cached external worksheet for a consolidation source.
+pub fn consolidation_external_sheet<'a>(
+    presentation: &'a Presentation,
+    reference: &ibis_calc::formula::SheetRef,
+) -> Option<(&'a crate::sheet::ExternalBook, &'a crate::sheet::ExternalSheet)> {
+    let name = reference.book.as_deref()?;
+    let book = presentation.workbook.as_ref()?.external_books.iter()
+        .find(|book| !book.broken && book.name.eq_ignore_ascii_case(name))?;
+    let sheet = book.sheets.iter().find(|sheet| sheet.name.eq_ignore_ascii_case(&reference.first))?;
+    Some((book, sheet))
+}
+
 /// Resolve and calculate consolidation output without modifying either worksheet.
 pub fn consolidation_cells(
     presentation: &Presentation,
@@ -4500,6 +4520,23 @@ fn consolidation_plan(
 
     let mut sources: Vec<SourceData> = Vec::new();
     for ref_str in &consolidate.data_refs {
+        if let Some(reference) = consolidation_external_reference(ref_str) {
+            let (book, sheet) = consolidation_external_sheet(presentation, &reference)
+                .ok_or(EditError::IndexOutOfRange)?;
+            let (_, address) = ref_str.rsplit_once('!').ok_or(EditError::IndexOutOfRange)?;
+            let range = parse_range_spec(&address.replace('$', "")).ok_or(EditError::IndexOutOfRange)?;
+            let cells = sheet.cells.range((range.first_row, 0)..=(range.last_row, u32::MAX))
+                .filter(|(position, _)| range.contains_cell(position.0, position.1))
+                .map(|(position, value)| (*position, value.clone()))
+                .collect();
+            sources.push(SourceData {
+                qualifier: ibis_calc::formula::sheet_prefix(&reference).trim_end_matches('!').to_owned(),
+                label: book.name.clone(),
+                cells,
+                range,
+            });
+            continue;
+        }
         let (sheet_opt, cell_part) = if let Some((s, rest)) = ref_str.rsplit_once('!') {
             let sheet = s.trim();
             let name = sheet.strip_prefix('\'').and_then(|name| name.strip_suffix('\''))

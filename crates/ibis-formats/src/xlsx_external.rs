@@ -53,7 +53,10 @@ pub(crate) fn read_link(root: Node, target: Option<&str>) -> ExternalBook {
             for row in children(data, "row") {
                 for cell in children(row, "cell") {
                     let Some((column, r)) = attr(cell, "r").and_then(crate::xlsx::cell_ref) else { continue };
-                    let Some(v) = child(cell, "v").and_then(|v| v.text()) else { continue };
+                    let Some(v) = child(cell, "v").and_then(|v| v.text()) else {
+                        sheet.cells.insert((r, column), CellValue::Empty);
+                        continue;
+                    };
                     let value = match attr(cell, "t") {
                         Some("str") => CellValue::Text(v.to_string()),
                         Some("b") => CellValue::Bool(v.trim() == "1" || v.trim().eq_ignore_ascii_case("true")),
@@ -98,8 +101,9 @@ pub fn refreshed_sheets(book: &ExternalBook, data: &[u8]) -> Result<Vec<External
         .sheets
         .iter()
         .map(|cached| {
-            let found = opened.presentation.slides.iter().find(|s| s.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&cached.name)));
-            let Some(sheet) = found.and_then(ibis_doc_model::sheet_calc::sheet_of_slide) else { return cached.clone() };
+            let Some(sheet) = crate::sheet_of(&opened.presentation, &ibis_calc::formula::quote_sheet(&cached.name)) else {
+                return cached.clone();
+            };
             ExternalSheet { name: cached.name.clone(), cells: cached.cells.keys().map(|&(r, c)| ((r, c), sheet.cell(r, c).map(|x| x.value.clone()).unwrap_or(CellValue::Empty))).collect() }
         })
         .collect())

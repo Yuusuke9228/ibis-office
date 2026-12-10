@@ -654,7 +654,10 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
     Styles { formats, date1904: false, default_font, font_sizes, font_names, dxfs, rich_errors: HashMap::new(), rich_images: HashMap::new(), custom_cell_styles }
 }
 
-fn read_data_consolidate(root: Node) -> Option<ibis_doc_model::DataConsolidate> {
+pub(crate) fn read_data_consolidate(
+    root: Node,
+    mut linked_book: impl FnMut(&str) -> Option<String>,
+) -> Option<ibis_doc_model::DataConsolidate> {
     let dc = child(root, "dataConsolidate")?;
     let function = attr(dc, "function").and_then(ibis_doc_model::ConsolidateFunction::from_ooxml).unwrap_or_default();
     let left_labels = attr_bool(dc, "leftLabels").unwrap_or(false);
@@ -665,6 +668,18 @@ fn read_data_consolidate(root: Node) -> Option<ibis_doc_model::DataConsolidate> 
         .flat_map(|refs| children(refs, "dataRef"))
         .filter_map(|source| {
             let reference = attr(source, "ref")?;
+            let id = source.attributes().find(|a| a.name() == "id" && a.namespace().is_some()).map(|a| a.value());
+            if let Some(id) = id {
+                let book = linked_book(id)?;
+                let sheet = attr(source, "sheet")?;
+                let qualifier = ibis_calc::formula::sheet_prefix(&ibis_calc::formula::SheetRef {
+                    first: sheet.to_owned(),
+                    last: None,
+                    book: Some(book),
+                    path: None,
+                });
+                return Some(format!("{qualifier}{reference}"));
+            }
             Some(match attr(source, "sheet").filter(|_| !reference.contains('!')) {
                 Some(sheet) => format!("{}!{reference}", ibis_calc::formula::quote_sheet(sheet)),
                 None => reference.to_owned(),
@@ -2638,7 +2653,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
         threads: Vec::new(),
         pivots: Vec::new(),
         data_tables,
-        data_consolidate: read_data_consolidate(root),
+        data_consolidate: None,
         scenarios: read_scenarios(root),
         custom_views: read_custom_sheet_views(root),
         show_phonetic,

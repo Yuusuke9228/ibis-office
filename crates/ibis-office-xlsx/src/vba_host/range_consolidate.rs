@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{CellRange, Command, ConsolidateFunction, DataConsolidate, SheetCommand};
+use std::collections::BTreeMap;
+
+use ibis_doc_model::sheet_command::{
+    consolidation_external_reference, consolidation_external_sheet,
+};
+use ibis_doc_model::{
+    CellRange, CellValue, Command, ConsolidateFunction, DataConsolidate, ExternalBook,
+    ExternalSheet, SheetCommand,
+};
 use ibis_vba::{HostError, Value, VbaArray};
 
 use super::{
@@ -100,7 +108,7 @@ impl WorksheetHost<'_> {
         };
         let target = self.sheet(range.worksheet)?;
         let previous = target.data_consolidate.as_ref();
-        let data_refs = match arguments.first() {
+        let mut data_refs = match arguments.first() {
             None | Some(Value::Missing) => previous
                 .filter(|settings| !settings.data_refs.is_empty())
                 .map(|settings| settings.data_refs.clone())
@@ -148,9 +156,24 @@ impl WorksheetHost<'_> {
         let mut max_rows = 0u64;
         let mut max_columns = 0u64;
         let presentation = self.staged.presentation();
-        for reference in &data_refs {
+        let mut external = BTreeMap::<String, Vec<_>>::new();
+        for reference in &mut data_refs {
             let (sheet, source) = ibis_formats::parse_ref(reference).ok_or_else(invalid)?;
-            ibis_formats::sheet_of(presentation, &sheet).ok_or_else(invalid)?;
+            if let Some(qualified) = consolidation_external_reference(reference) {
+                let name = qualified.book.as_deref().ok_or_else(invalid)?;
+                if qualified.path.is_none() && name.eq_ignore_ascii_case(&self.book_name) {
+                    let sheet = ibis_calc::formula::quote_sheet(&qualified.first);
+                    ibis_formats::sheet_of(presentation, &sheet).ok_or_else(invalid)?;
+                    *reference = ibis_formats::format_ref(&sheet, source);
+                } else {
+                    external
+                        .entry(name.to_ascii_lowercase())
+                        .or_default()
+                        .push((qualified, source));
+                }
+            } else {
+                ibis_formats::sheet_of(presentation, &sheet).ok_or_else(invalid)?;
+            }
             input_cells += range_count(source);
             let rows = u64::from(source.last_row - source.first_row + 1);
             let columns = u64::from(source.last_column - source.first_column + 1);
@@ -170,6 +193,82 @@ impl WorksheetHost<'_> {
         {
             return Err(HostError::new(28, "VBA consolidation cell limit exceeded"));
         }
+        let mut additional = Vec::new();
+        let mut planned = None;
+        if !external.is_empty() {
+            let planned = planned.insert(presentation.clone());
+            let planned_book =
+                std::sync::Arc::make_mut(planned.workbook.as_mut().ok_or_else(invalid)?);
+            for (name, sources) in external {
+                let old = planned_book
+                    .external_books
+                    .iter()
+                    .position(|book| !book.broken && book.name.eq_ignore_ascii_case(&name));
+                let old_path = old.map(|index| planned_book.external_books[index].path.as_str());
+                if sources.iter().any(|(reference, _)| {
+                    reference
+                        .path
+                        .as_ref()
+                        .zip(old_path)
+                        .is_some_and(|(dir, path)| {
+                            let name = reference.book.as_deref().unwrap_or_default();
+                            let folder = self
+                                .book_path
+                                .as_deref()
+                                .and_then(|workbook| std::path::Path::new(workbook).parent());
+                            ibis_formats::link_path(&format!("{dir}{name}"), folder)
+                                != ibis_formats::link_path(path, folder)
+                        })
+                }) {
+                    return Err(invalid());
+                }
+                if sources.iter().all(|(reference, area)| {
+                    consolidation_external_sheet(presentation, reference).is_some_and(
+                        |(_, sheet)| {
+                            (area.first_row..=area.last_row).all(|row| {
+                                (area.first_column..=area.last_column)
+                                    .all(|column| sheet.cells.contains_key(&(row, column)))
+                            })
+                        },
+                    )
+                }) {
+                    continue;
+                }
+                let book = match load_external_source(self.book_path.as_deref(), old_path, &sources)
+                {
+                    Ok(book) => book,
+                    Err(error)
+                        if matches!(error.number, 53 | 70)
+                            && sources.iter().all(|(reference, _)| {
+                                consolidation_external_sheet(presentation, reference).is_some()
+                            }) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(index) = old {
+                    let sheets = &mut planned_book.external_books[index].sheets;
+                    for fresh in book.sheets {
+                        if let Some(cached) = sheets
+                            .iter_mut()
+                            .find(|sheet| sheet.name.eq_ignore_ascii_case(&fresh.name))
+                        {
+                            cached.cells.extend(fresh.cells);
+                        } else {
+                            sheets.push(fresh);
+                        }
+                    }
+                    additional.push(Command::Sheet(SheetCommand::RefreshExternalBook {
+                        index,
+                        sheets: sheets.clone(),
+                    }));
+                } else {
+                    planned_book.external_books.push(book.clone());
+                    additional.push(Command::Sheet(SheetCommand::AddExternalBook { book }));
+                }
+            }
+        }
         let settings = DataConsolidate {
             function,
             top_labels,
@@ -179,11 +278,12 @@ impl WorksheetHost<'_> {
         };
         let destination = (area.first_row, area.first_column);
         let output = ibis_doc_model::sheet_command::consolidation_cells(
-            presentation,
+            planned.as_ref().unwrap_or(presentation),
             range.worksheet,
             destination,
             &settings,
-        ).map_err(|_| invalid())?;
+        )
+        .map_err(|_| invalid())?;
         if output.len() as u64 > available {
             return Err(HostError::new(28, "VBA consolidation cell limit exceeded"));
         }
@@ -215,26 +315,80 @@ impl WorksheetHost<'_> {
             cells.first_row = cells.first_row.min(row);
             cells.first_column = cells.first_column.min(column);
         }
+        additional.push(Command::Sheet(SheetCommand::Consolidate {
+            sheet: range.worksheet,
+            destination,
+            consolidate: settings,
+        }));
         self.apply_cell_edits(
             range.worksheet,
             changed.as_ref().map(std::slice::from_ref),
             Vec::new(),
             0,
-            vec![Command::Sheet(SheetCommand::Consolidate {
-                sheet: range.worksheet,
-                destination,
-                consolidate: settings,
-            })],
+            additional,
         )?;
         self.writes += output.len();
         Ok(Some(Value::Empty))
     }
 }
 
+fn load_external_source(
+    workbook: Option<&str>,
+    saved_path: Option<&str>,
+    sources: &[(ibis_calc::formula::SheetRef, CellRange)],
+) -> Result<ExternalBook, HostError> {
+    let invalid = || HostError::new(1004, "Consolidation source workbook is unavailable");
+    let (first, _) = sources.first().ok_or_else(invalid)?;
+    let name = first.book.as_deref().ok_or_else(invalid)?;
+    let explicit = sources
+        .iter()
+        .find_map(|(reference, _)| reference.path.as_deref());
+    if sources
+        .iter()
+        .any(|(reference, _)| reference.path.is_some() && reference.path.as_deref() != explicit)
+    {
+        return Err(invalid());
+    }
+    let source_path = explicit
+        .map(|dir| format!("{dir}{name}"))
+        .unwrap_or_else(|| saved_path.unwrap_or(name).to_owned());
+    let bytes = super::workbook_input::read_consolidation_workbook(workbook, &source_path)?;
+    let opened = ibis_formats::open(bytes).map_err(|_| invalid())?;
+    let mut sheets = BTreeMap::<String, ExternalSheet>::new();
+    for (reference, area) in sources {
+        let sheet = ibis_formats::sheet_of(
+            &opened.presentation,
+            &ibis_calc::formula::quote_sheet(&reference.first),
+        )
+        .ok_or_else(invalid)?;
+        let cached = sheets
+            .entry(reference.first.to_lowercase())
+            .or_insert_with(|| ExternalSheet {
+                name: reference.first.clone(),
+                cells: BTreeMap::new(),
+            });
+        for row in area.first_row..=area.last_row {
+            for column in area.first_column..=area.last_column {
+                let value = sheet
+                    .cell(row, column)
+                    .map_or(CellValue::Empty, |cell| cell.value.clone());
+                cached.cells.insert((row, column), value);
+            }
+        }
+    }
+    Ok(ExternalBook {
+        name: name.to_owned(),
+        path: source_path,
+        sheets: sheets.into_values().collect(),
+        broken: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use ibis_doc_model::Document;
+    use ibis_doc_model::{CellValue, Command, Document, SheetCommand};
     use ibis_formats::{Kind, blank_file, open};
+    use ibis_vba::Value;
 
     use super::super::run_workbook_macro;
 
@@ -312,19 +466,164 @@ End Sub
         let result = run_workbook_macro(&mut document, sheet, code, "LinkReports", &[]).unwrap();
         let expected = ["Sales\tNorth!'24\tSouth", "East\t12", "West\t3"];
         assert_eq!(result.immediate_output, expected);
-        let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let saved = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
         let opened = open(saved).unwrap();
         let mut reopened = Document::new(opened.presentation);
         let sheet = reopened.presentation().slides[0].id;
-        let grid = ibis_doc_model::sheet_calc::sheet_of_slide(&reopened.presentation().slides[0]).unwrap();
+        let grid =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&reopened.presentation().slides[0]).unwrap();
         assert!(grid.data_consolidate.as_ref().unwrap().link);
-        assert_eq!(grid.outline_rows.keys().copied().collect::<Vec<_>>(), [2, 3, 5, 6]);
-        assert!(grid.cell(2, 5).unwrap().formula.as_ref().unwrap().contains("'North!''24'!B2"));
+        assert_eq!(
+            grid.outline_rows.keys().copied().collect::<Vec<_>>(),
+            [2, 3, 5, 6]
+        );
+        assert!(
+            grid.cell(2, 5)
+                .unwrap()
+                .formula
+                .as_ref()
+                .unwrap()
+                .contains("'North!''24'!B2")
+        );
         let updated = run_workbook_macro(&mut reopened, sheet, code, "UpdateTotals", &[]).unwrap();
-        assert_eq!(updated.immediate_output, ["Sales\tNorth!'24\tSouth", "East\t48", "West\t9"]);
+        assert_eq!(
+            updated.immediate_output,
+            ["Sales\tNorth!'24\tSouth", "East\t48", "West\t9"]
+        );
         assert!(reopened.undo());
         let undone = run_workbook_macro(&mut reopened, sheet, code, "CheckTotals", &[]).unwrap();
         assert_eq!(undone.immediate_output, expected);
+    }
+
+    #[test]
+    fn vba_consolidates_an_external_workbook_and_refreshes_its_links() {
+        let folder = tempfile::tempdir().unwrap();
+        let source_path = folder.path().join("Budget Q1.xlsx");
+        let destination_path = folder.path().join("Report.xlsx");
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut budget = Document::new(source.presentation);
+        let sheet = budget.presentation().slides[0].id;
+        let budget_code = r#"Sub Prepare()
+    Worksheets(1).Name = "Jan!'24"
+    Range("B1") = 7
+End Sub
+Sub Update()
+    Range("B2") = 23
+End Sub"#;
+        run_workbook_macro(&mut budget, sheet, budget_code, "Prepare", &[]).unwrap();
+        std::fs::write(
+            &source_path,
+            source
+                .source
+                .save(budget.presentation(), Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        document.set_file(Some(destination_path.to_str().unwrap().into()));
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub BuildReport()
+    Range("B2").Consolidate Sources:=Array("'[Budget Q1.xlsx]Jan!''24'!R1C2:R2C2"), CreateLinks:=True
+    Range("G2").Consolidate Sources:=Array("'[Budget Q1.xlsx]Jan!''24'!R1C2:R2C2")
+    Debug.Print Range("C3").Value2, Range("C5").Value2, Range("G2").Value2, IsEmpty(Range("G3").Value2)
+End Sub
+Sub ReadReport()
+    Debug.Print Range("C3").Value2, Range("C5").Value2
+    sources = ActiveSheet.ConsolidationSources
+    Debug.Print sources(1)
+End Sub
+Sub RejectOutside(ByVal source As String)
+    On Error Resume Next
+    Range("D20").Consolidate Sources:=Array(source)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, code, "BuildReport", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["7\t0\t7\tTrue"]);
+        let bytes = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let package = ibis_ooxml::Package::open(bytes.clone()).unwrap();
+        let relationship = package
+            .relationships("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .into_iter()
+            .find(|rel| rel.external && rel.kind.ends_with("/externalLinkPath"))
+            .unwrap();
+        assert_eq!(relationship.target, "Budget Q1.xlsx");
+        let sheet_doc = package.xml("xl/worksheets/sheet1.xml").unwrap();
+        let settings = sheet_doc
+            .child(sheet_doc.root_element().unwrap(), "dataConsolidate")
+            .unwrap();
+        let refs = sheet_doc.child(settings, "dataRefs").unwrap();
+        let location = sheet_doc.child(refs, "dataRef").unwrap();
+        assert_eq!(sheet_doc.attr(location, "ref"), Some("B1:B2"));
+        assert_eq!(sheet_doc.attr(location, "sheet"), Some("Jan!'24"));
+        assert_eq!(
+            sheet_doc.attr(location, "r:id"),
+            Some(relationship.id.as_str())
+        );
+
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let output = run_workbook_macro(&mut reopened, sheet, code, "ReadReport", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["7\t0", "'[Budget Q1.xlsx]Jan!''24'!R1C2:R2C2"]
+        );
+        let book = &reopened
+            .presentation()
+            .workbook
+            .as_ref()
+            .unwrap()
+            .external_books[0];
+        assert_eq!(book.sheets[0].cells.get(&(1, 1)), Some(&CellValue::Empty));
+        let budget_sheet = budget.presentation().slides[0].id;
+        run_workbook_macro(&mut budget, budget_sheet, budget_code, "Update", &[]).unwrap();
+        let refreshed = source
+            .source
+            .save(budget.presentation(), Default::default())
+            .unwrap();
+        let sheets = ibis_formats::refreshed_sheets(book, &refreshed).unwrap();
+        reopened
+            .execute(vec![Command::Sheet(SheetCommand::RefreshExternalBook {
+                index: 0,
+                sheets,
+            })])
+            .unwrap();
+        let output = run_workbook_macro(&mut reopened, sheet, code, "ReadReport", &[]).unwrap();
+        assert_eq!(output.immediate_output[0], "7\t23");
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("Outside.xlsx"), refreshed).unwrap();
+        reopened.set_file(Some(destination_path.to_str().unwrap().into()));
+        let reference = format!("'{}/[Outside.xlsx]Jan!''24'!R1C2", outside.path().display());
+        let output = run_workbook_macro(
+            &mut reopened,
+            sheet,
+            code,
+            "RejectOutside",
+            &[Value::Text(reference)],
+        )
+        .unwrap();
+        assert_eq!(output.immediate_output, ["70"]);
+        assert_eq!(
+            reopened
+                .presentation()
+                .workbook
+                .as_ref()
+                .unwrap()
+                .external_books
+                .len(),
+            1
+        );
     }
 
     #[test]

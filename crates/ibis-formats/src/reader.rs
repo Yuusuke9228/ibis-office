@@ -3343,6 +3343,15 @@ pub(crate) fn read_xlsx_with_records(data: &[u8], records: Option<&[Vec<String>]
 
         // The sheet's drawing and the shapes over its charts.
         let sheet_rels = package.relationships(part)?;
+        sheet.data_consolidate = xlsx::read_data_consolidate(sheet_root, |id| {
+            let relation = sheet_rels.get(id)?;
+            if relation.external {
+                return Some(crate::xlsx_external::book_name(&relation.target));
+            }
+            package.relationships(&relation.target).ok()?.into_values()
+                .find(|rel| rel.external && rel.kind.ends_with("/externalLinkPath"))
+                .map(|rel| crate::xlsx_external::book_name(&rel.target))
+        });
         sheet.print.header_footer.pictures = crate::save::xlsx::read_print_pictures(
             &package, sheet_root, &sheet_rels, &mut presentation, &mut media,
         );

@@ -1049,7 +1049,30 @@ pub(crate) fn write_tab_color(doc: &mut XmlDocument, color: Option<ibis_doc_mode
 }
 
 /// The sheet's `dataConsolidate`, or none.
-pub(crate) fn write_data_consolidate(doc: &mut XmlDocument, consolidate: Option<&ibis_doc_model::DataConsolidate>) -> Result<(), Error> {
+pub(crate) fn write_data_consolidate(
+    package: &mut ibis_ooxml::Package,
+    part: &str,
+    consolidate: Option<&ibis_doc_model::DataConsolidate>,
+    books: &[ibis_doc_model::ExternalBook],
+) -> Result<(), Error> {
+    const LINK_PATH: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath";
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut external_ids = std::collections::HashMap::new();
+    for source in consolidate.into_iter().flat_map(|settings| &settings.data_refs) {
+        let Some(reference) = ibis_doc_model::sheet_command::consolidation_external_reference(source) else { continue };
+        let name = reference.book.as_deref().unwrap_or_default();
+        let Some(book) = books.iter().find(|book| !book.broken && book.name.eq_ignore_ascii_case(name)) else {
+            return Err(Error::new(format!("Missing consolidation workbook {name}")));
+        };
+        let previous = package.relationships(part)?.into_iter()
+            .find(|rel| rel.kind == LINK_PATH && rel.external && rel.target == book.path);
+        let id = match previous {
+            Some(rel) => rel.id,
+            None => package.add_relationship(part, LINK_PATH, &book.path, true)?,
+        };
+        external_ids.insert(source, (reference.first, id));
+    }
+    let doc = package.xml_mut(part)?;
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
     let prefix = prefix_of(doc, root);
     if let Some(old) = doc.child(root, "dataConsolidate") {
@@ -1072,9 +1095,13 @@ pub(crate) fn write_data_consolidate(doc: &mut XmlDocument, consolidate: Option<
         doc.set_attr(refs, "count", &c.data_refs.len().to_string());
         for r in &c.data_refs {
             let item = detached(doc, &format!("{prefix}dataRef"));
-            if let Some((sheet, address)) = r.rsplit_once('!')
-                && !sheet.contains('[')
-            {
+            if let Some((sheet, id)) = external_ids.get(r) {
+                let (_, address) = r.rsplit_once('!').ok_or_else(|| Error::new("Invalid consolidation reference"))?;
+                doc.set_attr(item, "xmlns:r", REL_NS);
+                doc.set_attr(item, "r:id", id);
+                doc.set_attr(item, "sheet", sheet);
+                doc.set_attr(item, "ref", &address.replace('$', ""));
+            } else if let Some((sheet, address)) = r.rsplit_once('!') {
                 let name = sheet.strip_prefix('\'').and_then(|name| name.strip_suffix('\''))
                     .map_or_else(|| sheet.to_owned(), |name| name.replace("''", "'"));
                 doc.set_attr(item, "sheet", &name);

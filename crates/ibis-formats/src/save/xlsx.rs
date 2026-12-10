@@ -1357,8 +1357,8 @@ impl Writer<'_> {
             sizes::write_auto_filter(doc, new.auto_filter.as_ref(), &colors)?;
         }
         if old.data_consolidate != new.data_consolidate {
-            let doc = self.package.xml_mut(part)?;
-            sizes::write_data_consolidate(doc, new.data_consolidate.as_ref())?;
+            let books = current.workbook.as_ref().map_or(&[][..], |book| book.external_books.as_slice());
+            sizes::write_data_consolidate(self.package, part, new.data_consolidate.as_ref(), books)?;
         }
         if old.scenarios != new.scenarios {
             let doc = self.package.xml_mut(part)?;

@@ -49,9 +49,13 @@ fn external_link_xml(path_rel: &str, book: &ExternalBook) -> String {
         let mut rows = String::new();
         let mut by_row: std::collections::BTreeMap<u32, String> = std::collections::BTreeMap::new();
         for (&(row, column), value) in &sheet.cells {
-            let Some((t, text)) = cell_value(value) else { continue };
             let at = format!("{}{}", crate::csv::column_name(column), row + 1);
-            by_row.entry(row).or_default().push_str(&format!("<cell r=\"{at}\"{}><v>{}</v></cell>", t.map(|t| format!(" t=\"{t}\"")).unwrap_or_default(), escape(&text)));
+            let cells = by_row.entry(row).or_default();
+            if let Some((t, text)) = cell_value(value) {
+                cells.push_str(&format!("<cell r=\"{at}\"{}><v>{}</v></cell>", t.map(|t| format!(" t=\"{t}\"")).unwrap_or_default(), escape(&text)));
+            } else {
+                cells.push_str(&format!("<cell r=\"{at}\"/>"));
+            }
         }
         for (row, cells) in by_row {
             rows.push_str(&format!("<row r=\"{}\">{cells}</row>", row + 1));
