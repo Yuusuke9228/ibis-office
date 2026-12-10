@@ -9135,8 +9135,26 @@ End Sub
         let qualified = typed_source.replace("Scripting.Dictionary", "ScriptTools.Dictionary");
         assert!(super::WorkbookMacro::load_with_bindings(&qualified, &[], &bindings).is_ok());
         assert!(super::WorkbookMacro::load_with_bindings(typed_source, &[], &bindings).is_err());
-        assert!(bindings.iter().any(|class| class.name == "Dictionary"));
-        assert!(bindings.iter().all(|class| class.program_id == "Scripting.Dictionary"));
+        let mut classes: Vec<_> = bindings.iter().map(|class| (class.name.as_str(), class.program_id.as_str())).collect();
+        classes.sort_unstable();
+        assert_eq!(classes, [
+            ("Dictionary", "Scripting.Dictionary"),
+            ("FileSystemObject", "Scripting.FileSystemObject"),
+            ("ScriptTools.Dictionary", "Scripting.Dictionary"),
+            ("ScriptTools.FileSystemObject", "Scripting.FileSystemObject"),
+            ("ScriptTools.TextStream", ""),
+            ("TextStream", ""),
+        ]);
+        let mut runner = super::WorkbookMacro::load_with_bindings(r#"
+Sub Probe()
+    Dim fs As ScriptTools.FileSystemObject, stream As ScriptTools.TextStream
+    Set fs = New ScriptTools.FileSystemObject
+    Debug.Print fs.GetBaseName("table.csv"), stream Is Nothing
+End Sub
+"#, &[], &bindings).unwrap();
+        let mut document = ibis_doc_model::Document::new(reopened.presentation.clone());
+        let sheet = document.presentation().slides[0].id;
+        assert_eq!(runner.invoke(&mut document, sheet, "Probe", &[]).unwrap().immediate_output, ["table\tTrue"]);
 
         assert!(super::writer::edit_references(new_project.clone(), &change()).is_err());
         let builtin = entries
