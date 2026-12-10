@@ -898,7 +898,8 @@ fn batch_table_schema<'a>(
             continue;
         };
         let create = verb.eq_ignore_ascii_case("CREATE");
-        if !create && !verb.eq_ignore_ascii_case("DROP") {
+        let alter = verb.eq_ignore_ascii_case("ALTER");
+        if !create && !alter && !verb.eq_ignore_ascii_case("DROP") {
             continue;
         }
         let mut replaces_view = false;
@@ -930,6 +931,9 @@ fn batch_table_schema<'a>(
         if !view && (replaces_view || !kind.eq_ignore_ascii_case("TABLE")) {
             continue;
         }
+        if alter && view {
+            continue;
+        }
         let guard: &[&str] = if create {
             &["IF", "NOT", "EXISTS"]
         } else {
@@ -959,6 +963,10 @@ fn batch_table_schema<'a>(
             rest = tail;
         }
         let key = name.to_lowercase();
+        if alter {
+            alter_table_schema(&mut tables, &key, rest, dialect);
+            continue;
+        }
         if !create {
             if rest.is_empty() && tables.contains_key(&key) {
                 tables.to_mut().remove(&key);
@@ -1042,6 +1050,87 @@ fn batch_table_schema<'a>(
         }
     }
     tables
+}
+
+fn alter_table_schema(
+    tables: &mut Cow<'_, TableSchema>,
+    key: &str,
+    action: &[&str],
+    dialect: Dialect,
+) {
+    let Some((name, columns)) = tables.get(key) else { return };
+    let Some((&verb, mut fields)) = action.split_first() else { return };
+    let explicit_column = fields.first().is_some_and(|token| token.eq_ignore_ascii_case("COLUMN"));
+    if explicit_column {
+        fields = &fields[1..];
+    }
+    let rename = verb.eq_ignore_ascii_case("RENAME");
+    if rename && matches!(dialect, Dialect::SqlServer | Dialect::Access) {
+        return;
+    }
+    if rename && !explicit_column
+        && let [to, next] = fields
+        && to.eq_ignore_ascii_case("TO") && is_source_name(next)
+    {
+        let next = identifier_text(next);
+        let name = name.rsplit_once('.').map_or_else(|| next.to_string(), |(schema, _)| format!("{schema}.{next}"));
+        let new_key = name.to_lowercase();
+        if !tables.contains_key(&new_key) {
+            let columns = columns.clone();
+            let tables = tables.to_mut();
+            tables.remove(key);
+            tables.insert(new_key, (name, columns));
+        }
+        return;
+    }
+
+    let add = verb.eq_ignore_ascii_case("ADD");
+    let drop = verb.eq_ignore_ascii_case("DROP");
+    if !explicit_column && drop && matches!(dialect, Dialect::Sqlite | Dialect::SqlServer | Dialect::Access) {
+        return;
+    }
+    if matches!(dialect, Dialect::PostgreSql | Dialect::Generic) {
+        if add && let [if_word, not, exists, tail @ ..] = fields
+            && if_word.eq_ignore_ascii_case("IF") && not.eq_ignore_ascii_case("NOT")
+            && exists.eq_ignore_ascii_case("EXISTS")
+        {
+            fields = tail;
+        } else if drop && let [if_word, exists, tail @ ..] = fields
+            && if_word.eq_ignore_ascii_case("IF") && exists.eq_ignore_ascii_case("EXISTS")
+        {
+            fields = tail;
+        }
+    }
+    let Some((&column, tail)) = fields.split_first() else { return };
+    if !is_source_name(column) || matches_any(column, &[
+        "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "KEY", "INDEX", "PARTITION", "IF",
+    ]) {
+        return;
+    }
+    let column = identifier_text(column);
+    let found = columns.iter().position(|existing| existing.eq_ignore_ascii_case(&column));
+    let mut next = columns.clone();
+    if add && found.is_none() && tail.first().is_some_and(|datatype| is_source_name(datatype))
+        && !top_level_tokens(tail.iter().copied()).any(|token| token == ",")
+    {
+        next.push(column.into_owned());
+    } else if drop && let Some(index) = found
+        && (tail.is_empty() || matches!(tail, [mode] if matches_any(mode, &["CASCADE", "RESTRICT"])))
+    {
+        next.remove(index);
+    } else if rename && let (Some(index), [to, name]) = (found, tail)
+        && to.eq_ignore_ascii_case("TO") && is_source_name(name)
+    {
+        let name = identifier_text(name);
+        if columns.iter().enumerate().any(|(other, column)| other != index && column.eq_ignore_ascii_case(&name)) {
+            return;
+        }
+        next[index] = name.into_owned();
+    } else {
+        return;
+    }
+    let updated = (name.clone(), next);
+    tables.to_mut().insert(key.to_owned(), updated);
 }
 
 fn sql_server_variables(sql: &str, prefix: &str) -> Vec<(String, SuggestionKind)> {
@@ -2854,6 +2943,26 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn embedded_sql_applies_table_alterations_to_the_completion_catalog() {
+        let schema = super::imported_table_schema(
+            "CREATE TABLE reporting.sales (sku INT, old INT); ALTER TABLE reporting.sales ADD COLUMN price DECIMAL(10, 2); ALTER TABLE reporting.sales RENAME COLUMN sku TO product; ALTER TABLE reporting.sales DROP COLUMN IF EXISTS old; ALTER TABLE reporting.sales RENAME TO current_sales;",
+        );
+        assert_eq!(schema["reporting.current_sales"].1, ["product", "price"]);
+        assert!(!schema.contains_key("reporting.sales"));
+
+        let candidates = |sql: &str, driver: &str| {
+            let source = format!("cn = \"Driver={driver};\"\nq = \"{sql}\"");
+            let caret = source.find("x. FROM").unwrap() + 2;
+            complete(&source, caret).unwrap().1
+        };
+        let sql = "CREATE TABLE data (a INT); ALTER TABLE data ADD b INT; ALTER TABLE data RENAME COLUMN a TO c; SELECT x. FROM data x; ALTER TABLE data DROP COLUMN b;";
+        assert_eq!(candidates(sql, "SQLite3"), ["b", "c"].map(|name| (name.into(), SuggestionKind::Column)));
+        assert_eq!(candidates(sql, "SQL Server"), ["a", "b"].map(|name| (name.into(), SuggestionKind::Column)));
+        let sql = "CREATE TABLE data (a INT, b INT); ALTER TABLE data ADD CONSTRAINT unique_b UNIQUE (b); ALTER TABLE data RENAME COLUMN a TO b; SELECT x. FROM data x";
+        assert_eq!(candidates(sql, "SQLite3"), ["a", "b"].map(|name| (name.into(), SuggestionKind::Column)));
     }
 
     #[test]
