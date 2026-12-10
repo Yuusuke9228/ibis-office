@@ -3282,6 +3282,7 @@ xlsx.vba-clear-sql-schema	SQLスキーマをクリア
 xlsx.vba-sql-schema-loaded	SQL補完にテーブル{count}件を読み込みました。
 xlsx.vba-sql-schema-invalid	1 MB以下のUTF-8のSQLファイルを選んでください。
 xlsx.vba-sql-schema-empty	SQLファイルに対応するテーブル定義がありません。
+xlsx.vba-form-column-heads	コピーで列見出しを表示
 xlsx.vba-form-enable-caption-wrap	コピーでキャプションを折り返す
 xlsx.vba-form-disable-caption-wrap	コピーでキャプションの折り返しを解除
 xlsx.vba-form-focus-on-click-in-copy	コピーではクリック時にボタンにフォーカス

@@ -21,7 +21,9 @@ pub(crate) fn populate_rows(
         return if list.row_source().is_empty() {
             Ok(false)
         } else {
-            list.load_source_rows(source, std::iter::empty())
+            let changed = list.load_source_rows(source, std::iter::empty())?;
+            list.set_source_headers(Vec::new());
+            Ok(changed)
         };
     }
     let (workbook, index, reference) = local_reference(presentation, worksheet, source)
@@ -48,7 +50,7 @@ pub(crate) fn populate_rows(
             "RowSource is outside the form list limits",
         ));
     }
-    list.load_source_matrix(
+    let changed = list.load_source_matrix(
         source,
         (first..=last).map(|row| {
             (first_column..=last_column)
@@ -65,7 +67,19 @@ pub(crate) fn populate_rows(
                 )
                 .collect()
         }),
-    )
+    )?;
+    let mut remaining_bytes = 256 * 1024;
+    let headers = (first_column..=last_column).map(|column| {
+        let label = first.checked_sub(1)
+            .and_then(|row| sheet.cell(row, column))
+            .map_or("", |cell| cell.text.as_str());
+        let mut end = label.len().min(remaining_bytes);
+        while !label.is_char_boundary(end) { end -= 1; }
+        remaining_bytes -= end;
+        label[..end].to_owned()
+    }).collect();
+    list.set_source_headers(headers);
+    Ok(changed)
 }
 
 pub(super) fn source_address(value: Value, property: &str) -> Result<String, HostError> {

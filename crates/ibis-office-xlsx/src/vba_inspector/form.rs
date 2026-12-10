@@ -315,6 +315,7 @@ pub(super) enum ControlEdit {
         bytes: Option<Vec<u8>>,
     },
     CaptionWrap { target: ControlTarget, enabled: bool },
+    ColumnHeads { target: ControlTarget, enabled: bool },
     Accelerator { target: ControlTarget, key: u16 },
     TextAlignment { target: ControlTarget, alignment: crate::vba_host::FormTextAlign },
     Font {
@@ -507,6 +508,7 @@ pub(super) struct ChildGeometry<'a> {
     pub text_options: Option<TextOptions>,
     pub command_keys: Option<CommandKeys>,
     pub caption_wrap: Option<bool>,
+    pub column_heads: Option<bool>,
     pub accelerator: Option<u16>,
     pub text_alignment: Option<crate::vba_host::FormTextAlign>,
     pub font: Option<crate::vba_host::form_fonts::FormFont>,
@@ -880,6 +882,7 @@ impl FormDesign {
             let mut drop_down_rows = None;
             let mut list_width = 0.;
             let mut option_style = false;
+            let mut column_heads = false;
             let mut match_entry = MatchEntry::default();
             let mut multi_selection = 0;
             let mut record = Reader::new(bytes).record(0x0200)?;
@@ -953,6 +956,7 @@ impl FormDesign {
                     drop_down_rows = settings.drop_down_rows;
                     list_width = settings.list_width;
                     option_style = settings.option_style;
+                    column_heads = settings.column_heads;
                     match_entry = settings.match_entry;
                     multi_selection = settings.multi_selection;
                     if !site.control_source.is_empty() {
@@ -992,6 +996,7 @@ impl FormDesign {
                     .with_drop_down_rows(drop_down_rows)
                     .with_stored_list_width(list_width)
                     .with_option_style(option_style)
+                    .with_column_heads(column_heads)
                     .with_match_entry(match_entry)
                     .with_multi_selection(multi_selection)
             });
@@ -1614,6 +1619,7 @@ impl FormDesign {
                     tab_order,
                     command_keys: design.control_command_keys(objects, index),
                     caption_wrap: design.control_caption_wrap(objects, index),
+                    column_heads: design.control_column_heads(objects, index),
                     accelerator: design.control_accelerator(objects, index),
                     text_alignment: design.control_text_alignment(objects, index),
                     font: design.control_font(objects, index),
@@ -1769,6 +1775,29 @@ impl FormDesign {
                 return Err("WordWrap requires a Label or CommandButton".into());
             }
             write_caption_wrap(bytes, kind == 21, enabled)
+        })
+    }
+
+    pub(super) fn control_column_heads(&self, objects: &[u8], index: usize) -> Option<bool> {
+        let class = self.sites.get(index)?.kind;
+        if !matches!(class, 24 | 25) {
+            return None;
+        }
+        let range = self.streamed_object(objects, index).ok()?;
+        text_options::column_heads(&objects[range]).ok()
+    }
+
+    pub(super) fn edit_column_heads(
+        &self,
+        root_objects: &[u8],
+        target: &ControlTarget,
+        enabled: bool,
+    ) -> Result<ControlObjectChange, String> {
+        self.edit_target_object(root_objects, target, |class, bytes| {
+            if !matches!(class, 24 | 25) {
+                return Err("ColumnHeads requires a ListBox or ComboBox".into());
+            }
+            text_options::write_column_heads(bytes, enabled)
         })
     }
 
@@ -3474,6 +3503,7 @@ const MORPH_DEFAULT_FLAGS: u32 = 0x2c80_081b;
 const MORPH_TEXT_FLAGS: u32 = MORPH_DEFAULT_FLAGS | (1 << 14);
 const MORPH_ENTER_KEY: u32 = 1 << 20;
 const MORPH_TAB_KEY: u32 = 1 << 22;
+const MORPH_COLUMN_HEADS: u32 = 1 << 10;
 const MORPH_WORD_WRAP: u32 = 1 << 23;
 const MORPH_AUTO_TAB: u32 = 1 << 30;
 const MORPH_MULTI_LINE: u32 = 1 << 31;
@@ -3487,6 +3517,7 @@ struct MorphSettings {
     drop_down_rows: Option<u32>,
     list_width: f64,
     option_style: bool,
+    column_heads: bool,
     match_entry: MatchEntry,
     multi_selection: u8,
 }
@@ -3837,6 +3868,7 @@ fn read_morph_control(
             drop_down_rows,
             list_width,
             option_style,
+            column_heads: list && flags & MORPH_COLUMN_HEADS != 0,
             match_entry: if list && low & (1 << 16) != 0 {
                 MatchEntry::from_code(values[16]).ok_or("Invalid UserForm MatchEntry value")?
             } else {
@@ -3997,6 +4029,21 @@ mod tests {
         }
         let mut runner = WorkbookMacro::load(
             r#"
+Sub ColumnHeadings()
+    Range("F1:G1").Value2 = Array("Department", "Code")
+    Range("F2:G2").Value2 = Array("Sales", "SD")
+    ListBox1.ColumnCount = 2
+    ListBox1.RowSource = "F2:G2"
+    Debug.Print ListBox1.ColumnHeads
+    ListBox1.ColumnHeads = True
+    ComboBox1.ColumnHeads = True
+    ComboBox1.ColumnCount = 2
+    ComboBox1.RowSource = "F2:G2"
+    Debug.Print ListBox1.ColumnHeads, ComboBox1.ColumnHeads
+    Debug.Print ListBox1.ListCount, ComboBox1.ListCount
+    Debug.Print ListBox1.List(0, 0), ComboBox1.List(0, 1)
+End Sub
+
 Sub RebindLists()
     Range("D1").Value = "new first"
     Range("D2").Value = "replacement"
@@ -4344,6 +4391,17 @@ End Sub
             .unwrap()
             .instantiate_for_workbook("UserForm1", &bound.objects, document.presentation(), sheet)
             .unwrap();
+        let mut with_headings = form.clone();
+        let result = runner.invoke_form(
+            &mut document, sheet, "ColumnHeadings", &mut with_headings, &mut true,
+        ).unwrap();
+        assert_eq!(result.immediate_output, ["False", "True\tTrue", "1\t1", "Sales\tSD"]);
+        for control in &with_headings.controls {
+            let list = control.list.as_ref().unwrap();
+            assert_eq!(list.visible_headers().unwrap(), ["Department", "Code"]);
+            assert_eq!(list.selected, None);
+        }
+
         let result = runner
             .invoke_form(&mut document, sheet, "BoundIndex", &mut indexed, &mut true)
             .unwrap();
@@ -8293,6 +8351,22 @@ End Sub
         let mut expected = bytes;
         expected[12] = 0;
         assert_eq!(edited, expected);
+    }
+
+    #[test]
+    fn vba_userform_reads_persisted_list_column_headings_flag() {
+        let mut bytes = ((1u64 << 6) | 1).to_le_bytes().to_vec();
+        bytes.extend((super::MORPH_DEFAULT_FLAGS | super::MORPH_COLUMN_HEADS).to_le_bytes());
+        bytes.extend([7, 0, 0, 0]);
+        let (_, settings) = read_morph_control(
+            &mut Reader::new(&bytes), ControlKind::ComboBox { editable: false },
+        ).unwrap();
+        assert!(settings.column_heads);
+        bytes[9] &= !(1 << 2);
+        let (_, settings) = read_morph_control(
+            &mut Reader::new(&bytes), ControlKind::ComboBox { editable: false },
+        ).unwrap();
+        assert!(!settings.column_heads);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    MORPH_AUTO_TAB, MORPH_DEFAULT_FLAGS, MORPH_ENTER_KEY, MORPH_MULTI_LINE, MORPH_TAB_KEY,
-    MORPH_WORD_WRAP, Reader, invalid, read_morph_fields,
+    MORPH_AUTO_TAB, MORPH_COLUMN_HEADS, MORPH_DEFAULT_FLAGS, MORPH_ENTER_KEY, MORPH_MULTI_LINE,
+    MORPH_TAB_KEY, MORPH_WORD_WRAP, Reader, invalid, read_morph_fields,
 };
 
 const LOCKED: u32 = 1 << 2;
@@ -94,14 +94,55 @@ pub(super) fn write(bytes: &[u8], kind: u16, options: TextOptions) -> Result<Vec
         new_flags = (new_flags & !LINE_FLAGS) | line.flags();
     }
 
+    let edited = write_dwords(
+        bytes,
+        mask,
+        object.cursor,
+        &[
+            (3, properties[3], options.maximum_length as u32, 0),
+            (0, flags, new_flags, MORPH_DEFAULT_FLAGS),
+        ],
+    )?;
+    if read(&edited, kind)? != options {
+        return Err(invalid());
+    }
+    Ok(edited)
+}
+
+pub(super) fn column_heads(bytes: &[u8]) -> Result<bool, String> {
+    let mut stream = Reader::new(bytes);
+    let (mask, _, properties) = read_morph_fields(&mut stream.record(0x0200)?)?;
+    Ok(mask & 1 != 0 && properties[0] & MORPH_COLUMN_HEADS != 0)
+}
+
+pub(super) fn write_column_heads(bytes: &[u8], enabled: bool) -> Result<Vec<u8>, String> {
+    let mut stream = Reader::new(bytes);
+    let (mask, _, properties) = read_morph_fields(&mut stream.record(0x0200)?)?;
+    let flags = if mask & 1 != 0 {
+        properties[0]
+    } else {
+        MORPH_DEFAULT_FLAGS
+    };
+    let next = (flags & !MORPH_COLUMN_HEADS) | if enabled { MORPH_COLUMN_HEADS } else { 0 };
+    write_dwords(
+        bytes,
+        mask,
+        stream.cursor,
+        &[(0, flags, next, MORPH_DEFAULT_FLAGS)],
+    )
+}
+
+fn write_dwords(
+    bytes: &[u8],
+    mask: u32,
+    record_end: usize,
+    fields: &[(usize, u32, u32, u32)],
+) -> Result<Vec<u8>, String> {
     let mut edited = bytes.to_vec();
     let mut new_mask = mask;
     // Both fields are DWORDs before the first mixed-size property. Replacing
     // from right to left leaves every untouched field and its padding intact.
-    for (bit, previous, value, default) in [
-        (3, properties[3], options.maximum_length as u32, 0),
-        (0, flags, new_flags, MORPH_DEFAULT_FLAGS),
-    ] {
+    for &(bit, previous, value, default) in fields {
         if previous == value {
             continue;
         }
@@ -115,13 +156,10 @@ pub(super) fn write(bytes: &[u8], kind: u16, options: TextOptions) -> Result<Vec
             value.to_le_bytes()[..width].iter().copied(),
         );
     }
-    let unchanged_tail = bytes.len() - object.cursor;
+    let unchanged_tail = bytes.len() - record_end;
     let length = u16::try_from(edited.len() - unchanged_tail - 4).map_err(|_| invalid())?;
     edited[2..4].copy_from_slice(&length.to_le_bytes());
     edited[4..8].copy_from_slice(&new_mask.to_le_bytes());
-    if read(&edited, kind)? != options {
-        return Err(invalid());
-    }
     Ok(edited)
 }
 
@@ -162,6 +200,20 @@ mod tests {
             .is_err()
         );
         assert!(write(&original, 17, edit).is_err());
+    }
+
+    #[test]
+    fn vba_column_heads_insert_and_remove_only_the_morph_flags() {
+        let mut body = ((1u32 << 6) | (1 << 8)).to_le_bytes().to_vec();
+        body.extend([0, 0, 0, 0, 7, 0xa3, 0xb5, 0xc8]);
+        body.extend([0xa4, 0x12, 0, 0, 0x7b, 2, 0, 0]);
+        let mut original = super::super::persisted_record(0x0200, &body).unwrap();
+        original.extend([0xfe, 0xed, 0xbb]);
+        assert!(!column_heads(&original).unwrap());
+        let updated = write_column_heads(&original, true).unwrap();
+        assert!(column_heads(&updated).unwrap());
+        assert_eq!(&updated[16..], &original[12..]);
+        assert_eq!(write_column_heads(&updated, false).unwrap(), original);
     }
 
     #[test]

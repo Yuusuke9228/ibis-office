@@ -1462,6 +1462,9 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::Picture { target, bytes } => {
             Some(original.edit_picture(objects, target, bytes.as_deref())?)
         }
+        super::form::ControlEdit::ColumnHeads { target, enabled } => {
+            Some(original.edit_column_heads(objects, target, *enabled)?)
+        }
         super::form::ControlEdit::CaptionWrap { target, enabled } => {
             Some(original.edit_caption_wrap(objects, target, *enabled)?)
         }
@@ -1663,6 +1666,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::RemoveNested { .. }
         | super::form::ControlEdit::NestedText { .. }
         | super::form::ControlEdit::Picture { .. }
+        | super::form::ControlEdit::ColumnHeads { .. }
         | super::form::ControlEdit::CaptionWrap { .. }
         | super::form::ControlEdit::Accelerator { .. }
         | super::form::ControlEdit::TextAlignment { .. }

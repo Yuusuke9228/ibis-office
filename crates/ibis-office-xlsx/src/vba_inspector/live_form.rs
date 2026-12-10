@@ -2917,6 +2917,16 @@ fn list_column_row(columns: impl IntoIterator<Item = (SharedString, f64)>) -> Di
         }))
 }
 
+fn list_heading_row(columns: impl IntoIterator<Item = (SharedString, f64)>) -> Div {
+    list_column_row(columns)
+        .flex_none()
+        .py_1()
+        .bg(rgb(0xe6e6e6))
+        .text_color(rgb(0x202020))
+        .border_b_1()
+        .border_color(rgb(0x929292))
+}
+
 struct FormView<'a> {
     instance: Option<u64>,
     model: &'a RuntimeForm,
@@ -3173,11 +3183,15 @@ fn render_controls(
                     .id(("vba-form-list", index))
                     .flex()
                     .flex_col()
-                    .overflow_scroll()
-                    .size_full()
-                    .border_1()
-                    .border_color(rgb(0x929292));
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll();
                 let widths = list.display_widths(control.width);
+                let headings = list.visible_headers().map(|headings| {
+                    list_heading_row(widths.iter().map(|&(column, width)| {
+                        (SharedString::from(headings.get(column).cloned().unwrap_or_default()), width)
+                    })).when_some(control.editing.font.as_ref(), |row, font| font.caption(row, 4. / 3.))
+                });
                 for row in 0..list.items.len() {
                     let id = SharedString::from(format!("vba-form-list-{index}-row-{row}"));
                     let selected = list.row_is_selected(row);
@@ -3230,7 +3244,14 @@ fn render_controls(
                             )),
                     );
                 }
-                items.into_any_element()
+                v_flex()
+                    .size_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(0x929292))
+                    .children(headings)
+                    .child(items)
+                    .into_any_element()
             }
             ControlKind::ComboBox { editable } => {
                 let Some(list) = &control.list else { continue };
@@ -3243,7 +3264,21 @@ fn render_controls(
                     list.text().into_owned()
                 };
                 let widths = list.display_widths(list_width);
-                let items = (0..list.items.len())
+                let mut items = Vec::with_capacity(list.items.len() + 1);
+                if let Some(headings) = list.visible_headers() {
+                    let columns = widths.iter().map(|&(column, width)| {
+                        (SharedString::from(headings.get(column).cloned().unwrap_or_default()), width)
+                    }).collect::<Vec<_>>();
+                    let font = control.editing.font.clone();
+                    let mut heading = DropdownItem::new(headings.join(" ")).disabled(true);
+                    heading.content = Some(ItemContent::Custom(Rc::new(move || {
+                        list_heading_row(columns.iter().cloned())
+                            .when_some(font.as_ref(), |row, font| font.caption(row, 4. / 3.))
+                            .into_any_element()
+                    })));
+                    items.push(heading);
+                }
+                items.extend((0..list.items.len())
                     .map(|row| {
                         let selected = list.selected == Some(row);
                         let mut item = DropdownItem::new(list.row_label(row))
@@ -3277,13 +3312,12 @@ fn render_controls(
                             .show_option_buttons()
                             .then(|| list_option_icon(selected, false));
                         item
-                    })
-                    .collect();
+                    }));
                 let dropdown = Dropdown::new("vba-form-combo", label, items, &cx.weak_entity())
                     .instance(index)
                     .disabled(disabled || control.editing.locked)
                     .checkmarks(false)
-                    .max_visible_rows(list.drop_down_rows())
+                    .max_visible_rows(list.drop_down_rows() + usize::from(list.visible_headers().is_some()))
                     .when_some(control.editing.font.as_ref(), |dropdown, font| {
                         dropdown.row_height((font.size as f32 / 7500. * 1.4).clamp(22., 1024.))
                             .style_button(|button| font.caption(button, 4. / 3.))

@@ -307,6 +307,18 @@ pub(super) fn render(
             cx,
         ));
     }
+    if let Some((child, enabled)) = selected.and_then(|child| child.column_heads.map(|enabled| (child, enabled))) {
+        body = body.child(column_heads_action(
+            module,
+            ControlTarget::Nested {
+                container: site.name.clone(),
+                page_id,
+                child: child.name.to_owned(),
+            },
+            enabled,
+            cx,
+        ));
+    }
     if let Some((child, alignment)) = selected.and_then(|child| child.text_alignment.map(|alignment| (child, alignment))) {
         body = body.child(text_alignment_action(
             module,
@@ -543,6 +555,31 @@ pub(super) fn command_role_actions(
     )
 }
 
+
+pub(super) fn column_heads_action(
+    module: &str,
+    target: ControlTarget,
+    enabled: bool,
+    cx: &mut Context<SlideEditor>,
+) -> impl IntoElement {
+    let module = module.to_owned();
+    crate::shell::chrome::checkbox_button(
+        "vba-form-column-heads",
+        text("xlsx.vba-form-column-heads"),
+        enabled,
+        false,
+        cx.listener(move |editor, _, window, cx| {
+            editor.save_vba_project_copy(
+                ProjectCopyEdit::EditFormControls(
+                    module.clone(),
+                    ControlEdit::ColumnHeads { target: target.clone(), enabled: !enabled },
+                ),
+                window,
+                cx,
+            );
+        }),
+    )
+}
 
 pub(super) fn caption_wrap_action(
     module: &str,

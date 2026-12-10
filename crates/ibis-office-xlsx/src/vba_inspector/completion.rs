@@ -2078,6 +2078,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Column", "([Column], [Row]) As Variant"),
                     property("ColumnCount", "Long"),
                     property("ColumnWidths", "String"),
+                    property("ColumnHeads", "Boolean"),
                     property("BoundColumn", "Integer"),
                     property("TextColumn", "Integer"),
                     property("MatchEntry", "fmMatchEntry"),

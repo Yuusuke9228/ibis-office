@@ -3366,6 +3366,18 @@ impl SlideEditor {
                     if !self.is_read_only()
                         && !module.read_only
                         && let Some(objects) = module.form_objects.as_deref()
+                        && let Some(enabled) = design.control_column_heads(objects, panel.form_site)
+                    {
+                        body = body.child(nested_geometry::column_heads_action(
+                            &module.name,
+                            form::ControlTarget::Root(site.name.clone()),
+                            enabled,
+                            cx,
+                        ));
+                    }
+                    if !self.is_read_only()
+                        && !module.read_only
+                        && let Some(objects) = module.form_objects.as_deref()
                         && let Some(alignment) = design.control_text_alignment(objects, panel.form_site)
                     {
                         body = body.child(nested_geometry::text_alignment_action(
@@ -9757,6 +9769,47 @@ End Sub
             let changed = matches!(path.to_str(), Some("/UserForm1/f" | "/UserForm1/o"));
             assert_eq!(previous != actual, changed, "{}", path.display());
         }
+    }
+
+    #[test]
+    fn vba_designer_column_headings_round_trip_in_xlsm() {
+        use super::form::{ControlEdit, ControlTarget, NewControl};
+
+        let workbook = ibis_formats::open(
+            ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap(),
+        ).unwrap();
+        let bytes = workbook.source.save_with_new_workbook_vba_project(
+            &workbook.presentation,
+            |book, sheets| {
+                super::writer::create_workbook_project("Sub Main()\nEnd Sub", book, sheets)
+                    .and_then(super::writer::append_blank_form)
+                    .map_err(ibis_formats::Error::new)
+            },
+        ).unwrap();
+        let workbook = ibis_formats::open(bytes).unwrap();
+        let project = workbook.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+        let project = super::writer::edit_form_controls(
+            project, "UserForm1", &ControlEdit::Append(NewControl::ListBox),
+        ).unwrap();
+        let project = super::writer::edit_form_controls(
+            project, "UserForm1", &ControlEdit::Append(NewControl::ComboBox),
+        ).unwrap();
+        let edited = super::writer::edit_form_controls(
+            project, "UserForm1",
+            &ControlEdit::ColumnHeads { target: ControlTarget::Root("ListBox1".into()), enabled: true },
+        ).unwrap();
+        let bytes = workbook.source.save_with_workbook_vba_project(
+            &workbook.presentation, edited, Default::default(),
+        ).unwrap();
+        let reopened = ibis_formats::open(bytes).unwrap();
+        let saved = reopened.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+        let modules = inspect_project(saved).unwrap();
+        let form = modules.iter().find(|m| m.name == "UserForm1").unwrap();
+        let design = form.design.as_ref().unwrap().as_ref().unwrap();
+        let objects = form.form_objects.as_deref().unwrap();
+        assert_eq!(design.control_column_heads(objects, 0), Some(true));
+        assert_eq!(design.control_column_heads(objects, 1), Some(false));
+        assert!(modules.iter().any(|module| module.source.contains("Sub Main()")));
     }
 
     #[test]

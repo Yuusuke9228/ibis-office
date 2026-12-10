@@ -3285,6 +3285,7 @@ xlsx.vba-clear-sql-schema	Clear SQL schema
 xlsx.vba-sql-schema-loaded	Loaded {count} tables for SQL completion.
 xlsx.vba-sql-schema-invalid	Select a UTF-8 SQL file up to 1 MB.
 xlsx.vba-sql-schema-empty	The SQL file contains no supported table definitions.
+xlsx.vba-form-column-heads	Column headings in copy
 xlsx.vba-form-enable-caption-wrap	Enable caption wrapping in copy
 xlsx.vba-form-disable-caption-wrap	Disable caption wrapping in copy
 xlsx.vba-form-focus-on-click-in-copy	Focus button on click in copy

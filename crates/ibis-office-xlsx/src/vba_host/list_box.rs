@@ -61,6 +61,8 @@ pub(crate) struct ListBox {
     pub selected: Option<usize>,
     edit_text: Option<String>,
     row_source: String,
+    column_heads: bool,
+    source_headers: Vec<String>,
     bound_column: Option<i16>,
     column_count: Option<i16>,
     column_widths: Vec<Option<f64>>,
@@ -220,6 +222,19 @@ impl ListBox {
     pub(crate) fn with_row_source(mut self, source: &str) -> Self {
         self.row_source = source.to_owned();
         self
+    }
+
+    pub(crate) fn with_column_heads(mut self, enabled: bool) -> Self {
+        self.column_heads = enabled;
+        self
+    }
+
+    pub(super) fn set_source_headers(&mut self, headers: Vec<String>) {
+        self.source_headers = headers;
+    }
+
+    pub(crate) fn visible_headers(&self) -> Option<&[String]> {
+        (self.column_heads && !self.row_source.is_empty()).then_some(&self.source_headers)
     }
 
     pub(crate) fn with_columns(mut self, count: i16, bound: i16) -> Self {
@@ -702,6 +717,7 @@ impl ListBox {
         let mut changed = false;
         let result = match (name, args) {
             ("rowsource", []) => Value::Text(self.row_source.clone()),
+            ("columnheads", []) => Value::Boolean(self.column_heads),
             ("listcount", []) => Value::Long(self.items.len() as i32),
             ("liststyle", []) => Value::Integer(i16::from(self.option_style)),
             ("matchentry", []) => Value::Integer(self.match_entry as i16),
@@ -823,7 +839,7 @@ impl ListBox {
             }
             (
                 "additem" | "removeitem" | "clear" | "list" | "column" | "selected" | "listcount"
-                | "rowsource" | "boundcolumn" | "textcolumn" | "columncount" | "columnwidths"
+                | "rowsource" | "boundcolumn" | "textcolumn" | "columncount" | "columnwidths" | "columnheads"
                 | "listwidth" | "liststyle" | "matchentry" | "multiselect" | "listindex" | "value"
                 | "text",
                 _,
@@ -872,6 +888,10 @@ impl ListBox {
                     return Err(HostError::new(380, "Invalid UserForm ColumnCount value"));
                 }
                 self.column_count = Some(count as i16);
+                false
+            }
+            ("columnheads", []) => {
+                self.column_heads = super::address_flag(Some(value), false)?;
                 false
             }
             ("boundcolumn", []) => {
@@ -1015,7 +1035,7 @@ impl ListBox {
                 value,
             )?,
             (
-                "boundcolumn" | "textcolumn" | "columncount" | "columnwidths" | "listwidth"
+                "boundcolumn" | "textcolumn" | "columncount" | "columnwidths" | "listwidth" | "columnheads"
                 | "liststyle" | "matchentry" | "multiselect" | "listindex" | "selected" | "value"
                 | "text" | "list" | "column",
                 _,
