@@ -294,10 +294,19 @@ impl WorksheetHost<'_> {
             ModalFormAction::ScrollViewport { .. } | ModalFormAction::PositionViewport { .. } => {
                 return self.with_program_form(instance, |host| host.apply_viewport_action(action));
             }
+            ModalFormAction::Focus(index) => {
+                return self.with_program_form(instance, |host| {
+                    host.enter_program_form_control(index);
+                    Ok(())
+                });
+            }
             ModalFormAction::Control(index, action) => (index, action, None),
             ModalFormAction::FocusedControl { index, action, focus } => (index, action, focus),
         };
         self.with_program_form(instance, |host| {
+            if let Some(index) = focus {
+                host.enter_program_form_control(index);
+            }
             let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
             form.refresh_control_sources(host.staged.presentation());
             form.observe_control_focus(focus);
@@ -367,6 +376,17 @@ impl WorksheetHost<'_> {
             }
             Ok(())
         })
+    }
+
+    fn enter_program_form_control(&mut self, index: usize) {
+        if let Some(procedure) = self.form.as_deref_mut().and_then(|form| form.enter_control(index)) {
+            self.pending_events.push(HostEvent {
+                procedure,
+                arguments: Vec::new(),
+                route: None,
+                context: None,
+            });
+        }
     }
 
     pub(super) fn with_program_form<T>(

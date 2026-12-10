@@ -128,6 +128,7 @@ pub(crate) enum ModalFormAction {
     ScrollViewport { parent: Option<usize>, actions: [i32; 2], delta: [f64; 2] },
     PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
     Control(usize, ControlAction),
+    Focus(usize),
     FocusedControl {
         index: usize,
         action: ControlAction,
@@ -1226,11 +1227,41 @@ impl ModalFormPrompt {
             window,
             cx,
         );
+        let first_new_control = self.control_focus.len();
         for control in &self.model.controls[self.control_focus.len()..] {
             self.control_focus.push(
                 (control.input_text().is_none() && control.kind.can_take_focus())
                     .then(|| cx.focus_handle()),
             );
+        }
+        for index in first_new_control..self.control_focus.len() {
+            let handles = if let Some(input) = &self.inputs[index] {
+                let mut handles = vec![input.single.focus_handle(cx)];
+                if let Some(textarea) = &input.multiline {
+                    handles.push(textarea.focus_handle(cx));
+                }
+                handles
+            } else {
+                self.control_focus[index].clone().into_iter().collect()
+            };
+            for handle in handles {
+                let instance = self.instance;
+                let focused = handle.clone();
+                self.subscriptions.push(cx.on_focus_in(&handle, window, move |_, window, cx| {
+                    let owner = cx.weak_entity();
+                    let window = window.window_handle();
+                    let focused = focused.clone();
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            if focused.is_focused(window) {
+                                let _ = owner.update(cx, |editor, cx| {
+                                    editor.inspected_program_form_focus(instance, index, window, cx);
+                                });
+                            }
+                        });
+                    });
+                }));
+            }
         }
         for (index, control) in self.model.controls.iter().enumerate() {
             if let Some(input) = &self.inputs[index] {
@@ -2260,6 +2291,20 @@ impl SlideEditor {
             form.message = text("xlsx.vba-form-match-required").to_string();
             refocus_combo_input(form, blocked, window, cx);
             cx.notify();
+        }
+    }
+
+    fn inspected_program_form_focus(
+        &mut self, instance: u64, index: usize, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        if panel.native_modeless_form(window).is_none()
+            && let Some(prompt) = panel.debug_form.as_mut()
+            && prompt.instance == instance
+        {
+            prompt.respond(ModalFormAction::Focus(index));
+        } else if panel.modeless_form_at(window) == Some(instance) {
+            self.modeless_vba_form_action(instance, ModalFormAction::Focus(index), window, cx);
         }
     }
 
@@ -4327,6 +4372,9 @@ End Sub
         let form = modules.iter_mut().find(|module| module.kind == super::super::ModuleKind::Form).unwrap();
         form.draft = Some(r#"
 Private hadClose As Boolean
+Private Sub MaskedEntry_Enter()
+    Range("C1").Value2 = Range("C1").Value2 + 1
+End Sub
 Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
     If Me.Caption = "First" And Not hadClose Then
         hadClose = True
@@ -4381,6 +4429,26 @@ End Sub
             assert!(input.multiline.as_ref().unwrap().read(cx).presentation().is_masked());
             assert_eq!(input.single.read(cx).value().as_str(), "fixture");
             assert!(first.row_source_problem.is_none());
+        });
+        let (first, handle, _) = &forms[0];
+        app.update_window(*handle, |_, window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        }).unwrap();
+        app.run_until_parked();
+        for target in [1, 1, 0, 1] {
+            app.update_window(*handle, |_, window, cx| {
+                let editor = home.entity(cx).unwrap();
+                let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+                let target = panel.modeless_forms[first].control_focus_at(target, cx).unwrap();
+                target.focus(window, cx);
+            }).unwrap();
+            app.run_until_parked();
+        }
+        app.update(|cx| {
+            let editor = home.entity(cx).unwrap();
+            let (_, sheet) = editor.read(cx).current_sheet().unwrap();
+            assert_eq!(sheet.cell(0, 2).unwrap().value, ibis_doc_model::CellValue::Number(2.));
         });
         for (id, handle, caption) in forms {
             if caption == "First" {

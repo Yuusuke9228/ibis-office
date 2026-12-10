@@ -768,6 +768,7 @@ impl FormVisibility {
 pub(crate) struct FormControlFocus {
     active: Option<usize>,
     requested: Option<usize>,
+    entered: Option<usize>,
 }
 
 impl RuntimeForm {
@@ -835,6 +836,18 @@ impl RuntimeForm {
         self.focus.active = index.or(self.focus.active).filter(|&index| {
             self.controls[index].kind.can_take_focus() && self.control_enabled(index)
         });
+    }
+
+    fn enter_control(&mut self, index: usize) -> Option<String> {
+        if self.focus.entered == Some(index)
+            || !self.control_enabled(index)
+            || !self.controls[index].kind.can_take_focus()
+        {
+            return None;
+        }
+        self.focus.active = Some(index);
+        self.focus.entered = Some(index);
+        Some(format!("{}_Enter", self.controls[index].name))
     }
 
     pub(crate) fn active_control(&self, container: Option<usize>) -> Option<usize> {
