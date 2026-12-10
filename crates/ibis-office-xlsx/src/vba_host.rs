@@ -121,6 +121,8 @@ mod fixed_format;
 mod program_settings;
 #[cfg(windows)]
 mod recordset;
+#[path = "vba_host/formula_local.rs"]
+mod formula_local;
 #[path = "vba_host/international.rs"]
 pub(crate) mod international;
 #[path = "vba_host/file_system_object.rs"]
@@ -6763,6 +6765,7 @@ fn read_cell_value(
     row: u32,
     column: u32,
     property: &str,
+    separators: Option<formula_local::Separators>,
 ) -> Result<Value, HostError> {
     let cell = sheet.cell(row, column);
     let r1c1 = r1c1_formula_property(property);
@@ -6778,7 +6781,12 @@ fn read_cell_value(
             } else {
                 formula.to_owned()
             };
-            return Ok(Value::Text(format!("={formula}")));
+            let formula = format!("={formula}");
+            let formula = match separators {
+                Some(separators) => separators.localize(formula),
+                None => formula,
+            };
+            return Ok(Value::Text(formula));
         }
         if cell.is_none_or(|cell| cell.value == CellValue::Empty) {
             return Ok(Value::Text(String::new()));
@@ -8658,6 +8666,9 @@ impl Host for WorksheetHost<'_> {
                         | "formula2"
                         | "formular1c1"
                         | "formula2r1c1"
+                        | "formulalocal"
+                        | "formula2local"
+                        | "formular1c1local"
                         | "numberformat"
                         | "horizontalalignment"
                         | "verticalalignment"
@@ -10048,6 +10059,8 @@ impl Host for WorksheetHost<'_> {
             _ => areas.iter().map(|&area| range_count(area)).sum::<u64>(),
         };
         let (row, column) = (areas[0].first_row, areas[0].first_column);
+        let canonical_name = formula_local::canonical_member(name);
+        let name = canonical_name.unwrap_or(name);
         match name {
             "row" if range.view != RangeView::Areas => {
                 return Ok(Some(Value::Long(row as i32 + 1)));
@@ -10397,13 +10410,14 @@ impl Host for WorksheetHost<'_> {
         }
         let sheet = self.sheet(worksheet)?;
         let workbook = self.staged.presentation().workbook.as_deref();
+        let separators = canonical_name.map(|_| formula_local::Separators::for_host(self));
         let first_area = areas[0];
         let count = range_count(first_area);
         if !matches!(name, "value" | "value2") {
             legacy_arrays::check_array_inspection_budget(sheet, count as usize)?;
         }
         if count == 1 {
-            return read_cell_value(sheet, workbook, row, column, name).map(Some);
+            return read_cell_value(sheet, workbook, row, column, name, separators).map(Some);
         }
         if count > MAX_RANGE_INSPECT_CELLS {
             return Err(HostError::new(28, "VBA range inspection limit exceeded"));
@@ -10411,7 +10425,7 @@ impl Host for WorksheetHost<'_> {
         let mut values = Vec::with_capacity(count as usize);
         let mut text_bytes = 0usize;
         for (row, column) in range_cells(&[first_area]) {
-            let value = read_cell_value(sheet, workbook, row, column, name)?;
+            let value = read_cell_value(sheet, workbook, row, column, name, separators)?;
             if let Value::Text(text) = &value {
                 text_bytes = text_bytes.saturating_add(text.len());
                 if text_bytes > MAX_CELL_TEXT_BYTES {
@@ -11071,6 +11085,8 @@ impl Host for WorksheetHost<'_> {
             }
             return Err(HostError::new(438, "Relative range is unavailable"));
         }
+        let canonical_name = formula_local::canonical_member(name);
+        let name = canonical_name.unwrap_or(name);
         if name == "value" {
             range_value_arguments(arguments)?;
         } else if !matches!(
@@ -11182,6 +11198,7 @@ impl Host for WorksheetHost<'_> {
         } else {
             name
         };
+        let separators = canonical_name.map(|_| formula_local::Separators::for_host(self));
         if let Value::Array(array) = value {
             let (row_base, column_base) = match *array.bounds() {
                 [(column_base, _)] => (None, column_base),
@@ -11210,6 +11227,7 @@ impl Host for WorksheetHost<'_> {
                         parse_range_value_text(text, date1904, 7)
                     });
                 }
+                let value = formula_local::Separators::canonicalize(separators, value);
                 let input = cell_input(value, name, date1904, (row, column))?;
                 Ok((input, None))
             });
@@ -11222,6 +11240,7 @@ impl Host for WorksheetHost<'_> {
                 range_value_text_for_format(text, format, || parsed.clone())
             });
         }
+        let value = formula_local::Separators::canonicalize(separators, value);
         if r1c1_formula_property(name) {
             return self.write_range(range.worksheet, &range.areas, |_, row, column, _| {
                 let input = cell_input(value.clone(), name, date1904, (row, column))?;
