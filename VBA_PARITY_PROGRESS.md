@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Embedded SQL completion infers the output columns of completed SELECT INTO statements. SQL Server supports unquoted local and global temporary table names, and PostgreSQL supports the temporary table modifier. The regression covers TOP, CTEs, DISTINCT ON, name collisions, DROP, cursor order, and exclusion of MySQL output and SQL Server variables. All 45 embedded SQL tests passed (`target/vba-gates-14/SqlSelectInto.log`). The editor uses static SQL text and does not run the query (4-3). See [SQL Server SELECT INTO](https://learn.microsoft.com/en-us/sql/t-sql/queries/select-into-clause-transact-sql) and [PostgreSQL SELECT INTO](https://www.postgresql.org/docs/current/sql-selectinto.html).
+
 - Excel-style GetObject file monikers can bind an already opened local read-only workbook to its existing VBA identity. Range.Address on that workbook uses the opened file's qualifier, supports disjoint ranges and accepts the shared A1/R1C1 argument rules. Closed file monikers return error 432. Both import tests and all 27 independent workbook tests passed (`target/vba-gates-14/VbaSnapshotAddresses2.log`, `target/vba-gates-14/VbaSnapshotAddressRegression.log`). Opening an unregistered workbook through GetObject and native moniker comparison remain open (3-1, 3-2).
 
 - The debugger worker reserves enough stack for the interpreter's bounded VBA call depth when nested UserForms invoke Activate callbacks. The initial diagnostic hit the native worker stack before the VBA limit. The regression now returns VBA error 28 to the editor without aborting the process (`target/vba-gates-14/VbaRecursiveModalDebugger.log`). Only the debugger worker stack size was changed (4-3).

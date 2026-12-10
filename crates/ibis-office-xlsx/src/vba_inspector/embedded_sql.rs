@@ -267,6 +267,8 @@ fn sql_tokens(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
         let end = if word_char(first) {
             rest.find(|ch| !word_char(ch) && ch != '$')
                 .unwrap_or(rest.len())
+        } else if let Some(name) = temp_table_suffix(rest) {
+            rest.len() - name.len() + name.find(|ch| !word_char(ch)).unwrap_or(name.len())
         } else if let Some(tag) = dollar_quote_tag(rest) {
             dollar_quote_end(rest, tag).unwrap_or(rest.len())
         } else if rest.starts_with("--") {
@@ -615,6 +617,12 @@ pub(crate) fn raw_completion_edits(
     let start = before.rfind(|ch| !word_char(ch)).map_or(0, |start| {
         start + before[start..].chars().next().unwrap().len_utf8()
     });
+    let start = if dialect == Dialect::SqlServer {
+        let hashes = before[..start].bytes().rev().take_while(|&byte| byte == b'#').count();
+        if (1..=2).contains(&hashes) { start - hashes } else { start }
+    } else {
+        start
+    };
     let prefix = &before[start..];
     let range = editable.start + start
         ..caret + suffix.find(|ch| !word_char(ch)).unwrap_or(suffix.len());
@@ -915,6 +923,20 @@ fn batch_table_schema<'a>(
         let Some((&verb, mut rest)) = statement.split_first() else {
             continue;
         };
+        if matches_any(verb, &["SELECT", "WITH"])
+            && let Some(name) = select_into_table(statement, dialect)
+        {
+            let key = name.to_lowercase();
+            if !tables.contains_key(&key) {
+                let mut ctes = TableSchema::new();
+                cte_schema(statement, &tables, &mut ctes);
+                let columns = projection_names(statement, &tables, &ctes, 0);
+                if !columns.is_empty() {
+                    tables.to_mut().insert(key, (name, columns));
+                }
+            }
+            continue;
+        }
         let create = verb.eq_ignore_ascii_case("CREATE");
         let alter = verb.eq_ignore_ascii_case("ALTER");
         if !create && !alter && !verb.eq_ignore_ascii_case("DROP") {
@@ -1104,6 +1126,40 @@ fn batch_table_schema<'a>(
         }
     }
     tables
+}
+
+fn select_into_table(statement: &[&str], dialect: Dialect) -> Option<String> {
+    if !matches!(dialect, Dialect::Generic | Dialect::SqlServer | Dialect::PostgreSql | Dialect::Access) {
+        return None;
+    }
+    let outer: Vec<_> = top_level_tokens(statement.iter().copied()).collect();
+    if !main_statement(outer.iter().copied())?.eq_ignore_ascii_case("SELECT") {
+        return None;
+    }
+    let select = outer.iter().position(|word| word.eq_ignore_ascii_case("SELECT"))?;
+    let into = outer[select + 1..].iter().position(|word| {
+        matches_any(word, &["INTO", "FROM", "UNION", "EXCEPT", "INTERSECT"])
+    })? + select + 1;
+    if !outer[into].eq_ignore_ascii_case("INTO") {
+        return None;
+    }
+    let mut tail = &outer[into + 1..];
+    if matches!(dialect, Dialect::Generic | Dialect::PostgreSql) {
+        if tail.first().is_some_and(|word| matches_any(word, &["TEMP", "TEMPORARY", "UNLOGGED"])) {
+            tail = &tail[1..];
+        }
+        if tail.first().is_some_and(|word| word.eq_ignore_ascii_case("TABLE")) {
+            tail = &tail[1..];
+        }
+    }
+    let (name, rest) = schema_relation_name(tail)?;
+    if rest.first().is_some_and(|word| {
+        !matches_any(word, &["FROM", "ON", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "EXCEPT",
+            "INTERSECT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"])
+    }) {
+        return None;
+    }
+    Some(name)
 }
 
 fn schema_relation_name<'a, 'sql>(tokens: &'a [&'sql str]) -> Option<(String, &'a [&'sql str])> {
@@ -1964,7 +2020,7 @@ fn is_source_name(token: &str) -> bool {
     if name != token {
         !name.is_empty()
     } else {
-        is_identifier(&name)
+        is_identifier(&name) || is_temp_table(&name)
     }
 }
 
@@ -1987,13 +2043,35 @@ fn projection_names(
         return Vec::new();
     }
     let mut columns = Vec::new();
-    let projection: Vec<_> = outer
-        .skip_while(|token| matches_any(token, &["DISTINCT", "ALL"]))
+    let mut projection_tokens = outer.peekable();
+    let distinct = projection_tokens.next_if(|token| matches_any(token, &["DISTINCT", "ALL"]));
+    if distinct.is_some_and(|word| word.eq_ignore_ascii_case("DISTINCT"))
+        && projection_tokens.next_if(|word| word.eq_ignore_ascii_case("ON")).is_some()
+    {
+        if projection_tokens.next() != Some("(") || projection_tokens.next() != Some(")") {
+            return Vec::new();
+        }
+    }
+    if projection_tokens.next_if(|word| word.eq_ignore_ascii_case("TOP")).is_some() {
+        match projection_tokens.next() {
+            Some("(") if projection_tokens.next() == Some(")") => {}
+            Some(count) if count.bytes().all(|byte| byte.is_ascii_digit()) => {}
+            _ => return Vec::new(),
+        }
+        projection_tokens.next_if(|word| word.eq_ignore_ascii_case("PERCENT"));
+        if projection_tokens.next_if(|word| word.eq_ignore_ascii_case("WITH")).is_some()
+            && projection_tokens.next_if(|word| word.eq_ignore_ascii_case("TIES")).is_none()
+        {
+            return Vec::new();
+        }
+    }
+    let projection: Vec<_> = projection_tokens
         .take_while(|token| {
             !matches_any(
                 token,
                 &[
                     "FROM",
+                    "INTO",
                     "WHERE",
                     "GROUP",
                     "HAVING",
@@ -2249,8 +2327,18 @@ fn is_identifier(name: &str) -> bool {
         && !keyword(name)
 }
 
+fn temp_table_suffix(name: &str) -> Option<&str> {
+    let name = name.strip_prefix('#')?;
+    let name = name.strip_prefix('#').unwrap_or(name);
+    name.starts_with(|ch: char| ch.is_alphabetic() || ch == '_').then_some(name)
+}
+
+fn is_temp_table(name: &str) -> bool {
+    temp_table_suffix(name).is_some_and(|name| name.chars().all(word_char))
+}
+
 fn identifier(name: &str, dialect: Dialect) -> String {
-    if is_identifier(name) {
+    if is_identifier(name) || dialect == Dialect::SqlServer && is_temp_table(name) {
         name.into()
     } else {
         match dialect {
@@ -3195,6 +3283,39 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             ),
             [("a".into(), SuggestionKind::Column)],
         );
+    }
+
+    #[test]
+    fn embedded_sql_tracks_select_into_results_and_sql_server_temporary_names() {
+        let candidates = |sql: &str, dialect: super::Dialect| {
+            let caret = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            let (range, choices) = super::raw_completion_edits(
+                &sql, caret, 0..sql.len(), true, dialect, &super::TableSchema::new(),
+            ).unwrap();
+            (sql[range].to_owned(), choices)
+        };
+        let prefix = "CREATE TABLE origin (sku INT, cost INT); ";
+        let server = format!("{prefix}WITH inputs AS (SELECT sku, cost FROM origin) SELECT TOP (10) i.sku, i.cost AS amount INTO #stage FROM inputs i; SELECT x.| FROM #stage x");
+        let choices = [("amount".into(), SuggestionKind::Column), ("sku".into(), SuggestionKind::Column)];
+        assert_eq!(candidates(&server, super::Dialect::SqlServer).1, choices);
+        assert!(candidates(&server, super::Dialect::MySql).1.is_empty());
+        let table = "SELECT 1 AS x INTO ##stage; SELECT * FROM ##st|a";
+        assert_eq!(candidates(table, super::Dialect::SqlServer),
+            ("##sta".into(), vec![("##stage".into(), SuggestionKind::Query)]));
+        let postgres = format!("{prefix}SELECT DISTINCT ON (sku) sku, cost AS amount INTO TEMP TABLE stage FROM origin; SELECT x.| FROM stage x");
+        assert_eq!(candidates(&postgres, super::Dialect::PostgreSql).1, choices);
+        for query in [
+            "SELECT x.| FROM #stage x; SELECT 1 AS missing INTO #stage",
+            "SELECT 1 AS x INTO #stage; DROP TABLE #stage; SELECT x.| FROM #stage x",
+            "SELECT 1 AS x INTO @stage; SELECT x.| FROM stage x",
+            "SELECT 1 AS x UNION SELECT 2 AS y INTO stage; SELECT x.| FROM stage x",
+        ] {
+            assert!(candidates(query, super::Dialect::SqlServer).1.is_empty(), "{query}");
+        }
+        let collision = "CREATE TABLE stage (existing INT); SELECT 1 AS x INTO stage; SELECT x.| FROM stage x";
+        assert_eq!(candidates(collision, super::Dialect::SqlServer).1,
+            [("existing".into(), SuggestionKind::Column)]);
     }
 
     #[test]
