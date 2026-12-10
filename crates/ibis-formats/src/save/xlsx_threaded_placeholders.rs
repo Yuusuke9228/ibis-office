@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::{Sheet, SheetComment, ThreadedComment, cell_name};
-use ibis_ooxml::{Package, XmlDocument};
+use ibis_doc_model::{Sheet, SheetComment, cell_name};
+use ibis_ooxml::{NodeId, Package, XmlDocument};
 
-use super::{MAIN_NS, REL_COMMENTS, REL_NS, REL_VML, ThreadDocumentUpdate, unsupported};
+use super::{
+    MAIN_NS, REL_COMMENTS, REL_NS, REL_VML, ThreadDocumentUpdate, note_shape, unsupported,
+};
 use crate::Error;
 
 const VML_NS: &str = "urn:schemas-microsoft-com:vml";
@@ -33,33 +35,69 @@ impl PlaceholderPatch {
 }
 
 fn unavailable() -> Error {
-    unsupported("スレッドコメントの互換性コメントの削除")
+    unsupported("スレッドコメントの互換性コメントの更新")
+}
+
+struct AnchorChange<'a> {
+    note: &'a SheetComment,
+    thread_id: &'a str,
+    destination: Option<(u32, u32)>,
 }
 
 pub(in crate::save) fn patch(
     package: &Package,
     part: &str,
     baseline: &Sheet,
+    updated: &Sheet,
     notes: &[SheetComment],
     updates: &[ThreadDocumentUpdate<'_>],
 ) -> Result<Option<PlaceholderPatch>, Error> {
-    let removed: Vec<_> = updates
+    let changes: Vec<_> = updates
         .iter()
-        .filter_map(|update| match update {
-            ThreadDocumentUpdate::Remove(thread) => baseline
-                .comment_at(thread.row, thread.column)
-                .map(|note| (*thread, note)),
-            _ => None,
+        .filter_map(|update| {
+            let (thread, destination) = match update {
+                ThreadDocumentUpdate::Remove(thread) => (*thread, None),
+                ThreadDocumentUpdate::Move {
+                    thread,
+                    row,
+                    column,
+                } => (*thread, Some((*row, *column))),
+                _ => return None,
+            };
+            let note = baseline.comment_at(thread.row, thread.column)?;
+            Some((
+                thread,
+                AnchorChange {
+                    note,
+                    thread_id: &thread.id,
+                    destination,
+                },
+            ))
         })
         .collect();
-    if removed.is_empty() {
+    if changes.is_empty() {
         return Ok(None);
+    }
+    if changes
+        .iter()
+        .any(|(thread, change)| !thread.matches_legacy_placeholder(change.note))
+    {
+        return Err(unavailable());
     }
     if !baseline
         .comments
         .iter()
-        .filter(|&note| !removed.iter().any(|(_, deleted)| note == *deleted))
-        .eq(notes)
+        .filter_map(|note| {
+            if let Some((_, change)) = changes.iter().find(|(_, change)| change.note == note) {
+                return change.destination.map(|(row, column)| SheetComment {
+                    row,
+                    column,
+                    ..note.clone()
+                });
+            }
+            Some(note.clone())
+        })
+        .eq(notes.iter().cloned())
     {
         return Err(unavailable());
     }
@@ -82,8 +120,10 @@ pub(in crate::save) fn patch(
     let list = comments
         .child(root, "commentList")
         .ok_or_else(unavailable)?;
-    for (thread, expected) in &removed {
-        let address = cell_name(thread.column, thread.row);
+    let mut comment_updates = Vec::new();
+    for (_, change) in &changes {
+        let expected = change.note;
+        let address = cell_name(expected.column, expected.row);
         let mut matching = comments
             .children_named(list, "comment")
             .filter(|&item| comments.attr(item, "ref") == Some(address.as_str()));
@@ -93,7 +133,6 @@ pub(in crate::save) fn patch(
             .and_then(|id| id.parse::<usize>().ok())
             .and_then(|id| authors.get(id));
         if matching.next().is_some()
-            || !thread.matches_legacy_placeholder(expected)
             || author
                 .is_none_or(|&author| !comments.text(author).eq_ignore_ascii_case(&expected.author))
             || [
@@ -102,12 +141,18 @@ pub(in crate::save) fn patch(
             ]
             .into_iter()
             .flatten()
-            .any(|uid| !uid.eq_ignore_ascii_case(&thread.id))
+            .any(|uid| !uid.eq_ignore_ascii_case(change.thread_id))
         {
             return Err(unavailable());
         }
-        drop(matching);
-        comments.detach(item);
+        comment_updates.push((item, change.destination));
+    }
+    for (item, destination) in comment_updates {
+        if let Some((row, column)) = destination {
+            comments.set_attr(item, "ref", &cell_name(column, row));
+        } else {
+            comments.detach(item);
+        }
     }
     let comments = if comments.children_named(list, "comment").next().is_some() {
         Some(comments)
@@ -142,12 +187,22 @@ pub(in crate::save) fn patch(
             .ok_or_else(unavailable)?;
         let mut vml = package.xml(&target)?;
         let root = vml.root_element().ok_or_else(unavailable)?;
-        for (thread, note) in &removed {
-            detach_shape(&mut vml, root, thread, note.rect.is_some())?;
+        let mut shape_updates = Vec::new();
+        for (_, change) in &changes {
+            if let Some((shape, client)) = find_shape(&vml, root, change.note)? {
+                shape_updates.push((shape, client, change));
+            }
+        }
+        for (shape, client, change) in shape_updates {
+            if let Some((row, column)) = change.destination {
+                move_shape(&mut vml, shape, client, updated, change.note, row, column)?;
+            } else {
+                vml.detach(shape);
+            }
         }
         Some((target, vml))
     } else {
-        if removed.iter().any(|(_, note)| note.rect.is_some()) {
+        if changes.iter().any(|(_, change)| change.note.rect.is_some()) {
             return Err(unavailable());
         }
         None
@@ -160,12 +215,11 @@ pub(in crate::save) fn patch(
     }))
 }
 
-fn detach_shape(
-    doc: &mut XmlDocument,
-    root: ibis_ooxml::NodeId,
-    thread: &ThreadedComment,
-    expected_shape: bool,
-) -> Result<(), Error> {
+fn find_shape(
+    doc: &XmlDocument,
+    root: NodeId,
+    note: &SheetComment,
+) -> Result<Option<(NodeId, NodeId)>, Error> {
     let coordinate = |client, name| {
         let node = doc.child(client, name)?;
         (doc.namespace(node) == Some(EXCEL_VML_NS))
@@ -182,19 +236,67 @@ fn detach_shape(
         };
         if doc.namespace(client) == Some(EXCEL_VML_NS)
             && doc.attr(client, "ObjectType") == Some("Note")
-            && coordinate(client, "Row") == Some(thread.row)
-            && coordinate(client, "Column") == Some(thread.column)
+            && coordinate(client, "Row") == Some(note.row)
+            && coordinate(client, "Column") == Some(note.column)
         {
             if shape.is_some() {
                 return Err(unavailable());
             }
-            shape = Some(candidate);
+            shape = Some((candidate, client));
         }
     }
-    if let Some(shape) = shape {
-        doc.detach(shape);
-    } else if expected_shape {
+    if shape.is_none() && note.rect.is_some() {
         return Err(unavailable());
+    }
+    Ok(shape)
+}
+
+fn move_shape(
+    doc: &mut XmlDocument,
+    shape: NodeId,
+    client: NodeId,
+    sheet: &Sheet,
+    note: &SheetComment,
+    row: u32,
+    column: u32,
+) -> Result<(), Error> {
+    for (tag, value) in [("Row", row), ("Column", column)] {
+        let node = doc.child(client, tag).ok_or_else(unavailable)?;
+        doc.set_text(node, &value.to_string());
+    }
+    if let Some(rect) = note.rect {
+        let geometry = note_shape(0, row, column, rect, sheet);
+        if let Some(anchor) = doc.child(client, "Anchor") {
+            let coordinates = geometry
+                .split_once("<x:Anchor>")
+                .and_then(|(_, tail)| tail.split_once("</x:Anchor>"))
+                .ok_or_else(unavailable)?
+                .0;
+            doc.set_text(anchor, coordinates);
+        }
+        if let Some(style) = doc.attr(shape, "style") {
+            let parts = style
+                .split(';')
+                .map(|part| {
+                    let Some((key, _)) = part.split_once(':') else {
+                        return part;
+                    };
+                    if !matches!(key.trim(), "margin-left" | "margin-top") {
+                        return part;
+                    }
+                    geometry
+                        .split(';')
+                        .find(|replacement| {
+                            replacement
+                                .split_once(':')
+                                .is_some_and(|(candidate, _)| candidate == key.trim())
+                        })
+                        .unwrap_or(part)
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            doc.set_attr(shape, "style", &parts);
+        }
     }
     Ok(())
 }

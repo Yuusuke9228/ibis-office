@@ -1317,7 +1317,7 @@ impl Writer<'_> {
             None
         };
         let placeholder_patch = if let Some(updates) = &thread_updates {
-            threaded_placeholders::patch(self.package, part, old, &new.comments, updates)?
+            threaded_placeholders::patch(self.package, part, old, new, &new.comments, updates)?
         } else {
             None
         };
@@ -5976,10 +5976,15 @@ pub(super) enum ThreadDocumentUpdate<'a> {
         post: usize,
         text: &'a str,
     },
+    Move {
+        thread: &'a ibis_doc_model::ThreadedComment,
+        row: u32,
+        column: u32,
+    },
     Remove(&'a ibis_doc_model::ThreadedComment),
 }
 
-/// Isolate text edits and whole-thread removals from structural replacements.
+/// Isolate changes that can preserve the original threaded comment nodes.
 pub(super) fn threaded_document_updates<'a>(
     old: &'a Sheet,
     new: &'a [ibis_doc_model::ThreadedComment],
@@ -5998,12 +6003,13 @@ pub(super) fn threaded_document_updates<'a>(
             updates.push(ThreadDocumentUpdate::Remove(before));
             continue;
         };
-        if before.row != after.row
-            || before.column != after.column
-            || before.done != after.done
-            || before.posts.len() != after.posts.len()
-        {
+        if before.done != after.done || before.posts.len() != after.posts.len() {
             return None;
+        }
+        if before.row != after.row || before.column != after.column {
+            updates.push(ThreadDocumentUpdate::Move {
+                thread: before, row: after.row, column: after.column,
+            });
         }
         for (index, (prior, next)) in before.posts.iter().zip(&after.posts).enumerate() {
             if prior.author != next.author || prior.date != next.date {
@@ -6046,10 +6052,12 @@ pub(super) fn patch_threaded_comments(
     let mut doc = package.xml(&target)?;
     let root = doc.root_element().ok_or_else(unavailable)?;
     let mut changes = Vec::with_capacity(updates.len());
+    let mut anchors = Vec::new();
     let mut removed = Vec::new();
     for update in updates {
         let thread = match &update {
-            ThreadDocumentUpdate::Text { thread, .. } | ThreadDocumentUpdate::Remove(thread) => {
+            ThreadDocumentUpdate::Text { thread, .. } | ThreadDocumentUpdate::Move { thread, .. }
+            | ThreadDocumentUpdate::Remove(thread) => {
                 *thread
             }
         };
@@ -6067,7 +6075,7 @@ pub(super) fn patch_threaded_comments(
             let replacement = match &update {
                 ThreadDocumentUpdate::Text { post, text, .. } if *post == index => Some(*text),
                 ThreadDocumentUpdate::Text { .. } => continue,
-                ThreadDocumentUpdate::Remove(_) => None,
+                ThreadDocumentUpdate::Remove(_) | ThreadDocumentUpdate::Move { .. } => None,
             };
             let text = doc.child(comment, "text");
             if doc.attr(comment, "id").is_none_or(str::is_empty)
@@ -6087,6 +6095,8 @@ pub(super) fn patch_threaded_comments(
                     return Err(unavailable());
                 }
                 changes.push((text, replacement));
+            } else if let ThreadDocumentUpdate::Move { row, column, .. } = &update {
+                anchors.push((comment, cell_name(*column, *row)));
             } else {
                 removed.push(comment);
             }
@@ -6094,6 +6104,9 @@ pub(super) fn patch_threaded_comments(
     }
     for (text, replacement) in changes {
         doc.set_text(text, replacement);
+    }
+    for (comment, destination) in anchors {
+        doc.set_attr(comment, "ref", &destination);
     }
     if !removed.is_empty() {
         let removed_ids = removed.iter().filter_map(|&post| doc.attr(post, "id")).collect::<HashSet<_>>();

@@ -235,6 +235,7 @@ pub enum EditError {
     /// A cell of a data table, which is changed as a whole.
     DataTablePart,
     LegacyArrayPart,
+    IncompatibleCommentMove,
     /// The workbook structure is protected.
     WorkbookProtected,
     /// The worksheet is protected.
@@ -269,6 +270,7 @@ impl std::fmt::Display for EditError {
             Self::Attached(id) => write!(f, "shape {} is part of another shape", id.0),
             Self::DataTablePart => write!(f, "a cell of a data table cannot be changed on its own"),
             Self::LegacyArrayPart => write!(f, "part of an array formula cannot be changed"),
+            Self::IncompatibleCommentMove => write!(f, "cannot move the threaded comment and legacy notes together safely"),
             Self::WorkbookProtected => write!(f, "workbook structure is protected"),
             Self::WorksheetProtected => write!(f, "worksheet is protected"),
             Self::CustomViewsDisabledByTable => write!(f, "custom views cannot be used in workbooks that contain tables"),

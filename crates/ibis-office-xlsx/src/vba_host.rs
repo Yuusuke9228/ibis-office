@@ -6076,6 +6076,18 @@ impl WorksheetHost<'_> {
             ));
         }
         let writes = validate_cut_move(sheet, source, to, MAX_CELL_WRITES - self.writes)?;
+        if sheet.threads.iter().any(|thread| {
+            source.contains_cell(thread.row, thread.column) || to.contains_cell(thread.row, thread.column)
+        }) {
+            let package = self.ranges.workbook_source.as_ref().ok_or_else(|| {
+                HostError::new(1004, "Threaded comment moves require the original workbook package")
+            })?;
+            let mut updated = sheet.clone();
+            updated.move_cell_annotations(source, to)
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            package.verify_threaded_comment_update(worksheet, &updated.threads, &updated.comments, &updated)
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+        }
         let command = Command::Sheet(SheetCommand::MoveCells {
             sheet: worksheet,
             from: source,
@@ -7198,16 +7210,6 @@ pub(crate) fn validate_cut_move(
             || crate::pivot_protect::page_block(pivot).is_some_and(affected)
     }) {
         return Err(HostError::new(1004, "Range.Cut would change a PivotTable"));
-    }
-    if sheet.threads.iter().any(|thread| {
-            source.contains_cell(thread.row, thread.column)
-                || to.contains_cell(thread.row, thread.column)
-        })
-    {
-        return Err(HostError::new(
-            1004,
-            "Range.Cut cannot move threaded comments",
-        ));
     }
     for (row, column) in range_cells(&[source, to]) {
         ensure_writable(sheet, row, column)?;

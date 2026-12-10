@@ -325,7 +325,7 @@ impl WorksheetHost<'_> {
             .ok_or_else(missing_thread)?;
         target.text.clone_from(&result);
         source
-            .verify_threaded_comment_update(worksheet, &updated, &sheet.comments)
+            .verify_threaded_comment_update(worksheet, &updated, &sheet.comments, sheet)
             .map_err(|error| HostError::new(1004, error.to_string()))?;
         let command = Command::Sheet(SheetCommand::SetThreadedCommentText {
             sheet: worksheet,
@@ -395,7 +395,7 @@ impl WorksheetHost<'_> {
             .cloned()
             .collect::<Vec<_>>();
         source
-            .verify_threaded_comment_update(worksheet, &updated, &notes)
+            .verify_threaded_comment_update(worksheet, &updated, &notes, sheet)
             .map_err(|error| HostError::new(1004, error.to_string()))?;
         let command = Command::Sheet(SheetCommand::RemoveThreadedComment {
             sheet: worksheet,
@@ -761,6 +761,122 @@ Sub Abort()
     Err.Raise 5
 End Sub
 "#;
+        let cut_code = r#"
+Sub AbortCut()
+    Range("C3").Cut Destination:=Range("E5")
+    Err.Raise 5
+End Sub
+Sub CutThreads()
+    Range("C3").Cut Destination:=Range("E5")
+    Range("B2").Cut Destination:=Range("C3")
+End Sub
+Sub CutIntoExistingThread()
+    Range("B2").Cut Destination:=Range("C3")
+End Sub
+Sub ReadMoved()
+    Debug.Print Range("B2").CommentThreaded Is Nothing
+    Debug.Print Range("C3").CommentThreaded.Text, Range("C3").CommentThreaded.Replies(1).Text
+    Debug.Print Range("E5").CommentThreaded.Text, Range("A1").Comment.Text
+End Sub
+"#;
+        let mut cut_project = WorkbookMacro::load(cut_code).unwrap();
+        cut_project.set_workbook_source(Some(source.clone()));
+        let mut moved = Document::new(document.presentation().clone());
+        assert!(
+            cut_project
+                .invoke(&mut moved, sheet, "AbortCut", &[])
+                .is_err()
+        );
+        assert_eq!(moved.undo_len(), 0);
+        assert_eq!(
+            moved.presentation().workbook,
+            document.presentation().workbook
+        );
+        cut_project
+            .invoke(&mut moved, sheet, "CutThreads", &[])
+            .unwrap();
+        let cut_saved = source
+            .save(moved.presentation(), Default::default())
+            .unwrap();
+        let cut_package = ibis_ooxml::Package::open(cut_saved.clone()).unwrap();
+        assert_eq!(cut_package.read(&people).unwrap(), original_people);
+        let posts = cut_package.xml(&part).unwrap();
+        let root = posts.root_element().unwrap();
+        let cut_nodes = posts
+            .children_named(root, "threadedComment")
+            .collect::<Vec<_>>();
+        assert_eq!(cut_nodes.len(), 4);
+        assert_eq!(posts.attr(cut_nodes[0], "ref"), Some("C3"));
+        assert_eq!(posts.attr(cut_nodes[1], "ref"), Some("C3"));
+        assert_eq!(posts.attr(cut_nodes[1], "id"), Some(native_reply));
+        assert!(
+            posts
+                .path(cut_nodes[1], &["extLst", "ext", "retained"])
+                .is_some()
+        );
+        assert_eq!(posts.attr(cut_nodes[2], "ref"), Some("E5"));
+        assert_eq!(posts.attr(cut_nodes[3], "ref"), Some("E5"));
+        assert!(posts.path(cut_nodes[2], &["mentions", "mention"]).is_some());
+        let cut_notes = cut_package.xml(&notes_part).unwrap();
+        let list = cut_notes
+            .child(cut_notes.root_element().unwrap(), "commentList")
+            .unwrap();
+        let cut_notes_items = cut_notes
+            .children_named(list, "comment")
+            .collect::<Vec<_>>();
+        assert_eq!(cut_notes.attr(cut_notes_items[0], "ref"), Some("A1"));
+        assert_eq!(cut_notes.attr(cut_notes_items[1], "ref"), Some("E5"));
+        assert_eq!(cut_notes.attr(cut_notes_items[1], "guid"), Some(second));
+        assert_eq!(
+            cut_notes.attr_local(cut_notes_items[1], "uid"),
+            Some(second)
+        );
+        let cut_vml = cut_package.xml(&vml_part).unwrap();
+        let root = cut_vml.root_element().unwrap();
+        let cut_shapes = cut_vml.children_named(root, "shape").collect::<Vec<_>>();
+        assert_eq!(
+            cut_vml.attr(cut_shapes[0], "title"),
+            Some("Keep this VML data")
+        );
+        for coordinate in ["Row", "Column"] {
+            assert_eq!(
+                cut_vml.text(
+                    cut_vml
+                        .path(cut_shapes[1], &["ClientData", coordinate])
+                        .unwrap()
+                ),
+                "4"
+            );
+        }
+        let mut reopened_cut = Document::new(open(cut_saved).unwrap().presentation);
+        let reopened_cut_sheet = reopened_cut.presentation().slides[0].id;
+        assert_eq!(
+            cut_project
+                .invoke(&mut reopened_cut, reopened_cut_sheet, "ReadMoved", &[])
+                .unwrap()
+                .immediate_output,
+            [
+                "True",
+                "Audit\tReply",
+                "Mentioned person\tKeep the regular note"
+            ]
+        );
+        assert!(moved.undo());
+        let mut overwritten = Document::new(document.presentation().clone());
+        cut_project
+            .invoke(&mut overwritten, sheet, "CutIntoExistingThread", &[])
+            .unwrap();
+        let replaced = open(
+            source
+                .save(overwritten.presentation(), Default::default())
+                .unwrap(),
+        )
+        .unwrap();
+        let replaced_sheet =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&replaced.presentation.slides[0]).unwrap();
+        assert_eq!(replaced_sheet.threads.len(), 1);
+        assert_eq!(replaced_sheet.thread_at(2, 2).unwrap().id, first);
+        assert!(replaced_sheet.comment_at(2, 2).is_none());
         let mut project = WorkbookMacro::load(code).unwrap();
         let mut rejected = Document::new(invalid.presentation);
         let rejected_sheet = rejected.presentation().slides[0].id;

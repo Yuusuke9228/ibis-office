@@ -6793,6 +6793,7 @@ fn move_cells(presentation: &mut Presentation, slide: SlideId, from: CellRange, 
     {
         let sheet = sheet_mut(presentation, slide)?;
         check_bounds(sheet, to.last_row, to.last_column)?;
+        sheet.move_cell_annotations(from, to)?;
         let moved: Vec<SheetCell> = sheet.cells.iter().filter(|c| inside(&from, c)).cloned().collect();
         let covered: Vec<(u32, u32)> = sheet.cells.iter().filter(|c| inside(&from, c) || inside(&to, c)).map(|c| (c.row, c.column)).collect();
         for (r, c) in covered {
@@ -6832,15 +6833,6 @@ fn move_cells(presentation: &mut Presentation, slide: SlideId, from: CellRange, 
         // Merged ranges the cells land on are dissolved (those inside the moved range go with it, below).
         let within_from = |m: &CellRange| m.first_row >= from.first_row && m.last_row <= from.last_row && m.first_column >= from.first_column && m.last_column <= from.last_column;
         sheet.merges.retain(|m| within_from(m) || m.last_row < to.first_row || m.first_row > to.last_row || m.last_column < to.first_column || m.first_column > to.last_column);
-        // Comments go with their cells; those of the cells that are landed on go (Excel: the moved cells replace them whole).
-        let in_range = |r: &CellRange, c: &crate::sheet::SheetComment| (r.first_row..=r.last_row).contains(&c.row) && (r.first_column..=r.last_column).contains(&c.column);
-        let moved_comments: Vec<crate::sheet::SheetComment> = sheet.comments.iter().filter(|c| in_range(&from, c)).cloned().collect();
-        sheet.comments.retain(|c| !in_range(&from, c) && !in_range(&to, c));
-        for mut c in moved_comments {
-            c.row = (c.row as i64 + dr) as u32;
-            c.column = (c.column as i64 + dc) as u32;
-            sheet.comments.push(c);
-        }
         // Merged ranges inside go with the cells.
         for m in sheet.merges.iter_mut() {
             if m.first_row >= from.first_row && m.last_row <= from.last_row && m.first_column >= from.first_column && m.last_column <= from.last_column {

@@ -370,6 +370,7 @@ impl Source {
         sheet: ibis_doc_model::SlideId,
         updated: &[ibis_doc_model::ThreadedComment],
         notes: &[ibis_doc_model::SheetComment],
+        geometry: &ibis_doc_model::Sheet,
     ) -> Result<(), Error> {
         let unavailable = || unsupported("元のスレッドコメントの更新");
         let (SourceMap::Workbook(map), Some(book)) = (&self.map, &self.baseline.workbook) else {
@@ -381,7 +382,7 @@ impl Source {
         let baseline = self.baseline.slide(sheet)
             .and_then(ibis_doc_model::sheet_calc::sheet_of_slide).ok_or_else(unavailable)?;
         let updates = xlsx::threaded_document_updates(baseline, updated).ok_or_else(unavailable)?;
-        xlsx::threaded_placeholders::patch(&self.package, part, baseline, notes, &updates)?;
+        xlsx::threaded_placeholders::patch(&self.package, part, baseline, geometry, notes, &updates)?;
         xlsx::patch_threaded_comments(&self.package, part, updates)?;
         Ok(())
     }

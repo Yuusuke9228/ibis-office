@@ -2619,6 +2619,40 @@ impl Sheet {
         &self.cells[start..end.max(start)]
     }
 
+    /// Move cell annotations using the same replacement rules as the cells.
+    pub fn move_cell_annotations(&mut self, source: CellRange, target: CellRange) -> Result<(), crate::EditError> {
+        if source == target {
+            return Ok(());
+        }
+        let affected = |row, column| source.contains_cell(row, column) || target.contains_cell(row, column);
+        let mut has_placeholder = false;
+        for thread in self.threads.iter().filter(|thread| affected(thread.row, thread.column)) {
+            if let Some(note) = self.comment_at(thread.row, thread.column) {
+                if !thread.matches_legacy_placeholder(note) {
+                    return Err(crate::EditError::IncompatibleCommentMove);
+                }
+                has_placeholder = true;
+            }
+        }
+        if has_placeholder && self.comments.iter().any(|note| {
+            affected(note.row, note.column) && self.thread_at(note.row, note.column).is_none()
+        }) {
+            return Err(crate::EditError::IncompatibleCommentMove);
+        }
+        let move_anchor = |row: &mut u32, column: &mut u32| {
+            if source.contains_cell(*row, *column) {
+                *row = target.first_row + (*row - source.first_row);
+                *column = target.first_column + (*column - source.first_column);
+                true
+            } else {
+                !target.contains_cell(*row, *column)
+            }
+        };
+        self.comments.retain_mut(|note| move_anchor(&mut note.row, &mut note.column));
+        self.threads.retain_mut(|thread| move_anchor(&mut thread.row, &mut thread.column));
+        Ok(())
+    }
+
     /// The comment at a row and column, if one exists.
     pub fn comment_at(&self, row: u32, column: u32) -> Option<&SheetComment> {
         self.comments.iter().find(|c| c.row == row && c.column == column)
