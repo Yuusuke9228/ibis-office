@@ -6,6 +6,9 @@ use std::sync::Arc;
 use ibis_doc_model::{CellRange, Presentation};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
+use super::defined_names::{
+    name_formula, name_item, names_indices, qualified_name, resolve_name_range, unknown_name,
+};
 use super::{
     APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeView, XL_CREATOR_CODE, address_flag,
     adjusted_range, cell_range_item, corners, excel_index, format_range_address, formula_local,
@@ -55,6 +58,8 @@ enum ObjectKind {
     Sheets,
     Worksheets,
     Worksheet(usize),
+    Names(Option<usize>),
+    Name(usize),
     Range(usize, Arc<[CellRange]>, RangeView),
 }
 
@@ -65,6 +70,8 @@ impl ObjectKind {
             Self::Sheets => "Sheets",
             Self::Worksheets => "Worksheets",
             Self::Worksheet(_) => "Worksheet",
+            Self::Names(_) => "Names",
+            Self::Name(_) => "Name",
             Self::Range(..) => "Range",
         }
     }
@@ -265,6 +272,7 @@ impl OpenWorkbooks {
                 ("parent", []) => Value::Object(APPLICATION_OBJECT),
                 ("sheets", []) => self.register(book, ObjectKind::Sheets)?,
                 ("worksheets", []) => self.register(book, ObjectKind::Worksheets)?,
+                ("names", args) => return self.names(book, None, "names", args),
                 ("worksheets" | "sheets", _) => {
                     let index = worksheet_index(model, args, name == "sheets")?;
                     self.register(book, ObjectKind::Worksheet(index))?
@@ -297,6 +305,7 @@ impl OpenWorkbooks {
                 ("name", []) => Value::Text(model.sheets[index].name.clone()),
                 ("index", []) => Value::Long(index as i32 + 1),
                 ("parent", []) => Value::Object(book),
+                ("names", args) => return self.names(book, Some(index), "names", args),
                 ("cells", _) => self.cells(book, index, args)?,
                 ("rows" | "columns", _) => {
                     self.axis(book, index, corners(0, 0, MAX_ROW, MAX_COLUMN), name, args)?
@@ -311,6 +320,46 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
+            ObjectKind::Names(scope) => return self.names(book, scope, name, args),
+            ObjectKind::Name(index) => {
+                if name == "delete" && args.is_empty() {
+                    return Err(self.read_only(handle));
+                }
+                if !args.is_empty() {
+                    return Err(HostError::new(450, "Name properties take no arguments"));
+                }
+                let entry = model.names.get(index).ok_or_else(unknown_name)?;
+                match name {
+                    "name" | "namelocal" => Value::Text(qualified_name(model, entry)),
+                    "refersto" | "value" | "referstolocal" | "referstor1c1"
+                    | "referstor1c1local" => name_formula(entry, name, separators)?,
+                    "visible" => Value::Boolean(!entry.hidden),
+                    "parent" => match entry.sheet {
+                        Some(index)
+                            if model.sheets.get(index).is_some_and(|sheet| !sheet.other) =>
+                        {
+                            self.register(book, ObjectKind::Worksheet(index))?
+                        }
+                        _ => Value::Object(book),
+                    },
+                    "referstorange" => {
+                        let context = model
+                            .sheets
+                            .get(model.active_tab)
+                            .and_then(|sheet| sheet.worksheet_id())
+                            .or_else(|| model.sheets.iter().find_map(|sheet| sheet.worksheet_id()))
+                            .ok_or_else(unknown_name)?;
+                        let (worksheet, areas) = resolve_name_range(model, entry, context)?;
+                        let index = model
+                            .sheets
+                            .iter()
+                            .position(|tab| tab.worksheet_id() == Some(worksheet))
+                            .ok_or_else(unknown_name)?;
+                        self.register(book, cell_range(index, areas.into()))?
+                    }
+                    _ => return Ok(None),
+                }
+            }
             ObjectKind::Range(index, areas, view) => {
                 let sheet = sheet(state, index)?;
                 let area = areas[0];
@@ -400,6 +449,42 @@ impl OpenWorkbooks {
         Ok(Some(value))
     }
 
+    fn names(
+        &mut self,
+        book: ObjectHandle,
+        scope: Option<usize>,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let model = self
+            .book(book)?
+            .model
+            .workbook
+            .as_deref()
+            .expect("validated at open");
+        let value = match (name, args) {
+            ("names", [] | [Value::Missing]) => self.register(book, ObjectKind::Names(scope))?,
+            ("parent", []) => match scope {
+                Some(index) => self.register(book, ObjectKind::Worksheet(index))?,
+                None => Value::Object(book),
+            },
+            ("count", []) => Value::Long(names_indices(model, scope)?.len() as i32),
+            ("item", [] | [Value::Missing]) => {
+                return Err(HostError::new(449, "Names.Item requires Index"));
+            }
+            ("item" | "names", [index]) => {
+                let index = name_item(model, scope, index)?;
+                self.register(book, ObjectKind::Name(index))?
+            }
+            ("item" | "names" | "count", _) => {
+                return Err(HostError::new(450, "Invalid Names arguments"));
+            }
+            ("add", _) => return Err(self.read_only(book)),
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
     fn cells(
         &mut self,
         book: ObjectHandle,
@@ -439,7 +524,8 @@ impl OpenWorkbooks {
     ) -> Result<Option<Value>, HostError> {
         let member = match (self.class(handle), args) {
             (Some("Range"), []) => "value",
-            (Some("Worksheets" | "Sheets" | "Range"), _) => "item",
+            (Some("Name"), []) => "value",
+            (Some("Worksheets" | "Sheets" | "Range" | "Names"), _) => "item",
             _ => return Ok(None),
         };
         self.member(handle, member, args, None)
@@ -459,6 +545,10 @@ impl OpenWorkbooks {
             .as_deref()
             .expect("validated at open");
         let kinds: Vec<_> = match kind {
+            ObjectKind::Names(scope) => names_indices(model, scope)?
+                .into_iter()
+                .map(ObjectKind::Name)
+                .collect(),
             ObjectKind::Worksheets | ObjectKind::Sheets => {
                 if kind == ObjectKind::Sheets && model.sheets.iter().any(|sheet| sheet.other) {
                     return Err(chart_sheet_unavailable());
@@ -713,6 +803,94 @@ mod tests {
 
     use super::super::run_workbook_macro;
     use super::*;
+
+    #[test]
+    fn vba_open_workbooks_resolve_read_only_global_and_local_names() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut data = Document::new(source.presentation);
+        let sheet = data.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut data,
+            sheet,
+            r#"
+Sub Seed()
+    Worksheets(1).Name = "Input Data"
+    Range("A1:B1").Value2 = Array(10, 25)
+    ThisWorkbook.Names.Add Name:="Amount", RefersTo:="='Input Data'!$A$1"
+    Worksheets(1).Names.Add Name:="Amount", RefersTo:="='Input Data'!$B$1", Visible:=False
+    ThisWorkbook.Names.Add Name:="Scalar", RefersTo:="=42"
+End Sub
+"#,
+            "Seed",
+            &[],
+        )
+        .unwrap();
+        let data_path = folder.path().join("Data.xlsx");
+        let bytes = source
+            .source
+            .save(data.presentation(), Default::default())
+            .unwrap();
+        std::fs::write(&data_path, &bytes).unwrap();
+        let mut caller = Document::new(blank(Kind::Workbook));
+        caller.set_file(Some(
+            folder
+                .path()
+                .join("Caller.xlsm")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let sheet = caller.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut caller,
+            sheet,
+            r#"
+Sub ReadNames()
+    Dim book As Workbook, entries As Names, item As Name, scoped As Name, ref As Range
+    Set book = Workbooks.Open("Data.xlsx")
+    Set entries = book.Names
+    Set item = entries.Item(Index:="Amount")
+    Set scoped = book.Worksheets(1).Names("Amount")
+    Debug.Print entries.Count, book.Worksheets(1).Names.Count, item.Parent Is book, scoped.Visible
+    Debug.Print item.RefersTo, scoped.RefersToR1C1, scoped Is book.Names("'Input Data'!Amount")
+    Set ref = scoped.RefersToRange
+    Debug.Print item.RefersToRange.Value2, ref.Value2, ref.Parent.Name
+    For Each item In entries
+        Debug.Print item.Name
+    Next
+    On Error Resume Next
+    Set ref = book.Names("Scalar").RefersToRange
+    Debug.Print Err.Number
+    Err.Clear
+    scoped.Name = "Other"
+    Debug.Print Err.Number
+    Err.Clear
+    book.Close
+    Debug.Print scoped.Name
+    Debug.Print Err.Number
+End Sub
+"#,
+            "ReadNames",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "3\t1\tTrue\tFalse",
+                "='Input Data'!$A$1\t='Input Data'!R1C2\tTrue",
+                "10\t25\tInput Data",
+                "'Input Data'!Amount",
+                "Amount",
+                "Scalar",
+                "1004",
+                "1004",
+                "91",
+            ]
+        );
+        assert_eq!(std::fs::read(data_path).unwrap(), bytes);
+        assert_eq!(caller.undo_len(), 0);
+    }
 
     #[test]
     fn vba_open_workbooks_reads_macro_workbook_data_without_running_its_code() {

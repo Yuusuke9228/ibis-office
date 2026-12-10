@@ -66,7 +66,7 @@ impl NameKey {
     }
 }
 
-fn qualified_name(book: &Workbook, name: &DefinedName) -> String {
+pub(super) fn qualified_name(book: &Workbook, name: &DefinedName) -> String {
     match name.sheet.and_then(|index| book.sheets.get(index)) {
         Some(sheet) => format!(
             "{}{}",
@@ -82,7 +82,7 @@ fn qualified_name(book: &Workbook, name: &DefinedName) -> String {
     }
 }
 
-fn unknown_name() -> HostError {
+pub(super) fn unknown_name() -> HostError {
     HostError::new(1004, "The workbook name was not found")
 }
 
@@ -110,9 +110,56 @@ fn scoped_name<'a>(
     Some((Some(index), name))
 }
 
+pub(super) fn names_indices(book: &Workbook, scope: Option<usize>) -> Result<Vec<usize>, HostError> {
+    let mut indices = book.names.iter().enumerate()
+        .filter_map(|(index, entry)| (scope.is_none() || scope == entry.sheet).then_some(index))
+        .take(MAX_RANGE_OBJECTS + 1)
+        .collect::<Vec<_>>();
+    if indices.len() > MAX_RANGE_OBJECTS {
+        return Err(HostError::new(28, "Too many workbook names"));
+    }
+    indices.sort_by_cached_key(|&index| qualified_name(book, &book.names[index]).to_lowercase());
+    Ok(indices)
+}
+
+pub(super) fn name_item(book: &Workbook, scope: Option<usize>, selector: &Value) -> Result<usize, HostError> {
+    let indices = names_indices(book, scope)?;
+    let index = match selector {
+        Value::Text(text) => {
+            let (scope, name) = scoped_name(book, scope, text).ok_or_else(unknown_name)?;
+            let name = name.to_lowercase();
+            indices.into_iter().find(|&index| {
+                let entry = &book.names[index];
+                entry.sheet == scope && entry.name.to_lowercase() == name
+            })
+        }
+        value => indices
+            .get(excel_index(value, MAX_RANGE_OBJECTS as u32 - 1)? as usize)
+            .copied(),
+    };
+    index.ok_or_else(unknown_name)
+}
+
 fn parse_definition(formula: &str) -> Result<Expr, ibis_calc::formula::parser::ParseError> {
     let formula = formula.trim().trim_start_matches('=');
     parse(formula).or_else(|_| parse(&format!("({formula})")))
+}
+
+pub(super) fn name_formula(entry: &DefinedName, property: &str, separators: Option<Separators>) -> Result<Value, HostError> {
+    let formula = if matches!(property, "referstor1c1" | "referstor1c1local") {
+        parse_definition(&entry.formula)
+            .map_err(|_| HostError::new(1004, "Invalid defined name formula"))?;
+        let reference = formula_to_r1c1(&entry.formula, None).ok_or_else(|| {
+            HostError::new(1004, "Relative defined names require an active cell")
+        })?;
+        format!("={reference}")
+    } else {
+        format!("={}", entry.formula)
+    };
+    Ok(Value::Text(match separators {
+        Some(separators) => separators.localize(formula),
+        None => formula,
+    }))
 }
 
 fn absolute_r1c1_formula(formula: &str) -> Result<String, HostError> {
@@ -124,6 +171,66 @@ fn absolute_r1c1_formula(formula: &str) -> Result<String, HostError> {
         .filter(|converted| formula_to_r1c1(converted, None).is_some())
         .ok_or_else(|| HostError::new(1004, "Defined names require absolute R1C1 references"))?;
     Ok(converted)
+}
+
+pub(super) fn resolve_name_range(
+    book: &Workbook,
+    entry: &DefinedName,
+    worksheet: SlideId,
+) -> Result<(SlideId, Vec<ibis_doc_model::CellRange>), HostError> {
+    let invalid = || {
+        HostError::new(
+            1004,
+            "The name does not refer to an absolute range in this workbook",
+        )
+    };
+    let root = parse_definition(&entry.formula).map_err(|_| invalid())?;
+    let parts = match root {
+        Expr::Union(parts) => parts,
+        expr => vec![expr],
+    };
+    if parts.is_empty() || parts.len() > MAX_RANGE_AREAS {
+        return Err(invalid());
+    }
+    let context = entry
+        .sheet
+        .and_then(|index| book.sheets.get(index)?.worksheet_id())
+        .unwrap_or(worksheet);
+    let mut worksheet = None;
+    let mut areas = Vec::with_capacity(parts.len());
+    for part in parts {
+        let Expr::Ref(reference) = part else {
+            return Err(invalid());
+        };
+        let (start, end) = (reference.start, reference.end);
+        if !(reference.whole_columns || start.row_fixed && end.row_fixed)
+            || !(reference.whole_rows || start.column_fixed && end.column_fixed)
+        {
+            return Err(invalid());
+        }
+        let sheet = match reference.sheet {
+            None => context,
+            Some(sheet)
+                if sheet.last.is_none() && sheet.book.is_none() && sheet.path.is_none() =>
+            {
+                book.sheet_index(&sheet.first)
+                    .and_then(|index| book.sheets[index].worksheet_id())
+                    .ok_or_else(invalid)?
+            }
+            Some(_) => return Err(invalid()),
+        };
+        if worksheet.is_some_and(|previous| previous != sheet) {
+            return Err(invalid());
+        }
+        worksheet = Some(sheet);
+        areas.push(corners(
+            start.row.min(end.row),
+            start.column.min(end.column),
+            start.row.max(end.row),
+            start.column.max(end.column),
+        ));
+    }
+    Ok((worksheet.ok_or_else(invalid)?, areas))
 }
 
 impl WorksheetHost<'_> {
@@ -174,16 +281,7 @@ impl WorksheetHost<'_> {
     ) -> Result<(&Workbook, Vec<&DefinedName>), HostError> {
         let book = self.name_book()?;
         let scope = self.name_scope_index(sheet)?;
-        let mut entries = book
-            .names
-            .iter()
-            .filter(|entry| scope.is_none() || scope == entry.sheet)
-            .take(MAX_RANGE_OBJECTS + 1)
-            .collect::<Vec<_>>();
-        if entries.len() > MAX_RANGE_OBJECTS {
-            return Err(HostError::new(28, "Too many workbook names"));
-        }
-        entries.sort_by_cached_key(|entry| qualified_name(book, entry).to_lowercase());
+        let entries = names_indices(book, scope)?.into_iter().map(|index| &book.names[index]).collect();
         Ok((book, entries))
     }
 
@@ -226,22 +324,9 @@ impl WorksheetHost<'_> {
                 Err(HostError::new(449, "Names.Item requires Index"))
             }
             ("item", [index]) => {
-                let (book, entries) = self.names_entries(sheet)?;
-                let entry = match index {
-                    Value::Text(text) => {
-                        let scope = self.name_scope_index(sheet)?;
-                        let (scope, name) =
-                            scoped_name(book, scope, text).ok_or_else(unknown_name)?;
-                        let name = name.to_lowercase();
-                        entries
-                            .into_iter()
-                            .find(|entry| entry.sheet == scope && entry.name.to_lowercase() == name)
-                    }
-                    value => entries
-                        .get(excel_index(value, MAX_RANGE_OBJECTS as u32 - 1)? as usize)
-                        .copied(),
-                }
-                .ok_or_else(unknown_name)?;
+                let book = self.name_book()?;
+                let index = name_item(book, self.name_scope_index(sheet)?, index)?;
+                let entry = &book.names[index];
                 let key = NameKey::new(book, entry).ok_or_else(unknown_name)?;
                 self.register_name(key).map(Some)
             }
@@ -322,7 +407,7 @@ impl WorksheetHost<'_> {
         let entry = entries.into_iter()
             .filter(|entry| entry.sheet.is_none() || entry.sheet == scope)
             .filter(|entry| {
-                self.resolve_name_range(book, entry, range.worksheet).is_ok_and(|(sheet, areas)| {
+                resolve_name_range(book, entry, range.worksheet).is_ok_and(|(sheet, areas)| {
                     sheet == range.worksheet && areas.as_slice() == range.areas.as_ref()
                 })
             })
@@ -384,22 +469,9 @@ impl WorksheetHost<'_> {
             .ok_or_else(unknown_name)?;
         Ok(match name {
             "name" | "namelocal" => Some(Value::Text(qualified_name(book, entry))),
-            "refersto" | "value" => Some(Value::Text(format!("={}", entry.formula))),
-            "referstolocal" => Some(Value::Text(
-                Separators::for_host(self).localize(format!("={}", entry.formula)),
-            )),
-            "referstor1c1" | "referstor1c1local" => {
-                parse_definition(&entry.formula)
-                    .map_err(|_| HostError::new(1004, "Invalid defined name formula"))?;
-                let formula = formula_to_r1c1(&entry.formula, None).ok_or_else(|| {
-                    HostError::new(1004, "Relative defined names require an active cell")
-                })?;
-                let formula = format!("={formula}");
-                Some(Value::Text(if name == "referstor1c1local" {
-                    Separators::for_host(self).localize(formula)
-                } else {
-                    formula
-                }))
+            "refersto" | "value" | "referstolocal" | "referstor1c1" | "referstor1c1local" => {
+                let separators = name.ends_with("local").then(|| Separators::for_host(self));
+                Some(name_formula(entry, name, separators)?)
             }
             "visible" => Some(Value::Boolean(!entry.hidden)),
             "application" => Some(Value::Object(APPLICATION_OBJECT)),
@@ -414,7 +486,7 @@ impl WorksheetHost<'_> {
                 Some(Value::Empty)
             }
             "referstorange" => {
-                let (sheet, areas) = self.resolve_name_range(book, entry, self.worksheet)?;
+                let (sheet, areas) = resolve_name_range(book, entry, self.worksheet)?;
                 return self.register_range(sheet, areas.into(), RangeView::Cells);
             }
             _ => None,
@@ -543,67 +615,6 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
-    fn resolve_name_range(
-        &self,
-        book: &Workbook,
-        entry: &DefinedName,
-        worksheet: SlideId,
-    ) -> Result<(SlideId, Vec<ibis_doc_model::CellRange>), HostError> {
-        let invalid = || {
-            HostError::new(
-                1004,
-                "The name does not refer to an absolute range in this workbook",
-            )
-        };
-        let root = parse_definition(&entry.formula).map_err(|_| invalid())?;
-        let parts = match root {
-            Expr::Union(parts) => parts,
-            expr => vec![expr],
-        };
-        if parts.is_empty() || parts.len() > MAX_RANGE_AREAS {
-            return Err(invalid());
-        }
-        let context = entry
-            .sheet
-            .and_then(|index| book.sheets.get(index)?.worksheet_id())
-            .unwrap_or(worksheet);
-        let mut worksheet = None;
-        let mut areas = Vec::with_capacity(parts.len());
-        for part in parts {
-            let Expr::Ref(reference) = part else {
-                return Err(invalid());
-            };
-            let (start, end) = (reference.start, reference.end);
-            if !(reference.whole_columns || start.row_fixed && end.row_fixed)
-                || !(reference.whole_rows || start.column_fixed && end.column_fixed)
-            {
-                return Err(invalid());
-            }
-            let sheet = match reference.sheet {
-                None => context,
-                Some(sheet)
-                    if sheet.last.is_none() && sheet.book.is_none() && sheet.path.is_none() =>
-                {
-                    book.sheet_index(&sheet.first)
-                        .and_then(|index| book.sheets[index].worksheet_id())
-                        .ok_or_else(invalid)?
-                }
-                Some(_) => return Err(invalid()),
-            };
-            if worksheet.is_some_and(|previous| previous != sheet) {
-                return Err(invalid());
-            }
-            worksheet = Some(sheet);
-            areas.push(corners(
-                start.row.min(end.row),
-                start.column.min(end.column),
-                start.row.max(end.row),
-                start.column.max(end.column),
-            ));
-        }
-        Ok((worksheet.ok_or_else(invalid)?, areas))
-    }
-
     pub(super) fn defined_range_on(
         &self,
         worksheet: SlideId,
@@ -625,7 +636,7 @@ impl WorksheetHost<'_> {
             })
             .max_by_key(|entry| entry.sheet.is_some());
         entry
-            .map(|entry| self.resolve_name_range(book, entry, worksheet))
+            .map(|entry| resolve_name_range(book, entry, worksheet))
             .transpose()
     }
 }

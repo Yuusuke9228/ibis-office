@@ -9647,8 +9647,9 @@ impl Host for WorksheetHost<'_> {
             };
         }
         if self.ranges.opened_workbooks.class(object).is_some() {
-            let separators = formula_local::canonical_member(name)
-                .map(|_| formula_local::Separators::for_host(self));
+            let separators = (formula_local::canonical_member(name).is_some()
+                || matches!(name, "referstolocal" | "referstor1c1local"))
+                .then(|| formula_local::Separators::for_host(self));
             return self.ranges.opened_workbooks.member(object, name, arguments, separators);
         }
         if addins::is_caller_object(object) {
