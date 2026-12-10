@@ -689,16 +689,20 @@ pub(crate) fn raw_completion_edits(
     if inside_sql_literal(context, dialect) {
         if let Some((start, open, close)) = quoted_column(context, before.len(), dialect) {
             let head = context[..start].trim_end();
-            let columns = if let Some(columns) = destination_columns(head, tables) {
+            let (scope, enclosing) = active_query(full_sql, start);
+            let namespace = table_schema_prefix(head.get(scope.start..).unwrap_or(head), dialect);
+            let columns = if let Some(schema) = &namespace {
+                schema_tables(tables, schema, "").map(str::to_owned).collect()
+            } else if let Some(columns) = destination_columns(head, tables) {
                 columns
             } else if let Some(qualifier) = qualifier(head) {
-                let (scope, enclosing) = active_query(full_sql, start);
                 qualified_columns(
                     full_sql, scope, &enclosing, start, qualifier, tables, dialect,
                 )
             } else {
                 Vec::new()
             };
+            let kind = if namespace.is_some() { SuggestionKind::Query } else { SuggestionKind::Column };
             let source_start = caret - (context.len() - start);
             let field = batch_sql.get(source_start..editable.end)?;
             let end = delimited_end(field, open, close).map_or(range.end, |len| source_start + len);
@@ -712,7 +716,7 @@ pub(crate) fn raw_completion_edits(
                 .map(|name| format!("{open}{}{close}", name.replace(close_char, &escaped_close)))
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
-                .map(|name| (name, SuggestionKind::Column))
+                .map(|name| (name, kind))
                 .collect();
             return Some((source_start..end, items));
         }
@@ -755,12 +759,9 @@ pub(crate) fn raw_completion_edits(
         let caret = context.len() - prefix.len();
         let (scope, enclosing) = active_query(full_sql, caret);
         if let Some(qualifier) = qualifier(head) {
-            if dialect.allows("MERGE") && merge_schema_prefix(head) {
-                let schema = identifier_text(qualifier);
-                let items = tables.values()
-                    .filter_map(|(name, _)| name.rsplit_once('.'))
-                    .filter(|(namespace, name)| namespace.eq_ignore_ascii_case(&schema) && starts_with_name(name, prefix))
-                    .map(|(_, name)| (identifier(name, dialect), SuggestionKind::Query))
+            if let Some(schema) = table_schema_prefix(head.get(scope.start..).unwrap_or(head), dialect) {
+                let items = schema_tables(tables, &schema, prefix)
+                    .map(|name| (identifier(name, dialect), SuggestionKind::Query))
                     .collect();
                 return Some((range, items));
             }
@@ -1953,6 +1954,54 @@ fn merge_query(tokens: &[&str]) -> bool {
         .is_some_and(|word| word.eq_ignore_ascii_case("MERGE"))
 }
 
+fn table_schema_prefix(head: &str, dialect: Dialect) -> Option<String> {
+    let tokens = outer_tokens(head);
+    let statement = main_statement(tokens.iter().copied())?;
+    let merge = statement.eq_ignore_ascii_case("MERGE") && dialect.allows("MERGE");
+    let mut end = tokens.len();
+    let mut schema = Vec::new();
+    while let [.., name, "."] = &tokens[..end] {
+        let unquoted = identifier_text(name);
+        if unquoted == *name && !is_identifier(name) {
+            return None;
+        }
+        schema.push(unquoted);
+        end -= 2;
+    }
+    if schema.is_empty() {
+        return None;
+    }
+    let mut syntax = &tokens[..end];
+    if syntax.last().is_some_and(|word| word.eq_ignore_ascii_case("ONLY")) {
+        syntax = &syntax[..syntax.len() - 1];
+    }
+    let relation = syntax.last().is_some_and(|word| {
+        matches_any(word, &["FROM", "JOIN"])
+            || word.eq_ignore_ascii_case("INTO")
+                && (merge || statement.eq_ignore_ascii_case("INSERT"))
+            || word.eq_ignore_ascii_case("UPDATE")
+                && statement.eq_ignore_ascii_case("UPDATE")
+    });
+    if !(relation || merge && merge_schema_prefix(head)) {
+        return None;
+    }
+    schema.reverse();
+    Some(schema.join("."))
+}
+
+fn schema_tables<'a>(
+    tables: &'a TableSchema,
+    schema: &'a str,
+    prefix: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    tables.values()
+        .filter_map(|(name, _)| name.rsplit_once('.'))
+        .filter(|(namespace, name)| {
+            namespace.eq_ignore_ascii_case(schema) && starts_with_name(name, prefix)
+        })
+        .map(|(_, name)| name)
+}
+
 fn merge_schema_prefix(head: &str) -> bool {
     let tokens = outer_tokens(head);
     if !merge_query(&tokens) {
@@ -1966,6 +2015,7 @@ fn merge_schema_prefix(head: &str) -> bool {
     matches_any(tokens[marker], &["MERGE", "INTO", "USING"])
         && matches!(&tokens[marker + 1..], [_, "."] | [_, _, "."])
 }
+
 
 fn in_output_clause(tokens: &[&str]) -> bool {
     tokens.iter().rposition(|word| {
@@ -2633,6 +2683,48 @@ mod tests {
                 "INSERT INTO Inventory VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET stock = excluded.Sto|")
             .is_empty()
         );
+    }
+
+
+    #[test]
+    fn completes_qualified_table_names_without_confusing_column_qualifiers() {
+        let tables = TableSchema::from([
+            ("sales.orders".into(), ("Sales.Orders".into(), vec!["OrderId".into()])),
+            ("sales.order history".into(), ("Sales.Order History".into(), Vec::new())),
+            ("sales.other".into(), ("Sales.Other".into(), Vec::new())),
+            ("archive.sales.orders".into(), ("Archive.Sales.Orders".into(), Vec::new())),
+        ]);
+        let complete = |marked: &str| {
+            let caret = marked.find('|').unwrap();
+            let sql = marked.replace('|', "");
+            let (range, items) = raw_completion_edits(
+                &sql, caret, 0..sql.len(), true, Dialect::SqlServer, &tables,
+            ).unwrap();
+            (sql[range].to_owned(), items)
+        };
+
+        for sql in [
+            "SELECT * FROM Sales.Ord|ers",
+            "SELECT * FROM Sales.Other JOIN [Sales].Ord|ers ON 1=1",
+            "SELECT * FROM Archive.[Sales].Ord|ers",
+            "SELECT * FROM (SELECT * FROM Sales.Ord|ers) AS source",
+            "INSERT INTO Sales.Ord|ers (OrderId) VALUES (1)",
+            "UPDATE Sales.Ord|ers SET OrderId = 1",
+            "DELETE FROM Sales.Ord|ers",
+        ] {
+            let (replacement, items) = complete(sql);
+            assert_eq!(replacement, "Orders", "{sql}");
+            assert!(items.contains(&("Orders".into(), SuggestionKind::Query)), "{sql}");
+            assert!(!items.contains(&("Other".into(), SuggestionKind::Query)), "{sql}");
+        }
+
+        let (replacement, items) = complete("SELECT * FROM Sales.[Order H|istory]");
+        assert_eq!(replacement, "[Order History]");
+        assert_eq!(items, [("[Order History]".into(), SuggestionKind::Query)]);
+
+        let (_, items) = complete("SELECT Sales.Ord|erId FROM Sales.Orders AS Sales");
+        assert_eq!(items, [("OrderId".into(), SuggestionKind::Column)]);
+        assert!(complete("SELECT * FROM Other.Ord|ers").1.is_empty());
     }
 
     #[test]

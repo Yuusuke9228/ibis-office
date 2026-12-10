@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Embedded SQL completion now resolves qualified table names in SELECT, JOIN, INSERT, UPDATE and DELETE, including nested queries, escaped identifiers and SQL Server catalog prefixes. The existing alias-qualified column completions remain distinct. All 48 embedded SQL tests passed (`target/vba-gates-14/VbaQualifiedSqlTables.log`). This completion uses the static schema catalog.
+
 - Modeless UserForms refresh the visible bound lists when their workbook changes and synchronize input widgets in the window that owns them. VBA actions read the current source, and an invalid binding is shown on the form. The headless multiwindow test changed a source cell, verified the updated list, and checked independent closing and QueryClose. All 27 selected fixture-enabled tests passed (`target/vba-gates-14/VbaLiveRowSourceWidgets.log`). Native Excel event comparison remains open.
 
 - VBA reads and selections on MSForms ListBox and ComboBox now pick up changes to a bound RowSource without reassigning it. Relative references stay scoped to the sheet on which they were bound. Valid selection indices are retained after edits. All 27 selected tests passed with the Excel-authored fixtures (`target/vba-gates-14/VbaLiveRowSource.log`). Excel comparison of event ordering remains open. See [RowSource property](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/rowsource-property).
