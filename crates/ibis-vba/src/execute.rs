@@ -8298,7 +8298,7 @@ impl Run<'_> {
                     self.coerce(value, &Type::String)?
                 };
                 return picture
-                    .format(&value, self.host.windows_format_conventions())
+                    .format(&value, &self.regional, self.host.windows_format_conventions())
                     .map_err(|fault| self.fault(fault));
             }
             if value == Value::Null {
@@ -8325,7 +8325,7 @@ impl Run<'_> {
             }
             if let Some(picture) = crate::format_picture::TextPicture::parse(&units) {
                 return picture
-                    .format(&value, self.host.windows_format_conventions())
+                    .format(&value, &self.regional, self.host.windows_format_conventions())
                     .map_err(|fault| self.fault(fault));
             }
             return Ok(Value::Null);
@@ -8403,7 +8403,7 @@ impl Run<'_> {
                 if let Some(picture) = crate::format_picture::TextPicture::parse(&units) {
                     let value = self.coerce(value, &Type::String)?;
                     return picture
-                        .format(&value, self.host.windows_format_conventions())
+                        .format(&value, &self.regional, self.host.windows_format_conventions())
                         .map_err(|fault| self.fault(fault));
                 }
                 return self.format_date_picture(

@@ -385,6 +385,18 @@ impl Regional {
             .convert(&kind)
     }
 
+    pub(crate) fn turkish_case(&self, character: char, upper: bool) -> Option<char> {
+        if self.language != Language::Turkish {
+            return None;
+        }
+        match (character, upper) {
+            ('i', true) => Some('İ'),
+            ('I', false) => Some('ı'),
+            ('İ', false) => Some('i'),
+            _ => None,
+        }
+    }
+
     pub(crate) fn format_medium_date_parts(
         &self,
         year: i32,

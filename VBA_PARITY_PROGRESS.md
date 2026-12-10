@@ -1015,6 +1015,8 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 ### Turkish regional fallback
 
+- The Windows-profile case directives in string pictures now apply Turkish dotted and dotless I when the selected locale is Turkish. The regression also verifies the prior behavior for English and macOS profiles and lossless handling of an isolated surrogate. Runtime tests and strict Clippy passed (`RegionalPictureRuntime.log`, `RegionalPictureClippy.log`). Native Excel comparison of those pictures remains open.
+
 - In the absence of system conventions, tr-TR now uses Turkish Gregorian month and weekday names, date separators, numeric separators, currency and percent placement, and clock designators. Month parsing handles dotted and dotless I, and the runtime regression covers calendar pictures and currency conversion. This fallback uses Unicode CLDR conventions. Native Excel comparison remains open. See [Turkish date patterns](https://www.unicode.org/cldr/charts/latest/verify/dates/tr.html) and [Turkish number patterns](https://www.unicode.org/cldr/charts/latest/verify/numbers/tr.html).
 
 ### Declining-balance depreciation and implementation batch

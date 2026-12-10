@@ -546,7 +546,8 @@ fn render_digit_side(
     let mut remaining = digits.len() + leading_zeros;
     let total = remaining;
     let mut push_digit = |result: &mut Vec<u16>, digit| {
-        if grouping && remaining != total
+        if grouping
+            && remaining != total
             && let Some(separator) = regional.number_group_separator(remaining)
         {
             result.extend_from_slice(separator.encode_utf16(&mut [0; 2]));
@@ -675,7 +676,12 @@ impl<'a> TextPicture<'a> {
             })
     }
 
-    pub(crate) fn format(&self, value: &Value, windows_formats: bool) -> Result<Value, Fault> {
+    pub(crate) fn format(
+        &self,
+        value: &Value,
+        regional: &Regional,
+        windows_formats: bool,
+    ) -> Result<Value, Fault> {
         if self.invalid_literal {
             return Err((5, "Invalid Format literal offset"));
         }
@@ -698,7 +704,7 @@ impl<'a> TextPicture<'a> {
         let upper = section.iter().any(|t| matches!(t, TextToken::Upper));
         let lower = section.iter().any(|t| matches!(t, TextToken::Lower));
         let input = if upper != lower {
-            apply_case(&input, upper, windows_formats).into()
+            apply_case(&input, upper, regional, windows_formats).into()
         } else {
             input
         };
@@ -750,13 +756,15 @@ impl<'a> TextPicture<'a> {
     }
 }
 
-fn apply_case(units: &[u16], upper: bool, windows_formats: bool) -> Vec<u16> {
+fn apply_case(units: &[u16], upper: bool, regional: &Regional, windows_formats: bool) -> Vec<u16> {
     let mut result = Vec::with_capacity(units.len());
     for decoded in char::decode_utf16(units.iter().copied()) {
         match decoded {
             Ok(ch) => {
                 let start = result.len();
-                if upper {
+                if windows_formats && let Some(mapped) = regional.turkish_case(ch, upper) {
+                    result.extend_from_slice(mapped.encode_utf16(&mut [0; 2]));
+                } else if upper {
                     for c in ch.to_uppercase() {
                         result.extend_from_slice(c.encode_utf16(&mut [0; 2]));
                     }
@@ -781,6 +789,47 @@ fn apply_case(units: &[u16], upper: bool, windows_formats: bool) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_picture_uses_turkish_dotted_pairs_in_the_windows_profile() {
+        let turkish = Regional::from_locale(Some(&"tr-TR".parse().unwrap()));
+        let english = Regional::from_locale(Some(&"en-US".parse().unwrap()));
+        let uppercase: Vec<u16> = ">".encode_utf16().collect();
+        let lowercase: Vec<u16> = "<".encode_utf16().collect();
+        let upper = TextPicture::parse(&uppercase).unwrap();
+        let lower = TextPicture::parse(&lowercase).unwrap();
+        let input = Value::from_utf16(vec![u16::from(b'i'), 0x0131, 0xd800]);
+        assert_eq!(
+            upper
+                .format(&input, &turkish, true)
+                .unwrap()
+                .utf16()
+                .as_ref(),
+            [0x0130, u16::from(b'I'), 0xd800]
+        );
+        assert_eq!(
+            upper
+                .format(&input, &english, true)
+                .unwrap()
+                .utf16()
+                .as_ref(),
+            [u16::from(b'I'), u16::from(b'I'), 0xd800]
+        );
+        assert_eq!(
+            upper
+                .format(&input, &turkish, false)
+                .unwrap()
+                .utf16()
+                .as_ref(),
+            [u16::from(b'I'), u16::from(b'I'), 0xd800]
+        );
+        assert_eq!(
+            lower
+                .format(&Value::Text("Iİ".into()), &turkish, true)
+                .unwrap(),
+            Value::Text("ıi".into())
+        );
+    }
 
     #[test]
     fn numeric_pictures_render_sections_containing_only_literals() {
