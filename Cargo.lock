@@ -4121,6 +4121,7 @@ dependencies = [
  "anyhow",
  "cfb",
  "codepage",
+ "core-foundation 0.10.1",
  "core-text",
  "gpui-kit",
  "ibis-calc",

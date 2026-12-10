@@ -17,6 +17,10 @@ pub(super) fn measure_text_pt(text: &str, style: &CellStyle, default: &CellStyle
         .or(default.font.as_deref())
         .unwrap_or("Calibri");
     let size = f64::from(style.font_size.max(100)) / 100.0;
+    #[cfg(target_os = "macos")]
+    if let Some(width) = screen_font(style, default).and_then(|font| shaped_text_width(&font, text)) {
+        return width;
+    }
     ibis_formats::font_digit::text_width_pt(font, size, style.bold, text).unwrap_or_else(|| {
         text.chars()
             .map(|character| size * if character.is_ascii() { 0.55 } else { 1.0 })
@@ -31,6 +35,27 @@ pub(super) fn screen_font(style: &CellStyle, default: &CellStyle) -> Option<core
     let font = core_text::font::new_from_name(family, f64::from(style.font_size.max(100)) / 100.).ok()?;
     let traits = u32::from(style.bold) * kCTFontBoldTrait | u32::from(style.italic) * kCTFontItalicTrait;
     Some(font.clone_with_symbolic_traits(traits, kCTFontBoldTrait | kCTFontItalicTrait).unwrap_or(font))
+}
+
+#[cfg(target_os = "macos")]
+fn shaped_text_width(font: &core_text::font::CTFont, text: &str) -> Option<f32> {
+    use core_foundation::{
+        attributed_string::CFMutableAttributedString,
+        base::{CFRange, TCFType},
+        string::CFString,
+    };
+    use core_text::{line::CTLine, string_attributes::kCTFontAttributeName};
+
+    if text.is_empty() {
+        return Some(0.);
+    }
+    let mut line = CFMutableAttributedString::new();
+    line.replace_str(&CFString::new(text), CFRange::init(0, 0));
+    // Core Text supplies a process-lifetime attribute name.
+    line.set_attribute(CFRange::init(0, line.char_len()), unsafe { kCTFontAttributeName }, font);
+    let line = CTLine::new_with_attributed_string(line.as_concrete_TypeRef());
+    let width = line.get_typographic_bounds().width;
+    (width.is_finite() && width >= 0.).then_some(width as f32)
 }
 
 #[cfg(target_os = "macos")]
@@ -236,6 +261,21 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank_file, open};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vba_autofit_measures_shaped_text_with_proportional_and_fallback_fonts() {
+        let style = ibis_doc_model::CellStyle {
+            font: Some("Helvetica".into()),
+            font_size: 1200,
+            ..Default::default()
+        };
+        let measure = |text: &str| super::measure_text_pt(text, &style, &style);
+        assert_eq!(measure(""), 0.);
+        assert!(measure("WWWW") > 2. * measure("iiii"));
+        assert!(measure("日本語") > measure("iii"));
+        assert!((measure("é") - measure("é")).abs() < 0.01);
+    }
 
     #[test]
     fn vba_row_autofit_handles_disjoint_rows_hidden_rows_and_undo() {
