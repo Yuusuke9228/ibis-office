@@ -1001,6 +1001,10 @@ Windows Excel comparison for these changes is deferred until the implementation 
 - The fixture-backed XLSX library suite passed 927 tests, with 0 failures and 0 ignored (`HiddenGroupLatestFull.log`). All four self-contained drawing-group tests passed (`PortableDrawingGroups.log`). Four separate PPTX edit regressions stopped before assertions because `test/editing/pptx-plan.pptx` is absent (`SharedDrawingGroupFormats.log`).
 - The macOS desktop build passed (`HiddenGroupLatestDesktop.log`), and the Windows ARM64 VBA and workbook test targets cross-checked successfully (`HiddenGroupLatestCross.log`). No fresh Windows Excel comparison was run.
 
+### Additional statistical and depreciation methods
+
+- The worksheet-function host exposes PercentRank, PercentRank_Inc, PercentRank_Exc, Prob, TrimMean and Syd. The existing formula engine supplies the arithmetic, and the workbook regression covers array and range inputs, reordered named arguments, omitted optional arguments, Double returns and Excel error propagation. Windows Excel comparison is pending.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

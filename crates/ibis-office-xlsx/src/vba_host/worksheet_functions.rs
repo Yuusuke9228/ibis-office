@@ -1268,6 +1268,40 @@ End Sub
     }
 
     #[test]
+    fn vba_worksheet_ranks_probabilities_trimmed_means_and_depreciation() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub CalculateStatistics()
+    Dim wf As WorksheetFunction, sample As Variant
+    Set wf = Application.WorksheetFunction
+    sample = Array(1, 3, 5, 7)
+    Debug.Print wf.PercentRank(Arg2:=3, Arg1:=sample)
+    Debug.Print wf.PercentRank_Inc(Arg3:=5, Arg1:=sample, Arg2:=3)
+    Debug.Print wf.PercentRank_Exc(sample, 3)
+    Range("A1") = 1
+    Range("A2") = 2
+    Range("A3") = 3
+    Debug.Print wf.Prob(Arg4:=3, Arg3:=2, Arg2:=Array(0.125, 0.25, 0.625), Arg1:=Range("A1:A3"))
+    Debug.Print wf.Prob(Array(1, 2, 3), Array(0.125, 0.25, 0.625), 2)
+    Debug.Print wf.TrimMean(Arg2:=0.34, Arg1:=Array(1, 10, 11, 12, 13, 99))
+    Debug.Print wf.Syd(Arg4:=1, Arg2:=100, Arg1:=1000, Arg3:=5), VarType(wf.Syd(1000, 100, 5, 1))
+    Debug.Print CStr(Application.Prob(Array(1, 2), Array(0.1, 0.1), 1))
+    On Error Resume Next
+    Debug.Print wf.Syd(1000, 100, 5)
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.TrimMean(sample, 1.1)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "CalculateStatistics", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "0.333", "0.33333", "0.4", "0.875", "0.25", "11.5", "300\t5", "Error 2036", "449", "1004",
+        ]);
+    }
+
+    #[test]
     fn vba_worksheet_conversion_functions_bind_arguments_and_return_typed_values() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
