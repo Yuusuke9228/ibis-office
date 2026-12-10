@@ -8594,6 +8594,8 @@ Public Sub Main()
     form.Scroll ActionY:=fmScrollActionEnd
     Range("F1").Value2 = form.ScrollTop
     form.ProbeStale
+    form.ScrollTop = 30
+    Range("F2").Value2 = form.ScrollTop
 End Sub
 "#;
         let bytes = super::writer::create_workbook_project(program, "ThisWorkbook", &[])
@@ -8616,9 +8618,15 @@ Private Sub UserForm_Initialize()
     Scroll ActionY:=fmScrollActionBegin
 End Sub
 Private Sub UserForm_Scroll(ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
-    Range("H1").Value2 = ActionY
-    Range("I1").Value2 = RequestDy
-    Range("J1").Value2 = ActualDy.Value
+    Dim row As Long
+    Select Case ActionY
+        Case fmScrollActionEnd: row = 1
+        Case fmScrollActionPropertyChange: row = 2
+        Case Else: row = 3
+    End Select
+    Cells(row, 8).Value2 = ActionY
+    Cells(row, 9).Value2 = RequestDy
+    Cells(row, 10).Value2 = ActualDy.Value
     ActualDx.Value = 0
     ActualDy.Value = ActualDy.Value / 2
     Set previous = ActualDy
@@ -8694,11 +8702,14 @@ End Sub
         assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Bool(false));
         assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Bool(false));
         assert_eq!(sheet.cell(0, 5).unwrap().value, CellValue::Number(18.));
-        assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Number(9.));
+        assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Number(16.5));
         assert_eq!(sheet.cell(0, 7).unwrap().value, CellValue::Number(6.));
         assert_eq!(sheet.cell(0, 8).unwrap().value, CellValue::Number(36.));
         assert_eq!(sheet.cell(0, 9).unwrap().value, CellValue::Number(36.));
         assert_eq!(sheet.cell(0, 11).unwrap().value, CellValue::Number(91.));
+        assert_eq!(sheet.cell(1, 5).unwrap().value, CellValue::Number(24.));
+        assert_eq!(sheet.cell(1, 7).unwrap().value, CellValue::Number(8.));
+        assert_eq!(sheet.cell(2, 7).unwrap().value, CellValue::Number(7.));
     }
 
     #[test]

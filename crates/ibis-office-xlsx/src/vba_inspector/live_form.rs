@@ -113,7 +113,7 @@ pub(crate) enum ModalFormAction {
     Close,
     Unavailable,
     QueueOverflow,
-    ScrollViewport { parent: Option<usize>, delta: [f64; 2] },
+    ScrollViewport { parent: Option<usize>, actions: [i32; 2], delta: [f64; 2] },
     PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
     Control(usize, ControlAction),
     FocusedControl {
@@ -1983,7 +1983,8 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.inspected_viewport_action(ModalFormAction::ScrollViewport { parent, delta }, window, cx);
+        let actions = delta.map(|motion| if motion < 0. { 1 } else if motion > 0. { 2 } else { 0 });
+        self.inspected_viewport_action(ModalFormAction::ScrollViewport { parent, actions, delta }, window, cx);
     }
 
     fn inspected_viewport_action(
@@ -1996,15 +1997,48 @@ impl SlideEditor {
         if let Some(form) = panel.debug_form.as_mut() {
             form.respond(action);
             cx.notify();
-        } else if let Some(form) = panel.live.as_mut() {
-            let changed = match action {
-                ModalFormAction::ScrollViewport { parent, delta } => form.model.scroll_viewport(parent, delta),
-                ModalFormAction::PositionViewport { parent, axis, fraction } => form.model.position_viewport(parent, axis, fraction),
-                _ => return,
+        } else if let Some(mut form) = panel.live.take() {
+            let selection = self.vba_current_selection();
+            form.runner.set_selection(selection.clone());
+            let mut events = self.wb_mut().panels.vba_events.take();
+            let mut standalone = WorkbookEventRuntime::for_runner(&form.runner);
+            let execution = WorkbookExecution::PreviewViewport {
+                runner: &mut form.runner, form: &mut form.model, action,
             };
-            if changed {
-                cx.notify();
+            let result = if let Some(events) = &mut events {
+                events.runtime.set_selection(selection);
+                events.runtime.dispatch(
+                    &mut self.document, form.worksheet, execution,
+                    &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
+                )
+            } else {
+                standalone.dispatch(
+                    &mut self.document, form.worksheet, execution,
+                    &mut Default::default(), None, &mut form.workbook_events_enabled,
+                )
+            };
+            match result {
+                Ok(result) if !result.immediate_output.is_empty() =>
+                    form.message = result.immediate_output.join("\n"),
+                Err(error) => form.message = error.to_string(),
+                _ => {}
             }
+            let close = if form.model.close_requested {
+                match form.close(&mut self.document, 1, &mut events) {
+                    Ok(close) => close,
+                    Err(error) => {
+                        form.message = error;
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            self.apply_vba_selection(events.as_ref().map_or_else(
+                || form.runner.selection(), |events| events.runtime.selection(),
+            ));
+            self.wb_mut().panels.vba_events = events;
+            self.return_form(form, close, window, cx);
         } else if let Some(id) = panel.active_modeless_form {
             self.modeless_vba_form_action(id, action, window, cx);
         }
@@ -3633,7 +3667,11 @@ fn render_controls(
                     };
                     let mut motion = [0.; 2];
                     motion[axis] = delta;
-                    editor.scroll_inspected_form_viewport(parent, motion, window, cx);
+                    let mut actions = [0; 2];
+                    actions[axis] = if delta < 0. { 3 } else { 4 };
+                    editor.inspected_viewport_action(
+                        ModalFormAction::ScrollViewport { parent, actions, delta: motion }, window, cx,
+                    );
                     cx.stop_propagation();
                 }))
                 .on_drag_move(cx.listener(move |editor, event: &DragMoveEvent<ViewportThumbDrag>, window, cx| {

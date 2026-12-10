@@ -1508,6 +1508,11 @@ pub(crate) enum WorkbookExecution<'a> {
         instance: u64,
         action: crate::vba_inspector::live_form::ModalFormAction,
     },
+    PreviewViewport {
+        runner: &'a mut WorkbookMacro,
+        form: &'a mut RuntimeForm,
+        action: crate::vba_inspector::live_form::ModalFormAction,
+    },
     BoundControl {
         runner: &'a mut WorkbookMacro,
         form: &'a mut RuntimeForm,
@@ -1777,6 +1782,7 @@ impl WorkbookEventRuntime {
             || match &execution {
                 WorkbookExecution::Procedure { runner, .. }
                 | WorkbookExecution::BoundControl { runner, .. }
+                | WorkbookExecution::PreviewViewport { runner, .. }
                 | WorkbookExecution::ProjectFormAction { runner, .. } =>
                     runner.may_handle_application_events(),
                 _ => false,
@@ -1790,6 +1796,7 @@ impl WorkbookEventRuntime {
             | WorkbookExecution::StandardEntry { .. }
             | WorkbookExecution::Procedure { .. }
             | WorkbookExecution::ProjectFormAction { .. }
+            | WorkbookExecution::PreviewViewport { .. }
             | WorkbookExecution::BoundControl { .. } => ("", ""),
         };
         let mut routes = BTreeMap::new();
@@ -1853,6 +1860,7 @@ impl WorkbookEventRuntime {
         let previous_selections = ranges.previous_selections.borrow().clone();
         let reference_constants = match &execution {
             WorkbookExecution::Procedure { runner, .. }
+            | WorkbookExecution::PreviewViewport { runner, .. }
             | WorkbookExecution::BoundControl { runner, .. } => runner.reference_constants.clone(),
             _ => self.reference_constants.clone(),
         };
@@ -2005,6 +2013,23 @@ impl WorkbookEventRuntime {
                     Session::dispatch_routed_with_project(routes, None, project, &mut host)
                 };
                 (result, false)
+            }
+            WorkbookExecution::PreviewViewport { runner, form, action } => {
+                host.form = Some(program_forms::Access::Borrowed(form));
+                host.apply_viewport_action(action).map_err(|error| {
+                    WorkbookMacroError::Runtime(RuntimeError::new(i32::from(error.number), None, error.message))
+                })?;
+                if let Some(mut event) = host.pending_events.pop() {
+                    if runner.has_procedure(&event.procedure) {
+                        event.route = Some(MANUAL_MACRO_ROUTE);
+                        host.pending_events.push(event);
+                    } else {
+                        host.finish_form_scroll(&event, true);
+                    }
+                }
+                routes.insert(MANUAL_MACRO_ROUTE, &mut runner.session);
+                let project = standards.as_deref_mut().map_or(&mut runner.project, |state| &mut state.sessions);
+                (Session::dispatch_routed_with_project(routes, None, project, &mut host), false)
             }
             WorkbookExecution::BoundControl {
                 runner,
@@ -3178,6 +3203,13 @@ impl WorksheetHost<'_> {
         {
             let size = form.viewport_size(container);
             let mut viewport = form.viewport(container);
+            if let Some(axis) = property.axis() {
+                let mut delta = [0.; 2];
+                delta[axis] = form_point(value, false)? - viewport.offset(size)[axis];
+                let mut actions = [0; 2];
+                actions[axis] = 8;
+                return self.queue_viewport_motion(container, actions, delta, 1 << axis);
+            }
             viewport.set(property, value, size)?;
             form.visibility.viewports.insert(container, viewport);
             return Ok(());
@@ -7626,6 +7658,9 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmscrollactionpagedown" => Value::Long(4),
         "fmscrollactionbegin" => Value::Long(5),
         "fmscrollactionend" => Value::Long(6),
+        "fmscrollactionpropertychange" => Value::Long(8),
+        "fmscrollactioncontrolrequest" => Value::Long(9),
+        "fmscrollactionfocusrequest" => Value::Long(10),
         "fmscrollbarsnone" => Value::Long(0),
         "fmscrollbarshorizontal" => Value::Long(1),
         "fmscrollbarsvertical" => Value::Long(2),
@@ -11375,10 +11410,12 @@ Sub ScrollContainers()
     Debug.Print Err.Number, Me.ScrollTop
 End Sub
 Private Sub Frame1_Scroll(ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
+    If ActionX = fmScrollActionPropertyChange Then Exit Sub
     Debug.Print ActionX, RequestDx, ActualDx.Value
     ActualDx.Value = 0
 End Sub
 Private Sub MultiPage1_Scroll(ByVal Index As Long, ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
+    If ActionY = fmScrollActionPropertyChange Then Exit Sub
     Debug.Print Index, ActionY, ActualDy.Value
     ActualDy.Value = -5
 End Sub
@@ -11452,6 +11489,20 @@ End Sub
         .unwrap();
         let scroll = macro_.invoke_form(&mut document, worksheet, "ScrollContainers", &mut form, &mut true).unwrap();
         assert_eq!(scroll.immediate_output, ["3\t2\t40\t12.5", "5\t25", "380\t12.5", "380\t3", "0\tTrue", "30", "0\t5\t-25", "20", "6\t10\t10", "5", "380\t30"]);
+        let mut runtime = super::WorkbookEventRuntime::for_runner(&macro_);
+        let output = runtime.dispatch(
+            &mut document, worksheet,
+            super::WorkbookExecution::PreviewViewport {
+                runner: &mut macro_, form: &mut form,
+                action: crate::vba_inspector::live_form::ModalFormAction::PositionViewport {
+                    parent: Some(0), axis: 0, fraction: 1.,
+                },
+            },
+            &mut Default::default(), None, &mut true,
+        ).unwrap();
+        assert_eq!(output.immediate_output, ["7\t10\t10"]);
+        assert_eq!(form.viewport(Some(0)).position[0], 5.);
+
         let aligned = macro_.invoke_form(&mut document, worksheet, "Align", &mut form, &mut true).unwrap();
         assert_eq!(aligned.immediate_output, ["1\t1", "root\tAlignmentProbe\tTrue", "2", "380\t2\t3"]);
         assert_eq!(form.controls[1].editing.text_align, super::FormTextAlign::Center);

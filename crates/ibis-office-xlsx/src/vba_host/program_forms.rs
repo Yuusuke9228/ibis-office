@@ -288,17 +288,8 @@ impl WorksheetHost<'_> {
                 });
                 return Ok(());
             }
-            ModalFormAction::ScrollViewport { parent, delta } => {
-                return self.with_program_form(instance, |host| {
-                    host.form.as_deref_mut().ok_or_else(unavailable)?.scroll_viewport(parent, delta);
-                    Ok(())
-                });
-            }
-            ModalFormAction::PositionViewport { parent, axis, fraction } => {
-                return self.with_program_form(instance, |host| {
-                    host.form.as_deref_mut().ok_or_else(unavailable)?.position_viewport(parent, axis, fraction);
-                    Ok(())
-                });
+            ModalFormAction::ScrollViewport { .. } | ModalFormAction::PositionViewport { .. } => {
+                return self.with_program_form(instance, |host| host.apply_viewport_action(action));
             }
             ModalFormAction::Control(index, action) => (index, action, None),
             ModalFormAction::FocusedControl { index, action, focus } => (index, action, focus),

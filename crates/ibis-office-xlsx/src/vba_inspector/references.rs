@@ -360,6 +360,8 @@ const FORMS_ENUMS: Enumerations = &[
         ("fmScrollActionNoChange", 0), ("fmScrollActionLineUp", 1),
         ("fmScrollActionLineDown", 2), ("fmScrollActionPageUp", 3),
         ("fmScrollActionPageDown", 4), ("fmScrollActionBegin", 5), ("fmScrollActionEnd", 6),
+        ("fmScrollActionPropertyChange", 8), ("fmScrollActionControlRequest", 9),
+        ("fmScrollActionFocusRequest", 10),
     ]),
     ("fmScrollBars", &[
         ("fmScrollBarsNone", 0), ("fmScrollBarsHorizontal", 1),
