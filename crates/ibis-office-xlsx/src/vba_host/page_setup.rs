@@ -5,7 +5,7 @@ use ibis_doc_model::{
     Command, EMU_PER_POINT, Emu, Media, MediaFormat, SheetCommand, SheetHeaderFooter, SheetPrint,
     SlideId, sheet::{HeaderFooterPictureColor, SheetHeaderFooterPicture},
 };
-use ibis_vba::{HostError, ObjectHandle, Value};
+use ibis_vba::{HostError, ObjectHandle, Value, VbaArray};
 
 use crate::header_footer::{PrintTitles, replace_section, split_sections};
 
@@ -96,6 +96,35 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         _ => return PAPER_SIZE_ENUM.iter()
             .find_map(|(member, code)| name.eq_ignore_ascii_case(member).then_some(*code)),
     })
+}
+
+fn quality_axis(arguments: &[Value]) -> Result<Option<usize>, HostError> {
+    match arguments {
+        [] | [Value::Missing] => Ok(None),
+        [index] => match range_geometry_argument(Some(index))? {
+            Some(index @ (1 | 2)) => Ok(Some(index as usize - 1)),
+            _ => Err(HostError::new(1004, "PrintQuality index must be 1 or 2")),
+        },
+        _ => Err(HostError::new(450, "PrintQuality takes one optional index")),
+    }
+}
+
+fn quality_value(dpi: Option<u32>) -> Value {
+    match dpi {
+        None => Value::Empty,
+        Some(dpi) => i32::try_from(dpi)
+            .map(Value::Long)
+            .unwrap_or_else(|_| Value::Double(f64::from(dpi))),
+    }
+}
+
+fn quality_dpi(value: &Value) -> Result<Option<u32>, HostError> {
+    let dpi = required_number(value)?.round_ties_even();
+    if (1.0..=f64::from(u32::MAX)).contains(&dpi) {
+        Ok(Some(dpi as u32))
+    } else {
+        Err(HostError::new(1004, "PrintQuality requires a positive DPI"))
+    }
 }
 
 fn required_number(value: &Value) -> Result<f64, HostError> {
@@ -809,6 +838,17 @@ impl WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if name == "printquality" {
+            let dpi = self.sheet(worksheet)?.print.print_dpi;
+            let value = match quality_axis(arguments)? {
+                Some(axis) => quality_value(dpi[axis]),
+                None => Value::Array(Box::new(
+                    VbaArray::from_automation_values(vec![(1, 2)], dpi.map(quality_value).to_vec())
+                        .expect("two print quality values have fixed bounds"),
+                )),
+            };
+            return Ok(Some(value));
+        }
         if !arguments.is_empty() {
             return Err(HostError::new(
                 450,
@@ -927,7 +967,7 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
-        if !arguments.is_empty() {
+        if name != "printquality" && !arguments.is_empty() {
             return Err(HostError::new(
                 450,
                 "PageSetup properties take no arguments",
@@ -944,6 +984,24 @@ impl WorksheetHost<'_> {
         let flag = || address_flag(Some(&value), false);
         let code = || range_geometry_argument(Some(&value))?.ok_or_else(invalid);
         match name {
+            "printquality" => {
+                if let Some(axis) = quality_axis(arguments)? {
+                    print.print_dpi[axis] = quality_dpi(&value)?;
+                } else {
+                    let Value::Array(array) = value else {
+                        return Err(HostError::new(13, "PrintQuality requires a two-element array"));
+                    };
+                    let [(lower, upper)] = array.bounds() else {
+                        return Err(invalid());
+                    };
+                    if lower.checked_add(1) != Some(*upper) {
+                        return Err(invalid());
+                    }
+                    let horizontal = array.value_at(&[*lower]).ok_or_else(invalid)?;
+                    let vertical = array.value_at(&[*upper]).ok_or_else(invalid)?;
+                    print.print_dpi = [quality_dpi(&horizontal)?, quality_dpi(&vertical)?];
+                }
+            }
             "zoom" => match value {
                 Value::Boolean(false) => {
                     print.fit_to = Some(print.fit_page_counts());
@@ -1368,6 +1426,47 @@ End Sub
             run_workbook_macro(&mut document, sheet, source, "CheckPageText", &[]).unwrap();
         assert_eq!(result.immediate_output, ["1004\t253\t0", "94\tok", "13\t0"]);
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_page_setup_print_quality_preserves_dpi_axes_in_xlsx() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub WriteQuality()
+    With ActiveSheet.PageSetup
+        Debug.Print IsEmpty(.PrintQuality(1))
+        .PrintQuality = Array(600, 300)
+        .PrintQuality(Index:=2) = 1200
+        On Error Resume Next
+        .PrintQuality = Array(450, 0)
+        Debug.Print Err.Number
+        Err.Clear
+        .PrintQuality(3) = 900
+        Debug.Print Err.Number
+    End With
+    ReadQuality
+End Sub
+Sub ReadQuality()
+    Dim dpi As Variant
+    With ActiveSheet.PageSetup
+        dpi = .PrintQuality
+        Debug.Print LBound(dpi), UBound(dpi), dpi(1), dpi(2)
+        Debug.Print .PrintQuality(Index:=1), .PrintQuality(2)
+    End With
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, code, "WriteQuality", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True", "1004", "1004", "1\t2\t600\t1200", "600\t1200"]);
+        assert_eq!(document.undo_len(), 1);
+
+        let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let mut document = Document::new(reopened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, sheet, code, "ReadQuality", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\t2\t600\t1200", "600\t1200"]);
     }
 
     #[test]

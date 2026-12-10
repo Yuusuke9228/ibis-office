@@ -2354,6 +2354,8 @@ pub struct SheetPrint {
     pub black_and_white: bool,
     /// Draft quality printing (`draft="1"`).
     pub draft: bool,
+    /// Explicit horizontal and vertical printer resolution in dots per inch.
+    pub print_dpi: [Option<u32>; 2],
     /// How cell errors are printed: "displayed", "blank", "dash", "NA".
     pub cell_errors: Option<String>,
     /// Starting page number for the sheet (`firstPageNumber="N"`).
@@ -2497,6 +2499,7 @@ impl Default for SheetPrint {
             headings: false,
             black_and_white: false,
             draft: false,
+            print_dpi: [None; 2],
             cell_errors: None,
             first_page_number: None,
             use_first_page_number: false,

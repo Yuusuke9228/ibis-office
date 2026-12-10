@@ -3288,6 +3288,9 @@ fn read_print(root: Node, show_grid_lines: bool) -> SheetPrint {
         print.over_then_down = attr(setup, "pageOrder") == Some("overThenDown");
         print.black_and_white = attr_bool(setup, "blackAndWhite").unwrap_or(false);
         print.draft = attr_bool(setup, "draft").unwrap_or(false);
+        print.print_dpi = ["horizontalDpi", "verticalDpi"].map(|name| {
+            attr(setup, name).and_then(|value| value.parse::<u32>().ok()).filter(|&value| value > 0)
+        });
         print.cell_errors = attr(setup, "errors").map(str::to_string);
         print.first_page_number = attr_i64(setup, "firstPageNumber").map(|n| n.max(0) as u32);
         print.use_first_page_number = attr_bool(setup, "useFirstPageNumber").unwrap_or(false);

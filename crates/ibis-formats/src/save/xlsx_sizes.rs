@@ -746,6 +746,13 @@ pub(crate) fn write_print(doc: &mut XmlDocument, print: &ibis_doc_model::SheetPr
     } else {
         doc.remove_attr(setup, "draft");
     }
+    for (attribute, dpi) in ["horizontalDpi", "verticalDpi"].into_iter().zip(print.print_dpi) {
+        if let Some(dpi) = dpi {
+            doc.set_attr(setup, attribute, &dpi.to_string());
+        } else {
+            doc.remove_attr(setup, attribute);
+        }
+    }
     if let Some(errors) = &print.cell_errors {
         doc.set_attr(setup, "errors", errors);
     } else {

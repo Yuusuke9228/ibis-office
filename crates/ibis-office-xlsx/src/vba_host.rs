@@ -9461,6 +9461,7 @@ impl Host for WorksheetHost<'_> {
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
                 self.global_parameters(name)
             }
+            ("printquality", Some("PageSetup")) => &["index"],
             ("alloweditranges", Some("Protection")) | ("item", Some("AllowEditRanges")) => &["index"],
             ("customdocumentproperties" | "builtindocumentproperties", Some("Workbook"))
             | ("item", Some("DocumentProperties")) => &["index"],

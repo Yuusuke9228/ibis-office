@@ -642,6 +642,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("Orientation", "XlPageOrientation"),
                 property("Order", "XlOrder"),
                 property("PrintErrors", "XlPrintErrors"),
+                property("PrintQuality", "([Index]) As Variant"),
                 property("PaperSize", "XlPaperSize"),
                 property("PrintArea", "String"),
                 property("PrintTitleRows", "String"),
