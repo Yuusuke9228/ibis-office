@@ -545,6 +545,10 @@ impl WorksheetHost<'_> {
                 })
             }
             "hasdatalabels" => Value::Boolean(series.labels.is_some()),
+            "hasleaderlines" if matches!(kind, ChartType::Pie { .. }) => {
+                Value::Boolean(series.labels.as_ref().and_then(|labels| labels.show_leader_lines).unwrap_or(false))
+            }
+            "hasleaderlines" => return Err(labels::pie_leader_lines_error()),
             "values" => series_array(series.values.iter().map(number).collect())?,
             "bubblesizes" if matches!(kind, ChartType::Bubble { .. }) => {
                 let reference = chart.cell_refs.get(index).and_then(|references| references.sizes.as_deref());
@@ -1068,8 +1072,12 @@ impl WorksheetHost<'_> {
         value: Value,
     ) -> Result<(), HostError> {
         if let Some((slot, index)) = self.series_identity(object) {
-            if name == "hasdatalabels" && args.is_empty() {
-                return self.set_series_has_labels(slot, index, value);
+            if args.is_empty() {
+                match name {
+                    "hasdatalabels" => return self.set_series_has_labels(slot, index, value),
+                    "hasleaderlines" => return self.set_pie_leader_lines(slot, index, value),
+                    _ => {}
+                }
             }
             return self.set_chart_series_member(slot, index, name, args, value);
         }
@@ -2976,6 +2984,50 @@ Sub InspectLayout()
 End Sub
 "#, "InspectLayout", &[]).unwrap();
         assert_eq!(result.immediate_output, ["True"]);
+    }
+
+    #[test]
+    fn vba_pie_leader_lines_persist_without_affecting_label_contents() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Pie)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Configure()
+    Dim item As Series
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Debug.Print item.HasLeaderLines
+    item.HasDataLabels = True
+    item.DataLabels.ShowCategoryName = True
+    item.HasLeaderLines = True
+    Call ReadBack
+End Sub
+Sub Disable()
+    ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1).HasLeaderLines = False
+    Call ReadBack
+End Sub
+Sub ReadBack()
+    Dim item As Series
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Debug.Print item.HasLeaderLines, item.DataLabels.ShowValue, item.DataLabels.ShowCategoryName
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "Configure", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False", "True\tTrue\tTrue"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let opened = open(saved).unwrap();
+        let mut reopened = Document::new(opened.presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, code, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue\tTrue"]);
+        let result = run_workbook_macro(&mut reopened, sheet, code, "Disable", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False\tTrue\tTrue"]);
+        let saved = opened.source.save(reopened.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        assert_eq!(
+            run_workbook_macro(&mut reopened, sheet, code, "ReadBack", &[]).unwrap().immediate_output,
+            ["False\tTrue\tTrue"],
+        );
     }
 
     #[test]

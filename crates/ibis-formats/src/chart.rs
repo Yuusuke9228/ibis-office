@@ -1092,6 +1092,7 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
         show_category: series_show_category,
         show_series_name: series_show_series_name,
         show_bubble_size: series_show_bubble_size,
+        show_leader_lines: val_bool(node, "showLeaderLines"),
         separator: child(node, "separator").and_then(|s| s.text()).map(str::to_string),
         position: val(node, "dLblPos").map(label_position),
         format,

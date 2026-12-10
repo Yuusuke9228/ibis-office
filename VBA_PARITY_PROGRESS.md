@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Pie series now load, save and expose HasLeaderLines. The renderer connects a moved outside label to its slice and stops at the label edge. Four VBA data-label tests and the renderer geometry test passed (`target/vba-gates-14/VbaPieLeaderLines.log`, `VbaPieLeaderGeometry.log`). LeaderLines formatting, other chart types and Excel placement comparison remain open. See [Series.HasLeaderLines](https://learn.microsoft.com/en-us/office/vba/api/excel.series.hasleaderlines).
+
 - The macro recorder now replays freeze, unfreeze and split-pane changes on the recorded worksheet. Split creation, removal and dragging use the recorded edit path. Generated VBA activates the target before applying window settings, and a regression checks that another sheet keeps its view while the target is changed and Undo restores it. All 23 recorder tests passed (`target/vba-gates-14/VbaRecordingPaneChanges.log`). Native Excel replay comparison is pending.
 
 - Workbook.FileFormat now reads the main OOXML part type, including XLSX, XLSM, XLTX, XLTM and XLAM. A read-only workbook exposes VBA code names and worksheet visibility, and opening a template as a read-only reference requires Editable:=True. The four Rust tests passed, including a renamed macro package, a VeryHidden sheet and a template (`target/vba-gates-14/VbaWorkbookTemplateMetadata.log`). Cross-book writes, new workbooks created from templates, and Excel comparison remain open. See [Workbook.FileFormat](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.fileformat).

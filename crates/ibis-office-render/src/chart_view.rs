@@ -661,6 +661,18 @@ fn whole_percentages(values: &[Option<ibis_doc_model::Number>]) -> Option<Vec<Op
 
 /// Whether a pie's data label, with no `c:separator`, stands on two lines: a category name with the percentage and nothing else (PowerPoint 16.0.20527.20088's PDFs of every
 /// pair and triple of category name, value, percentage and series name, at bestFit, outEnd and ctr: all the others are joined with ", ").
+fn pie_leader_edge(
+    rim: (f32, f32),
+    center: (f32, f32),
+    width: f32,
+    height: f32,
+) -> Option<(f32, f32)> {
+    let dx = center.0 - rim.0;
+    let dy = center.1 - rim.1;
+    let distance = (dx.abs() / (width / 2.).max(1.)).max(dy.abs() / (height / 2.).max(1.));
+    (distance > 1.).then(|| (center.0 - dx / distance, center.1 - dy / distance))
+}
+
 fn pie_label_on_two_lines(labels: &ibis_doc_model::DataLabels) -> bool {
     labels.separator.is_none() && labels.show_category && labels.show_percent && !labels.show_value && !labels.show_series_name
 }
@@ -1781,7 +1793,25 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                             };
                             (cx + r * mid.cos(), cy + r * yk * mid.sin(), Anchor::Center)
                         };
+                        let label_index = labels.len();
                         push_label(&mut labels, series, ci, value, total, LabelPosition::BestFit, (w, h, plot), px_per_point, res, place);
+                        if matches!(group.kind, ChartType::Pie { .. })
+                            && series.labels.as_ref().is_some_and(|labels| {
+                                labels.show_leader_lines == Some(true)
+                                    && labels.points.iter().any(|point| point.index == ci && point.offset != (0, 0))
+                            })
+                            && let Some(label) = labels.get(label_index)
+                        {
+                            let rim = (cx + radius * mid.cos(), cy + radius * yk * mid.sin());
+                            let text_width = text_width(&label.text, &label.style, px_per_point);
+                            let text_height = label_line(&label.text, &label.style, px_per_point, res)
+                                * label.text.lines().count().max(1) as f32;
+                            let outside = (label.x - cx).hypot((label.y - cy) / yk.max(0.01)) > radius;
+                            if outside && let Some(edge) = pie_leader_edge(rim, (label.x, label.y), text_width, text_height) {
+                                let gray = hsla(ibis_doc_model::Color::opaque(ibis_doc_model::Rgb(0x808080)));
+                                marks.push(Mark::Stroke(vec![rim, edge], 0.75 * px_per_point, gray));
+                            }
+                        }
                         angle += sweep;
                     }
                 }
@@ -5401,6 +5431,13 @@ fn draw_trendline(
 mod plot_left_tests {
     use super::gap_em;
     use crate::font_metrics::office_metrics;
+
+    #[test]
+    fn pie_leader_line_stops_at_the_label_edge() {
+        assert_eq!(super::pie_leader_edge((8., 10.), (30., 10.), 12., 8.), Some((24., 10.)));
+        assert_eq!(super::pie_leader_edge((10., 8.), (10., 30.), 12., 8.), Some((10., 26.)));
+        assert_eq!(super::pie_leader_edge((28., 10.), (30., 10.), 12., 8.), None);
+    }
 
     /// Windows PowerPoint's gap between the category labels and the axis of a horizontal bar chart, in ems of its size (the measured value over the size; 18 typefaces x 3 sizes in
     /// `tasks/doc/requests/2026-11-19-098-gapr-fonts-result.md`, the first column of each pair): the formula from the typeface's Windows ascent and descent gives it to 0.002 em.

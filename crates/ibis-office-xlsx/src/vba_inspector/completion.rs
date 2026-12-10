@@ -994,6 +994,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("Points", Points, "([Index]) As Object"),
                     method("DataLabels", DataLabels, "([Index]) As Object"),
                     property("HasDataLabels", "Boolean"),
+                    property("HasLeaderLines", "Boolean"),
                     property("ApplyDataLabels", "([Type], [LegendKey], [AutoText], [HasLeaderLines], [ShowSeriesName], [ShowCategoryName], [ShowValue], [ShowPercentage], [ShowBubbleSize], [Separator])"),
                 ]
             }

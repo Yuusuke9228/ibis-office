@@ -337,6 +337,17 @@ fn write_label_metadata(
     old: Option<&ibis_doc_model::DataLabels>,
     new: &ibis_doc_model::DataLabels,
 ) {
+    if old.and_then(|old| old.show_leader_lines) != new.show_leader_lines {
+        let existing = doc.child(labels, "showLeaderLines");
+        if let Some(enabled) = new.show_leader_lines {
+            let node = existing.unwrap_or_else(|| {
+                ordered_label_child(doc, labels, prefix, "showLeaderLines")
+            });
+            doc.set_attr(node, "val", if enabled { "1" } else { "0" });
+        } else if let Some(node) = existing {
+            doc.detach(node);
+        }
+    }
     if old.and_then(|old| old.format.as_ref()) != new.format.as_ref() {
         match &new.format {
             Some(code) => {

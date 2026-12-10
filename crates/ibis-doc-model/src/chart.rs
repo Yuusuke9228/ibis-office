@@ -218,6 +218,7 @@ pub struct DataLabels {
     pub show_category: bool,
     pub show_series_name: bool,
     pub show_bubble_size: bool,
+    pub show_leader_lines: Option<bool>,
     /// The text between the parts of a label (`c:separator`); `None` is ", ".
     pub separator: Option<String>,
     pub position: Option<LabelPosition>,

@@ -61,6 +61,10 @@ fn unavailable() -> HostError {
     HostError::new(1004, "The chart series has no data labels")
 }
 
+pub(super) fn pie_leader_lines_error() -> HostError {
+    HostError::new(1004, "Leader lines require a pie chart")
+}
+
 impl WorksheetHost<'_> {
     pub(in crate::vba_host) fn labels_identity(
         &self,
@@ -397,6 +401,26 @@ impl WorksheetHost<'_> {
                 });
             } else {
                 *labels = None;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn set_pie_leader_lines(
+        &mut self,
+        slot: u64,
+        index: usize,
+        value: Value,
+    ) -> Result<(), HostError> {
+        let enabled = address_flag(Some(&value), false)?;
+        self.update_labels(slot, index, |kind, labels| {
+            if !matches!(kind, ChartType::Pie { .. }) {
+                return Err(pie_leader_lines_error());
+            }
+            if let Some(labels) = labels.as_mut() {
+                labels.show_leader_lines = Some(enabled);
+            } else if enabled {
+                return Err(HostError::new(1004, "Add pie data labels before enabling leader lines"));
             }
             Ok(())
         })
