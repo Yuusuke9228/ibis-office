@@ -46,6 +46,7 @@ fn for_sheet(command: &SheetCommand, to: SlideId) -> Option<SheetCommand> {
         | SheetCommand::SetHyperlink { .. }
         | SheetCommand::SetValidation { .. }
         | SheetCommand::AddConditional { .. }
+        | SheetCommand::AddConditionals { .. }
         | SheetCommand::PasteCells { .. }
         | SheetCommand::ClearFormats { .. }
         | SheetCommand::SetSize { .. }
@@ -67,6 +68,7 @@ fn for_sheet(command: &SheetCommand, to: SlideId) -> Option<SheetCommand> {
         | SheetCommand::SetHyperlink { sheet, .. }
         | SheetCommand::SetValidation { sheet, .. }
         | SheetCommand::AddConditional { sheet, .. }
+        | SheetCommand::AddConditionals { sheet, .. }
         | SheetCommand::Insert { sheet, .. }
         | SheetCommand::Delete { sheet, .. }
         | SheetCommand::InsertOrDeleteCells { sheet, .. } => *sheet = to,
@@ -113,6 +115,7 @@ pub(crate) fn sheet_target(command: &SheetCommand) -> Option<SlideId> {
         | SheetCommand::SetHyperlink { sheet, .. }
         | SheetCommand::SetValidation { sheet, .. }
         | SheetCommand::AddConditional { sheet, .. }
+        | SheetCommand::AddConditionals { sheet, .. }
         | SheetCommand::Insert { sheet, .. }
         | SheetCommand::Delete { sheet, .. }
         | SheetCommand::InsertOrDeleteCells { sheet, .. } => Some(*sheet),

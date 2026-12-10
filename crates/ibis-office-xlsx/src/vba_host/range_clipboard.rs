@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use ibis_doc_model::{
     CellRange, Command, Hyperlink, SheetCommand, SlideId,
-    sheet::{CfKind, CfValue, ConditionalFormat, ranges_from_cells},
+    sheet::{CfKind, CfRule, CfValue, ConditionalFormat, ranges_from_cells},
 };
 use ibis_vba::{HostError, Value};
 
@@ -518,15 +518,17 @@ impl WorksheetHost<'_> {
             cut_elsewhere: false,
             spill_ghosts,
         };
-        let conditional = sheet
-            .conditional
-            .iter()
-            .filter(|format| {
-                !format.rules.is_empty()
-                    && format.ranges.iter().any(|&area| range.intersection(area).is_some())
-            })
-            .cloned()
-            .collect();
+        let conditional = sheet.conditional.iter().filter(|format| {
+            !format.rules.is_empty()
+                && format.ranges.iter().any(|&area| range.intersection(area).is_some())
+        });
+        let conditional_bytes = conditional.clone()
+            .flat_map(|format| format.rules.iter())
+            .map(conditional_text_bytes).sum::<usize>();
+        if text_bytes.saturating_add(conditional_bytes) > MAX_CELL_TEXT_BYTES {
+            return Err(HostError::new(14, "VBA conditional format copy exceeds the text budget"));
+        }
+        let conditional = conditional.cloned().collect();
         Ok(CopiedRange { clip, hyperlinks, conditional })
     }
 
@@ -570,7 +572,7 @@ impl WorksheetHost<'_> {
             self.commands.extend(commands);
             return Ok(());
         }
-        let (mut plan, text_bytes) = self.prepare_paste_clip(
+        let (mut plan, mut text_bytes) = self.prepare_paste_clip(
             worksheet,
             areas,
             copied,
@@ -583,8 +585,13 @@ impl WorksheetHost<'_> {
             if sheet.protection.as_ref().is_some_and(|protection| !protection.allowed.format_cells) {
                 return Err(HostError::new(1004, "Worksheet protection restricts conditional formatting"));
             }
-            let formats = paste_conditional_formats(copied, worksheet, &plan.areas, options.transpose)?;
-            plan.append_metadata(formats);
+            let (formats, format_bytes) = paste_conditional_formats(
+                copied, &plan.areas, options.transpose, MAX_CELL_TEXT_BYTES - self.text_bytes - text_bytes,
+            )?;
+            if !formats.is_empty() {
+                plan.append_metadata(vec![Command::Sheet(SheetCommand::AddConditionals { sheet: worksheet, formats })]);
+                text_bytes += format_bytes;
+            }
         }
         if plan.is_empty() {
             return Ok(());
@@ -659,12 +666,31 @@ impl WorksheetHost<'_> {
     }
 }
 
+fn conditional_text_bytes(rule: &CfRule) -> usize {
+    let threshold = |value: &CfValue| value.kind.len() + value.value.as_ref().map_or(0, String::len);
+    let formula = match &rule.kind {
+        CfKind::Expression(formula) => formula.len(),
+        CfKind::TimePeriod { period, formula } => period.len() + formula.len(),
+        CfKind::CellIs { operator, formulas } => operator.len() + formulas.iter().map(String::len).sum::<usize>(),
+        CfKind::ColorScale(points) => points.iter().map(|(value, _)| threshold(value)).sum(),
+        CfKind::DataBar { min, max, .. } => threshold(min) + threshold(max),
+        CfKind::IconSet { set, values, icons, .. } => set.len()
+            + values.iter().map(threshold).sum::<usize>()
+            + icons.iter().flatten().map(|icon| icon.set.len()).sum::<usize>(),
+        _ => 0,
+    };
+    formula + rule.style.as_ref().map_or(0, |style| {
+        style.number_format.as_ref().map_or(0, String::len)
+            + style.pattern.as_ref().map_or(0, |(name, _, _)| name.len())
+    })
+}
+
 fn paste_conditional_formats(
     copied: &CopiedRange,
-    worksheet: SlideId,
     areas: &[CellRange],
     transpose: bool,
-) -> Result<Vec<Command>, HostError> {
+    available_text: usize,
+) -> Result<(Vec<ConditionalFormat>, usize), HostError> {
     let source = copied.clip.range;
     let height = source.last_row - source.first_row + 1;
     let width = source.last_column - source.first_column + 1;
@@ -677,7 +703,14 @@ fn paste_conditional_formats(
     if work.saturating_mul(tiles.len()) > MAX_RANGE_COMBINATION_CHECKS {
         return Err(HostError::new(28, "VBA conditional format paste limit exceeded"));
     }
+    let bytes = copied.conditional.iter().flat_map(|format| format.rules.iter())
+        .map(conditional_text_bytes).sum::<usize>();
+    let text_error = || HostError::new(14, "VBA conditional format paste exceeds the text budget");
+    if bytes.saturating_mul(tiles.len()) > available_text {
+        return Err(text_error());
+    }
     let mut formats = Vec::new();
+    let mut text_bytes = 0usize;
     for format in &copied.conditional {
         if format.rules.iter().any(|rule| matches!(rule.kind, CfKind::Other)) {
             return Err(HostError::new(1004, "The conditional rule cannot be copied safely"));
@@ -718,6 +751,10 @@ fn paste_conditional_formats(
                     CfKind::IconSet { values, .. } => values.iter_mut().for_each(shift_value),
                     _ => {}
                 }
+                text_bytes = text_bytes.saturating_add(conditional_text_bytes(&rule));
+                if text_bytes > available_text {
+                    return Err(text_error());
+                }
                 formats.push((rule.priority, ConditionalFormat {
                     source_index: None,
                     ranges: ranges.clone(),
@@ -727,9 +764,7 @@ fn paste_conditional_formats(
         }
     }
     formats.sort_by_key(|(priority, _)| *priority);
-    Ok(formats.into_iter().map(|(_, format)| {
-        Command::Sheet(SheetCommand::AddConditional { sheet: worksheet, format })
-    }).collect())
+    Ok((formats.into_iter().map(|(_, format)| format).collect(), text_bytes))
 }
 
 fn link_text_bytes(link: &Hyperlink) -> usize {
@@ -916,6 +951,27 @@ End Sub
         let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
         check(&ibis_formats::open(bytes).unwrap().presentation);
         assert!(document.undo());
+        assert_eq!(document.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_conditional_paste_checks_the_entire_formula_budget_before_writing_cells() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Range("A1").Value2 = 7
+    Range("A1").FormatConditions.Add Type:=xlExpression, Formula1:="=LEN(""" & String(6000, "a") & """)>0"
+End Sub
+Sub TryPaste()
+    Range("A1").Copy
+    Range("B1:B2048").PasteSpecial Paste:=xlPasteAllMergingConditionalFormats
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "Seed", &[]).unwrap();
+        let original = document.presentation().clone();
+        let error = run_workbook_macro(&mut document, sheet, source, "TryPaste", &[]).unwrap_err();
+        assert!(matches!(error, super::super::WorkbookMacroError::Runtime(error) if error.number == 14));
         assert_eq!(document.presentation(), &original);
     }
 

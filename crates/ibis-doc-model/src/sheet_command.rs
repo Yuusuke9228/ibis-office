@@ -395,6 +395,8 @@ pub enum SheetCommand {
     SortColumnsByKeys { sheet: SlideId, range: CellRange, keys: Vec<(u32, SortBy)>, header: bool, match_case: bool },
     /// A conditional format added (after the others, its rules last in priority).
     AddConditional { sheet: SlideId, format: crate::sheet::ConditionalFormat },
+    /// Add multiple conditional formats as one worksheet edit, in priority order.
+    AddConditionals { sheet: SlideId, formats: Vec<crate::sheet::ConditionalFormat> },
     /// Replace a conditional format, keeping its place in the rule order.
     UpdateConditional { sheet: SlideId, index: usize, format: crate::sheet::ConditionalFormat },
     /// Duplicate a conditional formatting rule, placing it adjacent in evaluation order.
@@ -1399,19 +1401,11 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         SheetCommand::ClearSparklines { sheet: slide, ranges, whole_group } => apply_clear_sparklines(presentation, slide, ranges, whole_group),
         SheetCommand::ApplySubtotal { sheet: slide, params } => apply_subtotal(presentation, slide, params),
         SheetCommand::RemoveSubtotal { sheet: slide, range } => apply_remove_subtotal(presentation, slide, range),
-        SheetCommand::AddConditional { sheet: slide, mut format } => {
-            let inverse = snapshot(presentation);
-            let sheet = sheet_mut(presentation, slide)?;
-            if format.ranges.is_empty() || format.rules.is_empty() || format.ranges.iter().any(|r| r.first_row > r.last_row || r.first_column > r.last_column || r.last_row >= 1_048_576 || r.last_column >= 16_384) {
-                return Err(EditError::IndexOutOfRange);
-            }
-            let next = sheet.conditional.iter().flat_map(|c| c.rules.iter().map(|r| r.priority)).max().unwrap_or(0).checked_add(1).ok_or(EditError::IndexOutOfRange)?;
-            for (i, r) in format.rules.iter_mut().enumerate() {
-                r.priority = next.checked_add(i as u32).ok_or(EditError::IndexOutOfRange)?;
-            }
-            format.source_index = None;
-            sheet.conditional.push(format);
-            Ok(inverse)
+        SheetCommand::AddConditional { sheet, format } => {
+            add_conditional_formats(presentation, sheet, vec![format])
+        }
+        SheetCommand::AddConditionals { sheet, formats } => {
+            add_conditional_formats(presentation, sheet, formats)
         }
         SheetCommand::UpdateConditional { sheet: slide, index, mut format } => {
             let inverse = snapshot(presentation);
@@ -1742,6 +1736,34 @@ pub fn sheet_mut(presentation: &mut Presentation, slide: SlideId) -> Result<&mut
 }
 
 /// The worksheet on `slide`, to change only its zoom (leaving `cells.content_id()` unchanged).
+fn add_conditional_formats(
+    presentation: &mut Presentation,
+    slide: SlideId,
+    mut formats: Vec<crate::sheet::ConditionalFormat>,
+) -> Result<Command, EditError> {
+    if formats.is_empty() || formats.iter().any(|format| {
+        format.ranges.is_empty() || format.rules.is_empty() || format.ranges.iter().any(|range| {
+            range.first_row > range.last_row || range.first_column > range.last_column
+                || range.last_row >= 1_048_576 || range.last_column >= 16_384
+        })
+    }) {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let inverse = snapshot(presentation);
+    let sheet = sheet_mut(presentation, slide)?;
+    let mut priority = sheet.conditional.iter().flat_map(|format| format.rules.iter())
+        .map(|rule| rule.priority).max().unwrap_or(0);
+    for format in &mut formats {
+        format.source_index = None;
+        for rule in &mut format.rules {
+            priority = priority.checked_add(1).ok_or(EditError::IndexOutOfRange)?;
+            rule.priority = priority;
+        }
+    }
+    sheet.conditional.extend(formats);
+    Ok(inverse)
+}
+
 fn sheet_zoom_mut(presentation: &mut Presentation, slide: SlideId) -> Result<&mut Sheet, EditError> {
     let s = presentation.slide_mut(slide).ok_or(EditError::NoSuchSlide(slide))?;
     let Some(shape) = s.shapes.iter_mut().find(|sh| matches!(sh.kind, ShapeKind::Sheet(_))) else {
