@@ -2178,7 +2178,7 @@ impl SlideEditor {
         if let Some(form) = &panel.live {
             return Some(live_form::panel(form, cx));
         }
-        if let Some(current) = panel.active_modeless_form
+        if let Some(current) = panel.inline_modeless_form()
             && let Some(form) = panel.modeless_forms.get(&current)
         {
             return Some(form.panel(Some((current, &panel.modeless_forms)), cx));
@@ -3646,7 +3646,7 @@ impl VbaInspector {
         self.debug_input = None;
         self.debug_message = None;
         self.debug_form = None;
-        self.modeless_forms.clear();
+        self.modeless_forms.retain(|_, form| form.is_native());
         self.active_modeless_form = None;
         self.debug_expression = None;
         self.live = None;

@@ -15,7 +15,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Root};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -1022,7 +1022,7 @@ fn append_control_widgets(
                 move |editor, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Change
                         if !editor.is_sheet_range_pick_target(&input)
-                            && editor.inspected_vba_active_text_mode(index, false) =>
+                            && editor.inspected_vba_active_text_mode(index, false, window) =>
                     {
                         editor.inspected_vba_form_action(
                             index,
@@ -1031,10 +1031,10 @@ fn append_control_widgets(
                             cx,
                         )
                     }
-                    InputEvent::Focus if editor.inspected_vba_active_text_mode(index, false) => {
+                    InputEvent::Focus if editor.inspected_vba_active_text_mode(index, false, window) => {
                         editor.inspected_vba_form_input_focus(index, true, window, cx)
                     }
-                    InputEvent::Blur if editor.inspected_vba_active_text_mode(index, false) => {
+                    InputEvent::Blur if editor.inspected_vba_active_text_mode(index, false, window) => {
                         editor.inspected_vba_form_input_focus(index, false, window, cx)
                     }
                     _ => {}
@@ -1051,7 +1051,7 @@ fn append_control_widgets(
                     &textarea,
                     window,
                     move |editor, textarea, event: &InputEvent, window, cx| {
-                        if !editor.inspected_vba_active_text_mode(index, true) {
+                        if !editor.inspected_vba_active_text_mode(index, true, window) {
                             return;
                         }
                         match event {
@@ -1114,6 +1114,7 @@ fn append_control_widgets(
 pub(super) struct ModalFormPrompt {
     pub(super) instance: u64,
     model: RuntimeForm,
+    native_window: Option<AnyWindowHandle>,
     inputs: Vec<Option<FormInput>>,
     scrollbars: Vec<Option<Entity<SliderState>>>,
     subscriptions: Vec<Subscription>,
@@ -1126,6 +1127,8 @@ pub(super) struct ModalFormPrompt {
 }
 
 impl ModalFormPrompt {
+    pub(super) fn is_native(&self) -> bool { self.native_window.is_some() }
+
     pub(super) fn new(
         instance: u64,
         model: RuntimeForm,
@@ -1140,6 +1143,7 @@ impl ModalFormPrompt {
         let mut prompt = Self {
             instance,
             model,
+            native_window: None,
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             subscriptions: Vec::new(),
@@ -1353,11 +1357,11 @@ impl ModalFormPrompt {
         })
     }
 
-    pub(super) fn panel(
+    fn body(
         &self,
         modeless: Option<(u64, &std::collections::BTreeMap<u64, Self>)>,
         cx: &mut Context<SlideEditor>,
-    ) -> SidebarPanel {
+    ) -> Div {
         let view = FormView {
             instance: Some(self.instance),
             model: &self.model,
@@ -1377,6 +1381,7 @@ impl ModalFormPrompt {
             .map(|(current, forms)| {
                 let buttons = forms
                     .iter()
+                    .filter(|(_, form)| form.native_window.is_none())
                     .map(|(&id, form)| {
                         let label = form.model.caption.clone();
                         let button =
@@ -1399,7 +1404,7 @@ impl ModalFormPrompt {
                     .collect::<Vec<_>>();
                 h_flex().gap_2().children(buttons)
             });
-        let body = v_flex()
+        v_flex()
             .children(choices)
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
@@ -1408,9 +1413,18 @@ impl ModalFormPrompt {
                     cx.stop_propagation();
                 }
             }))
-            .child(render_controls(&view, None, surface, &pointer, cx));
+            .child(render_controls(&view, None, surface, &pointer, cx))
+    }
+
+
+    pub(super) fn panel(
+        &self,
+        modeless: Option<(u64, &std::collections::BTreeMap<u64, Self>)>,
+        cx: &mut Context<SlideEditor>,
+    ) -> SidebarPanel {
+        let body = self.body(modeless, cx);
         let panel = SidebarPanel::with_footer(
-            view.model.caption.clone(),
+            self.model.caption.clone(),
             body.into_any_element(),
             action_bar().action(
                 ActionDefinition::new("vba-close-program-form", "", ActionButtonKind::Normal)
@@ -1611,6 +1625,58 @@ pub(crate) fn apply_control_action(
     Ok(Some(FormControlEvents { changed, control: name, action: action_event, index: click_index }))
 }
 
+impl super::VbaInspector {
+    pub(super) fn inline_modeless_form(&self) -> Option<u64> {
+        self.active_modeless_form.filter(|id| {
+            self.modeless_forms.get(id).is_some_and(|form| form.native_window.is_none())
+        }).or_else(|| {
+            self.modeless_forms.iter().rev()
+                .find_map(|(&id, form)| form.native_window.is_none().then_some(id))
+        })
+    }
+
+    fn native_modeless_form(&self, window: &Window) -> Option<u64> {
+        let target = window.window_handle();
+        self.modeless_forms.iter().find_map(|(&id, form)| {
+            (form.native_window == Some(target)).then_some(id)
+        })
+    }
+
+    fn modeless_form_at(&self, window: &Window) -> Option<u64> {
+        self.native_modeless_form(window).or_else(|| self.inline_modeless_form())
+    }
+}
+
+struct ModelessFormWindow {
+    editor: WeakEntity<SlideEditor>,
+    instance: u64,
+    ready: Rc<Cell<bool>>,
+}
+
+impl Render for ModelessFormWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let instance = self.instance;
+        let view = self.ready.get().then(|| self.editor.update(cx, |editor, cx| {
+            let panel = editor.wb().panels.vba_inspector.as_ref()?;
+            panel.loaded.as_ref()?;
+            let form = panel.modeless_forms.get(&instance)?;
+            if form.native_window != Some(window.window_handle()) {
+                return None;
+            }
+            Some(form.body(None, cx).into_any_element())
+        }).ok().flatten()).flatten();
+        if view.is_none() && self.ready.get() {
+            window.remove_window();
+        }
+        v_flex()
+            .size_full()
+            .overflow_hidden()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .children(view)
+    }
+}
+
 #[ibis_office_macros::editor_ext(LiveFormExt)]
 impl SlideEditor {
     pub(crate) fn sync_modeless_control_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1632,24 +1698,129 @@ impl SlideEditor {
     }
 
     pub(crate) fn refresh_modeless_vba_forms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return; };
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return };
         let mut snapshots = panel.loaded.as_ref().map_or_else(Vec::new, |(_, runner, _)| runner.modeless_forms());
         for (_, form) in &mut snapshots {
             form.refresh_control_sources(self.document.presentation());
         }
-        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return; };
-        panel.modeless_forms.retain(|id, _| snapshots.iter().any(|(current, _)| id == current));
+        let owner = cx.weak_entity();
+        let current = window.window_handle();
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        panel.modeless_forms.retain(|id, form| {
+            if snapshots.iter().any(|(current, _)| id == current) {
+                return true;
+            }
+            if let Some(handle) = form.native_window {
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                });
+            }
+            false
+        });
         for (id, model) in snapshots {
             if let Some(form) = panel.modeless_forms.get_mut(&id) {
-                form.refresh(model, None, window, cx);
+                if let Some(handle) = form.native_window.filter(|handle| *handle != current) {
+                    let owner = owner.clone();
+                    cx.defer(move |cx| {
+                        let _ = handle.update(cx, |_, native, cx| {
+                            let _ = owner.update(cx, |editor, cx| {
+                                let Some(form) = editor.wb_mut().panels.vba_inspector.as_mut()
+                                    .and_then(|panel| panel.modeless_forms.get_mut(&id))
+                                    .filter(|form| form.native_window == Some(handle))
+                                else { return };
+                                native.set_window_title(&model.caption);
+                                form.refresh(model, None, native, cx);
+                                cx.notify();
+                            });
+                        });
+                    });
+                } else {
+                    if form.native_window.is_some() {
+                        window.set_window_title(&model.caption);
+                    }
+                    form.refresh(model, None, window, cx);
+                }
             } else {
                 panel.modeless_forms.insert(id, ModalFormPrompt::new(id, model, None, window, cx));
                 panel.active_modeless_form = Some(id);
+                if !cfg!(target_family = "wasm") {
+                    let owner = owner.clone();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |editor, cx| editor.open_native_modeless_form(id, cx));
+                    });
+                }
             }
         }
-        if panel.active_modeless_form.is_none_or(|current| !panel.modeless_forms.contains_key(&current)) {
-            panel.active_modeless_form = panel.modeless_forms.last_key_value().map(|(&id, _)| id);
+        panel.active_modeless_form = panel.inline_modeless_form();
+    }
+
+    fn open_native_modeless_form(&mut self, instance: u64, cx: &mut Context<Self>) {
+        let Some(model) = self.wb().panels.vba_inspector.as_ref()
+            .and_then(|panel| panel.modeless_forms.get(&instance))
+            .filter(|form| form.native_window.is_none())
+            .map(|form| form.model.clone())
+        else { return };
+        let owner = cx.weak_entity();
+        let observer = owner.clone();
+        let ready = Rc::new(Cell::new(false));
+        let view_ready = ready.clone();
+        let size = size(points(model.width).max(px(100.)), points(model.height).max(px(50.)));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(model.caption.clone().into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, move |window, cx| {
+            let close = observer.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                close.update(cx, |editor, cx| {
+                    editor.modeless_vba_form_action(instance, ModalFormAction::Close, window, cx);
+                }).is_err()
+            });
+            let form = cx.new(|cx| {
+                if let Some(owner) = observer.upgrade() {
+                    cx.observe(&owner, |_, _, cx| cx.notify()).detach();
+                    cx.observe_release_in(&owner, window, |_, _, window, _| window.remove_window()).detach();
+                }
+                ModelessFormWindow { editor: observer, instance, ready: view_ready }
+            });
+            cx.new(|cx| Root::new(form, window, cx))
+        });
+        let Ok(handle) = opened else { return };
+        let handle: AnyWindowHandle = handle.into();
+        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut()
+            && let Some(form) = panel.modeless_forms.get_mut(&instance)
+        {
+            form.native_window = Some(handle);
+            panel.active_modeless_form = panel.inline_modeless_form();
         }
+        // Recreate input entities and subscriptions against their actual window.
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                let result = owner.update(cx, |editor, cx| {
+                    let Some(form) = editor.wb_mut().panels.vba_inspector.as_mut()
+                        .and_then(|panel| panel.modeless_forms.get_mut(&instance))
+                        .filter(|form| form.native_window == Some(handle))
+                    else {
+                        window.remove_window();
+                        return;
+                    };
+                    let mut actual = ModalFormPrompt::new(instance, form.model.clone(), None, window, cx);
+                    actual.native_window = Some(handle);
+                    actual.focus.focus(window, cx);
+                    *form = actual;
+                    ready.set(true);
+                    cx.notify();
+                });
+                if result.is_err() {
+                    window.remove_window();
+                }
+            });
+        });
+        cx.notify();
     }
 
     fn modeless_vba_form_action(
@@ -1804,14 +1975,19 @@ impl SlideEditor {
         self.return_form(live, close, window, cx);
     }
 
-    fn inspected_vba_active_text_mode(&self, index: usize, multiline: bool) -> bool {
+    fn inspected_vba_active_text_mode(&self, index: usize, multiline: bool, window: &Window) -> bool {
         self.wb()
             .panels
             .vba_inspector
             .as_ref()
-            .and_then(|panel| panel.debug_form.as_ref().map(|form| &form.model)
-                .or_else(|| panel.live.as_ref().map(|form| &form.model))
-                .or_else(|| panel.active_modeless_form.and_then(|id| panel.modeless_forms.get(&id)).map(|form| &form.model)))
+            .and_then(|panel| {
+                if let Some(id) = panel.native_modeless_form(window) {
+                    return panel.modeless_forms.get(&id).map(|form| &form.model);
+                }
+                panel.debug_form.as_ref().map(|form| &form.model)
+                    .or_else(|| panel.live.as_ref().map(|form| &form.model))
+                    .or_else(|| panel.inline_modeless_form().and_then(|id| panel.modeless_forms.get(&id)).map(|form| &form.model))
+            })
             .and_then(|model| model.controls.get(index))
             .is_some_and(|control| control.editing.multiline == multiline)
     }
@@ -1985,6 +2161,11 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.wb().panels.vba_inspector.as_ref()
+            .is_some_and(|panel| panel.native_modeless_form(window).is_some())
+        {
+            return;
+        }
         if !focused && self.toolbar_search_open == Some("vba-form-combo") {
             // The popup belongs to the combo and can resolve the incomplete edit.
             return;
@@ -2021,14 +2202,16 @@ impl SlideEditor {
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
-        if let Some(form) = panel.debug_form.as_mut() {
+        if panel.native_modeless_form(window).is_none()
+            && let Some(form) = panel.debug_form.as_mut()
+        {
             if let Some(action) = form.pointer_action(phase, input, hovered) {
                 form.respond(action);
                 cx.notify();
             }
             return;
         }
-        if let Some(id) = panel.active_modeless_form
+        if let Some(id) = panel.modeless_form_at(window)
             && let Some(form) = panel.modeless_forms.get_mut(&id)
             && let Some(action) = form.pointer_action(phase, input, hovered)
         {
@@ -2054,7 +2237,9 @@ impl SlideEditor {
         cx: &mut Context<Self>,
     ) {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
-        if let Some(form) = panel.debug_form.as_mut() {
+        if let Some(id) = panel.native_modeless_form(window) {
+            self.modeless_vba_form_action(id, action, window, cx);
+        } else if let Some(form) = panel.debug_form.as_mut() {
             form.respond(action);
             cx.notify();
         } else if let Some(mut form) = panel.live.take() {
@@ -2099,7 +2284,7 @@ impl SlideEditor {
             ));
             self.wb_mut().panels.vba_events = events;
             self.return_form(form, close, window, cx);
-        } else if let Some(id) = panel.active_modeless_form {
+        } else if let Some(id) = panel.inline_modeless_form() {
             self.modeless_vba_form_action(id, action, window, cx);
         }
     }
@@ -2179,6 +2364,9 @@ impl SlideEditor {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return KeyAction::Continue;
         };
+        if panel.native_modeless_form(window).is_some() {
+            return KeyAction::Continue;
+        }
         let Some(form) = panel.live.as_ref() else {
             return KeyAction::Continue;
         };
@@ -2298,8 +2486,11 @@ impl SlideEditor {
             return false;
         }
         let Some(form) = self.wb().panels.vba_inspector.as_ref().and_then(|panel| {
+            if let Some(id) = panel.native_modeless_form(window) {
+                return panel.modeless_forms.get(&id);
+            }
             panel.debug_form.as_ref().or_else(|| {
-                panel.active_modeless_form.and_then(|id| panel.modeless_forms.get(&id))
+                panel.inline_modeless_form().and_then(|id| panel.modeless_forms.get(&id))
             })
         }) else { return false };
         let focused = form.focused_control(window, cx);
@@ -2368,11 +2559,17 @@ impl SlideEditor {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return false;
         };
-        let Some(current) = panel.active_modeless_form.filter(|_| panel.debug_form.is_none()) else {
+        if panel.native_modeless_form(window).is_some() {
+            return false;
+        }
+        let Some(current) = panel.inline_modeless_form().filter(|_| panel.debug_form.is_none()) else {
             return false;
         };
         let forms = &panel.modeless_forms;
         let first_focus = |(&id, form): (&u64, &ModalFormPrompt)| {
+            if form.native_window.is_some() {
+                return None;
+            }
             let target = form_tab_target(&form.model, None, backwards)?;
             form.control_focus_at(target, cx).map(|focus| (id, target, focus))
         };
@@ -2414,6 +2611,14 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((id, form)) = self.wb().panels.vba_inspector.as_ref().and_then(|panel| {
+            let id = panel.native_modeless_form(window)?;
+            Some((id, panel.modeless_forms.get(&id)?))
+        }) {
+            let action = form.action(index, action, window, cx);
+            self.modeless_vba_form_action(id, action, window, cx);
+            return;
+        }
         if let Some(form) = self.wb_mut().panels.vba_inspector.as_mut()
             .and_then(|panel| panel.debug_form.as_mut())
         {
@@ -2423,7 +2628,7 @@ impl SlideEditor {
         }
         if let Some((id, form)) = self.wb().panels.vba_inspector.as_ref()
             .filter(|panel| panel.live.is_none()).and_then(|panel| {
-                let id = panel.active_modeless_form?;
+                let id = panel.inline_modeless_form()?;
                 Some((id, panel.modeless_forms.get(&id)?))
             })
         {
@@ -2490,6 +2695,12 @@ impl SlideEditor {
     }
 
     pub(crate) fn close_inspected_vba_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.wb().panels.vba_inspector.as_ref()
+            .and_then(|panel| panel.native_modeless_form(window))
+        {
+            self.modeless_vba_form_action(id, ModalFormAction::Close, window, cx);
+            return;
+        }
         if let Some(form) = self.wb_mut().panels.vba_inspector.as_mut()
             .and_then(|panel| panel.debug_form.as_mut())
         {
@@ -2498,7 +2709,7 @@ impl SlideEditor {
             return;
         }
         if let Some(id) = self.wb().panels.vba_inspector.as_ref()
-            .filter(|panel| panel.live.is_none()).and_then(|panel| panel.active_modeless_form)
+            .filter(|panel| panel.live.is_none()).and_then(super::VbaInspector::inline_modeless_form)
         {
             self.modeless_vba_form_action(id, ModalFormAction::Close, window, cx);
             return;
@@ -4003,6 +4214,102 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vba_modeless_windows_route_close_to_their_own_form_instance() {
+        use crate::ext::*;
+        use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
+        use gpui_kit::{AppContext, size};
+        use ibis_formats::Kind;
+        use std::sync::Arc;
+
+        static WORKBOOK: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &WORKBOOK)];
+        app_hooks::register(app_hooks::AppHooks {
+            app_init: gpui_kit::component::init,
+            drivers: &DRIVERS,
+        });
+        let code = r#"
+Private first As UserForm1
+Private second As UserForm1
+Sub Main()
+    Set first = New UserForm1
+    first.Caption = "First"
+    first.Show vbModeless
+    Set second = New UserForm1
+    second.Caption = "Second"
+    second.Show vbModeless
+End Sub
+"#;
+        let mut app = gpui_kit::HeadlessAppContext::new(Arc::new(gpui_kit::NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let home = app.open_window(size(px(960.), px(600.)), |window, cx| {
+            cx.new(|cx| SlideEditor::new(ibis_formats::blank(Kind::Workbook), window, cx))
+        }).unwrap();
+        let project = super::super::writer::create_workbook_project(code, "ThisWorkbook", &[])
+            .and_then(super::super::writer::append_blank_form)
+            .unwrap();
+        let mut modules = super::super::inspect_project(project).unwrap();
+        let form = modules.iter_mut().find(|module| module.kind == super::super::ModuleKind::Form).unwrap();
+        form.draft = Some(r#"
+Private hadClose As Boolean
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    If Me.Caption = "First" And Not hadClose Then
+        hadClose = True
+        Cancel = True
+    End If
+End Sub
+"#.into());
+        let entry = modules.iter().position(|module| module.kind == super::super::ModuleKind::Standard).unwrap();
+        let mut runner = super::super::compile_workbook_module(&modules, entry, &[]).unwrap();
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                editor.open_vba_inspector(window, cx);
+                runner.allow_modeless_forms(true);
+                runner.invoke(&mut editor.document, editor.current_slide, "Main", &[]).unwrap();
+                runner.allow_modeless_forms(false);
+                editor.wb_mut().panels.vba_inspector.as_mut().unwrap().loaded = Some((entry, runner, Default::default()));
+                editor.refresh_modeless_vba_forms(window, cx);
+            }).unwrap();
+        });
+        app.run_until_parked();
+
+        let forms = app.update(|cx| {
+            let editor = home.entity(cx).unwrap();
+            let inspector = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+            assert!(inspector.inline_modeless_form().is_none());
+            inspector.modeless_forms.iter().map(|(&id, form)| {
+                (id, form.native_window.unwrap(), form.model.caption.clone())
+            }).collect::<Vec<_>>()
+        });
+        assert_eq!(forms.len(), 2);
+        assert_eq!((&*forms[0].2, &*forms[1].2), ("First", "Second"));
+        for (id, handle, caption) in forms {
+            if caption == "First" {
+                app.update_window(handle, |_, window, cx| {
+                    let editor = home.entity(cx).unwrap();
+                    editor.update(cx, |editor, cx| {
+                        editor.close_inspected_vba_form(window, cx);
+                        let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                        assert_eq!(panel.native_modeless_form(window), Some(id));
+                    });
+                }).unwrap();
+                app.run_until_parked();
+                assert_eq!(app.update(|cx| cx.windows().len()), 3);
+            }
+            app.update_window(handle, |_, window, cx| {
+                let editor = home.entity(cx).unwrap();
+                editor.update(cx, |editor, cx| {
+                    let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                    assert_eq!(panel.native_modeless_form(window), Some(id));
+                    editor.close_inspected_vba_form(window, cx);
+                    assert!(!editor.wb().panels.vba_inspector.as_ref().unwrap().modeless_forms.contains_key(&id));
+                });
+            }).unwrap();
+            app.run_until_parked();
+        }
+        assert_eq!(app.update(|cx| cx.windows().len()), 1);
+    }
+
     use super::{
         ControlAction, ControlKind, ListSelectionGesture, LiveForm, RuntimeForm, WorkbookMacro,
     };

@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Desktop modeless UserForms now open independent windows for each VBA form instance. Input and closing route to the owning instance. The headless UI regression verifies multiple windows and QueryClose cancellation. The fixture-enabled modeless/live-form run passed all 19 tests (`target/vba-gates-14/VbaNativeModelessWindowsWithFixtures.log`). Native GUI comparison and modal VBA execution remain open.
+
 - MSForms ListBox and ComboBox now read the saved ColumnHeads flag, show nonselectable headings from the row above RowSource, and expose the option to VBA and the root and nested form designers. The XLSM regression confirms that toggling a ListBox flag preserves its sibling ComboBox and VBA module. All six selected tests passed with the configured Excel-authored fixture (`target/vba-gates-14/VbaUserFormColumnHeadsWithFixture.log`). Strict VBA Clippy passed (`VbaLatestStrictClippy.log`). Native UI and Excel comparison remain open.
 
 - Classic charts expose Series.Formula, FormulaLocal, FormulaR1C1 and FormulaR1C1Local. VBA can mix worksheet references and literal arrays for labels, X/Y values and bubble sizes. Changes retain the series identity and persist through XLSX save/reopen. Invalid ranges and relative R1C1 addresses leave the chart unchanged. All 24 selected chart tests passed (`target/vba-gates-14/VbaChartSeriesFormulaFinal.log`). Assigning a new plot order, dynamic or external sources, and native comparison remain open. See [Series.FormulaR1C1](https://learn.microsoft.com/en-us/office/vba/api/excel.series.formular1c1).
