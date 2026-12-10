@@ -42,6 +42,13 @@ struct HostArguments<'a> {
     source: Vec<(usize, &'a Expression)>,
 }
 
+fn automation_reference_matches(value: &Value, kind: i16, output_only: bool) -> bool {
+    // IUnknown and IDispatch both bind as a VBA Object. The host keeps the native
+    // descriptor so each pointer still reaches Automation with its proper tag.
+    let kind = if kind == 13 { 9 } else { kind };
+    kind == 12 || value.type_code() == kind || (output_only && *value == Value::Empty)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeError {
     pub number: i32,
@@ -3435,7 +3442,7 @@ impl Run<'_> {
                 _ => None,
             };
             let value = self.read_argument(argument)?;
-            if *kind != 12 && value.type_code() != *kind && !(*output_only && value == Value::Empty) {
+            if !automation_reference_matches(&value, *kind, *output_only) {
                 return Err(self.fail(13, "ByRef Automation argument type mismatch"));
             }
             let reference = slot.as_ref().and_then(|slot| {
@@ -3471,7 +3478,7 @@ impl Run<'_> {
         for (((slot, value), &kind), &output_only) in slots.iter().zip(&mut inputs).zip(&kinds).zip(&outputs_only) {
             if let Some(slot) = slot {
                 *value = self.read_slot(slot)?;
-                if kind != 12 && value.type_code() != kind && !(output_only && *value == Value::Empty) {
+                if !automation_reference_matches(value, kind, output_only) {
                     return Err(self.fail(13, "ByRef Automation argument type changed"));
                 }
             }
@@ -3487,7 +3494,7 @@ impl Run<'_> {
         // Validate every update before changing any VBA variable.
         let mut changes = Vec::new();
         for (((slot, update), original), kind) in slots.into_iter().zip(updates).zip(inputs).zip(kinds) {
-            if kind != 12 && update.type_code() != kind {
+            if !automation_reference_matches(&update, kind, false) {
                 return Err(self.fail(13, "ByRef Automation result type mismatch"));
             }
             if let Some(slot) = slot {

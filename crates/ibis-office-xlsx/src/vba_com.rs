@@ -749,6 +749,8 @@ unsafe fn supplied_writable_parameters(
                 | VT_BOOL
                 | VT_BSTR
                 | VT_ERROR
+                | VT_DISPATCH
+                | VT_UNKNOWN
                 | VT_VARIANT
         ) {
             ty.vt.0
@@ -972,7 +974,24 @@ fn dispatch_references(
             if out {
                 return Ok(Variant::from_parts(kind, VARIANT_0_0_0::default()));
             }
-            let owner = Variant::from_value_with_objects(value, objects)?;
+            let owner = if kind == VT_UNKNOWN {
+                let identity = match value {
+                    Value::Nothing => None,
+                    Value::Object(handle) => Some(
+                        objects
+                            .and_then(|objects| objects.get(*handle))
+                            .ok_or_else(|| HostError::new(13, "Object does not belong to the COM project"))?
+                            .cast::<IUnknown>()
+                            .map_err(|error| HostError::new(13, error.to_string()))?,
+                    ),
+                    _ => return Err(HostError::new(13, "COM ByRef input type mismatch")),
+                };
+                Variant::from_parts(VT_UNKNOWN, VARIANT_0_0_0 {
+                    punkVal: ManuallyDrop::new(identity),
+                })
+            } else {
+                Variant::from_value_with_objects(value, objects)?
+            };
             if kind != VT_VARIANT && unsafe { owner.0.Anonymous.Anonymous.vt } != kind {
                 return Err(HostError::new(13, "COM ByRef input type mismatch"));
             }
@@ -1676,6 +1695,29 @@ mod tests {
             let arguments = unsafe { std::slice::from_raw_parts(parameters.rgvarg, 2) };
             let first = unsafe { &*arguments[1].Anonymous.Anonymous };
             let second = unsafe { &*arguments[0].Anonymous.Anonymous };
+            if matches!(member, 8 | 9) {
+                if first.vt != VARENUM(VT_DISPATCH.0 | VT_BYREF.0)
+                    || second.vt != VARENUM(VT_UNKNOWN.0 | VT_BYREF.0)
+                {
+                    return Err(DISP_E_TYPEMISMATCH.into());
+                }
+                let dispatch = unsafe { first.Anonymous.ppdispVal.as_mut() }.ok_or(E_INVALIDARG)?;
+                let unknown = unsafe { second.Anonymous.ppunkVal.as_mut() }.ok_or(E_INVALIDARG)?;
+                if member == 8 {
+                    if unknown.is_some() {
+                        return Err(E_INVALIDARG.into());
+                    }
+                    *unknown = Some(dispatch.as_ref().ok_or(E_INVALIDARG)?.cast::<IUnknown>()?);
+                    *dispatch = None;
+                } else {
+                    if dispatch.is_some() {
+                        return Err(E_INVALIDARG.into());
+                    }
+                    *dispatch = Some(unknown.as_ref().ok_or(E_INVALIDARG)?.cast::<IDispatch>()?);
+                    *unknown = None;
+                }
+                return Ok(());
+            }
             if member == 7 {
                 let kind = VARENUM(VT_DECIMAL.0 | VT_BYREF.0);
                 if first.vt != kind || second.vt != kind {
@@ -1820,6 +1862,64 @@ mod tests {
         }
         assert!(objects.create("VBScript.RegExp.Unregistered").is_err());
         assert!(objects.member(root, "add", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn vba_com_dispatch_and_unknown_byref_preserve_workbook_object_identity() {
+        struct Probe {
+            objects: Objects,
+            dispatch: IDispatch,
+            original: Value,
+        }
+
+        impl ibis_vba::Host for Probe {
+            fn global(&mut self, name: &str, _: &[Value]) -> Result<Option<Value>, HostError> {
+                Ok(match name {
+                    "probe" => Some(Value::Object(ObjectHandle(1))),
+                    "original" => Some(self.original.clone()),
+                    _ => None,
+                })
+            }
+
+            fn writable_parameters(
+                &self, _: ObjectHandle, name: &str, _: usize,
+            ) -> Result<Vec<(usize, i16, bool)>, HostError> {
+                let restore = name == "restore";
+                Ok(vec![(0, VT_DISPATCH.0 as i16, restore), (1, VT_UNKNOWN.0 as i16, !restore)])
+            }
+
+            fn member_with_references(
+                &mut self,
+                _: ObjectHandle,
+                name: &str,
+                arguments: &[Value],
+                references: &[Option<usize>],
+                values: &[&Value],
+            ) -> Result<(Value, Vec<Value>), HostError> {
+                let restore = name == "restore";
+                invoke_references(
+                    &self.dispatch, if restore { 9 } else { 8 }, DISPATCH_METHOD,
+                    arguments, references, values,
+                    &[(VT_DISPATCH.0 as i16, restore), (VT_UNKNOWN.0 as i16, !restore)],
+                    Some(&self.objects),
+                )
+            }
+        }
+
+        let mut objects = Objects::default();
+        let original = objects.retain_dispatch(ArrayEditor.into(), ObjectKind::RegExp).unwrap();
+        let mut probe = Probe { objects, dispatch: ArrayEditor.into(), original };
+        let result = ibis_vba::parse_module(r#"
+Sub Main()
+    Dim before As Object, after As Object
+    Set before = Original
+    Probe.Exchange before, after
+    Debug.Print before Is Nothing, after Is Original
+    Probe.Restore before, after
+    Debug.Print before Is Original, after Is Nothing
+End Sub
+"#).unwrap().load().unwrap().invoke_with_host("Main", &[], &mut probe).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue", "True\tTrue"]);
     }
 
     #[test]

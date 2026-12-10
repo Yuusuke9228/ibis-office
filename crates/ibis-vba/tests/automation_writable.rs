@@ -18,6 +18,7 @@ impl Host for Outputs {
             "alias" => vec![(0, 3, false), (1, 3, true)],
             "outputs" | "failure" | "invalid" => vec![(0, 3, false), (1, 12, true)],
             "locked" => vec![(0, 3, false)],
+            "objects" | "badobject" => vec![(0, 9, false), (1, 13, true)],
             _ => vec![],
         })
     }
@@ -52,9 +53,49 @@ impl Host for Outputs {
                 Value::Empty,
                 vec![Value::Integer(4), Value::Text("incorrect".into())],
             )),
+            "objects" | "badobject" => {
+                assert_eq!(inputs[0], &Value::Object(ObjectHandle(1)));
+                let output = if name == "objects" {
+                    inputs[0].clone()
+                } else {
+                    Value::Long(12)
+                };
+                Ok((Value::Empty, vec![Value::Nothing, output]))
+            }
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn dispatch_and_unknown_references_accept_object_slots_and_reject_scalar_outputs() {
+    let module = parse_module(
+        r#"
+Sub Run()
+    Dim input As Object, output As Variant
+    Set input = Probe
+    Probe.Objects input, output
+    Debug.Print input Is Nothing, output Is Probe
+    Set input = Probe
+    On Error Resume Next
+    Probe.BadObject input, output
+    Debug.Print Err.Number, input Is Probe, output Is Probe
+    Err.Clear
+    Probe.Objects 12, output
+    Debug.Print Err.Number, output Is Probe
+End Sub
+"#,
+    )
+    .unwrap();
+    let result = module
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut Outputs)
+        .unwrap();
+    assert_eq!(
+        result.immediate_output,
+        ["True\tTrue", "13\tTrue\tTrue", "13\tTrue"]
+    );
 }
 
 #[test]
