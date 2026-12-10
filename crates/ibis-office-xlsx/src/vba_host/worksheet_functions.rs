@@ -520,7 +520,15 @@ impl WorksheetHost<'_> {
             name: function.into(),
             args: arguments,
         };
-        let result = if matrix_output
+        let result = if matches!(function, "FINDB" | "SEARCHB" | "REPLACEB") {
+            let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
+            ctx.dbcs_text = self.ranges.regional_test_profile.map_or_else(
+                || crate::shell::i18n::language() == crate::shell::i18n::Language::Japanese,
+                |(locale, _)| matches!(locale.split(['-', '_']).next(), Some("ja" | "zh" | "ko")),
+            );
+            let result = ctx.eval(&call);
+            ctx.cell_result(result)
+        } else if matrix_output
             || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH" | "IFERROR" | "IFNA" | "CHOOSE" | "FILTERXML")
         {
             let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
@@ -837,6 +845,51 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_byte_text_and_random_integer_methods() {
+        use std::collections::BTreeMap;
+        use super::super::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+
+        let source = r#"
+Sub Probe()
+    Dim wf As WorksheetFunction, sample As Double, i As Long
+    Set wf = WorksheetFunction
+    Range("A1").Value2 = "字B"
+    Debug.Print wf.FindB(Arg2:=Range("A1"), Arg1:="B"), wf.SearchB("~?", "字?")
+    Debug.Print wf.ReplaceB("字B", 2, 1, "X"), VarType(wf.FindB("B", "B"))
+    On Error Resume Next
+    Debug.Print wf.FindB("b", "字B")
+    Debug.Print Err.Number, IsError(Application.SearchB("?", "字", 9))
+    Err.Clear
+    Debug.Print wf.RandBetween(Arg2:=-4, Arg1:=-4), VarType(wf.RandBetween(0, 0))
+    For i = 1 To 50
+        sample = wf.RandBetween(-2, 5)
+        If sample < -2 Or sample > 5 Or Int(sample) <> sample Then Debug.Print "out of bounds"
+    Next
+    Debug.Print wf.RandBetween(3, 2)
+    Debug.Print Err.Number, IsError(Application.RandBetween(3, 2))
+End Sub
+"#;
+        for (locale, positions, replacement) in [("ja-JP", "3\t3", " XB\t5"), ("en-US", "2\t2", "字X\t5")] {
+            let mut document = Document::new(blank(Kind::Workbook));
+            let sheet = document.presentation().slides[0].id;
+            let mut runner = WorkbookMacro::load(source).unwrap();
+            let mut runtime = WorkbookEventRuntime::default();
+            runtime.set_regional_test_profile(locale, true);
+            let output = runtime.dispatch(
+                &mut document,
+                sheet,
+                WorkbookExecution::Procedure {
+                    runner: &mut runner, procedure: "Probe", form: None, arguments: &mut [],
+                },
+                &mut BTreeMap::new(),
+                None,
+                &mut false,
+            ).unwrap();
+            assert_eq!(output.immediate_output, [positions, replacement, "1004\tTrue", "-4\t5", "1004\tTrue"]);
+        }
+    }
 
     #[test]
     fn vba_worksheet_choose_filterxml_and_phonetic_return_typed_results() {

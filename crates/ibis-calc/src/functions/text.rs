@@ -4,8 +4,7 @@
 //! Text functions. Positions and lengths use the legacy UTF-16 convention
 //! (a character outside the BMP counts two). LEN/MID/REPLACE/FIND/SEARCH respect
 //! explicit workbook Compatibility Version 2.
-//! The `B` variants count a
-//! double-byte (full-width) character as two, as the Japanese Excel does.
+//! In double-byte editing mode, the `B` variants count full-width characters as two.
 
 use std::rc::Rc;
 
@@ -22,7 +21,7 @@ pub(crate) const MAX_TEXT: usize = 32767;
 pub(super) fn get(name: &str) -> Option<Func> {
     Some(match name {
         "LEN" => |c, a| texts(c, a, |t, c| number(if c.book.compatibility_version() >= 2 { t.chars().count() } else { t.encode_utf16().count() } as f64)),
-        "LENB" => |c, a| texts(c, a, |t, _| number(t.chars().map(byte_width).sum::<usize>() as f64)),
+        "LENB" => |c, a| texts(c, a, |t, c| number(t.chars().map(|ch| byte_width(ch, c.dbcs_text)).sum::<usize>() as f64)),
         "LOWER" => |c, a| texts(c, a, |t, _| Value::Text(t.to_lowercase())),
         "UPPER" => |c, a| texts(c, a, |t, _| Value::Text(t.to_uppercase())),
         "PROPER" => |c, a| texts(c, a, |t, _| Value::Text(proper(&t))),
@@ -83,10 +82,10 @@ pub(super) fn get(name: &str) -> Option<Func> {
                 Value::Text(t.repeat(n as usize))
             })
         },
-        "FIND" => |c, a| find(c, a, true, true),
-        "FINDB" => |c, a| find(c, a, true, false),
-        "SEARCH" => |c, a| find(c, a, false, true),
-        "SEARCHB" => |c, a| find(c, a, false, false),
+        "FIND" => |c, a| find(c, a, true),
+        "FINDB" => |c, a| find_b(c, a, true),
+        "SEARCH" => |c, a| find(c, a, false),
+        "SEARCHB" => |c, a| find_b(c, a, false),
         "SUBSTITUTE" => substitute,
         "CONCATENATE" => |c, a| {
             c.map_args(a, |_, v| {
@@ -302,9 +301,9 @@ fn limit(s: String) -> Value {
 }
 
 /// Bytes a character takes in the Japanese code page (1 or 2).
-fn byte_width(ch: char) -> usize {
+fn byte_width(ch: char, dbcs: bool) -> usize {
     let c = ch as u32;
-    if c < 0x80 || (0xFF61..=0xFF9F).contains(&c) { 1 } else { 2 }
+    if !dbcs || c < 0x80 || (0xFF61..=0xFF9F).contains(&c) { 1 } else { 2 }
 }
 
 /// A function of one text argument, element by element over arrays.
@@ -416,7 +415,7 @@ fn left_right_b(c: &mut Ctx, a: &[Expr], left: bool) -> Value {
             let mut out = String::new();
             let mut cur_bytes = 0;
             for ch in t.chars() {
-                let w = byte_width(ch);
+                let w = byte_width(ch, c.dbcs_text);
                 if cur_bytes + w <= max_bytes {
                     out.push(ch);
                     cur_bytes += w;
@@ -432,7 +431,7 @@ fn left_right_b(c: &mut Ctx, a: &[Expr], left: bool) -> Value {
             let mut collected = Vec::new();
             let mut cur_bytes = 0;
             for ch in t.chars().rev() {
-                let w = byte_width(ch);
+                let w = byte_width(ch, c.dbcs_text);
                 if cur_bytes + w <= max_bytes {
                     collected.push(ch);
                     cur_bytes += w;
@@ -467,11 +466,11 @@ fn midb(c: &mut Ctx, a: &[Expr]) -> Value {
             return Value::Text(String::new());
         }
         let win_start = start as usize;
-        let win_end = win_start + num_bytes - 1;
+        let win_end = win_start.saturating_add(num_bytes - 1);
         let mut out = String::new();
         let mut cur_byte = 1usize;
         for ch in t.chars() {
-            let w = byte_width(ch);
+            let w = byte_width(ch, c.dbcs_text);
             let b_start = cur_byte;
             let b_end = cur_byte + w - 1;
             cur_byte += w;
@@ -509,13 +508,13 @@ fn replaceb(c: &mut Ctx, a: &[Expr]) -> Value {
         }
         let win_start = start as usize;
         let num_bytes = n as usize;
-        let suffix_start = win_start + num_bytes;
+        let suffix_start = win_start.saturating_add(num_bytes);
 
         let mut prefix = String::new();
         let mut suffix = String::new();
         let mut cur_byte = 1usize;
         for ch in t.chars() {
-            let w = byte_width(ch);
+            let w = byte_width(ch, c.dbcs_text);
             let b_start = cur_byte;
             let b_end = cur_byte + w - 1;
             cur_byte += w;
@@ -594,7 +593,7 @@ fn replace(c: &mut Ctx, a: &[Expr], version_sensitive: bool) -> Value {
     })
 }
 
-fn find(c: &mut Ctx, a: &[Expr], case_sensitive: bool, version_sensitive: bool) -> Value {
+fn find(c: &mut Ctx, a: &[Expr], case_sensitive: bool) -> Value {
     let start_given = a.len() > 2;
     c.map_args(a, |c, v| {
         let (needle, hay) = match (to_text(&v[0]), to_text(&v[1])) {
@@ -609,20 +608,14 @@ fn find(c: &mut Ctx, a: &[Expr], case_sensitive: bool, version_sensitive: bool) 
         } else {
             1.0
         };
-        if version_sensitive && c.book.compatibility_version() >= 2 {
+        if c.book.compatibility_version() >= 2 {
             let h: Vec<char> = hay.chars().collect();
             if start < 1.0 || start as usize > h.len() + usize::from(needle.is_empty()) {
                 return err(CellError::Value);
             }
             let from = start as usize - 1;
-            let found = if case_sensitive {
-                let n: Vec<char> = needle.chars().collect();
-                if n.is_empty() { Some(from) }
-                else { (from..=h.len().saturating_sub(n.len())).find(|&i| h.len() >= n.len() && h[i..i + n.len()] == n[..]) }
-            } else {
-                super::wildcard_search_unicode(&needle, &hay, from)
-            };
-            return found.map_or(err(CellError::Value), |i| number(i as f64 + 1.0));
+            return find_chars(&needle, &hay, &h, from, case_sensitive)
+                .map_or(err(CellError::Value), |i| number(i as f64 + 1.0));
         }
         let h = utf16(&hay);
         if start < 1.0 || start as usize > h.len() + usize::from(needle.is_empty()) {
@@ -640,6 +633,47 @@ fn find(c: &mut Ctx, a: &[Expr], case_sensitive: bool, version_sensitive: bool) 
             super::wildcard_search(&needle, &hay, from)
         };
         found.map_or(err(CellError::Value), |i| number(i as f64 + 1.0))
+    })
+}
+
+fn find_chars(needle: &str, hay: &str, chars: &[char], from: usize, case_sensitive: bool) -> Option<usize> {
+    if !case_sensitive {
+        return super::wildcard_search_unicode(needle, hay, from);
+    }
+    let needle: Vec<_> = needle.chars().collect();
+    (from..=chars.len().checked_sub(needle.len())?)
+        .find(|&start| chars[start..start + needle.len()] == needle)
+}
+
+fn find_b(c: &mut Ctx, a: &[Expr], case_sensitive: bool) -> Value {
+    let start_given = a.len() > 2;
+    c.map_args(a, |c, v| {
+        let (needle, hay) = match (to_text(&v[0]), to_text(&v[1])) {
+            (Ok(n), Ok(h)) => (n, h),
+            (Err(e), _) | (_, Err(e)) => return err(e),
+        };
+        let start = if start_given {
+            match to_number(&v[2], c.date1904()) {
+                Ok(s) => s.trunc(),
+                Err(e) => return err(e),
+            }
+        } else {
+            1.0
+        };
+        let chars: Vec<_> = hay.chars().collect();
+        let mut offsets = Vec::with_capacity(chars.len() + 1);
+        let mut position = 1;
+        for &ch in &chars {
+            offsets.push(position);
+            position += byte_width(ch, c.dbcs_text);
+        }
+        offsets.push(position);
+        if start < 1.0 || start as usize >= position + usize::from(needle.is_empty()) {
+            return err(CellError::Value);
+        }
+        let from = offsets.partition_point(|&offset| offset < start as usize);
+        find_chars(&needle, &hay, &chars, from, case_sensitive)
+            .map_or(err(CellError::Value), |index| number(offsets[index] as f64))
     })
 }
 

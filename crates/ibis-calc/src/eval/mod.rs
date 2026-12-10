@@ -516,6 +516,8 @@ pub struct Ctx<'a> {
     pub in_array_context: bool,
     /// Whether this is the root operation of the cell's formula.
     pub is_root: bool,
+    /// Whether byte-oriented text functions count full-width characters as two.
+    pub dbcs_text: bool,
     /// Calls deep, against runaway recursion (LAMBDA).
     depth: u32,
     /// Excel gave up on the whole formula: a function value in an array was
@@ -527,7 +529,7 @@ pub struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub fn new(book: &'a dyn Book, cells: &'a dyn Cells, sheet: usize, row: u32, column: u32) -> Self {
-        Self { book, cells, sheet, row, column, locals: Vec::new(), unsupported: false, image: None, in_array_context: false, is_root: true, depth: 0, aborted: false }
+        Self { book, cells, sheet, row, column, locals: Vec::new(), unsupported: false, image: None, in_array_context: false, is_root: true, dbcs_text: true, depth: 0, aborted: false }
     }
 
     pub fn date1904(&self) -> bool {
