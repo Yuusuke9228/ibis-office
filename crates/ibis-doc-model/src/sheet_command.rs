@@ -4439,6 +4439,29 @@ pub fn consolidation_cells(
         range: CellRange,
     }
 
+    fn label(value: &CellValue) -> Option<std::borrow::Cow<'_, str>> {
+        match value {
+            CellValue::Text(text) if !text.is_empty() => Some(std::borrow::Cow::Borrowed(text)),
+            CellValue::Number(number) => Some(std::borrow::Cow::Owned(number.to_string())),
+            _ => None,
+        }
+    }
+    impl SourceData {
+        fn rows_for<'a>(&'a self, caption: &'a str, top_labels: bool) -> impl Iterator<Item = u32> + 'a {
+            (self.range.first_row + u32::from(top_labels)..=self.range.last_row).filter(move |&row| {
+                self.cells.get(&(row, self.range.first_column)).and_then(label)
+                    .is_some_and(|source| source.eq_ignore_ascii_case(caption))
+            })
+        }
+
+        fn columns_for<'a>(&'a self, caption: &'a str, left_labels: bool) -> impl Iterator<Item = u32> + 'a {
+            (self.range.first_column + u32::from(left_labels)..=self.range.last_column).filter(move |&column| {
+                self.cells.get(&(self.range.first_row, column)).and_then(label)
+                    .is_some_and(|source| source.eq_ignore_ascii_case(caption))
+            })
+        }
+    }
+
     let mut sources: Vec<SourceData> = Vec::new();
     for ref_str in &consolidate.data_refs {
         let (sheet_opt, cell_part) = if let Some((s, rest)) = ref_str.rsplit_once('!') {
@@ -4532,23 +4555,19 @@ pub fn consolidation_cells(
     let mut outputs: Vec<((u32, u32), CellValue)> = Vec::new();
 
     if consolidate.top_labels || consolidate.left_labels {
-        let mut col_labels: Vec<String> = Vec::new();
-        let mut row_labels: Vec<String> = Vec::new();
+        let mut col_labels: Vec<(String, CellValue)> = Vec::new();
+        let mut row_labels: Vec<(String, CellValue)> = Vec::new();
 
         for src in &sources {
             if consolidate.top_labels {
                 let r0 = src.range.first_row;
                 let c_start = if consolidate.left_labels { src.range.first_column + 1 } else { src.range.first_column };
                 for c in c_start..=src.range.last_column {
-                    if let Some(val) = src.cells.get(&(r0, c)) {
-                        let s = match val {
-                            CellValue::Text(t) => t.clone(),
-                            CellValue::Number(n) => n.to_string(),
-                            _ => String::new(),
-                        };
-                        if !s.is_empty() && !col_labels.contains(&s) {
-                            col_labels.push(s);
-                        }
+                    if let Some(value) = src.cells.get(&(r0, c))
+                        && let Some(name) = label(value)
+                        && !col_labels.iter().any(|(caption, _)| caption.eq_ignore_ascii_case(&name))
+                    {
+                        col_labels.push((name.into_owned(), value.clone()));
                     }
                 }
             }
@@ -4556,64 +4575,29 @@ pub fn consolidation_cells(
                 let c0 = src.range.first_column;
                 let r_start = if consolidate.top_labels { src.range.first_row + 1 } else { src.range.first_row };
                 for r in r_start..=src.range.last_row {
-                    if let Some(val) = src.cells.get(&(r, c0)) {
-                        let s = match val {
-                            CellValue::Text(t) => t.clone(),
-                            CellValue::Number(n) => n.to_string(),
-                            _ => String::new(),
-                        };
-                        if !s.is_empty() && !row_labels.contains(&s) {
-                            row_labels.push(s);
-                        }
+                    if let Some(value) = src.cells.get(&(r, c0))
+                        && let Some(name) = label(value)
+                        && !row_labels.iter().any(|(caption, _)| caption.eq_ignore_ascii_case(&name))
+                    {
+                        row_labels.push((name.into_owned(), value.clone()));
                     }
                 }
             }
         }
 
         if consolidate.top_labels && consolidate.left_labels {
-            for (j, clabel) in col_labels.iter().enumerate() {
-                outputs.push(((dest_row, dest_col + 1 + j as u32), CellValue::Text(clabel.clone())));
+            for (j, (_, value)) in col_labels.iter().enumerate() {
+                outputs.push(((dest_row, dest_col + 1 + j as u32), value.clone()));
             }
-            for (i, rlabel) in row_labels.iter().enumerate() {
-                outputs.push(((dest_row + 1 + i as u32, dest_col), CellValue::Text(rlabel.clone())));
+            for (i, (_, value)) in row_labels.iter().enumerate() {
+                outputs.push(((dest_row + 1 + i as u32, dest_col), value.clone()));
             }
-            for (i, rlabel) in row_labels.iter().enumerate() {
-                for (j, clabel) in col_labels.iter().enumerate() {
+            for (i, (rlabel, _)) in row_labels.iter().enumerate() {
+                for (j, (clabel, _)) in col_labels.iter().enumerate() {
                     let mut nums = Vec::new();
                     for src in &sources {
-                        let r0 = src.range.first_row;
-                        let c0 = src.range.first_column;
-                        let match_rows: Vec<u32> = src
-                            .cells
-                            .iter()
-                            .filter_map(|((r, c), val)| {
-                                if *c == c0 {
-                                    match val {
-                                        CellValue::Text(t) if t.eq_ignore_ascii_case(rlabel) => Some(*r),
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-                        let match_cols: Vec<u32> = src
-                            .cells
-                            .iter()
-                            .filter_map(|((r, c), val)| {
-                                if *r == r0 {
-                                    match val {
-                                        CellValue::Text(t) if t.eq_ignore_ascii_case(clabel) => Some(*c),
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                }
-                            })
-                            .collect();
-
-                        for &mr in &match_rows {
-                            for &mc in &match_cols {
+                        for mr in src.rows_for(rlabel, true) {
+                            for mc in src.columns_for(clabel, true) {
                                 if let Some(n) = src.cells.get(&(mr, mc)).and_then(sample) {
                                     nums.push(n);
                                 }
@@ -4627,32 +4611,18 @@ pub fn consolidation_cells(
                 }
             }
         } else if consolidate.top_labels {
-            for (j, clabel) in col_labels.iter().enumerate() {
-                outputs.push(((dest_row, dest_col + j as u32), CellValue::Text(clabel.clone())));
+            for (j, (_, value)) in col_labels.iter().enumerate() {
+                outputs.push(((dest_row, dest_col + j as u32), value.clone()));
             }
             let max_data_rows = sources.iter().map(|s| s.range.last_row - s.range.first_row).max().unwrap_or(0);
             for rel_r in 1..=max_data_rows {
-                for (j, clabel) in col_labels.iter().enumerate() {
+                for (j, (clabel, _)) in col_labels.iter().enumerate() {
                     let mut nums = Vec::new();
                     for src in &sources {
                         let r0 = src.range.first_row;
                         let row = r0 + rel_r;
                         if row <= src.range.last_row {
-                            let match_cols: Vec<u32> = src
-                                .cells
-                                .iter()
-                                .filter_map(|((r, c), val)| {
-                                    if *r == r0 {
-                                        match val {
-                                            CellValue::Text(t) if t.eq_ignore_ascii_case(clabel) => Some(*c),
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            for &mc in &match_cols {
+                            for mc in src.columns_for(clabel, false) {
                                 if let Some(n) = src.cells.get(&(row, mc)).and_then(sample) {
                                     nums.push(n);
                                 }
@@ -4666,32 +4636,18 @@ pub fn consolidation_cells(
                 }
             }
         } else if consolidate.left_labels {
-            for (i, rlabel) in row_labels.iter().enumerate() {
-                outputs.push(((dest_row + i as u32, dest_col), CellValue::Text(rlabel.clone())));
+            for (i, (_, value)) in row_labels.iter().enumerate() {
+                outputs.push(((dest_row + i as u32, dest_col), value.clone()));
             }
             let max_data_cols = sources.iter().map(|s| s.range.last_column - s.range.first_column).max().unwrap_or(0);
             for rel_c in 1..=max_data_cols {
-                for (i, rlabel) in row_labels.iter().enumerate() {
+                for (i, (rlabel, _)) in row_labels.iter().enumerate() {
                     let mut nums = Vec::new();
                     for src in &sources {
                         let c0 = src.range.first_column;
                         let col = c0 + rel_c;
                         if col <= src.range.last_column {
-                            let match_rows: Vec<u32> = src
-                                .cells
-                                .iter()
-                                .filter_map(|((r, c), val)| {
-                                    if *c == c0 {
-                                        match val {
-                                            CellValue::Text(t) if t.eq_ignore_ascii_case(rlabel) => Some(*r),
-                                            _ => None,
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .collect();
-                            for &mr in &match_rows {
+                            for mr in src.rows_for(rlabel, false) {
                                 if let Some(n) = src.cells.get(&(mr, col)).and_then(sample) {
                                     nums.push(n);
                                 }

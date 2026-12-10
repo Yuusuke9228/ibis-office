@@ -237,6 +237,40 @@ mod tests {
     use super::super::run_workbook_macro;
 
     #[test]
+    fn vba_consolidates_reordered_numeric_and_text_labels() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub Report()
+    Dim output As Worksheet, first As Worksheet, second As Worksheet
+    Set output = Worksheets(1)
+    Set first = Worksheets.Add(After:=output)
+    first.Name = "First"
+    first.Range("A1:C1").Value2 = Array("Year", "Sales", "Costs")
+    first.Range("A2:C2").Value2 = Array(2024, 4, 3)
+    first.Range("A3:C3").Value2 = Array(2025, 8, 5)
+    Set second = Worksheets.Add(After:=first)
+    second.Name = "Second"
+    second.Range("A1:C1").Value2 = Array("Year", "Costs", "Sales")
+    second.Range("A2:C2").Value2 = Array(2025, 20, 40)
+    second.Range("A3:C3").Value2 = Array(2024, 30, 60)
+    output.Range("E2").Consolidate Sources:=Array("First!R1C1:R3C3", "Second!R1C1:R3C3"), _
+        LeftColumn:=True, TopRow:=True
+    Debug.Print output.Range("F2").Value2, output.Range("G2").Value2
+    Debug.Print output.Range("E3").Value2, output.Range("F3").Value2, output.Range("G3").Value2
+    Debug.Print output.Range("E4").Value2, output.Range("F4").Value2, output.Range("G4").Value2
+    Debug.Print VarType(output.Range("E3").Value2)
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, code, "Report", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["Sales\tCosts", "2024\t64\t33", "2025\t48\t25", "5"]
+        );
+    }
+
+    #[test]
     fn vba_consolidates_qualified_sources_and_reopens_the_saved_settings() {
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut document = Document::new(opened.presentation);
