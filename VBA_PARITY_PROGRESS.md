@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Workbook.FileFormat now reads the main OOXML part type, including XLSX, XLSM, XLTX, XLTM and XLAM. A read-only workbook exposes VBA code names and worksheet visibility, and opening a template as a read-only reference requires Editable:=True. The four Rust tests passed, including a renamed macro package, a VeryHidden sheet and a template (`target/vba-gates-14/VbaWorkbookTemplateMetadata.log`). Cross-book writes, new workbooks created from templates, and Excel comparison remain open. See [Workbook.FileFormat](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.fileformat).
+
 - VBA row AutoFit on macOS now counts actual Core Text line breaks in wrapped text. The regression distinguishes three word-wrapped lines from a two-line estimate based on total width. All 11 selected tests passed (`target/vba-gates-14/VbaMacRowWrap.log`). The preceding axis and AutoFit build passed 1,043 tests with fixture settings and ignored tests included (`VbaAxisAndAutofitFullSuite.log`). Optional probes without configured fixtures and native Excel layout remain unverified.
 
 - VBA chart Axis.Crosses and CrossesAt now update the intersecting OOXML axis. The regression checks custom numeric crossings, minimum and maximum modes, invalid writes, VBA return types and XLSX reopen. All 16 selected tests passed (`target/vba-gates-14/VbaChartAxisCrossing.log`). Automatic axis limits, native error numbers and the Excel comparison remain open. See [Axis.Crosses](https://learn.microsoft.com/en-us/office/vba/api/excel.axis.crosses) and [Axis.CrossesAt](https://learn.microsoft.com/en-us/office/vba/api/excel.axis.crossesat).

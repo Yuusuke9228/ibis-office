@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ibis_doc_model::{CellRange, Presentation};
+use ibis_doc_model::{CellRange, Presentation, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::defined_names::{
@@ -14,7 +14,7 @@ use super::{
     APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeView, XL_CREATOR_CODE, address_flag,
     adjusted_range, cell_range_item, corners, excel_index, format_range_address, formula_local,
     parse_range_at, range_axis_selection, range_count, range_end_cell, range_geometry_argument,
-    read_range_values, workbook_input, worksheet_used_range,
+    read_range_values, workbook_input, worksheet_used_range, worksheet_visibility,
 };
 
 const BASE: u64 = 1 << 37;
@@ -58,6 +58,9 @@ struct OpenBook {
     path: PathBuf,
     name: String,
     model: Presentation,
+    file_format: Result<i32, HostError>,
+    code_name: Result<Option<String>, HostError>,
+    worksheet_codes: Result<std::collections::BTreeMap<SlideId, String>, HostError>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -133,13 +136,17 @@ impl OpenWorkbooks {
             _ => return Err(HostError::new(13, "FileName must be a string")),
         };
         let extension = Path::new(name).extension().and_then(|value| value.to_str());
-        if !extension.is_some_and(|value| {
+        let template = extension.is_some_and(|value| {
+            value.eq_ignore_ascii_case("xltx") || value.eq_ignore_ascii_case("xltm")
+        });
+        if template {
+            if !address_flag(arguments.get(9), false)? {
+                return Err(HostError::new(1004, "Opening a template requires Editable:=True"));
+            }
+        } else if !extension.is_some_and(|value| {
             value.eq_ignore_ascii_case("xlsx") || value.eq_ignore_ascii_case("xlsm")
         }) {
-            return Err(HostError::new(
-                1004,
-                "Expected an Excel .xlsx or .xlsm workbook",
-            ));
+            return Err(HostError::new(1004, "Expected an Excel workbook or template package"));
         }
         if !matches!(range_geometry_argument(arguments.get(1))?, None | Some(0))
             || !address_flag(arguments.get(2), true)?
@@ -155,6 +162,7 @@ impl OpenWorkbooks {
                 (6, _) => {
                     address_flag(Some(value), false)?;
                 }
+                (9, _) if template => {}
                 (9 | 10 | 12 | 13, _) if !address_flag(Some(value), false)? => {}
                 (14, _) if range_geometry_argument(Some(value))? == Some(0) => {}
                 _ => {
@@ -208,6 +216,10 @@ impl OpenWorkbooks {
         {
             return Err(HostError::new(1004, "The file is not an Excel workbook"));
         }
+        let file_format = workbook_input::file_format(Some(&opened.source));
+        if template && !matches!(&file_format, Ok(53 | 54)) {
+            return Err(HostError::new(1004, "The file is not an Excel template"));
+        }
         let object = self.next_handle()?;
         self.handles.push((object, ObjectKind::Workbook));
         self.books.push((
@@ -215,6 +227,12 @@ impl OpenWorkbooks {
             OpenBook {
                 path,
                 name,
+                file_format,
+                code_name: opened.source.workbook_vba_code_name()
+                    .map_err(|error| HostError::new(1004, error.to_string())),
+                worksheet_codes: opened.source.worksheet_vba_code_names()
+                    .map(|names| names.into_iter().collect())
+                    .map_err(|error| HostError::new(1004, error.to_string())),
                 model: opened.presentation,
             },
         ));
@@ -277,6 +295,9 @@ impl OpenWorkbooks {
                         .to_string_lossy()
                         .into_owned(),
                 ),
+                ("fileformat", []) => Value::Long(state.file_format.clone()?),
+                ("codename", []) => Value::Text(state.code_name.clone()?.unwrap_or_else(|| "ThisWorkbook".into())),
+                ("isaddin", []) => Value::Boolean(model.is_add_in),
                 ("readonly" | "saved", []) => Value::Boolean(true),
                 ("date1904", []) => Value::Boolean(model.date1904),
                 ("parent", []) => Value::Object(APPLICATION_OBJECT),
@@ -313,6 +334,12 @@ impl OpenWorkbooks {
             },
             ObjectKind::Worksheet(index) => match (name, args) {
                 ("name", []) => Value::Text(model.sheets[index].name.clone()),
+                ("visible", []) => worksheet_visibility(model.sheets[index].state),
+                ("codename", []) => {
+                    let names = state.worksheet_codes.as_ref().map_err(Clone::clone)?;
+                    let name = model.sheets[index].worksheet_id().and_then(|id| names.get(&id));
+                    Value::Text(name.cloned().unwrap_or_default())
+                }
                 ("index", []) => Value::Long(index as i32 + 1),
                 ("parent", []) => Value::Object(book),
                 ("names", args) => return self.names(book, Some(index), "names", args),
@@ -923,6 +950,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vba_workbook_file_format_uses_the_package_type_instead_of_the_file_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let macro_book = folder.path().join("Macros.xlsm");
+        crate::vba_inspector::save_new_project_copy(
+            &source.source,
+            &source.presentation,
+            "Sub Auto_Open()\nRange(\"A1\").Value = 999\nEnd Sub\n",
+            &macro_book,
+        ).unwrap();
+        fs::copy(&macro_book, folder.path().join("Renamed.xlsx")).unwrap();
+        let macro_source = open(fs::read(&macro_book).unwrap()).unwrap();
+        let template = macro_source.source
+            .save_template(&macro_source.presentation, Default::default()).unwrap();
+        fs::write(folder.path().join("Template.xltm"), template).unwrap();
+
+        let mut document = Document::new(source.presentation);
+        document.set_file(Some(folder.path().join("Caller.xlsx").to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document, sheet,
+            r#"
+Sub ReadFormats()
+    Dim external As Workbook, format As Excel.XlFileFormat
+    Debug.Print ThisWorkbook.FileFormat = xlWorkbookDefault
+    Set external = Workbooks.Open(Filename:="Renamed.xlsx", ReadOnly:=True)
+    format = external.FileFormat
+    Debug.Print format, format = Excel.xlOpenXMLWorkbookMacroEnabled, IsEmpty(external.Worksheets(1).Range("A1").Value)
+    external.Close False
+    On Error Resume Next
+    Set external = Workbooks.Open(Filename:="Template.xltm", ReadOnly:=True)
+    Debug.Print Err.Number, Workbooks.Count
+    On Error GoTo 0
+    Set external = Workbooks.Open(Filename:="Template.xltm", ReadOnly:=True, Editable:=True)
+    Debug.Print external.FileFormat, external.FileFormat = xlOpenXMLTemplateMacroEnabled
+End Sub
+"#, "ReadFormats", &[],
+        ).unwrap();
+        assert_eq!(result.immediate_output, ["True", "52\tTrue\tTrue", "1004\t1", "53\tTrue"]);
+    }
+
+    #[test]
     fn vba_open_workbooks_resolve_read_only_global_and_local_names() {
         let folder = tempfile::tempdir().unwrap();
         let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
@@ -1084,6 +1153,7 @@ End Sub"#,
     Set data = external.Worksheets("data")
     values = data.Range("A1:B1").Value2
     Debug.Print data.Cells(1, "A").Value, data.Range("B1").Formula, data.Range("A1:B1").Address
+    Debug.Print external.CodeName, data.CodeName, external.Worksheets("Private Data").Visible
     Debug.Print external.Worksheets("Private Data").Cells(1, 1).Value2
     Debug.Print external.Sheets.Count, external.Sheets(2).Name
     Debug.Print data.UsedRange.Rows.Count, data.UsedRange.Columns.Count, data.Rows.Count
@@ -1120,6 +1190,7 @@ End Sub"#,
                 "Dashboard.xlsm",
                 "Report.xlsm",
                 "12\t=A1*2\t$A$1:$B$1",
+                "ThisWorkbook\tSheet1\t2",
                 "hidden data",
                 "2\tPrivate Data",
                 "1\t2\t1048576",

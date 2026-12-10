@@ -4923,11 +4923,7 @@ impl WorksheetHost<'_> {
                 let state = self.staged.presentation().workbook.as_ref()
                     .and_then(|book| book.sheets.iter().find(|entry| entry.worksheet_id() == Some(sheet)))
                     .map_or(ibis_doc_model::SheetState::Visible, |entry| entry.state);
-                Ok(Some(Value::Long(match state {
-                    ibis_doc_model::SheetState::Visible => -1,
-                    ibis_doc_model::SheetState::Hidden => 0,
-                    ibis_doc_model::SheetState::VeryHidden => 2,
-                })))
+                Ok(Some(worksheet_visibility(state)))
             }
             ("codename", []) => Ok(Some(Value::Text(
                 self.ranges
@@ -7985,12 +7981,23 @@ fn localized_vba_error(
     })
 }
 
+fn worksheet_visibility(state: ibis_doc_model::SheetState) -> Value {
+    Value::Long(match state {
+        ibis_doc_model::SheetState::Visible => -1,
+        ibis_doc_model::SheetState::Hidden => 0,
+        ibis_doc_model::SheetState::VeryHidden => 2,
+    })
+}
+
 fn workbook_library_constant(name: &str) -> Option<Value> {
     if let Some(value) = international::constant(name) {
         return Some(Value::Long(value));
     }
     if let Some(value) = charts::constant(name).or_else(|| charts::labels::constant(name)).or_else(|| format_conditions::constant(name)).or_else(|| shapes::constant(name)).or_else(|| list_objects::totals::constant(name)) {
         return Some(Value::Long(value));
+    }
+    if let Some(format) = workbook_input::file_format_constant(name) {
+        return Some(Value::Long(format));
     }
     if let Some((_, code, _)) = CELL_ERRORS.iter().find(|(symbol, _, _)| *symbol == name) {
         return Some(Value::Long(i32::from(*code)));
@@ -10063,6 +10070,8 @@ impl Host for WorksheetHost<'_> {
                         .as_ref()
                         .is_some_and(|book| book.is_add_in),
                 ))),
+                ("fileformat", []) => workbook_input::file_format(self.ranges.workbook_source.as_deref())
+                    .map(|format| Some(Value::Long(format))),
                 ("name", []) => Ok(Some(Value::Text(self.book_name.clone()))),
                 ("customdocumentproperties", arguments) => self.custom_document_properties(arguments),
                 ("builtindocumentproperties", arguments) => self.builtin_document_properties(arguments),

@@ -469,12 +469,17 @@ impl Source {
         self.save_new_workbook_vba(current, create_project, true)
     }
 
+    /// The workbook's OOXML MIME type from its primary part.
+    pub fn workbook_content_type(&self) -> Result<Option<String>, Error> {
+        let SourceMap::Workbook(map) = &self.map else {
+            return Ok(None);
+        };
+        Ok(self.package.content_type(&map.workbook)?)
+    }
+
     /// Whether the main part is an Excel add-in regardless of the file name.
     pub fn workbook_is_add_in(&self) -> Result<bool, Error> {
-        let SourceMap::Workbook(map) = &self.map else {
-            return Ok(false);
-        };
-        Ok(self.package.content_type(&map.workbook)?.as_deref() == Some(XLAM_TYPE))
+        Ok(self.workbook_content_type()?.as_deref() == Some(XLAM_TYPE))
     }
 
     fn save_new_workbook_vba(

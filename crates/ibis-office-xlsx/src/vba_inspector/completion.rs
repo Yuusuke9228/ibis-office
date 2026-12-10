@@ -525,6 +525,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     property("CodeName", "String"),
                     property("FullName", "String"),
+                    property("FileFormat", "XlFileFormat"),
                     property("Saved", "Boolean"),
                     property("Date1904", "Boolean"),
                     property("PrecisionAsDisplayed", "Boolean"),

@@ -213,6 +213,37 @@ pub(super) fn modified_time(workbook: Option<&str>, input: &str) -> Result<Syste
         .map_err(file_error)
 }
 
+const XLSX_FORMAT: i32 = 51;
+const XLSM_FORMAT: i32 = 52;
+const XLTM_FORMAT: i32 = 53;
+const XLTX_FORMAT: i32 = 54;
+const XLAM_FORMAT: i32 = 55;
+
+pub(super) fn file_format_constant(name: &str) -> Option<i32> {
+    Some(match name {
+        "xlopenxmlworkbook" | "xlworkbookdefault" => XLSX_FORMAT,
+        "xlopenxmlworkbookmacroenabled" => XLSM_FORMAT,
+        "xlopenxmltemplatemacroenabled" => XLTM_FORMAT,
+        "xlopenxmltemplate" => XLTX_FORMAT,
+        "xlopenxmladdin" => XLAM_FORMAT,
+        _ => return None,
+    })
+}
+
+pub(super) fn file_format(source: Option<&ibis_formats::Source>) -> Result<i32, HostError> {
+    let Some(source) = source else { return Ok(XLSX_FORMAT) };
+    let mime = source.workbook_content_type()
+        .map_err(|error| HostError::new(1004, error.to_string()))?;
+    match mime.as_deref() {
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml") => Ok(XLSX_FORMAT),
+        Some("application/vnd.ms-excel.sheet.macroEnabled.main+xml") => Ok(XLSM_FORMAT),
+        Some("application/vnd.ms-excel.template.macroEnabled.main+xml") => Ok(XLTM_FORMAT),
+        Some("application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml") => Ok(XLTX_FORMAT),
+        Some("application/vnd.ms-excel.addin.macroEnabled.main+xml") => Ok(XLAM_FORMAT),
+        _ => Err(HostError::new(1004, "The workbook file format is unavailable")),
+    }
+}
+
 pub(super) fn qualified_path(workbook: Option<&str>, input: &str) -> Result<PathBuf, HostError> {
     let root = workbook_root(workbook)?;
     let request = Path::new(input);
