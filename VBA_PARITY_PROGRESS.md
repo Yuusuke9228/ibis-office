@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- VBA reads and selections on MSForms ListBox and ComboBox now pick up changes to a bound RowSource without reassigning it. Relative references stay scoped to the sheet on which they were bound. Valid selection indices are retained after edits. All 27 selected tests passed with the Excel-authored fixtures (`target/vba-gates-14/VbaLiveRowSource.log`). Live UI refresh and Excel comparison of event ordering remain open. See [RowSource property](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/rowsource-property).
+
 - Desktop modeless UserForms now open independent windows for each VBA form instance. Input and closing route to the owning instance. The headless UI regression verifies multiple windows and QueryClose cancellation. The fixture-enabled modeless/live-form run passed all 19 tests (`target/vba-gates-14/VbaNativeModelessWindowsWithFixtures.log`). Native GUI comparison and modal VBA execution remain open.
 
 - MSForms ListBox and ComboBox now read the saved ColumnHeads flag, show nonselectable headings from the row above RowSource, and expose the option to VBA and the root and nested form designers. The XLSM regression confirms that toggling a ListBox flag preserves its sibling ComboBox and VBA module. All six selected tests passed with the configured Excel-authored fixture (`target/vba-gates-14/VbaUserFormColumnHeadsWithFixture.log`). Strict VBA Clippy passed (`VbaLatestStrictClippy.log`). Native UI and Excel comparison remain open.

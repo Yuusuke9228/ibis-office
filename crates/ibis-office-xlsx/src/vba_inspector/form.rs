@@ -4070,9 +4070,16 @@ Sub RebindLists()
     On Error GoTo 0
     Debug.Print ListBox1.RowSource
     Debug.Print ComboBox1.RowSource
+    ListBox1.ListIndex = 1
     Range("D1").Value = "refreshed"
-    ListBox1.RowSource = ListBox1.RowSource
+    Range("D2").Value = "updated selection"
+    Worksheets.Add.Name = "OtherData"
+    Range("D1").Value = "other worksheet"
     Debug.Print ListBox1.List(0)
+    Debug.Print ListBox1.ListIndex, ListBox1.Value
+    Debug.Print ComboBox1.List(0)
+    Worksheets("Sheet1").Activate
+    Range("D2").Value = "replacement"
     ListBox1.RowSource = ""
     ComboBox1.RowSource = ""
     Debug.Print ListBox1.ListCount
@@ -4302,6 +4309,8 @@ End Sub
                 "70",
                 "NewRows",
                 "D1:D2",
+                "refreshed",
+                "1\tupdated selection",
                 "refreshed",
                 "0",
                 "0",

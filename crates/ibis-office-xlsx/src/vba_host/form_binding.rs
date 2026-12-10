@@ -2,14 +2,35 @@
 
 //! Resolve local form binding references without evaluating expressions or opening files.
 
+use std::sync::{Arc, Weak};
+
 use ibis_calc::formula::{AreaRef, Expr, SheetRef, parse};
 use ibis_doc_model::{
-    CellValue, Presentation, SlideId, Workbook,
+    CellValue, Presentation, Sheet, SlideId, Workbook,
     sheet_calc::{sheet_of_slide, worksheet_by_id},
 };
 use ibis_vba::{HostError, Value};
 
 use super::ListBox;
+
+#[derive(Clone)]
+pub(super) struct RowSourceSnapshot {
+    origin: SlideId,
+    sheet: Weak<Sheet>,
+    bounds: [u32; 4],
+}
+
+pub(super) fn refresh_rows(
+    presentation: &Presentation,
+    list: &mut ListBox,
+) -> Result<(), HostError> {
+    let Some(snapshot) = &list.row_source_snapshot else {
+        return Ok(());
+    };
+    let origin = snapshot.origin;
+    let address = list.row_source().to_owned();
+    update_rows(presentation, origin, &address, list, true).map(|_| ())
+}
 
 pub(crate) fn populate_rows(
     presentation: &Presentation,
@@ -17,12 +38,23 @@ pub(crate) fn populate_rows(
     source: &str,
     list: &mut ListBox,
 ) -> Result<bool, HostError> {
+    update_rows(presentation, worksheet, source, list, false)
+}
+
+fn update_rows(
+    presentation: &Presentation,
+    worksheet: SlideId,
+    source: &str,
+    list: &mut ListBox,
+    refresh: bool,
+) -> Result<bool, HostError> {
     if source.is_empty() {
         return if list.row_source().is_empty() {
             Ok(false)
         } else {
             let changed = list.load_source_rows(source, std::iter::empty())?;
             list.set_source_headers(Vec::new());
+            list.row_source_snapshot = None;
             Ok(changed)
         };
     }
@@ -50,6 +82,13 @@ pub(crate) fn populate_rows(
             "RowSource is outside the form list limits",
         ));
     }
+    let bounds = [first, last, first_column, last_column];
+    let sheet_ref = Arc::downgrade(sheet);
+    if refresh && list.row_source_snapshot.as_ref().is_some_and(|previous| {
+        previous.bounds == bounds && previous.sheet.ptr_eq(&sheet_ref)
+    }) {
+        return Ok(false);
+    }
     let changed = list.load_source_matrix(
         source,
         (first..=last).map(|row| {
@@ -67,7 +106,9 @@ pub(crate) fn populate_rows(
                 )
                 .collect()
         }),
+        refresh,
     )?;
+    list.row_source_snapshot = Some(RowSourceSnapshot { origin: worksheet, sheet: sheet_ref, bounds });
     let mut remaining_bytes = 256 * 1024;
     let headers = (first_column..=last_column).map(|column| {
         let label = first.checked_sub(1)

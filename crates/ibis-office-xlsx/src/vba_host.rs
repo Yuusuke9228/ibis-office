@@ -2885,12 +2885,16 @@ impl WorksheetHost<'_> {
                     !matches!(name, "selected" | "multiselect") || control.kind == ControlKind::ListBox
                 })
                 .and_then(|control| control.list.as_mut())
-            && let Some((value, changed)) = list.call(name, arguments)?
         {
-            if changed {
-                self.queue_form_change(index);
+            if matches!(name, "list" | "column" | "listcount" | "selected" | "listindex" | "text" | "value") {
+                form_binding::refresh_rows(self.staged.presentation(), list)?;
             }
-            return Ok(Some(value));
+            if let Some((value, changed)) = list.call(name, arguments)? {
+                if changed {
+                    self.queue_form_change(index);
+                }
+                return Ok(Some(value));
+            }
         }
         let Some(form) = &self.form else {
             return Ok(None);
@@ -3189,12 +3193,16 @@ impl WorksheetHost<'_> {
                     !matches!(name, "selected" | "multiselect") || control.kind == ControlKind::ListBox
                 })
                 .and_then(|control| control.list.as_mut())
-            && let Some(changed) = list.set(name, arguments, &value)?
         {
-            if changed {
-                self.queue_form_change(index);
+            if matches!(name, "list" | "column" | "listcount" | "selected" | "listindex" | "text" | "value") {
+                form_binding::refresh_rows(self.staged.presentation(), list)?;
             }
-            return Ok(());
+            if let Some(changed) = list.set(name, arguments, &value)? {
+                if changed {
+                    self.queue_form_change(index);
+                }
+                return Ok(());
+            }
         }
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));

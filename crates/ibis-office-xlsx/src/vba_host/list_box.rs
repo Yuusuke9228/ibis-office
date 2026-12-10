@@ -61,6 +61,7 @@ pub(crate) struct ListBox {
     pub selected: Option<usize>,
     edit_text: Option<String>,
     row_source: String,
+    pub(super) row_source_snapshot: Option<super::form_binding::RowSourceSnapshot>,
     column_heads: bool,
     source_headers: Vec<String>,
     bound_column: Option<i16>,
@@ -459,21 +460,23 @@ impl ListBox {
         source: &str,
         rows: impl Iterator<Item = String>,
     ) -> Result<bool, HostError> {
-        self.load_source_matrix(source, rows.map(|text| vec![text]))
+        self.load_source_matrix(source, rows.map(|text| vec![text]), false)
     }
 
     pub(super) fn load_source_matrix(
         &mut self,
         source: &str,
         rows: impl Iterator<Item = Vec<String>>,
+        refresh: bool,
     ) -> Result<bool, HostError> {
-        self.replace_items(source, rows.map(Ok))
+        self.replace_items(source, rows.map(Ok), refresh)
     }
 
     fn replace_items(
         &mut self,
         source: &str,
         rows: impl Iterator<Item = Result<Vec<String>, HostError>>,
+        refresh: bool,
     ) -> Result<bool, HostError> {
         let mut items = Vec::new();
         let mut bytes = 0;
@@ -490,11 +493,14 @@ impl ListBox {
         if self.row_source == source && self.items == items {
             return Ok(false);
         }
-        let selected = self
-            .edit_text
-            .as_ref()
-            .filter(|text| !text.is_empty())
-            .and_then(|text| self.find_row(&items, text, true, false));
+        let selected = if refresh {
+            self.selected.filter(|&row| row < items.len())
+        } else {
+            self.edit_text
+                .as_ref()
+                .filter(|text| !text.is_empty())
+                .and_then(|text| self.find_row(&items, text, true, false))
+        };
         let changed = if let Some(selection) = &self.multi_selection {
             !selection.rows.is_empty()
         } else {
@@ -512,8 +518,13 @@ impl ListBox {
         self.bytes = bytes;
         self.selected = selected;
         if let Some(selection) = &mut self.multi_selection {
-            selection.rows.clear();
-            selection.anchor = None;
+            if refresh {
+                selection.rows.retain(|&row| row < self.items.len());
+                selection.anchor = selection.anchor.filter(|&row| row < self.items.len());
+            } else {
+                selection.rows.clear();
+                selection.anchor = None;
+            }
         }
         self.row_source = source.to_owned();
         Ok(changed)
@@ -595,6 +606,7 @@ impl ListBox {
                     })
                     .collect()
             }),
+            false,
         )
     }
 
@@ -1176,6 +1188,7 @@ mod tests {
                 vec!["N".into(), "North".into()],
             ]
             .into_iter(),
+            false,
         )
         .unwrap();
         let now = std::time::Instant::now();
