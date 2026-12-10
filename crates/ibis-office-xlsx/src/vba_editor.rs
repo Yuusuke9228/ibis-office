@@ -154,6 +154,7 @@ pub(crate) struct VbaEditor {
     wrap_lines: bool,
     source: Entity<EditorState>,
     completions: Rc<EditorCompletions>,
+    last_definition_position: Option<lsp_types::Position>,
     procedure: Entity<InputState>,
     output: Entity<TextareaState>,
     trace_display: bool,
@@ -200,6 +201,7 @@ impl VbaEditor {
             wrap_lines,
             source,
             completions,
+            last_definition_position: None,
             procedure,
             output: cx.new(|cx| TextareaState::new(window, cx)),
             trace_display: false,
@@ -307,6 +309,12 @@ pub(crate) fn vba_procedure_direction(key: &Keystroke) -> Option<bool> {
         "down" => Some(true),
         _ => None,
     }
+}
+
+pub(crate) fn is_vba_definition_back_key(key: &Keystroke) -> bool {
+    let modifiers = key.modifiers;
+    key.key.eq_ignore_ascii_case("f2") && modifiers.control && modifiers.shift
+        && !modifiers.alt && !modifiers.platform
 }
 
 pub(crate) fn saved_source_wrap(key: &str, default: bool) -> bool {
@@ -1102,10 +1110,10 @@ impl SlideEditor {
         });
     }
 
-    fn jump_to_vba_draft_definition(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn jump_to_vba_draft_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self
-            .sheet_state()
-            .and_then(|state| state.panels.vba.as_ref())
+            .sheet_state_mut()
+            .and_then(|state| state.panels.vba.as_mut())
         else {
             return;
         };
@@ -1113,6 +1121,10 @@ impl SlideEditor {
             .completions
             .definition_destination(panel.source.read(cx))
         {
+            let origin = panel.source.read(cx).cursor_position();
+            if origin != position {
+                panel.last_definition_position = Some(origin);
+            }
             panel.source.update(cx, |editor, cx| {
                 editor.set_cursor_position(position, window, cx);
                 editor.focus(window, cx);
@@ -1122,6 +1134,20 @@ impl SlideEditor {
                 field.set_value(text("xlsx.vba-definition-not-found"), window, cx);
             });
         }
+    }
+
+    fn return_to_vba_draft_definition_origin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.sheet_state_mut().and_then(|state| state.panels.vba.as_mut()) else {
+            return;
+        };
+        let Some(position) = panel.last_definition_position else {
+            return;
+        };
+        panel.last_definition_position = Some(panel.source.read(cx).cursor_position());
+        panel.source.update(cx, |editor, cx| {
+            editor.set_cursor_position(position, window, cx);
+            editor.focus(window, cx);
+        });
     }
 
     fn vba_draft_debug_shortcut(
@@ -1541,6 +1567,9 @@ impl SlideEditor {
                         } else if is_vba_definition_key(&event.keystroke) {
                             this.jump_to_vba_draft_definition(window, cx);
                             true
+                        } else if is_vba_definition_back_key(&event.keystroke) {
+                            this.return_to_vba_draft_definition_origin(window, cx);
+                            true
                         } else if let Some(forward) = vba_procedure_direction(&event.keystroke) {
                             if let Some(panel) = this.sheet_state().and_then(|state| state.panels.vba.as_ref()) {
                                 navigate_vba_procedures(&panel.source, forward, window, cx);
@@ -1879,6 +1908,14 @@ mod tests {
         ] {
             let stroke = gpui_kit::Keystroke::parse(key).unwrap();
             assert_eq!(is_vba_definition_key(&stroke), expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn vba_definition_return_uses_the_distinct_vbe_modifier_combination() {
+        for (key, expected) in [("ctrl-shift-f2", true), ("shift-f2", false), ("ctrl-f2", false), ("alt-ctrl-shift-f2", false)] {
+            let stroke = gpui_kit::Keystroke::parse(key).unwrap();
+            assert_eq!(super::is_vba_definition_back_key(&stroke), expected);
         }
     }
 

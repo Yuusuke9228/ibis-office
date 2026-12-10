@@ -191,6 +191,7 @@ pub(crate) struct VbaInspector {
     selected: usize,
     code: Entity<EditorState>,
     completions: std::rc::Rc<completion::EditorCompletions>,
+    last_definition_position: Option<(usize, lsp_types::Position)>,
     _code_subscription: Subscription,
     diagnostics_task: Option<Task<()>>,
     diagnostic_locations: Vec<(usize, ibis_vba::SourceRange)>,
@@ -430,6 +431,7 @@ impl SlideEditor {
             selected: 0,
             code,
             completions,
+            last_definition_position: None,
             _code_subscription: code_subscription,
             diagnostics_task: None,
             diagnostic_locations: Vec::new(),
@@ -620,12 +622,35 @@ impl SlideEditor {
             });
             return;
         };
+        let origin = (panel.selected, panel.code.read(cx).cursor_position());
         if let Some(index) = module
             && index != panel.selected
             && !panel.select_module(index, window, cx)
         {
             return;
         }
+        if origin != (panel.selected, position) {
+            panel.last_definition_position = Some(origin);
+        }
+        panel.code.update(cx, |editor, cx| {
+            editor.set_cursor_position(position, window, cx);
+            editor.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn return_to_inspected_definition_origin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
+            return;
+        };
+        let Some((module, position)) = panel.last_definition_position else {
+            return;
+        };
+        let origin = (panel.selected, panel.code.read(cx).cursor_position());
+        if module != panel.selected && !panel.select_module(module, window, cx) {
+            return;
+        }
+        panel.last_definition_position = Some(origin);
         panel.code.update(cx, |editor, cx| {
             editor.set_cursor_position(position, window, cx);
             editor.focus(window, cx);
