@@ -293,6 +293,7 @@ impl WorksheetHost<'_> {
         };
         self.with_program_form(instance, |host| {
             let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
+            form.refresh_control_sources(host.staged.presentation());
             form.observe_control_focus(focus);
             if !form.control_enabled(index) {
                 return Ok(());

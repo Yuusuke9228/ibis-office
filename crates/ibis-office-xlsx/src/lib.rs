@@ -1321,6 +1321,8 @@ impl FormatEditor for Workbook {
         };
         // The pane's input fields show the document's values (Undo, Redo, another cell, an external update).
         editor.sync_format_panel(window, cx);
+        #[cfg(not(target_family = "wasm"))]
+        editor.sync_modeless_control_sources(window, cx);
         let panel = chain(editor, cx);
         // A dialog panel closed by its own button leaves the pane open and empty: the pane would follow the selection to
         // the cell format. It was a dialog, not the attribute pane, so the pane closes with it (#211).

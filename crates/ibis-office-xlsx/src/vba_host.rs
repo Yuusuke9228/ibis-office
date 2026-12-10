@@ -823,17 +823,21 @@ impl RuntimeForm {
         }
     }
 
+    pub(crate) fn control_source_changes(
+        &self,
+        presentation: &ibis_doc_model::Presentation,
+    ) -> Vec<(usize, String)> {
+        self.controls.iter().enumerate().filter_map(|(index, control)| {
+            let (worksheet, row, column) = control.editing.source.as_ref()?.cell?;
+            let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(presentation, worksheet)?;
+            let value = ControlSource::bound_value(control, sheet, row, column);
+            (control.value != value).then_some((index, value))
+        }).collect()
+    }
+
     pub(crate) fn refresh_control_sources(&mut self, presentation: &ibis_doc_model::Presentation) {
-        for control in &mut self.controls {
-            if let Some((worksheet, row, column)) = control
-                .editing
-                .source
-                .as_ref()
-                .and_then(|source| source.cell)
-                && let Some(sheet) = ibis_doc_model::sheet_calc::worksheet_by_id(presentation, worksheet)
-            {
-                control.value = ControlSource::bound_value(control, sheet, row, column);
-            }
+        for (index, value) in self.control_source_changes(presentation) {
+            self.controls[index].value = value;
         }
     }
 

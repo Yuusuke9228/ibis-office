@@ -1537,6 +1537,24 @@ pub(crate) fn apply_control_action(
 
 #[ibis_office_macros::editor_ext(LiveFormExt)]
 impl SlideEditor {
+    pub(crate) fn sync_modeless_control_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return; };
+        let changes = panel.modeless_forms.iter().filter_map(|(&id, prompt)| {
+            let changes = prompt.model.control_source_changes(self.document.presentation());
+            (!changes.is_empty()).then_some((id, changes))
+        }).collect::<Vec<_>>();
+        if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+            for (id, changes) in changes {
+                if let Some(prompt) = panel.modeless_forms.get_mut(&id) {
+                    for (index, value) in changes {
+                        prompt.model.controls[index].value = value;
+                    }
+                    prompt.sync_widgets(window, cx);
+                }
+            }
+        }
+    }
+
     pub(crate) fn refresh_modeless_vba_forms(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return; };
         let mut snapshots = panel.loaded.as_ref().map_or_else(Vec::new, |(_, runner, _)| runner.modeless_forms());

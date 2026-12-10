@@ -8556,7 +8556,7 @@ End Sub
     #[test]
     fn vba_modeless_form_callbacks_update_the_same_macro_instance_after_show_returns() {
         use super::live_form::{ControlAction, ModalFormAction, PointerArguments};
-        use ibis_doc_model::{Document, CellValue, sheet_calc::worksheet_by_id};
+        use ibis_doc_model::{CellEdit, CellInput, CellValue, Command, Document, SheetCommand, sheet_calc::worksheet_by_id};
 
         let program = r#"
 Private form As UserForm1
@@ -8572,10 +8572,18 @@ End Sub
         let item = modules.iter_mut().find(|module| module.kind == super::ModuleKind::Form).unwrap();
         let design = item.design.take().unwrap().unwrap();
         let (bytes, objects) = design.append_control(&[], super::form::NewControl::CommandButton).unwrap();
+        let (bytes, objects) = super::form::FormDesign::read(bytes).unwrap()
+            .append_control(&objects, super::form::NewControl::CheckBox).unwrap();
         item.design = Some(super::form::FormDesign::read(bytes));
         item.form_objects = Some(objects);
         item.draft = Some(r#"
 Private clicks As Long
+Private Sub UserForm_Initialize()
+    CheckBox1.ControlSource = "D1"
+End Sub
+Private Sub CheckBox1_Change()
+    Range("E1").Value2 = CheckBox1.Value
+End Sub
 Private Sub CommandButton1_Click()
     clicks = clicks + 1
     ThisWorkbook.Worksheets(1).Range("B1").Value2 = clicks
@@ -8603,6 +8611,21 @@ End Sub
                 super::WorkbookExecution::ProjectFormAction { runner, instance, action },
                 &mut Default::default(), None, &mut true).unwrap()
         };
+        document.execute(vec![Command::Sheet(SheetCommand::SetCells {
+            sheet: worksheet,
+            edits: vec![CellEdit {
+                row: 0,
+                column: 3,
+                input: CellInput::Value(CellValue::Bool(true)),
+            }],
+        })]).unwrap();
+        let bound_changes = |document: &Document| forms[0].1.control_source_changes(document.presentation());
+        assert_eq!(bound_changes(&document), [(1, "1".into())]);
+        assert!(document.undo());
+        assert!(bound_changes(&document).is_empty());
+        assert!(document.redo());
+        assert_eq!(bound_changes(&document), [(1, "1".into())]);
+        run(ModalFormAction::Control(1, ControlAction::Click), &mut runtime, &mut runner, &mut document);
         run(ModalFormAction::Pointer {
             procedure: "CommandButton1_MouseDown".into(),
             arguments: PointerArguments { tab: None, button: 1, shift: 2, x: 3., y: 4. },
@@ -8618,6 +8641,8 @@ End Sub
         assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Bool(true));
         assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Number(2.0));
         assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Number(1234.0));
+        assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Bool(false));
+        assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Bool(false));
     }
 
     #[test]
