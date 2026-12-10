@@ -382,6 +382,24 @@ fn inspect_members(
     if functions > 4096 || variables > 4096 {
         entries.push("…".into());
     }
+    if implemented > 0 && matches!(kind, TKIND_DISPATCH | TKIND_INTERFACE) {
+        let handle = unsafe { info.GetRefTypeOfImplType(0) }
+            .map_err(|error| error.to_string())?;
+        let base = unsafe { info.GetRefTypeInfo(handle) }.map_err(|error| error.to_string())?;
+        let name = type_name(&base, -1)?;
+        if !matches!(name.as_str(), "IDispatch" | "IUnknown") {
+            let mut inherited = Vec::new();
+            let inherited_entries = inspect_members(&base, depth + 1, &mut inherited)?;
+            let declared = members.iter().map(|entry| entry.name.to_lowercase())
+                .collect::<std::collections::BTreeSet<_>>();
+            members.extend(inherited.into_iter().filter(|entry| {
+                !declared.contains(&entry.name.to_lowercase())
+            }));
+            entries.push(format!("Inherits {name}"));
+            let mut known = entries.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+            entries.extend(inherited_entries.into_iter().filter(|entry| known.insert(entry.clone())));
+        }
+    }
     Ok(entries)
 }
 
@@ -866,6 +884,23 @@ mod tests {
             .expect("GetFile must return a typed File object");
         assert_eq!(file.library_id, result.library_id);
         assert!(matches!(file.name.as_str(), "File" | "IFile"));
+    }
+
+    #[test]
+    fn includes_members_from_registered_msxml_base_interfaces() {
+        let library = super::LibraryId {
+            guid: "{F5078F18-C551-11D3-89B9-0000F81FE221}",
+            major: 6,
+            minor: 0,
+            lcid: 0,
+        };
+        let result = super::inspect_matching(library, None, "IXMLDOMElement", 0)
+            .unwrap()
+            .unwrap();
+        let members = result.catalog_type.unwrap().members;
+        assert!(members.iter().any(|member| member.name.eq_ignore_ascii_case("getAttribute")));
+        assert!(members.iter().any(|member| member.name.eq_ignore_ascii_case("nodeName")));
+        assert!(!members.iter().any(|member| member.name.eq_ignore_ascii_case("QueryInterface")));
     }
 
     #[test]
