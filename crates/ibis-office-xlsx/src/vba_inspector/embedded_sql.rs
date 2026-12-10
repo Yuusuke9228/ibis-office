@@ -277,6 +277,7 @@ fn sql_tokens(source: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
             delimited(rest, "\"\"", "\"\"")
         } else if let Some(delimiter) = match first {
             '\'' => Some(("'", "'")),
+            '"' => Some(("\"", "\"")),
             '[' => Some(("[", "]")),
             '`' => Some(("`", "`")),
             _ => None,
@@ -944,21 +945,20 @@ fn batch_table_schema<'a>(
         if guarded {
             rest = &rest[guard.len()..];
         }
-        let Some((&name, mut rest)) = rest.split_first() else {
+        if !create && !alter {
+            if let Some(names) = dropped_relations(rest, dialect) {
+                for name in names {
+                    let key = name.to_lowercase();
+                    if tables.contains_key(&key) {
+                        tables.to_mut().remove(&key);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some((name, rest)) = schema_relation_name(rest) else {
             continue;
         };
-        if !is_source_name(name) {
-            continue;
-        }
-        let mut name = identifier_text(name).into_owned();
-        while let [".", part, tail @ ..] = rest {
-            if !is_source_name(part) {
-                break;
-            }
-            name.push('.');
-            name.push_str(&identifier_text(part));
-            rest = tail;
-        }
         let key = name.to_lowercase();
         if alter && !view {
             alter_table_schema(&mut tables, &key, rest, dialect);
@@ -987,12 +987,6 @@ fn batch_table_schema<'a>(
             if !matches!(dialect, Dialect::Generic | Dialect::SqlServer | Dialect::MySql) {
                 continue;
             }
-        }
-        if !create && !alter {
-            if rest.is_empty() && tables.contains_key(&key) {
-                tables.to_mut().remove(&key);
-            }
-            continue;
         }
         if guarded && tables.contains_key(&key) {
             continue;
@@ -1093,6 +1087,42 @@ fn batch_table_schema<'a>(
         }
     }
     tables
+}
+
+fn schema_relation_name<'a, 'sql>(tokens: &'a [&'sql str]) -> Option<(String, &'a [&'sql str])> {
+    let (&first, mut rest) = tokens.split_first()?;
+    if !is_source_name(first) {
+        return None;
+    }
+    let mut name = identifier_text(first).into_owned();
+    while let [".", part, tail @ ..] = rest {
+        if !is_source_name(part) {
+            return None;
+        }
+        name.push('.');
+        name.push_str(&identifier_text(part));
+        rest = tail;
+    }
+    Some((name, rest))
+}
+
+fn dropped_relations(mut tokens: &[&str], dialect: Dialect) -> Option<Vec<String>> {
+    let multiple = !matches!(dialect, Dialect::Sqlite | Dialect::Access);
+    let mode_allowed = matches!(dialect, Dialect::Generic | Dialect::PostgreSql | Dialect::MySql);
+    let mut names = Vec::new();
+    loop {
+        if mode_allowed && tokens.first().is_some_and(|token| matches_any(token, &["CASCADE", "RESTRICT"])) {
+            return None;
+        }
+        let (name, rest) = schema_relation_name(tokens)?;
+        names.push(name);
+        match rest {
+            [] => return Some(names),
+            [mode] if mode_allowed && matches_any(mode, &["CASCADE", "RESTRICT"]) => return Some(names),
+            [",", tail @ ..] if multiple => tokens = tail,
+            _ => return None,
+        }
+    }
 }
 
 fn alter_table_schema(
@@ -2057,6 +2087,7 @@ fn identifier_text(token: &str) -> Cow<'_, str> {
         [b'[', ..] => ("[", "]", "]]", "]"),
         [b'`', ..] => ("`", "`", "``", "`"),
         [b'"', b'"', ..] => ("\"\"", "\"\"", "\"\"\"\"", "\""),
+        [b'"', ..] => ("\"", "\"", "\"\"", "\""),
         _ => return Cow::Borrowed(token),
     };
     if let Some(body) = token
@@ -3015,6 +3046,25 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
         let mysql = "CREATE VIEW daily AS SELECT 1 AS old; ALTER VIEW daily AS SELECT 2 AS total;";
         let schema = super::batch_table_schema(mysql, &super::TableSchema::new(), super::Dialect::MySql).into_owned();
         assert_eq!(schema["daily"].1, ["total"]);
+    }
+
+    #[test]
+    fn embedded_sql_removes_all_named_drop_targets_in_supported_dialects() {
+        use super::{Dialect, TableSchema, batch_table_schema};
+        let statements = r#"CREATE VIEW reports.one AS SELECT 1 AS stale; CREATE VIEW reports."two,quoted" AS SELECT 2 AS stale; CREATE VIEW reports.keep AS SELECT 3 AS available;"#;
+        let postgres = format!("{statements} DROP VIEW IF EXISTS reports.one, reports.\"two,quoted\" CASCADE;");
+        let catalog = TableSchema::new();
+        let result = batch_table_schema(&postgres, &catalog, Dialect::PostgreSql);
+        assert_eq!(result.keys().cloned().collect::<Vec<_>>(), ["reports.keep"]);
+        let sqlite = batch_table_schema(&postgres, &catalog, Dialect::Sqlite);
+        assert_eq!(sqlite.len(), 3);
+
+        let sql_server = format!("{statements} DROP VIEW IF EXISTS reports.one, reports.\"two,quoted\";");
+        let result = batch_table_schema(&sql_server, &catalog, Dialect::SqlServer);
+        assert_eq!(result.keys().cloned().collect::<Vec<_>>(), ["reports.keep"]);
+        let incomplete = format!("{statements} DROP VIEW reports.one,;");
+        let result = batch_table_schema(&incomplete, &catalog, Dialect::PostgreSql);
+        assert!(result.contains_key("reports.one"));
     }
 
     #[test]
