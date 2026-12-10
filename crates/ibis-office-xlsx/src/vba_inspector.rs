@@ -1466,17 +1466,7 @@ impl SlideEditor {
     pub(crate) fn vba_sheet_events_active(&self) -> bool {
         self.sheet_state()
             .and_then(|state| state.panels.vba_events.as_ref())
-            .is_some_and(|events| {
-                events.enabled
-                    && (events
-                        .sheets
-                        .values()
-                        .any(|sheet| sheet.has_procedure("Worksheet_Change"))
-                        || events
-                            .workbook
-                            .as_ref()
-                            .is_some_and(|book| book.has_procedure("Workbook_SheetChange")))
-            })
+            .is_some_and(WorkbookEvents::has_change_handler)
     }
 
     pub(crate) fn dispatch_vba_edit_events(
@@ -4531,6 +4521,13 @@ impl WorkbookEvents {
         self.runtime.may_handle_application_events()
             || self.workbook.as_ref().is_some_and(WorkbookMacro::may_handle_application_events)
             || self.sheets.values().any(WorkbookMacro::may_handle_application_events)
+    }
+
+    fn has_change_handler(&self) -> bool {
+        self.enabled
+            && (self.sheets.values().any(|sheet| sheet.has_procedure("Worksheet_Change"))
+                || self.workbook.as_ref().is_some_and(|book| book.has_procedure("Workbook_SheetChange"))
+                || self.has_application_events())
     }
 
     fn has_calculation_handler(&self, sheet: ibis_doc_model::SlideId) -> bool {
@@ -8497,12 +8494,14 @@ End Sub
             ).unwrap()
         };
         invoke(&mut events, &mut document, "Hook");
+        assert!(events.has_change_handler());
         let target = ibis_doc_model::CellRange { first_row: 1, last_row: 2, first_column: 2, last_column: 2 };
         events.change(&mut document, worksheet, vec![target]).unwrap();
         events.selection(&mut document, worksheet, &[], vec![target]).unwrap();
         assert_eq!(events.runtime.event_output(), "application	Sheet1	$C$2:$C$3
 selection	$C$2:$C$3");
         events.enabled = false;
+        assert!(!events.has_change_handler());
         events.change(&mut document, worksheet, vec![target]).unwrap();
         events.enabled = true;
         invoke(&mut events, &mut document, "Unhook");

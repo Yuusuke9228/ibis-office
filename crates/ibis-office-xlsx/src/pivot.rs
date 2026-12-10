@@ -207,6 +207,7 @@ impl SlideEditor {
         let default_size = work.workbook.as_ref().and_then(|w| w.default_style.as_ref()).map_or(11.0, |s| s.font_size as f32 / 100.0);
         let ts = cx.text_system().clone();
         let mut changed: Vec<SlideId> = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
         let mut updated_reports = Vec::new();
         for (slide, index) in targets {
             let Some(mut sheet) = ibis_formats::refreshed_pivot(&work, slide, index) else { continue };
@@ -219,6 +220,7 @@ impl SlideEditor {
             if let Some(s) = work.slide_mut(slide)
                 && let Some(ShapeKind::Sheet(target)) = s.shapes.iter_mut().map(|sh| &mut sh.kind).find(|k| matches!(k, ShapeKind::Sheet(_)))
             {
+                #[cfg(not(target_family = "wasm"))]
                 updated_reports.push((slide, sheet.pivots[index].name.clone()));
                 *target = Arc::new(sheet);
             }
@@ -245,6 +247,7 @@ impl SlideEditor {
         match self.document.execute(commands) {
             Ok(_) => {
                 self.status = None;
+                #[cfg(not(target_family = "wasm"))]
                 self.dispatch_vba_pivot_updates(updated_reports, cx);
             }
             Err(err) => self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
@@ -1410,14 +1413,17 @@ impl SlideEditor {
         set_fitted_widths(&mut sheet, fitted_widths);
         }
         let mut commands = vec![Command::Sheet(SheetCommand::ReplaceSheet { sheet: slide, replacement: Box::new(sheet.clone()) })];
+        #[cfg(not(target_family = "wasm"))]
         let mut updated_reports = Vec::new();
         if let Some(p) = sheet.pivots.get(index) {
             commands.extend(self.sync_pivot_charts_commands(slide, &sheet, p));
+            #[cfg(not(target_family = "wasm"))]
             updated_reports.push((slide, p.name.clone()));
         }
         match self.document.execute(commands) {
             Ok(_) => {
                 self.status = None;
+                #[cfg(not(target_family = "wasm"))]
                 self.dispatch_vba_pivot_updates(updated_reports, cx);
             }
             Err(err) => self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
