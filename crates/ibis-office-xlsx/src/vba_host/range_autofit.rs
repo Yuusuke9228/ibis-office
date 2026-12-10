@@ -38,24 +38,67 @@ pub(super) fn screen_font(style: &CellStyle, default: &CellStyle) -> Option<core
 }
 
 #[cfg(target_os = "macos")]
-fn shaped_text_width(font: &core_text::font::CTFont, text: &str) -> Option<f32> {
+fn attributed_text(
+    font: &core_text::font::CTFont,
+    text: &str,
+) -> core_foundation::attributed_string::CFMutableAttributedString {
     use core_foundation::{
         attributed_string::CFMutableAttributedString,
-        base::{CFRange, TCFType},
+        base::CFRange,
         string::CFString,
     };
-    use core_text::{line::CTLine, string_attributes::kCTFontAttributeName};
+    use core_text::string_attributes::kCTFontAttributeName;
 
-    if text.is_empty() {
-        return Some(0.);
-    }
     let mut line = CFMutableAttributedString::new();
     line.replace_str(&CFString::new(text), CFRange::init(0, 0));
     // Core Text supplies a process-lifetime attribute name.
     line.set_attribute(CFRange::init(0, line.char_len()), unsafe { kCTFontAttributeName }, font);
-    let line = CTLine::new_with_attributed_string(line.as_concrete_TypeRef());
+    line
+}
+
+#[cfg(target_os = "macos")]
+fn shaped_text_width(font: &core_text::font::CTFont, text: &str) -> Option<f32> {
+    use core_foundation::base::TCFType;
+    use core_text::line::CTLine;
+
+    if text.is_empty() {
+        return Some(0.);
+    }
+    let text = attributed_text(font, text);
+    let line = CTLine::new_with_attributed_string(text.as_concrete_TypeRef());
     let width = line.get_typographic_bounds().width;
     (width.is_finite() && width >= 0.).then_some(width as f32)
+}
+
+fn wrapped_lines(text: &str, style: &CellStyle, default: &CellStyle, room: f32) -> usize {
+    #[cfg(target_os = "macos")]
+    {
+        use core_foundation::base::{CFRange, TCFType};
+        use core_graphics::{
+            geometry::{CGPoint, CGRect, CGSize},
+            path::CGPath,
+        };
+        use core_text::framesetter::CTFramesetter;
+
+        if text.is_empty() {
+            return 1;
+        }
+        if let Some(font) = screen_font(style, default) {
+            let shaped = attributed_text(&font, text);
+            let typesetter = CTFramesetter::new_with_attributed_string(shaped.as_concrete_TypeRef());
+            // A grid row caps at 409.5 pt. The shaping frame only needs to measure past that cap.
+            let path = CGPath::from_rect(
+                CGRect::new(&CGPoint::new(0., 0.), &CGSize::new(f64::from(room), 1024.)),
+                None,
+            );
+            let frame = typesetter.create_frame(CFRange::init(0, 0), &path);
+            let lines = frame.get_lines().len();
+            if lines != 0 {
+                return lines;
+            }
+        }
+    }
+    (measure_text_pt(text, style, default) / room).ceil().max(1.) as usize
 }
 
 #[cfg(target_os = "macos")]
@@ -230,7 +273,7 @@ impl WorksheetHost<'_> {
                 let room = (physical_width - 4. - style.indent as f32 * 9.).max(1.);
                 cell.text.split('\n').map(|part| {
                     if style.wrap {
-                        (measure_text_pt(part, style, &default_style) / room).ceil().max(1.) as usize
+                        wrapped_lines(part.trim_end_matches('\r'), style, &default_style, room)
                     } else {
                         1
                     }
@@ -275,6 +318,22 @@ mod tests {
         assert!(measure("WWWW") > 2. * measure("iiii"));
         assert!(measure("日本語") > measure("iii"));
         assert!((measure("é") - measure("é")).abs() < 0.01);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vba_row_autofit_breaks_at_word_boundaries() {
+        let style = ibis_doc_model::CellStyle {
+            font: Some("Helvetica".into()),
+            font_size: 1200,
+            ..Default::default()
+        };
+        let word = super::measure_text_pt("WWWW", &style, &style);
+        let room = word * 1.75;
+        let phrase = "WWWW WWWW WWWW";
+        assert_eq!((super::measure_text_pt(phrase, &style, &style) / room).ceil(), 2.);
+        assert_eq!(super::wrapped_lines(phrase, &style, &style, room), 3);
+        assert_eq!(super::wrapped_lines("", &style, &style, room), 1);
     }
 
     #[test]

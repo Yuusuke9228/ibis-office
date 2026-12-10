@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- VBA row AutoFit on macOS now counts actual Core Text line breaks in wrapped text. The regression distinguishes three word-wrapped lines from a two-line estimate based on total width. All 11 selected tests passed (`target/vba-gates-14/VbaMacRowWrap.log`). The preceding axis and AutoFit build passed 1,043 tests with fixture settings and ignored tests included (`VbaAxisAndAutofitFullSuite.log`). Optional probes without configured fixtures and native Excel layout remain unverified.
+
 - VBA chart Axis.Crosses and CrossesAt now update the intersecting OOXML axis. The regression checks custom numeric crossings, minimum and maximum modes, invalid writes, VBA return types and XLSX reopen. All 16 selected tests passed (`target/vba-gates-14/VbaChartAxisCrossing.log`). Automatic axis limits, native error numbers and the Excel comparison remain open. See [Axis.Crosses](https://learn.microsoft.com/en-us/office/vba/api/excel.axis.crosses) and [Axis.CrossesAt](https://learn.microsoft.com/en-us/office/vba/api/excel.axis.crossesat).
 
 - The Windows reference browser now reads inherited COM interface members, keeps derived declarations first and skips the IUnknown and IDispatch infrastructure. Windows ARM64 test sources passed the cross-check (`target/vba-gates-14/VbaInheritedTypeLibrariesWindowsCheck.log`). The new registered MSXML inheritance test still needs a native Windows run. See [ITypeInfo::GetRefTypeOfImplType](https://learn.microsoft.com/en-us/windows/win32/api/oaidl/nf-oaidl-itypeinfo-getreftypeofimpltype).
