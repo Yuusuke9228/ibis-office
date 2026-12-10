@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- TabStrip and MultiPage captions render their stored fonts. The designer edits only the TextProps record and updates the owning site's object length, including the internal TabStrip in a MultiPage storage. VBA exposes a separate Font for each control. The save and reload regression verifies captions, page order and independent VBA writes. Twelve UserForm tests passed (`target/vba-gates-14/VbaUserFormTabFonts.log`). See [MS-OFORMS TabStrip TextProps](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/2e122f64-b818-446f-97e2-bb2fa4761a65).
+
 - TextBox, ComboBox and ListBox retain their saved fonts in the designer and preview and expose instance-local Font properties to VBA. The XLSM round-trip regression verifies control contents and font settings. Eleven UserForm tests passed (`target/vba-gates-14/VbaUserFormInputFonts.log`). Native GUI comparison remains pending.
 
 - CheckBox and OptionButton fonts are loaded from TextProps and editable through the designer and VBA. Their live captions render the font while retaining control state and keyboard handling. The regression verifies saved fonts, caption text and independent runtime mutations. All ten UserForm tests passed (`target/vba-gates-14/VbaUserFormChoiceFonts.log`). Native GUI comparison remains pending.

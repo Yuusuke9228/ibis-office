@@ -8839,6 +8839,53 @@ End Sub
     }
 
     #[test]
+    fn vba_userform_tabs_keep_fonts_and_page_order_after_save() {
+        use super::form::{ControlEdit, ControlTarget, NewControl};
+        let source = r#"
+Sub Main()
+    Dim strip As MSForms.TabStrip, book As MSForms.MultiPage
+    Load UserForm1
+    Set strip = UserForm1.TabStrip1
+    Set book = UserForm1.MultiPage1
+    Debug.Print strip.Font.Name, strip.Font.Size, strip.Tabs(1).Caption
+    Debug.Print book.Font.Name, book.Font.Size, book.Pages(0).Name, book.Pages(1).Name
+    book.Font.Size = 15
+    Debug.Print book.Font.Size, strip.Font.Size
+End Sub
+"#;
+        let mut project = super::writer::create_workbook_project(source, "ThisWorkbook", &[])
+            .and_then(super::writer::append_blank_form)
+            .unwrap();
+        for change in [
+            ControlEdit::Append(NewControl::TabStrip),
+            ControlEdit::Append(NewControl::MultiPage),
+            ControlEdit::Font {
+                target: ControlTarget::Root("TabStrip1".into()),
+                family: "Arial".into(),
+                height_twips: 220,
+            },
+            ControlEdit::Font {
+                target: ControlTarget::Root("MultiPage1".into()),
+                family: "游ゴシック".into(),
+                height_twips: 235,
+            },
+        ] {
+            project = super::writer::edit_form_controls(project, "UserForm1", &change).unwrap();
+        }
+        let modules = inspect_project(project).unwrap();
+        let index = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, index, &[]).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "Arial\t11\tTab2",
+            "游ゴシック\t11.75\tPage1\tPage2",
+            "15\t11",
+        ]);
+    }
+
+    #[test]
     fn vba_userform_choice_control_fonts_preserve_values_and_caption() {
         use super::form::{ControlEdit, ControlTarget, NewControl};
         let mut project = super::writer::create_workbook_project(r#"

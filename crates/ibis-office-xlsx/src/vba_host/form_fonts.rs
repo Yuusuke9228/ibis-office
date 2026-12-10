@@ -47,6 +47,8 @@ pub(super) fn supports_font(kind: ControlKind) -> bool {
             | ControlKind::TextBox
             | ControlKind::ListBox
             | ControlKind::ComboBox { .. }
+            | ControlKind::TabStrip
+            | ControlKind::MultiPage
     )
 }
 

@@ -423,8 +423,7 @@ pub(super) enum ControlTarget {
 }
 
 pub(super) struct ControlObjectChange {
-    pub container_id: Option<u32>,
-    pub page_id: Option<u32>,
+    pub storage_ids: Vec<u32>,
     pub design: Vec<u8>,
     pub objects: Vec<u8>,
 }
@@ -1797,6 +1796,9 @@ impl FormDesign {
         index: usize,
     ) -> Option<crate::vba_host::form_fonts::FormFont> {
         let site = self.sites.get(index)?;
+        if site.kind == 57 {
+            return self.multi_page_layout(index)?.font();
+        }
         if !text_props_font_class(site.kind) || site.refedit {
             return None;
         }
@@ -1811,6 +1813,16 @@ impl FormDesign {
         family: &str,
         height_twips: u32,
     ) -> Result<ControlObjectChange, String> {
+        let (container, page, layout, name) = self.control_target(target)?;
+        let (index, site) = named_site(&layout.sites, name)?;
+        if let Some(multi_page) = layout.multi_page_layout(index) {
+            let (design, objects) = multi_page.edit_font(family, height_twips)?;
+            return Ok(ControlObjectChange {
+                storage_ids: container.into_iter().chain(page).chain([site.id]).collect(),
+                design,
+                objects,
+            });
+        }
         self.edit_target_object(root_objects, target, |class, bytes| {
             if !text_props_font_class(class) {
                 return Err("This UserForm control does not expose editable fonts".into());
@@ -1854,8 +1866,7 @@ impl FormDesign {
         let (design, objects) =
             layout.replace_streamed_object(objects, range, size_offset, &object)?;
         Ok(ControlObjectChange {
-            container_id,
-            page_id,
+            storage_ids: container_id.into_iter().chain(page_id).collect(),
             design,
             objects,
         })
@@ -3386,16 +3397,17 @@ const FONT_HEIGHT: u32 = 1 << 2;
 pub(super) const MAX_FONT_HEIGHT_TWIPS: u32 = 4_294_967;
 
 fn text_props_font_class(class: u16) -> bool {
-    matches!(class, 17 | 21 | 23..=28)
+    matches!(class, 17 | 18 | 21 | 23..=28)
 }
 
 fn control_text_props(bytes: &[u8], class: u16) -> Result<(std::ops::Range<usize>, Reader<'_>), String> {
     let mut stream = Reader::new(bytes);
     let mask = stream.record(0x0200)?.word(4)?;
-    let pictures = match class {
-        17 => [7, 8],
-        21 => [10, 12],
-        _ => [27, 28],
+    let pictures: &[u8] = match class {
+        17 => &[7, 8],
+        18 => &[24],
+        21 => &[10, 12],
+        _ => &[27, 28],
     };
     for bit in pictures {
         if mask & (1 << bit) != 0 {

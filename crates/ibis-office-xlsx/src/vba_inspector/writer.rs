@@ -1479,10 +1479,7 @@ pub(super) fn edit_form_controls(
     };
     if let Some(edited) = object_edit {
         let mut storage = storage;
-        if let Some(id) = edited.container_id {
-            storage = storage.join(format!("i{id:02}"));
-        }
-        if let Some(id) = edited.page_id {
+        for id in edited.storage_ids {
             storage = storage.join(format!("i{id:02}"));
         }
         write_stream(&mut file, &storage.join("f"), &edited.design)?;

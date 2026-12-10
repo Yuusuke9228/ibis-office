@@ -3386,6 +3386,7 @@ fn render_controls(
                                 })
                                 .child(
                                     button
+                                        .when_some(control.editing.font.as_ref(), |button, font| font.caption(button, 4. / 3.))
                                         .when(tabs.fixed_width > 0., |button| {
                                             button.w(points(tabs.fixed_width))
                                         })

@@ -230,6 +230,29 @@ impl Design {
             .ok_or_else(|| "The MultiPage has no unique internal TabStrip".into())
     }
 
+    pub(super) fn font(&self) -> Option<crate::vba_host::form_fonts::FormFont> {
+        let (index, _) = self.internal_tab_strip().ok()?;
+        self.outer_design.control_font(&self.outer_objects, index)
+    }
+
+    pub(super) fn edit_font(
+        &self,
+        family: &str,
+        height_twips: u32,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let (index, site) = self.internal_tab_strip()?;
+        let (range, size_offset) = self
+            .outer_design
+            .stored_object_with_size(&self.outer_objects, index)?;
+        let object = super::write_control_font(
+            &self.outer_objects[range.clone()],
+            site.kind,
+            family,
+            height_twips,
+        )?;
+        self.outer_design.replace_streamed_object(&self.outer_objects, range, size_offset, &object)
+    }
+
     pub(super) fn append_page(
         &self,
         properties: &[u8],
@@ -559,7 +582,7 @@ impl Design {
             tag: site.tag.clone(),
             tooltip: site.tooltip.clone(),
             list: None,
-            editing: Default::default(),
+            editing: super::TextEditing { font: self.font(), ..Default::default() },
             tab_index: site.tab_index,
             tab_stop: site.tab_stop,
             picture: None,
