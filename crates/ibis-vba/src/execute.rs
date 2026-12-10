@@ -1466,6 +1466,7 @@ enum Intrinsic {
     GetObject,
     ProgramSettings(ProgramSettingOperation),
     Command,
+    Environ,
     Array,
     IsArray,
     IsError,
@@ -1681,6 +1682,7 @@ impl VbaModule {
                 CallByName
                     | Choose
                     | Command
+                    | Environ
                     | CreateObject
                     | GetObject
                     | ProgramSettings(_)
@@ -1762,7 +1764,7 @@ impl Intrinsic {
             | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => Type::String,
             Self::CreateObject | Self::GetObject => Type::Object,
             Self::ProgramSettings(ProgramSettingOperation::Get) => Type::String,
-            Self::Command if name.ends_with('$') => Type::String,
+            Self::Command | Self::Environ if name.ends_with('$') => Type::String,
             Self::Rnd | Self::Clock(ClockFunction::Timer) => Type::Single,
             Self::Clock(_) => Type::Variant,
             Self::Math(_) => Type::Double,
@@ -1788,6 +1790,7 @@ impl Intrinsic {
             | Self::Partition
             | Self::CallByName
             | Self::Command
+            | Self::Environ
             | Self::Array
             | Self::Round
             | Self::InStr
@@ -1927,6 +1930,7 @@ impl Intrinsic {
             "deletesetting" => Self::ProgramSettings(ProgramSettingOperation::Delete),
             "filecopy" => Self::FileCopy,
             "command" | "command$" => Self::Command,
+            "environ" | "environ$" => Self::Environ,
             "array" => Self::Array,
             "isarray" => Self::IsArray,
             "iserror" => Self::IsError,
@@ -6654,6 +6658,7 @@ impl Run<'_> {
                 }
                 return Ok(Value::Text(text.to_owned()));
             }
+            Intrinsic::Environ => return self.environment_value(arguments),
             Intrinsic::StrConv => return self.string_conversion(arguments),
             Intrinsic::RepeatCharacter => return self.repeat_character(name, arguments),
             Intrinsic::ErrorText => return self.error_text(arguments),
@@ -7241,6 +7246,7 @@ impl Run<'_> {
             | Intrinsic::FileCopy
             | Intrinsic::ProgramSettings(_)
             | Intrinsic::Command
+            | Intrinsic::Environ
             | Intrinsic::RepeatCharacter
             | Intrinsic::ErrorText
             | Intrinsic::ErrorLine
@@ -8476,6 +8482,33 @@ impl Run<'_> {
         picture
             .format_units(serial, &self.regional, first_day, min_days)
             .map_err(|fault| self.fault(fault))
+    }
+
+    fn environment_value(&mut self, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
+        let named = arguments.iter().any(|argument| matches!(argument, Argument::Named(..)));
+        let [name, index] = self.bind_intrinsic_arguments(arguments, &["envstring", "number"])?;
+        let selector = match (name, index) {
+            (Some(value), None) if named => {
+                let value = self.scalar(value)?;
+                self.coerce(value, &Type::String)?
+            }
+            (Some(value), None) => {
+                let value = self.scalar(value)?;
+                match value {
+                    Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => value,
+                    value => self.coerce(value, &Type::Long)?,
+                }
+            }
+            (None, Some(value)) => {
+                let value = self.scalar(value)?;
+                self.coerce(value, &Type::Long)?
+            }
+            (None, None) => return Err(self.fail(449, "Environ requires a name or position")),
+            _ => return Err(self.fail(450, "Specify one Environ argument")),
+        };
+        self.host.global("environ", &[selector])
+            .map_err(|error| self.host_error(error))?
+            .ok_or_else(|| self.fail(5, "The host does not have a VBA environment table"))
     }
 
     fn format_number_input(&self, value: Value) -> Result<(Value, bool), RuntimeError> {

@@ -7441,6 +7441,36 @@ fn address_flag(value: Option<&Value>, default: bool) -> Result<bool, HostError>
     }
 }
 
+#[cfg(windows)]
+fn windows_environment(selector: &Value) -> Result<Value, HostError> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    match selector {
+        Value::Long(index) => {
+            let Some(index) = usize::try_from(*index).ok().and_then(|index| index.checked_sub(1)) else {
+                return Ok(Value::Text(String::new()));
+            };
+            let Some((name, value)) = std::env::vars_os().nth(index) else {
+                return Ok(Value::Text(String::new()));
+            };
+            Ok(Value::from_utf16(name.encode_wide().chain([u16::from(b'=')]).chain(value.encode_wide()).collect()))
+        }
+        Value::Text(_) | Value::Utf16(_) => {
+            let units = match selector {
+                Value::Text(text) => std::borrow::Cow::Owned(text.encode_utf16().collect::<Vec<_>>()),
+                Value::Utf16(units) => std::borrow::Cow::Borrowed(units.as_slice()),
+                _ => unreachable!(),
+            };
+            if units.is_empty() || units.iter().any(|&unit| unit == 0 || unit == u16::from(b'=')) {
+                return Ok(Value::Text(String::new()));
+            }
+            Ok(std::env::var_os(std::ffi::OsString::from_wide(&units))
+                .map_or_else(|| Value::Text(String::new()), |value| Value::from_utf16(value.encode_wide().collect())))
+        }
+        _ => Err(HostError::new(13, "Invalid environment argument")),
+    }
+}
+
 fn ensure_unlocked(sheet: &Sheet, row: u32, column: u32) -> Result<(), HostError> {
     let style = sheet
         .cell(row, column)
@@ -8431,6 +8461,8 @@ impl Host for WorksheetHost<'_> {
             return Err(HostError::new(1004, "The caller workbook is unavailable to an isolated add-in"));
         }
         match (name, arguments) {
+            #[cfg(windows)]
+            ("environ", [selector]) => windows_environment(selector).map(Some),
             ("loadpicture", args) => self.load_picture(args),
             ("createobject", arguments) => self.create_automation_object(arguments),
             ("getobject", arguments) => self.get_automation_object(arguments),
