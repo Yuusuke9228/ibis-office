@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
 };
 
-use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, EditorState, RopeExt};
+use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, EditorState, HoverProvider, RopeExt};
 use gpui_kit::{App, AppContext as _, Context, Task, Window};
 use ibis_vba::{Token, TokenKind, tokenize};
 use lsp_types::{
@@ -4254,6 +4254,7 @@ impl EditorCompletions {
         );
         editor.lsp_mut().completion_provider = Some(self.clone());
         editor.lsp_mut().definition_provider = Some(self.clone());
+        editor.lsp_mut().hover_provider = Some(self.clone());
     }
 
     pub(crate) fn present(
@@ -4485,18 +4486,19 @@ fn branch_label_definition(source: &str, body: Range<usize>, name: &str) -> Opti
     declarations.next().is_none().then_some(first)
 }
 
+fn to_lsp(rope: &ropey::Rope, range: &Range<usize>) -> lsp_types::Range {
+    lsp_types::Range::new(
+        rope.offset_to_position(range.start),
+        rope.offset_to_position(range.end),
+    )
+}
+
 fn definition_link(
     source: &ropey::Rope,
     offset: usize,
     context: &ModuleContext,
 ) -> Option<lsp_types::LocationLink> {
     let text = source.to_string();
-    let to_lsp = |rope: &ropey::Rope, range: &Range<usize>| {
-        lsp_types::Range::new(
-            rope.offset_to_position(range.start),
-            rope.offset_to_position(range.end),
-        )
-    };
     if let Some((name, origin)) = branch_label_at(&text, offset) {
         let body = procedure_body_at(&text, offset)?;
         let target = to_lsp(source, &branch_label_definition(&text, body, &name)?);
@@ -4637,9 +4639,157 @@ impl DefinitionProvider for EditorCompletions {
     }
 }
 
+fn hover_at(rope: &ropey::Rope, offset: usize, context: &ModuleContext) -> Option<lsp_types::Hover> {
+    let source = rope.to_string();
+    let lookup = definition_use(&source, offset)?;
+    if !lookup.origin.contains(&offset) {
+        return None;
+    }
+    let signature = hover_declaration(rope, offset, context, &lookup)
+        .or_else(|| {
+            let reference = reference_definition(&source, offset, context)?;
+            Some(if lookup.type_name {
+                reference.lines().next()?.to_owned()
+            } else {
+                reference
+            })
+        })?;
+    let signature = bounded_hover_signature(&signature);
+    Some(lsp_types::Hover {
+        contents: lsp_types::HoverContents::Scalar(lsp_types::MarkedString::LanguageString(
+            lsp_types::LanguageString { language: "vba".into(), value: signature },
+        )),
+        range: Some(to_lsp(rope, &lookup.origin)),
+    })
+}
+
+fn hover_declaration(
+    rope: &ropey::Rope,
+    offset: usize,
+    context: &ModuleContext,
+    lookup: &DefinitionUse<'_>,
+) -> Option<String> {
+    let link = definition_link(rope, offset, context)?;
+    let module = link
+        .target_uri
+        .as_str()
+        .strip_prefix("vba://project-module/")
+        .and_then(|id| id.parse::<usize>().ok())
+        .and_then(|id| context.project.iter().find(|module| module.module == id));
+    if let Some(module) = module
+        && (lookup.module_qualifier || lookup.type_name)
+        && lookup.name == module.name
+    {
+        let kind = match module.kind {
+            ModuleKind::Class => "Class",
+            ModuleKind::Form => "UserForm",
+            ModuleKind::Document | ModuleKind::Standard | ModuleKind::Unknown => "Module",
+        };
+        return Some(format!("{kind} {}", module.spelling));
+    }
+    let target = module.map_or(rope, |module| &module.source);
+    let position = target.position_to_offset(&link.target_selection_range.start);
+    let text = target.to_string();
+    let (_, declaration) = logical_line_at(&text, position)?;
+    let declaration = declaration.trim();
+    if declaration.is_empty() {
+        return None;
+    }
+    Some(module.map_or_else(
+        || declaration.to_owned(),
+        |module| format!("' {}\n{declaration}", module.spelling),
+    ))
+}
+
+fn bounded_hover_signature(signature: &str) -> String {
+    const MAX_BYTES: usize = 640;
+    let limit = signature.floor_char_boundary(MAX_BYTES);
+    let visible = &signature[..limit];
+    let line_limit = visible.match_indices('\n').nth(5).map_or(visible.len(), |(offset, _)| offset);
+    if line_limit < signature.len() {
+        format!("{}\n…", &visible[..line_limit])
+    } else {
+        visible.to_owned()
+    }
+}
+
+impl HoverProvider for EditorCompletions {
+    fn hover(
+        &self,
+        rope: &ropey::Rope,
+        offset: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
+        let rope = rope.clone();
+        let context = self.context.borrow().clone();
+        cx.background_spawn(async move { Ok(hover_at(&rope, offset, &context)) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CompletionTextEdit, ModuleContext, RopeExt as _, candidates, items_at};
+
+    #[test]
+    fn vba_hover_shows_live_declarations_and_typed_excel_signatures() {
+        use super::{EditorCompletions, Module, ModuleKind};
+        use lsp_types::{HoverContents, MarkedString};
+
+        let make_module = |name: &str, source: &str, draft: Option<&str>| Module {
+            name: name.into(),
+            kind: ModuleKind::Standard,
+            source: source.into(),
+            draft: draft.map(str::to_owned),
+            code_page: 1252,
+            compiler_constants: Default::default(),
+            design: None,
+            form_objects: None,
+            read_only: false,
+        };
+        let project = [
+            make_module("Current", "", None),
+            make_module(
+                "Helpers",
+                "Public Function Rate() As Integer\nEnd Function",
+                Some("Public Function Rate(ByVal quota As Long) As Double\nEnd Function\nPrivate Sub Hidden()\nEnd Sub"),
+            ),
+        ];
+        let provider = EditorCompletions::default();
+        provider.set_project(&project, 0);
+        let text = r#"
+Sub Check()
+    Dim data As Excel.Range
+    Dim 数量 As Long
+    Debug.Print Helpers.Rate(数量), data.FormulaLocal
+    Debug.Print "FormulaLocal", data.UnknownProperty
+    Helpers.Hidden
+    ' Helpers.Rate
+End Sub
+"#;
+        let rope = ropey::Rope::from_str(text);
+        let context = provider.context.borrow();
+        let hover = |search: &str, token: &str| {
+            let start = text.find(search).unwrap() + search.find(token).unwrap();
+            let hint = super::hover_at(&rope, start, &context)?;
+            let expected = super::to_lsp(&rope, &(start..start + token.len()));
+            assert_eq!(hint.range, Some(expected));
+            match hint.contents {
+                HoverContents::Scalar(MarkedString::LanguageString(code)) => Some(code.value),
+                _ => panic!("expected a VBA signature"),
+            }
+        };
+        assert_eq!(hover("Helpers.Rate(数量)", "Rate").as_deref(), Some(
+            "' Helpers\nPublic Function Rate(ByVal quota As Long) As Double"
+        ));
+        assert_eq!(hover("Rate(数量)", "数量").as_deref(), Some("Dim 数量 As Long"));
+        assert_eq!(hover("data.FormulaLocal", "FormulaLocal").as_deref(), Some("Range.FormulaLocal As Variant"));
+        assert_eq!(hover("    ' Helpers.Rate", "Rate"), None);
+        assert_eq!(hover("\"FormulaLocal\"", "FormulaLocal"), None);
+        assert_eq!(hover("data.UnknownProperty", "UnknownProperty"), None);
+        assert_eq!(hover("Helpers.Hidden", "Hidden"), None);
+        assert!(super::bounded_hover_signature(&"日".repeat(640)).ends_with('…'));
+    }
 
     #[test]
     fn record_completion_and_definition_resolve_nested_array_fields() {
