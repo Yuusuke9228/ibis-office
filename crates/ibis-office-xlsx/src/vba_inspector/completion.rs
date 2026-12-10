@@ -4262,20 +4262,30 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
     let symbols = symbols(source, offset);
     if lookup.type_name {
         let name = if let Some(receiver) = &lookup.receiver {
-            format!("{}.{}", receiver.explicit_name()?, lookup.name)
+            format!("{}.{}", receiver.explicit_name()?.to_lowercase(), lookup.name)
         } else {
             lookup.name
         };
         if record_declaration(&name, context, &symbols).is_some() || project_class(context, &name) {
             return None;
         }
-        let catalog = reference_type(context, &name)?;
-        let mut detail = format!("{}.{}", catalog.library, catalog.name);
-        for member in &catalog.members {
-            detail.push('\n');
-            detail.push_str(if member.detail.is_empty() { &member.name } else { &member.detail });
+        if let Some(catalog) = reference_type(context, &name) {
+            let mut detail = format!("{}.{}", catalog.library, catalog.name);
+            for member in &catalog.members {
+                detail.push('\n');
+                detail.push_str(if member.detail.is_empty() { &member.name } else { &member.detail });
+            }
+            return Some(detail);
         }
-        return Some(detail);
+        let ReceiverType::Host(kind) = bind_receiver_type(ReceiverType::Class(name), context, &symbols) else {
+            return None;
+        };
+        let heading = format!("{kind:?}");
+        return Some(members(kind).iter().fold(heading, |mut detail, member| {
+            detail.push('\n');
+            detail.push_str(&host_member_signature(member));
+            detail
+        }));
     }
     let receiver = lookup.receiver?;
     if let Some(catalogs) = enum_scope(&receiver, &symbols, context) {
@@ -4283,12 +4293,32 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
             .into_iter()
             .find_map(|catalog| catalog.member_detail(&lookup.name));
     }
-    let ReceiverType::Registered(result) =
-        receiver.resolve(&source[..lookup.origin.start], &symbols, context)?
-    else {
-        return None;
-    };
-    registered_return(context, &result)?.member_detail(&lookup.name)
+    match receiver.resolve(&source[..lookup.origin.start], &symbols, context)? {
+        ReceiverType::Registered(result) => registered_return(context, &result)?.member_detail(&lookup.name),
+        ReceiverType::Host(kind) => {
+            if let Some(member) = members(kind).iter().find(|member| member.name.eq_ignore_ascii_case(&lookup.name)) {
+                return Some(format!("{kind:?}.{}", host_member_signature(member)));
+            }
+            if kind == Kind::WorksheetFunction {
+                let (name, _, kind) = crate::vba_host::worksheet_function_catalog::METHODS.iter()
+                    .find(|(name, ..)| name.eq_ignore_ascii_case(&lookup.name))?;
+                return Some(format!("WorksheetFunction.{name} As {}", kind.label()));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn host_member_signature(member: &Member) -> String {
+    if !member.detail.is_empty() {
+        return if member.detail.starts_with('(') {
+            format!("{}{}", member.name, member.detail)
+        } else {
+            format!("{} As {}", member.name, member.detail)
+        };
+    }
+    member.result.map_or_else(|| member.name.into(), |result| format!("{} As {result:?}", member.name))
 }
 
 fn label_token(token: &Token<'_>) -> Option<String> {
@@ -5066,6 +5096,26 @@ mod tests {
             labels("Sub Demo()\nDim entries As Excel.SeriesCollection\nentries.Item(2).Plot"),
             ["PlotOrder"]
         );
+    }
+
+    #[test]
+    fn finds_portable_object_model_definitions_and_respects_type_qualifiers() {
+        let context = super::ModuleContext::default();
+        let lookup = |source: &str, name: &str| {
+            super::reference_definition(source, source.rfind(name).unwrap(), &context)
+        };
+        assert_eq!(
+            lookup("Sub Main()\nDim cell As Excel.Range\nDebug.Print cell.Value2", "Value2").as_deref(),
+            Some("Range.Value2 As Variant")
+        );
+        assert_eq!(
+            lookup("Sub Main()\nDebug.Print WorksheetFunction.BahtText(21)", "BahtText").as_deref(),
+            Some("WorksheetFunction.BahtText As String")
+        );
+        let definition = lookup("Sub Main()\nDim cell As Excel.Range", "Range").unwrap();
+        assert!(definition.starts_with("Range\n"));
+        assert!(definition.contains("Value2 As Variant"));
+        assert!(lookup("Sub Main()\nDim cell As OtherLibrary.Range\nDebug.Print cell.Value2", "Value2").is_none());
     }
 
     #[test]

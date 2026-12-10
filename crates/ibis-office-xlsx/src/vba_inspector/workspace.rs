@@ -205,6 +205,29 @@ impl Workspace {
         });
     }
 
+    pub(super) fn show_definition(
+        &self, output: &Entity<TextareaState>, details: &str, window: &mut Window, cx: &mut App,
+    ) {
+        let display = |window: &mut Window, cx: &mut App| {
+            output.update(cx, |output, cx| {
+                output.set_value(details, window, cx);
+                output.focus(window, cx);
+            });
+        };
+        if !self.focus_detached_output(display, cx) {
+            if window.window_handle() == self.home {
+                self.reveal_output(window, cx);
+                display(window, cx);
+            } else {
+                let _ = self.home.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    self.reveal_output(window, cx);
+                    display(window, cx);
+                });
+            }
+        }
+    }
+
     pub(super) fn output_is_detached(&self, cx: &App) -> bool {
         self.detached.read(cx).windows[PaneKind::Output as usize].is_some()
     }
