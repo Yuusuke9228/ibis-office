@@ -595,6 +595,9 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("PageSetup", PageSetup),
+                    property("ConsolidationFunction", "XlConsolidationFunction"),
+                    property("ConsolidationOptions", "Variant"),
+                    property("ConsolidationSources", "Variant"),
                     member("Application", Application),
                     member("Parent", Workbook),
                     property("ExportAsFixedFormat", FIXED_FORMAT_SIGNATURE),
@@ -1050,6 +1053,7 @@ fn members(kind: Kind) -> &'static [Member] {
                         "AdvancedFilter",
                         "(Action As XlFilterAction, [CriteriaRange], [CopyToRange], [Unique]) As Variant",
                     ),
+                    property("Consolidate", "([Sources], [Function], [TopRow], [LeftColumn], [CreateLinks])"),
                     property("RemoveDuplicates", "(Columns, [Header As XlYesNoGuess])"),
                     property("Delete", "(Shift As XlDeleteShiftDirection) As Variant"),
                     property(

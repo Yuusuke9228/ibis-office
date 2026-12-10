@@ -319,6 +319,12 @@ const EXCEL_ENUMS: Enumerations = &[
     ("XlLookAt", &[("xlWhole", 1), ("xlPart", 2)]),
     ("XlSearchOrder", &[("xlByRows", 1), ("xlByColumns", 2)]),
     ("XlSearchDirection", &[("xlNext", 1), ("xlPrevious", 2)]),
+    ("XlConsolidationFunction", &[
+        ("xlAverage", -4106), ("xlCount", -4112), ("xlCountNums", -4113),
+        ("xlDistinctCount", 11), ("xlMax", -4136), ("xlMin", -4139),
+        ("xlProduct", -4149), ("xlStDev", -4155), ("xlStDevP", -4156),
+        ("xlSum", -4157), ("xlUnknown", 1000), ("xlVar", -4164), ("xlVarP", -4165),
+    ]),
     ("XlPageOrientation", &[("xlPortrait", 1), ("xlLandscape", 2)]),
     ("XlPaperSize", crate::vba_host::PAPER_SIZE_ENUM),
     ("XlOrder", &[("xlDownThenOver", 1), ("xlOverThenDown", 2)]),

@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_doc_model::{CellRange, Command, ConsolidateFunction, DataConsolidate, SheetCommand};
+use ibis_vba::{HostError, Value, VbaArray};
+
+use super::{
+    MAX_CELL_WRITES, MAX_RANGE_OBJECTS, RangeObject, WorksheetHost, address_flag, ensure_writable,
+    range_count, range_geometry_argument,
+};
+
+pub(super) const PARAMETERS: &[&str] =
+    &["sources", "function", "toprow", "leftcolumn", "createlinks"];
+
+const FUNCTIONS: &[(ConsolidateFunction, i32)] = &[
+    (ConsolidateFunction::Sum, -4157),
+    (ConsolidateFunction::Average, -4106),
+    (ConsolidateFunction::Count, -4112),
+    (ConsolidateFunction::CountNums, -4113),
+    (ConsolidateFunction::Max, -4136),
+    (ConsolidateFunction::Min, -4139),
+    (ConsolidateFunction::Product, -4149),
+    (ConsolidateFunction::StdDev, -4155),
+    (ConsolidateFunction::StdDevp, -4156),
+    (ConsolidateFunction::Var, -4164),
+    (ConsolidateFunction::Varp, -4165),
+];
+
+fn function_code(function: ConsolidateFunction) -> i32 {
+    FUNCTIONS
+        .iter()
+        .find(|(kind, _)| *kind == function)
+        .expect("consolidation function code")
+        .1
+}
+
+pub(super) fn worksheet_consolidation_member(
+    settings: Option<&ibis_doc_model::DataConsolidate>,
+    name: &str,
+) -> Result<Value, HostError> {
+    let values = match name {
+        "consolidationfunction" => {
+            return Ok(Value::Long(function_code(
+                settings.map_or(ConsolidateFunction::Sum, |settings| settings.function),
+            )));
+        }
+        "consolidationoptions" => settings
+            .map_or([false; 3], |settings| {
+                [settings.top_labels, settings.left_labels, settings.link]
+            })
+            .into_iter()
+            .map(Value::Boolean)
+            .collect::<Vec<_>>(),
+        "consolidationsources" => {
+            let Some(settings) = settings.filter(|s| !s.data_refs.is_empty()) else {
+                return Ok(Value::Empty);
+            };
+            if settings.data_refs.len() > MAX_RANGE_OBJECTS {
+                return Err(HostError::new(
+                    28,
+                    "VBA consolidation source limit exceeded",
+                ));
+            }
+            settings
+                .data_refs
+                .iter()
+                .map(|reference| {
+                    let address = ibis_formats::parse_ref(reference)
+                        .and_then(|(sheet, area)| {
+                            let absolute = ibis_formats::format_ref(&sheet, area);
+                            ibis_calc::formula::formula_to_r1c1(&absolute, None)
+                        })
+                        .unwrap_or_else(|| reference.clone());
+                    Value::Text(address)
+                })
+                .collect()
+        }
+        _ => unreachable!("worksheet consolidation member"),
+    };
+    let bounds = vec![(1, values.len() as i32)];
+    VbaArray::from_automation_values(bounds, values)
+        .map(|array| Value::Array(Box::new(array)))
+        .ok_or_else(|| HostError::new(1004, "Invalid worksheet consolidation settings"))
+}
+
+impl WorksheetHost<'_> {
+    pub(super) fn consolidate_range(
+        &mut self,
+        range: &RangeObject,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let invalid = || HostError::new(1004, "Invalid Range.Consolidate source or destination");
+        if arguments.len() > PARAMETERS.len() {
+            return Err(HostError::new(
+                450,
+                "Range.Consolidate takes at most five arguments",
+            ));
+        }
+        let [area] = range.areas.as_ref() else {
+            return Err(invalid());
+        };
+        let target = self.sheet(range.worksheet)?;
+        let previous = target.data_consolidate.as_ref();
+        let data_refs = match arguments.first() {
+            None | Some(Value::Missing) => previous
+                .filter(|settings| !settings.data_refs.is_empty())
+                .map(|settings| settings.data_refs.clone())
+                .ok_or_else(invalid)?,
+            Some(Value::Array(array)) => {
+                let [(first, last)] = array.bounds() else {
+                    return Err(invalid());
+                };
+                let count = i64::from(*last) - i64::from(*first) + 1;
+                if !(1..=MAX_RANGE_OBJECTS as i64).contains(&count) {
+                    return Err(invalid());
+                }
+                (*first..=*last)
+                    .map(|index| {
+                        let Some(Value::Text(reference)) = array.value_at(&[index]) else {
+                            return Err(HostError::new(
+                                13,
+                                "Consolidation sources must be worksheet addresses",
+                            ));
+                        };
+                        ibis_calc::formula::r1c1_reference_to_a1(reference.trim(), None)
+                            .ok_or_else(invalid)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            _ => {
+                return Err(HostError::new(
+                    13,
+                    "Range.Consolidate requires an array of sources",
+                ));
+            }
+        };
+        let function = match range_geometry_argument(arguments.get(1))? {
+            None => ConsolidateFunction::Sum,
+            Some(code) => FUNCTIONS
+                .iter()
+                .find(|(_, value)| i64::from(*value) == code)
+                .map(|(function, _)| *function)
+                .ok_or_else(invalid)?,
+        };
+        let top_labels = address_flag(arguments.get(2), false)?;
+        let left_labels = address_flag(arguments.get(3), false)?;
+        if address_flag(arguments.get(4), false)? {
+            return Err(HostError::new(1004, "Linked consolidation is unavailable"));
+        }
+        let mut input_cells = 0u64;
+        let mut max_rows = 0u64;
+        let mut max_columns = 0u64;
+        let presentation = self.staged.presentation();
+        for reference in &data_refs {
+            let (sheet, source) = ibis_formats::parse_ref(reference).ok_or_else(invalid)?;
+            ibis_formats::sheet_of(presentation, &sheet).ok_or_else(invalid)?;
+            input_cells += range_count(source);
+            let rows = u64::from(source.last_row - source.first_row + 1);
+            let columns = u64::from(source.last_column - source.first_column + 1);
+            max_rows = if left_labels {
+                max_rows + rows
+            } else {
+                max_rows.max(rows)
+            };
+            max_columns = if top_labels {
+                max_columns + columns
+            } else {
+                max_columns.max(columns)
+            };
+        }
+        let available = (MAX_CELL_WRITES - self.writes) as u64;
+        if input_cells > MAX_CELL_WRITES as u64 || max_rows.saturating_mul(max_columns) > available
+        {
+            return Err(HostError::new(28, "VBA consolidation cell limit exceeded"));
+        }
+        let settings = DataConsolidate {
+            function,
+            top_labels,
+            left_labels,
+            link: false,
+            data_refs,
+        };
+        let destination = (area.first_row, area.first_column);
+        let output = ibis_doc_model::sheet_command::consolidation_cells(
+            presentation,
+            range.worksheet,
+            destination,
+            &settings,
+        );
+        let mut changed: Option<CellRange> = None;
+        for &((row, column), _) in &output {
+            if row > super::MAX_ROW
+                || column > super::MAX_COLUMN
+                || target.merge_at(row, column).is_some()
+                || target
+                    .data_tables
+                    .iter()
+                    .any(|table| table.range.contains_cell(row, column))
+                || target
+                    .spills
+                    .values()
+                    .any(|spill| spill.contains_cell(row, column))
+                || target
+                    .legacy_array_regions
+                    .values()
+                    .any(|array| array.contains_cell(row, column))
+            {
+                return Err(invalid());
+            }
+            ensure_writable(target, row, column)?;
+            let cells = changed.get_or_insert(super::corners(row, column, row, column));
+            cells.last_row = cells.last_row.max(row);
+            cells.last_column = cells.last_column.max(column);
+            cells.first_row = cells.first_row.min(row);
+            cells.first_column = cells.first_column.min(column);
+        }
+        self.apply_cell_edits(
+            range.worksheet,
+            changed.as_ref().map(std::slice::from_ref),
+            Vec::new(),
+            0,
+            vec![Command::Sheet(SheetCommand::Consolidate {
+                sheet: range.worksheet,
+                destination,
+                consolidate: settings,
+            })],
+        )?;
+        self.writes += output.len();
+        Ok(Some(Value::Empty))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ibis_doc_model::Document;
+    use ibis_formats::{Kind, blank_file, open};
+
+    use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_consolidates_qualified_sources_and_reopens_the_saved_settings() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub CreateTotals()
+    Dim first As Worksheet, second As Worksheet
+    Set first = Worksheets.Add(After:=Worksheets(1))
+    first.Name = "North!'24"
+    first.Range("A1") = 2
+    first.Range("B1") = 4
+    first.Range("A2") = 6
+    first.Range("B2") = 8
+    first.Visible = xlSheetVeryHidden
+    Set second = Worksheets.Add(After:=Worksheets(1))
+    second.Name = "South"
+    second.Range("A1") = 3
+    second.Range("B1") = 5
+    second.Range("A2") = 7
+    second.Range("B2") = 9
+    Worksheets(1).Range("D2").Consolidate Function:=xlSum, _
+        Sources:=Array("'North!''24'!R1C1:R2C2", "South!R1C1:R2C2")
+    InspectTotals
+    On Error Resume Next
+    Worksheets(1).Range("D2").Consolidate Sources:=Array("Unknown!R1C1")
+    Debug.Print Err.Number
+    Err.Clear
+    Worksheets(1).Range("D2").Consolidate CreateLinks:=True
+    Debug.Print Err.Number
+End Sub
+Sub InspectTotals()
+    Dim sources As Variant
+    With Worksheets(1)
+        sources = .ConsolidationSources
+        Debug.Print .Range("D2").Value2, .Range("E2").Value2, .Range("D3").Value2, .Range("E3").Value2
+        Debug.Print .ConsolidationFunction, LBound(sources), UBound(sources)
+        Debug.Print sources(1), sources(2)
+    End With
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, code, "CreateTotals", &[]).unwrap();
+        let report = [
+            "5\t9\t13\t17",
+            "-4157\t1\t2",
+            "'North!''24'!R1C1:R2C2\tSouth!R1C1:R2C2",
+        ];
+        assert_eq!(
+            result.immediate_output,
+            [report[0], report[1], report[2], "1004", "1004"]
+        );
+        let saved = opened
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, code, "InspectTotals", &[]).unwrap();
+        assert_eq!(result.immediate_output, report);
+    }
+}

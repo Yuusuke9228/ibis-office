@@ -4427,57 +4427,51 @@ fn advanced_filter(
     Ok(inverse)
 }
 
-fn apply_consolidate(
-    presentation: &mut Presentation,
+/// Resolve and calculate consolidation output without modifying either worksheet.
+pub fn consolidation_cells(
+    presentation: &Presentation,
     slide: SlideId,
     destination: (u32, u32),
-    consolidate: crate::sheet::DataConsolidate,
-) -> Result<Command, EditError> {
-    let inverse = snapshot(presentation);
-    let index = workbook_index(presentation, slide)?;
-    let d1904 = date1904(presentation);
-
-    {
-        let sheet = sheet_mut(presentation, slide)?;
-        sheet.data_consolidate = Some(consolidate.clone());
-    }
-
+    consolidate: &crate::sheet::DataConsolidate,
+) -> Vec<((u32, u32), CellValue)> {
     struct SourceData {
-        cells: Vec<((u32, u32), CellValue)>,
+        cells: std::collections::BTreeMap<(u32, u32), CellValue>,
         range: CellRange,
     }
 
     let mut sources: Vec<SourceData> = Vec::new();
     for ref_str in &consolidate.data_refs {
-        let (sheet_opt, cell_part) = if let Some((s, rest)) = ref_str.split_once('!') {
-            (Some(s.trim().trim_matches('\'')), rest.trim())
+        let (sheet_opt, cell_part) = if let Some((s, rest)) = ref_str.rsplit_once('!') {
+            let sheet = s.trim();
+            let name = sheet.strip_prefix('\'').and_then(|name| name.strip_suffix('\''))
+                .map_or_else(|| sheet.to_owned(), |name| name.replace("''", "'"));
+            (Some(name), rest.trim())
         } else {
             (None, ref_str.trim())
         };
 
         let target_slide = match sheet_opt {
             Some(sname) => {
-                let s_idx = presentation.workbook.as_ref().and_then(|w| w.sheets.iter().position(|s| s.name.eq_ignore_ascii_case(sname)));
-                match s_idx {
-                    Some(i) => presentation.workbook.as_ref().and_then(|w| w.sheets.get(i)).and_then(|s| s.slide),
-                    None => None,
-                }
+                presentation.workbook.as_ref().and_then(|book| {
+                    let index = book.sheet_index(&sname)?;
+                    book.sheets.get(index)?.worksheet_id()
+                })
             }
             None => Some(slide),
         };
 
         let Some(tslide) = target_slide else { continue };
-        let Some(sh) = presentation.slide(tslide).and_then(crate::sheet_calc::sheet_of_slide) else { continue };
+        let Ok(sh) = sheet_of(presentation, tslide) else { continue };
 
         let clean = cell_part.replace('$', "");
         let Some(range) = parse_range_spec(&clean) else { continue };
 
-        let mut cells = Vec::new();
+        let mut cells = std::collections::BTreeMap::new();
         for r in range.first_row..=range.last_row {
             for c in range.first_column..=range.last_column {
                 if let Some(cell) = sh.cell(r, c) {
                     if !cell.value.is_empty() {
-                        cells.push(((r, c), cell.value.clone()));
+                        cells.insert((r, c), cell.value.clone());
                     }
                 }
             }
@@ -4486,7 +4480,7 @@ fn apply_consolidate(
     }
 
     if sources.is_empty() {
-        return Ok(inverse);
+        return Vec::new();
     }
 
     let aggregate = |nums: &[f64], func: crate::sheet::ConsolidateFunction| -> f64 {
@@ -4528,6 +4522,12 @@ fn apply_consolidate(
         }
     };
 
+    let sample = |value: &CellValue| match value {
+        CellValue::Number(number) => Some(*number),
+        _ if consolidate.function == crate::sheet::ConsolidateFunction::Count && !value.is_empty() => Some(0.0),
+        _ => None,
+    };
+
     let (dest_row, dest_col) = destination;
     let mut outputs: Vec<((u32, u32), CellValue)> = Vec::new();
 
@@ -4540,7 +4540,7 @@ fn apply_consolidate(
                 let r0 = src.range.first_row;
                 let c_start = if consolidate.left_labels { src.range.first_column + 1 } else { src.range.first_column };
                 for c in c_start..=src.range.last_column {
-                    if let Some((_, val)) = src.cells.iter().find(|&(pos, _)| *pos == (r0, c)) {
+                    if let Some(val) = src.cells.get(&(r0, c)) {
                         let s = match val {
                             CellValue::Text(t) => t.clone(),
                             CellValue::Number(n) => n.to_string(),
@@ -4556,7 +4556,7 @@ fn apply_consolidate(
                 let c0 = src.range.first_column;
                 let r_start = if consolidate.top_labels { src.range.first_row + 1 } else { src.range.first_row };
                 for r in r_start..=src.range.last_row {
-                    if let Some((_, val)) = src.cells.iter().find(|&(pos, _)| *pos == (r, c0)) {
+                    if let Some(val) = src.cells.get(&(r, c0)) {
                         let s = match val {
                             CellValue::Text(t) => t.clone(),
                             CellValue::Number(n) => n.to_string(),
@@ -4614,8 +4614,8 @@ fn apply_consolidate(
 
                         for &mr in &match_rows {
                             for &mc in &match_cols {
-                                if let Some((_, CellValue::Number(n))) = src.cells.iter().find(|&(p, _)| *p == (mr, mc)) {
-                                    nums.push(*n);
+                                if let Some(n) = src.cells.get(&(mr, mc)).and_then(sample) {
+                                    nums.push(n);
                                 }
                             }
                         }
@@ -4653,8 +4653,8 @@ fn apply_consolidate(
                                 })
                                 .collect();
                             for &mc in &match_cols {
-                                if let Some((_, CellValue::Number(n))) = src.cells.iter().find(|&(p, _)| *p == (row, mc)) {
-                                    nums.push(*n);
+                                if let Some(n) = src.cells.get(&(row, mc)).and_then(sample) {
+                                    nums.push(n);
                                 }
                             }
                         }
@@ -4692,8 +4692,8 @@ fn apply_consolidate(
                                 })
                                 .collect();
                             for &mr in &match_rows {
-                                if let Some((_, CellValue::Number(n))) = src.cells.iter().find(|&(p, _)| *p == (mr, col)) {
-                                    nums.push(*n);
+                                if let Some(n) = src.cells.get(&(mr, col)).and_then(sample) {
+                                    nums.push(n);
                                 }
                             }
                         }
@@ -4714,8 +4714,8 @@ fn apply_consolidate(
                 let mut nums = Vec::new();
                 for src in &sources {
                     let target = (src.range.first_row + r, src.range.first_column + c);
-                    if let Some((_, CellValue::Number(n))) = src.cells.iter().find(|&(p, _)| *p == target) {
-                        nums.push(*n);
+                    if let Some(n) = src.cells.get(&target).and_then(sample) {
+                        nums.push(n);
                     }
                 }
                 if !nums.is_empty() {
@@ -4725,6 +4725,25 @@ fn apply_consolidate(
             }
         }
     }
+
+    outputs
+}
+
+fn apply_consolidate(
+    presentation: &mut Presentation,
+    slide: SlideId,
+    destination: (u32, u32),
+    consolidate: crate::sheet::DataConsolidate,
+) -> Result<Command, EditError> {
+    let inverse = snapshot(presentation);
+    let index = workbook_index(presentation, slide)?;
+    let d1904 = date1904(presentation);
+    let outputs = consolidation_cells(presentation, slide, destination, &consolidate);
+    let sheet = sheet_of(presentation, slide)?;
+    for &((row, column), _) in &outputs {
+        check_bounds(sheet, row, column)?;
+    }
+    sheet_mut(presentation, slide)?.data_consolidate = Some(consolidate);
 
     let default = default_style(presentation);
     {

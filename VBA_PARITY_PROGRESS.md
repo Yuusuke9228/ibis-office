@@ -1005,6 +1005,11 @@ Windows Excel comparison for these changes is deferred until the implementation 
 
 - The worksheet-function host exposes PercentRank, PercentRank_Inc, PercentRank_Exc, Prob, TrimMean and Syd. The existing formula engine supplies the arithmetic, and the workbook regression covers array and range inputs, reordered named arguments, omitted optional arguments, Double returns and Excel error propagation. Windows Excel comparison is pending.
 
+### Consolidating worksheet ranges from VBA
+
+- Range.Consolidate supports unlinked in-workbook sources with explicit or saved source arrays, positional alignment or row and column labels, and the existing worksheet consolidation functions. Source addresses accept absolute R1C1 notation and quoted worksheet names. The three Consolidation properties expose the retained settings. Tests cover a VeryHidden source, quoted names with both apostrophes and exclamation marks, missing sources and save/reopen through XLSX dataRef records.
+- Linked output and cross-workbook consolidation remain to be implemented. Windows Excel comparison also needs to check defaults, the source strings returned for several workbook types, labels, error numbers and Change/Calculate event delivery.
+
 ### Checkpoint handoff
 
 The original checkpoint at `a2b2ecfd` groups the implementation changes made after `d9e7e561` on `feature/vba-independent-runtime`. It includes automatic startup of previously installed XLAM files after rechecking their saved-version approval. The seven open gates retain their original acceptance criteria.

@@ -663,7 +663,13 @@ fn read_data_consolidate(root: Node) -> Option<ibis_doc_model::DataConsolidate> 
     let data_refs = child(dc, "dataRefs")
         .into_iter()
         .flat_map(|refs| children(refs, "dataRef"))
-        .filter_map(|r| attr(r, "ref").map(str::to_string))
+        .filter_map(|source| {
+            let reference = attr(source, "ref")?;
+            Some(match attr(source, "sheet").filter(|_| !reference.contains('!')) {
+                Some(sheet) => format!("{}!{reference}", ibis_calc::formula::quote_sheet(sheet)),
+                None => reference.to_owned(),
+            })
+        })
         .collect();
     Some(ibis_doc_model::DataConsolidate {
         function,

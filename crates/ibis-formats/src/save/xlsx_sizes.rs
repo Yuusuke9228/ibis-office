@@ -1072,7 +1072,16 @@ pub(crate) fn write_data_consolidate(doc: &mut XmlDocument, consolidate: Option<
         doc.set_attr(refs, "count", &c.data_refs.len().to_string());
         for r in &c.data_refs {
             let item = detached(doc, &format!("{prefix}dataRef"));
-            doc.set_attr(item, "ref", r);
+            if let Some((sheet, address)) = r.rsplit_once('!')
+                && !sheet.contains('[')
+            {
+                let name = sheet.strip_prefix('\'').and_then(|name| name.strip_suffix('\''))
+                    .map_or_else(|| sheet.to_owned(), |name| name.replace("''", "'"));
+                doc.set_attr(item, "sheet", &name);
+                doc.set_attr(item, "ref", &address.replace('$', ""));
+            } else {
+                doc.set_attr(item, "ref", r);
+            }
             let n = doc.children(refs).len();
             doc.insert(refs, n, item);
         }

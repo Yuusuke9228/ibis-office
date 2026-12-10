@@ -84,6 +84,8 @@ mod range_autofill;
 pub(crate) mod range_clipboard;
 #[path = "vba_host/range_delete.rs"]
 pub(crate) mod range_delete;
+#[path = "vba_host/range_consolidate.rs"]
+mod range_consolidate;
 #[path = "vba_host/range_dependencies.rs"]
 mod range_dependencies;
 #[path = "vba_host/range_hyperlinks.rs"]
@@ -4611,6 +4613,13 @@ impl WorksheetHost<'_> {
             ("filtermode", []) => Ok(Some(Value::Boolean(
                 !self.sheet(sheet)?.filtered_rows.is_empty(),
             ))),
+            (name @ ("consolidationsources" | "consolidationoptions" | "consolidationfunction"), []) => {
+                let settings = self.sheet(sheet)?.data_consolidate.as_ref();
+                range_consolidate::worksheet_consolidation_member(settings, name).map(Some)
+            }
+            ("consolidationsources" | "consolidationoptions" | "consolidationfunction", _) => {
+                Err(HostError::new(450, "Worksheet consolidation properties take no arguments"))
+            }
             ("showalldata", []) => self.show_all_data(sheet),
             ("autofilter", []) => self.worksheet_auto_filter(sheet),
             ("autofilter" | "autofiltermode" | "filtermode" | "showalldata", _) => Err(
@@ -8859,6 +8868,7 @@ impl Host for WorksheetHost<'_> {
             ("copyfromrecordset", Some("Range")) => recordset::PARAMETERS,
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("autofill", Some("Range")) => &["destination", "type"],
+            ("consolidate", Some("Range")) => range_consolidate::PARAMETERS,
             ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
             ("advancedfilter", Some("Range")) => auto_filter::ADVANCED_PARAMETERS,
             ("removeduplicates", Some("Range")) => range_remove_duplicates::PARAMETERS,
@@ -9449,6 +9459,9 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "autofilter" && range.view != RangeView::Areas {
             return self.filter_range(&range, arguments);
+        }
+        if name == "consolidate" && range.view != RangeView::Areas {
+            return self.consolidate_range(&range, arguments);
         }
         if name == "advancedfilter" && range.view != RangeView::Areas {
             return self.advanced_filter(&range, arguments);
@@ -16833,6 +16846,45 @@ End Function
 "#;
         let result = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(result.immediate_output, ["True\t1\tTrue", "15\t5", "Sale's.xlsm", "1004"]);
+    }
+
+    #[test]
+    fn vba_worksheet_consolidation_properties_report_persisted_imported_settings() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub InspectSettings()
+    Dim sources As Variant, options As Variant
+    sources = Worksheets(1).ConsolidationSources
+    options = Worksheets(1).ConsolidationOptions
+    Debug.Print IsEmpty(sources), Worksheets(1).ConsolidationFunction, LBound(options), UBound(options)
+    Debug.Print options(1), options(2), options(3)
+    If Not IsEmpty(sources) Then Debug.Print LBound(sources), UBound(sources), sources(1)
+End Sub
+"#;
+        let original = run_workbook_macro(&mut document, sheet, code, "InspectSettings", &[]).unwrap();
+        assert_eq!(original.immediate_output, ["True\t-4157\t1\t3", "False\tFalse\tFalse"]);
+
+        let mut package = ibis_ooxml::Package::open(
+            opened.source.save(document.presentation(), Default::default()).unwrap(),
+        ).unwrap();
+        let part = package.xml_mut("xl/worksheets/sheet1.xml").unwrap();
+        let root = part.root_element().unwrap();
+        let settings = part.append_element(root, "dataConsolidate");
+        part.set_attr(settings, "function", "countNums");
+        part.set_attr(settings, "topLabels", "1");
+        part.set_attr(settings, "link", "1");
+        let references = part.append_element(settings, "dataRefs");
+        part.set_attr(references, "count", "1");
+        let reference = part.append_element(references, "dataRef");
+        part.set_attr(reference, "sheet", "Sheet1");
+        part.set_attr(reference, "ref", "A1:A3");
+        let imported = ibis_formats::open(package.save(Default::default()).unwrap()).unwrap();
+        let mut document = Document::new(imported.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, sheet, code, "InspectSettings", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False\t-4113\t1\t3", "True\tFalse\tTrue", "1\t1\tSheet1!R1C1:R3C1"]);
     }
 
     #[test]
