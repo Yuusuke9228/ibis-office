@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Successful VBA PivotTable rebuilds now route `Worksheet_PivotTableUpdate`, `Workbook_SheetPivotTableUpdate` and the Application connection point with the rebuilt report. The regression reads updated values in the worksheet callback and checks ordering and `EnableEvents` suppression. All four selected `vba_pivot` tests passed (`target/vba-gates-14/VbaPivotUpdateEvents.log`). Native event ordering and editor-initiated rebuilds remain open. See [Worksheet.PivotTableUpdate](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheet.pivottableupdate).
+
 - UserForm designer font family and point size can be saved for Label, CommandButton and ToggleButton in root and nested containers. The updated workbook copy retains other text fields, unknown trailing data and unrelated object streams. The serial `vba_userform` selection passed all seven tests (`target/vba-gates-14/VbaDesignerFontEdit2.log`). Native Excel designer and resave comparisons remain pending. See [MS-OFORMS TextProps](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/ebe980dd-676b-4940-b978-5c7c4644a520).
 
 - Custom worksheet separators also apply when VBA assigns numeric text through `Range.Value` or `Value2` (including arrays), replaces cell text, or uses `TextToColumns`. Its explicit separator arguments take precedence. Text-formatted cells retain the original characters. Both separator regressions passed (`target/vba-gates-14/VbaSeparatorRangeReadWrite.log`). The grid typing and external import paths are separate.

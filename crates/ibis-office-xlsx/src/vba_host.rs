@@ -1369,6 +1369,7 @@ impl WorkbookMacro {
             removed_control_events: Vec::new(),
             change_routes: BTreeMap::new(),
             calculate_routes: BTreeMap::new(),
+            pivot_update_routes: BTreeMap::new(),
             selection_routes: BTreeMap::new(),
             activation_routes: BTreeMap::new(),
             workbook_activation: [false; 2],
@@ -1380,6 +1381,7 @@ impl WorkbookMacro {
             document,
             workbook_change: false,
             workbook_calculate: false,
+            workbook_pivot_update: false,
             workbook_selection: false,
             event_scopes: Vec::new(),
         };
@@ -1448,6 +1450,7 @@ fn application_sheet_event(workbook: &str) -> Option<&'static str> {
         "Workbook_NewSheet" => "WorkbookNewSheet",
         "Workbook_SheetChange" => "SheetChange",
         "Workbook_SheetCalculate" => "SheetCalculate",
+        "Workbook_SheetPivotTableUpdate" => "SheetPivotTableUpdate",
         "Workbook_SheetSelectionChange" => "SheetSelectionChange",
         "Workbook_SheetActivate" => "SheetActivate",
         "Workbook_SheetDeactivate" => "SheetDeactivate",
@@ -1828,6 +1831,7 @@ impl WorkbookEventRuntime {
         let mut selection_routes = BTreeMap::new();
         let mut activation_routes = BTreeMap::new();
         let mut before_delete_routes = BTreeMap::new();
+        let mut pivot_update_routes = BTreeMap::new();
         let mut sheet_route = None;
         for (index, (&id, runtime)) in sheets.iter_mut().enumerate() {
             let route = index as u64 + 1;
@@ -1836,6 +1840,9 @@ impl WorkbookEventRuntime {
             }
             if runtime.has_procedure("Worksheet_Calculate") {
                 calculate_routes.insert(id, route);
+            }
+            if runtime.has_procedure("Worksheet_PivotTableUpdate") {
+                pivot_update_routes.insert(id, route);
             }
             if runtime.has_procedure("Worksheet_SelectionChange") {
                 selection_routes.insert(id, route);
@@ -1859,6 +1866,7 @@ impl WorkbookEventRuntime {
         let mut workbook_entry = false;
         let mut workbook_change = false;
         let mut workbook_calculate = false;
+        let mut workbook_pivot_update = false;
         let mut workbook_selection = false;
         let mut workbook_activation = [false; 2];
         let mut workbook_new_sheet = false;
@@ -1869,6 +1877,7 @@ impl WorkbookEventRuntime {
             workbook_before_delete = runtime.has_procedure(BEFORE_DELETE.1);
             workbook_change = runtime.has_procedure("Workbook_SheetChange");
             workbook_calculate = runtime.has_procedure("Workbook_SheetCalculate");
+            workbook_pivot_update = runtime.has_procedure("Workbook_SheetPivotTableUpdate");
             workbook_selection = runtime.has_procedure("Workbook_SheetSelectionChange");
             workbook_activation = ["Workbook_SheetDeactivate", "Workbook_SheetActivate"]
                 .map(|procedure| runtime.has_procedure(procedure));
@@ -1935,6 +1944,7 @@ impl WorkbookEventRuntime {
             removed_control_events: Vec::new(),
             change_routes,
             calculate_routes,
+            pivot_update_routes,
             selection_routes,
             activation_routes,
             workbook_activation,
@@ -1946,6 +1956,7 @@ impl WorkbookEventRuntime {
             document,
             workbook_change,
             workbook_calculate,
+            workbook_pivot_update,
             workbook_selection,
             event_scopes: Vec::new(),
         };
@@ -2462,6 +2473,7 @@ struct WorksheetHost<'a> {
     removed_control_events: Vec<usize>,
     change_routes: BTreeMap<SlideId, u64>,
     calculate_routes: BTreeMap<SlideId, u64>,
+    pivot_update_routes: BTreeMap<SlideId, u64>,
     selection_routes: BTreeMap<SlideId, u64>,
     activation_routes: BTreeMap<(SlideId, bool), u64>,
     workbook_activation: [bool; 2],
@@ -2473,6 +2485,7 @@ struct WorksheetHost<'a> {
     document: &'a mut Document,
     workbook_change: bool,
     workbook_calculate: bool,
+    workbook_pivot_update: bool,
     workbook_selection: bool,
     event_scopes: Vec<(SlideId, Option<ObjectHandle>)>,
 }
@@ -3768,13 +3781,26 @@ impl WorksheetHost<'_> {
         if !*self.events_enabled || (sheet_route.is_none() && !workbook_event && application_event.is_none()) {
             return Ok(());
         }
-        let mut arguments = if areas.is_empty() {
+        let arguments = if areas.is_empty() {
             Vec::new()
         } else {
             self.register_range(worksheet, Arc::from(areas), RangeView::Cells)?
                 .into_iter()
                 .collect()
         };
+        self.queue_sheet_event_arguments(worksheet, sheet_route, workbook_event, procedures, arguments, application_event);
+        Ok(())
+    }
+
+    fn queue_sheet_event_arguments(
+        &mut self,
+        worksheet: SlideId,
+        sheet_route: Option<u64>,
+        workbook_event: bool,
+        procedures: (&str, &str),
+        mut arguments: Vec<Value>,
+        application_event: Option<&str>,
+    ) {
         if let Some(route) = sheet_route {
             self.pending_events.push(HostEvent {
                 route: Some(route),
@@ -3807,7 +3833,6 @@ impl WorksheetHost<'_> {
                 });
             }
         }
-        Ok(())
     }
 
     fn activate_worksheet(&mut self, sheet: SlideId) -> Result<Option<Value>, HostError> {

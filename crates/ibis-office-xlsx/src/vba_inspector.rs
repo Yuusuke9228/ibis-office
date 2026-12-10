@@ -8325,6 +8325,80 @@ End Sub
     }
 
     #[test]
+    fn vba_pivot_update_events_share_the_refreshed_report_across_routes() {
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut document, worksheet, r#"
+Sub Seed()
+    Range("A1:B3").Value2 = Array("Category", "Amount")
+    Range("A2:B2").Value2 = Array("North", 5)
+    Range("A3:B3").Value2 = Array("South", 7)
+    Dim cache As PivotCache, report As PivotTable
+    Set cache = ThisWorkbook.PivotCaches.Create(xlDatabase, Range("A1:B3"))
+    Set report = cache.CreatePivotTable(Range("E5"), "Revenue")
+    report.PivotFields("Category").Orientation = xlRowField
+    report.AddDataField report.PivotFields("Amount")
+End Sub
+"#, "Seed", &[]).unwrap();
+        let project = r#"
+Private sink As Listener
+Public Sub Refresh()
+    Set sink = New Listener
+    sink.Subscribe
+    Range("B2").Value2 = 15
+    Dim report As PivotTable
+    Set report = ActiveSheet.PivotTables("Revenue")
+    Debug.Print report.RefreshTable
+    Application.EnableEvents = False
+    Range("B2").Value2 = 23
+    Debug.Print report.RefreshTable
+    Application.EnableEvents = True
+End Sub
+"#;
+        let listener = ibis_vba::parse_module(r#"
+Private WithEvents app As Excel.Application
+Public Sub Subscribe()
+    Set app = Application
+End Sub
+Private Sub app_SheetPivotTableUpdate(ByVal Sh As Object, ByVal Target As PivotTable)
+    Debug.Print "app", Sh.Name, Target.Name
+End Sub
+"#).unwrap();
+        let mut runtime = super::WorkbookEventRuntime::with_standard_modules(
+            vec![("Module1", project, ibis_vba::parse_module(project).unwrap())],
+            &[("Listener", listener)],
+            &[],
+        ).unwrap();
+        let mut sheets = [(worksheet, super::WorkbookMacro::load(r#"
+Private Sub Worksheet_PivotTableUpdate(ByVal Target As PivotTable)
+    Debug.Print "sheet", Target.Name, Target.GetPivotData("Amount", "Category", "North").Value2
+End Sub
+"#).unwrap())].into();
+        let mut workbook = super::WorkbookMacro::load(r#"
+Private Sub Workbook_SheetPivotTableUpdate(ByVal Sh As Object, ByVal Target As PivotTable)
+    Debug.Print "book", Sh.Name, Target.Name
+End Sub
+"#).unwrap();
+        let result = runtime.dispatch(
+            &mut document,
+            worksheet,
+            super::WorkbookExecution::StandardEntry {
+                module: "module1".into(),
+                procedure: "Refresh".into(),
+                arguments: Vec::new(),
+                caller: None,
+            },
+            &mut sheets,
+            Some(&mut workbook),
+            &mut true,
+        ).unwrap();
+        let lines = &result.immediate_output;
+        let pivot_events = lines.iter().filter(|line| line.contains('\t')).map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(pivot_events, ["sheet\tRevenue\t15", "book\tSheet1\tRevenue", "app\tSheet1\tRevenue"]);
+        assert_eq!(lines.iter().filter(|line| *line == "True").count(), 2);
+    }
+
+    #[test]
     fn vba_application_connection_points_survive_routed_workbook_edits() {
         let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
