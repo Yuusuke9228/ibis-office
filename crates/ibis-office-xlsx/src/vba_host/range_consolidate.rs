@@ -352,7 +352,7 @@ fn load_external_source(
     let source_path = explicit
         .map(|dir| format!("{dir}{name}"))
         .unwrap_or_else(|| saved_path.unwrap_or(name).to_owned());
-    let bytes = super::workbook_input::read_consolidation_workbook(workbook, &source_path)?;
+    let bytes = super::workbook_links::read_link_workbook(workbook, &source_path)?;
     let opened = ibis_formats::open(bytes).map_err(|_| invalid())?;
     let mut sheets = BTreeMap::<String, ExternalSheet>::new();
     for (reference, area) in sources {
@@ -386,7 +386,7 @@ fn load_external_source(
 
 #[cfg(test)]
 mod tests {
-    use ibis_doc_model::{CellValue, Command, Document, SheetCommand};
+    use ibis_doc_model::{CellValue, Document};
     use ibis_formats::{Kind, blank_file, open};
     use ibis_vba::Value;
 
@@ -477,8 +477,14 @@ End Sub
             let package = ibis_ooxml::Package::open(bytes.to_vec()).unwrap();
             let doc = package.xml("xl/worksheets/sheet1.xml").unwrap();
             let data = doc.child(doc.root_element().unwrap(), "sheetData").unwrap();
-            let row = doc.children_named(data, "row").find(|&node| doc.attr(node, "r") == Some(row)).unwrap();
-            (doc.attr(row, "hidden") == Some("1"), doc.attr(row, "collapsed") == Some("1"))
+            let row = doc
+                .children_named(data, "row")
+                .find(|&node| doc.attr(node, "r") == Some(row))
+                .unwrap();
+            (
+                doc.attr(row, "hidden") == Some("1"),
+                doc.attr(row, "collapsed") == Some("1"),
+            )
         };
         assert_eq!(row_state(&saved, "3"), (true, false));
         assert_eq!(row_state(&saved, "5"), (false, true));
@@ -510,7 +516,10 @@ End Sub
         let undone = run_workbook_macro(&mut reopened, sheet, code, "CheckTotals", &[]).unwrap();
         assert_eq!(undone.immediate_output, expected);
         run_workbook_macro(&mut reopened, sheet, code, "ExpandDetails", &[]).unwrap();
-        let expanded = opened.source.save(reopened.presentation(), Default::default()).unwrap();
+        let expanded = opened
+            .source
+            .save(reopened.presentation(), Default::default())
+            .unwrap();
         assert_eq!(row_state(&expanded, "3"), (false, false));
         assert_eq!(row_state(&expanded, "5"), (false, false));
         assert_eq!(row_state(&expanded, "8"), (false, false));
@@ -547,6 +556,7 @@ End Sub"#;
         let sheet = document.presentation().slides[0].id;
         let code = r#"
 Sub BuildReport()
+    Debug.Print IsEmpty(ThisWorkbook.LinkSources(Type:=xlExcelLinks))
     Range("B2").Consolidate Sources:=Array("'[Budget Q1.xlsx]Jan!''24'!R1C2:R2C2"), CreateLinks:=True
     Range("G2").Consolidate Sources:=Array("'[Budget Q1.xlsx]Jan!''24'!R1C2:R2C2")
     Debug.Print Range("C3").Value2, Range("C5").Value2, Range("G2").Value2, IsEmpty(Range("G3").Value2)
@@ -556,6 +566,23 @@ Sub ReadReport()
     sources = ActiveSheet.ConsolidationSources
     Debug.Print sources(1)
 End Sub
+Sub RefreshBudget()
+    Dim links As Variant
+    links = ThisWorkbook.LinkSources(xlExcelLinks)
+    Debug.Print LBound(links), UBound(links), links(1)
+    ThisWorkbook.UpdateLink Type:=xlLinkTypeExcelLinks, Name:=Array(links(1), "Budget Q1.xlsx")
+    ReadReport
+End Sub
+Sub BreakBudgetLink()
+    ThisWorkbook.UpdateLink
+    links = ThisWorkbook.LinkSources
+    ThisWorkbook.BreakLink Type:=xlLinkTypeExcelLinks, Name:=links(1)
+    ReadBrokenReport
+End Sub
+Sub ReadBrokenReport()
+    Debug.Print IsEmpty(ThisWorkbook.LinkSources), IsEmpty(ActiveSheet.ConsolidationSources)
+    Debug.Print Range("C4").HasFormula, Range("C5").Value2
+End Sub
 Sub RejectOutside(ByVal source As String)
     On Error Resume Next
     Range("D20").Consolidate Sources:=Array(source)
@@ -563,7 +590,7 @@ Sub RejectOutside(ByVal source As String)
 End Sub
 "#;
         let result = run_workbook_macro(&mut document, sheet, code, "BuildReport", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["7\t0\t7\tTrue"]);
+        assert_eq!(result.immediate_output, ["True", "7\t0\t7\tTrue"]);
         let bytes = opened
             .source
             .save(document.presentation(), Default::default())
@@ -589,7 +616,8 @@ End Sub
             Some(relationship.id.as_str())
         );
 
-        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let imported = open(bytes).unwrap();
+        let mut reopened = Document::new(imported.presentation);
         let sheet = reopened.presentation().slides[0].id;
         let output = run_workbook_macro(&mut reopened, sheet, code, "ReadReport", &[]).unwrap();
         assert_eq!(
@@ -609,15 +637,32 @@ End Sub
             .source
             .save(budget.presentation(), Default::default())
             .unwrap();
-        let sheets = ibis_formats::refreshed_sheets(book, &refreshed).unwrap();
-        reopened
-            .execute(vec![Command::Sheet(SheetCommand::RefreshExternalBook {
-                index: 0,
-                sheets,
-            })])
-            .unwrap();
+        std::fs::write(&source_path, &refreshed).unwrap();
+        reopened.set_file(Some(destination_path.to_str().unwrap().into()));
+        let output = run_workbook_macro(&mut reopened, sheet, code, "RefreshBudget", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            [
+                format!("1\t1\t{}", source_path.display()),
+                "7\t23".into(),
+                "'[Budget Q1.xlsx]Jan!''24'!R1C2:R2C2".into(),
+            ],
+        );
+        assert!(reopened.undo());
         let output = run_workbook_macro(&mut reopened, sheet, code, "ReadReport", &[]).unwrap();
-        assert_eq!(output.immediate_output[0], "7\t23");
+        assert_eq!(output.immediate_output[0], "7\t0");
+        let result =
+            run_workbook_macro(&mut reopened, sheet, code, "BreakBudgetLink", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue", "False\t23"]);
+        let broken = imported
+            .source
+            .save(reopened.presentation(), Default::default())
+            .unwrap();
+        let mut stored = Document::new(open(broken).unwrap().presentation);
+        let stored_sheet = stored.presentation().slides[0].id;
+        let result =
+            run_workbook_macro(&mut stored, stored_sheet, code, "ReadBrokenReport", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue", "False\t23"]);
 
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("Outside.xlsx"), refreshed).unwrap();

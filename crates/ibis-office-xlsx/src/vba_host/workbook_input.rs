@@ -293,16 +293,16 @@ fn attribute_bits(name: &OsStr, metadata: &Metadata) -> i16 {
         | (i16::from(metadata.is_dir()) << 4)
 }
 
-pub(super) fn read_consolidation_workbook(workbook: Option<&str>, path: &str) -> Result<Vec<u8>, HostError> {
+pub(super) fn read_workbook_link(workbook: Option<&str>, path: &str) -> Result<Vec<u8>, HostError> {
     const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
     let (file, metadata) = open_permitted(workbook, path)?;
     if metadata.len() > MAX_SOURCE_BYTES {
-        return Err(HostError::new(28, "VBA consolidation workbook size limit exceeded"));
+        return Err(HostError::new(28, "VBA linked workbook size limit exceeded"));
     }
     let mut bytes = Vec::new();
     file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes).map_err(file_error)?;
     if bytes.len() as u64 > MAX_SOURCE_BYTES {
-        return Err(HostError::new(28, "VBA consolidation workbook size limit exceeded"));
+        return Err(HostError::new(28, "VBA linked workbook size limit exceeded"));
     }
     Ok(bytes)
 }

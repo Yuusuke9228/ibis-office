@@ -112,6 +112,8 @@ pub(crate) use validation::validation_source;
 #[cfg(not(target_family = "wasm"))]
 #[path = "vba_host/workbook_input.rs"]
 mod workbook_input;
+#[path = "vba_host/workbook_links.rs"]
+mod workbook_links;
 #[cfg(not(target_family = "wasm"))]
 #[path = "vba_host/fixed_format.rs"]
 mod fixed_format;
@@ -7457,6 +7459,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
     }
     Some(match name {
         "xlworksheet" => Value::Long(-4167),
+        "xlexcellinks" | "xllinktypeexcellinks" => Value::Long(workbook_links::EXCEL_LINKS),
         "xlsheetvisible" => Value::Long(-1),
         "xlsheethidden" => Value::Long(0),
         "xlsheetveryhidden" => Value::Long(2),
@@ -8793,6 +8796,9 @@ impl Host for WorksheetHost<'_> {
             ("applydatalabels", Some("Series")) => charts::labels::APPLY_PARAMETERS,
             ("datalabels", Some("Series")) | ("item", Some("DataLabels")) => &["index"],
             ("savecopyas", Some("Workbook")) => &["filename"],
+            ("linksources", Some("Workbook")) => &["type"],
+            ("updatelink", Some("Workbook")) => &["name", "type"],
+            ("breaklink", Some("Workbook")) => &["name", "type"],
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("add", Some("Controls")) => &["progid", "name", "visible"],
             ("move", Some("Controls")) => &["x", "y"],
@@ -9256,6 +9262,9 @@ impl Host for WorksheetHost<'_> {
         if object == WORKBOOK_OBJECT {
             return match (name, arguments) {
                 ("runautomacros", _) => Ok(Some(Value::Empty)),
+                ("linksources", arguments) => self.workbook_link_sources(arguments),
+                ("updatelink", arguments) => self.workbook_update_link(arguments),
+                ("breaklink", arguments) => self.workbook_break_link(arguments),
                 #[cfg(not(target_family = "wasm"))]
                 ("savecopyas", arguments) => self.save_workbook_copy(arguments).map(Some),
                 #[cfg(not(target_family = "wasm"))]

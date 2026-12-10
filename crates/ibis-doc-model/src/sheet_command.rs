@@ -4000,15 +4000,30 @@ fn break_external_link(presentation: &mut Presentation, index: usize) -> Result<
     };
     let inverse = snapshot(presentation);
     let reads = |formula: &str| ibis_calc::formula::has_external_book(formula) && ibis_calc::formula::without_book(formula, &name) != formula;
-    let slides: Vec<SlideId> = presentation.slides.iter().map(|s| s.id).collect();
-    for slide in slides {
-        let Ok(sheet) = sheet_mut(presentation, slide) else { continue };
+    let freeze_sources = |sheet: &mut Sheet| {
+        let mut frozen = Vec::new();
         for cell in sheet.cells.iter_mut() {
             if cell.formula.as_deref().is_some_and(reads) {
                 cell.formula = None;
+                frozen.push((cell.row, cell.column));
             }
         }
+        for address in frozen {
+            sheet.spills.remove(&address);
+            sheet.legacy_array_regions.remove(&address);
+        }
+        if let Some(settings) = &mut sheet.data_consolidate {
+            settings.data_refs.retain(|source| {
+                !consolidation_external_reference(source).and_then(|reference| reference.book)
+                    .is_some_and(|book| book.eq_ignore_ascii_case(&name))
+            });
+        }
         sheet.map_rule_formulas(&|f| ibis_calc::formula::without_book(f, &name));
+    };
+    let slides: Vec<SlideId> = presentation.slides.iter().map(|s| s.id).collect();
+    for slide in slides {
+        let Ok(sheet) = sheet_mut(presentation, slide) else { continue };
+        freeze_sources(sheet);
     }
     let wb = Arc::make_mut(presentation.workbook.as_mut().ok_or(EditError::IndexOutOfRange)?);
     for n in wb.names.iter_mut() {
@@ -4016,13 +4031,7 @@ fn break_external_link(presentation: &mut Presentation, index: usize) -> Result<
     }
     for s in wb.sheets.iter_mut() {
         if let Some(h) = s.hidden.as_mut() {
-            let h = Arc::make_mut(h);
-            for cell in h.cells.iter_mut() {
-                if cell.formula.as_deref().is_some_and(reads) {
-                    cell.formula = None;
-                }
-            }
-            h.map_rule_formulas(&|f| ibis_calc::formula::without_book(f, &name));
+            freeze_sources(Arc::make_mut(h));
         }
     }
     wb.external_books[index].broken = true;
