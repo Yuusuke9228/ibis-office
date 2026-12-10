@@ -367,6 +367,40 @@ impl WorksheetHost<'_> {
                 None => criterion_arguments(function, arguments)?.unwrap_or(arguments),
             }
         };
+        if function == "PHONETIC" {
+            let result = match &arguments[0] {
+                Value::Object(handle) => {
+                    let range = self.range(*handle)?;
+                    if let [area] = range.areas.as_ref() {
+                        let sheet = self.sheet(range.worksheet)?;
+                        let value = sheet.cell(area.first_row, area.first_column).map_or("", |cell| {
+                            cell.phonetic.as_deref().unwrap_or(&cell.text)
+                        });
+                        CellValue::Text(value.to_owned())
+                    } else {
+                        CellValue::Error(CellError::NA)
+                    }
+                }
+                Value::Nothing => return Err(HostError::new(91, "Object variable not set")),
+                _ => return Err(HostError::new(13, "Phonetic requires a Range for Arg1")),
+            };
+            return cell_result(result, function, throw_cell_errors).map(Some);
+        }
+        if function == "CHOOSE"
+            && let Some((rows, columns)) = self.matrix_dimensions(&arguments[0])?
+            && (rows > 1 || columns > 1)
+        {
+            let (rows, columns) = arguments[1..].iter().try_fold(
+                (rows, columns),
+                |(rows, columns), arg| -> Result<(u64, u64), HostError> {
+                    let (r, c) = self.matrix_dimensions(arg)?.unwrap_or((1, 1));
+                    Ok((rows.max(r), columns.max(c)))
+                },
+            )?;
+            if rows.saturating_mul(columns) > MAX_RANGE_INSPECT_CELLS {
+                return Err(HostError::new(28, "Worksheet function result exceeds the element limit"));
+            }
+        }
         if throw_cell_errors && (function == "ISFORMULA" || catalog::requires_database_range(function)) {
             match arguments[0] {
                 Value::Object(_) => {}
@@ -404,7 +438,7 @@ impl WorksheetHost<'_> {
             .enumerate()
             .filter(|(_, value)| {
                 holiday.is_some()
-                    || matches!(function, "AGGREGATE" | "XLOOKUP" | "XMATCH")
+                    || matches!(function, "AGGREGATE" | "CHOOSE" | "XLOOKUP" | "XMATCH")
                     || additional.is_some_and(|(info, _)| info.max_args < 255)
                     || !matches!(value, Value::Missing)
             })
@@ -487,7 +521,7 @@ impl WorksheetHost<'_> {
             args: arguments,
         };
         let result = if matrix_output
-            || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH" | "IFERROR" | "IFNA")
+            || matches!(function, "TRANSPOSE" | "XLOOKUP" | "XMATCH" | "IFERROR" | "IFNA" | "CHOOSE" | "FILTERXML")
         {
             let mut ctx = Ctx::new(&book, &Stored, sheet, row, column);
             let result = if matches!(function, "IFERROR" | "IFNA") {
@@ -803,6 +837,48 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_choose_filterxml_and_phonetic_return_typed_results() {
+        use ibis_doc_model::{CellEdit, CellInput, CellValue, Command, SheetCommand};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        document.execute(vec![
+            Command::Sheet(SheetCommand::SetCells {
+                sheet,
+                edits: vec![CellEdit {
+                    row: 0, column: 0, input: CellInput::Value(CellValue::Text("東京".into())),
+                }],
+            }),
+            Command::Sheet(SheetCommand::SetCellPhonetic {
+                sheet, row: 0, column: 0, phonetic: Some("とうきょう".into()),
+            }),
+        ]).unwrap();
+        let source = r#"
+Sub Check()
+    Dim wf As WorksheetFunction, a As Variant, xml As String
+    Set wf = WorksheetFunction
+    xml = "<book><name>A</name><name>B</name></book>"
+    Debug.Print wf.Choose(3, "A", , "C"), Application.Choose(2, "A", False)
+    a = wf.Choose(Array(2, 1), "A", "B")
+    Debug.Print a(1, 1), a(1, 2)
+    Debug.Print wf.FilterXML(xml, "count(//name)"), wf.FilterXML(xml, "//name[2]")
+    a = Application.FilterXML(xml, "//name")
+    Debug.Print LBound(a, 1), UBound(a, 1), a(1, 1), a(2, 1)
+    Debug.Print wf.Phonetic(Range("A1:A2")), VarType(wf.Phonetic(Range("A1")))
+    On Error Resume Next
+    Debug.Print wf.FilterXML(xml, String(1025, "/"))
+    Debug.Print Err.Number, IsError(Application.FilterXML("<unclosed>", "/"))
+    Err.Clear
+    Debug.Print wf.Phonetic(Range("A1,A3"))
+    Debug.Print Err.Number, IsError(Application.Phonetic(Range("A1,A3")))
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Check", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "C\tFalse", "B\tA", "2\tB", "1\t2\tA\tB", "とうきょう\t8", "1004\tTrue", "1004\tTrue",
+        ]);
+    }
 
     #[test]
     fn vba_calls_forecasting_depreciation_and_text_worksheet_functions() {

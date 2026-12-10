@@ -318,7 +318,8 @@ pub fn parse_xml(input: &str) -> Result<XmlElement, CellError> {
                         return Err(CellError::Value);
                     }
                 } else {
-                    if root.is_some() && stack.is_empty() {
+                    // XPath traversal and XmlElement destruction follow the element tree recursively.
+                    if stack.len() >= 256 || root.is_some() && stack.is_empty() {
                         return Err(CellError::Value);
                     }
                     stack.push(el);
@@ -637,6 +638,11 @@ pub(crate) fn filterxml(c: &mut Ctx, a: &[Expr]) -> Value {
         Ok(t) => t,
         Err(e) => return err(e),
     };
+    if xpath_text.encode_utf16().take(1025).count() > 1024
+        || xml_text.encode_utf16().take(32_768).count() > 32_767
+    {
+        return err(CellError::Value);
+    }
     let root = match parse_xml(&xml_text) {
         Ok(r) => r,
         Err(e) => return err(e),
