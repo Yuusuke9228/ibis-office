@@ -17,6 +17,7 @@ use crate::shell::{
 pub(crate) enum ExpressionAction {
     Evaluate,
     Watch,
+    BreakWatch,
     RunUntil,
     RunUntilChanged,
 }
@@ -161,6 +162,13 @@ impl ExpressionInput {
                             })),
                     )
                     .child(
+                        action_button("vba-toggle-break-watch")
+                            .label(text("xlsx.vba-debug-toggle-break-watch"))
+                            .on_click(cx.listener(move |editor, _, _, cx| {
+                                submit(editor, ExpressionAction::BreakWatch, cx)
+                            })),
+                    )
+                    .child(
                         action_button("vba-run-until-expression")
                             .label(text("xlsx.vba-debug-run-until-expression"))
                             .on_click(cx.listener(move |editor, _, _, cx| {
@@ -196,6 +204,7 @@ impl ExpressionInput {
         let sent = match action {
             ExpressionAction::Evaluate => run.evaluate(source.to_owned()),
             ExpressionAction::Watch => run.toggle_expression_watch(source.to_owned()),
+            ExpressionAction::BreakWatch => run.toggle_break_watch(source.to_owned()),
             ExpressionAction::RunUntil => run.run_until(source.to_owned(), false),
             ExpressionAction::RunUntilChanged => run.run_until(source.to_owned(), true),
         };

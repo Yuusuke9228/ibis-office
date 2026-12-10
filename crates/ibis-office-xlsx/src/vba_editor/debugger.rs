@@ -232,8 +232,10 @@ struct WorkerDebugger {
     run_to_line: Option<(Option<String>, u32)>,
     watch: Option<(u64, String)>,
     condition: Option<(u64, String, DebugCondition)>,
+    condition_source: Option<String>,
     // Expression watches belong to a procedure and survive repeated calls within a run.
     expressions: BTreeSet<(Option<String>, String, String)>,
+    break_watches: BTreeMap<(Option<String>, String, String), DebugCondition>,
 }
 
 pub(crate) enum Launch {
@@ -248,6 +250,7 @@ enum WorkerCommand {
     SetWatch(Option<(u64, String)>),
     Evaluate(String),
     ToggleExpressionWatch(String),
+    ToggleBreakWatch(String),
     RunUntil { source: String, changed: bool },
 }
 
@@ -287,9 +290,27 @@ impl Debugger for WorkerDebugger {
         })
     }
 
-    fn break_condition(&self, location: DebugLocation<'_>) -> Option<&DebugCondition> {
-        let (frame, _, condition) = self.condition.as_ref()?;
-        (*frame == location.frame_id).then_some(condition)
+    fn check_break_conditions(
+        &mut self,
+        location: DebugLocation<'_>,
+        evaluate: &mut dyn FnMut(&DebugCondition) -> Result<bool, String>,
+    ) -> Option<Result<(), String>> {
+        if let Some((frame, _, condition)) = self.condition.as_ref()
+            && *frame == location.frame_id
+            && let result @ (Ok(true) | Err(_)) = evaluate(condition)
+        {
+            self.condition_source = self.condition.take().map(|(_, source, _)| source);
+            return Some(result.map(|_| ()));
+        }
+        for ((module, procedure, source), condition) in &self.break_watches {
+            if module.as_deref() == location.module && procedure == location.procedure
+                && let result @ (Ok(true) | Err(_)) = evaluate(condition)
+            {
+                self.condition_source = Some(source.clone());
+                return Some(result.map(|_| ()));
+            }
+        }
+        None
     }
 
     fn stopped(&mut self, mut stop: DebugStop<'_>) -> DebugAction {
@@ -298,18 +319,18 @@ impl Debugger for WorkerDebugger {
         if !stop.watch_frame_alive {
             self.watch = None;
         }
-        let condition = stop.conditional_stop.take().and_then(|outcome| {
-            self.condition
-                .take()
-                .map(|(_, source, _)| (source, outcome))
-        });
+        let condition = self.condition_source.take().zip(stop.conditional_stop.take());
         let module = stop.location.module.map(str::to_owned);
         let procedure = stop.location.procedure;
         let expressions = self
             .expressions
             .iter()
+            .chain(self.break_watches.keys())
             .filter(|(owner, name, _)| owner == &module && name == procedure)
-            .map(|(_, _, source)| (source.clone(), stop.evaluate_expression(source)))
+            .map(|(_, _, source)| source)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|source| (source.clone(), stop.evaluate_expression(source)))
             .collect();
         if self
             .messages
@@ -367,6 +388,23 @@ impl Debugger for WorkerDebugger {
                         .send(DebugMessage::Expression { source, result })
                         .is_err()
                     {
+                        return DebugAction::Stop;
+                    }
+                }
+                Ok(WorkerCommand::ToggleBreakWatch(source)) => {
+                    let key = (module.clone(), procedure.to_owned(), source.clone());
+                    let result = if self.break_watches.remove(&key).is_some() {
+                        Ok(text("xlsx.vba-debug-watch-removed").to_string())
+                    } else if self.break_watches.len() >= 32 {
+                        Err(text("xlsx.vba-debug-watch-limit").to_string())
+                    } else {
+                        DebugCondition::compile(&source).and_then(|condition| {
+                            stop.test_condition(&condition)?;
+                            self.break_watches.insert(key, condition);
+                            Ok(text("xlsx.vba-debug-break-watch-added").to_string())
+                        })
+                    };
+                    if self.messages.send(DebugMessage::Expression { source, result }).is_err() {
                         return DebugAction::Stop;
                     }
                 }
@@ -447,6 +485,10 @@ impl DebugRun {
                 .actions
                 .send(WorkerCommand::ToggleExpressionWatch(source))
                 .is_ok()
+    }
+
+    pub(crate) fn toggle_break_watch(&self, source: String) -> bool {
+        self.paused && self.actions.send(WorkerCommand::ToggleBreakWatch(source)).is_ok()
     }
 
     pub(crate) fn run_until(&mut self, source: String, changed: bool) -> bool {
@@ -688,6 +730,8 @@ pub(crate) fn start_run(
                 watch: None,
                 condition: None,
                 expressions: BTreeSet::new(),
+                break_watches: BTreeMap::new(),
+                condition_source: None,
                 run_to_line: match launch {
                     Launch::RunToLine(module, line) => Some((module, line)),
                     _ => None,
@@ -984,6 +1028,58 @@ mod tests {
             assert!(run.control(DebugAction::Continue));
         }
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "0\n7\n9"));
+    }
+
+    #[test]
+    fn vba_debugger_break_watch_persists_across_calls_and_ignores_other_procedures() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"Sub Main()
+Probe
+Probe
+End Sub
+Sub Probe()
+Dim n As Long
+n = 0
+Helper
+n = 1
+Debug.Print n
+Debug.Print n
+n = 0
+n = 1
+Debug.Print n
+End Sub
+Sub Helper()
+Dim n As Long
+n = 1
+Debug.Print 9
+End Sub"#;
+        let (mut run, updates) = start(
+            document, sheet, None, code.into(), "Main".into(), Breakpoints::default(),
+            Launch::RunToLine(None, 7),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused { range, module, call_stack, .. } = next() else {
+            panic!("expected to enter Probe");
+        };
+        assert_eq!(range.line, 7);
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.toggle_break_watch("Helper()".into()));
+        assert!(matches!(next(), DebugMessage::Expression { result: Err(_), .. }));
+        let expression = "n = 1";
+        assert!(run.toggle_break_watch(expression.into()));
+        assert!(matches!(next(), DebugMessage::Expression { result: Ok(_), .. }));
+        assert!(run.control(DebugAction::Continue));
+        for line in [10, 11, 12, 14, 10, 11, 12, 14] {
+            let DebugMessage::Paused { range, module, procedure, call_stack, watch, .. } = next() else {
+                panic!("expected a true condition");
+            };
+            assert_eq!((procedure.as_str(), range.line), ("probe", line));
+            assert_eq!(watch.condition, Some((expression.into(), Ok(()))));
+            run.remember_stop(module.as_deref(), range, &call_stack);
+            assert!(run.control(DebugAction::Continue));
+        }
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "9\n1\n1\n1\n9\n1\n1\n1"));
     }
 
     #[test]

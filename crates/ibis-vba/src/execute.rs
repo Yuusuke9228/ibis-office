@@ -475,6 +475,21 @@ pub trait Debugger {
         None
     }
 
+    /// Evaluate a debugger's conditions against the current frame. Returning
+    /// an error stops the debugger without raising a VBA runtime error.
+    fn check_break_conditions(
+        &mut self,
+        location: DebugLocation<'_>,
+        evaluate: &mut dyn FnMut(&DebugCondition) -> Result<bool, String>,
+    ) -> Option<Result<(), String>> {
+        self.break_condition(location)
+            .and_then(|condition| match evaluate(condition) {
+                Ok(false) => None,
+                Ok(true) => Some(Ok(())),
+                Err(error) => Some(Err(error)),
+            })
+    }
+
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction;
 
     /// Select one scalar local from the most recent stop, or keep its existing watch.
@@ -11158,12 +11173,8 @@ impl Run<'_> {
                 compare_text.then_some(&self.collator),
             )
         };
-        let mut conditional_stop = debugger.break_condition(location)
-            .and_then(|condition| match expressions().test(condition) {
-                Ok(false) => None,
-                Ok(true) => Some(Ok(())),
-                Err(error) => Some(Err(error)),
-            });
+        let mut conditional_stop =
+            debugger.check_break_conditions(location, &mut |condition| expressions().test(condition));
         if !forced && !breakpoint && !stepping && changed.is_none() && conditional_stop.is_none() {
             return Ok(None);
         }
