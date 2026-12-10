@@ -9,7 +9,7 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
     APPLICATION_OBJECT, MAX_CELL_WRITES, MAX_RANGE_OBJECTS, RangeObject, RangeView,
-    WORKBOOK_OBJECT, WorksheetHost, XL_CREATOR_CODE, excel_index, range_count,
+    WORKBOOK_OBJECT, WorksheetHost, XL_CREATOR_CODE, address_flag, excel_index, range_count,
 };
 
 pub(super) const GET_DATA_PARAMETERS: &[&str] = &[
@@ -1002,6 +1002,15 @@ impl WorksheetHost<'_> {
             ("position", []) => {
                 Value::Long(pivot.place_of(index).ok_or_else(missing_field)?.1 as i32 + 1)
             }
+            ("showdetail", []) => {
+                check_detail_field(pivot, index)?;
+                Value::Boolean(
+                    !field
+                        .items
+                        .iter()
+                        .any(|item| item.kind.is_none() && item.collapsed),
+                )
+            }
             ("parent", []) => self
                 .ranges
                 .pivots
@@ -1011,7 +1020,14 @@ impl WorksheetHost<'_> {
             _ => {
                 return unrecognized(
                     name,
-                    &["name", "caption", "sourcename", "orientation", "position"],
+                    &[
+                        "name",
+                        "caption",
+                        "sourcename",
+                        "orientation",
+                        "position",
+                        "showdetail",
+                    ],
                 );
             }
         };
@@ -1031,7 +1047,7 @@ impl WorksheetHost<'_> {
                 "PivotTable property is read-only or unsupported",
             ));
         };
-        if !matches!(name, "orientation" | "position") {
+        if !matches!(name, "orientation" | "position" | "showdetail") {
             return Err(HostError::new(
                 438,
                 "PivotField property is read-only or unsupported",
@@ -1043,6 +1059,20 @@ impl WorksheetHost<'_> {
         let (index, pivot) = self.table(sheet, &key)?;
         if field >= pivot.fields.len() {
             return Err(missing_field());
+        }
+        if name == "showdetail" {
+            check_detail_field(pivot, field)?;
+            let collapsed = !address_flag(Some(&value), false)?;
+            if pivot.fields[field]
+                .items
+                .iter()
+                .all(|item| item.kind.is_some() || item.collapsed == collapsed)
+            {
+                return Ok(());
+            }
+            let mut replacement = pivot.clone();
+            replacement.set_field_collapsed(field, collapsed);
+            return self.rebuild_pivot_table(sheet, index, Some(replacement));
         }
         let place = pivot.place_of(field);
         let (axis, position) = if name == "orientation" {
@@ -1159,6 +1189,61 @@ impl WorksheetHost<'_> {
         }
         Ok(())
     }
+    pub(super) fn pivot_range_detail(
+        &mut self,
+        sheet: SlideId,
+        area: CellRange,
+        show: Option<bool>,
+    ) -> Result<Option<Value>, HostError> {
+        let Some((index, pivot)) = self
+            .sheet(sheet)?
+            .pivots
+            .iter()
+            .enumerate()
+            .find(|(_, pivot)| pivot.location.intersection(area) == Some(area))
+        else {
+            return Ok(None);
+        };
+        if show.is_none() && range_count(area) != 1 {
+            return Err(HostError::new(
+                1004,
+                "PivotTable ShowDetail requires a single cell",
+            ));
+        }
+        if range_count(pivot.location) > MAX_SOURCE_CELLS {
+            return Err(HostError::new(28, "VBA PivotTable label limit exceeded"));
+        }
+        let mut labels = pivot
+            .labels()
+            .into_iter()
+            .filter(|label| label.has_fields_under && area.contains_cell(label.row, label.column));
+        let first = labels
+            .next()
+            .ok_or_else(|| HostError::new(1004, "No PivotTable summary item in range"))?;
+        if let Some(show) = show {
+            let mut replacement = pivot.clone();
+            for label in std::iter::once(first).chain(labels) {
+                replacement.set_item_collapsed(label.field, label.item, !show);
+            }
+            if replacement != *pivot {
+                self.rebuild_pivot_table(sheet, index, Some(replacement))?;
+            }
+            Ok(Some(Value::Empty))
+        } else {
+            let item = &pivot.fields[first.field].items[first.item as usize];
+            Ok(Some(Value::Boolean(!item.collapsed)))
+        }
+    }
+}
+
+fn check_detail_field(pivot: &PivotTable, index: usize) -> Result<(), HostError> {
+    match pivot.place_of(index) {
+        Some((PivotAxis::Row | PivotAxis::Column, _)) => Ok(()),
+        _ => Err(HostError::new(
+            1004,
+            "ShowDetail requires a row or column PivotField",
+        )),
+    }
 }
 
 fn required_long(value: Option<&Value>) -> Result<i32, HostError> {
@@ -1233,6 +1318,85 @@ mod tests {
     use ibis_doc_model::{Document, PivotSource, SheetCommand, sheet_calc::sheet_of_slide};
 
     use super::*;
+
+    #[test]
+    fn vba_pivot_show_detail_rebuilds_the_report_and_survives_save() {
+        let book =
+            ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap())
+                .unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        super::super::run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Sub BuildReport()
+    Dim cache As PivotCache, report As PivotTable
+    Range("A1") = "Region"
+    Range("B1") = "City"
+    Range("C1") = "Sales"
+    Range("A2:A4") = "East"
+    Range("B2") = "Tokyo"
+    Range("B3") = "Chiba"
+    Range("B4") = "Urawa"
+    Range("C2:C4") = 8
+    Set cache = ThisWorkbook.PivotCaches.Create(xlDatabase, Range("A1:C4"))
+    Set report = cache.CreatePivotTable(Range("E5"), "Revenue")
+    report.PivotFields("Region").Orientation = xlRowField
+    report.PivotFields("City").Orientation = xlRowField
+    report.AddDataField report.PivotFields("Sales"), "Total", xlSum
+End Sub"#,
+            "BuildReport",
+            &[],
+        )
+        .unwrap();
+        let report = |document: &Document| {
+            sheet_of_slide(&document.presentation().slides[0])
+                .unwrap()
+                .pivots[0]
+                .clone()
+        };
+        let original = report(&document);
+        let label = original
+            .labels()
+            .into_iter()
+            .find(|label| label.has_fields_under)
+            .unwrap();
+        let row = label.row + 1;
+        let column = label.column + 1;
+        let source = format!(r#"
+Sub InspectDetail()
+    Debug.Print ActiveSheet.PivotTables("Revenue").PivotFields("Region").ShowDetail, Cells({row}, {column}).ShowDetail
+End Sub
+Sub CloseDetail()
+    Cells({row}, {column}).ShowDetail = False
+End Sub
+Sub OpenDetail()
+    ActiveSheet.PivotTables("Revenue").PivotFields("Region").ShowDetail = True
+End Sub
+"#);
+        let run = |document: &mut Document, procedure| {
+            let sheet = document.presentation().slides[0].id;
+            super::super::run_workbook_macro(document, sheet, &source, procedure, &[])
+                .unwrap()
+                .immediate_output
+        };
+        assert_eq!(run(&mut document, "InspectDetail"), ["True\tTrue"]);
+        run(&mut document, "CloseDetail");
+        assert!(report(&document).location.last_row < original.location.last_row);
+        assert_eq!(run(&mut document, "InspectDetail"), ["False\tFalse"]);
+        let bytes = book
+            .source
+            .save(document.presentation(), Default::default())
+            .unwrap();
+        let mut reopened = Document::new(ibis_formats::open(bytes).unwrap().presentation);
+        assert_eq!(run(&mut reopened, "InspectDetail"), ["False\tFalse"]);
+        run(&mut reopened, "OpenDetail");
+        assert_eq!(report(&reopened).location, original.location);
+        assert_eq!(run(&mut reopened, "InspectDetail"), ["True\tTrue"]);
+        assert!(reopened.undo());
+        assert_eq!(run(&mut reopened, "InspectDetail"), ["False\tFalse"]);
+    }
 
     #[test]
     fn vba_pivot_cache_creates_a_report_that_survives_xlsx_save() {

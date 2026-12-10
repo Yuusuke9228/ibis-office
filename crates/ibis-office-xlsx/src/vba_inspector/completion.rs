@@ -1705,6 +1705,7 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Caption", "String"),
             property("SourceName", "String"),
             property("Orientation", "XlPivotFieldOrientation"),
+            property("ShowDetail", "Boolean"),
             property("Function", "XlConsolidationFunction"),
             property("Position", "Long"),
             member("Parent", PivotTable),

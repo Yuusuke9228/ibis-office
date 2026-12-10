@@ -163,18 +163,10 @@ impl WorksheetHost<'_> {
                 "ShowDetail requires a single summary row or column",
             ));
         };
-        let sheet = self.sheet(range.worksheet)?;
-        if sheet.pivots.iter().any(|pivot| {
-            let location = pivot.location;
-            location.first_row <= area.last_row
-                && area.first_row <= location.last_row
-                && location.first_column <= area.last_column
-                && area.first_column <= location.last_column
-        }) && area.first_row == area.last_row
-            && area.first_column == area.last_column
-        {
-            return Err(HostError::new(1004, "PivotTable ShowDetail is unavailable"));
+        if let Some(detail) = self.pivot_range_detail(range.worksheet, *area, show)? {
+            return Ok(detail);
         }
+        let sheet = self.sheet(range.worksheet)?;
         let detail = [Axis::Rows, Axis::Columns].into_iter().find_map(|axis| {
             let (summary, last, after) = match axis {
                 Axis::Rows if range.view != RangeView::Columns => {
