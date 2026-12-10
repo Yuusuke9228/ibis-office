@@ -1456,6 +1456,10 @@ pub(crate) struct CellPastePlan {
 }
 
 impl CellPastePlan {
+    pub(crate) fn append_metadata(&mut self, commands: Vec<Command>) {
+        self.after.extend(commands);
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.before.is_empty() && self.cells.is_empty() && self.after.is_empty()
     }

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use ibis_doc_model::{CellRange, SlideId};
+use ibis_doc_model::{CellRange, Command, Hyperlink, SheetCommand, SlideId, sheet::ranges_from_cells};
 use ibis_vba::{HostError, Value};
 
 use crate::clipboard::{
@@ -12,19 +12,24 @@ use crate::clipboard::{
 use crate::fill::FillDirection;
 
 use super::{
-    MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeObject, RangeView,
-    WorksheetHost, address_flag, corners, ensure_writable, range_cells, range_count,
-    range_geometry_argument,
+    MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_COLUMN, MAX_RANGE_COMBINATION_CHECKS, MAX_ROW,
+    RangeObject, RangeView, WorksheetHost, address_flag, corners, ensure_writable, range_cells,
+    range_count, range_geometry_argument,
 };
 
 #[derive(Clone)]
 pub(super) enum RangeClipboard {
-    Copy(Rc<Clip>),
+    Copy(Rc<CopiedRange>),
     Cut {
         sheet: SlideId,
         range: CellRange,
         content_id: usize,
     },
+}
+
+pub(super) struct CopiedRange {
+    clip: Clip,
+    hyperlinks: Vec<Hyperlink>,
 }
 
 impl RangeClipboard {
@@ -320,7 +325,7 @@ impl WorksheetHost<'_> {
         }
         match self.clipboard.clone() {
             Some(RangeClipboard::Copy(clip)) if link => {
-                self.paste_linked_cells(worksheet, &destination.areas, &clip)?;
+                self.paste_linked_cells(worksheet, &destination.areas, &clip.clip)?;
             }
             Some(RangeClipboard::Cut { .. }) if link => {
                 return Err(HostError::new(1004, "A linked paste requires a copied range"));
@@ -401,7 +406,7 @@ impl WorksheetHost<'_> {
         self.apply_cell_edits(worksheet, Some(&targets), edits, bytes, Vec::new())
     }
 
-    fn capture_clip(&self, worksheet: SlideId, range: CellRange) -> Result<Clip, HostError> {
+    fn capture_clip(&self, worksheet: SlideId, range: CellRange) -> Result<CopiedRange, HostError> {
         if range_count(range) > MAX_CELL_WRITES as u64 {
             return Err(HostError::new(28, "VBA copied range limit exceeded"));
         }
@@ -471,7 +476,13 @@ impl WorksheetHost<'_> {
                 )
             })
             .collect();
-        Ok(Clip {
+        let hyperlinks: Vec<_> = sheet.hyperlinks.iter().filter_map(|link| {
+            link.range.intersection(range).map(|area| Hyperlink { range: relative(area), ..link.clone() })
+        }).collect();
+        if text_bytes.saturating_add(hyperlinks.iter().map(link_text_bytes).sum()) > MAX_CELL_TEXT_BYTES {
+            return Err(HostError::new(14, "VBA cell text budget exceeded"));
+        }
+        let clip = Clip {
             slide: worksheet,
             range,
             cells,
@@ -496,18 +507,19 @@ impl WorksheetHost<'_> {
             origin: None,
             cut_elsewhere: false,
             spill_ghosts,
-        })
+        };
+        Ok(CopiedRange { clip, hyperlinks })
     }
 
     fn paste_clip(
         &mut self,
         worksheet: SlideId,
         areas: &[CellRange],
-        clip: &Clip,
+        copied: &CopiedRange,
         options: PasteSpecialOptions,
     ) -> Result<(), HostError> {
         let max = (MAX_CELL_WRITES - self.writes) as u64;
-        let source_count = range_count(clip.range);
+        let source_count = range_count(copied.clip.range);
         let budget: u64 = areas
             .iter()
             .map(|&area| range_count(area).max(source_count))
@@ -527,7 +539,7 @@ impl WorksheetHost<'_> {
                     "Worksheet protection restricts column widths",
                 ));
             }
-            let commands = plan_paste_widths(clip, sheet, worksheet, areas, options.transpose)
+            let commands = plan_paste_widths(&copied.clip, sheet, worksheet, areas, options.transpose)
                 .ok_or_else(|| {
                     HostError::new(1004, "Cannot paste column widths into this range")
                 })?;
@@ -541,7 +553,7 @@ impl WorksheetHost<'_> {
         let (plan, text_bytes) = self.prepare_paste_clip(
             worksheet,
             areas,
-            clip,
+            copied,
             options,
             budget,
             MAX_CELL_TEXT_BYTES - self.text_bytes,
@@ -570,11 +582,12 @@ impl WorksheetHost<'_> {
         &self,
         worksheet: SlideId,
         areas: &[CellRange],
-        clip: &Clip,
+        copied: &CopiedRange,
         options: PasteSpecialOptions,
         budget: u64,
         available_text: usize,
     ) -> Result<(CellPastePlan, usize), HostError> {
+        let clip = &copied.clip;
         let source_text: usize = clip
             .cells
             .iter()
@@ -591,13 +604,13 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
         let sheet = self.sheet(worksheet)?;
-        let plan = plan_paste_special(clip, sheet, worksheet, areas, options)
+        let mut plan = plan_paste_special(clip, sheet, worksheet, areas, options)
             .ok_or_else(|| HostError::new(1004, "The copy cannot be pasted into this range"))?;
         if plan.is_empty() {
             return Ok((plan, 0));
         }
         validate_paste_targets(sheet, &plan.areas, plan.carries_contents)?;
-        let text_bytes = plan
+        let mut text_bytes = plan
             .cells
             .iter()
             .map(|cell| match &cell.input {
@@ -606,11 +619,79 @@ impl WorksheetHost<'_> {
                 _ => 0,
             })
             .sum::<usize>();
+        if matches!(options.paste_type, PasteType::All | PasteType::AllExceptBorders) {
+            let (commands, link_bytes) = paste_hyperlinks(copied, sheet, worksheet, &plan, options.transpose)?;
+            text_bytes = text_bytes.saturating_add(link_bytes);
+            plan.append_metadata(commands);
+        }
         if text_bytes > available_text {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
         Ok((plan, text_bytes))
     }
+}
+
+fn link_text_bytes(link: &Hyperlink) -> usize {
+    [&link.target, &link.location, &link.tooltip, &link.display]
+        .into_iter().map(|text| text.as_ref().map_or(0, String::len)).sum()
+}
+
+fn paste_hyperlinks(
+    copied: &CopiedRange,
+    sheet: &ibis_doc_model::Sheet,
+    worksheet: SlideId,
+    plan: &CellPastePlan,
+    transpose: bool,
+) -> Result<(Vec<Command>, usize), HostError> {
+    let old = &sheet.hyperlinks;
+    let new = &copied.hyperlinks;
+    if old.is_empty() && new.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    if (new.len() + old.len() + plan.areas.len()).saturating_mul(plan.cells.len())
+        > MAX_RANGE_COMBINATION_CHECKS {
+        return Err(HostError::new(28, "VBA hyperlink paste limit exceeded"));
+    }
+    let mut clear = Vec::new();
+    let mut links = vec![Vec::new(); new.len()];
+    let source = copied.clip.range;
+    let height = source.last_row - source.first_row + 1;
+    let width = source.last_column - source.first_column + 1;
+    for cell in &plan.cells {
+        let (row, column) = (cell.row, cell.column);
+        if old.iter().any(|link| link.range.contains_cell(row, column)) {
+            clear.push((row, column));
+        }
+        let Some(area) = plan.areas.iter().find(|area| area.contains_cell(row, column)) else {
+            continue;
+        };
+        let (r, c) = (row - area.first_row, column - area.first_column);
+        let (r, c) = if transpose { (c, r) } else { (r, c) };
+        if let Some(index) = new.iter().position(|link| link.range.contains_cell(r % height, c % width)) {
+            links[index].push((row, column));
+        }
+    }
+    let mut commands = Vec::new();
+    if !clear.is_empty() {
+        commands.push(Command::Sheet(SheetCommand::ClearHyperlinks {
+            sheet: worksheet, ranges: ranges_from_cells(clear),
+        }));
+    }
+    let mut bytes = 0usize;
+    for (link, cells) in new.iter().zip(links) {
+        for range in ranges_from_cells(cells) {
+            bytes = bytes.saturating_add(link_text_bytes(link));
+            commands.push(Command::Sheet(SheetCommand::SetHyperlink {
+                sheet: worksheet, range, link: Some(Hyperlink { range, ..link.clone() }),
+            }));
+        }
+    }
+    if !commands.is_empty() && sheet.protection.as_ref().is_some_and(|protection| {
+        !protection.allowed.insert_hyperlinks
+    }) {
+        return Err(HostError::new(1004, "Worksheet protection restricts hyperlink pasting"));
+    }
+    Ok((commands, bytes))
 }
 
 fn validate_paste_targets(sheet: &ibis_doc_model::Sheet, targets: &[CellRange], contents: bool) -> Result<(), HostError> {
@@ -640,7 +721,7 @@ fn validate_paste_targets(sheet: &ibis_doc_model::Sheet, targets: &[CellRange], 
 }
 
 #[cfg(test)]
-mod fill_tests {
+mod tests {
     use std::collections::BTreeMap;
 
     use ibis_doc_model::Document;
@@ -649,6 +730,50 @@ mod fill_tests {
     use super::super::{
         WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, run_workbook_macro,
     };
+
+    #[test]
+    fn vba_copy_and_full_paste_preserve_hyperlinks_across_tiles_and_transpose() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let source = r#"
+Sub Seed()
+    ActiveSheet.Hyperlinks.Add Range("B2"), "https://example.org/source", "Sheet1!A1", "明細", "label"
+    ActiveSheet.Hyperlinks.Add Range("E5"), "https://example.org/keep"
+    ActiveSheet.Hyperlinks.Add Range("I3"), "https://example.org/clear"
+End Sub
+Sub PasteLinks()
+    Range("B2:C2").Copy Destination:=Range("H1")
+    Range("B2:C2").Copy
+    Range("E4").PasteSpecial Paste:=xlPasteAll, Transpose:=True, SkipBlanks:=True
+    Range("H3:K3").PasteSpecial Paste:=xlPasteAll
+    Range("G1").PasteSpecial Paste:=xlPasteValues
+End Sub
+Sub InspectLinks()
+    Debug.Print Range("H1").Hyperlinks(1).Address, Range("E4").Hyperlinks(1).SubAddress
+    Debug.Print Range("E5").Hyperlinks(1).Address, Range("I3").Hyperlinks.Count
+    Debug.Print Range("H3").Hyperlinks(1).ScreenTip, Range("J3").Hyperlinks(1).TextToDisplay
+    Debug.Print Range("B2").Hyperlinks.Count, Range("G1").Hyperlinks.Count, Range("G1").Value2
+End Sub
+"#;
+        let run = |document: &mut Document, procedure| {
+            let sheet = document.presentation().slides[0].id;
+            run_workbook_macro(document, sheet, source, procedure, &[])
+                .unwrap().immediate_output
+        };
+        run(&mut document, "Seed");
+        let original = document.presentation().clone();
+        run(&mut document, "PasteLinks");
+        let expected = [
+            "https://example.org/source\tSheet1!A1", "https://example.org/keep\t0",
+            "明細\tlabel", "1\t0\tlabel",
+        ];
+        assert_eq!(run(&mut document, "InspectLinks"), expected);
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(ibis_formats::open(bytes).unwrap().presentation);
+        assert_eq!(run(&mut reopened, "InspectLinks"), expected);
+        assert!(document.undo());
+        assert_eq!(document.presentation(), &original);
+    }
 
     #[test]
     fn vba_linked_paste_rejects_partial_writes_at_the_sheet_boundary() {
