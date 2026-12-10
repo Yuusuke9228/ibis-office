@@ -15356,17 +15356,24 @@ End Sub
         let mut runner = super::WorkbookMacro::load(r#"Sub Run()
     Range("A2") = "prefix"
     Range("B1") = "pre"
+    Range("D1") = "Ａ"
     Debug.Print Range("A1:B2").Find("pre").Address
-    Range("A1:B2").Replace What:="pre", Replacement:="PRE", LookAt:=xlPart, SearchOrder:=xlByRows
+    Range("A1:B2").Replace What:="pre", Replacement:="PRE", LookAt:=xlPart, SearchOrder:=xlByRows, MatchByte:=True
 End Sub
 Sub FindAgain()
     Debug.Print Range("A1:B2").Find("PRE").Address
+End Sub
+Sub FindWidth()
+    Debug.Print Range("D1").Find("A") Is Nothing
 End Sub"#).unwrap();
         runner.share_search_options(shared.clone());
         assert_eq!(runner.invoke(&mut doc, sheet, "Run", &[]).unwrap().immediate_output, ["$B$1"]);
         let after_macro = shared.get();
         assert!(!after_macro.whole && !after_macro.by_columns);
-        shared.set(crate::find::RangeSearchOptions { by_columns: true, ..after_macro });
+        assert!(after_macro.match_byte);
+        assert_eq!(runner.invoke(&mut doc, sheet, "FindWidth", &[]).unwrap().immediate_output, ["True"]);
+        shared.set(crate::find::RangeSearchOptions { by_columns: true, match_byte: false, ..after_macro });
+        assert_eq!(runner.invoke(&mut doc, sheet, "FindWidth", &[]).unwrap().immediate_output, ["False"]);
         assert_eq!(runner.invoke(&mut doc, sheet, "FindAgain", &[]).unwrap().immediate_output, ["$A$2"]);
     }
 

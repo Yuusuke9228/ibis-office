@@ -2520,6 +2520,7 @@ _xlsx.col-headers-enabled	列の見出しスタイルを有効にしました
 _xlsx.col-headers-disabled	列の見出しスタイルを無効にしました
 _xlsx.pivot-style-applied	ピボットテーブル スタイル「{style}」を適用しました
 _xlsx.cannot-use-on-multiple-selections	その操作は複数の選択範囲に対しては実行できません
+xlsx.find-match-byte	全角と半角を区別する
 xlsx.match-entire-cell	セル内容が完全に同一であるものを検索
 xlsx.find-all	すべて検索
 _xlsx.find-matches-count	{n} 件見つかりました

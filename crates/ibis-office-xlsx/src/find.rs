@@ -10,6 +10,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use crate::shell::palette::rgb;
+use ibis_calc::functions::WorksheetSearchPattern;
 use ibis_doc_model::{CellEdit, CellInput, CellValue, Command, SheetCommand};
 
 use crate::shell::chrome::SidebarPanel;
@@ -29,6 +30,8 @@ pub(crate) struct FindOptions {
     pub(crate) match_case: bool,
     /// Match entire cell contents (Excel's セル内容が完全に同一であるものを検索する).
     pub(crate) entire_cell: bool,
+    /// Distinguish full-width and half-width forms.
+    pub(crate) match_byte: bool,
     /// Search across all visible sheets in the workbook (Excel's 検索場所: ブック).
     pub(crate) search_workbook: bool,
     /// Search column-by-column instead of row-by-row (Excel's 検索方向: 列).
@@ -86,6 +89,7 @@ impl FindPanel {
             formulas: shared.look_in == Some(FindLookIn::Formulas),
             match_case: self.match_case,
             entire_cell: shared.whole,
+            match_byte: shared.match_byte,
             search_workbook: self.search_workbook,
             by_columns: shared.by_columns,
             comments: self.comments || matches!(shared.look_in, Some(FindLookIn::Notes | FindLookIn::Threads)),
@@ -94,64 +98,18 @@ impl FindPanel {
     }
 }
 
-/// Check if `text` matches `query` under the given `options`.
-pub(crate) fn is_match(text: &str, query: &str, options: FindOptions) -> bool {
-    if query.is_empty() {
-        return false;
-    }
-    if options.match_case {
-        if options.entire_cell {
-            text == query
+impl FindOptions {
+    fn pattern(self, query: &str) -> WorksheetSearchPattern {
+        if self.match_byte {
+            WorksheetSearchPattern::new(query, self.entire_cell, self.match_case)
         } else {
-            text.contains(query)
-        }
-    } else {
-        if options.entire_cell {
-            text.eq_ignore_ascii_case(query) || text.to_lowercase() == query.to_lowercase()
-        } else {
-            text.to_lowercase().contains(&query.to_lowercase())
+            WorksheetSearchPattern::new_ignoring_width(query, self.entire_cell, self.match_case)
         }
     }
 }
 
-/// Replace `query` in `text` with `with` according to `options`.
-pub(crate) fn replace_text_with_options(text: &str, query: &str, with: &str, options: FindOptions) -> Option<String> {
-    if query.is_empty() {
-        return None;
-    }
-    if options.entire_cell {
-        if is_match(text, query, options) {
-            return Some(with.to_string());
-        }
-        return None;
-    }
-    if options.match_case {
-        if text.contains(query) {
-            return Some(text.replace(query, with));
-        }
-        return None;
-    }
-    // Case-insensitive partial replacement
-    let lower = text.to_lowercase();
-    let q = query.to_lowercase();
-    if !lower.contains(&q) || lower.len() != text.len() {
-        return text.contains(query).then(|| text.replace(query, with));
-    }
-    let mut out = String::new();
-    let mut at = 0;
-    while let Some(i) = lower[at..].find(&q) {
-        out.push_str(&text[at..at + i]);
-        out.push_str(with);
-        at += i + q.len();
-    }
-    out.push_str(&text[at..]);
-    Some(out)
-}
-
-/// Replace `query` in `text` without regard to case (legacy default).
-#[allow(dead_code)]
-pub(crate) fn replace_text(text: &str, query: &str, with: &str) -> Option<String> {
-    replace_text_with_options(text, query, with, FindOptions::default())
+fn replace_match(text: &str, with: &str, pattern: &WorksheetSearchPattern) -> Option<String> {
+    pattern.replace(text, with, usize::MAX).ok().flatten()
 }
 
 fn searched_in_sheet(sheet: &ibis_doc_model::Sheet, row: u32, column: u32, formulas: bool) -> Option<String> {
@@ -166,25 +124,25 @@ fn match_cell_in_sheet(
     sheet: &ibis_doc_model::Sheet,
     row: u32,
     column: u32,
-    query: &str,
+    pattern: &WorksheetSearchPattern,
     options: FindOptions,
 ) -> Option<(String, Option<String>)> {
     if !matches!(options.look_in, Some(FindLookIn::Notes | FindLookIn::Threads))
         && let Some(target) = searched_in_sheet(sheet, row, column, options.formulas) {
-        if is_match(&target, query, options) {
+        if pattern.matches(&target) {
             let c = sheet.cell(row, column)?;
             return Some((c.text.clone(), c.formula.as_ref().map(|f| format!("={f}"))));
         }
     }
     if options.comments {
         if options.look_in != Some(FindLookIn::Threads) && let Some(note) = sheet.comment_at(row, column) {
-            if is_match(&note.text, query, options) {
+            if pattern.matches(&note.text) {
                 return Some((note.text.clone(), None));
             }
         }
         if options.look_in != Some(FindLookIn::Notes) && let Some(thread) = sheet.thread_at(row, column) {
             for post in &thread.posts {
-                if is_match(&post.text, query, options) {
+                if pattern.matches(&post.text) {
                     return Some((post.text.clone(), None));
                 }
             }
@@ -212,7 +170,7 @@ fn replacement_in_sheet(
     sheet: &ibis_doc_model::Sheet,
     row: u32,
     column: u32,
-    query: &str,
+    pattern: &WorksheetSearchPattern,
     with: &str,
     options: FindOptions,
 ) -> Option<CellEdit> {
@@ -223,14 +181,14 @@ fn replacement_in_sheet(
     let input = match (&c.formula, &c.value) {
         (Some(f), _) if options.formulas => {
             let formula_str = format!("={f}");
-            let rep = replace_text_with_options(&formula_str, query, with, options)?;
+            let rep = replace_match(&formula_str, with, pattern)?;
             let clean_f = rep.strip_prefix('=').unwrap_or(&rep).to_string();
             CellInput::Formula(clean_f)
         }
         (Some(_), _) => return None,
-        (None, CellValue::Text(t)) => CellInput::Value(CellValue::Text(replace_text_with_options(t, query, with, options)?)),
+        (None, CellValue::Text(t)) => CellInput::Value(CellValue::Text(replace_match(t, with, pattern)?)),
         (None, v @ (CellValue::Number(_) | CellValue::Bool(_))) => {
-            let text = replace_text_with_options(&c.text, query, with, options)?;
+            let text = replace_match(&c.text, with, pattern)?;
             let _ = v;
             match ibis_calc::input::parse_imported(&text, false) {
                 ibis_calc::input::Typed::Value(v, _) => CellInput::Value(v),
@@ -350,6 +308,7 @@ impl SlideEditor {
         if query.is_empty() {
             return false;
         }
+        let pattern = options.pattern(query);
         let sheets = self.find_target_sheets(options.search_workbook);
         if sheets.is_empty() {
             return false;
@@ -365,7 +324,7 @@ impl SlideEditor {
             let Some(slide) = self.presentation().slide(*slide_id) else { continue };
             let Some(sheet) = ibis_doc_model::sheet_calc::sheet_of_slide(slide) else { continue };
             for (r, c) in sheet_candidate_coords(sheet, options.comments) {
-                if match_cell_in_sheet(sheet, r, c, query, options).is_some() {
+                if match_cell_in_sheet(sheet, r, c, &pattern, options).is_some() {
                     hits.push(((sheet_idx, pos_key(r, c)), *slide_id, r, c));
                 }
             }
@@ -425,6 +384,7 @@ impl SlideEditor {
             cx.notify();
             return Vec::new();
         }
+        let pattern = options.pattern(query);
         let sheets = self.find_target_sheets(options.search_workbook);
         let pos_key = |r: u32, c: u32| if options.by_columns { (c, r) } else { (r, c) };
         let mut matches = Vec::new();
@@ -433,7 +393,7 @@ impl SlideEditor {
             let Some(sheet) = ibis_doc_model::sheet_calc::sheet_of_slide(slide) else { continue };
             let mut sheet_matches = Vec::new();
             for (r, c) in sheet_candidate_coords(sheet, options.comments) {
-                if let Some((text, formula)) = match_cell_in_sheet(sheet, r, c, query, options) {
+                if let Some((text, formula)) = match_cell_in_sheet(sheet, r, c, &pattern, options) {
                     let cell_ref = ibis_doc_model::cell_name(c, r);
                     let reference = if options.search_workbook && !sheet_name.is_empty() {
                         format!("{}!{cell_ref}", ibis_calc::formula::quote_sheet(sheet_name))
@@ -472,16 +432,20 @@ impl SlideEditor {
 
     /// Replace in the selected cell, then go to the next.
     pub(crate) fn replace_one_with_options(&mut self, query: &str, with: &str, options: FindOptions, cx: &mut Context<Self>) {
+        if query.is_empty() {
+            return;
+        }
+        let pattern = options.pattern(query);
         if let Some((column, row)) = self.current_cell() {
             let slide = self.current_slide;
             let mut commands = Vec::new();
             if let Some((_, sheet)) = self.current_sheet() {
-                if let Some(edit) = replacement_in_sheet(sheet, row, column, query, with, options) {
+                if let Some(edit) = replacement_in_sheet(sheet, row, column, &pattern, with, options) {
                     commands.push(Command::Sheet(SheetCommand::SetCells { sheet: slide, edits: vec![edit] }));
                 }
                 if options.comments && options.look_in != Some(FindLookIn::Threads)
                     && let Some(note) = sheet.comment_at(row, column)
-                    && let Some(new_text) = replace_text_with_options(&note.text, query, with, options)
+                    && let Some(new_text) = replace_match(&note.text, with, &pattern)
                 {
                     commands.push(Command::Sheet(SheetCommand::SetComment {
                         sheet: slide,
@@ -512,7 +476,11 @@ impl SlideEditor {
 
     /// Replace in every matching cell of the sheet (or workbook when `options.search_workbook` is set) in one atomic step.
     pub(crate) fn replace_all_cells_with_options(&mut self, query: &str, with: &str, options: FindOptions, cx: &mut Context<Self>) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
         self.commit_cell_edit(cx);
+        let pattern = options.pattern(query);
         let sheets = self.find_target_sheets(options.search_workbook);
         let mut commands = Vec::new();
         let mut total_replaced = 0usize;
@@ -523,7 +491,7 @@ impl SlideEditor {
             let positions: Vec<(u32, u32)> = sheet.cells.iter().map(|c| (c.row, c.column)).collect();
             let edits: Vec<CellEdit> = positions
                 .into_iter()
-                .filter_map(|(r, c)| replacement_in_sheet(sheet, r, c, query, with, options))
+                .filter_map(|(r, c)| replacement_in_sheet(sheet, r, c, &pattern, with, options))
                 .collect();
             if !edits.is_empty() {
                 total_replaced += edits.len();
@@ -532,7 +500,7 @@ impl SlideEditor {
             if options.comments && options.look_in != Some(FindLookIn::Threads) {
                 let notes = sheet.comments.clone();
                 for note in notes {
-                    if let Some(new_text) = replace_text_with_options(&note.text, query, with, options) {
+                    if let Some(new_text) = replace_match(&note.text, with, &pattern) {
                         total_replaced += 1;
                         commands.push(Command::Sheet(SheetCommand::SetComment {
                             sheet: slide,
@@ -595,13 +563,14 @@ impl SlideEditor {
     pub fn sheet_find_panel(&mut self, cx: &mut Context<Self>) -> Option<SidebarPanel> {
         let panel = self.sheet_state()?.find.as_ref()?;
         let (query, replacement) = (panel.query.clone(), panel.replacement.clone());
-        let (formulas, match_case, entire_cell, search_workbook, by_columns, comments) = (
+        let (formulas, match_case, entire_cell, search_workbook, by_columns, comments, match_byte) = (
             panel.shared.get().look_in == Some(FindLookIn::Formulas),
             panel.match_case,
             panel.shared.get().whole,
             panel.search_workbook,
             panel.shared.get().by_columns,
             panel.options().comments,
+            panel.shared.get().match_byte,
         );
         let results = panel.results.clone();
         let replace_mode = panel.replace_mode;
@@ -636,6 +605,14 @@ impl SlideEditor {
                                 }
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        crate::shell::chrome::checkbox_button("find-match-byte", crate::shell::i18n::text("xlsx.find-match-byte"), match_byte, false, cx.listener(move |this, _, _, cx| {
+                            if let Some(panel) = this.sheet_state_mut().and_then(|state| state.find.as_mut()) {
+                                panel.shared.set(RangeSearchOptions { match_byte: !match_byte, ..panel.shared.get() });
+                            }
+                            cx.notify();
+                        })),
                     )
                     .child(
                         crate::shell::chrome::checkbox_button("find-formulas",crate::shell::i18n::text("_xlsx.include-formulas"),formulas,false,cx.listener(move |this, _, _, cx| {
@@ -752,7 +729,15 @@ impl SlideEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_match, replace_text_with_options, FindOptions};
+    use super::{FindOptions, replace_match};
+
+    fn is_match(text: &str, query: &str, options: FindOptions) -> bool {
+        options.pattern(query).matches(text)
+    }
+
+    fn replace_text_with_options(text: &str, query: &str, with: &str, options: FindOptions) -> Option<String> {
+        replace_match(text, with, &options.pattern(query))
+    }
 
     #[test]
     fn inherited_note_and_thread_searches_exclude_other_sources() {
@@ -769,8 +754,8 @@ mod tests {
             (FindLookIn::Threads, "reply", "note"),
         ] {
             let options = FindOptions { comments: true, look_in: Some(scope), ..Default::default() };
-            assert!(match_cell_in_sheet(&sheet, 0, 0, present, options).is_some());
-            assert!(match_cell_in_sheet(&sheet, 0, 0, absent, options).is_none());
+            assert!(match_cell_in_sheet(&sheet, 0, 0, &options.pattern(present), options).is_some());
+            assert!(match_cell_in_sheet(&sheet, 0, 0, &options.pattern(absent), options).is_none());
         }
     }
 
@@ -793,6 +778,18 @@ mod tests {
         let opt_case_entire = FindOptions { match_case: true, entire_cell: true, ..Default::default() };
         assert!(is_match("Apple", "Apple", opt_case_entire));
         assert!(!is_match("Apple", "apple", opt_case_entire));
+    }
+
+    #[test]
+    fn find_dialog_uses_vba_wildcards_and_character_width() {
+        let folded = FindOptions::default();
+        let exact_width = FindOptions { match_byte: true, ..folded };
+        assert!(is_match("北Ａ１２店", "A?2", folded));
+        assert!(!is_match("北Ａ１２店", "A?2", exact_width));
+        assert!(is_match("sale*2026", "~*", exact_width));
+        assert_eq!(replace_text_with_options("支店 ｶﾞ Ｇ", "ガ", "夜", folded).as_deref(), Some("支店 夜 Ｇ"));
+        assert_eq!(replace_text_with_options("支店 ｶﾞ Ｇ", "ガ", "夜", exact_width), None);
+        assert_eq!(replace_text_with_options("A*B?", "~?", "!", folded).as_deref(), Some("A*B!"));
     }
 
     #[test]
