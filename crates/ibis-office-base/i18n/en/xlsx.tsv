@@ -3252,6 +3252,7 @@ xlsx.vba-debug-into	Step Into
 xlsx.vba-debug-over	Step Over
 xlsx.vba-debug-out	Step Out
 xlsx.vba-debug-stop	Stop
+xlsx.vba-debug-break	Break
 xlsx.vba-debug-callers	Callers
 xlsx.vba-debug-call-stack	Call Stack
 xlsx.vba-debug-watch-local	Break on Local Change

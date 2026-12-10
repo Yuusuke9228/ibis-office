@@ -140,6 +140,7 @@ pub(crate) const NAVIGATION: [(&str, &str, Navigation); 2] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shortcut {
     Run,
+    Break,
     StepInto,
     StepOver,
     StepOut,
@@ -157,6 +158,7 @@ pub(crate) fn shortcut(key: &gpui_kit::Keystroke) -> Option<Shortcut> {
     Some(
         match (key.key.as_str(), modifiers.control, modifiers.shift) {
             ("f5", false, false) => Shortcut::Run,
+            ("pause" | "break", true, false) => Shortcut::Break,
             ("f8", false, false) => Shortcut::StepInto,
             ("f8", false, true) => Shortcut::StepOver,
             ("f8", true, true) => Shortcut::StepOut,
@@ -222,6 +224,7 @@ struct WorkerDebugger {
     messages: Sender<DebugMessage>,
     actions: Receiver<WorkerCommand>,
     stop: Arc<AtomicBool>,
+    break_requested: Arc<AtomicBool>,
     start_paused: bool,
     run_to_line: Option<(Option<String>, u32)>,
     watch: Option<(u64, String)>,
@@ -255,6 +258,9 @@ impl Debugger for WorkerDebugger {
     }
 
     fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
+        if self.break_requested.load(Ordering::Relaxed) {
+            return true;
+        }
         if self.run_to_line.as_ref().is_some_and(|(module, line)| {
             *line == location.range.line && module.as_deref() == location.module
         }) {
@@ -284,6 +290,7 @@ impl Debugger for WorkerDebugger {
     }
 
     fn stopped(&mut self, mut stop: DebugStop<'_>) -> DebugAction {
+        self.break_requested.store(false, Ordering::Relaxed);
         self.run_to_line = None;
         if !stop.watch_frame_alive {
             self.watch = None;
@@ -399,6 +406,7 @@ pub(crate) struct DebugRun {
     paused_range: Option<SourceRange>,
     stack: Vec<DebugCallFrame>,
     stop: Arc<AtomicBool>,
+    break_requested: Arc<AtomicBool>,
     watched: Option<(u64, String)>,
     watch_options: Option<(u64, Vec<String>)>,
 }
@@ -406,6 +414,18 @@ pub(crate) struct DebugRun {
 impl DebugRun {
     pub(crate) fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn can_break(&self) -> bool {
+        !self.paused && !self.stop_requested() && !self.break_requested.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn request_break(&self) -> bool {
+        if !self.can_break() {
+            return false;
+        }
+        self.break_requested.store(true, Ordering::Relaxed);
+        true
     }
 
     pub(crate) fn evaluate(&self, source: String) -> bool {
@@ -465,6 +485,7 @@ impl DebugRun {
         range: SourceRange,
         call_stack: &[DebugCallFrame],
     ) {
+        self.break_requested.store(false, Ordering::Relaxed);
         self.paused = true;
         self.paused_module = module.map(str::to_lowercase);
         self.paused_range = Some(range);
@@ -641,11 +662,14 @@ pub(crate) fn start_run(
     let (actions, controls) = std::sync::mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
+    let break_requested = Arc::new(AtomicBool::new(false));
+    let worker_break = Arc::clone(&break_requested);
     std::thread::Builder::new()
         .name("VBA debugger".into())
         .spawn(move || {
             let mut debugger = WorkerDebugger {
                 stop: worker_stop,
+                break_requested: worker_break,
                 breakpoints,
                 messages,
                 actions: controls,
@@ -674,6 +698,7 @@ pub(crate) fn start_run(
             paused_range: None,
             stack: Vec::new(),
             stop,
+            break_requested,
             watched: None,
             watch_options: None,
         },
@@ -769,6 +794,7 @@ mod tests {
             paused_range: None,
             stack: Vec::new(),
             stop: Arc::new(AtomicBool::new(false)),
+            break_requested: Arc::new(AtomicBool::new(false)),
             watched: None,
             watch_options: None,
         };
@@ -851,6 +877,39 @@ mod tests {
         assert_eq!(run.location(Navigation::Execution).unwrap().1.line, 4);
         assert!(run.control(DebugAction::Continue));
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "12"));
+    }
+
+    #[test]
+    fn vba_debugger_break_requests_pause_and_preserve_the_running_frame() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = "Sub Main()\nDim count As Long\ncount = 2\nMsgBox \"Ready\"\ncount = count + 3\nDebug.Print count\nEnd Sub";
+        let (mut run, updates) = start(
+            document,
+            sheet,
+            None,
+            source.into(),
+            "Main".into(),
+            Breakpoints::default(),
+            Launch::Continue,
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::MessageBox { response, .. } = next() else {
+            panic!("expected the running procedure to show its message box");
+        };
+        assert!(run.request_break());
+        assert!(!run.request_break());
+        response.send(ibis_vba::MessageBoxResult::Ok).unwrap();
+        let DebugMessage::Paused { range, module, locals, call_stack, .. } = next() else {
+            panic!("expected a pause before the next statement");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert_eq!(range.line, 5);
+        assert!(locals.iter().any(|local| local.name == "count" && local.value == "2"));
+        assert!(!run.request_break());
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "5"));
     }
 
     #[test]
@@ -1484,6 +1543,9 @@ End Sub"#
         use gpui_kit::Keystroke;
         for (key, expected) in [
             ("f5", Some(Shortcut::Run)),
+            ("ctrl-pause", Some(Shortcut::Break)),
+            ("ctrl-break", Some(Shortcut::Break)),
+            ("pause", None),
             ("f8", Some(Shortcut::StepInto)),
             ("shift-f8", Some(Shortcut::StepOver)),
             ("ctrl-shift-f8", Some(Shortcut::StepOut)),

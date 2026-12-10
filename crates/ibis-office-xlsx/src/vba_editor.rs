@@ -1083,6 +1083,18 @@ impl SlideEditor {
         }
     }
 
+    fn break_vba_draft_debugger(&self, cx: &mut Context<Self>) -> bool {
+        let requested = self
+            .sheet_state()
+            .and_then(|state| state.panels.vba.as_ref())
+            .and_then(|panel| panel.debug_run.as_ref())
+            .is_some_and(debugger::DebugRun::request_break);
+        if requested {
+            cx.notify();
+        }
+        requested
+    }
+
     fn set_vba_draft_next_statement(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(panel) = self
             .sheet_state()
@@ -1220,6 +1232,7 @@ impl SlideEditor {
             return false;
         };
         match shortcut {
+            Shortcut::Break => self.break_vba_draft_debugger(cx),
             Shortcut::SetNext => self.set_vba_draft_next_statement(cx),
             Shortcut::ToggleBreakpoint | Shortcut::ClearBreakpoints => {
                 self.edit_vba_draft_breakpoints(shortcut == Shortcut::ClearBreakpoints, window, cx);
@@ -1658,6 +1671,15 @@ impl SlideEditor {
             ));
         let actions = if debugging {
             let mut actions = action_bar();
+            actions = actions.action(
+                ActionDefinition::new("vba-debug-break", "", ActionButtonKind::Normal)
+                    .label(text("xlsx.vba-debug-break"))
+                    .no_submit()
+                    .disabled(!panel.debug_run.as_ref().is_some_and(debugger::DebugRun::can_break))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.break_vba_draft_debugger(cx);
+                    })),
+            );
             for (id, label, action) in debugger::ACTIONS {
                 actions =
                     actions.action(

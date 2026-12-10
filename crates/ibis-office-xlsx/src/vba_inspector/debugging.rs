@@ -532,6 +532,20 @@ impl SlideEditor {
         }
     }
 
+    fn break_inspected_debugger(&self, cx: &mut Context<Self>) -> bool {
+        let requested = self
+            .wb()
+            .panels
+            .vba_inspector
+            .as_ref()
+            .and_then(|panel| panel.debug_run.as_ref())
+            .is_some_and(debugger::DebugRun::request_break);
+        if requested {
+            cx.notify();
+        }
+        requested
+    }
+
     fn set_inspected_next_statement(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return false;
@@ -706,6 +720,7 @@ impl SlideEditor {
         }
         let entry_module = module.kind == ModuleKind::Standard;
         match shortcut {
+            Shortcut::Break => self.break_inspected_debugger(cx),
             Shortcut::SetNext => self.set_inspected_next_statement(cx),
             Shortcut::ToggleBreakpoint | Shortcut::ClearBreakpoints => {
                 self.edit_inspected_breakpoints(shortcut == Shortcut::ClearBreakpoints, window, cx);
@@ -841,6 +856,14 @@ pub(super) fn toolbar(
             })),
     );
     if let Some(run) = &panel.debug_run {
+        row = row.child(
+            action_button("vba-debug-break")
+                .label(text("xlsx.vba-debug-break"))
+                .disabled(!run.can_break())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.break_inspected_debugger(cx);
+                })),
+        );
         row = row.children(debugger::watch_button(
             run,
             "vba-inspector-watch",
