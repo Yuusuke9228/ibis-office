@@ -8469,11 +8469,15 @@ impl Host for WorksheetHost<'_> {
     fn member_result_vartype(&self, class: &str, name: &str) -> Option<i16> {
         match (class, name) {
             ("worksheetfunction", function) => worksheet_function_vartype(function),
-            ("pivottables" | "pivotfields", "count")
+            ("pivottables" | "pivotfields" | "pivotitems", "count")
             | ("pivotfield", "position" | "orientation" | "function")
+            | ("pivotitem", "position")
             | ("pivotcache", "sourcetype") => Some(3),
-            ("pivottable", "name") | ("pivotfield", "name" | "caption" | "sourcename") => Some(8),
-            ("pivottable", "refreshtable") => Some(11),
+            ("pivottable", "name") | ("pivotfield", "name" | "caption" | "sourcename")
+            | ("pivotitem", "name" | "caption" | "sourcename" | "value") => Some(8),
+            ("pivottable", "refreshtable") | ("pivotfield", "showdetail")
+            | ("pivotitem", "visible") => Some(11),
+            ("pivotitem", "showdetail") => Some(12),
             ("range", "row" | "column" | "count") | ("worksheet", "index") => Some(3),
             ("workbook" | "worksheet", "name") | ("workbook", "path" | "fullname") => Some(8),
             _ => self.member_returns_variant(class, name).then_some(12),
@@ -8531,6 +8535,9 @@ impl Host for WorksheetHost<'_> {
             (Some("pivottable"), "adddatafield") => Some("pivotfield"),
             (Some("pivottable"), "pivotfields" | "datafields") => Some(if indexed { "pivotfield" } else { "pivotfields" }),
             (Some("pivotfields"), "item") => Some("pivotfield"),
+            (Some("pivotfield"), "pivotitems") => Some(if indexed { "pivotitem" } else { "pivotitems" }),
+            (Some("pivotitems"), "item") => Some("pivotitem"),
+            (Some("pivotitem" | "pivotitems"), "parent") => Some("pivotfield"),
             (Some("pivotfield" | "pivotfields"), "parent") => Some("pivottable"),
             (Some("pivottable"), "tablerange1" | "tablerange2" | "databodyrange" | "getpivotdata") => Some("range"),
             (Some("pivottable" | "pivottables"), "parent") => Some("worksheet"),
@@ -8844,6 +8851,7 @@ impl Host for WorksheetHost<'_> {
             | ("range", Some("Shapes")) => &["index"],
             ("pivottables", Some("Worksheet")) | ("item", Some("PivotTables" | "PivotFields"))
             | ("pivotfields" | "datafields", Some("PivotTable")) => &["index"],
+            ("pivotitems", Some("PivotField")) | ("item", Some("PivotItems")) => &["index"],
             ("item", Some("FormatConditions")) | ("formatconditions", Some("Range")) => &["index"],
             ("modifyappliestorange", Some("FormatCondition" | "Top10" | "UniqueValues" | "AboveAverage" | "ColorScale" | "Databar")) => &["range"],
             ("ontime", Some("Application")) => &["earliesttime", "procedure", "latesttime", "schedule"],
@@ -10330,6 +10338,11 @@ impl Host for WorksheetHost<'_> {
         }
         if object == addins::COLLECTION {
             return self.addin_member(object, "item", arguments);
+        }
+        if let Some(pivot @ pivot_tables::Object::Item(..)) = self.ranges.pivots.get(object).cloned()
+            && arguments.is_empty()
+        {
+            return self.pivot_member(pivot, "value", arguments);
         }
         if let Some(target) = self.ranges.program_forms.target(object)? {
             return self.with_program_form(target.instance, |host| host.default_member(target.local, arguments))

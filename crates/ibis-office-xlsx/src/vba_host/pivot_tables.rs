@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use ibis_doc_model::{
-    CellRange, Command, PivotAxis, PivotSource, PivotTable, SheetCommand, SlideId,
+    CellRange, CellValue, Command, PivotAxis, PivotSource, PivotTable, SheetCommand, SlideId,
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
@@ -55,6 +55,8 @@ pub(super) enum Object {
     Table(SlideId, String),
     Fields(SlideId, String),
     Field(SlideId, String, usize),
+    Items(SlideId, String, usize),
+    Item(SlideId, String, usize, u32),
     DataFields(SlideId, String),
     DataField(SlideId, String, String),
 }
@@ -68,13 +70,15 @@ impl Object {
             Self::Table(_, _) => "PivotTable",
             Self::Fields(..) | Self::DataFields(..) => "PivotFields",
             Self::Field(..) | Self::DataField(..) => "PivotField",
+            Self::Items(..) => "PivotItems",
+            Self::Item(..) => "PivotItem",
         }
     }
 
     pub(super) fn is_collection(&self) -> bool {
         matches!(
             self,
-            Self::Collection(_) | Self::Caches | Self::Fields(..) | Self::DataFields(..)
+            Self::Collection(_) | Self::Caches | Self::Fields(..) | Self::DataFields(..) | Self::Items(..)
         )
     }
 }
@@ -502,6 +506,24 @@ impl WorksheetHost<'_> {
         object: Object,
     ) -> Result<Option<Vec<Value>>, HostError> {
         match object {
+            Object::Items(sheet, key, field) => {
+                let (_, pivot) = self.table(sheet, &key)?;
+                let items: Vec<_> = pivot_item_indices(pivot, field)?
+                    .take(MAX_RANGE_OBJECTS + 1)
+                    .collect();
+                if items.len() > MAX_RANGE_OBJECTS {
+                    return Err(HostError::new(28, "Too many PivotItems to enumerate"));
+                }
+                items
+                    .into_iter()
+                    .map(|shared| {
+                        self.ranges
+                            .pivots
+                            .register(Object::Item(sheet, key.clone(), field, shared))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(Some)
+            }
             Object::Caches => {
                 self.sync_pivot_caches()?;
                 (0..self.ranges.pivots.caches.len())
@@ -609,6 +631,12 @@ impl WorksheetHost<'_> {
             }
             Object::Field(sheet, key, field) => {
                 return self.pivot_field_member(sheet, &key, field, name, arguments);
+            }
+            Object::Items(sheet, key, field) => {
+                return self.pivot_items_member(sheet, &key, field, name, arguments);
+            }
+            Object::Item(sheet, key, field, shared) => {
+                return self.pivot_item_member(sheet, &key, field, shared, name, arguments);
             }
             _ => {}
         }
@@ -1011,6 +1039,12 @@ impl WorksheetHost<'_> {
                         .any(|item| item.kind.is_none() && item.collapsed),
                 )
             }
+            ("pivotitems", [] | [Value::Missing]) => {
+                self.ranges.pivots.register(Object::Items(sheet, key.to_owned(), index))?
+            }
+            ("pivotitems", arguments) => {
+                return self.pivot_items_member(sheet, key, index, "item", arguments);
+            }
             ("parent", []) => self
                 .ranges
                 .pivots
@@ -1027,6 +1061,7 @@ impl WorksheetHost<'_> {
                         "orientation",
                         "position",
                         "showdetail",
+                        "pivotitems",
                     ],
                 );
             }
@@ -1041,6 +1076,9 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if let Object::Item(sheet, key, field, shared) = &object {
+            return self.set_pivot_item(*sheet, key, (*field, *shared), name, arguments, value);
+        }
         let Object::Field(sheet, key, field) = object else {
             return Err(HostError::new(
                 438,
@@ -1101,6 +1139,161 @@ impl WorksheetHost<'_> {
         };
         let mut replacement = pivot.clone();
         replacement.place(field, axis, position);
+        self.rebuild_pivot_table(sheet, index, Some(replacement))
+    }
+
+    fn pivot_items_member(
+        &mut self,
+        sheet: SlideId,
+        key: &str,
+        field: usize,
+        member: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let value = match (member, arguments) {
+            ("count", []) => {
+                Value::Long(pivot_item_indices(self.table(sheet, key)?.1, field)?.count() as i32)
+            }
+            ("item", [] | [Value::Missing]) => {
+                return Err(HostError::new(449, "PivotItems.Item requires Index"));
+            }
+            ("item", [index]) => {
+                let shared = {
+                    let pivot = self.table(sheet, key)?.1;
+                    let mut items = pivot_item_indices(pivot, field)?;
+                    match index {
+                        Value::Text(name) => {
+                            let name = name.to_lowercase();
+                            items.find(|&shared| {
+                                pivot_item_name(pivot, field, shared).to_lowercase() == name
+                            })
+                        }
+                        index => items.nth(excel_index(index, i32::MAX as u32)? as usize),
+                    }
+                }
+                .ok_or_else(missing_pivot_item)?;
+                self.ranges
+                    .pivots
+                    .register(Object::Item(sheet, key.to_owned(), field, shared))?
+            }
+            ("parent", []) => {
+                self.ranges
+                    .pivots
+                    .register(Object::Field(sheet, key.to_owned(), field))?
+            }
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            _ => {
+                return unrecognized(
+                    member,
+                    &["count", "item", "parent", "application", "creator"],
+                );
+            }
+        };
+        Ok(Some(value))
+    }
+
+    fn pivot_item_member(
+        &mut self,
+        sheet: SlideId,
+        key: &str,
+        field: usize,
+        shared: u32,
+        member: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let pivot = self.table(sheet, key)?.1;
+        let pos = pivot_item_position(pivot, field, shared)?;
+        let item = &pivot.fields[field].items[pos];
+        let value = match (member, arguments) {
+            ("name" | "caption" | "value", []) => {
+                Value::Text(pivot_item_name(pivot, field, shared))
+            }
+            ("sourcename", []) => Value::Text(pivot_item_source_name(pivot, field, shared)),
+            ("visible", []) => Value::Boolean(!item.hidden),
+            ("showdetail", []) => {
+                check_detail_field(pivot, field)?;
+                Value::Boolean(!item.collapsed)
+            }
+            ("position", []) => {
+                let position = pivot_item_indices(pivot, field)?
+                    .take_while(|&index| index != shared)
+                    .count();
+                Value::Long(position as i32 + 1)
+            }
+            ("parent", []) => {
+                self.ranges
+                    .pivots
+                    .register(Object::Field(sheet, key.to_owned(), field))?
+            }
+            ("application", []) => Value::Object(APPLICATION_OBJECT),
+            ("creator", []) => Value::Long(XL_CREATOR_CODE),
+            _ => {
+                return unrecognized(
+                    member,
+                    &[
+                        "name",
+                        "caption",
+                        "value",
+                        "sourcename",
+                        "visible",
+                        "showdetail",
+                        "position",
+                        "parent",
+                        "application",
+                        "creator",
+                    ],
+                );
+            }
+        };
+        Ok(Some(value))
+    }
+
+    fn set_pivot_item(
+        &mut self,
+        sheet: SlideId,
+        key: &str,
+        (field, shared): (usize, u32),
+        member: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !matches!(member, "visible" | "showdetail") {
+            return Err(HostError::new(
+                438,
+                "PivotItem property is read-only or unsupported",
+            ));
+        }
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Wrong number of PivotItem arguments"));
+        }
+        let (index, pivot) = self.table(sheet, key)?;
+        let pos = pivot_item_position(pivot, field, shared)?;
+        check_detail_field(pivot, field)?;
+        let enabled = address_flag(Some(&value), false)?;
+        let items = &pivot.fields[field].items;
+        let mut replacement = pivot.clone();
+        if member == "visible" {
+            if items[pos].hidden == !enabled {
+                return Ok(());
+            }
+            if !enabled
+                && !items.iter().enumerate().any(|(other, item)| {
+                    other != pos && item.x.is_some() && item.kind.is_none() && !item.hidden
+                })
+            {
+                return Err(HostError::new(
+                    1004,
+                    "At least one PivotItem must remain visible",
+                ));
+            }
+            replacement.fields[field].items[pos].hidden = !enabled;
+        } else {
+            if items[pos].collapsed == !enabled {
+                return Ok(());
+            }
+            replacement.set_item_collapsed(field, pos as u32, !enabled);
+        }
         self.rebuild_pivot_table(sheet, index, Some(replacement))
     }
 
@@ -1246,6 +1439,53 @@ fn check_detail_field(pivot: &PivotTable, index: usize) -> Result<(), HostError>
     }
 }
 
+fn missing_pivot_item() -> HostError {
+    HostError::new(1004, "PivotItem is unavailable")
+}
+
+fn pivot_item_indices(
+    pivot: &PivotTable,
+    field: usize,
+) -> Result<impl Iterator<Item = u32>, HostError> {
+    let field = pivot.fields.get(field).ok_or_else(missing_field)?;
+    Ok(field
+        .items
+        .iter()
+        .filter(|item| item.kind.is_none())
+        .filter_map(|item| {
+            item.x
+                .filter(|&index| (index as usize) < field.shared.len())
+        }))
+}
+
+fn pivot_item_position(pivot: &PivotTable, field: usize, shared: u32) -> Result<usize, HostError> {
+    let field = pivot.fields.get(field).ok_or_else(missing_field)?;
+    if shared as usize >= field.shared.len() {
+        return Err(missing_pivot_item());
+    }
+    field
+        .items
+        .iter()
+        .position(|item| item.kind.is_none() && item.x == Some(shared))
+        .ok_or_else(missing_pivot_item)
+}
+
+fn pivot_item_source_name(pivot: &PivotTable, field: usize, shared: u32) -> String {
+    let value = &pivot.fields[field].shared[shared as usize];
+    if *value == CellValue::Empty {
+        return "(blank)".to_owned();
+    }
+    ibis_doc_model::pivot::item_key(value)
+}
+
+fn pivot_item_name(pivot: &PivotTable, field: usize, shared: u32) -> String {
+    let name = pivot_item_source_name(pivot, field, shared);
+    if let Some(alias) = pivot.aliases.item(field, &name) {
+        return alias.to_owned();
+    }
+    name
+}
+
 fn required_long(value: Option<&Value>) -> Result<i32, HostError> {
     match value {
         None | Some(Value::Missing) => Err(HostError::new(
@@ -1364,17 +1604,40 @@ End Sub"#,
             .unwrap();
         let row = label.row + 1;
         let column = label.column + 1;
-        let source = format!(r#"
+        let source = format!(
+            r#"
 Sub InspectDetail()
     Debug.Print ActiveSheet.PivotTables("Revenue").PivotFields("Region").ShowDetail, Cells({row}, {column}).ShowDetail
 End Sub
 Sub CloseDetail()
-    Cells({row}, {column}).ShowDetail = False
+    Dim entry As Excel.PivotItem
+    Set entry = ActiveSheet.PivotTables("Revenue").PivotFields("Region").PivotItems(Index:="east")
+    entry.ShowDetail = False
 End Sub
 Sub OpenDetail()
     ActiveSheet.PivotTables("Revenue").PivotFields("Region").ShowDetail = True
 End Sub
-"#);
+Sub OpenLabel()
+    Cells({row}, {column}).ShowDetail = True
+End Sub
+Sub InspectItems()
+    Dim items As Excel.PivotItems, entry As Excel.PivotItem, count As Long
+    Set items = ActiveSheet.PivotTables("Revenue").PivotFields("City").PivotItems
+    Set entry = items.Item(Index:="Tokyo")
+    Debug.Print items.Count, entry.Name, entry.SourceName, entry.Visible, entry.Parent.Name
+    For Each entry In items
+        count = count + 1
+    Next entry
+    Debug.Print count
+End Sub
+Sub HideItem()
+    ActiveSheet.PivotTables("Revenue").PivotFields("City").PivotItems("Tokyo").Visible = False
+    On Error Resume Next
+    ActiveSheet.PivotTables("Revenue").PivotFields("Region").PivotItems("East").Visible = False
+    Debug.Print Err.Number
+End Sub
+"#
+        );
         let run = |document: &mut Document, procedure| {
             let sheet = document.presentation().slides[0].id;
             super::super::run_workbook_macro(document, sheet, &source, procedure, &[])
@@ -1382,6 +1645,10 @@ End Sub
                 .immediate_output
         };
         assert_eq!(run(&mut document, "InspectDetail"), ["True\tTrue"]);
+        assert_eq!(
+            run(&mut document, "InspectItems"),
+            ["3\tTokyo\tTokyo\tTrue\tCity", "3"]
+        );
         run(&mut document, "CloseDetail");
         assert!(report(&document).location.last_row < original.location.last_row);
         assert_eq!(run(&mut document, "InspectDetail"), ["False\tFalse"]);
@@ -1396,6 +1663,16 @@ End Sub
         assert_eq!(run(&mut reopened, "InspectDetail"), ["True\tTrue"]);
         assert!(reopened.undo());
         assert_eq!(run(&mut reopened, "InspectDetail"), ["False\tFalse"]);
+        assert_eq!(run(&mut reopened, "HideItem"), ["1004"]);
+        let hidden = ["3\tTokyo\tTokyo\tFalse\tCity", "3"];
+        assert_eq!(run(&mut reopened, "InspectItems"), hidden);
+        assert!(reopened.undo());
+        assert_eq!(
+            run(&mut reopened, "InspectItems"),
+            ["3\tTokyo\tTokyo\tTrue\tCity", "3"]
+        );
+        run(&mut reopened, "OpenLabel");
+        assert_eq!(run(&mut reopened, "InspectDetail"), ["True\tTrue"]);
     }
 
     #[test]
