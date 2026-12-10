@@ -180,6 +180,14 @@ impl RuntimeForm {
         Ok(())
     }
 
+    pub(crate) fn position_viewport(&mut self, parent: Option<usize>, axis: usize, fraction: f64) -> bool {
+        let viewport = self.viewport(parent);
+        let size = self.viewport_size(parent);
+        let mut delta = [0.; 2];
+        delta[axis] = fraction.clamp(0., 1.) * viewport.limits(size)[axis] - viewport.offset(size)[axis];
+        self.scroll_viewport(parent, delta)
+    }
+
     pub(crate) fn scroll_viewport(&mut self, parent: Option<usize>, delta: [f64; 2]) -> bool {
         if parent.is_some_and(|index| !self.control_enabled(index)) {
             return false;

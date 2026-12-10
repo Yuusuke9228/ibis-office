@@ -114,6 +114,7 @@ pub(crate) enum ModalFormAction {
     Unavailable,
     QueueOverflow,
     ScrollViewport { parent: Option<usize>, delta: [f64; 2] },
+    PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
     Control(usize, ControlAction),
     FocusedControl {
         index: usize,
@@ -1251,8 +1252,16 @@ impl ModalFormPrompt {
         {
             self.pending.pop_back();
         }
+        if let ModalFormAction::PositionViewport { parent, axis, .. } = &action
+            && let Some(ModalFormAction::PositionViewport {
+                parent: previous_parent, axis: previous_axis, ..
+            }) = self.pending.back()
+            && parent == previous_parent && axis == previous_axis
+        {
+            self.pending.pop_back();
+        }
         if self.pending.len() >= 256 {
-            if !matches!(action, ModalFormAction::Pointer { moving: true, .. }) {
+            if !matches!(action, ModalFormAction::Pointer { moving: true, .. } | ModalFormAction::PositionViewport { .. }) {
                 self.pending.clear();
                 self.pending.push_back(ModalFormAction::QueueOverflow);
             }
@@ -1290,6 +1299,7 @@ impl ModalFormPrompt {
         cx: &mut Context<SlideEditor>,
     ) -> SidebarPanel {
         let view = FormView {
+            instance: Some(self.instance),
             model: &self.model,
             inputs: &self.inputs,
             scrollbars: &self.scrollbars,
@@ -1973,13 +1983,26 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.inspected_viewport_action(ModalFormAction::ScrollViewport { parent, delta }, window, cx);
+    }
+
+    fn inspected_viewport_action(
+        &mut self,
+        action: ModalFormAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
-        let action = ModalFormAction::ScrollViewport { parent, delta };
         if let Some(form) = panel.debug_form.as_mut() {
             form.respond(action);
             cx.notify();
         } else if let Some(form) = panel.live.as_mut() {
-            if form.model.scroll_viewport(parent, delta) {
+            let changed = match action {
+                ModalFormAction::ScrollViewport { parent, delta } => form.model.scroll_viewport(parent, delta),
+                ModalFormAction::PositionViewport { parent, axis, fraction } => form.model.position_viewport(parent, axis, fraction),
+                _ => return,
+            };
+            if changed {
                 cx.notify();
             }
         } else if let Some(id) = panel.active_modeless_form {
@@ -2801,6 +2824,7 @@ fn list_column_row(columns: impl IntoIterator<Item = (SharedString, f64)>) -> Di
 }
 
 struct FormView<'a> {
+    instance: Option<u64>,
     model: &'a RuntimeForm,
     inputs: &'a [Option<FormInput>],
     scrollbars: &'a [Option<Entity<SliderState>>],
@@ -3565,10 +3589,23 @@ fn render_controls(
             continue;
         }
         let horizontal = axis == 0;
-        let track_bounds = Rc::new(Cell::<Option<Bounds<Pixels>>>::new(None));
         let thumb = if size[axis] > 0. { (size[axis] / (size[axis] + limit)).max(0.08) } else { 1. };
-        let left_end = if limit > 0. { (offset[axis] / limit) * (1. - thumb) } else { 0. };
+        let start = if limit > 0. { (offset[axis] / limit) * (1. - thumb) } else { 0. };
         let theme = cx.theme();
+        let track_bounds = Rc::new(Cell::<Option<Bounds<Pixels>>>::new(None));
+        let enabled = limit > 0. && parent.is_none_or(|index| form.model.control_enabled(index));
+        let key = (form.instance, parent, axis);
+        let thumb_element = div().absolute().rounded_sm().bg(theme.border)
+            .when(horizontal, |thumb_view| thumb_view.left(relative(start as f32)).w(relative(thumb as f32)).h_full())
+            .when(!horizontal, |thumb_view| thumb_view.top(relative(start as f32)).h(relative(thumb as f32)).w_full())
+            .id(("vba-form-scroll-thumb", parent.map_or(0, |index| index + 1) * 2 + axis))
+            .when(enabled, |element| element.on_drag(
+                ViewportThumbDrag { key, grip: Cell::new(px(0.)) },
+                move |drag, grip, _, cx| {
+                    drag.grip.set(if horizontal { grip.x } else { grip.y });
+                    cx.new(|_| ViewportThumbDragView)
+                },
+            ));
         surface = surface.child(div()
             .id(("vba-form-scroll-track", parent.map_or(0, |index| index + 1) * 2 + axis))
             .absolute().right_0().bottom_0()
@@ -3579,26 +3616,71 @@ fn render_controls(
                 let bounds = track_bounds.clone();
                 move |rect, _, _| bounds.set(Some(rect))
             })
-            .when(limit > 0. && parent.is_none_or(|index| form.model.control_enabled(index)), |track| {
+            .when(enabled, |track| {
                 track.on_mouse_down(MouseButton::Left, cx.listener(move |editor, event: &MouseDownEvent, window, cx| {
-                    let Some(bounds) = track_bounds.get() else { return; };
-                    if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) { return; }
-                    let position = if horizontal {
-                        (event.position.x - bounds.left()) / bounds.size.width
+                    let Some(bounds) = track_bounds.get() else { return };
+                    let (position, length) = track_position(bounds, event.position, horizontal);
+                    if length <= px(0.) {
+                        return;
+                    }
+                    let fraction = f64::from(position / length);
+                    let delta = if fraction < start {
+                        -size[axis]
+                    } else if fraction > start + thumb {
+                        size[axis]
                     } else {
-                        (event.position.y - bounds.top()) / bounds.size.height
+                        return;
                     };
-                    let mut delta = [0.; 2];
-                    delta[axis] = f64::from(position.clamp(0., 1.)) * limit - offset[axis];
-                    editor.scroll_inspected_form_viewport(parent, delta, window, cx);
+                    let mut motion = [0.; 2];
+                    motion[axis] = delta;
+                    editor.scroll_inspected_form_viewport(parent, motion, window, cx);
+                    cx.stop_propagation();
+                }))
+                .on_drag_move(cx.listener(move |editor, event: &DragMoveEvent<ViewportThumbDrag>, window, cx| {
+                    let drag = event.drag(cx);
+                    if drag.key != key {
+                        return;
+                    }
+                    let (position, length) = track_position(event.bounds, event.event.position, horizontal);
+                    let Some(fraction) = thumb_fraction(position, length, drag.grip.get(), thumb) else { return };
+                    editor.inspected_viewport_action(
+                        ModalFormAction::PositionViewport { parent, axis, fraction }, window, cx,
+                    );
                     cx.stop_propagation();
                 }))
             })
-            .child(div().absolute().rounded_sm().bg(theme.border)
-                .when(horizontal, |thumb_view| thumb_view.left(relative(left_end as f32)).w(relative(thumb as f32)).h_full())
-                .when(!horizontal, |thumb_view| thumb_view.top(relative(left_end as f32)).h(relative(thumb as f32)).w_full())));
+            .child(thumb_element));
     }
     surface
+}
+
+struct ViewportThumbDrag {
+    key: (Option<u64>, Option<usize>, usize),
+    grip: Cell<Pixels>,
+}
+
+struct ViewportThumbDragView;
+
+impl Render for ViewportThumbDragView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn track_position(bounds: Bounds<Pixels>, position: Point<Pixels>, horizontal: bool) -> (Pixels, Pixels) {
+    if horizontal {
+        (position.x - bounds.left(), bounds.size.width)
+    } else {
+        (position.y - bounds.top(), bounds.size.height)
+    }
+}
+
+fn thumb_fraction(position: Pixels, length: Pixels, grip: Pixels, thumb: f64) -> Option<f64> {
+    if length <= px(0.) || thumb >= 1. {
+        return None;
+    }
+    let travel = f64::from(length) * (1. - thumb);
+    Some((f64::from(position - grip) / travel).clamp(0., 1.))
 }
 
 fn pointer_surface(
@@ -3748,6 +3830,7 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
         .gap_2()
         .capture_key_up(cx.listener(SlideEditor::inspected_vba_form_command_key_up))
         .child(render_controls(&FormView {
+            instance: None,
             model: &form.model, inputs: &form.inputs, scrollbars: &form.scrollbars,
             control_focus: &form.control_focus,
         }, None, surface, &pointer, cx))
@@ -3774,8 +3857,17 @@ mod tests {
         ControlAction, ControlKind, ListSelectionGesture, LiveForm, RuntimeForm, WorkbookMacro,
     };
     use crate::vba_host::{NumericControl, RuntimeControl};
-    use gpui_kit::Modifiers;
+    use gpui_kit::{Modifiers, px};
     use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+
+    #[test]
+    fn viewport_drag_uses_thumb_travel_and_preserves_the_grip_position() {
+        for (position, expected) in [(-10., 0.), (15., 0.), (55., 0.5), (95., 1.), (110., 1.)] {
+            assert_eq!(super::thumb_fraction(px(position), px(100.), px(15.), 0.2), Some(expected));
+        }
+        assert_eq!(super::thumb_fraction(px(50.), px(0.), px(15.), 0.2), None);
+        assert_eq!(super::thumb_fraction(px(50.), px(100.), px(15.), 1.), None);
+    }
 
     #[test]
     fn vba_hidden_form_retains_variables_and_reactivates_without_loading_again() {

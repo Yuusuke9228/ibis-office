@@ -294,6 +294,12 @@ impl WorksheetHost<'_> {
                     Ok(())
                 });
             }
+            ModalFormAction::PositionViewport { parent, axis, fraction } => {
+                return self.with_program_form(instance, |host| {
+                    host.form.as_deref_mut().ok_or_else(unavailable)?.position_viewport(parent, axis, fraction);
+                    Ok(())
+                });
+            }
             ModalFormAction::Control(index, action) => (index, action, None),
             ModalFormAction::FocusedControl { index, action, focus } => (index, action, focus),
         };
