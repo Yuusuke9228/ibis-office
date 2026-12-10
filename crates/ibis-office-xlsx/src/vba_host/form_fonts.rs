@@ -42,6 +42,8 @@ pub(super) fn supports_font(kind: ControlKind) -> bool {
             | ControlKind::Button(_)
             | ControlKind::ToggleButton
             | ControlKind::Frame
+            | ControlKind::CheckBox
+            | ControlKind::OptionButton
     )
 }
 

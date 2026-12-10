@@ -8793,6 +8793,45 @@ End Sub
     }
 
     #[test]
+    fn vba_userform_choice_control_fonts_preserve_values_and_caption() {
+        use super::form::{ControlEdit, ControlTarget, NewControl};
+        let mut project = super::writer::create_workbook_project(r#"
+Sub Main()
+    Load UserForm1
+    With UserForm1
+        Debug.Print .CheckBox1.Caption, .CheckBox1.Font.Name, .CheckBox1.Font.Size
+        Debug.Print .OptionButton1.Caption, .OptionButton1.Font.Name, .OptionButton1.Font.Size
+        .CheckBox1.Value = True
+        .OptionButton1.Value = True
+        .CheckBox1.Font.Bold = True
+        Debug.Print .CheckBox1.Value, .OptionButton1.Value, .OptionButton1.Font.Bold
+    End With
+End Sub
+"#, "ThisWorkbook", &[]).and_then(super::writer::append_blank_form).unwrap();
+        for change in [
+            ControlEdit::Append(NewControl::CheckBox),
+            ControlEdit::Append(NewControl::OptionButton),
+            ControlEdit::Font {
+                target: ControlTarget::Root("CheckBox1".into()), family: "Arial".into(), height_twips: 220,
+            },
+            ControlEdit::Font {
+                target: ControlTarget::Root("OptionButton1".into()), family: "Calibri".into(), height_twips: 235,
+            },
+        ] {
+            project = super::writer::edit_form_controls(project, "UserForm1", &change).unwrap();
+        }
+        let modules = inspect_project(project).unwrap();
+        let index = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, index, &[]).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "CheckBox1\tArial\t11", "OptionButton1\tCalibri\t11.75", "True\tTrue\tFalse",
+        ]);
+    }
+
+    #[test]
     fn vba_userform_and_frame_fonts_follow_their_own_form_instance() {
         let project = super::writer::create_workbook_project(r#"
 Sub Main()

@@ -994,7 +994,7 @@ impl FormDesign {
             if matches!(site.kind, 21 | 23 | 25) {
                 editing.text_align = read_control_text_alignment(bytes, site.kind).unwrap_or_default();
             }
-            if matches!(kind, ControlKind::Label | ControlKind::Button(_) | ControlKind::ToggleButton) {
+            if caption_font_class(site.kind) {
                 editing.font = read_control_font(bytes, site.kind).ok();
             }
             controls.push(RuntimeControl {
@@ -1797,7 +1797,7 @@ impl FormDesign {
         index: usize,
     ) -> Option<crate::vba_host::form_fonts::FormFont> {
         let class = self.sites.get(index)?.kind;
-        if !matches!(class, 17 | 21 | 28) {
+        if !caption_font_class(class) {
             return None;
         }
         let range = self.streamed_object(objects, index).ok()?;
@@ -1812,8 +1812,8 @@ impl FormDesign {
         height_twips: u32,
     ) -> Result<ControlObjectChange, String> {
         self.edit_target_object(root_objects, target, |class, bytes| {
-            if !matches!(class, 17 | 21 | 28) {
-                return Err("Font editing requires a Label, CommandButton or ToggleButton".into());
+            if !caption_font_class(class) {
+                return Err("This UserForm control does not expose editable caption fonts".into());
             }
             write_control_font(bytes, class, family, height_twips)
         })
@@ -3384,6 +3384,10 @@ const PARAGRAPH_ALIGN: u32 = 1 << 6;
 const FONT_NAME: u32 = 1;
 const FONT_HEIGHT: u32 = 1 << 2;
 pub(super) const MAX_FONT_HEIGHT_TWIPS: u32 = 4_294_967;
+
+fn caption_font_class(class: u16) -> bool {
+    matches!(class, 17 | 21 | 26..=28)
+}
 
 fn control_text_props(bytes: &[u8], class: u16) -> Result<(std::ops::Range<usize>, Reader<'_>), String> {
     let mut stream = Reader::new(bytes);

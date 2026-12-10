@@ -3435,6 +3435,9 @@ fn render_controls(
             }
             ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
                 .label(control.caption.clone())
+                .when_some(control.editing.font.as_ref(), |checkbox, font| {
+                    checkbox.label_content(font.caption(div().min_w_0(), 4. / 3.).child(control.caption.clone()))
+                })
                 .accessibility_label(control.name.clone())
                 .shown(&control.selected().map_or(Shown::Mixed, Shown::One))
                 .disabled(disabled)
@@ -3443,7 +3446,10 @@ fn render_controls(
                 }))
                 .into_any_element(),
             ControlKind::OptionButton => Radio::new(("vba-form-option", index))
-                .label(control.caption.clone())
+                .map(|radio| match control.editing.font.as_ref() {
+                    Some(font) => radio.child(font.caption(div().min_w_0(), 4. / 3.).child(control.caption.clone())),
+                    None => radio.label(control.caption.clone()),
+                })
                 .accessibility_label(control.name.clone())
                 .checked(control.selected() == Some(true))
                 .disabled(disabled)

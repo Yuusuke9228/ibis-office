@@ -3559,6 +3559,7 @@ pub struct Checkbox {
     id: ElementId,
     indeterminate: bool,
     label: SharedString,
+    label_content: Option<AnyElement>,
     accessibility_label: Option<SharedString>,
     checked: bool,
     disabled: bool,
@@ -3568,9 +3569,13 @@ pub struct Checkbox {
 impl Checkbox {
     pub fn new(id: impl Into<ElementId>) -> Self {
         let id = id.into();
-        Self { base: div().id(id.clone()), id, indeterminate: false, label: "".into(), accessibility_label:None, checked: false, disabled: false, on_change: None }
+        Self { base: div().id(id.clone()), id, indeterminate: false, label: "".into(), label_content: None, accessibility_label:None, checked: false, disabled: false, on_change: None }
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self { self.label = label.into(); self }
+    pub fn label_content(mut self, content: impl IntoElement) -> Self {
+        self.label_content = Some(content.into_any_element());
+        self
+    }
     pub fn accessibility_label(mut self,label:impl Into<SharedString>)->Self {self.accessibility_label=Some(label.into());self}
     pub fn checked(mut self, checked: bool) -> Self { self.checked = checked; self }
     /// The state of several objects: all on or all off is a tick or an empty box, differing objects the "mixed" dash
@@ -3618,7 +3623,7 @@ impl RenderOnce for Checkbox {
                 d.on_click(move |_, window, cx| handler(&!checked, window, cx))
             })
             .child(indicator)
-            .child(div().min_w_0().text_sm().child(self.label))
+            .child(self.label_content.unwrap_or_else(|| div().min_w_0().text_sm().child(self.label).into_any_element()))
     }
 }
 
