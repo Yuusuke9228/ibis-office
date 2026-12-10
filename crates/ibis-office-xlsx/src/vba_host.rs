@@ -103,6 +103,8 @@ pub(crate) mod range_remove_duplicates;
 mod range_replace;
 #[path = "vba_host/range_sort.rs"]
 mod range_sort;
+#[path = "vba_host/sort_objects.rs"]
+mod sort_objects;
 #[path = "vba_host/tab_strip.rs"]
 mod tab_strip;
 pub(crate) use tab_strip::{TRANSITION_EFFECTS, form_tab_accelerator};
@@ -2227,6 +2229,7 @@ struct RangeObjects {
     threads: threaded_comments::ThreadObjects,
     edit_ranges: protection::EditRangeObjects,
     tables: list_objects::TableObjects,
+    sorts: sort_objects::Objects,
     pivots: pivot_tables::Objects,
     shapes: shapes::Objects,
     last_find: Option<RangeSearch>,
@@ -4763,6 +4766,8 @@ impl WorksheetHost<'_> {
                 Err(HostError::new(450, "Worksheet consolidation properties take no arguments"))
             }
             ("showalldata", []) => self.show_all_data(sheet),
+            ("sort", []) => self.sort_object(sort_objects::Owner::Worksheet(sheet)),
+            ("sort", _) => Err(HostError::new(450, "Worksheet.Sort takes no arguments")),
             ("autofilter", []) => self.worksheet_auto_filter(sheet),
             ("autofilter" | "autofiltermode" | "filtermode" | "showalldata", _) => Err(
                 HostError::new(450, "Worksheet filter members take no arguments"),
@@ -7699,9 +7704,12 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xltoright" | "xlshifttoright" => Value::Long(XL_TO_RIGHT as i32),
         "xlformatfromleftorabove" => Value::Long(0),
         "xlformatfromrightorbelow" => Value::Long(1),
-        "xlascending" | "xlyes" | "xlsorttextasnumbers" | "xlsortcolumns" => Value::Long(1),
-        "xldescending" | "xlno" | "xlsortrows" => Value::Long(2),
-        "xlguess" | "xlsortnormal" => Value::Long(0),
+        "xlascending" | "xlyes" | "xlsorttextasnumbers" | "xlsortcolumns"
+        | "xltoptobottom" | "xlpinyin" | "xlsortoncellcolor" => Value::Long(1),
+        "xldescending" | "xlno" | "xlsortrows" | "xllefttoright" | "xlstroke"
+        | "xlsortonfontcolor" => Value::Long(2),
+        "xlguess" | "xlsortnormal" | "xlsortonvalues" => Value::Long(0),
+        "xlsortonicon" => Value::Long(3),
         "xlsrcexternal" => Value::Long(0),
         "xlsrcrange" => Value::Long(1),
         "xlsrcxml" => Value::Long(2),
@@ -8278,6 +8286,9 @@ impl Host for WorksheetHost<'_> {
                 auto_filter::FilterObject::Filters => "Filters",
                 auto_filter::FilterObject::Field(_) => "Filter",
             });
+        }
+        if let Some(sort) = self.ranges.sorts.find(object) {
+            return Some(sort.class());
         }
         if let Some(pivot) = self.ranges.pivots.get(object) {
             return Some(pivot.class());
@@ -8987,6 +8998,10 @@ impl Host for WorksheetHost<'_> {
             (Some("excel.tab"), "application") => Some("application"),
             (Some("worksheet"), "next" | "previous") => Some("worksheet"),
             (Some("worksheet" | "listobject"), "autofilter") => Some("autofilter"),
+            (Some("worksheet" | "listobject"), "sort") => Some("sort"),
+            (Some("sort"), "sortfields") => Some("sortfields"),
+            (Some("sortfields"), "add" | "add2" | "item") => Some("sortfield"),
+            (Some("sort"), "rng") | (Some("sortfield"), "key") => Some("range"),
             (Some("autofilter"), "range") => Some("range"),
             (Some("autofilter"), "filters") => Some(if indexed { "filter" } else { "filters" }),
             (Some("filters"), "item") => Some("filter"),
@@ -9221,6 +9236,10 @@ impl Host for WorksheetHost<'_> {
             ("offset", Some("Range")) => &["rowoffset", "columnoffset"],
             ("end", Some("Range")) => &["direction"],
             ("sort", Some("Range")) => range_sort::PARAMETERS,
+            ("setrange", Some("Sort")) => &["rng"],
+            ("add", Some("SortFields")) => &sort_objects::ADD_PARAMETERS[..5],
+            ("add2", Some("SortFields")) => sort_objects::ADD_PARAMETERS,
+            ("item", Some("SortFields")) => &["index"],
             ("resize", Some("Range")) => &["rowsize", "columnsize"],
             ("find", Some("Range")) => FIND_PARAMETERS,
             ("findnext" | "findprevious", Some("Range")) => &["after"],
@@ -9363,6 +9382,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some((owner, kind)) = self.filter_object(object) {
             return self.filter_member(owner, kind, name, arguments);
+        }
+        if let Some(sort) = self.ranges.sorts.find(object) {
+            return self.sort_member(sort, name, arguments);
         }
         if let Some(key) = self.ranges.notes.key(object) {
             return self.comment_member(object, key, name, arguments);
@@ -10587,6 +10609,9 @@ impl Host for WorksheetHost<'_> {
         if let Some((owner, auto_filter::FilterObject::Filters)) = self.filter_object(object) {
             return self.enumerate_filters(owner);
         }
+        if let Some(sort_objects::Object::Fields(index)) = self.ranges.sorts.find(object) {
+            return self.sort_field_items(index);
+        }
         if let Some(strip) = tab_strip::collection(object) {
             return self.enumerate_tabs(strip);
         }
@@ -10710,6 +10735,7 @@ impl Host for WorksheetHost<'_> {
                 self.filter_object(object),
                 Some((_, auto_filter::FilterObject::Filters))
             )
+            || matches!(self.ranges.sorts.find(object), Some(sort_objects::Object::Fields(_)))
             || Borders::from_object(object).is_some_and(Borders::is_collection)
         {
             self.member(object, "item", arguments)
@@ -10818,6 +10844,9 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if let Some(sort) = self.ranges.sorts.find(object) {
+            return self.set_sort_member(sort, name, arguments, value);
+        }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
                 .set_member(object, name, arguments, value);

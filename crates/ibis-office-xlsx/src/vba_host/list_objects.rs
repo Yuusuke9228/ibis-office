@@ -190,6 +190,7 @@ impl WorksheetHost<'_> {
             ("showheaders", []) => Ok(Some(Value::Boolean(table.header_rows != 0))),
             ("showtotals", []) => Ok(Some(Value::Boolean(table.totals_rows != 0))),
             ("autofilter", []) => Ok(Some(self.table_auto_filter(object))),
+            ("sort", []) => self.sort_object(super::sort_objects::Owner::Table(object.0)),
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
@@ -221,7 +222,7 @@ impl WorksheetHost<'_> {
             (
                 "name" | "displayname" | "showheaders" | "showtotals" | "parent" | "application"
                 | "creator" | "range" | "headerrowrange" | "databodyrange" | "totalsrowrange"
-                | "autofilter",
+                | "autofilter" | "sort",
                 _,
             ) => Err(HostError::new(
                 450,

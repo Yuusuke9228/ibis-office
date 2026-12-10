@@ -96,10 +96,10 @@ impl WorksheetHost<'_> {
                 area.last_column = last_column;
             }
         }
-        let (first, last, first_key) = if by_column {
-            (area.first_column, area.last_column, area.first_row)
+        let first_key = if by_column {
+            area.first_row
         } else {
-            (area.first_row, area.last_row, area.first_column)
+            area.first_column
         };
         let mut keys = Vec::with_capacity(3);
         for (key_index, order_index, data_index) in [(0, 1, 12), (2, 4, 13), (5, 6, 14)] {
@@ -123,9 +123,28 @@ impl WorksheetHost<'_> {
             };
             keys.push((key_axis, by));
         }
+        self.apply_sort_keys(range.worksheet, area, keys, header, by_column, match_case)?;
+        Ok(Some(Value::Boolean(true)))
+    }
+
+    pub(super) fn apply_sort_keys(
+        &mut self,
+        worksheet: SlideId,
+        area: CellRange,
+        keys: Vec<(u32, SortBy)>,
+        header: bool,
+        by_column: bool,
+        match_case: bool,
+    ) -> Result<(), HostError> {
+        let (first, last) = if by_column {
+            (area.first_column, area.last_column)
+        } else {
+            (area.first_row, area.last_row)
+        };
         if first + u32::from(header) >= last {
-            return Ok(Some(Value::Boolean(true)));
+            return Ok(());
         }
+        let sheet = self.sheet(worksheet)?;
         let writes = range_count(area);
         if writes > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
@@ -164,7 +183,7 @@ impl WorksheetHost<'_> {
         }
         let command = if by_column {
             SheetCommand::SortColumnsByKeys {
-                sheet: range.worksheet,
+                sheet: worksheet,
                 range: area,
                 keys,
                 header,
@@ -172,7 +191,7 @@ impl WorksheetHost<'_> {
             }
         } else {
             SheetCommand::SortByKeys {
-                sheet: range.worksheet,
+                sheet: worksheet,
                 range: area,
                 keys,
                 header,
@@ -182,10 +201,10 @@ impl WorksheetHost<'_> {
         // Excel's Range.Sort can recalculate dependents without raising Worksheet_Change.
         self.execute_recalculating(command)?;
         self.writes += writes as usize;
-        Ok(Some(Value::Boolean(true)))
+        Ok(())
     }
 
-    fn sort_key_axis(
+    pub(super) fn sort_key_axis(
         &self,
         worksheet: SlideId,
         area: CellRange,

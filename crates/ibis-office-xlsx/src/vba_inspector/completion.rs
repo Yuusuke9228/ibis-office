@@ -63,6 +63,9 @@ enum Kind {
     AutoFilter,
     Filters,
     Filter,
+    Sort,
+    SortFields,
+    SortField,
     ChartObjects,
     ChartObject,
     Chart,
@@ -640,6 +643,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("PageSetup", PageSetup),
                     member("Outline", Outline),
+                    member("Sort", Sort),
                     property("ConsolidationFunction", "XlConsolidationFunction"),
                     property("ConsolidationOptions", "Variant"),
                     property("ConsolidationSources", "Variant"),
@@ -750,6 +754,32 @@ fn members(kind: Kind) -> &'static [Member] {
                 ]
             }
         }
+        Sort => const { &[
+            member("SortFields", SortFields),
+            member("Rng", Range),
+            property("Header", "XlYesNoGuess"),
+            property("Orientation", "XlSortOrientation"),
+            property("MatchCase", "Boolean"),
+            property("SortMethod", "XlSortMethod"),
+            property("SetRange", "(Rng As Range)"),
+            property("Apply", "()"),
+        ] },
+        SortFields => const { &[
+            method("Item", SortField, "(Index) As SortField"),
+            method("Add", SortField, "(Key, [SortOn], [Order], [CustomOrder], [DataOption]) As SortField"),
+            method("Add2", SortField, "(Key, [SortOn], [Order], [CustomOrder], [DataOption], [SubField]) As SortField"),
+            property("Count", "Long"),
+            property("Clear", "()"),
+        ] },
+        SortField => const { &[
+            member("Key", Range),
+            property("Order", "XlSortOrder"),
+            property("SortOn", "XlSortOn"),
+            property("DataOption", "XlSortDataOption"),
+            property("CustomOrder", "Variant"),
+            property("Priority", "Long"),
+            property("Delete", "()"),
+        ] },
         Filters => {
             const {
                 &[
@@ -1814,6 +1844,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("DataBodyRange", Range),
                     member("TotalsRowRange", Range),
                     member("AutoFilter", AutoFilter),
+                    member("Sort", Sort),
                     method("ListColumns", ListColumns, "([Index]) As Object"),
                     method("ListRows", ListRows, "([Index]) As Object"),
                     property("Unlist", "Sub"),
@@ -2217,6 +2248,9 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "autofilter" => Kind::AutoFilter,
         "filters" => Kind::Filters,
         "filter" => Kind::Filter,
+        "sort" => Kind::Sort,
+        "sortfields" => Kind::SortFields,
+        "sortfield" => Kind::SortField,
         "chartobjects" => Kind::ChartObjects,
         "chartobject" => Kind::ChartObject,
         "chart" => Kind::Chart,
@@ -3373,6 +3407,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::Names => Kind::Name,
         Kind::ChartObjects => Kind::ChartObject,
         Kind::Filters => Kind::Filter,
+        Kind::SortFields => Kind::SortField,
         Kind::SeriesCollection => Kind::Series,
         Kind::Points => Kind::Point,
         Kind::DataLabels => Kind::DataLabel,
