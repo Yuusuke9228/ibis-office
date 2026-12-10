@@ -1453,6 +1453,11 @@ pub(super) fn edit_form_controls(
         write_stream(&mut file, &storage.join(format!("i{id:02}/x")), &properties)?;
         return finish_form_edit(file);
     }
+    if let super::form::ControlEdit::FormFont { family, height_twips } = edit {
+        let design = original.edit_form_font(family, *height_twips)?;
+        write_stream(&mut file, &storage.join("f"), &design)?;
+        return finish_form_edit(file);
+    }
     let object_edit = match edit {
         super::form::ControlEdit::Picture { target, bytes } => {
             Some(original.edit_picture(objects, target, bytes.as_deref())?)
@@ -1662,6 +1667,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::Accelerator { .. }
         | super::form::ControlEdit::TextAlignment { .. }
         | super::form::ControlEdit::Font { .. }
+        | super::form::ControlEdit::FormFont { .. }
         | super::form::ControlEdit::TextOptions { .. }
         | super::form::ControlEdit::TabProperty { .. }
         | super::form::ControlEdit::AppendPage { .. }
@@ -2105,6 +2111,31 @@ End
         let design = super::super::form::FormDesign::read(layout).unwrap();
         assert_eq!(design.caption(), Some("Example1"));
         assert!(design.sites.is_empty());
+    }
+
+    #[test]
+    fn vba_userform_designer_preserves_std_font_metadata() {
+        let mut layout = super::blank_form_layout("UserForm1", 4800, 3600, true);
+        let font_start = 4 + usize::from(u16::from_le_bytes(layout[2..4].try_into().unwrap()));
+        let site_start = font_start + 16 + 4 + 8;
+        let mut font = uuid::uuid!("0BE35203-8F91-11CE-9DE3-00AA004BB851").to_bytes_le().to_vec();
+        font.push(1);
+        font.extend(128u16.to_le_bytes());
+        font.push(2);
+        font.extend(700u16.to_le_bytes());
+        font.extend(100_000u32.to_le_bytes());
+        font.extend([5, b'A', b'r', b'i', b'a', b'l']);
+        layout.splice(font_start..site_start, font);
+        let design = super::super::form::FormDesign::read(layout.clone()).unwrap();
+        assert!(design.edit_form_font("游ゴシック", 200).is_err());
+        assert!(design.edit_form_font("Calibri", 0).is_err());
+        let changed = design.edit_form_font("Calibri", 225).unwrap();
+        assert_eq!(&changed[..font_start + 22], &layout[..font_start + 22]);
+        assert_eq!(&changed[changed.len() - 10..], &layout[layout.len() - 10..]);
+        let edited = super::super::form::FormDesign::read(changed).unwrap();
+        let font = edited.font().unwrap();
+        assert_eq!((font.family.as_str(), font.size, font.charset, font.weight), ("Calibri", 112_500, 128, 700));
+        assert!(font.italic);
     }
 
     #[test]

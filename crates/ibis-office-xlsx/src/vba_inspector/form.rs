@@ -218,6 +218,7 @@ pub(super) struct FormDesign {
     viewport: crate::vba_host::form_viewport::FormViewport,
     caption: Option<String>,
     font: Option<crate::vba_host::form_fonts::FormFont>,
+    font_stream: Range<usize>,
     frame_caption: Option<String>,
     frame_tag: Option<String>,
     pub(super) modeless_by_default: bool,
@@ -321,6 +322,7 @@ pub(super) enum ControlEdit {
         family: String,
         height_twips: u32,
     },
+    FormFont { family: String, height_twips: u32 },
     TextOptions {
         target: ControlTarget,
         options: TextOptions,
@@ -610,7 +612,9 @@ impl FormDesign {
         if mask & (1 << 15) != 0 {
             stream.skip_picture()?;
         }
+        let font_start = stream.cursor;
         let font = if mask & (1 << 20) != 0 { stream.form_font()? } else { None };
+        let font_stream = font_start..stream.cursor;
         if mask & (1 << 21) != 0 {
             stream.skip_picture()?;
         }
@@ -717,6 +721,7 @@ impl FormDesign {
             viewport,
             caption,
             font,
+            font_stream,
             frame_caption: None,
             frame_tag: None,
             modeless_by_default: false,
@@ -1796,6 +1801,9 @@ impl FormDesign {
         index: usize,
     ) -> Option<crate::vba_host::form_fonts::FormFont> {
         let site = self.sites.get(index)?;
+        if site.kind == 14 {
+            return self.frame_layout(index).ok()?.0.font();
+        }
         if site.kind == 57 {
             return self.multi_page_layout(index)?.font();
         }
@@ -1815,6 +1823,14 @@ impl FormDesign {
     ) -> Result<ControlObjectChange, String> {
         let (container, page, layout, name) = self.control_target(target)?;
         let (index, site) = named_site(&layout.sites, name)?;
+        if site.kind == 14 {
+            let (frame, objects) = layout.frame_layout(index)?;
+            return Ok(ControlObjectChange {
+                storage_ids: container.into_iter().chain(page).chain([site.id]).collect(),
+                design: frame.edit_form_font(family, height_twips)?,
+                objects: objects.to_vec(),
+            });
+        }
         if let Some(multi_page) = layout.multi_page_layout(index) {
             let (design, objects) = multi_page.edit_font(family, height_twips)?;
             return Ok(ControlObjectChange {
@@ -1829,6 +1845,91 @@ impl FormDesign {
             }
             write_control_font(bytes, class, family, height_twips)
         })
+    }
+
+    pub(super) fn font(&self) -> Option<crate::vba_host::form_fonts::FormFont> {
+        if self.font_stream.is_empty() {
+            Some(Default::default())
+        } else {
+            self.font.clone()
+        }
+    }
+
+    pub(super) fn edit_form_font(&self, family: &str, height_twips: u32) -> Result<Vec<u8>, String> {
+        validate_font_size_and_name(family, height_twips)?;
+        let edited = self.replace_form_font(family, height_twips)?;
+        if edited.len() > super::MAX_DIRECTORY_BYTES {
+            return Err("The edited UserForm design stream exceeds the size limit".into());
+        }
+        Ok(edited)
+    }
+
+    fn replace_form_font(&self, family: &str, height_twips: u32) -> Result<Vec<u8>, String> {
+        let range = self.font_stream.clone();
+        if range.is_empty() {
+            return self.insert_form_font(family, height_twips);
+        }
+        if self.font.is_none() {
+            return Err("The UserForm contains an unsupported saved font".into());
+        }
+        let guid_end = range.start + 16;
+        if self.bytes[range.start..guid_end] == TEXT_PROPS {
+            let mut stream = Reader::new(&self.bytes[guid_end..range.end]);
+            return replace_text_props_font(
+                &self.bytes, guid_end..range.end, stream.record(0x0200)?, family, height_twips,
+            );
+        }
+        // StdFont uses a length-prefixed single-byte face name. Keep the
+        // original record type, character set, weight and effect byte.
+        let size = height_twips
+            .checked_mul(500)
+            .filter(|size| *size <= 655_350_000)
+            .ok_or("The height exceeds the StdFont limit")?;
+        if !family.is_ascii() || family.len() > 31 {
+            return Err("The saved StdFont requires an ASCII name of up to 31 bytes".into());
+        }
+        let mut edited = self.bytes.clone();
+        let size_start = guid_end + 6;
+        edited[size_start..size_start + 4].copy_from_slice(&size.to_le_bytes());
+        let length = size_start + 4;
+        edited[length] = family.len() as u8;
+        edited.splice(length + 1..range.end, family.bytes());
+        Ok(edited)
+    }
+
+    fn insert_form_font(&self, family: &str, height_twips: u32) -> Result<Vec<u8>, String> {
+        const FONT: usize = 20;
+        let mut stream = Reader::new(&self.bytes);
+        let mut form = stream.record(0x0400)?;
+        let mask = form.word(4)?;
+        if mask >> FORM_FIELDS.len() != 0 {
+            return Err("The UserForm contains unknown layout fields".into());
+        }
+        let mut body = (mask | (1 << FONT)).to_le_bytes().to_vec();
+        for (bit, &width) in FORM_FIELDS.iter().enumerate() {
+            if bit == FONT {
+                body.resize(body.len().next_multiple_of(2), 0);
+                body.extend(u16::MAX.to_le_bytes());
+            } else if width > 0 && mask & (1 << bit) != 0 {
+                let padding = form.take(form.cursor.next_multiple_of(width) - form.cursor)?;
+                preserve_field_padding(&mut body, width, padding);
+                body.extend_from_slice(form.take(width)?);
+            }
+        }
+        let padding = form.take(form.cursor.next_multiple_of(4) - form.cursor)?;
+        preserve_field_padding(&mut body, 4, padding);
+        body.extend_from_slice(&form.bytes[form.cursor..]);
+        let mut edited = persisted_record(0x0400, &body)?;
+        let empty_font = persisted_record(0x0200, &[0; 4])?;
+        let font = replace_text_props_font(
+            &empty_font, 0..empty_font.len(), Reader::new(&empty_font[4..]), family, height_twips,
+        )?;
+        let font_start = self.font_stream.start;
+        edited.extend_from_slice(&self.bytes[stream.cursor..font_start]);
+        edited.extend(TEXT_PROPS);
+        edited.extend(font);
+        edited.extend_from_slice(&self.bytes[font_start..]);
+        Ok(edited)
     }
 
     pub(super) fn edit_text_options(
@@ -3460,12 +3561,27 @@ fn write_control_font(
     family: &str,
     height_twips: u32,
 ) -> Result<Vec<u8>, String> {
+    validate_font_size_and_name(family, height_twips)?;
+    let (range, text) = control_text_props(bytes, class)?;
+    replace_text_props_font(bytes, range, text, family, height_twips)
+}
+
+fn validate_font_size_and_name(family: &str, height_twips: u32) -> Result<(), String> {
     if family.trim().is_empty() || family.contains('\0') || family.encode_utf16().count() > 256
         || !(1..=MAX_FONT_HEIGHT_TWIPS).contains(&height_twips)
     {
         return Err("Invalid UserForm font name or height".into());
     }
-    let (range, mut text) = control_text_props(bytes, class)?;
+    Ok(())
+}
+
+fn replace_text_props_font(
+    bytes: &[u8],
+    range: Range<usize>,
+    mut text: Reader<'_>,
+    family: &str,
+    height_twips: u32,
+) -> Result<Vec<u8>, String> {
     let (mask, mut fields) = text.fields(&TEXT_PROPS_FIELDS)?;
     if mask & !0xf7 != 0 {
         return Err("The UserForm contains unknown text properties".into());

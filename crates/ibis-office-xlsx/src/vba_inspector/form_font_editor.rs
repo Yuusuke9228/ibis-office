@@ -38,7 +38,7 @@ impl Editor {
     pub(super) fn render(
         &self,
         form: &str,
-        target: ControlTarget,
+        target: Option<ControlTarget>,
         output: &Entity<TextareaState>,
         cx: &mut Context<SlideEditor>,
     ) -> AnyElement {
@@ -53,7 +53,7 @@ impl Editor {
             .child(text("xlsx.vba-form-font-size"))
             .child(text_field(&size))
             .child(
-                action_button("vba-form-save-font")
+                action_button(if target.is_some() { "vba-form-save-control-font" } else { "vba-form-save-form-font" })
                     .label(text("xlsx.vba-form-font-save"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let family = family.read(cx).value().trim().to_owned();
@@ -67,18 +67,11 @@ impl Editor {
                             });
                             return;
                         };
-                        this.save_vba_project_copy(
-                            ProjectCopyEdit::EditFormControls(
-                                form.clone(),
-                                ControlEdit::Font {
-                                    target: target.clone(),
-                                    family,
-                                    height_twips,
-                                },
-                            ),
-                            window,
-                            cx,
-                        );
+                        let edit = match target.clone() {
+                            Some(target) => ControlEdit::Font { target, family, height_twips },
+                            None => ControlEdit::FormFont { family, height_twips },
+                        };
+                        this.save_vba_project_copy(ProjectCopyEdit::EditFormControls(form.clone(), edit), window, cx);
                     })),
             )
             .into_any_element()

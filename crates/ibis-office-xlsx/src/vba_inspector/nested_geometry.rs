@@ -350,11 +350,11 @@ pub(super) fn render(
     if let Some(child) = selected.filter(|child| child.font.is_some()) {
         body = body.child(editor.font_editor.render(
             module,
-            ControlTarget::Nested {
+            Some(ControlTarget::Nested {
                 container: site.name.clone(),
                 page_id,
                 child: child.name.to_owned(),
-            },
+            }),
             &panel.output,
             cx,
         ));

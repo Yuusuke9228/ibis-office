@@ -224,6 +224,7 @@ pub(crate) struct VbaInspector {
     nested_geometry: nested_geometry::Editor,
     text_options: form_text_options::Editor,
     font_editor: form_font_editor::Editor,
+    form_font_editor: form_font_editor::Editor,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
     form_width: Entity<InputState>,
@@ -398,6 +399,7 @@ impl SlideEditor {
         let nested_geometry = nested_geometry::Editor::new(window, cx);
         let text_options = form_text_options::Editor::new(window, cx);
         let font_editor = form_font_editor::Editor::new(window, cx);
+        let form_font_editor = form_font_editor::Editor::new(window, cx);
         let page_transition = page_transition::Editor::new(window, cx);
         let form_top = cx.new(|cx| InputState::new(window, cx));
         let form_width = cx.new(|cx| InputState::new(window, cx));
@@ -477,6 +479,7 @@ impl SlideEditor {
             nested_geometry,
             text_options,
             font_editor,
+            form_font_editor,
             form_left,
             form_top,
             form_width,
@@ -2642,6 +2645,9 @@ impl SlideEditor {
                     );
             }
             if let Some(Ok(design)) = &module.design {
+                if !self.is_read_only() && !module.read_only && design.font().is_some() {
+                    body = body.child(panel.form_font_editor.render(&module.name, None, &panel.output, cx));
+                }
                 let name = module.name.clone();
                 let modal = !design.modeless_by_default;
                 body = body.child(crate::shell::chrome::checkbox_button(
@@ -3387,7 +3393,7 @@ impl SlideEditor {
                     {
                         body = body.child(panel.font_editor.render(
                             &module.name,
-                            form::ControlTarget::Root(site.name.clone()),
+                            Some(form::ControlTarget::Root(site.name.clone())),
                             &panel.output,
                             cx,
                         ));
@@ -3863,13 +3869,14 @@ impl VbaInspector {
     }
 
     fn load_form_caption(&mut self, window: &mut Window, cx: &mut App) {
-        let caption = self
+        let design = self
             .modules
             .get(self.selected)
-            .and_then(|module| module.design.as_ref()?.as_ref().ok()?.caption())
-            .unwrap_or_default();
+            .and_then(|module| module.design.as_ref()?.as_ref().ok());
+        let caption = design.and_then(form::FormDesign::caption).unwrap_or_default();
         self.form_caption
             .update(cx, |field, cx| field.set_value(caption, window, cx));
+        self.form_font_editor.load(design.and_then(form::FormDesign::font), window, cx);
     }
 
     fn select_module(&mut self, index: usize, window: &mut Window, cx: &mut App) -> bool {
@@ -8951,6 +8958,44 @@ End Sub
         assert_eq!(result.immediate_output, [
             "MS Sans Serif\t6\tStdFont", "12.5\tArial\t8\tMS Sans Serif", "True\tFalse\tFalse",
         ]);
+    }
+
+    #[test]
+    fn vba_userform_designer_saves_form_and_frame_fonts_without_moving_controls() {
+        use super::form::{ControlEdit, ControlTarget, NewControl};
+
+        let source = r#"
+Sub Main()
+    Load UserForm1
+    With UserForm1
+        Debug.Print .Caption, .Font.Name, .Font.Size
+        Debug.Print .Frame1.Caption, .Frame1.Font.Name, .Frame1.Font.Size
+        Debug.Print .Frame1.Controls("Label1").Caption
+    End With
+End Sub
+"#;
+        let mut project = super::writer::create_workbook_project(source, "ThisWorkbook", &[])
+            .and_then(super::writer::append_blank_form)
+            .unwrap();
+        for change in [
+            ControlEdit::Append(NewControl::Frame),
+            ControlEdit::AppendInFrame { frame: "Frame1".into(), control: NewControl::Label },
+            ControlEdit::FormFont { family: "游ゴシック".into(), height_twips: 240 },
+            ControlEdit::Font {
+                target: ControlTarget::Root("Frame1".into()),
+                family: "Arial".into(),
+                height_twips: 225,
+            },
+        ] {
+            project = super::writer::edit_form_controls(project, "UserForm1", &change).unwrap();
+        }
+        let modules = inspect_project(project).unwrap();
+        let index = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, index, &[]).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["UserForm1\t游ゴシック\t12", "Frame1\tArial\t11.25", "Label1"]);
     }
 
     #[test]
