@@ -47,6 +47,10 @@ fn automation_reference_matches(value: &Value, kind: i16, output_only: bool) -> 
     // types at the host boundary while mapping to the equivalent VBA type.
     let kind = match kind {
         13 => 9, // IUnknown and IDispatch are both Object.
+        16 => 2, // VT_I1 widens to Integer.
+        18 => 3, // VT_UI2 widens to Long.
+        19 | 23 => 20, // VT_UI4 and VT_UINT need LongLong.
+        21 => 14, // VT_UI8 needs Decimal to preserve the complete range.
         22 => 3, // VT_INT is a 32-bit VBA Long.
         _ => kind,
     };

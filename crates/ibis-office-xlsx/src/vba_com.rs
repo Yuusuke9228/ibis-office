@@ -737,10 +737,15 @@ unsafe fn supplied_writable_parameters(
             VT_ARRAY.0 | element.0
         } else if matches!(
             ty.vt,
-            VT_I2
+            VT_I1
+                | VT_I2
+                | VT_UI2
                 | VT_I4
                 | VT_INT
+                | VT_UI4
+                | VT_UINT
                 | VT_I8
+                | VT_UI8
                 | VT_UI1
                 | VT_R4
                 | VT_R8
@@ -975,11 +980,8 @@ fn dispatch_references(
             if out {
                 return Ok(Variant::from_parts(kind, VARIANT_0_0_0::default()));
             }
-            let owner = if kind == VT_INT {
-                let Value::Long(value) = value else {
-                    return Err(HostError::new(13, "COM ByRef input type mismatch"));
-                };
-                Variant::from_parts(VT_INT, VARIANT_0_0_0 { intVal: *value })
+            let owner = if let Some(native) = native_integer_reference(kind, value)? {
+                native
             } else if kind == VT_UNKNOWN {
                 let identity = match value {
                     Value::Nothing => None,
@@ -1051,6 +1053,27 @@ fn dispatch_references(
         })
         .collect::<Result<_, _>>()?;
     Ok((result, updates))
+}
+
+fn native_integer_reference(kind: VARENUM, value: &Value) -> Result<Option<Variant>, HostError> {
+    let overflow = |_| HostError::new(6, "COM ByRef integer overflow");
+    let data = match (kind, value) {
+        (VT_I1, Value::Integer(value)) => VARIANT_0_0_0 { cVal: i8::try_from(*value).map_err(overflow)? },
+        (VT_UI2, Value::Long(value)) => VARIANT_0_0_0 { uiVal: u16::try_from(*value).map_err(overflow)? },
+        (VT_INT, Value::Long(value)) => VARIANT_0_0_0 { intVal: *value },
+        (VT_UI4, Value::LongLong(value)) => VARIANT_0_0_0 { ulVal: u32::try_from(*value).map_err(overflow)? },
+        (VT_UINT, Value::LongLong(value)) => VARIANT_0_0_0 { uintVal: u32::try_from(*value).map_err(overflow)? },
+        (VT_UI8, Value::Decimal(value)) => {
+            let divisor = 10_i128.pow(value.scale());
+            let mantissa = value.mantissa();
+            if mantissa % divisor != 0 {
+                return Err(HostError::new(13, "COM ByRef integer requires a whole number"));
+            }
+            VARIANT_0_0_0 { ullVal: u64::try_from(mantissa / divisor).map_err(overflow)? }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Variant::from_parts(kind, data)))
 }
 
 #[repr(transparent)]
@@ -1701,6 +1724,23 @@ mod tests {
             let arguments = unsafe { std::slice::from_raw_parts(parameters.rgvarg, 2) };
             let first = unsafe { &*arguments[1].Anonymous.Anonymous };
             let second = unsafe { &*arguments[0].Anonymous.Anonymous };
+            if member == 11 {
+                if first.vt != VARENUM(VT_I1.0 | VT_BYREF.0)
+                    || second.vt != VARENUM(VT_UI8.0 | VT_BYREF.0)
+                {
+                    return Err(DISP_E_TYPEMISMATCH.into());
+                }
+                let narrow = unsafe { first.Anonymous.byref.cast::<i8>().as_mut() }
+                    .ok_or(E_INVALIDARG)?;
+                let wide = unsafe { second.Anonymous.byref.cast::<u64>().as_mut() }
+                    .ok_or(E_INVALIDARG)?;
+                if *narrow != i8::MIN || *wide != 0 {
+                    return Err(E_INVALIDARG.into());
+                }
+                *narrow = i8::MAX;
+                *wide = u64::MAX;
+                return Ok(());
+            }
             if member == 10 {
                 let tag = VARENUM(VT_INT.0 | VT_BYREF.0);
                 if first.vt != tag || second.vt != tag {
@@ -1820,6 +1860,40 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn vba_com_extended_integer_references_preserve_ranges_and_pointer_tags() {
+        let max = Value::from_decimal_parts(i128::from(u64::MAX), 0).unwrap();
+        for (tag, value) in [
+            (VT_I1, Value::Integer(-128)),
+            (VT_UI2, Value::Long(65_535)),
+            (VT_UI4, Value::LongLong(i64::from(u32::MAX))),
+            (VT_UINT, Value::LongLong(i64::from(u32::MAX))),
+            (VT_UI8, max.clone()),
+        ] {
+            let owner = native_integer_reference(tag, &value).unwrap().unwrap();
+            assert_eq!(unsafe { owner.0.Anonymous.Anonymous.vt }, tag);
+            assert_eq!(owner.into_value().unwrap(), value);
+        }
+        assert!(matches!(native_integer_reference(VT_I1, &Value::Integer(-129)), Err(error) if error.number == 6));
+        assert!(matches!(native_integer_reference(VT_UI4, &Value::LongLong(-1)), Err(error) if error.number == 6));
+        let fractional = Value::from_decimal_parts(5, 1).unwrap();
+        assert!(matches!(native_integer_reference(VT_UI8, &fractional), Err(error) if error.number == 13));
+
+        let object: IDispatch = ArrayEditor.into();
+        let (_, updated) = invoke_references(
+            &object,
+            11,
+            DISPATCH_METHOD,
+            &[Value::Empty, Value::Empty],
+            &[Some(0), Some(1)],
+            &[&Value::Integer(-128), &Value::Empty],
+            &[(VT_I1.0 as i16, false), (VT_UI8.0 as i16, true)],
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated, [Value::Integer(127), max]);
     }
 
     #[test]

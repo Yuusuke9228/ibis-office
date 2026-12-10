@@ -20,6 +20,7 @@ impl Host for Outputs {
             "locked" => vec![(0, 3, false)],
             "objects" | "badobject" => vec![(0, 9, false), (1, 13, true)],
             "nativeints" => vec![(0, 22, false), (1, 22, true)],
+            "wideints" => vec![(0, 16, false), (1, 21, true)],
             _ => vec![],
         })
     }
@@ -54,6 +55,11 @@ impl Host for Outputs {
                 assert_eq!(inputs, [&Value::Long(5), &Value::Empty]);
                 Ok((Value::Empty, vec![Value::Long(6), Value::Long(i32::MIN)]))
             }
+            "wideints" => {
+                assert_eq!(inputs, [&Value::Integer(-128), &Value::Empty]);
+                let largest = Value::from_decimal_parts(i128::from(u64::MAX), 0).unwrap();
+                Ok((Value::Empty, vec![Value::Integer(127), largest]))
+            }
             "invalid" => Ok((
                 Value::Empty,
                 vec![Value::Integer(4), Value::Text("incorrect".into())],
@@ -77,16 +83,20 @@ fn native_int_references_bind_as_vba_long_values() {
     let module = parse_module(r#"
 Sub Run()
     Dim n As Long, output As Variant
+    Dim narrow As Integer, wide As Variant
     n = 5
     Probe.NativeInts n, output
     Debug.Print n, VarType(output), output
+    narrow = -128
+    Probe.WideInts narrow, wide
+    Debug.Print narrow, VarType(wide), wide
     On Error Resume Next
     Probe.NativeInts 12, output
     Debug.Print Err.Number
 End Sub
 "#).unwrap();
     let result = module.load().unwrap().invoke_with_host("Run", &[], &mut Outputs).unwrap();
-    assert_eq!(result.immediate_output, ["6\t3\t-2147483648", "13"]);
+    assert_eq!(result.immediate_output, ["6\t3\t-2147483648", "127\t14\t18446744073709551615", "13"]);
 }
 
 #[test]
