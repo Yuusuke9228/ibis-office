@@ -125,6 +125,8 @@ mod recordset;
 mod formula_local;
 #[path = "vba_host/international.rs"]
 pub(crate) mod international;
+#[path = "vba_host/number_format_local.rs"]
+mod number_format_local;
 #[path = "vba_host/file_system_object.rs"]
 mod file_system_object;
 #[path = "vba_host/webservice.rs"]
@@ -8691,6 +8693,7 @@ impl Host for WorksheetHost<'_> {
                         | "formula2local"
                         | "formular1c1local"
                         | "numberformat"
+                        | "numberformatlocal"
                         | "horizontalalignment"
                         | "verticalalignment"
                         | "wraptext"
@@ -10351,7 +10354,7 @@ impl Host for WorksheetHost<'_> {
                 }
                 return Ok(Some(Value::Boolean(has_formula)));
             }
-            "numberformat" | "text" | "locked" | "formulahidden" => {
+            "numberformat" | "numberformatlocal" | "text" | "locked" | "formulahidden" => {
                 let sheet = self.sheet(worksheet)?;
                 if areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
                     return Err(HostError::new(28, "VBA range inspection limit exceeded"));
@@ -10390,10 +10393,14 @@ impl Host for WorksheetHost<'_> {
                 }
                 let format_at = |row, column| cell_style(row, column).number_format.as_str();
                 let first_format = format_at(row, column);
-                if name == "numberformat" {
+                if matches!(name, "numberformat" | "numberformatlocal") {
                     let same = range_cells(&areas).all(|(r, c)| format_at(r, c) == first_format);
                     return Ok(Some(if same {
-                        Value::Text(first_format.into())
+                        Value::Text(if name == "numberformatlocal" {
+                            number_format_local::localize(self, first_format)
+                        } else {
+                            first_format.into()
+                        })
                     } else {
                         Value::Null
                     }));
@@ -11119,6 +11126,7 @@ impl Host for WorksheetHost<'_> {
                 | "formular1c1"
                 | "formula2r1c1"
                 | "numberformat"
+                | "numberformatlocal"
                 | "horizontalalignment"
                 | "verticalalignment"
                 | "wraptext"
@@ -11192,12 +11200,17 @@ impl Host for WorksheetHost<'_> {
             };
             return self.apply_range_format(&range, Some(change));
         }
-        if name == "numberformat" {
+        if matches!(name, "numberformat" | "numberformatlocal") {
             let Value::Text(format) = value else {
                 return Err(HostError::new(
                     13,
                     "Range.NumberFormat requires a format string",
                 ));
+            };
+            let format = if name == "numberformatlocal" {
+                number_format_local::invariant(self, &format)
+            } else {
+                format
             };
             return self.set_number_format(&range, format);
         }

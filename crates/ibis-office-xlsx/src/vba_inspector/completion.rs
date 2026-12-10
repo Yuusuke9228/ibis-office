@@ -1173,6 +1173,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     ),
                     property("UnMerge", "Sub"),
                     property("NumberFormat", "Variant"),
+                    property("NumberFormatLocal", "Variant"),
                     property("HorizontalAlignment", "Variant"),
                     property("VerticalAlignment", "Variant"),
                     property("WrapText", "Variant"),

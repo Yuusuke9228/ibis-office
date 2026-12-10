@@ -59,6 +59,17 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         .map(|(_, value)| *value)
 }
 
+pub(super) fn separator(host: &impl Host, index: i32, fallback: char) -> char {
+    let Some(Value::Text(value)) = host.worksheet_international(index) else {
+        return fallback;
+    };
+    let mut units = value.chars();
+    match (units.next(), units.next()) {
+        (Some(unit), None) => unit,
+        _ => fallback,
+    }
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn international(&self, arguments: &[Value]) -> Result<Value, HostError> {
         let index = match arguments {

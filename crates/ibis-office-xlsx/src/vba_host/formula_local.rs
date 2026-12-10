@@ -2,6 +2,8 @@
 
 use ibis_vba::{Host, Value};
 
+use super::international::separator;
+
 pub(super) fn canonical_member(name: &str) -> Option<&'static str> {
     match name {
         "formulalocal" => Some("formula"),
@@ -28,21 +30,11 @@ impl Separators {
     };
 
     pub(super) fn for_host(host: &impl Host) -> Self {
-        let separator = |index, fallback| match host.worksheet_international(index) {
-            Some(Value::Text(value)) => {
-                let mut characters = value.chars();
-                match (characters.next(), characters.next()) {
-                    (Some(character), None) => character,
-                    _ => fallback,
-                }
-            }
-            _ => fallback,
-        };
         Self {
-            decimal: separator(3, '.'),
-            list: separator(5, ','),
-            column: separator(14, ','),
-            row: separator(15, ';'),
+            decimal: separator(host, 3, '.'),
+            list: separator(host, 5, ','),
+            column: separator(host, 14, ','),
+            row: separator(host, 15, ';'),
         }
     }
 
