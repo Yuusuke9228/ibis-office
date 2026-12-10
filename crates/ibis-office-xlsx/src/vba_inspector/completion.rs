@@ -410,6 +410,9 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Goto", "([Reference], [Scroll])"),
                     property("PreviousSelections", "([Index]) As Variant"),
                     property("International", "(Index As XlApplicationInternational) As Variant"),
+                    property("UseSystemSeparators", "Boolean"),
+                    property("DecimalSeparator", "String"),
+                    property("ThousandsSeparator", "String"),
                 ]
             }
         }

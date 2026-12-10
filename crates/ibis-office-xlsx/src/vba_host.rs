@@ -2214,6 +2214,7 @@ struct RangeObjects {
     skip_legacy_auto_close: bool,
     scheduler_active: bool,
     scheduled_macros: BTreeMap<(i64, String), Option<i64>>,
+    number_separators: international::NumberSeparators,
     #[cfg(test)]
     regional_test_profile: Option<(&'static str, bool)>,
     entries: Vec<RangeObject>,
@@ -8042,6 +8043,10 @@ pub(crate) fn workbook_compile_bindings() -> ProjectConstants {
 }
 
 impl Host for WorksheetHost<'_> {
+    fn worksheet_international(&self, index: i32) -> Option<Value> {
+        self.ranges.number_separators.international(self, index)
+    }
+
     #[cfg(windows)]
     fn call_declared_procedure(
         &mut self, library: &str, entry: &str, arguments: &mut [Value], by_ref: &[bool],
@@ -9730,7 +9735,9 @@ impl Host for WorksheetHost<'_> {
         }
         if object == APPLICATION_OBJECT {
             if let Some(caller) = &mut self.caller {
-                if matches!(name, "enableevents" | "displayalerts") {
+                if matches!(name, "enableevents" | "displayalerts" | "international")
+                    || international::is_separator_setting(name)
+                {
                     return caller.host.member(object, name, arguments);
                 }
                 if arguments.iter().any(|argument| {
@@ -9752,6 +9759,9 @@ impl Host for WorksheetHost<'_> {
             }
             if name == "addins" {
                 return self.addin_collection(arguments);
+            }
+            if international::is_separator_setting(name) {
+                return self.ranges.number_separators.property(self, name, arguments);
             }
             return match (name, arguments) {
                 ("pathseparator", []) => Ok(Some(Value::Text(std::path::MAIN_SEPARATOR_STR.into()))),
@@ -11215,6 +11225,12 @@ impl Host for WorksheetHost<'_> {
             return Err(HostError::new(438, "Worksheet range is unavailable"));
         }
         if object == APPLICATION_OBJECT {
+            if international::is_separator_setting(name) {
+                if let Some(caller) = &mut self.caller {
+                    return caller.host.set_member(object, name, arguments, value);
+                }
+                return self.ranges.number_separators.set(name, arguments, value);
+            }
             if let Some(caller) = &mut self.caller
                 && matches!(name, "enableevents" | "displayalerts")
                 && arguments.is_empty()

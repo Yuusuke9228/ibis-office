@@ -2,7 +2,108 @@
 
 use ibis_vba::{Host, HostError, Value};
 
-use super::WorksheetHost;
+use super::{WorksheetHost, address_flag};
+
+#[derive(Default)]
+pub(super) struct NumberSeparators {
+    custom: bool,
+    decimal: Option<char>,
+    thousands: Option<char>,
+}
+
+pub(super) fn is_separator_setting(name: &str) -> bool {
+    matches!(
+        name,
+        "usesystemseparators" | "decimalseparator" | "thousandsseparator"
+    )
+}
+
+impl NumberSeparators {
+    fn character(&self, host: &impl Host, index: i32) -> Option<Value> {
+        let setting = match index {
+            3 => self.decimal,
+            4 => self.thousands,
+            _ => return None,
+        };
+        setting
+            .map(|character| Value::Text(character.to_string()))
+            .or_else(|| host.system_worksheet_international(index))
+    }
+
+    pub(super) fn international(&self, host: &impl Host, index: i32) -> Option<Value> {
+        if self.custom {
+            if let Some(value) = self.character(host, index) {
+                return Some(value);
+            }
+            if self.decimal == Some(',') {
+                match index {
+                    5 => return Some(Value::Text(";".into())),
+                    14 => return Some(Value::Text("\\".into())),
+                    _ => {}
+                }
+            }
+        }
+        host.system_worksheet_international(index)
+    }
+
+    pub(super) fn property(
+        &self,
+        host: &impl Host,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(
+                450,
+                "Separator properties take no arguments",
+            ));
+        }
+        Ok(match name {
+            "usesystemseparators" => Some(Value::Boolean(!self.custom)),
+            "decimalseparator" => self.character(host, 3),
+            "thousandsseparator" => self.character(host, 4),
+            _ => None,
+        })
+    }
+
+    pub(super) fn set(
+        &mut self,
+        name: &str,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(
+                450,
+                "Separator properties take no arguments",
+            ));
+        }
+        if name == "usesystemseparators" {
+            self.custom = !address_flag(Some(&value), false)?;
+        } else {
+            let Value::Text(value) = value else {
+                return Err(HostError::new(13, "A numeric separator requires a String"));
+            };
+            let mut characters = value.chars();
+            let separator = characters
+                .next()
+                .filter(|c| !c.is_control() && !c.is_alphanumeric())
+                .filter(|_| characters.next().is_none())
+                .ok_or_else(|| {
+                    HostError::new(
+                        1004,
+                        "A numeric separator requires one punctuation or space character",
+                    )
+                })?;
+            if name == "decimalseparator" {
+                self.decimal = Some(separator);
+            } else {
+                self.thousands = Some(separator);
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(crate) const SETTINGS: &[(&str, i32)] = &[
     ("xlCountryCode", 1),
@@ -111,6 +212,69 @@ impl WorksheetHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+
+    #[test]
+    fn vba_application_separator_overrides_follow_the_workbook_session() {
+        let source = r##"
+Sub Configure()
+    Application.DecimalSeparator = ","
+    Application.ThousandsSeparator = " "
+    Debug.Print Application.UseSystemSeparators, Application.International(xlDecimalSeparator)
+    Application.UseSystemSeparators = False
+End Sub
+
+Sub Inspect()
+    Range("A1").NumberFormat = "#,##0.00"
+    Range("A1").FormulaLocal = "=SUM(1,5;2,25)"
+    Debug.Print Application.UseSystemSeparators, Application.DecimalSeparator
+    Debug.Print Application.International(xlThousandsSeparator), Application.International(xlListSeparator)
+    Debug.Print Range("A1").Formula, Range("A1").NumberFormatLocal, Range("A1").Value2
+    Debug.Print Format$(1.5, "0.00")
+    On Error Resume Next
+    Application.DecimalSeparator = ".."
+    Debug.Print Err.Number, Application.DecimalSeparator
+    Application.UseSystemSeparators = True
+    Debug.Print Application.International(xlDecimalSeparator), Range("A1").NumberFormatLocal
+End Sub
+"##;
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        let mut runtime = WorkbookEventRuntime::default();
+        runtime.set_regional_test_profile("en-US", true);
+        for (procedure, expected) in [
+            ("Configure", &["True\t."][..]),
+            (
+                "Inspect",
+                &[
+                    "False\t,",
+                    " \t;",
+                    "=SUM(1.5,2.25)\t# ##0,00\t3.75",
+                    "1.50",
+                    "1004\t,",
+                    ".\t#,##0.00",
+                ][..],
+            ),
+        ] {
+            let result = runtime
+                .dispatch(
+                    &mut document,
+                    sheet,
+                    WorkbookExecution::Procedure {
+                        runner: &mut runner,
+                        procedure,
+                        form: None,
+                        arguments: &mut [],
+                    },
+                    &mut Default::default(),
+                    None,
+                    &mut true,
+                )
+                .unwrap();
+            assert_eq!(result.immediate_output, expected);
+        }
+    }
 
     #[test]
     fn vba_application_international_reads_regional_settings_and_preserves_types() {

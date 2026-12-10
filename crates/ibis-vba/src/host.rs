@@ -171,6 +171,11 @@ pub trait Host {
 
     /// Regional settings for the worksheet host's International property.
     fn worksheet_international(&self, index: i32) -> Option<Value> {
+        self.system_worksheet_international(index)
+    }
+
+    /// Worksheet regional defaults before applying application-specific overrides.
+    fn system_worksheet_international(&self, index: i32) -> Option<Value> {
         #[cfg(windows)]
         if self.comparison_locale().is_none()
             && let Some(value) = crate::regional::Regional::windows_worksheet_international(index)
