@@ -164,6 +164,7 @@ enum Kind {
     Control,
     Dictionary,
     FileSystemObject,
+    TextStream,
     RegExp,
     RegExpMatches,
     RegExpMatch,
@@ -214,6 +215,14 @@ fn members(kind: Kind) -> &'static [Member] {
             property("GetExtensionName", "(PathSpec As String) As String"),
             property("GetFileName", "(PathSpec As String) As String"),
             property("GetParentFolderName", "(PathSpec As String) As String"),
+            method("OpenTextFile", TextStream, "(FileName, [IOMode], [Create], [Format]) As TextStream"),
+        ] },
+        TextStream => const { &[
+            property("AtEndOfLine", "Boolean"), property("AtEndOfStream", "Boolean"),
+            property("Line", "Long"), property("Column", "Long"),
+            property("Read", "(Characters As Long) As String"), property("ReadLine", "() As String"),
+            property("ReadAll", "() As String"), property("Skip", "(Characters As Long)"),
+            property("SkipLine", "()"), property("Close", "()"),
         ] },
         Err => {
             const {
@@ -2296,6 +2305,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "collection" => Kind::Collection,
         "dictionary" => Kind::Dictionary,
         "filesystemobject" => Kind::FileSystemObject,
+        "textstream" => Kind::TextStream,
         "regexp" => Kind::RegExp,
         "matchcollection" => Kind::RegExpMatches,
         "match" => Kind::RegExpMatch,

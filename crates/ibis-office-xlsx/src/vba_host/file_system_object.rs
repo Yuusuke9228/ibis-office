@@ -4,28 +4,249 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 
 const BASE: u64 = (1 << 58) | (1 << 49);
 const MAX_OBJECTS: u64 = 4096;
+const STREAM_BASE: u64 = BASE | (1 << 32);
+const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
-pub(super) struct Objects(u64);
+pub(super) struct Objects {
+    roots: u64,
+    streams: Vec<Option<TextStream>>,
+    open_units: usize,
+}
 
 impl Objects {
     pub(super) fn create(&mut self) -> Result<Value, HostError> {
-        if self.0 == MAX_OBJECTS {
+        if self.roots == MAX_OBJECTS {
             return Err(HostError::new(28, "VBA FileSystemObject limit exceeded"));
         }
-        let handle = ObjectHandle(BASE + self.0);
-        self.0 += 1;
+        let handle = ObjectHandle(BASE + self.roots);
+        self.roots += 1;
         Ok(Value::Object(handle))
     }
 
     pub(super) fn contains(&self, handle: ObjectHandle) -> bool {
-        (BASE..BASE + self.0).contains(&handle.0)
+        (BASE..BASE + self.roots).contains(&handle.0)
+    }
+
+    pub(super) fn stream_index(&self, handle: ObjectHandle) -> Option<usize> {
+        let index = usize::try_from(handle.0.checked_sub(STREAM_BASE)?).ok()?;
+        (index < self.streams.len()).then_some(index)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn open_text_file(
+        &mut self,
+        workbook: Option<&str>,
+        arguments: &[Value],
+        code_page: u16,
+    ) -> Result<Option<Value>, HostError> {
+        let (path, rest) = arguments
+            .split_first()
+            .ok_or_else(|| HostError::new(449, "OpenTextFile requires FileName"))?;
+        if rest.len() > 3 {
+            return Err(HostError::new(450, "OpenTextFile takes four arguments"));
+        }
+        let Value::Text(path) = path else {
+            return Err(HostError::new(13, "OpenTextFile requires a file path"));
+        };
+        let number = |index, default| match rest.get(index) {
+            None | Some(Value::Missing) => Ok(default),
+            Some(value) => value
+                .clone()
+                .into_long()
+                .map_err(|(number, message)| HostError::new(number, message)),
+        };
+        let mode = number(0, 1)?;
+        if mode != 1 {
+            return Err(HostError::new(
+                54,
+                "OpenTextFile requires ForReading in this host",
+            ));
+        }
+        let create = number(1, 0)? != 0;
+        let format = number(2, 0)?;
+        if !matches!(format, -2..=0) {
+            return Err(HostError::new(5, "Invalid OpenTextFile format"));
+        }
+        if self.streams.len() == MAX_OBJECTS as usize {
+            return Err(HostError::new(28, "VBA text stream object limit exceeded"));
+        }
+        let bytes =
+            match super::workbook_input::read_sibling(workbook, path, MAX_STREAM_BYTES as u64) {
+                Ok((_, bytes)) => bytes,
+                Err(error) if error.number == 53 && create => {
+                    super::workbook_input::create_output(workbook, path, false)?;
+                    Vec::new()
+                }
+                Err(error) => return Err(error),
+            };
+        let text = match format {
+            -1 => {
+                let bytes = bytes.strip_prefix(&[0xff, 0xfe]).unwrap_or(&bytes);
+                let (units, remainder) = bytes.as_chunks::<2>();
+                if !remainder.is_empty() {
+                    return Err(HostError::new(5, "Invalid Unicode text file"));
+                }
+                units
+                    .iter()
+                    .copied()
+                    .map(u16::from_le_bytes)
+                    .collect::<Vec<_>>()
+            }
+            _ => {
+                let encoding = codepage::to_encoding_no_replacement(code_page)
+                    .ok_or_else(|| HostError::new(5, "The text file code page is unavailable"))?;
+                encoding
+                    .decode_without_bom_handling(&bytes)
+                    .0
+                    .encode_utf16()
+                    .collect()
+            }
+        };
+        let open_units = self
+            .open_units
+            .checked_add(text.len())
+            .filter(|&units| units <= MAX_STREAM_BYTES / 2)
+            .ok_or_else(|| HostError::new(28, "VBA open text streams exceed the byte limit"))?;
+        let handle = ObjectHandle(STREAM_BASE + self.streams.len() as u64);
+        self.streams.push(Some(TextStream {
+            text,
+            offset: 0,
+            line: 1,
+            column: 1,
+        }));
+        self.open_units = open_units;
+        Ok(Some(Value::Object(handle)))
+    }
+
+    pub(super) fn stream_member(
+        &mut self,
+        index: usize,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let stream = self.streams[index]
+            .as_mut()
+            .ok_or_else(|| HostError::new(62, "The TextStream is closed"))?;
+        if name == "close" && arguments.is_empty() {
+            self.open_units -= stream.text.len();
+            self.streams[index] = None;
+            return Ok(Some(Value::Empty));
+        }
+        stream.member(name, arguments)
+    }
+}
+
+struct TextStream {
+    text: Vec<u16>,
+    offset: usize,
+    line: i32,
+    column: i32,
+}
+
+impl TextStream {
+    fn line_end(&self) -> usize {
+        self.text[self.offset..]
+            .iter()
+            .position(|&unit| matches!(unit, 10 | 13))
+            .map_or(self.text.len(), |length| self.offset + length)
+    }
+
+    fn advance(&mut self, end: usize) {
+        for index in self.offset..end {
+            match self.text[index] {
+                10 if index > 0 && self.text[index - 1] == 13 => {}
+                10 | 13 => {
+                    self.line += 1;
+                    self.column = 1;
+                }
+                _ => self.column += 1,
+            }
+        }
+        self.offset = end;
+    }
+
+    fn member(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let current = self.offset;
+        if matches!(name, "atendofline" | "atendofstream" | "line" | "column") {
+            if !arguments.is_empty() {
+                return Err(HostError::new(
+                    450,
+                    "TextStream properties take no arguments",
+                ));
+            }
+            return Ok(Some(match name {
+                "atendofline" => Value::Boolean(self.line_end() == current),
+                "atendofstream" => Value::Boolean(current == self.text.len()),
+                "line" => Value::Long(self.line),
+                _ => Value::Long(self.column),
+            }));
+        }
+        let eof = || HostError::new(62, "Input past end of file");
+        let (end, advance) = match name {
+            "read" | "skip" => {
+                let [count] = arguments else {
+                    return Err(HostError::new(
+                        if arguments.is_empty() { 449 } else { 450 },
+                        "Specify one character count",
+                    ));
+                };
+                let count = count
+                    .clone()
+                    .into_long()
+                    .map_err(|(number, message)| HostError::new(number, message))?;
+                let count = usize::try_from(count)
+                    .map_err(|_| HostError::new(5, "Invalid character count"))?;
+                if count > 0 && current == self.text.len() {
+                    return Err(eof());
+                }
+                let end = current.saturating_add(count).min(self.text.len());
+                (end, end)
+            }
+            "readline" | "skipline" => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(
+                        450,
+                        "TextStream line methods take no arguments",
+                    ));
+                }
+                if current == self.text.len() {
+                    return Err(eof());
+                }
+                let end = self.line_end();
+                let newline = match self.text.get(end..) {
+                    Some([13, 10, ..]) => 2,
+                    Some([13 | 10, ..]) => 1,
+                    _ => 0,
+                };
+                (end, end + newline)
+            }
+            "readall" => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "ReadAll takes no arguments"));
+                }
+                (self.text.len(), self.text.len())
+            }
+            "close" => return Err(HostError::new(450, "Close takes no arguments")),
+            "write" | "writeline" | "writeblanklines" => {
+                return Err(HostError::new(54, "The TextStream is open for reading"));
+            }
+            _ => return Ok(None),
+        };
+        let value = if matches!(name, "skip" | "skipline") {
+            Value::Empty
+        } else {
+            Value::from_utf16(self.text[current..end].to_vec())
+        };
+        self.advance(advance);
+        Ok(Some(value))
     }
 }
 
 pub(super) fn parameters(name: &str) -> &'static [&'static str] {
     match name {
         "buildpath" => &["path", "name"],
+        "opentextfile" => &["filename", "iomode", "create", "format"],
         "fileexists" => &["filespec"],
         "folderexists" => &["folderspec"],
         "getabsolutepathname"
@@ -156,6 +377,64 @@ fn path_exists(_: Option<&str>, _: &str, _: bool) -> bool {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_file_system_object_reads_unicode_text_streams_and_tracks_crlf() {
+        let folder = tempfile::tempdir().unwrap();
+        let bytes: Vec<_> = [0xfeff]
+            .into_iter()
+            .chain("先\r\n後😀\nEnd".encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(folder.path().join("input.txt"), bytes).unwrap();
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(
+            folder
+                .path()
+                .join("Macros.xlsm")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Sub Check()
+    Dim fs As Object, stream As Object
+    Set fs = CreateObject("Scripting.FileSystemObject")
+    Set stream = fs.OpenTextFile(Format:=-1, FileName:="input.txt")
+    Debug.Print TypeName(stream), stream.Line, stream.Column
+    Debug.Print stream.ReadLine, stream.Line, stream.Column
+    Debug.Print stream.Read(1), stream.Column, Len(stream.ReadLine)
+    stream.Skip 2
+    Debug.Print stream.ReadAll, stream.AtEndOfStream
+    On Error Resume Next
+    Debug.Print stream.ReadLine
+    Debug.Print Err.Number
+    stream.Close
+    Err.Clear
+    Debug.Print stream.AtEndOfStream
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Check",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "TextStream\t1\t1",
+                "先\t2\t1",
+                "後\t2\t2",
+                "d\tTrue",
+                "62",
+                "62"
+            ]
+        );
+    }
 
     #[test]
     fn vba_file_system_object_supports_named_path_arguments_and_workbook_local_metadata() {

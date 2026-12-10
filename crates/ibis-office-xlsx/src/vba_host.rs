@@ -8213,6 +8213,9 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.file_system_objects.contains(object) {
             return Some("FileSystemObject");
         }
+        if self.ranges.file_system_objects.stream_index(object).is_some() {
+            return Some("TextStream");
+        }
         if self.header_footer_picture_object(object).is_some() {
             return Some("Graphic");
         }
@@ -9007,6 +9010,9 @@ impl Host for WorksheetHost<'_> {
         if object_type == Some("FileSystemObject") {
             return file_system_object::parameters(name);
         }
+        if object_type == Some("TextStream") && matches!(name, "read" | "skip") {
+            return &["characters"];
+        }
         if matches!(object_type, Some("WorksheetFunction" | "Application"))
             && let Some(function) = worksheet_functions::function(name)
         {
@@ -9369,7 +9375,19 @@ impl Host for WorksheetHost<'_> {
             return self.tab_member(object, name, arguments);
         }
         if self.ranges.file_system_objects.contains(object) {
+            if name == "opentextfile" {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let code_page = self.ansi_code_page();
+                    return self.ranges.file_system_objects.open_text_file(self.book_path.as_deref(), arguments, code_page);
+                }
+                #[cfg(target_family = "wasm")]
+                return Err(HostError::new(70, "The file system is unavailable"));
+            }
             return file_system_object::member(self.book_path.as_deref(), name, arguments);
+        }
+        if let Some(index) = self.ranges.file_system_objects.stream_index(object) {
+            return self.ranges.file_system_objects.stream_member(index, name, arguments);
         }
         if object == WORKSHEET_FUNCTION_OBJECT {
             return match (name, arguments) {
