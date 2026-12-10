@@ -25,6 +25,7 @@ enum Language {
     English,
     French,
     German,
+    Italian,
     Japanese,
     Persian,
     PortugueseBrazil,
@@ -463,7 +464,7 @@ impl Regional {
                 ));
             }
             (Language::German, _, false) => "%d/%m/%Y",
-            (Language::French, _, true) => {
+            (Language::French | Language::Italian, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
                 return Ok(format!("{weekday} {} {month} {}", date.day(), date.year()));
@@ -600,6 +601,13 @@ impl Regional {
         const SPANISH_SHORT: [&str; 12] = [
             "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic",
         ];
+        const ITALIAN: [&str; 12] = [
+            "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto",
+            "settembre", "ottobre", "novembre", "dicembre",
+        ];
+        const ITALIAN_SHORT: [&str; 12] = [
+            "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic",
+        ];
         const TURKISH: [&str; 12] = [
             "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül",
             "Ekim", "Kasım", "Aralık",
@@ -618,6 +626,8 @@ impl Regional {
             (Language::Japanese, _) => format!("{month}月"),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
+            (Language::Italian, true) => ITALIAN_SHORT[index].into(),
+            (Language::Italian, false) => ITALIAN[index].into(),
             (Language::Turkish, true) => TURKISH_SHORT[index].into(),
             (Language::Turkish, false) => TURKISH[index].into(),
             (Language::German, true) => GERMAN_SHORT[index].into(),
@@ -639,6 +649,7 @@ impl Regional {
                 self.language,
                 Language::French
                     | Language::German
+                    | Language::Italian
                     | Language::PortugueseBrazil
                     | Language::Spanish
                     | Language::Turkish
@@ -703,6 +714,10 @@ impl Regional {
             "domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado",
         ];
         const SPANISH_SHORT: [&str; 7] = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"];
+        const ITALIAN: [&str; 7] = [
+            "domenica", "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato",
+        ];
+        const ITALIAN_SHORT: [&str; 7] = ["dom", "lun", "mar", "mer", "gio", "ven", "sab"];
         const TURKISH: [&str; 7] = [
             "Pazar",
             "Pazartesi",
@@ -725,6 +740,8 @@ impl Regional {
             (Language::Japanese, false) => format!("{}曜日", JAPANESE[index]),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
+            (Language::Italian, true) => ITALIAN_SHORT[index].into(),
+            (Language::Italian, false) => ITALIAN[index].into(),
             (Language::Turkish, true) => TURKISH_SHORT[index].into(),
             (Language::Turkish, false) => TURKISH[index].into(),
             (Language::German, true) => GERMAN_SHORT[index].into(),
@@ -1064,6 +1081,13 @@ impl Regional {
                     _,
                     &'static [&'static str],
                 ) = match (language, region) {
+                    (Some("it"), Some("IT") | None) => (
+                        Language::Italian,
+                        DateOrder::DayMonthYear,
+                        ',',
+                        '.',
+                        &["€", "EUR"],
+                    ),
                     (Some("es"), Some("ES") | None) => (
                         Language::Spanish,
                         DateOrder::DayMonthYear,
@@ -1265,6 +1289,32 @@ mod tests {
             .convert(&Type::Currency)
             .unwrap();
         assert_eq!(value, Value::Currency(12_345_000));
+    }
+
+    #[test]
+    fn italian_fallback_localizes_vba_dates_and_currency() {
+        let locale = "it-IT".parse().unwrap();
+        let mut regional = Regional::from_locale(Some(&locale));
+        regional.overrides = None;
+        let day = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
+        assert_eq!(regional.format_date(day, true).unwrap(), "mercoledì 18 settembre 2024");
+        assert_eq!(regional.format_date(day, false).unwrap(), "18/09/2024");
+        let serial = crate::date::parse_localized("18 SETTEMBRE 2024", &regional).unwrap();
+        assert_eq!(
+            crate::date::DatePicture::parse("ddd dd/mmm/yyyy")
+                .unwrap()
+                .format(serial, &regional, 0, 1)
+                .unwrap(),
+            "mer 18/set/2024",
+        );
+        let text = regional.format_number("1234.50", NumberStyle::Currency, true, false, true);
+        assert_eq!(text, "1.234,50 €");
+        assert_eq!(
+            regional.prepare_conversion(Value::Text(text), &Type::Currency)
+                .unwrap().convert(&Type::Currency).unwrap(),
+            Value::Currency(12_345_000),
+        );
+        assert_eq!(regional.week_defaults(), (1, 4));
     }
 
     #[test]
