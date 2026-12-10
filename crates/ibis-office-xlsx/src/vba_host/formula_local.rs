@@ -4,53 +4,55 @@ use ibis_vba::{Host, Value};
 
 use super::international::separator;
 
-// French function identifiers in the Microsoft Excel function reference.
-const FRENCH_FUNCTIONS: &[(&str, &str)] = &[
-    ("AND", "ET"),
-    ("AVERAGE", "MOYENNE"),
-    ("AVERAGEIF", "MOYENNE.SI"),
-    ("AVERAGEIFS", "MOYENNE.SI.ENS"),
-    ("COLUMN", "COLONNE"),
-    ("COLUMNS", "COLONNES"),
-    ("COUNT", "NB"),
-    ("COUNTA", "NBVAL"),
-    ("COUNTBLANK", "NB.VIDE"),
-    ("COUNTIF", "NB.SI"),
-    ("COUNTIFS", "NB.SI.ENS"),
-    ("DAY", "JOUR"),
-    ("FILTER", "FILTRE"),
-    ("FIND", "TROUVE"),
-    ("HLOOKUP", "RECHERCHEH"),
-    ("IF", "SI"),
-    ("IFERROR", "SIERREUR"),
-    ("LEFT", "GAUCHE"),
-    ("LEN", "NBCAR"),
-    ("LOWER", "MINUSCULE"),
-    ("MATCH", "EQUIV"),
-    ("MID", "STXT"),
-    ("MONTH", "MOIS"),
-    ("NOT", "NON"),
-    ("NOW", "MAINTENANT"),
-    ("OR", "OU"),
-    ("RIGHT", "DROITE"),
-    ("ROUND", "ARRONDI"),
-    ("ROW", "LIGNE"),
-    ("ROWS", "LIGNES"),
-    ("SEARCH", "CHERCHE"),
-    ("SORT", "TRIER"),
-    ("SORTBY", "TRIERPAR"),
-    ("SUM", "SOMME"),
-    ("SUMIF", "SOMME.SI"),
-    ("SUMIFS", "SOMME.SI.ENS"),
-    ("SUMPRODUCT", "SOMMEPROD"),
-    ("TEXT", "TEXTE"),
-    ("TEXTJOIN", "JOINDRE.TEXTE"),
-    ("TODAY", "AUJOURDHUI"),
-    ("UPPER", "MAJUSCULE"),
-    ("VLOOKUP", "RECHERCHEV"),
-    ("XLOOKUP", "RECHERCHEX"),
-    ("XMATCH", "EQUIVX"),
-    ("YEAR", "ANNEE"),
+// Invariant identifiers and their French, German and Spanish Excel equivalents.
+const LOCAL_FUNCTIONS: &[(&str, [&str; 3])] = &[
+    ("AND", ["ET", "UND", "Y"]),
+    ("AVERAGE", ["MOYENNE", "MITTELWERT", "PROMEDIO"]),
+    ("AVERAGEIF", ["MOYENNE.SI", "MITTELWERTWENN", "PROMEDIO.SI"]),
+    ("AVERAGEIFS", ["MOYENNE.SI.ENS", "MITTELWERTWENNS", "PROMEDIO.SI.CONJUNTO"]),
+    ("COLUMN", ["COLONNE", "SPALTE", "COLUMNA"]),
+    ("COLUMNS", ["COLONNES", "SPALTEN", "COLUMNAS"]),
+    ("COUNT", ["NB", "ANZAHL", "CONTAR"]),
+    ("COUNTA", ["NBVAL", "ANZAHL2", "CONTARA"]),
+    ("COUNTBLANK", ["NB.VIDE", "ANZAHLLEEREZELLEN", "CONTAR.BLANCO"]),
+    ("COUNTIF", ["NB.SI", "ZÄHLENWENN", "CONTAR.SI"]),
+    ("COUNTIFS", ["NB.SI.ENS", "ZÄHLENWENNS", "CONTAR.SI.CONJUNTO"]),
+    ("DAY", ["JOUR", "TAG", "DÍA"]),
+    ("FILTER", ["FILTRE", "FILTER", "FILTRAR"]),
+    ("FIND", ["TROUVE", "FINDEN", "ENCONTRAR"]),
+    ("HLOOKUP", ["RECHERCHEH", "WVERWEIS", "BUSCARH"]),
+    ("IF", ["SI", "WENN", "SI"]),
+    ("IFERROR", ["SIERREUR", "WENNFEHLER", "SI.ERROR"]),
+    ("LEFT", ["GAUCHE", "LINKS", "IZQUIERDA"]),
+    ("LEN", ["NBCAR", "LÄNGE", "LARGO"]),
+    ("LOWER", ["MINUSCULE", "KLEIN", "MINUSC"]),
+    ("MATCH", ["EQUIV", "VERGLEICH", "COINCIDIR"]),
+    ("MID", ["STXT", "TEIL", "EXTRAE"]),
+    ("MONTH", ["MOIS", "MONAT", "MES"]),
+    ("NOT", ["NON", "NICHT", "NO"]),
+    ("NOW", ["MAINTENANT", "JETZT", "AHORA"]),
+    ("OR", ["OU", "ODER", "O"]),
+    ("RIGHT", ["DROITE", "RECHTS", "DERECHA"]),
+    ("ROUND", ["ARRONDI", "RUNDEN", "REDONDEAR"]),
+    ("ROW", ["LIGNE", "ZEILE", "FILA"]),
+    ("ROWS", ["LIGNES", "ZEILEN", "FILAS"]),
+    ("SEARCH", ["CHERCHE", "SUCHEN", "HALLAR"]),
+    ("SEQUENCE", ["SEQUENCE", "SEQUENZ", "SECUENCIA"]),
+    ("SORT", ["TRIER", "SORTIEREN", "ORDENAR"]),
+    ("SORTBY", ["TRIERPAR", "SORTIERENNACH", "ORDENARPOR"]),
+    ("SUM", ["SOMME", "SUMME", "SUMA"]),
+    ("SUMIF", ["SOMME.SI", "SUMMEWENN", "SUMAR.SI"]),
+    ("SUMIFS", ["SOMME.SI.ENS", "SUMMEWENNS", "SUMAR.SI.CONJUNTO"]),
+    ("SUMPRODUCT", ["SOMMEPROD", "SUMMENPRODUKT", "SUMAPRODUCTO"]),
+    ("TEXT", ["TEXTE", "TEXT", "TEXTO"]),
+    ("TEXTJOIN", ["JOINDRE.TEXTE", "TEXTVERKETTEN", "UNIRCADENAS"]),
+    ("TODAY", ["AUJOURDHUI", "HEUTE", "HOY"]),
+    ("UNIQUE", ["UNIQUE", "EINDEUTIG", "UNICOS"]),
+    ("UPPER", ["MAJUSCULE", "GROSS", "MAYUSC"]),
+    ("VLOOKUP", ["RECHERCHEV", "SVERWEIS", "BUSCARV"]),
+    ("XLOOKUP", ["RECHERCHEX", "XVERWEIS", "BUSCARX"]),
+    ("XMATCH", ["EQUIVX", "XVERGLEICH", "COINCIDIRX"]),
+    ("YEAR", ["ANNEE", "JAHR", "AÑO"]),
 ];
 
 pub(super) fn canonical_member(name: &str) -> Option<&'static str> {
@@ -108,11 +110,20 @@ impl Separators {
     fn translate_function_names(self, formula: String, localize: bool) -> String {
         // The host uses the same regional profile for both function identifiers
         // and R1C1 axis letters. Decimal and list overrides leave that profile intact.
-        if self.axis_letters != ['L', 'C'] || !formula.starts_with('=') {
+        let language = match self.axis_letters {
+            ['L', 'C'] => 0,
+            ['Z', 'S'] => 1,
+            ['F', 'C'] => 2,
+            _ => return formula,
+        };
+        if !formula.starts_with('=') {
             return formula;
         }
         ibis_calc::formula::rewrite_builtin_calls(&formula, |name| {
-            FRENCH_FUNCTIONS.iter().find_map(|&(invariant, local)| {
+            let non_ascii = (!name.is_ascii()).then(|| name.to_uppercase());
+            let name = non_ascii.as_deref().unwrap_or(name);
+            LOCAL_FUNCTIONS.iter().find_map(|&(invariant, localized)| {
+                let local = localized[language];
                 let (from, to) = if localize { (invariant, local) } else { (local, invariant) };
                 name.eq_ignore_ascii_case(from).then_some(to)
             })
@@ -243,6 +254,29 @@ mod tests {
             translate(local.into(), regional, Separators::INVARIANT),
             canonical
         );
+    }
+
+    #[test]
+    fn vba_formula_locale_translates_german_and_spanish_functions() {
+        let template = Separators {
+            decimal: ',',
+            list: ';',
+            column: '\\',
+            row: ';',
+            axis_letters: ['Z', 'S'],
+        };
+        let cases = [
+            (template, "=WENN(LÄNGE(\"AA\")=2;SUMME(ZS[-1];1,5);0)"),
+            (
+                Separators { axis_letters: ['F', 'C'], ..template },
+                "=SI(LARGO(\"AA\")=2;SUMA(FC[-1];1,5);0)",
+            ),
+        ];
+        let formula = "=IF(LEN(\"AA\")=2,SUM(RC[-1],1.5),0)";
+        for (regional, local) in cases {
+            assert_eq!(regional.localize_references(formula.into(), true), local);
+            assert_eq!(regional.invariant_references(local.to_lowercase(), true), formula.replace("AA", "aa"));
+        }
     }
 
     #[test]
