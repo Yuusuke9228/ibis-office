@@ -424,6 +424,7 @@ pub(crate) struct TextEditing {
     pub caption_wrap: Option<bool>,
     pub accelerator: u16,
     pub text_align: FormTextAlign,
+    pub(crate) font: Option<form_fonts::FormFont>,
     pub multiline: bool,
     pub enter_key_behavior: bool,
     pub tab_key_behavior: bool,
@@ -444,6 +445,8 @@ pub(crate) struct ControlSource {
 mod program_forms;
 
 pub(crate) mod form_viewport;
+#[path = "vba_host/form_fonts.rs"]
+pub(crate) mod form_fonts;
 
 #[path = "vba_host/form_binding.rs"]
 pub(crate) mod form_binding;
@@ -2682,6 +2685,13 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
+    fn form_font_index(&self, object: ObjectHandle) -> Option<usize> {
+        let index = form_fonts::index(object)?;
+        let form = self.form.as_ref()?;
+        (form.contains_control(index) && form_fonts::supports_font(form.controls.get(index)?.kind))
+            .then_some(index)
+    }
+
     fn form_control_index(&self, object: ObjectHandle) -> Option<usize> {
         let index = usize::try_from(object.0.checked_sub(CONTROL_HANDLE_MASK)?).ok()?;
         (self.form.as_ref()?.contains_control(index) || self.removed_control_events.contains(&index))
@@ -2943,7 +2953,10 @@ impl WorksheetHost<'_> {
                 index.map(|index| Value::Object(ObjectHandle(CONTROL_HANDLE_MASK | index as u64)))
             );
         }
-        let Some(control) = parent.and_then(|index| form.controls.get(index)) else {
+        let Some(index) = parent else {
+            return Ok(None);
+        };
+        let Some(control) = form.controls.get(index) else {
             return Ok(None);
         };
         if name == "parent" {
@@ -2980,6 +2993,7 @@ impl WorksheetHost<'_> {
             }));
         }
         Ok(match name {
+            "font" if form_fonts::supports_font(control.kind) => Some(form_fonts::value(index)),
             "tabindex" if control.kind != ControlKind::Page => {
                 Some(Value::Integer(control.tab_index))
             }
@@ -8425,6 +8439,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if self.form_font_index(object).is_some() {
+            return Some("StdFont");
+        }
         if let Some(class) = self.ranges.opened_workbooks.class(object) {
             return Some(class);
         }
@@ -8923,6 +8940,10 @@ impl Host for WorksheetHost<'_> {
             ("worksheetfunction", "creator") => Some(3),
             ("application", "international") => Some(12),
             ("file" | "folder", "datecreated" | "datelastmodified" | "datelastaccessed") => Some(7),
+            ("stdfont", "size") => Some(6),
+            ("stdfont", "name") => Some(8),
+            ("stdfont", "charset" | "weight") => Some(2),
+            ("stdfont", "bold" | "italic" | "underline" | "strikethrough") => Some(11),
             ("file" | "folder", "name" | "path") => Some(8),
             ("file" | "folder", "attributes") | ("files" | "folders", "count") => Some(3),
             ("file", "size") => Some(12),
@@ -8951,6 +8972,7 @@ impl Host for WorksheetHost<'_> {
     ) -> Option<&'static str> {
         match (receiver, name) {
             (Some("image"), "picture") if !indexed => Some("picture"),
+            (Some("label" | "commandbutton" | "togglebutton"), "font") if !indexed => Some("stdfont"),
             (Some("filesystemobject"), "getfile") => Some("file"),
             (Some("filesystemobject"), "getfolder")
             | (Some("file" | "folder"), "parentfolder")
@@ -9542,6 +9564,13 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if let Some(index) = self.form_font_index(object) {
+            let editing = &self.form.as_ref().expect("font parent form").controls[index].editing;
+            return match &editing.font {
+                Some(font) => font.member(name, arguments),
+                None => form_fonts::FormFont::default().member(name, arguments),
+            };
+        }
         if self.ranges.opened_workbooks.class(object).is_some() {
             let separators = formula_local::canonical_member(name)
                 .map(|_| formula_local::Separators::for_host(self));
@@ -10982,6 +11011,13 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if let Some(index) = self.form_font_index(object) {
+            let editing = &mut self.form.as_deref_mut().expect("font parent form").controls[index].editing;
+            let mut font = editing.font.clone().unwrap_or_default();
+            font.set_member(name, arguments, value)?;
+            editing.font = Some(font);
+            return Ok(());
+        }
         if self.ranges.opened_workbooks.class(object).is_some() {
             return Err(self.ranges.opened_workbooks.read_only(object));
         }

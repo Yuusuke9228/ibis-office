@@ -968,6 +968,9 @@ impl FormDesign {
             if matches!(site.kind, 21 | 23 | 25) {
                 editing.text_align = read_control_text_alignment(bytes, site.kind).unwrap_or_default();
             }
+            if matches!(kind, ControlKind::Label | ControlKind::Button(_) | ControlKind::ToggleButton) {
+                editing.font = read_control_font(bytes, site.kind).ok();
+            }
             controls.push(RuntimeControl {
                 state: crate::vba_host::FormControlState::DesignTime,
                 name: site.name.clone(),
@@ -3327,7 +3330,11 @@ const PARAGRAPH_ALIGN: u32 = 1 << 6;
 fn control_text_props(bytes: &[u8], class: u16) -> Result<(std::ops::Range<usize>, Reader<'_>), String> {
     let mut stream = Reader::new(bytes);
     let mask = stream.record(0x0200)?.word(4)?;
-    let pictures = if class == 21 { [10, 12] } else { [27, 28] };
+    let pictures = match class {
+        17 => [7, 8],
+        21 => [10, 12],
+        _ => [27, 28],
+    };
     for bit in pictures {
         if mask & (1 << bit) != 0 {
             stream.skip_picture()?;
@@ -3336,6 +3343,37 @@ fn control_text_props(bytes: &[u8], class: u16) -> Result<(std::ops::Range<usize
     let start = stream.cursor;
     let text = stream.record(0x0200)?;
     Ok((start..stream.cursor, text))
+}
+
+fn read_control_font(bytes: &[u8], class: u16) -> Result<crate::vba_host::form_fonts::FormFont, String> {
+    use crate::vba_host::form_fonts::FormFont;
+
+    let (_, mut text) = control_text_props(bytes, class)?;
+    let (mask, fields) = text.fields(&TEXT_PROPS_FIELDS)?;
+    let mut font = FormFont::default();
+    if mask & 1 != 0 {
+        font.family = text.string(fields[0])?;
+    }
+    if mask & (1 << 2) != 0 {
+        if fields[2] > 4_294_967 {
+            return Err(invalid());
+        }
+        font.size = i64::from(fields[2]) * 500;
+    }
+    if mask & (1 << 4) != 0 {
+        font.charset = fields[4] as i16;
+    }
+    if mask & (1 << 7) != 0 {
+        font.weight = fields[7] as i16;
+    }
+    let effects = fields[1];
+    if effects & 1 != 0 {
+        font.weight = font.weight.max(700);
+    }
+    font.italic = effects & 2 != 0;
+    font.underline = effects & 4 != 0;
+    font.strikethrough = effects & 8 != 0;
+    Ok(font)
 }
 
 fn read_control_text_alignment(bytes: &[u8], class: u16) -> Result<crate::vba_host::FormTextAlign, String> {
@@ -8054,6 +8092,30 @@ End Sub
         assert!(settings.option_style);
         data[18] = 2;
         assert!(read_morph_control(&mut Reader::new(&data), combo).is_err());
+    }
+
+    #[test]
+    fn vba_userform_caption_reads_font_properties_from_textprops() {
+        let original = super::new_control_object(super::NewControl::CommandButton, "CommandButton1").unwrap();
+        let mut object = original;
+        let (range, _) = super::control_text_props(&object, 17).unwrap();
+        let mut body = Vec::new();
+        body.extend(0x97_u32.to_le_bytes()); // Name, effects, height, charset and weight.
+        body.extend((0x8000_0000_u32 | 4).to_le_bytes());
+        body.extend(0x0e_u32.to_le_bytes());
+        body.extend(225_u32.to_le_bytes());
+        body.extend([128, 0]);
+        body.extend(600_u16.to_le_bytes());
+        body.extend(b"Test");
+        let mut record = vec![0, 2];
+        record.extend((body.len() as u16).to_le_bytes());
+        record.extend(body);
+        object.splice(range, record);
+
+        let font = super::read_control_font(&object, 17).unwrap();
+        assert_eq!(font.family, "Test");
+        assert_eq!((font.size, font.weight, font.charset), (112_500, 600, 128));
+        assert!(font.italic && font.underline && font.strikethrough);
     }
 
     #[test]

@@ -3043,6 +3043,7 @@ fn render_controls(
                 .id(("vba-form-label", index))
                 .size_full()
                 .text_align(control.editing.text_align.rendered())
+                .when_some(control.editing.font.as_ref(), |label, font| font.caption(label, 4. / 3.))
                 .overflow_hidden()
                 .when(control.editing.caption_wrap == Some(false), |label| {
                     label.whitespace_nowrap()
@@ -3106,6 +3107,7 @@ fn render_controls(
                     div()
                         .min_w_0()
                         .overflow_hidden()
+                        .when_some(control.editing.font.as_ref(), |label, font| font.caption(label, 4. / 3.))
                         .when(control.editing.caption_wrap != Some(true), |label| {
                             label.whitespace_nowrap()
                         })
@@ -3456,7 +3458,12 @@ fn render_controls(
                     action_button(id)
                 };
                 button
-                    .label(control.caption.clone())
+                    .accessibility_label(control.caption.clone())
+                    .child(
+                        div().overflow_hidden()
+                            .when_some(control.editing.font.as_ref(), |label, font| font.caption(label, 4. / 3.))
+                            .child(control.caption.clone()),
+                    )
                     .when(selected.is_none(), |button| button.bg(rgb(0xd6dce5)))
                     .disabled(disabled)
                     .w_full()

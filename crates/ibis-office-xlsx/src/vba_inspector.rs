@@ -8605,6 +8605,42 @@ End Sub
     }
 
     #[test]
+    fn vba_userform_font_aliases_update_the_caption_on_the_loaded_instance() {
+        let project = super::writer::create_workbook_project(r#"
+Sub Main()
+    Dim aliasFont As Object
+    Load UserForm1
+    Set aliasFont = UserForm1.Label1.Font
+    Debug.Print VarType(aliasFont.Size), TypeName(aliasFont)
+    With UserForm1.Label1.Font
+        .Name = "Arial"
+        .Size = 11.25
+        .Bold = True
+        .Italic = True
+        .Underline = True
+    End With
+    Debug.Print aliasFont.Name, aliasFont.Size, aliasFont.Weight, aliasFont.Italic, aliasFont.Underline
+    On Error Resume Next
+    aliasFont.Size = -1
+    Debug.Print Err.Number, aliasFont.Size
+    Unload UserForm1
+End Sub
+"#, "ThisWorkbook", &[])
+            .and_then(super::writer::append_blank_form)
+            .and_then(|project| super::writer::edit_form_controls(
+                project, "UserForm1", &super::form::ControlEdit::Append(super::form::NewControl::Label),
+            ))
+            .unwrap();
+        let modules = inspect_project(project).unwrap();
+        let module = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, module, &[]).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["6\tStdFont", "Arial\t11.25\t700\tTrue\tTrue", "380\t11.25"]);
+    }
+
+    #[test]
     fn vba_userform_show_modal_comes_from_the_saved_vbframe() {
         let program = r#"
 Public Sub Main()

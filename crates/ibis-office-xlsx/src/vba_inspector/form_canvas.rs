@@ -2,6 +2,7 @@
 
 use std::{cell::Cell, rc::Rc};
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::RopeExt as _;
@@ -23,6 +24,7 @@ struct Tile {
     site: usize,
     caption: String,
     text_alignment: crate::vba_host::FormTextAlign,
+    font: Option<crate::vba_host::form_fonts::FormFont>,
     width: f64,
     height: f64,
 }
@@ -78,6 +80,7 @@ impl Designer {
                         caption: caption.to_owned(),
                         text_alignment: control
                             .map_or_else(Default::default, |control| control.editing.text_align),
+                        font: control.and_then(|control| control.editing.font.clone()),
                         width,
                         height,
                     }
@@ -284,6 +287,7 @@ pub(super) fn render(
             .text_xs()
             .px_1()
             .text_align(tile.text_alignment.rendered())
+            .when_some(tile.font.as_ref(), |element, font| font.caption(element, scale))
             .child(tile.caption.clone());
         let tile_view = if read_only {
             tile_view

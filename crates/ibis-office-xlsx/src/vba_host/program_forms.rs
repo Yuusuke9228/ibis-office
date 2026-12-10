@@ -11,7 +11,7 @@ use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use super::{
     CONTROL_HANDLE_MASK, CONTROLS_HANDLE_MASK, ControlKind, FORM_OBJECT, RuntimeControl,
-    RuntimeForm, WorksheetHost, tab_strip,
+    RuntimeForm, WorksheetHost, form_fonts, tab_strip,
 };
 
 // Ordinary workbook object pools in this block use compact low offsets.
@@ -185,6 +185,10 @@ impl Registry {
         let form = self.instances.get(&target.instance)?;
         if target.local == FORM_OBJECT {
             return Some("UserForm");
+        }
+        if let Some(index) = form_fonts::index(target.local) {
+            return (form.contains_control(index) && form_fonts::supports_font(form.controls[index].kind))
+                .then_some("StdFont");
         }
         if let Some(id) = tab_strip::collection(target.local) {
             return Some(if form.controls.get(id)?.kind == ControlKind::MultiPage {

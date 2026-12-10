@@ -167,6 +167,7 @@ enum Kind {
     Label,
     Control,
     Dictionary,
+    StdFont,
     FileSystemObject,
     File,
     Folder,
@@ -213,6 +214,12 @@ fn members(kind: Kind) -> &'static [Member] {
     match kind {
         ReturnInteger => const { &[property("Value", "Integer")] },
         ReturnSingle => const { &[property("Value", "Single")] },
+        StdFont => const { &[
+            property("Name", "String"), property("Size", "Currency"),
+            property("Bold", "Boolean"), property("Italic", "Boolean"),
+            property("Underline", "Boolean"), property("Strikethrough", "Boolean"),
+            property("Weight", "Integer"), property("Charset", "Integer"),
+        ] },
         FileSystemObject => const { &[
             property("BuildPath", "(Path As String, Name As String) As String"),
             property("FileExists", "(FileSpec As String) As Boolean"),
@@ -2146,6 +2153,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
+                    member("Font", StdFont),
                     property("Parent", "Object"),
                     property("Caption", "String"),
                     property("Value", "Variant"),
@@ -2186,6 +2194,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("Enabled", "Boolean"),
                 property("Visible", "Boolean"),
                 property("Parent", "Object"),
+                member("Font", StdFont),
                 property("WordWrap", "Boolean"),
                 property("Accelerator", "String"),
                 property("TabIndex", "Integer"),
@@ -2196,7 +2205,7 @@ fn members(kind: Kind) -> &'static [Member] {
             ];
             match kind {
                 CommandButton => CONTROL_MEMBERS,
-                Label => &CONTROL_MEMBERS[..7],
+                Label => &CONTROL_MEMBERS[..8],
                 _ => &CONTROL_MEMBERS[..5],
             }
         }
@@ -2382,6 +2391,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "label" => Kind::Label,
         "collection" => Kind::Collection,
         "dictionary" => Kind::Dictionary,
+        "stdfont" => Kind::StdFont,
         "filesystemobject" => Kind::FileSystemObject,
         "file" => Kind::File,
         "folder" => Kind::Folder,
