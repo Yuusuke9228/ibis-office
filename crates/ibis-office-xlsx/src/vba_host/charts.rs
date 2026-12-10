@@ -25,6 +25,8 @@ mod groups;
 pub(super) mod points;
 #[path = "charts/labels.rs"]
 pub(super) mod labels;
+#[path = "charts/series_formula.rs"]
+mod series_formula;
 
 const COLLECTION_BASE: u64 = 1 << 49;
 const OBJECT_BASE: u64 = 1 << 50;
@@ -526,6 +528,22 @@ impl WorksheetHost<'_> {
             "creator" => Value::Long(XL_CREATOR_CODE),
             "name" => Value::Text(series.name.clone()),
             "plotorder" => Value::Long(order as i32 + 1),
+            "formula" | "formulalocal" | "formular1c1" | "formular1c1local" => {
+                let r1c1 = name.contains("r1c1");
+                let separators = name.ends_with("local").then(|| super::formula_local::Separators::for_host(self));
+                let name = separators.map_or("SERIES", |settings| series_formula::local_name(settings.axis_letters()));
+                let formula = series_formula::read(series, chart.cell_refs.get(index), kind, order + 1, name);
+                let formula = if r1c1 {
+                    ibis_calc::formula::formula_to_r1c1(&formula, None)
+                        .ok_or_else(|| HostError::new(1004, "Series formula contains a relative reference"))?
+                } else {
+                    formula
+                };
+                Value::Text(match separators {
+                    Some(settings) => settings.localize_references(formula, r1c1),
+                    None => formula,
+                })
+            }
             "hasdatalabels" => Value::Boolean(series.labels.is_some()),
             "values" => series_array(series.values.iter().map(number).collect())?,
             "bubblesizes" if matches!(kind, ChartType::Bubble { .. }) => {
@@ -1278,16 +1296,40 @@ impl WorksheetHost<'_> {
             .cell_refs
             .resize_with(series_count, Default::default);
         let reference = updated.cell_refs.get_mut(index).ok_or_else(missing_chart)?;
-        let (kind, series) = updated
+        let (order, kind, series) = updated
             .groups
             .iter_mut()
             .flat_map(|group| {
                 let kind = group.kind;
-                group.series.iter_mut().map(move |series| (kind, series))
+                group.series.iter_mut().enumerate().map(move |(order, series)| (order, kind, series))
             })
             .nth(index)
             .ok_or_else(missing_chart)?;
         let relink = match (name, value) {
+            ("formula" | "formulalocal" | "formular1c1" | "formular1c1local", Value::Text(formula)) => {
+                let r1c1 = name.contains("r1c1");
+                let (formula, local) = if name.ends_with("local") {
+                    let settings = super::formula_local::Separators::for_host(self);
+                    (settings.invariant_references(formula, r1c1), series_formula::local_name(settings.axis_letters()))
+                } else {
+                    (formula, "SERIES")
+                };
+                let formula = if r1c1 {
+                    ibis_calc::formula::absolute_formula_from_r1c1(&formula)
+                        .ok_or_else(|| HostError::new(1004, "Series formula requires absolute references"))?
+                } else {
+                    formula
+                };
+                series_formula::write(
+                    self.staged.presentation(), sheet, &formula, local, series, reference,
+                    series_formula::Plot {
+                        kind,
+                        order: order + 1,
+                        multi_level_axis: chart.axes.iter().any(|axis| !axis.category_levels.is_empty()),
+                    },
+                )?;
+                true
+            }
             ("name", Value::Text(label)) => {
                 if let Some(formula) = label.strip_prefix('=') {
                     let (title, reference_text) =
@@ -1353,7 +1395,7 @@ impl WorksheetHost<'_> {
                 reference.categories = None;
                 false
             }
-            ("name" | "values" | "xvalues" | "bubblesizes", _) => {
+            ("formula" | "formulalocal" | "formular1c1" | "formular1c1local" | "name" | "values" | "xvalues" | "bubblesizes", _) => {
                 return Err(HostError::new(13, "Invalid series property value"));
             }
             _ => return Err(HostError::new(438, "Unsupported series property")),
@@ -1497,11 +1539,8 @@ fn series_title_reference(
         .and_then(|name| name.strip_suffix('\''))
         .map_or_else(|| sheet.to_owned(), |name| name.replace("''", "'"))
         .to_lowercase();
-    let actual = book
-        .slides
-        .iter()
-        .filter_map(|slide| slide.name.as_deref())
-        .find(|sheet| sheet.to_lowercase() == name)
+    let actual = ibis_doc_model::sheet_calc::worksheet_tabs(book)
+        .find_map(|(sheet, candidate)| (sheet.is_some() && candidate.to_lowercase() == name).then_some(candidate))
         .ok_or_else(invalid)?;
     let quoted = ibis_formats::quote_sheet(actual);
     let worksheet = ibis_formats::sheet_of(book, &quoted).ok_or_else(invalid)?;
@@ -2937,6 +2976,85 @@ Sub InspectLayout()
 End Sub
 "#, "InspectLayout", &[]).unwrap();
         assert_eq!(result.immediate_output, ["True"]);
+    }
+
+    #[test]
+    fn vba_chart_series_formula_updates_linked_and_literal_points_atomically() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Configure()
+    Dim data As Series
+    Range("H1:H3").Value2 = Application.Transpose(Array("Amount", 12, 15))
+    Set data = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    data.Formula = "=SERIES(Sheet1!$H$1,{""North, East"",""South""},Sheet1!$H$2:$H$3,1)"
+    Call ReadBack
+    On Error Resume Next
+    data.Formula = "=SERIES(""Bad"",{1,2},Sheet1!$H$2:$I$3,1)"
+    Debug.Print Err.Number, data.Name
+End Sub
+Sub ReadBack()
+    Dim data As Series, points As Variant
+    Set data = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Debug.Print data.Formula
+    points = data.Values
+    Debug.Print data.Name, points(1), points(2)
+End Sub
+"#;
+        let linked = r#"=SERIES(Sheet1!$H$1,{"North, East","South"},Sheet1!$H$2:$H$3,1)"#;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "Configure", &[]).unwrap();
+        assert_eq!(result.immediate_output, [linked, "Amount\t12\t15", "1004\tAmount"]);
+        assert_eq!(workbook.undo_len(), 1);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut workbook = Document::new(open(saved).unwrap().presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, [linked, "Amount\t12\t15"]);
+    }
+
+    #[test]
+    fn vba_chart_series_formula_local_uses_absolute_r1c1_and_bubble_sizes() {
+        use super::super::{WorkbookEventRuntime, WorkbookExecution};
+
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Bubble)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Configure()
+    Dim data As Series, points As Variant
+    Range("H1:H3").Value2 = Application.Transpose(Array("Amount", 12, 15))
+    Set data = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    data.FormulaR1C1Local = "=SERIE(Sheet1!L1C8;{1,5\2};Sheet1!L2C8:L3C8;1;{10\20})"
+    Debug.Print data.FormulaR1C1Local
+    Debug.Print data.FormulaR1C1
+    points = data.XValues
+    Debug.Print points(1) = 1.5, points(2) = 2
+    On Error Resume Next
+    data.FormulaR1C1 = "=SERIES(Sheet1!R[1]C8,{1,2},Sheet1!R2C8:R3C8,1,{10,20})"
+    Debug.Print Err.Number, data.Name
+End Sub
+"#;
+        let mut runtime = WorkbookEventRuntime::default();
+        runtime.set_regional_test_profile("fr-CA", true);
+        let mut runner = WorkbookMacro::load(code).unwrap();
+        let result = runtime.dispatch(
+            &mut workbook, sheet,
+            WorkbookExecution::Procedure {
+                runner: &mut runner, procedure: "Configure", form: None, arguments: &mut [],
+            },
+            &mut Default::default(), None, &mut true,
+        ).unwrap();
+        assert_eq!(result.immediate_output, [
+            r#"=SERIE(Sheet1!L1C8;{1,5\2};Sheet1!L2C8:L3C8;1;{10\20})"#,
+            "=SERIES(Sheet1!R1C8,{1.5,2},Sheet1!R2C8:R3C8,1,{10,20})",
+            "True\tTrue",
+            "1004\tAmount",
+        ]);
+        let slide = &workbook.presentation().slides[0];
+        let shape = super::chart_shapes(slide).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        assert_eq!(chart.groups[0].series[0].bubble_sizes.iter().flatten().map(|n| n.0).collect::<Vec<_>>(), [10., 20.]);
     }
 
     #[test]

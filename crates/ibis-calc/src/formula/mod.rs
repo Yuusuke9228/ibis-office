@@ -772,6 +772,15 @@ pub fn relabel_r1c1_formula(formula: &str, from: [char; 2], to: [char; 2]) -> Op
 /// Convert a formula from R1C1 to A1 without changing quoted text, function
 /// names, sheet names or structured references. The anchor is zero-based.
 pub fn formula_from_r1c1(formula: &str, anchor: (u32, u32)) -> Option<String> {
+    convert_formula_from_r1c1(formula, Some(anchor))
+}
+
+/// Convert a full R1C1 formula with absolute references and no cell anchor.
+pub fn absolute_formula_from_r1c1(formula: &str) -> Option<String> {
+    convert_formula_from_r1c1(formula, None)
+}
+
+fn convert_formula_from_r1c1(formula: &str, anchor: Option<(u32, u32)>) -> Option<String> {
     let tokens = tokenize(formula).ok()?;
     let endpoint = |index: usize| {
         let (end, next) = r1c1_endpoint_at(formula, &tokens, index, ['R', 'C'])?;
@@ -805,11 +814,11 @@ pub fn formula_from_r1c1(formula: &str, anchor: (u32, u32)) -> Option<String> {
             .filter(|token| token.token == Token::Op(Op::Range))
             .and_then(|_| endpoint(next + 1));
         if let Some((other, end, next)) = other {
-            output.push_str(&convert_r1c1_reference(&format!("{reference}:{other}"), Some(anchor), true)?);
+            output.push_str(&convert_r1c1_reference(&format!("{reference}:{other}"), anchor, true)?);
             copied = end;
             index = next;
         } else {
-            output.push_str(&convert_r1c1_reference(reference, Some(anchor), true)?);
+            output.push_str(&convert_r1c1_reference(reference, anchor, true)?);
             copied = end;
             index = next;
         }
