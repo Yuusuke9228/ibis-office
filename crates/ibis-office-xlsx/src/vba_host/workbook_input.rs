@@ -162,6 +162,15 @@ pub(super) fn modified_time(workbook: Option<&str>, input: &str) -> Result<Syste
         .map_err(file_error)
 }
 
+pub(super) fn qualified_path(workbook: Option<&str>, input: &str) -> Result<PathBuf, HostError> {
+    let root = workbook_root(workbook)?;
+    let request = Path::new(input);
+    if request == Path::new(".") || workbook.and_then(|path| Path::new(path).parent()) == Some(request) {
+        return Ok(root);
+    }
+    Ok(root.join(permitted_name(&root, request)?))
+}
+
 pub(super) fn attributes(workbook: Option<&str>, input: &str) -> Result<i16, HostError> {
     let root = workbook_root(workbook)?;
     let name = permitted_name(&root, Path::new(input))?;

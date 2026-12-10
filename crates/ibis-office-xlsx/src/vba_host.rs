@@ -121,6 +121,8 @@ mod fixed_format;
 mod program_settings;
 #[cfg(windows)]
 mod recordset;
+#[path = "vba_host/file_system_object.rs"]
+mod file_system_object;
 #[path = "vba_host/webservice.rs"]
 mod webservice;
 #[path = "vba_host/worksheet_function_catalog.rs"]
@@ -2178,6 +2180,7 @@ impl WorkbookEventRuntime {
 
 #[derive(Default)]
 struct RangeObjects {
+    file_system_objects: file_system_object::Objects,
     addin_caller_lifetime: Rc<()>,
     addin_callers: addins::CallerRegistry,
     custom_property_handles: document_properties::CustomHandles,
@@ -4081,6 +4084,9 @@ impl WorksheetHost<'_> {
                 return Err(HostError::new(429, "This workbook host cannot create remote COM objects"));
             }
             _ => return Err(HostError::new(13, "CreateObject requires a server name")),
+        }
+        if class.eq_ignore_ascii_case("Scripting.FileSystemObject") {
+            return self.ranges.file_system_objects.create().map(Some);
         }
         #[cfg(windows)]
         {
@@ -8204,6 +8210,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if self.ranges.file_system_objects.contains(object) {
+            return Some("FileSystemObject");
+        }
         if self.header_footer_picture_object(object).is_some() {
             return Some("Graphic");
         }
@@ -8995,6 +9004,9 @@ impl Host for WorksheetHost<'_> {
         if object_type == Some("Outline") && name == "showlevels" {
             return &["rowlevels", "columnlevels"];
         }
+        if object_type == Some("FileSystemObject") {
+            return file_system_object::parameters(name);
+        }
         if matches!(object_type, Some("WorksheetFunction" | "Application"))
             && let Some(function) = worksheet_functions::function(name)
         {
@@ -9355,6 +9367,9 @@ impl Host for WorksheetHost<'_> {
                 return self.edit_tabs(strip, name, arguments).map(Some);
             }
             return self.tab_member(object, name, arguments);
+        }
+        if self.ranges.file_system_objects.contains(object) {
+            return file_system_object::member(self.book_path.as_deref(), name, arguments);
         }
         if object == WORKSHEET_FUNCTION_OBJECT {
             return match (name, arguments) {

@@ -163,6 +163,7 @@ enum Kind {
     Label,
     Control,
     Dictionary,
+    FileSystemObject,
     RegExp,
     RegExpMatches,
     RegExpMatch,
@@ -203,6 +204,17 @@ fn members(kind: Kind) -> &'static [Member] {
     match kind {
         ReturnInteger => const { &[property("Value", "Integer")] },
         ReturnSingle => const { &[property("Value", "Single")] },
+        FileSystemObject => const { &[
+            property("BuildPath", "(Path As String, Name As String) As String"),
+            property("FileExists", "(FileSpec As String) As Boolean"),
+            property("FolderExists", "(FolderSpec As String) As Boolean"),
+            property("GetAbsolutePathName", "(PathSpec As String) As String"),
+            property("GetBaseName", "(PathSpec As String) As String"),
+            property("GetDriveName", "(PathSpec As String) As String"),
+            property("GetExtensionName", "(PathSpec As String) As String"),
+            property("GetFileName", "(PathSpec As String) As String"),
+            property("GetParentFolderName", "(PathSpec As String) As String"),
+        ] },
         Err => {
             const {
                 &[
@@ -2283,6 +2295,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "label" => Kind::Label,
         "collection" => Kind::Collection,
         "dictionary" => Kind::Dictionary,
+        "filesystemobject" => Kind::FileSystemObject,
         "regexp" => Kind::RegExp,
         "matchcollection" => Kind::RegExpMatches,
         "match" => Kind::RegExpMatch,

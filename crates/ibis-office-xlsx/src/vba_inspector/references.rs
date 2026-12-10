@@ -491,6 +491,15 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
             continue;
         };
         let library = reference.name.as_deref().unwrap_or(library);
+        if program_id == "Scripting.Dictionary" {
+            for name in [format!("{library}.FileSystemObject"), "FileSystemObject".into()] {
+                classes.push(ibis_vba::AutomationClass {
+                    name,
+                    program_id: "Scripting.FileSystemObject".into(),
+                    object_type: "FileSystemObject".into(),
+                });
+            }
+        }
         for name in [format!("{library}.{class}"), class.to_owned()] {
             classes.push(ibis_vba::AutomationClass {
                 name,

@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use ibis_vba::{HostError, ObjectHandle, Value};
+
+const BASE: u64 = (1 << 58) | (1 << 49);
+const MAX_OBJECTS: u64 = 4096;
+
+#[derive(Default)]
+pub(super) struct Objects(u64);
+
+impl Objects {
+    pub(super) fn create(&mut self) -> Result<Value, HostError> {
+        if self.0 == MAX_OBJECTS {
+            return Err(HostError::new(28, "VBA FileSystemObject limit exceeded"));
+        }
+        let handle = ObjectHandle(BASE + self.0);
+        self.0 += 1;
+        Ok(Value::Object(handle))
+    }
+
+    pub(super) fn contains(&self, handle: ObjectHandle) -> bool {
+        (BASE..BASE + self.0).contains(&handle.0)
+    }
+}
+
+pub(super) fn parameters(name: &str) -> &'static [&'static str] {
+    match name {
+        "buildpath" => &["path", "name"],
+        "fileexists" => &["filespec"],
+        "folderexists" => &["folderspec"],
+        "getabsolutepathname"
+        | "getbasename"
+        | "getdrivename"
+        | "getextensionname"
+        | "getfilename"
+        | "getparentfoldername" => &["pathspec"],
+        _ => &[],
+    }
+}
+
+pub(super) fn member(
+    workbook: Option<&str>,
+    name: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, HostError> {
+    let parameters = parameters(name);
+    if parameters.is_empty() {
+        return Ok(None);
+    }
+    if arguments.len() > parameters.len() {
+        return Err(HostError::new(450, "Too many FileSystemObject arguments"));
+    }
+    let text = |index| match arguments.get(index) {
+        Some(Value::Text(text)) => Ok(text.as_str()),
+        Some(Value::Empty) => Ok(""),
+        Some(Value::Null) => Err(HostError::new(94, "Invalid use of Null")),
+        Some(Value::Missing) | None => {
+            Err(HostError::new(449, "Missing FileSystemObject argument"))
+        }
+        _ => Err(HostError::new(13, "A file path must be a string")),
+    };
+    let path = text(0)?;
+    let drive = drive_name(path);
+    let tail = path[drive.len()..].trim_end_matches(['/', '\\']);
+    let leaf = tail.rsplit(['/', '\\']).next().unwrap_or_default();
+    let (base, extension) = leaf.rsplit_once('.').unwrap_or((leaf, ""));
+    Ok(Some(match name {
+        "getfilename" => Value::Text(leaf.into()),
+        "getbasename" => Value::Text(base.into()),
+        "getextensionname" => Value::Text(extension.into()),
+        "getdrivename" => Value::Text(drive.into()),
+        "getparentfoldername" => {
+            let parent = tail
+                .rfind(['/', '\\'])
+                .map_or(drive, |index| &path[..drive.len() + index.max(1)]);
+            Value::Text(parent.into())
+        }
+        "buildpath" => {
+            let name = text(1)?;
+            let separator = if !cfg!(windows) && path.contains('/') && !path.contains('\\') {
+                '/'
+            } else {
+                '\\'
+            };
+            let mut result = path.to_owned();
+            if !path.is_empty()
+                && !name.is_empty()
+                && !path.ends_with(['/', '\\', ':'])
+                && !name.starts_with(['/', '\\'])
+            {
+                result.push(separator);
+            }
+            result.push_str(name);
+            Value::Text(result)
+        }
+        "fileexists" | "folderexists" => {
+            Value::Boolean(path_exists(workbook, path, name == "folderexists"))
+        }
+        "getabsolutepathname" => Value::Text(absolute_path(workbook, path)?),
+        _ => unreachable!(),
+    }))
+}
+
+fn drive_name(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if let [letter, b':', ..] = bytes
+        && letter.is_ascii_alphabetic()
+    {
+        return &path[..2];
+    }
+    if let Some(tail) = path
+        .strip_prefix("\\\\")
+        .or_else(|| path.strip_prefix("//"))
+    {
+        let mut components = tail.splitn(3, ['/', '\\']);
+        if let (Some(server), Some(share)) = (components.next(), components.next())
+            && !server.is_empty()
+            && !share.is_empty()
+        {
+            return &path[..3 + server.len() + share.len()];
+        }
+    }
+    ""
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn absolute_path(workbook: Option<&str>, path: &str) -> Result<String, HostError> {
+    Ok(super::workbook_input::qualified_path(workbook, path)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+#[cfg(target_family = "wasm")]
+fn absolute_path(_: Option<&str>, _: &str) -> Result<String, HostError> {
+    Err(HostError::new(70, "The file system is unavailable"))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn path_exists(workbook: Option<&str>, input: &str, want_directory: bool) -> bool {
+    use std::path::Path;
+    if want_directory
+        && (input == "."
+            || workbook.and_then(|path| Path::new(path).parent()) == Some(Path::new(input)))
+    {
+        return super::workbook_input::qualified_path(workbook, input).is_ok();
+    }
+    super::workbook_input::attributes(workbook, input)
+        .is_ok_and(|attributes| (attributes & 16 != 0) == want_directory)
+}
+
+#[cfg(target_family = "wasm")]
+fn path_exists(_: Option<&str>, _: &str, _: bool) -> bool {
+    false
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_file_system_object_supports_named_path_arguments_and_workbook_local_metadata() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("source.csv"), b"x\n").unwrap();
+        std::fs::create_dir(folder.path().join("sub")).unwrap();
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(
+            folder
+                .path()
+                .join("Macros.xlsm")
+                .to_string_lossy()
+                .into_owned(),
+        ));
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub Check()
+    Dim fs As Object, other As Object
+    Set fs = CreateObject("Scripting.FileSystemObject")
+    Set other = CreateObject("Scripting.FileSystemObject")
+    Debug.Print TypeName(fs), fs Is other
+    Debug.Print fs.GetFileName(PathSpec:="C:\temp\a.test.csv"), fs.GetBaseName("C:\temp\a.test.csv")
+    Debug.Print fs.GetExtensionName("C:\temp\a.test.csv"), fs.GetParentFolderName("C:\temp\a.test.csv")
+    Debug.Print fs.GetDriveName("\\srv\share\report.xlsx"), fs.GetFileName("C:")
+    Debug.Print fs.BuildPath(Name:="source.csv", Path:="C:\temp"), fs.FileExists(FileSpec:="source.csv")
+    Debug.Print fs.FolderExists("sub"), fs.FolderExists("."), fs.FileExists("sub")
+    Debug.Print fs.FileExists("../source.csv"), fs.GetFileName(fs.GetAbsolutePathName("source.csv"))
+    On Error Resume Next
+    Debug.Print fs.GetAbsolutePathName("../source.csv")
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, code, "Check", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "FileSystemObject\tFalse",
+                "a.test.csv\ta.test",
+                "csv\tC:\\temp",
+                "\\\\srv\\share\t",
+                "C:\\temp\\source.csv\tTrue",
+                "True\tTrue\tFalse",
+                "False\tsource.csv",
+                "70",
+            ]
+        );
+    }
+}
