@@ -32,6 +32,7 @@ enum Language {
     Persian,
     PortugueseBrazil,
     Spanish,
+    Swedish,
     Turkish,
 }
 
@@ -440,6 +441,9 @@ impl Regional {
         if self.language == Language::Dutch && self.overrides.is_none() && self.hijri.is_none() {
             return format!("{day} {} {year}", self.month_name(month, true));
         }
+        if self.language == Language::Swedish && self.overrides.is_none() && self.hijri.is_none() {
+            return format!("{day} {} {year}", self.month_name(month, true));
+        }
         let year = year.rem_euclid(100);
         if windows_formats && self.language == Language::Japanese {
             return format!("{year:02}-{month:02}-{day:02}");
@@ -502,7 +506,7 @@ impl Regional {
             }
             (Language::German, _, false) if self.swiss_german() => "%d.%m.%Y",
             (Language::German, _, false) => "%d/%m/%Y",
-            (Language::Dutch | Language::French | Language::Italian, _, true) => {
+            (Language::Dutch | Language::French | Language::Italian | Language::Swedish, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
                 return Ok(format!("{weekday} {} {month} {}", date.day(), date.year()));
@@ -668,6 +672,14 @@ impl Regional {
                 "januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus",
                 "september", "oktober", "november", "december",
             ][index].into(),
+            (Language::Swedish, true) => [
+                "jan.", "feb.", "mars", "apr.", "maj", "juni", "juli", "aug.", "sep.", "okt.",
+                "nov.", "dec.",
+            ][index].into(),
+            (Language::Swedish, false) => [
+                "januari", "februari", "mars", "april", "maj", "juni", "juli", "augusti",
+                "september", "oktober", "november", "december",
+            ][index].into(),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
             (Language::Italian, true) => ITALIAN_SHORT[index].into(),
@@ -697,6 +709,7 @@ impl Regional {
                     | Language::Italian
                     | Language::PortugueseBrazil
                     | Language::Spanish
+                    | Language::Swedish
                     | Language::Turkish
             )
         {
@@ -789,6 +802,10 @@ impl Regional {
                 "zondag", "maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag",
             ][index].into(),
             (Language::Korean, false) => ["일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"][index].into(),
+            (Language::Swedish, true) => ["sön", "mån", "tis", "ons", "tor", "fre", "lör"][index].into(),
+            (Language::Swedish, false) => [
+                "söndag", "måndag", "tisdag", "onsdag", "torsdag", "fredag", "lördag",
+            ][index].into(),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
             (Language::Italian, true) => ITALIAN_SHORT[index].into(),
@@ -858,7 +875,8 @@ impl Regional {
             || {
                 match (self.language, self.date_order) {
                     (Language::German | Language::Korean | Language::Turkish, _) => '.',
-                    (Language::Dutch, _) | (Language::French, DateOrder::YearMonthDay) => '-',
+                    (Language::Dutch | Language::Swedish, _)
+                    | (Language::French, DateOrder::YearMonthDay) => '-',
                     _ => '/',
                 }
             },
@@ -1110,7 +1128,8 @@ impl Regional {
                     );
                 let space = match (self.language, suffix) {
                     (Language::German, false) if swiss_money && !sign_after_symbol => Some('\u{a0}'),
-                    (Language::French, true) | (Language::Dutch | Language::PortugueseBrazil, false) => {
+                    (Language::French | Language::Swedish, true)
+                    | (Language::Dutch | Language::PortugueseBrazil, false) => {
                         Some('\u{a0}')
                     }
                     (_, true) => Some(' '),
@@ -1131,8 +1150,9 @@ impl Regional {
         let percent_prefix =
             percent && self.language == Language::Turkish && self.overrides.is_none();
         let mut output = String::with_capacity(rendered.len() + 8);
+        let minus = if self.language == Language::Swedish { '−' } else { '-' };
         if negative && !sign_after_symbol {
-            output.push(if parentheses { '(' } else { '-' });
+            output.push(if parentheses { '(' } else { minus });
         }
         if percent_prefix {
             output.push('%');
@@ -1150,7 +1170,7 @@ impl Regional {
             output.push_str(symbol);
         }
         if percent && !percent_prefix {
-            if self.language == Language::French {
+            if matches!(self.language, Language::French | Language::Swedish) {
                 output.push('\u{a0}');
             }
             output.push('%');
@@ -1181,6 +1201,9 @@ impl Regional {
         }
         if self.language == Language::Turkish {
             return (1, 1);
+        }
+        if self.language == Language::Swedish {
+            return (1, 4);
         }
         match self.date_order {
             DateOrder::DayMonthYear => (1, 4),
@@ -1308,6 +1331,13 @@ impl Regional {
                         '.',
                         &["€", "EUR"],
                     ),
+                    (Some("sv"), Some("SE") | None) => (
+                        Language::Swedish,
+                        DateOrder::YearMonthDay,
+                        ',',
+                        '\u{a0}',
+                        &["kr", "SEK"],
+                    ),
                     (Some("tr"), Some("TR") | None) => (
                         Language::Turkish,
                         DateOrder::DayMonthYear,
@@ -1369,10 +1399,23 @@ impl Regional {
             (false, number)
         };
         number = unwrapped;
-        if negative_parentheses && number.starts_with(['-', '+']) {
+        let strip_minus = |text: &'a str| {
+            text.strip_prefix('-').or_else(|| {
+                if let Some(settings) = &self.overrides {
+                    (!settings.negative_sign.is_empty())
+                        .then(|| text.strip_prefix(&settings.negative_sign))
+                        .flatten()
+                } else if self.language == Language::Swedish {
+                    text.strip_prefix('−')
+                } else {
+                    None
+                }
+            })
+        };
+        if negative_parentheses && (strip_minus(number).is_some() || number.starts_with('+')) {
             return Err(MISMATCH);
         }
-        let mut sign = if let Some(rest) = number.strip_prefix('-') {
+        let mut sign = if let Some(rest) = strip_minus(number) {
             number = rest.trim_start();
             "-"
         } else if let Some(rest) = number.strip_prefix('+') {
@@ -1395,11 +1438,13 @@ impl Regional {
             };
             if let Some(magnitude) = magnitude {
                 number = magnitude.trim();
-                if let Some(rest) = number.strip_prefix(['-', '+']) {
+                let signed = strip_minus(number).map(|rest| ("-", rest))
+                    .or_else(|| number.strip_prefix('+').map(|rest| ("+", rest)));
+                if let Some((prefix, rest)) = signed {
                     if !sign.is_empty() {
                         return Err(MISMATCH);
                     }
-                    sign = &number[..1];
+                    sign = prefix;
                     number = rest.trim_start();
                 }
             }
@@ -1607,6 +1652,31 @@ mod tests {
             Value::Currency(-12_345_000),
         );
         assert_eq!(regional.negative_currency_style(), 2);
+        assert_eq!(regional.week_defaults(), (1, 4));
+    }
+
+    #[test]
+    fn swedish_fallback_formats_and_parses_calendar_and_currency() {
+        let locale = "sv-SE".parse().unwrap();
+        let mut regional = Regional::from_locale(Some(&locale));
+        regional.overrides = None;
+        let day = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
+        assert_eq!(regional.format_date(day, true).unwrap(), "onsdag 18 september 2024");
+        assert_eq!(regional.format_date(day, false).unwrap(), "2024-09-18");
+        assert_eq!(regional.format_medium_date_parts(2024, 9, 18, false), "18 sep. 2024");
+        let serial = crate::date::parse_localized("18 SEPTEMBER 2024", &regional).unwrap();
+        assert_eq!(
+            crate::date::DatePicture::parse("ddd dd/mmm/yyyy").unwrap()
+                .format(serial, &regional, 1, 4).unwrap(),
+            "ons 18-sep.-2024",
+        );
+        let text = regional.format_worksheet_currency("-1234.50");
+        assert_eq!(text, "−1\u{a0}234,50\u{a0}kr");
+        assert_eq!(
+            regional.prepare_conversion(Value::Text(text), &Type::Currency)
+                .unwrap().convert(&Type::Currency).unwrap(),
+            Value::Currency(-12_345_000),
+        );
         assert_eq!(regional.week_defaults(), (1, 4));
     }
 

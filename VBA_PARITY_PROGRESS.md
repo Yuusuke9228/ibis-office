@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- The Swedish VBA locale fallback now supplies localized dates, weekday and month names, ISO-style short dates, week defaults and SEK number formatting. Currency text with NBSP grouping and the locale minus sign can be converted back to Currency. The unit and integration suites passed (`target/vba-gates-14/VbaSwedishLocale.log`). Locale data was checked against macOS Foundation. Comparison with Excel's VBA host remains open.
+
 - Embedded SQL completion now resolves qualified table names in SELECT, JOIN, INSERT, UPDATE and DELETE, including nested queries, escaped identifiers and SQL Server catalog prefixes. The existing alias-qualified column completions remain distinct. All 48 embedded SQL tests passed (`target/vba-gates-14/VbaQualifiedSqlTables.log`). This completion uses the static schema catalog.
 
 - Modeless UserForms refresh the visible bound lists when their workbook changes and synchronize input widgets in the window that owns them. VBA actions read the current source, and an invalid binding is shown on the form. The headless multiwindow test changed a source cell, verified the updated list, and checked independent closing and QueryClose. All 27 selected fixture-enabled tests passed (`target/vba-gates-14/VbaLiveRowSourceWidgets.log`). Native Excel event comparison remains open.
