@@ -4478,6 +4478,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
             (eg.kind, ng.kind),
             (ibis_doc_model::ChartType::Pie { .. }, ibis_doc_model::ChartType::Pie { .. })
                 | (ibis_doc_model::ChartType::Doughnut { .. }, ibis_doc_model::ChartType::Doughnut { .. })
+                | (ibis_doc_model::ChartType::Bubble { .. }, ibis_doc_model::ChartType::Bubble { .. })
         ) {
             eg.kind = ng.kind;
         }
@@ -5003,7 +5004,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                     place(doc, g_el, element, before);
                 }
             };
-            use ibis_doc_model::ChartType::{Doughnut, Pie};
+            use ibis_doc_model::ChartType::{Bubble, Doughnut, Pie};
             match (old_g.kind, new_g.kind) {
                 (Pie { first_angle: old }, Pie { first_angle: new })
                     if new_g.three_d.is_none() =>
@@ -5013,6 +5014,9 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 (Doughnut { first_angle: old, hole: old_hole }, Doughnut { first_angle: new, hole: new_hole }) => {
                     update_layout_value("firstSliceAng", old, new, &["holeSize", "extLst"]);
                     update_layout_value("holeSize", old_hole, new_hole, &["extLst"]);
+                }
+                (Bubble { scale: old }, Bubble { scale: new }) => {
+                    update_layout_value("bubbleScale", old, new, &["showNegBubbles", "sizeRepresents", "axId", "extLst"]);
                 }
                 _ => {}
             }

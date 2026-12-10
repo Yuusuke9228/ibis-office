@@ -30,8 +30,26 @@ const COLLECTION_BASE: u64 = 1 << 49;
 const OBJECT_BASE: u64 = 1 << 50;
 // These ranges share the chart namespace below RETURN_INTEGER_BASE.
 const SERIES_COLLECTION_BASE: u64 = OBJECT_BASE + (1 << 48);
+const GROUP_SERIES_COLLECTION_BASE: u64 = SERIES_COLLECTION_BASE + (1 << 39);
+const GROUPS_PER_CHART: u64 = 256;
 const SERIES_BASE: u64 = OBJECT_BASE + (1 << 49);
 const SERIES_PER_CHART: u64 = 255;
+
+#[derive(Clone, Copy)]
+pub(super) struct SeriesScope {
+    chart: u64,
+    group: Option<usize>,
+}
+
+impl SeriesScope {
+    fn value(self) -> Value {
+        let handle = match self.group {
+            Some(group) => GROUP_SERIES_COLLECTION_BASE + self.chart * GROUPS_PER_CHART + group as u64,
+            None => SERIES_COLLECTION_BASE + self.chart,
+        };
+        Value::Object(ObjectHandle(handle))
+    }
+}
 const XL_ROWS: i32 = 1;
 const XL_COLUMNS: i32 = 2;
 const XL_NOT_PLOTTED: i32 = 1;
@@ -269,7 +287,7 @@ impl WorksheetHost<'_> {
         if self.chart_collection_sheet(object).is_some() {
             return Some("ChartObjects");
         }
-        if self.series_collection_chart(object).is_some() {
+        if self.series_collection_scope(object).is_some() {
             return Some("SeriesCollection");
         }
         if self.series_identity(object).is_some() {
@@ -310,12 +328,19 @@ impl WorksheetHost<'_> {
         }
     }
 
-    pub(super) fn series_collection_chart(&self, object: ObjectHandle) -> Option<u64> {
-        let slot = object.0.checked_sub(SERIES_COLLECTION_BASE)?;
+    pub(super) fn series_collection_scope(&self, object: ObjectHandle) -> Option<SeriesScope> {
+        let scope = if let Some(offset) = object.0.checked_sub(GROUP_SERIES_COLLECTION_BASE) {
+            SeriesScope {
+                chart: offset / GROUPS_PER_CHART,
+                group: Some((offset % GROUPS_PER_CHART) as usize),
+            }
+        } else {
+            SeriesScope { chart: object.0.checked_sub(SERIES_COLLECTION_BASE)?, group: None }
+        };
         self.ranges
             .charts
-            .get(usize::try_from(slot).ok()?)
-            .map(|_| slot)
+            .get(usize::try_from(scope.chart).ok()?)
+            .map(|_| scope)
     }
 
     fn series_identity(&self, object: ObjectHandle) -> Option<(u64, usize)> {
@@ -333,59 +358,73 @@ impl WorksheetHost<'_> {
 
     pub(super) fn enumerate_chart_series(
         &self,
-        slot: u64,
+        scope: SeriesScope,
     ) -> Result<Option<Vec<Value>>, HostError> {
-        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
-        let count = chart
-            .groups
-            .iter()
-            .map(|group| group.series.len())
-            .sum::<usize>();
-        if count > SERIES_PER_CHART as usize {
+        let (_, range) = self.series_scope(scope)?;
+        if range.end > SERIES_PER_CHART as usize {
             return Err(HostError::new(28, "Chart series limit exceeded"));
         }
         Ok(Some(
-            (0..count)
-                .map(|index| Self::series_object(slot, index))
+            range
+                .map(|index| Self::series_object(scope.chart, index))
                 .collect(),
         ))
     }
 
     fn series_collection_member(
         &mut self,
-        slot: u64,
+        scope: SeriesScope,
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if name == "newseries" {
-            return self.new_chart_series(slot, args).map(Some);
+            self.series_scope(scope)?;
+            return self.new_chart_series(scope.chart, args).map(Some);
         }
-        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        self.series_collection_query(scope, name, args)
+    }
+
+    fn series_scope(&self, scope: SeriesScope) -> Result<(&Chart, std::ops::Range<usize>), HostError> {
+        let chart = self.chart_at_slot(scope.chart).ok_or_else(missing_chart)?;
+        let range = match scope.group {
+            Some(group) => {
+                let group = group.checked_sub(1).ok_or_else(missing_chart)?;
+                let current = chart.groups.get(group).ok_or_else(missing_chart)?;
+                let first = chart.groups[..group].iter().map(|group| group.series.len()).sum::<usize>();
+                first..first + current.series.len()
+            }
+            None => 0..chart.groups.iter().map(|group| group.series.len()).sum(),
+        };
+        Ok((chart, range))
+    }
+
+    fn series_collection_query(
+        &self,
+        scope: SeriesScope,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let (chart, range) = self.series_scope(scope)?;
+        let slot = scope.chart;
         let item = match (name, args) {
             ("parent", []) => Value::Object(ObjectHandle(OBJECT_BASE + slot * 4 + 1)),
             ("application", []) => Value::Object(APPLICATION_OBJECT),
             ("creator", []) => Value::Long(XL_CREATOR_CODE),
-            ("count", []) => Value::Long(
-                chart
-                    .groups
-                    .iter()
-                    .map(|group| group.series.len())
-                    .sum::<usize>() as i32,
-            ),
+            ("count", []) => Value::Long(range.len() as i32),
             ("item", [] | [Value::Missing]) => {
                 return Err(HostError::new(449, "SeriesCollection.Item requires Index"));
             }
             ("item", [index]) => {
-                let series = chart.groups.iter().flat_map(|group| &group.series);
+                let series = chart.groups.iter().flat_map(|group| &group.series)
+                    .enumerate().skip(range.start).take(range.len());
                 let index = match index {
                     Value::Text(name) => {
                         let name = name.to_lowercase();
-                        series.enumerate().find_map(|(index, entry)| {
+                        series.into_iter().find_map(|(index, entry)| {
                             (entry.name.to_lowercase() == name).then_some(index)
                         })
                     }
-                    other => series
-                        .enumerate()
+                    other => series.into_iter()
                         .nth(excel_index(other, SERIES_PER_CHART as u32 - 1)? as usize)
                         .map(|(index, _)| index),
                 }
@@ -399,6 +438,15 @@ impl WorksheetHost<'_> {
             _ => return Ok(None),
         };
         Ok(Some(item))
+    }
+
+    fn series_collection(&self, scope: SeriesScope, args: &[Value]) -> Result<Option<Value>, HostError> {
+        if matches!(args, [] | [Value::Missing]) {
+            self.series_scope(scope)?;
+            Ok(Some(scope.value()))
+        } else {
+            self.series_collection_query(scope, "item", args)
+        }
     }
 
     fn new_chart_series(&mut self, slot: u64, args: &[Value]) -> Result<Value, HostError> {
@@ -715,8 +763,8 @@ impl WorksheetHost<'_> {
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if let Some(slot) = self.series_collection_chart(object) {
-            return self.series_collection_member(slot, name, args);
+        if let Some(scope) = self.series_collection_scope(object) {
+            return self.series_collection_member(scope, name, args);
         }
         if let Some((slot, index)) = self.series_identity(object) {
             if name == "points" {
@@ -760,13 +808,7 @@ impl WorksheetHost<'_> {
         }
         if matches!(kind, Kind::Chart) && name == "seriescollection" {
             let slot = (object.0 - OBJECT_BASE) / 4;
-            self.chart_at_slot(slot).ok_or_else(missing_chart)?;
-            if matches!(args, [] | [Value::Missing]) {
-                return Ok(Some(Value::Object(ObjectHandle(
-                    SERIES_COLLECTION_BASE + slot,
-                ))));
-            }
-            return self.series_collection_member(slot, "item", args);
+            return self.series_collection(SeriesScope { chart: slot, group: None }, args);
         }
         if matches!(kind, Kind::Chart) && name == "setsourcedata" {
             return self.set_chart_source_data(sheet, id, args).map(Some);
@@ -2772,6 +2814,76 @@ End Sub
             assert_eq!(chart.groups[0].kind, expected);
             assert_eq!(chart.groups[0].series.len(), 1);
         }
+    }
+
+    #[test]
+    fn vba_chart_group_series_collection_exposes_only_its_own_series() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let slide = &workbook.presentation().slides[0];
+        let sheet = slide.id;
+        let shape = super::chart_shapes(slide).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        let mut chart = chart.clone();
+        chart.groups[0].series[0].name = "Left".into();
+        let mut second = chart.groups[0].clone();
+        second.kind = ibis_doc_model::ChartType::Line;
+        second.series[0].name = "Right".into();
+        chart.groups.push(second);
+        workbook.execute(vec![Command::SetShapeKind {
+            slide: sheet,
+            shape: shape.id,
+            kind: Box::new(ShapeKind::Chart(chart)),
+        }]).unwrap();
+        let result = run_workbook_macro(&mut workbook, sheet, r#"
+Sub InspectGroups()
+    Dim plot As Chart, grp As ChartGroup, seriesInGroup As SeriesCollection, item As Series
+    Set plot = ActiveSheet.ChartObjects(1).Chart
+    Set grp = plot.ChartGroups(2)
+    Set seriesInGroup = grp.SeriesCollection
+    Debug.Print plot.SeriesCollection.Count, seriesInGroup.Count
+    Set item = grp.SeriesCollection(Index:="Right")
+    Debug.Print item.Name, item Is plot.SeriesCollection(2), item Is seriesInGroup(1)
+    For Each item In seriesInGroup
+        Debug.Print item.Name
+    Next
+    On Error Resume Next
+    Set item = grp.SeriesCollection("Left")
+    Debug.Print Err.Number
+End Sub
+"#, "InspectGroups", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["2\t1", "Right\tTrue\tTrue", "Right", "1004"]);
+    }
+
+    #[test]
+    fn vba_chart_groups_persist_bubble_scale_and_keep_source_values() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Bubble)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let shape = super::chart_shapes(&workbook.presentation().slides[0]).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        let before = chart.groups[0].series[0].bubble_sizes.clone();
+        assert!(!before.is_empty());
+        let result = run_workbook_macro(&mut workbook, sheet, r#"
+Sub Layout()
+    With ActiveSheet.ChartObjects(1).Chart.ChartGroups(1)
+        Debug.Print VarType(.BubbleScale), .BubbleScale
+        .BubbleScale = 0
+        Debug.Print .BubbleScale
+        .BubbleScale = 300
+        On Error Resume Next
+        .BubbleScale = 301
+        Debug.Print Err.Number, .BubbleScale
+    End With
+End Sub
+"#, "Layout", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["3\t100", "0", "1004\t300"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let shape = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
+        let ShapeKind::Chart(chart) = &shape.kind else { panic!("chart") };
+        assert_eq!(chart.groups[0].kind, ibis_doc_model::ChartType::Bubble { scale: 300 });
+        assert_eq!(chart.groups[0].series[0].bubble_sizes, before);
     }
 
     #[test]

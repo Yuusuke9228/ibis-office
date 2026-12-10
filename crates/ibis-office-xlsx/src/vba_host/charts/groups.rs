@@ -6,10 +6,10 @@ use ibis_doc_model::{ChartGroup, ChartType, Command, ShapeKind};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::super::{APPLICATION_OBJECT, XL_CREATOR_CODE};
-use super::{OBJECT_BASE, WorksheetHost, missing_chart};
+use super::{GROUPS_PER_CHART, OBJECT_BASE, SeriesScope, WorksheetHost, missing_chart};
 
 const BASE: u64 = OBJECT_BASE + (1 << 44);
-const SLOTS: u64 = 256;
+const SLOTS: u64 = GROUPS_PER_CHART;
 
 fn object(slot: u64, group: usize) -> Value {
     Value::Object(ObjectHandle(BASE + slot * SLOTS + group as u64))
@@ -63,6 +63,9 @@ impl WorksheetHost<'_> {
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        if index > 0 && name == "seriescollection" {
+            return self.series_collection(SeriesScope { chart: slot, group: Some(index) }, args);
+        }
         if index == 0 && name == "item" {
             let key = match args {
                 [] | [Value::Missing] => {
@@ -142,6 +145,7 @@ impl WorksheetHost<'_> {
             },
             (ChartType::Doughnut { first_angle, .. }, "firstsliceangle") => *first_angle = value as u32,
             (ChartType::Doughnut { hole, .. }, "doughnutholesize") => *hole = value as u32,
+            (ChartType::Bubble { scale }, "bubblescale") => *scale = value as u32,
             (ChartType::OfPie { .. }, "gapwidth") => {
                 group.of_pie.get_or_insert_with(Default::default).gap_width = Some(value as u16);
             }
@@ -167,6 +171,7 @@ fn layout_limits(name: &str) -> Option<RangeInclusive<i32>> {
         "overlap" => -100..=100,
         "firstsliceangle" => 0..=360,
         "doughnutholesize" => 10..=90,
+        "bubblescale" => 0..=300,
         "secondplotsize" => 5..=200,
         _ => return None,
     })
@@ -181,6 +186,7 @@ fn layout_property(group: &ChartGroup, name: &str) -> Result<i32, HostError> {
         }
         (ChartType::Doughnut { first_angle, .. }, "firstsliceangle") => Ok(first_angle as i32),
         (ChartType::Doughnut { hole, .. }, "doughnutholesize") => Ok(hole as i32),
+        (ChartType::Bubble { scale }, "bubblescale") => Ok(scale as i32),
         (ChartType::OfPie { .. }, "gapwidth") => Ok(group
             .of_pie
             .as_ref()

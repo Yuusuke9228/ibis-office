@@ -941,10 +941,12 @@ fn members(kind: Kind) -> &'static [Member] {
         ChartGroup => const { &[
             member("Application", Application),
             member("Parent", Chart),
+            method("SeriesCollection", SeriesCollection, "([Index]) As Object"),
             property("GapWidth", "Long"),
             property("Overlap", "Long"),
             property("FirstSliceAngle", "Long"),
             property("DoughnutHoleSize", "Long"),
+            property("BubbleScale", "Long"),
             property("SecondPlotSize", "Long"),
             property("Creator", "Long"),
         ] },

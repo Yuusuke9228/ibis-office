@@ -1611,12 +1611,12 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                             let a = k as f32 / 48.0 * std::f32::consts::TAU;
                             (x + r * a.cos(), y + r * a.sin())
                         }).collect();
-                        if let Some(bg) = background(point_fill(series, i)) {
+                        if r > 0.0 && let Some(bg) = background(point_fill(series, i)) {
                             marks.push(Mark::Fill(circle.clone(), bg));
                         }
                         // A sphere: the edge shaded, and a highlight of lighter discs, each smaller than the
                         // one before and further up and to the left.
-                        if series.bubble_3d
+                        if r > 0.0 && series.bubble_3d
                             && let Some(color) = background_color(point_fill(series, i))
                         {
                             for k in 1..=4 {
@@ -1630,7 +1630,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                                 marks.push(Mark::Fill(disc, lighter.into()));
                             }
                         }
-                        if let Some(stroke) = point_stroke(series, i) {
+                        if r > 0.0 && let Some(stroke) = point_stroke(series, i) {
                             let mut outline = circle.clone();
                             outline.push(circle[0]);
                             push_stroke(&mut marks, outline, stroke.width as f32 * scale, stroke);

@@ -9266,6 +9266,7 @@ impl Host for WorksheetHost<'_> {
             (Some("chart"), "legend") => Some("legend"),
             (Some("chart"), "chartgroups") => Some(if indexed { "chartgroup" } else { "chartgroups" }),
             (Some("chartgroups"), "item") => Some("chartgroup"),
+            (Some("chartgroup"), "seriescollection") => Some(if indexed { "series" } else { "seriescollection" }),
             (Some("chartgroup" | "chartgroups"), "parent") => Some("chart"),
             (Some("series"), "datalabels") => Some(if indexed { "datalabel" } else { "datalabels" }),
             (Some("datalabels"), "parent") => Some("series"),
@@ -9493,6 +9494,7 @@ impl Host for WorksheetHost<'_> {
             | ("item", Some("ChartObjects" | "SeriesCollection" | "ChartGroups"))
             | ("chartobjects", Some("Worksheet"))
             | ("seriescollection" | "chartgroups", Some("Chart"))
+            | ("seriescollection", Some("ChartGroup"))
             | ("areas", Some("Range")) => &["index"],
             ("add", Some("Sheets" | "Worksheets")) => &["before", "after", "count", "type"],
             ("add", Some("ChartObjects")) => &["left", "top", "width", "height"],
@@ -10851,8 +10853,8 @@ impl Host for WorksheetHost<'_> {
         if let Some(sheet) = self.chart_collection_sheet(object) {
             return self.enumerate_chart_objects(sheet);
         }
-        if let Some(chart) = self.series_collection_chart(object) {
-            return self.enumerate_chart_series(chart);
+        if let Some(scope) = self.series_collection_scope(object) {
+            return self.enumerate_chart_series(scope);
         }
         if let Some(chart) = self.chart_group_collection(object) {
             return self.enumerate_chart_groups(chart);
@@ -10989,7 +10991,7 @@ impl Host for WorksheetHost<'_> {
                 .part(object)
                 .is_some_and(|part| part.kind.is_collection())
             || self.chart_collection_sheet(object).is_some()
-            || self.series_collection_chart(object).is_some()
+            || self.series_collection_scope(object).is_some()
             || self.chart_group_collection(object).is_some()
             || self.axis_collection(object).is_some()
             || matches!(
