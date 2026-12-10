@@ -894,10 +894,20 @@ mod tests {
             minor: 0,
             lcid: 0,
         };
-        let result = super::inspect_matching(library, None, "IXMLDOMElement", 0)
-            .unwrap()
-            .unwrap();
-        let members = result.catalog_type.unwrap().members;
+        let _apartment = super::Apartment::enter().unwrap();
+        let (library, _) = super::load_library(library).unwrap();
+        let index = (0..unsafe { library.GetTypeInfoCount() })
+            .find(|&index| {
+                super::library_documentation_name(&library, index as i32)
+                    .is_ok_and(|name| name.eq_ignore_ascii_case("IXMLDOMElement"))
+            })
+            .expect("IXMLDOMElement");
+        let dispatch = unsafe { library.GetTypeInfo(index) }.unwrap();
+        let handle = unsafe { dispatch.GetRefTypeOfImplType(u32::MAX) }.unwrap();
+        let interface = unsafe { dispatch.GetRefTypeInfo(handle) }.unwrap();
+        let mut members = Vec::new();
+        let description = super::inspect_members(&interface, 0, &mut members).unwrap();
+        assert!(description.iter().any(|entry| entry == "Inherits IXMLDOMNode"));
         assert!(members.iter().any(|member| member.name.eq_ignore_ascii_case("getAttribute")));
         assert!(members.iter().any(|member| member.name.eq_ignore_ascii_case("nodeName")));
         assert!(!members.iter().any(|member| member.name.eq_ignore_ascii_case("QueryInterface")));
