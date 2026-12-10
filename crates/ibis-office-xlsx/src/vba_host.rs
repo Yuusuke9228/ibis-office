@@ -424,6 +424,8 @@ pub(crate) struct ControlSource {
 #[path = "vba_host/program_forms.rs"]
 mod program_forms;
 
+pub(crate) mod form_viewport;
+
 #[path = "vba_host/form_binding.rs"]
 pub(crate) mod form_binding;
 
@@ -679,6 +681,7 @@ impl fmt::Debug for RuntimeForm {
 #[derive(Clone, Default)]
 pub(crate) struct FormVisibility {
     pub(crate) tab_cycles: BTreeSet<Option<usize>>,
+    pub(crate) viewports: BTreeMap<Option<usize>, form_viewport::FormViewport>,
     pub(crate) active: bool,
     pub(crate) hide_requested: bool,
     pub(crate) pointer_procedures: BTreeSet<String>,
@@ -743,7 +746,7 @@ pub(crate) struct FormControlFocus {
 }
 
 impl RuntimeForm {
-    fn cycle_container(&self, object: ObjectHandle, index: Option<usize>) -> Option<Option<usize>> {
+    fn form_container(&self, object: ObjectHandle, index: Option<usize>) -> Option<Option<usize>> {
         if object == FORM_OBJECT {
             Some(None)
         } else {
@@ -2843,7 +2846,12 @@ impl WorksheetHost<'_> {
         if !arguments.is_empty() {
             return Err(HostError::new(450, "UserForm properties take no arguments"));
         }
-        if name == "cycle" && let Some(container) = form.cycle_container(object, parent) {
+        if let Some(property) = form_viewport::ScrollProperty::named(name)
+            && let Some(container) = form.form_container(object, parent)
+        {
+            return Ok(Some(form.viewport(container).get(property, form.viewport_size(container))));
+        }
+        if name == "cycle" && let Some(container) = form.form_container(object, parent) {
             let value = if form.visibility.tab_cycles.contains(&container) { 2 } else { 0 };
             return Ok(Some(Value::Long(value)));
         }
@@ -3150,7 +3158,16 @@ impl WorksheetHost<'_> {
             }
             return Err(HostError::new(13, "UserForm property requires text"));
         }
-        if name == "cycle" && let Some(container) = form.cycle_container(object, index) {
+        if let Some(property) = form_viewport::ScrollProperty::named(name)
+            && let Some(container) = form.form_container(object, index)
+        {
+            let size = form.viewport_size(container);
+            let mut viewport = form.viewport(container);
+            viewport.set(property, value, size)?;
+            form.visibility.viewports.insert(container, viewport);
+            return Ok(());
+        }
+        if name == "cycle" && let Some(container) = form.form_container(object, index) {
             match form_point(value, false)?.ceil() {
                 0.0 => { form.visibility.tab_cycles.remove(&container); }
                 2.0 => { form.visibility.tab_cycles.insert(container); }
@@ -7587,6 +7604,10 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmstyledropdowncombo" => Value::Integer(0),
         "fmliststyleplain" => Value::Integer(0),
         "fmliststyleoption" => Value::Integer(1),
+        "fmscrollbarsnone" => Value::Long(0),
+        "fmscrollbarshorizontal" => Value::Long(1),
+        "fmscrollbarsvertical" => Value::Long(2),
+        "fmscrollbarsboth" => Value::Long(3),
         "fmcycleallforms" => Value::Long(0),
         "fmcyclecurrentform" => Value::Long(2),
         "fmmultiselectsingle" => Value::Integer(0),
@@ -11272,6 +11293,32 @@ Sub AddControls()
     Debug.Print Err.Number
     Debug.Print Me.Controls.Count, Frame1.Controls.Count, page.Controls.Count
 End Sub
+Sub ScrollContainers()
+    Me.ScrollBars = fmScrollBarsBoth
+    Me.KeepScrollBarsVisible = fmScrollBarsVertical
+    Me.ScrollWidth = Me.Width + 40
+    Me.ScrollLeft = 100
+    Me.ScrollHeight = Me.Height + 30
+    Me.ScrollTop = 12.5
+    Frame1.ScrollBars = fmScrollBarsHorizontal
+    Frame1.ScrollWidth = Frame1.Width + 15
+    Frame1.ScrollLeft = 5
+    With MultiPage1.Pages(0)
+        .ScrollBars = fmScrollBarsVertical
+        .ScrollHeight = MultiPage1.Height + 25
+        .ScrollTop = 50
+    End With
+    Debug.Print Me.ScrollBars, Me.KeepScrollBarsVisible, Me.ScrollLeft, Me.ScrollTop
+    Debug.Print Frame1.ScrollLeft, MultiPage1.Pages(0).ScrollTop
+    On Error Resume Next
+    Me.ScrollHeight = -1
+    Debug.Print Err.Number, Me.ScrollTop
+    Err.Clear
+    Me.ScrollBars = 4
+    Debug.Print Err.Number, Me.ScrollBars
+    Me.ScrollWidth = 0
+    Debug.Print Me.ScrollLeft, Me.ScrollWidth = Me.Width
+End Sub
 Sub FocusControls()
     Input1.SetFocus
     On Error Resume Next
@@ -11340,6 +11387,8 @@ End Sub
 "#,
         )
         .unwrap();
+        let scroll = macro_.invoke_form(&mut document, worksheet, "ScrollContainers", &mut form, &mut true).unwrap();
+        assert_eq!(scroll.immediate_output, ["3\t2\t40\t12.5", "5\t25", "380\t12.5", "380\t3", "0\tTrue"]);
         let aligned = macro_.invoke_form(&mut document, worksheet, "Align", &mut form, &mut true).unwrap();
         assert_eq!(aligned.immediate_output, ["1\t1", "root\tAlignmentProbe\tTrue", "2", "380\t2\t3"]);
         assert_eq!(form.controls[1].editing.text_align, super::FormTextAlign::Center);

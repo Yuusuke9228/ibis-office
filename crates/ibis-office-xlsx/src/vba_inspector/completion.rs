@@ -1390,6 +1390,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Controls", Controls),
                     member("ActiveControl", Control),
                     property("Cycle", "fmCycle"),
+                    property("ScrollBars", "fmScrollBars"),
+                    property("KeepScrollBarsVisible", "fmScrollBars"),
+                    property("ScrollHeight", "Single"),
+                    property("ScrollWidth", "Single"),
+                    property("ScrollLeft", "Single"),
+                    property("ScrollTop", "Single"),
                     property("Hide", "Sub"),
                     property("Visible", "Boolean"),
                     property("Tag", "String"),
@@ -1406,6 +1412,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Controls", Controls),
                     member("ActiveControl", Control),
                     property("Cycle", "fmCycle"),
+                    property("ScrollBars", "fmScrollBars"),
+                    property("KeepScrollBarsVisible", "fmScrollBars"),
+                    property("ScrollHeight", "Single"),
+                    property("ScrollWidth", "Single"),
+                    property("ScrollLeft", "Single"),
+                    property("ScrollTop", "Single"),
                     property("Parent", "Object"),
                     property("Move", "([Left], [Top], [Width], [Height], [Layout])"),
                     property("Caption", "String"),
@@ -1990,6 +2002,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Controls", Controls),
                     member("ActiveControl", Control),
                     property("Cycle", "fmCycle"),
+                    property("ScrollBars", "fmScrollBars"),
+                    property("KeepScrollBarsVisible", "fmScrollBars"),
+                    property("ScrollHeight", "Single"),
+                    property("ScrollWidth", "Single"),
+                    property("ScrollLeft", "Single"),
+                    property("ScrollTop", "Single"),
                     member("Parent", MultiPage),
                     property("Name", "String"),
                     property("Index", "Integer"),
@@ -5072,6 +5090,7 @@ mod tests {
         assert_eq!(suggest("Sub Main()\nUserForm1.TextBox1.Tex"), ["Text", "TextAlign", "TextLength"]);
         assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.DataCell.Val"), ["Validation", "Value", "Value2"]);
         assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.Con"), ["Controls"]);
+        assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.Scroll"), ["ScrollBars", "ScrollHeight", "ScrollLeft", "ScrollTop", "ScrollWidth"]);
     }
 
     #[test]

@@ -196,6 +196,7 @@ pub(super) struct FormDesign {
     height: f64,
     displayed_size_offset: Option<usize>,
     cycle_within: bool,
+    viewport: crate::vba_host::form_viewport::FormViewport,
     caption: Option<String>,
     frame_caption: Option<String>,
     frame_tag: Option<String>,
@@ -543,11 +544,23 @@ impl FormDesign {
         } else {
             (240., 180., None)
         };
-        for bit in [11, 12] {
-            if mask & (1 << bit) != 0 {
-                form.take(8)?;
-            }
-        }
+        let extent = if mask & (1 << 11) != 0 {
+            [to_points(form.word(4)?), to_points(form.word(4)?)]
+        } else {
+            [to_points(4000), to_points(3000)]
+        };
+        let position = if mask & (1 << 12) != 0 {
+            [to_points(form.word(4)?), to_points(form.word(4)?)]
+        } else {
+            [0.; 2]
+        };
+        let flags = if mask & (1 << 9) != 0 { data[9] as u8 } else { 12 };
+        let viewport = crate::vba_host::form_viewport::FormViewport {
+            extent,
+            position,
+            bars: flags & 3,
+            keep_visible: (flags >> 2) & 3,
+        };
         let (caption, caption_layout) = if mask & (1 << 19) != 0 {
             let mut fields = Reader::new(form.bytes);
             fields.word(4)?;
@@ -675,6 +688,7 @@ impl FormDesign {
             height,
             displayed_size_offset,
             cycle_within: data[16] == 2,
+            viewport,
             caption,
             frame_caption: None,
             frame_tag: None,
@@ -696,7 +710,7 @@ impl FormDesign {
     pub fn instantiate(&self, name: &str, objects: &[u8]) -> Result<RuntimeForm, String> {
         let mut controls = Vec::new();
         let mut visibility = crate::vba_host::FormVisibility::default();
-        self.append_controls(objects, None, &mut controls, &mut visibility.tab_cycles)?;
+        self.append_controls(objects, None, &mut controls, &mut visibility)?;
         Ok(RuntimeForm {
             tag: self.frame_tag.clone().unwrap_or_default(),
             name: name.into(),
@@ -760,11 +774,12 @@ impl FormDesign {
         objects: &[u8],
         parent: Option<usize>,
         controls: &mut Vec<RuntimeControl>,
-        tab_cycles: &mut std::collections::BTreeSet<Option<usize>>,
+        visibility: &mut crate::vba_host::FormVisibility,
     ) -> Result<(), String> {
         if self.cycle_within {
-            tab_cycles.insert(parent);
+            visibility.tab_cycles.insert(parent);
         }
+        visibility.viewports.insert(parent, self.viewport);
         let mut stream = Reader::new(objects);
         for (index, site) in self.sites.iter().enumerate() {
             if controls.len() >= 1024 {
@@ -781,7 +796,7 @@ impl FormDesign {
                     .ok_or("UserForm MultiPage storage is unavailable")?
                     .as_ref()
                     .map_err(String::clone)?;
-                design.instantiate(site, parent, left, top, controls, tab_cycles)?;
+                design.instantiate(site, parent, left, top, controls, visibility)?;
                 continue;
             }
             if site.kind == 14 {
@@ -816,7 +831,7 @@ impl FormDesign {
                     enabled: true,
                     visible: site.visible,
                 });
-                frame.append_controls(objects, Some(frame_index), controls, tab_cycles)?;
+                frame.append_controls(objects, Some(frame_index), controls, visibility)?;
                 continue;
             }
             let bytes = stream.take(site.object_length)?;
@@ -7786,6 +7801,29 @@ End Sub
             .empty_template("UserForm2")
             .unwrap();
         assert_eq!(FormDesign::read(blank).unwrap().caption(), Some("UserForm2"));
+    }
+
+    #[test]
+    fn vba_form_viewport_reads_persisted_scroll_flags_extent_and_position() {
+        let mask = (1u32 << 6) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12);
+        let mut body = mask.to_le_bytes().to_vec();
+        body.extend((1u32 << 15).to_le_bytes());
+        body.extend([0b0111, 0xAB, 0xCD, 0xEF]);
+        for value in [5080u32, 3810, 10160, 7620, 1270, 2540] {
+            body.extend(value.to_le_bytes());
+        }
+        let mut bytes = super::persisted_record(0x0400, &body).unwrap();
+        bytes.extend([0; 8]);
+        let design = FormDesign::read(bytes.clone()).unwrap();
+        let mut form = design.instantiate("UserForm1", &[]).unwrap();
+        let scroll = form.viewport(None);
+        assert_eq!((scroll.bars, scroll.keep_visible), (3, 1));
+        assert_eq!(scroll.extent, [288., 216.]);
+        assert_eq!(scroll.offset(form.viewport_size(None)), [36., 72.]);
+        assert!(form.scroll_viewport(None, [-200., 200.]));
+        assert_eq!(form.viewport(None).position, [0., 108.]);
+        assert!(!form.scroll_viewport(None, [0., 1.]));
+        assert_eq!(design.bytes, bytes);
     }
 
     #[test]

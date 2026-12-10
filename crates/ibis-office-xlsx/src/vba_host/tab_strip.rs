@@ -4,7 +4,7 @@ use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
     CONTROL_HANDLE_MASK, ControlKind, FormTab, FormTabStrip, RuntimeControl, RuntimeForm,
-    WorksheetHost, address_flag, form_point, range_geometry_argument,
+    WorksheetHost, address_flag, form_point, form_viewport::ScrollProperty, range_geometry_argument,
 };
 
 const TABS_BASE: u64 = 1 << 53;
@@ -387,7 +387,7 @@ impl WorksheetHost<'_> {
             .enumerate()
             .find(|(_, tab)| tab.id == id)
             .ok_or_else(missing_tab)?;
-        if matches!(member, "controls" | "activecontrol" | "cycle")
+        if (matches!(member, "controls" | "activecontrol" | "cycle") || ScrollProperty::named(member).is_some())
             && let Some(page) = tab.page
         {
             return self.form_member(
@@ -446,7 +446,9 @@ impl WorksheetHost<'_> {
             .iter()
             .position(|tab| tab.id == id)
             .ok_or_else(missing_tab)?;
-        if member == "cycle" && let Some(page) = tabs.items[index].page {
+        if (member == "cycle" || ScrollProperty::named(member).is_some())
+            && let Some(page) = tabs.items[index].page
+        {
             return self.set_form_member(ObjectHandle(CONTROL_HANDLE_MASK | page as u64), member, arguments, value);
         }
         if member == "index" {

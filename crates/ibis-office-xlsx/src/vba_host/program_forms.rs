@@ -288,6 +288,12 @@ impl WorksheetHost<'_> {
                 });
                 return Ok(());
             }
+            ModalFormAction::ScrollViewport { parent, delta } => {
+                return self.with_program_form(instance, |host| {
+                    host.form.as_deref_mut().ok_or_else(unavailable)?.scroll_viewport(parent, delta);
+                    Ok(())
+                });
+            }
             ModalFormAction::Control(index, action) => (index, action, None),
             ModalFormAction::FocusedControl { index, action, focus } => (index, action, focus),
         };

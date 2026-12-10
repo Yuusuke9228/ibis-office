@@ -113,6 +113,7 @@ pub(crate) enum ModalFormAction {
     Close,
     Unavailable,
     QueueOverflow,
+    ScrollViewport { parent: Option<usize>, delta: [f64; 2] },
     Control(usize, ControlAction),
     FocusedControl {
         index: usize,
@@ -1965,6 +1966,27 @@ impl SlideEditor {
         }
     }
 
+    fn scroll_inspected_form_viewport(
+        &mut self,
+        parent: Option<usize>,
+        delta: [f64; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        let action = ModalFormAction::ScrollViewport { parent, delta };
+        if let Some(form) = panel.debug_form.as_mut() {
+            form.respond(action);
+            cx.notify();
+        } else if let Some(form) = panel.live.as_mut() {
+            if form.model.scroll_viewport(parent, delta) {
+                cx.notify();
+            }
+        } else if let Some(id) = panel.active_modeless_form {
+            self.modeless_vba_form_action(id, action, window, cx);
+        }
+    }
+
     fn inspected_vba_form_pointer(
         &mut self,
         phase: PointerPhase,
@@ -2853,6 +2875,23 @@ fn render_controls(
     pointer: &Rc<PointerLayout>,
     cx: &mut Context<SlideEditor>,
 ) -> Div {
+    let viewport = form.model.viewport(parent);
+    let size = form.model.viewport_size(parent);
+    let offset @ [scroll_x, scroll_y] = viewport.offset(size);
+    if viewport.bars != 0 && parent.is_none_or(|index| form.model.control_enabled(index)) {
+        surface = surface.on_scroll_wheel(cx.listener(move |editor, event: &ScrollWheelEvent, window, cx| {
+            let delta = event.delta.pixel_delta(px(20.));
+            let to_points = 72. / 96.;
+            let mut delta = [-f64::from(f32::from(delta.x)) * to_points, -f64::from(f32::from(delta.y)) * to_points];
+            if viewport.bars == 1 && delta[0] == 0. {
+                delta.swap(0, 1);
+            }
+            if viewport.scroll(size, delta) != offset {
+                editor.scroll_inspected_form_viewport(parent, delta, window, cx);
+                cx.stop_propagation();
+            }
+        }));
+    }
     for (index, control) in form.model.controls.iter().enumerate() {
         if !control.visible
             || control.state == FormControlState::Detached
@@ -3506,8 +3545,8 @@ fn render_controls(
                     },
                 )
                 .absolute()
-                .top(points(control.top))
-                .left(points(control.left))
+                .top(points(control.top - scroll_y))
+                .left(points(control.left - scroll_x))
                 .w(points(control.width.max(0.)))
                 .h(points(control.height.max(0.)))
                 .when(!control.tooltip.is_empty(), |element| {
@@ -3519,6 +3558,45 @@ fn render_controls(
                 })
                 .child(child),
         );
+    }
+    for (axis, limit) in viewport.limits(size).into_iter().enumerate() {
+        let flag = 1 << axis;
+        if viewport.bars & flag == 0 || limit == 0. && viewport.keep_visible & flag == 0 {
+            continue;
+        }
+        let horizontal = axis == 0;
+        let track_bounds = Rc::new(Cell::<Option<Bounds<Pixels>>>::new(None));
+        let thumb = if size[axis] > 0. { (size[axis] / (size[axis] + limit)).max(0.08) } else { 1. };
+        let left_end = if limit > 0. { (offset[axis] / limit) * (1. - thumb) } else { 0. };
+        let theme = cx.theme();
+        surface = surface.child(div()
+            .id(("vba-form-scroll-track", parent.map_or(0, |index| index + 1) * 2 + axis))
+            .absolute().right_0().bottom_0()
+            .when(horizontal, |track| track.left_0().h(px(9.)))
+            .when(!horizontal, |track| track.top_0().w(px(9.)))
+            .bg(theme.muted)
+            .on_prepaint({
+                let bounds = track_bounds.clone();
+                move |rect, _, _| bounds.set(Some(rect))
+            })
+            .when(limit > 0. && parent.is_none_or(|index| form.model.control_enabled(index)), |track| {
+                track.on_mouse_down(MouseButton::Left, cx.listener(move |editor, event: &MouseDownEvent, window, cx| {
+                    let Some(bounds) = track_bounds.get() else { return; };
+                    if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) { return; }
+                    let position = if horizontal {
+                        (event.position.x - bounds.left()) / bounds.size.width
+                    } else {
+                        (event.position.y - bounds.top()) / bounds.size.height
+                    };
+                    let mut delta = [0.; 2];
+                    delta[axis] = f64::from(position.clamp(0., 1.)) * limit - offset[axis];
+                    editor.scroll_inspected_form_viewport(parent, delta, window, cx);
+                    cx.stop_propagation();
+                }))
+            })
+            .child(div().absolute().rounded_sm().bg(theme.border)
+                .when(horizontal, |thumb_view| thumb_view.left(relative(left_end as f32)).w(relative(thumb as f32)).h_full())
+                .when(!horizontal, |thumb_view| thumb_view.top(relative(left_end as f32)).h(relative(thumb as f32)).w_full())));
     }
     surface
 }

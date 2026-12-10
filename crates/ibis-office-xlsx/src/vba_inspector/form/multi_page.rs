@@ -544,7 +544,7 @@ impl Design {
         left: f64,
         top: f64,
         controls: &mut Vec<RuntimeControl>,
-        tab_cycles: &mut std::collections::BTreeSet<Option<usize>>,
+        visibility: &mut crate::vba_host::FormVisibility,
     ) -> Result<(), String> {
         let container = controls.len();
         controls.push(RuntimeControl {
@@ -586,7 +586,7 @@ impl Design {
             ));
             layout
                 .design
-                .append_controls(&layout.objects, Some(page), controls, tab_cycles)?;
+                .append_controls(&layout.objects, Some(page), controls, visibility)?;
         }
         controls[container].tabs = Some(tabs);
         Ok(())
