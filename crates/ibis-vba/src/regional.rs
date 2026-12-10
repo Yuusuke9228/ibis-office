@@ -463,6 +463,7 @@ impl Regional {
                     date.year()
                 ));
             }
+            (Language::German, _, false) if self.swiss_german() => "%d.%m.%Y",
             (Language::German, _, false) => "%d/%m/%Y",
             (Language::French | Language::Italian, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
@@ -895,6 +896,10 @@ impl Regional {
         )
     }
 
+    fn swiss_german(&self) -> bool {
+        self.language == Language::German && self.currency_symbols.first() == Some(&"CHF")
+    }
+
     pub(crate) fn format_number(
         &self,
         rendered: &str,
@@ -909,6 +914,8 @@ impl Regional {
         let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
         let currency = matches!(style, NumberStyle::Currency);
         let separators = self.separators(currency);
+        let swiss_money = currency && self.swiss_german() && self.overrides.is_none();
+        let sign_after_symbol = swiss_money && negative && !parentheses;
         let (symbol, suffix, space) = self.overrides.as_ref().map_or_else(
             || {
                 let suffix = self.decimal == ','
@@ -917,6 +924,7 @@ impl Regional {
                         Language::PortugueseBrazil | Language::Turkish
                     );
                 let space = match (self.language, suffix) {
+                    (Language::German, false) if swiss_money && !sign_after_symbol => Some('\u{a0}'),
                     (Language::French, true) | (Language::PortugueseBrazil, false) => {
                         Some('\u{a0}')
                     }
@@ -938,7 +946,7 @@ impl Regional {
         let percent_prefix =
             percent && self.language == Language::Turkish && self.overrides.is_none();
         let mut output = String::with_capacity(rendered.len() + 8);
-        if negative {
+        if negative && !sign_after_symbol {
             output.push(if parentheses { '(' } else { '-' });
         }
         if percent_prefix {
@@ -947,6 +955,9 @@ impl Regional {
         if let Some(symbol) = symbol.filter(|_| !suffix) {
             output.push_str(symbol);
             output.extend(space);
+            if sign_after_symbol {
+                output.push('-');
+            }
         }
         if whole != "0" || leading || fraction.is_empty() {
             for (index, ch) in whole.char_indices() {
@@ -1081,6 +1092,13 @@ impl Regional {
                     _,
                     &'static [&'static str],
                 ) = match (language, region) {
+                    (Some("de"), Some("CH" | "LI")) => (
+                        Language::German,
+                        DateOrder::DayMonthYear,
+                        '.',
+                        '\'',
+                        &["CHF"],
+                    ),
                     (Some("fr"), Some("CA")) => (
                         Language::French,
                         DateOrder::YearMonthDay,
@@ -1166,7 +1184,7 @@ impl Regional {
         if negative_parentheses && number.starts_with(['-', '+']) {
             return Err(MISMATCH);
         }
-        let sign = if let Some(rest) = number.strip_prefix('-') {
+        let mut sign = if let Some(rest) = number.strip_prefix('-') {
             number = rest.trim_start();
             "-"
         } else if let Some(rest) = number.strip_prefix('+') {
@@ -1183,21 +1201,28 @@ impl Regional {
                     .strip_prefix(symbol)
                     .or_else(|| number.strip_suffix(symbol))
             };
-            number = match &self.overrides {
+            let magnitude = match &self.overrides {
                 Some(settings) => strip(&settings.currency_symbol),
-                None => self
-                    .currency_symbols
-                    .iter()
-                    .find_map(|symbol| strip(symbol)),
+                None => self.currency_symbols.iter().find_map(|symbol| strip(symbol)),
+            };
+            if let Some(magnitude) = magnitude {
+                number = magnitude.trim();
+                if let Some(rest) = number.strip_prefix(['-', '+']) {
+                    if !sign.is_empty() {
+                        return Err(MISMATCH);
+                    }
+                    sign = &number[..1];
+                    number = rest.trim_start();
+                }
             }
-            .unwrap_or(number)
-            .trim();
         }
         let local = self.normalize_local_digits(number, false);
         let normalized_digits = matches!(local, Cow::Owned(_));
         let separators = self.separators(currency);
         let is_group = |ch| {
-            Some(ch) == separators.group || self.language == Language::French && ch == '\u{a0}'
+            Some(ch) == separators.group
+                || self.language == Language::French && ch == '\u{a0}'
+                || self.swiss_german() && matches!(ch, '\'' | '\u{2019}')
         };
         let (mantissa, exponent) = match local.find(['e', 'E', 'd', 'D']) {
             Some(index) => {
@@ -1296,6 +1321,28 @@ mod tests {
             .convert(&Type::Currency)
             .unwrap();
         assert_eq!(value, Value::Currency(12_345_000));
+    }
+
+    #[test]
+    fn swiss_german_fallback_round_trips_regional_dates_and_currency() {
+        let locale = "de-CH".parse().unwrap();
+        let mut regional = Regional::from_locale(Some(&locale));
+        regional.overrides = None;
+        let date = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
+        assert_eq!(regional.format_date(date, false).unwrap(), "18.09.2024");
+        assert_eq!(regional.format_date(date, true).unwrap(), "Mittwoch, 18. September 2024");
+        assert_eq!(regional.week_defaults(), (1, 4));
+        for (rendered, expected, amount) in [
+            ("1234.50", "CHF\u{a0}1'234.50", 12_345_000),
+            ("-1234.50", "CHF-1'234.50", -12_345_000),
+        ] {
+            let money = regional.format_number(rendered, NumberStyle::Currency, true, false, true);
+            assert_eq!(money, expected);
+            let value = regional.prepare_conversion(Value::Text(money.replace('\'', "’")), &Type::Currency)
+                .unwrap().convert(&Type::Currency).unwrap();
+            assert_eq!(value, Value::Currency(amount));
+        }
+        assert!(regional.prepare_conversion(Value::Text("-CHF-1.00".into()), &Type::Currency).is_err());
     }
 
     #[test]
