@@ -6941,6 +6941,8 @@ fn formatted_range_text(
     cell: Option<&SheetCell>,
     style: &CellStyle,
     default_style: &CellStyle,
+    date1904: bool,
+    separators: Option<ibis_calc::numfmt::NumberSeparators>,
 ) -> String {
     let Some(cell) = cell else {
         return String::new();
@@ -6950,6 +6952,15 @@ fn formatted_range_text(
         return cell.text.clone();
     }
     let unshowable = numeric && !cell.text.is_empty() && cell.text.chars().all(|c| c == '#');
+    let rendered = if let Some(separators) = separators && numeric && !unshowable {
+        let formatted = ibis_calc::numfmt::format_with_separators(
+            &cell.value, &style.number_format, date1904, separators,
+        );
+        (!formatted.overflow).then_some(formatted)
+    } else {
+        None
+    };
+    let initial_text = rendered.as_ref().map_or(cell.text.as_str(), |value| value.text.as_str());
     if (style.shrink && !unshowable)
         || style.align == CellAlign::Justify
         || (!numeric && style.align == CellAlign::Distributed)
@@ -6959,7 +6970,7 @@ fn formatted_range_text(
                 | ibis_doc_model::CellVerticalAlign::Distributed
         )
     {
-        return cell.text.clone();
+        return initial_text.to_owned();
     }
     let mut columns = cell.column..=cell.column;
     if let Some(merged) = sheet.merge_at(cell.row, cell.column) {
@@ -7027,7 +7038,9 @@ fn formatted_range_text(
     // On the Mac an exact boundary leaves the last screen pixel for the grid.
     if cfg!(target_os = "macos") && numeric { room = (room.ceil() - 1.).max(0.); }
     let general = match cell.value {
-        CellValue::Number(n) if style.number_format.eq_ignore_ascii_case("General") => Some(n),
+        CellValue::Number(n) if style.number_format.eq_ignore_ascii_case("General") => {
+            Some((n, separators.unwrap_or(ibis_calc::numfmt::NumberSeparators::INVARIANT)))
+        }
         _ => None,
     };
     let measure = |text: &str| {
@@ -7036,9 +7049,19 @@ fn formatted_range_text(
         }
         glyph_width(text)
     };
-    let mut text = cell.text.clone();
+    let mut text = initial_text.to_owned();
     let mut width = measure(&text);
-    ibis_calc::numfmt::fit_display_number(&mut text, &mut width, room, numeric, general, measure);
+    if let Some((offset, character)) = rendered.and_then(|value| value.fill)
+        && text.is_char_boundary(offset) && width < room
+    {
+        let fill_width = glyph_width(character.encode_utf8(&mut [0; 4]));
+        if fill_width > 0.0 {
+            let count = ((room - width) / fill_width).floor().min(32767.) as usize;
+            text.insert_str(offset, &character.to_string().repeat(count));
+            width = measure(&text);
+        }
+    }
+    ibis_calc::numfmt::fit_display_number_local(&mut text, &mut width, room, numeric, general, measure);
     if text.is_empty() && general.is_some() { text.push('#'); }
     text
 }
@@ -10616,8 +10639,11 @@ impl Host for WorksheetHost<'_> {
                 }
                 let first_cell = sheet.cell(row, column);
                 let first_style = cell_style(row, column);
+                let date1904 = self.staged.presentation().workbook.as_ref()
+                    .is_some_and(|book| book.date1904);
+                let separators = self.ranges.number_separators.display(self);
                 let first_text =
-                    formatted_range_text(sheet, first_cell, first_style, default_style);
+                    formatted_range_text(sheet, first_cell, first_style, default_style, date1904, separators);
                 let content = |row, column| {
                     sheet
                         .cell(row, column)
@@ -10634,6 +10660,8 @@ impl Host for WorksheetHost<'_> {
                                 sheet.cell(r, c),
                                 first_style,
                                 default_style,
+                                date1904,
+                                separators,
                             ) == first_text)
                 });
                 return Ok(Some(if same {

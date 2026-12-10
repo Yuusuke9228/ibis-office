@@ -116,6 +116,39 @@ pub fn numeric_section(sections: &[Section], number: f64) -> Option<&Section> {
 
 /// Format a cell's value with `code`.
 pub fn format(value: &CellValue, code: &str, date1904: bool) -> Formatted {
+    format_with_separators(value, code, date1904, NumberSeparators::INVARIANT)
+}
+
+/// Punctuation emitted by numeric placeholders in an invariant format code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NumberSeparators {
+    pub decimal: char,
+    pub grouping: char,
+}
+
+impl NumberSeparators {
+    pub const INVARIANT: Self = Self {
+        decimal: '.',
+        grouping: ',',
+    };
+
+    fn general(self, value: f64, width: usize) -> String {
+        let text = general(value, width);
+        if self.decimal == '.' {
+            text
+        } else {
+            text.replace('.', &self.decimal.to_string())
+        }
+    }
+}
+
+/// Format worksheet numbers using the application's active separators.
+pub fn format_with_separators(
+    value: &CellValue,
+    code: &str,
+    date1904: bool,
+    separators: NumberSeparators,
+) -> Formatted {
     let sections = parsed(code);
     if sections.iter().any(|s| s.invalid) {
         return Formatted { overflow: true, ..Default::default() };
@@ -123,7 +156,7 @@ pub fn format(value: &CellValue, code: &str, date1904: bool) -> Formatted {
     match value {
         CellValue::Empty => Formatted::default(),
         // Denormal numbers are zero to Excel.
-        CellValue::Number(n) => format_number(if n.abs() < f64::MIN_POSITIVE { 0.0 } else { *n }, &sections, date1904),
+        CellValue::Number(n) => format_number(if n.abs() < f64::MIN_POSITIVE { 0.0 } else { *n }, &sections, date1904, separators),
         CellValue::Text(t) => format_text(t, &sections),
         // Logical values take the text section, as text.
         CellValue::Bool(b) => format_text(if *b { "TRUE" } else { "FALSE" }, &sections),
@@ -205,7 +238,7 @@ fn choose(n: f64, sections: &[Section]) -> Option<(usize, bool)> {
     })
 }
 
-fn format_number(n: f64, sections: &[Section], date1904: bool) -> Formatted {
+fn format_number(n: f64, sections: &[Section], date1904: bool, mut separators: NumberSeparators) -> Formatted {
     let Some((index, magnitude)) = choose(n, sections) else {
         return Formatted { overflow: true, ..Default::default() };
     };
@@ -216,10 +249,13 @@ fn format_number(n: f64, sections: &[Section], date1904: bool) -> Formatted {
     if section.is_date() {
         return date_section(value, section, date1904, out);
     }
+    if section.dbnum.is_some() {
+        separators = NumberSeparators::INVARIANT;
+    }
     let has_digits = section.tokens.iter().any(|t| matches!(t, Token::Digit(_) | Token::General));
     // A section for text shows a number as General, without its literals.
     if !has_digits && section.tokens.iter().any(|t| matches!(t, Token::Text)) {
-        out.text = general(value, 11);
+        out.text = separators.general(value, 11);
         return out;
     }
     if !has_digits {
@@ -232,13 +268,13 @@ fn format_number(n: f64, sections: &[Section], date1904: bool) -> Formatted {
                 Token::Literal(s) => out.text.push_str(s),
                 Token::Space(_) => out.text.push(' '),
                 Token::Fill(c) => out.fill = Some((out.text.len(), *c)),
-                Token::Text => out.text.push_str(&general(value, 11)),
+                Token::Text => out.text.push_str(&separators.general(value, 11)),
                 _ => {}
             }
         }
         return out;
     }
-    let text = number_section(value, section, &mut out);
+    let text = number_section(value, section, &mut out, separators);
     // Excel shows no more than 255 characters: longer is ###.
     if out.overflow || text.chars().count() > 255 {
         return Formatted { overflow: true, color: section.color, ..Default::default() };
@@ -447,12 +483,31 @@ pub fn fit_display_number(
     general_value: Option<f64>,
     measure: impl Fn(&str) -> f32,
 ) {
+    fit_display_number_local(
+        text,
+        width,
+        room,
+        numeric,
+        general_value.map(|value| (value, NumberSeparators::INVARIANT)),
+        measure,
+    );
+}
+
+/// Fit display text using the same decimal separator when rounding General numbers.
+pub fn fit_display_number_local(
+    text: &mut String,
+    width: &mut f32,
+    room: f32,
+    numeric: bool,
+    general_value: Option<(f64, NumberSeparators)>,
+    measure: impl Fn(&str) -> f32,
+) {
     // General shows fewer digits (rounded) in a narrow cell, as Excel does.
-    if let Some(v) = general_value
+    if let Some((v, separators)) = general_value
         && *width > room + 0.01
     {
         for w in (1..11).rev() {
-            let t = general(v, w);
+            let t = separators.general(v, w);
             let tw = measure(&t);
             if tw <= room + 0.01 {
                 *text = t;
@@ -635,26 +690,26 @@ fn layout(section: &Section) -> Layout {
     l
 }
 
-fn number_section(value: f64, section: &Section, out: &mut Formatted) -> String {
+fn number_section(value: f64, section: &Section, out: &mut Formatted, separators: NumberSeparators) -> String {
     // General needs none of the layout of placeholders (a sheet of millions of numbers formats each cell).
     if section.tokens.iter().any(|t| matches!(t, Token::General)) {
-        return general_section(value, section, out);
+        return general_section(value, section, out, separators);
     }
     let l = layout(section);
     if l.fraction.is_some() {
         return fraction_section(value, section, &l, out);
     }
-    if let Some(text) = simple_number(value, section, &l) {
+    if let Some(text) = simple_number(value, section, &l, separators) {
         return text;
     }
-    number_section_with(value, section, l, out)
+    number_section_with(value, section, l, out, separators)
 }
 
 /// A plain number format (placeholders, a point, grouping, percent signs and
 /// literals): the same text as `number_section_with` gives, without its
 /// vectors of digits and strings (reading a large workbook formats every
 /// cell). `None` for any other format.
-fn simple_number(value: f64, section: &Section, l: &Layout) -> Option<String> {
+fn simple_number(value: f64, section: &Section, l: &Layout, separators: NumberSeparators) -> Option<String> {
     if l.exponent.is_some() || l.fraction.is_some() || l.scale != 0 {
         return None;
     }
@@ -707,7 +762,7 @@ fn simple_number(value: f64, section: &Section, l: &Layout) -> Option<String> {
                 let from_right = n_int - p;
                 let mut push_digit = |text: &mut String, digit: u8| {
                     if l.grouping && emitted > 0 && (total_int_digits - emitted) % 3 == 0 {
-                        text.push(',');
+                        text.push(separators.grouping);
                     }
                     emitted += 1;
                     text.push((b'0' + digit) as char);
@@ -738,7 +793,7 @@ fn simple_number(value: f64, section: &Section, l: &Layout) -> Option<String> {
                     int_written = true;
                 }
                 point_seen = true;
-                text.push('.');
+                text.push(separators.decimal);
             }
             Token::Literal(s) => text.push_str(s),
             Token::Space(_) => text.push(' '),
@@ -749,7 +804,7 @@ fn simple_number(value: f64, section: &Section, l: &Layout) -> Option<String> {
     Some(text.replace('\0', ""))
 }
 
-fn number_section_with(value: f64, section: &Section, l: Layout, out: &mut Formatted) -> String {
+fn number_section_with(value: f64, section: &Section, l: Layout, out: &mut Formatted, separators: NumberSeparators) -> String {
     let negative = value < 0.0;
     let mut v = value.abs() * 100f64.powi(l.percent);
     v /= 1000f64.powi(l.scale);
@@ -875,7 +930,7 @@ fn number_section_with(value: f64, section: &Section, l: Layout, out: &mut Forma
                 for ch in int_out[int_i].chars() {
                     if ch.is_ascii_digit() {
                         if l.grouping && emitted_int_digits > 0 && (total_int_digits - emitted_int_digits) % 3 == 0 {
-                            text.push(',');
+                            text.push(separators.grouping);
                         }
                         emitted_int_digits += 1;
                     }
@@ -893,7 +948,7 @@ fn number_section_with(value: f64, section: &Section, l: Layout, out: &mut Forma
                     int_written = true;
                 }
                 point_seen = true;
-                text.push('.');
+                text.push(separators.decimal);
             }
             Token::Exponent(_, lower) => {
                 in_exp = true;
@@ -908,7 +963,7 @@ fn number_section_with(value: f64, section: &Section, l: Layout, out: &mut Forma
             Token::Space(_) => text.push(' '),
             Token::Fill(c) => out.fill = Some((text.len(), *c)),
             Token::Percent => text.push('%'),
-            Token::Text => text.push_str(&general(value, 11)),
+            Token::Text => text.push_str(&separators.general(value, 11)),
             Token::Comma => {}
             _ => {}
         }
@@ -920,7 +975,7 @@ fn number_section_with(value: f64, section: &Section, l: Layout, out: &mut Forma
 /// A section with General and literals around it (the minus sign, if
 /// any, first). With `[DBNum]`, General shows 15 digits, in Japanese
 /// numerals for levels 1–3.
-fn general_section(value: f64, section: &Section, out: &mut Formatted) -> String {
+fn general_section(value: f64, section: &Section, out: &mut Formatted, separators: NumberSeparators) -> String {
     let mut text = String::new();
     let digits = match section.dbnum {
         Some(level) => {
@@ -928,9 +983,9 @@ fn general_section(value: f64, section: &Section, out: &mut Formatted) -> String
             // Too long to show in digits: the exponent form, as it is.
             if plain.len() > 255 { general(value.abs(), 11) } else { dbnum::general(&plain, level) }
         }
-        None => general(value.abs(), 11),
+        None => separators.general(value.abs(), 11),
     };
-    if value < 0.0 && digits.chars().any(|c| c != '0' && c != '〇' && c != '０' && c != '.') {
+    if value < 0.0 && digits.chars().any(|c| c != '0' && c != '〇' && c != '０' && c != separators.decimal) {
         text.push('-');
     }
     for t in &section.tokens {
@@ -1318,6 +1373,31 @@ fn date_section(value: f64, section: &Section, date1904: bool, mut out: Formatte
 mod tests {
     use super::*;
 
+    #[test]
+    fn numeric_separators_leave_literals_and_date_tokens_intact() {
+        let separators = NumberSeparators {
+            decimal: ',',
+            grouping: '\u{202f}',
+        };
+        let value = CellValue::Number(1234.5);
+        let render = |code| format_with_separators(&value, code, false, separators).text;
+        assert_eq!(render("\"1,234.50: \"#,##0.00"), "1,234.50: 1 234,50");
+        assert_eq!(render("0.00E+00"), "1,23E+03");
+        assert_eq!(render("General"), "1234,5");
+        assert_eq!(render("yyyy/mm/dd"), format(&value, "yyyy/mm/dd", false).text);
+        let mut text = separators.general(1234.541, 11);
+        let mut width = text.len() as f32;
+        fit_display_number_local(
+            &mut text,
+            &mut width,
+            6.,
+            true,
+            Some((1234.541, separators)),
+            |text| text.len() as f32,
+        );
+        assert_eq!(text, "1234,5");
+    }
+
     /// The digits by the standard library's formatting, to check `Decimal::of_exact`.
     fn digits_by_format(v: f64) -> Decimal {
         let s = format!("{:.14e}", v);
@@ -1439,9 +1519,9 @@ mod tests {
                 }
                 for &v in &values {
                     let l = layout(section);
-                    if let Some(fast) = simple_number(v, section, &l) {
+                    if let Some(fast) = simple_number(v, section, &l, NumberSeparators::INVARIANT) {
                         let mut out = Formatted::default();
-                        let slow = number_section_with(v, section, layout(section), &mut out);
+                        let slow = number_section_with(v, section, layout(section), &mut out, NumberSeparators::INVARIANT);
                         assert_eq!(fast, slow, "{code} {v:e}");
                         compared += 1;
                     }

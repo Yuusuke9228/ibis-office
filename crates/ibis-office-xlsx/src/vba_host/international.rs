@@ -19,6 +19,13 @@ pub(super) fn is_separator_setting(name: &str) -> bool {
 }
 
 impl NumberSeparators {
+    pub(super) fn display(&self, host: &impl Host) -> Option<ibis_calc::numfmt::NumberSeparators> {
+        self.custom.then(|| ibis_calc::numfmt::NumberSeparators {
+            decimal: separator(host, 3, '.'),
+            grouping: separator(host, 4, ','),
+        })
+    }
+
     fn character(&self, host: &impl Host, index: i32) -> Option<Value> {
         let setting = match index {
             3 => self.decimal,
@@ -224,17 +231,22 @@ Sub Configure()
 End Sub
 
 Sub Inspect()
+    Columns("A:B").ColumnWidth = 32
     Range("A1").NumberFormat = "#,##0.00"
     Range("A1").FormulaLocal = "=SUM(1,5;2,25)"
+    Range("B1").Value2 = 1234.5
+    Range("B1").NumberFormat = """., ""#,##0.00"
     Debug.Print Application.UseSystemSeparators, Application.DecimalSeparator
     Debug.Print Application.International(xlThousandsSeparator), Application.International(xlListSeparator)
     Debug.Print Range("A1").Formula, Range("A1").NumberFormatLocal, Range("A1").Value2
+    Debug.Print Range("A1").Text, Range("B1").Text
     Debug.Print Format$(1.5, "0.00")
     On Error Resume Next
     Application.DecimalSeparator = ".."
     Debug.Print Err.Number, Application.DecimalSeparator
     Application.UseSystemSeparators = True
     Debug.Print Application.International(xlDecimalSeparator), Range("A1").NumberFormatLocal
+    Debug.Print Range("A1").Text, Range("B1").Text
 End Sub
 "##;
         let mut document =
@@ -251,9 +263,11 @@ End Sub
                     "False\t,",
                     " \t;",
                     "=SUM(1.5,2.25)\t# ##0,00\t3.75",
+                    "3,75\t., 1 234,50",
                     "1.50",
                     "1004\t,",
                     ".\t#,##0.00",
+                    "3.75\t., 1,234.50",
                 ][..],
             ),
         ] {

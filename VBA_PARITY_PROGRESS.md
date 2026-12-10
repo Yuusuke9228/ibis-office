@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- `Range.Text` applies the active custom decimal and grouping characters during numeric formatting and width fitting. Quoted literals, calendar formats and numeric storage are preserved. Twelve calculation-format tests and the VBA workbook regression passed (`VbaSeparatorNumfmt.log`, `VbaSeparatorRangeText.log` in `target/vba-gates-14`). Native UI and Excel comparison are pending.
+
 - The Excel Application separator properties now retain custom numeric separators across VBA calls in a workbook session. `International`, localized formulas and localized format codes use the effective worksheet separators, while VBA `Format$` retains its regional setting. The seven `vba_application_` tests passed (`target/vba-gates-14/VbaAppSeparators.log`). Worksheet display and input, cross-workbook Application settings, and native comparison remain open.
 
 - UserForm caption fonts for Label, CommandButton and ToggleButton now read saved TextProps and can be updated through the loaded control's `Font` object. The live form renders the updated properties. The binary layout and default-instance font alias are covered by regression tests. The `vba_userform` serial selection passed 6 tests (`target/vba-gates-14/VbaFormFontRegression2.log`). Other control types, designer font edits, and native comparison remain open.
