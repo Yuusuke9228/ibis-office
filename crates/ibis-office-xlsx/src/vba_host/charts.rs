@@ -308,8 +308,11 @@ impl WorksheetHost<'_> {
         if let Some((_, part)) = self.chart_area_identity(object) {
             return Some(part.object_type());
         }
-        if let Some((_, index)) = self.chart_group_identity(object) {
-            return Some(if index == 0 { "ChartGroups" } else { "ChartGroup" });
+        if self.chart_group_collection(object).is_some() {
+            return Some("ChartGroups");
+        }
+        if self.chart_group_identity(object).is_some() {
+            return Some("ChartGroup");
         }
         Some(match self.chart_identity(object)?.1 {
             Kind::Embedded => "ChartObject",
@@ -793,12 +796,18 @@ impl WorksheetHost<'_> {
         if let Some(area) = self.chart_area_identity(object) {
             return self.chart_area_member(area, name, args);
         }
+        if let Some(scope) = self.chart_group_collection(object) {
+            return self.chart_group_collection_member(scope, name, args);
+        }
         if let Some(group) = self.chart_group_identity(object) {
             return self.chart_group_member(group, name, args);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
-        if matches!(kind, Kind::Chart) && name == "chartgroups" {
-            return self.chart_groups((object.0 - OBJECT_BASE) / 4, args);
+        if matches!(kind, Kind::Chart) {
+            let family = groups::GroupFamily::from_method(name);
+            if name == "chartgroups" || family.is_some() {
+                return self.chart_groups((object.0 - OBJECT_BASE) / 4, family, args);
+            }
         }
         if matches!(kind, Kind::Chart) && name == "axes" {
             return self.chart_axes((object.0 - OBJECT_BASE) / 4, args);
@@ -2842,6 +2851,12 @@ Sub InspectGroups()
     Set grp = plot.ChartGroups(2)
     Set seriesInGroup = grp.SeriesCollection
     Debug.Print plot.SeriesCollection.Count, seriesInGroup.Count
+    Debug.Print plot.ColumnGroups.Count, plot.LineGroups.Count, plot.BarGroups.Count
+    Debug.Print plot.LineGroups(Index:=1) Is grp, plot.ColumnGroups(1) Is plot.ChartGroups(1)
+    Dim member As ChartGroup
+    For Each member In plot.LineGroups
+        Debug.Print member Is grp
+    Next
     Set item = grp.SeriesCollection(Index:="Right")
     Debug.Print item.Name, item Is plot.SeriesCollection(2), item Is seriesInGroup(1)
     For Each item In seriesInGroup
@@ -2852,7 +2867,9 @@ Sub InspectGroups()
     Debug.Print Err.Number
 End Sub
 "#, "InspectGroups", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["2\t1", "Right\tTrue\tTrue", "Right", "1004"]);
+        assert_eq!(result.immediate_output, [
+            "2\t1", "1\t1\t0", "True\tTrue", "True", "Right\tTrue\tTrue", "Right", "1004",
+        ]);
     }
 
     #[test]

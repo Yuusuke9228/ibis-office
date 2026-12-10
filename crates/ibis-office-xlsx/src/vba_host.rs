@@ -9264,7 +9264,9 @@ impl Host for WorksheetHost<'_> {
             (Some("chart"), "parent") => Some("chartobject"),
             (Some("chart"), "charttitle") => Some("charttitle"),
             (Some("chart"), "legend") => Some("legend"),
-            (Some("chart"), "chartgroups") => Some(if indexed { "chartgroup" } else { "chartgroups" }),
+            (Some("chart"), "chartgroups" | "areagroups" | "bargroups" | "columngroups" | "doughnutgroups" | "linegroups" | "piegroups") => {
+                Some(if indexed { "chartgroup" } else { "chartgroups" })
+            }
             (Some("chartgroups"), "item") => Some("chartgroup"),
             (Some("chartgroup"), "seriescollection") => Some(if indexed { "series" } else { "seriescollection" }),
             (Some("chartgroup" | "chartgroups"), "parent") => Some("chart"),
@@ -9493,7 +9495,7 @@ impl Host for WorksheetHost<'_> {
             ("item", Some("Worksheets" | "Areas" | "Names"))
             | ("item", Some("ChartObjects" | "SeriesCollection" | "ChartGroups"))
             | ("chartobjects", Some("Worksheet"))
-            | ("seriescollection" | "chartgroups", Some("Chart"))
+            | ("seriescollection" | "chartgroups" | "areagroups" | "bargroups" | "columngroups" | "doughnutgroups" | "linegroups" | "piegroups", Some("Chart"))
             | ("seriescollection", Some("ChartGroup"))
             | ("areas", Some("Range")) => &["index"],
             ("add", Some("Sheets" | "Worksheets")) => &["before", "after", "count", "type"],

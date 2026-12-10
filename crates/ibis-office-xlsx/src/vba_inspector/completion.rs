@@ -895,6 +895,12 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Legend", Legend),
                     method("SeriesCollection", SeriesCollection, "([Index]) As Object"),
                     method("ChartGroups", ChartGroups, "([Index]) As Object"),
+                    method("AreaGroups", ChartGroups, "([Index]) As Object"),
+                    method("BarGroups", ChartGroups, "([Index]) As Object"),
+                    method("ColumnGroups", ChartGroups, "([Index]) As Object"),
+                    method("DoughnutGroups", ChartGroups, "([Index]) As Object"),
+                    method("LineGroups", ChartGroups, "([Index]) As Object"),
+                    method("PieGroups", ChartGroups, "([Index]) As Object"),
                     method(
                         "Axes",
                         Axes,
