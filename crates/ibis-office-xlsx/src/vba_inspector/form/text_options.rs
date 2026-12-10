@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    MORPH_DEFAULT_FLAGS, MORPH_ENTER_KEY, MORPH_MULTI_LINE, MORPH_TAB_KEY, MORPH_WORD_WRAP, Reader,
-    invalid, read_morph_fields,
+    MORPH_AUTO_TAB, MORPH_DEFAULT_FLAGS, MORPH_ENTER_KEY, MORPH_MULTI_LINE, MORPH_TAB_KEY,
+    MORPH_WORD_WRAP, Reader, invalid, read_morph_fields,
 };
 
 const LOCKED: u32 = 1 << 2;
@@ -38,6 +38,7 @@ impl LineOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::vba_inspector) struct TextOptions {
     pub locked: bool,
+    pub auto_tab: bool,
     pub maximum_length: i32,
     pub match_required: Option<bool>,
     pub line: Option<LineOptions>,
@@ -57,6 +58,7 @@ pub(super) fn read(bytes: &[u8], kind: u16) -> Result<TextOptions, String> {
     };
     Ok(TextOptions {
         locked: flags & LOCKED != 0,
+        auto_tab: flags & MORPH_AUTO_TAB != 0,
         maximum_length: i32::try_from(properties[3]).map_err(|_| invalid())?,
         match_required: (kind == 25).then_some(flags & MATCH_REQUIRED != 0),
         line: (kind == 23).then(|| LineOptions::from_flags(flags)),
@@ -83,6 +85,7 @@ pub(super) fn write(bytes: &[u8], kind: u16, options: TextOptions) -> Result<Vec
         MORPH_DEFAULT_FLAGS
     };
     let mut new_flags = (flags & !LOCKED) | u32::from(options.locked) * LOCKED;
+    new_flags = (new_flags & !MORPH_AUTO_TAB) | u32::from(options.auto_tab) * MORPH_AUTO_TAB;
     if let Some(required) = options.match_required {
         new_flags = (new_flags & !MATCH_REQUIRED) | u32::from(required) * MATCH_REQUIRED;
     }
@@ -137,6 +140,7 @@ mod tests {
         let defaults = read(&original, 25).unwrap();
         let edit = TextOptions {
             locked: true,
+            auto_tab: true,
             maximum_length: i32::MAX,
             match_required: Some(true),
             line: None,
@@ -239,6 +243,7 @@ mod tests {
             .unwrap();
         let root_options = TextOptions {
             locked: !initial.locked,
+            auto_tab: !initial.auto_tab,
             maximum_length: 131072,
             match_required: None,
             line: Some(LineOptions {
@@ -321,6 +326,7 @@ mod tests {
         let name = page.sites[combo_index].name.clone();
         let page_options = TextOptions {
             locked: true,
+            auto_tab: true,
             maximum_length: 36,
             match_required: Some(true),
             line: None,

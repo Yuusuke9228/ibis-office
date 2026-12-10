@@ -408,6 +408,7 @@ pub(crate) struct TextEditing {
     pub multiline: bool,
     pub enter_key_behavior: bool,
     pub tab_key_behavior: bool,
+    pub auto_tab: bool,
     pub locked: bool,
     pub match_required: bool,
     pub max_length: i32,
@@ -454,6 +455,12 @@ impl ControlSource {
 }
 
 impl TextEditing {
+    pub(crate) fn reaches_input_limit(&self, previous: &str, next: &str) -> bool {
+        self.auto_tab && self.max_length > 0
+            && previous.encode_utf16().count() < self.max_length as usize
+            && next.encode_utf16().count() == self.max_length as usize
+    }
+
     pub fn limit_user_input(&self, text: &mut String) {
         if self.max_length == 0 {
             return;
@@ -778,6 +785,13 @@ impl RuntimeForm {
             .requested
             .take()
             .filter(|&index| self.control_enabled(index))
+    }
+
+    pub(crate) fn schedule_auto_tab(&mut self, index: usize) {
+        if self.focus.active == Some(index) && self.focus.requested.is_none() {
+            self.focus.requested = crate::vba_inspector::live_form::form_tab_target(self, Some(index), false)
+                .filter(|&target| target != index);
+        }
     }
 
     pub(crate) fn request_control_focus(&mut self, index: usize) -> bool {
@@ -1990,7 +2004,7 @@ impl WorkbookEventRuntime {
             } => {
                 host.form = Some(program_forms::Access::Borrowed(form));
                 let click = matches!(input, BoundFormInput::Toggle(Some(_)));
-                let changed = host.set_bound_control(index, input).map_err(|error| {
+                let changed = host.set_bound_control(index, input, true).map_err(|error| {
                     WorkbookMacroError::Runtime(RuntimeError::new(
                         i32::from(error.number),
                         None,
@@ -2953,6 +2967,9 @@ impl WorksheetHost<'_> {
             "maxlength" if control.kind.has_text_settings() => {
                 Some(Value::Long(control.editing.max_length))
             }
+            "autotab" if matches!(control.kind, ControlKind::TextBox | ControlKind::ComboBox { .. }) => {
+                Some(Value::Boolean(control.editing.auto_tab))
+            }
             "textlength" if control.kind.has_text_settings() => {
                 let text = control.list.as_ref().map_or(
                     std::borrow::Cow::Borrowed(control.value.as_str()),
@@ -3109,7 +3126,7 @@ impl WorksheetHost<'_> {
                 (_, "value", value) => BoundFormInput::Toggle(boolean_control_value(value)?),
                 _ => return Err(HostError::new(438, "The bound control does not expose Text")),
             };
-            if self.set_bound_control(index, input)? {
+            if self.set_bound_control(index, input, false)? {
                 self.queue_form_change(index);
             }
             return Ok(());
@@ -3309,6 +3326,10 @@ impl WorksheetHost<'_> {
                         .ok_or_else(|| HostError::new(380, "Invalid MaxLength"))?;
                     Vec::new()
                 }
+                ("autotab", value) if matches!(control.kind, ControlKind::TextBox | ControlKind::ComboBox { .. }) => {
+                    control.editing.auto_tab = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
                 ("tag", Value::Text(value)) => {
                     control.tag = value;
                     Vec::new()
@@ -3473,7 +3494,7 @@ impl WorksheetHost<'_> {
         Ok(changed)
     }
 
-    fn set_bound_control(&mut self, index: usize, input: BoundFormInput) -> Result<bool, HostError> {
+    fn set_bound_control(&mut self, index: usize, input: BoundFormInput, user_edit: bool) -> Result<bool, HostError> {
         let control = self
             .form
             .as_deref()
@@ -3497,11 +3518,16 @@ impl WorksheetHost<'_> {
         if current == next {
             return Ok(false);
         }
+        let auto_tab = user_edit && control.kind == ControlKind::TextBox
+            && control.editing.reaches_input_limit(&current, &next);
         self.write_range(
             worksheet,
             &[corners(row, column, row, column)],
             |_, _, _, _| Ok((input.clone(), None)),
         )?;
+        if auto_tab && let Some(form) = self.form.as_deref_mut() {
+            form.schedule_auto_tab(index);
+        }
         Ok(true)
     }
 

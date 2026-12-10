@@ -37,14 +37,16 @@ impl Editor {
         cx: &mut Context<SlideEditor>,
     ) -> Option<AnyElement> {
         let draft = (*self.options.read(cx))?;
-        let (locked_id, required_id, save_id) = match target {
+        let (locked_id, auto_tab_id, required_id, save_id) = match target {
             ControlTarget::Root(_) => (
                 "form-input-locked",
+                "form-input-auto-tab",
                 "form-match-required",
                 "form-input-save",
             ),
             ControlTarget::Nested { .. } => (
                 "nested-input-locked",
+                "nested-input-auto-tab",
                 "nested-match-required",
                 "nested-input-save",
             ),
@@ -59,6 +61,21 @@ impl Editor {
                 options.update(cx, |draft, _| {
                     if let Some(draft) = draft {
                         draft.locked = !draft.locked;
+                    }
+                });
+                cx.notify();
+            }),
+        ));
+        let options = self.options.clone();
+        flags = flags.child(checkbox_button(
+            auto_tab_id,
+            text("xlsx.vba-form-input-auto-tab"),
+            draft.auto_tab,
+            false,
+            cx.listener(move |_, _, _, cx| {
+                options.update(cx, |draft, _| {
+                    if let Some(draft) = draft {
+                        draft.auto_tab = !draft.auto_tab;
                     }
                 });
                 cx.notify();

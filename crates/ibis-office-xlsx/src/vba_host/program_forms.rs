@@ -317,7 +317,7 @@ impl WorksheetHost<'_> {
             if let Some(input) = input {
                 let is_click = matches!(input, super::BoundFormInput::Toggle(Some(_)));
                 let name = control.name.clone();
-                if host.set_bound_control(index, input)? {
+                if host.set_bound_control(index, input, true)? {
                     host.queue_form_change(index);
                     if is_click {
                         host.pending_events.push(HostEvent {

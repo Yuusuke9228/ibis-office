@@ -400,7 +400,7 @@ fn pointer_arguments(target: PointerTarget, button: i16, input: PointerInput) ->
     }
 }
 
-fn form_tab_target(model: &RuntimeForm, focused: Option<usize>, backwards: bool) -> Option<usize> {
+pub(crate) fn form_tab_target(model: &RuntimeForm, focused: Option<usize>, backwards: bool) -> Option<usize> {
     form_tab_route(model, focused, backwards).0
 }
 
@@ -1392,10 +1392,12 @@ pub(crate) fn apply_control_action(
         };
         let name = control.name.clone();
         let mut click_index = None;
+    let mut auto_tab = false;
         let (changed, action_event) = match action {
             ControlAction::Text(mut value) if control.kind.has_text_value() => {
                 control.editing.limit_user_input(&mut value);
                 let changed = control.value != value;
+                auto_tab = control.editing.reaches_input_limit(&control.value, &value);
                 control.value = value;
                 (if changed { vec![index] } else { Vec::new() }, None)
             }
@@ -1406,7 +1408,9 @@ pub(crate) fn apply_control_action(
                     return Ok(None);
                 };
                 control.editing.limit_user_input(&mut value);
+                let reached = control.editing.reaches_input_limit(&list.text(), &value);
                 let (changed, confirmed) = list.enter_user_text(value)?;
+                auto_tab = reached && (!control.editing.match_required || list.has_matching_text());
                 (if changed { vec![index] } else { Vec::new() }, confirmed.then_some("Click"))
             }
             ControlAction::Text(_) => return Ok(None),
@@ -1525,6 +1529,9 @@ pub(crate) fn apply_control_action(
             }
             ControlAction::Click => (Vec::new(), Some("Click")),
         };
+    if auto_tab {
+        model.schedule_auto_tab(index);
+    }
     Ok(Some(FormControlEvents { changed, control: name, action: action_event, index: click_index }))
 }
 
@@ -4588,6 +4595,11 @@ Private Sub RequireMatch()
     Choice.MatchRequired = True
     Range("D9") = Choice.MatchRequired
 End Sub
+Private Sub EnableAutoTab()
+    Choice.AutoTab = True
+    Choice.MatchRequired = False
+    Range("D10") = Choice.AutoTab
+End Sub
 "#,
             )
             .unwrap(),
@@ -4754,6 +4766,27 @@ End Sub
             assert_eq!(form.finish_combo_edit(None), Ok(()));
             let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
             assert_eq!(sheet.cell(8, 3).unwrap().value, CellValue::Bool(true));
+            form.event(&mut document, "EnableAutoTab", &mut None).unwrap();
+            let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+            assert_eq!(sheet.cell(9, 3).unwrap().value, CellValue::Bool(true));
+            for (index, enabled) in [(1, false), (2, true)] {
+                let mut control = form.model.controls[0].clone();
+                control.name = format!("Next{index}");
+                control.tab_index = index;
+                control.tab_stop = true;
+                control.enabled = enabled;
+                form.model.controls.push(control);
+            }
+            form.model.controls[0].tab_index = 0;
+            form.model.controls[0].tab_stop = true;
+            form.model.observe_control_focus(Some(0));
+            for (value, focus) in [("A", None), ("A😀X", Some(2)), ("B😀", None)] {
+                form.control_action(
+                    &mut document, 0, ControlAction::Text(value.into()), &mut None,
+                ).unwrap();
+                assert_eq!(form.model.take_requested_focus(), focus);
+                assert_eq!(form.model.active_control(None), Some(0));
+            }
         }
     }
 

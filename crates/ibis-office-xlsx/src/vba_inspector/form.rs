@@ -3201,6 +3201,7 @@ const MORPH_TEXT_FLAGS: u32 = MORPH_DEFAULT_FLAGS | (1 << 14);
 const MORPH_ENTER_KEY: u32 = 1 << 20;
 const MORPH_TAB_KEY: u32 = 1 << 22;
 const MORPH_WORD_WRAP: u32 = 1 << 23;
+const MORPH_AUTO_TAB: u32 = 1 << 30;
 const MORPH_MULTI_LINE: u32 = 1 << 31;
 
 struct MorphSettings {
@@ -3417,6 +3418,7 @@ fn read_morph_control(
             multiline: text_box && flags & MORPH_MULTI_LINE != 0,
             enter_key_behavior: text_box && flags & MORPH_ENTER_KEY != 0,
             tab_key_behavior: text_box && flags & MORPH_TAB_KEY != 0,
+            auto_tab: flags & MORPH_AUTO_TAB != 0,
             locked: values[0] & (1 << 2) != 0,
             match_required: matches!(kind, ControlKind::ComboBox { .. })
                 && values[0] & (1 << 12) != 0,
@@ -7873,7 +7875,7 @@ End Sub
     fn reads_locked_combo_box_length_from_morph_data() {
         let mut data = Vec::new();
         let mask = 1u32 | (1 << 3) | (1 << 6) | (1 << 8);
-        for field in [mask, 0, 0x2c80_181f, 12] {
+        for field in [mask, 0, 0x6c80_181f, 12] {
             data.extend(field.to_le_bytes());
         }
         data.extend([3, 0, 0, 0]);
@@ -7885,6 +7887,7 @@ End Sub
         assert!(actual == kind);
         assert!(editing.locked);
         assert!(editing.match_required);
+        assert!(editing.auto_tab);
         assert_eq!(editing.max_length, 12);
         data[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_morph_control(&mut Reader::new(&data), kind).is_err());

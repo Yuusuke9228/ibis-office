@@ -3177,6 +3177,7 @@ xlsx.vba-form-save-control-caption	Save control caption in a copy
 xlsx.vba-form-text-box-value	Initial TextBox text
 xlsx.vba-form-save-text-box-value	Save TextBox text in a copy
 xlsx.vba-form-input-locked	Locked
+xlsx.vba-form-input-auto-tab	AutoTab
 xlsx.vba-form-input-match-required	Match required
 xlsx.vba-form-input-maximum-length	Maximum length (0 for unlimited)
 xlsx.vba-form-input-save	Save text input settings in a copy
