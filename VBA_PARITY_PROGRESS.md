@@ -1162,3 +1162,5 @@ The pre-existing unstaged change to `crates/ibis-vba/src/lib.rs` is outside the 
 ### Bubble size data labels
 
 - Series.ApplyDataLabels accepts ShowBubbleSize and xlDataLabelsShowBubbleSizes. DataLabels and individual DataLabel objects expose Boolean flags with per-point overrides. The chart renders bubble-size text and preserves series and point flags through XLSX save and reopen. All three targeted data-label tests passed (`BubbleLabelsTest.log`). Native Excel comparison remains open. See [DataLabel.ShowBubbleSize](https://learn.microsoft.com/en-us/office/vba/api/excel.datalabel.showbubblesize).
+
+- Series.BubbleSizes now accepts a same-workbook absolute R1C1 range and reports its A1 formula. The label regression changes the size source, verifies the new label after saving, and rejects a two-dimensional range without changing the source. All three data-label tests passed (`BubbleSizesReferences.log`). See [Series.BubbleSizes](https://learn.microsoft.com/en-us/office/vba/api/excel.series.bubblesizes).

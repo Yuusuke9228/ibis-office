@@ -843,6 +843,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("PlotOrder", "Long"),
                     property("Values", "Variant"),
                     property("XValues", "Variant"),
+                    property("BubbleSizes", "Variant"),
                     method("Points", Points, "([Index]) As Object"),
                     method("DataLabels", DataLabels, "([Index]) As Object"),
                     property("HasDataLabels", "Boolean"),

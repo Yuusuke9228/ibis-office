@@ -452,10 +452,10 @@ impl WorksheetHost<'_> {
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
-        let (order, series) = chart
+        let (order, series, kind) = chart
             .groups
             .iter()
-            .flat_map(|group| group.series.iter().enumerate())
+            .flat_map(|group| group.series.iter().enumerate().map(|(order, series)| (order, series, group.kind)))
             .nth(index)
             .ok_or_else(missing_chart)?;
         if !args.is_empty() {
@@ -472,6 +472,11 @@ impl WorksheetHost<'_> {
             "plotorder" => Value::Long(order as i32 + 1),
             "hasdatalabels" => Value::Boolean(series.labels.is_some()),
             "values" => series_array(series.values.iter().map(number).collect())?,
+            "bubblesizes" if matches!(kind, ChartType::Bubble { .. }) => {
+                let reference = chart.cell_refs.get(index).and_then(|references| references.sizes.as_deref());
+                Value::Text(reference.map_or_else(String::new, |formula| format!("={}", formula.trim_start_matches('='))))
+            }
+            "bubblesizes" => return Err(HostError::new(1004, "BubbleSizes requires a bubble chart")),
             "xvalues" if !series.x_values.is_empty() => {
                 series_array(series.x_values.iter().map(number).collect())?
             }
@@ -1234,6 +1239,23 @@ impl WorksheetHost<'_> {
                 }
                 true
             }
+            ("bubblesizes", Value::Text(formula)) if matches!(kind, ChartType::Bubble { .. }) => {
+                let invalid = || HostError::new(1004, "BubbleSizes requires an R1C1 reference to one worksheet row or column");
+                let r1c1 = formula.strip_prefix('=').unwrap_or(&formula);
+                let absolute = ibis_calc::formula::r1c1_reference_to_a1(r1c1, None).ok_or_else(invalid)?;
+                let (source, area) = ibis_formats::parse_ref(&absolute).ok_or_else(invalid)?;
+                if (area.first_row != area.last_row && area.first_column != area.last_column)
+                    || range_count(area) > MAX_RANGE_INSPECT_CELLS
+                    || ibis_formats::sheet_of(self.staged.presentation(), &source).is_none()
+                {
+                    return Err(invalid());
+                }
+                reference.sizes = Some(ibis_formats::format_ref(&source, area));
+                true
+            }
+            ("bubblesizes", _) if !matches!(kind, ChartType::Bubble { .. }) => {
+                return Err(HostError::new(1004, "BubbleSizes requires a bubble chart"));
+            }
             ("values", Value::Array(values)) => {
                 series.values = numeric_points(&values)?;
                 reference.values = None;
@@ -1260,7 +1282,7 @@ impl WorksheetHost<'_> {
                 reference.categories = None;
                 false
             }
-            ("name" | "values" | "xvalues", _) => {
+            ("name" | "values" | "xvalues" | "bubblesizes", _) => {
                 return Err(HostError::new(13, "Invalid series property value"));
             }
             _ => return Err(HostError::new(438, "Unsupported series property")),
@@ -1841,6 +1863,8 @@ Sub Edit()
     Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
     ser.ApplyDataLabels Type:=xlDataLabelsShowBubbleSizes
     Debug.Print ser.DataLabels(1).Text, ser.DataLabels(2).Text
+    Range("D1:D2").Value2 = Array(25, 50)
+    ser.BubbleSizes = "=Sheet1!R1C4:R2C4"
     ser.Points(2).DataLabel.ShowValue = True
     ser.Points(2).DataLabel.ShowBubbleSize = False
     Inspect
@@ -1848,19 +1872,28 @@ End Sub
 Sub Inspect()
     Dim ser As Series
     Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
-    Debug.Print ser.DataLabels.ShowBubbleSize, ser.DataLabels.Count
+    Debug.Print ser.DataLabels.ShowBubbleSize, ser.DataLabels.Count, ser.BubbleSizes
     Debug.Print ser.Points(1).DataLabel.ShowBubbleSize, ser.Points(1).DataLabel.Text
     Debug.Print ser.Points(2).DataLabel.ShowBubbleSize, ser.Points(2).DataLabel.Text
 End Sub
+Sub RejectDimensions()
+    Dim ser As Series
+    Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    On Error Resume Next
+    ser.BubbleSizes = "=Sheet1!R1C1:R2C2"
+    Debug.Print Err.Number, ser.BubbleSizes
+End Sub
 "#;
         let result = run_workbook_macro(&mut workbook, sheet, code, "Edit", &[]).unwrap();
-        let expected = ["True\t2", "True\t15", "False\t9"];
+        let expected = ["True\t2\t=Sheet1!$D$1:$D$2", "True\t25", "False\t9"];
         assert_eq!(result.immediate_output, ["15\t30", expected[0], expected[1], expected[2]]);
         let bytes = opened.source.save(workbook.presentation(), Default::default()).unwrap();
         let mut reopened = Document::new(open(bytes).unwrap().presentation);
         let sheet = reopened.presentation().slides[0].id;
         let result = run_workbook_macro(&mut reopened, sheet, code, "Inspect", &[]).unwrap();
         assert_eq!(result.immediate_output, expected);
+        let rejected = run_workbook_macro(&mut reopened, sheet, code, "RejectDimensions", &[]).unwrap();
+        assert_eq!(rejected.immediate_output, ["1004\t=Sheet1!$D$1:$D$2"]);
     }
 
     #[test]
