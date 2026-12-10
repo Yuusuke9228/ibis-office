@@ -6760,13 +6760,10 @@ impl Run<'_> {
                 .map(|value| self.array_index(value))
                 .transpose()?
                 .unwrap_or(1);
-            let index = dimension
-                .checked_sub(1)
-                .and_then(|dim| usize::try_from(dim).ok());
-            let (lower, higher) = index
-                .and_then(|dim| array.bounds.get(dim))
-                .ok_or_else(|| self.fault(crate::array::SUBSCRIPT))?;
-            return Ok(Value::Long(if upper { *higher } else { *lower }));
+            return array
+                .bound(dimension, upper)
+                .map(Value::Long)
+                .map_err(|fault| self.fault(fault));
         }
         if matches!(
             intrinsic,

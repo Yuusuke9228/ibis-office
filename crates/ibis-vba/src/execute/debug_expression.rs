@@ -72,7 +72,19 @@ impl<'a> DebugExpressionContext<'a> {
             Expression::Date(serial) => (Value::Date(*serial), false),
             Expression::Text(text) => (Value::Text(text.clone()), false),
             Expression::Name(name) => self.name(name)?,
+            Expression::Call(name, arguments)
+                if matches!(name.as_str(), "lbound" | "ubound") && self.binding(name).is_none() =>
+            {
+                (self.array_bound(arguments, name == "ubound")?, false)
+            }
             Expression::Call(name, arguments) => self.array_element(name, arguments)?,
+            Expression::Member { object, name, arguments }
+                if matches!(name.as_str(), "lbound" | "ubound")
+                    && matches!(object.as_ref(), Expression::Name(library)
+                        if library == "vba" && self.binding(library).is_none()) =>
+            {
+                (self.array_bound(arguments, name == "ubound")?, false)
+            }
             Expression::Member {
                 object,
                 name,
@@ -209,6 +221,46 @@ impl<'a> DebugExpressionContext<'a> {
             .map_err(display_fault)?
             .ok_or_else(|| format!("Debugger cannot inspect {base} element as a bounded scalar"))?;
         Ok((value, variant))
+    }
+
+    fn array_bound(&self, arguments: &[Expression], upper: bool) -> Result<Value, String> {
+        let (array, dimension) = match arguments {
+            [array] | [array, Expression::Omitted] => (array, 1),
+            [array, dimension] => {
+                let Value::Long(dimension) = self.scalar(dimension)?.0
+                    .convert(&Type::Long)
+                    .map_err(display_fault)?
+                else {
+                    unreachable!("conversion to Long returned a different type");
+                };
+                (array, dimension)
+            }
+            _ => return Err(display_fault((450, "Wrong number of arguments"))),
+        };
+        let (binding, name, suffix) = match array {
+            Expression::Name(name) => {
+                let (base, suffix) = Type::identifier_suffix(name);
+                (self.binding(base), base, suffix)
+            }
+            Expression::Member { object, name, arguments }
+                if self.owner_is_class && arguments.is_empty()
+                    && matches!(object.as_ref(), Expression::Name(receiver) if receiver == "me") =>
+            {
+                let (base, suffix) = Type::identifier_suffix(name);
+                (self.owner.get(base), base, suffix)
+            }
+            _ => return Err("Debugger bounds require a stored array variable".into()),
+        };
+        let binding = binding.ok_or("Debugger bounds require a stored array variable")?;
+        if suffix.is_some_and(|suffix| !binding.declared_kind().matches_identifier_suffix(&suffix)) {
+            return Err(format!("Type-declaration character does not match {name}"));
+        }
+        binding.slot.borrow().inspect_stored(|value| match value {
+            Value::Array(array) => array.bound(dimension, upper).map(Value::Long),
+            _ => Err((13, "Expected an array")),
+        })
+        .ok_or("Debugger bounds require a stored array variable")?
+        .map_err(display_fault)
     }
 
     fn name(&self, name: &str) -> Result<(Value, bool), String> {

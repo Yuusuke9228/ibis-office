@@ -1207,19 +1207,28 @@ End Sub"#;
         for (expression, expected) in [
             ("values(-1 - 1, 6) + item(0)", "51"),
             ("values(-1, 5)", "0"),
+            ("LBound(values)", "-2"),
+            ("VBA.UBound(values, 1 + 1)", "6"),
+            ("values(LBound(values), UBound(values, 2))", "9"),
+            ("UBound(item)", "0"),
         ] {
             assert!(run.evaluate(expression.into()));
             assert!(
                 matches!(next(), DebugMessage::Expression { result: Ok(value), .. } if value == expected)
             );
         }
-        for expression in ["values(-2)", "values(0, 6)"] {
+        for expression in ["values(-2)", "values(0, 6)", "UBound(values, 0)", "LBound(values, 3)"] {
             assert!(run.evaluate(expression.into()));
             assert!(
                 matches!(next(), DebugMessage::Expression { result: Err(error), .. } if error.starts_with("VBA error 9"))
             );
         }
         assert!(run.evaluate("values(SideEffect(), 6)".into()));
+        assert!(matches!(
+            next(),
+            DebugMessage::Expression { result: Err(_), .. }
+        ));
+        assert!(run.evaluate("LBound(values, SideEffect())".into()));
         assert!(matches!(
             next(),
             DebugMessage::Expression { result: Err(_), .. }

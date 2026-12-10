@@ -35,6 +35,15 @@ impl VbaArray {
         &self.bounds
     }
 
+    pub(crate) fn bound(&self, dimension: i32, upper: bool) -> Result<i32, Fault> {
+        let (lower, higher) = dimension
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| self.bounds.get(index))
+            .ok_or(SUBSCRIPT)?;
+        Ok(if upper { *higher } else { *lower })
+    }
+
     /// VBA VarType of a scalar element, without the vbArray flag.
     pub fn element_type_code(&self) -> i16 {
         match self.element {
