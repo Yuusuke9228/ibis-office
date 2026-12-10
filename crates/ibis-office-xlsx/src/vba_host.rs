@@ -8643,6 +8643,7 @@ impl Host for WorksheetHost<'_> {
 
     fn member_result_vartype(&self, class: &str, name: &str) -> Option<i16> {
         match (class, name) {
+            ("worksheetfunction", "creator") => Some(3),
             ("worksheetfunction", function) => worksheet_function_vartype(function),
             ("pivottables" | "pivotfields" | "pivotitems", "count")
             | ("pivotfield", "position" | "orientation" | "function")
@@ -8912,6 +8913,7 @@ impl Host for WorksheetHost<'_> {
                 | "rightfooter",
             ) => Some("headerfooter"),
             (None | Some("application"), "worksheetfunction") => Some("worksheetfunction"),
+            (Some("worksheetfunction"), "application" | "parent") => Some("application"),
             (None | Some("application"), "addins") => Some(if indexed { "addin" } else { "addins" }),
             (Some("addins"), "item" | "add") => Some("addin"),
             (
@@ -9321,9 +9323,15 @@ impl Host for WorksheetHost<'_> {
             return self.tab_member(object, name, arguments);
         }
         if object == WORKSHEET_FUNCTION_OBJECT {
-            return match worksheet_functions::function(name) {
-                Some(function) => self.call_worksheet_function(function, arguments, true),
-                None => Ok(None),
+            return match (name, arguments) {
+                ("application" | "parent", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
+                ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
+                ("application" | "parent" | "creator", _) =>
+                    Err(HostError::new(450, "WorksheetFunction properties take no arguments")),
+                _ => match worksheet_functions::function(name) {
+                    Some(function) => self.call_worksheet_function(function, arguments, true),
+                    None => Ok(None),
+                },
             };
         }
         if object == APPLICATION_OBJECT {

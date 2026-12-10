@@ -234,7 +234,8 @@ pub(super) fn get(name: &str) -> Option<Func> {
                 limit(f.text)
             })
         },
-        "DOLLAR" => dollar,
+        "DOLLAR" => |c, a| dollar(c, a, false),
+        "USDOLLAR" => |c, a| dollar(c, a, true),
         "TEXTBEFORE" => |c, a| text_before_after(c, a, true),
         "TEXTAFTER" => |c, a| text_before_after(c, a, false),
         "TEXTSPLIT" => textsplit,
@@ -1007,19 +1008,21 @@ fn fixed(c: &mut Ctx, a: &[Expr]) -> Value {
     })
 }
 
-fn dollar(c: &mut Ctx, a: &[Expr]) -> Value {
-    let n = a.len();
+fn dollar(c: &mut Ctx, a: &[Expr], us: bool) -> Value {
+    let omitted = a.get(1).is_none_or(|expr| matches!(expr, Expr::Missing));
     c.map_args(a, |c, v| {
         let x = match to_number(&v[0], c.date1904()) {
             Ok(x) => x,
             Err(e) => return err(e),
         };
         // The Japanese locale's currency has no decimals by default.
-        let d = if n > 1 {
+        let d = if !omitted {
             match to_number(&v[1], c.date1904()) {
                 Ok(d) => d.trunc(),
                 Err(e) => return err(e),
             }
+        } else if us {
+            2.0
         } else {
             0.0
         };
@@ -1028,8 +1031,12 @@ fn dollar(c: &mut Ctx, a: &[Expr]) -> Value {
         }
         let s = with_separators(x.abs(), d as i32, true);
         let r = super::math::round_toward(x, d as i32, super::math::Direction::Nearest);
-        // The Japanese currency format: ¥#,##0;¥-#,##0.
-        Value::Text(if r < 0.0 { format!("¥-{s}") } else { format!("¥{s}") })
+        Value::Text(match (us, r < 0.0) {
+            (true, true) => format!("(${s})"),
+            (true, false) => format!("${s}"),
+            (false, true) => format!("¥-{s}"),
+            (false, false) => format!("¥{s}"),
+        })
     })
 }
 

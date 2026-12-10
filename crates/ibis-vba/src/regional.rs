@@ -900,6 +900,11 @@ impl Regional {
         self.language == Language::German && self.currency_symbols.first() == Some(&"CHF")
     }
 
+    pub(crate) fn format_worksheet_currency(&self, number: &str) -> String {
+        let parentheses = self.language == Language::English && self.currency_symbols == ["$"];
+        self.format_number(number, NumberStyle::Currency, true, parentheses, true)
+    }
+
     pub(crate) fn format_number(
         &self,
         rendered: &str,

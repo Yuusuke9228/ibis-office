@@ -159,6 +159,16 @@ pub trait Host {
         None
     }
 
+    /// Apply the host's currency conventions to a rounded worksheet number.
+    fn format_worksheet_currency(&self, number: &str) -> String {
+        let locale = crate::collation::system_locale(self.comparison_locale());
+        let regional = match self.comparison_locale() {
+            Some(_) => crate::regional::Regional::from_locale(locale.as_ref()),
+            None => crate::regional::Regional::from_system_locale(locale.as_ref()),
+        };
+        regional.format_worksheet_currency(number)
+    }
+
     /// Whether named date formats should use Windows Office conventions.
     fn windows_format_conventions(&self) -> bool {
         cfg!(windows)

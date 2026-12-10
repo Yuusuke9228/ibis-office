@@ -478,7 +478,7 @@ impl WorksheetHost<'_> {
                 }
                 let convert_date = book.date1904() && calendar_date_argument(function, index);
                 let scalar = |value: &Value| {
-                    if function == "FIXED" && index == 1 && *value == Value::Empty {
+                    if matches!(function, "DOLLAR" | "FIXED" | "USDOLLAR") && index == 1 && *value == Value::Empty {
                         Expr::Number(0.0)
                     } else if function == "TRANSPOSE" {
                         transpose_scalar_argument(value)
@@ -515,6 +515,20 @@ impl WorksheetHost<'_> {
                     "Worksheet function result exceeds the element limit",
                 ));
             }
+        }
+        if function == "DOLLAR" {
+            // FIXED supplies Excel's rounding and coercion with a locale-neutral decimal point.
+            // Apply the VBA host's regional settings after the numeric part is complete.
+            let mut arguments = arguments;
+            arguments.resize(2, Expr::Missing);
+            arguments.push(Expr::Bool(true));
+            let call = Expr::Call { name: "FIXED".into(), args: arguments };
+            let result = evaluate_cell(&book, &Stored, sheet, row, column, &call);
+            let result = match result {
+                CellValue::Text(number) => CellValue::Text(ibis_vba::Host::format_worksheet_currency(self, &number)),
+                value => value,
+            };
+            return cell_result(result, function, throw_cell_errors).map(Some);
         }
         let call = Expr::Call {
             name: function.into(),
@@ -845,6 +859,40 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_worksheet_function_currency_and_identity_use_the_application_host() {
+        use super::super::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+        let code = r#"
+Sub Check()
+    Dim wf As WorksheetFunction
+    Set wf = Application.WorksheetFunction
+    Debug.Print wf.Parent Is Application, wf.Application Is Application, Hex(wf.Creator)
+    Range("A1").Value2 = 1234.5
+    Debug.Print wf.Dollar(Arg1:=Range("A1")), wf.USDollar(Range("A1"))
+    Debug.Print wf.Dollar(-125, -1), wf.USDollar(-125, -1)
+    On Error Resume Next
+    Debug.Print wf.Dollar("oops")
+    Debug.Print Err.Number, IsError(Application.USDollar(1, 256))
+End Sub
+"#;
+        for (locale, positive, negative) in [
+            ("en-US", "$1,234.50\t$1,234.50", "($130)\t($130)"),
+            ("ja-JP", "¥1,234.50\t$1,234.50", "-¥130\t($130)"),
+        ] {
+            let mut document = Document::new(blank(Kind::Workbook));
+            let sheet = document.presentation().slides[0].id;
+            let mut runner = WorkbookMacro::load(code).unwrap();
+            let mut runtime = WorkbookEventRuntime::default();
+            runtime.set_regional_test_profile(locale, true);
+            let result = runtime.dispatch(
+                &mut document, sheet,
+                WorkbookExecution::Procedure { runner: &mut runner, procedure: "Check", form: None, arguments: &mut [] },
+                &mut Default::default(), None, &mut false,
+            ).unwrap();
+            assert_eq!(result.immediate_output, ["True\tTrue\t5843454C", positive, negative, "1004\tTrue"]);
+        }
+    }
 
     #[test]
     fn vba_worksheet_byte_text_and_random_integer_methods() {
