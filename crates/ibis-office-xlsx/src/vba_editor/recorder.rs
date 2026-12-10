@@ -232,6 +232,16 @@ impl Recording {
                     }
                     continue;
                 }
+                Command::Sheet(
+                    pane @ (SheetCommand::Freeze { sheet, frozen: position }
+                    | SheetCommand::Split { sheet, split: position }),
+                ) => {
+                    capture.record_panes(book, *sheet, *position, matches!(pane, SheetCommand::Freeze { .. }));
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
                 Command::Sheet(SheetCommand::SetZoom { sheet, zoom }) => {
                     capture.record_window_setting(
                         book, *sheet, "Zoom", &zoom.unwrap_or(100).to_string(),
@@ -737,7 +747,38 @@ impl Recording {
 
     fn record_window_setting(&mut self, book: &Presentation, sheet: SlideId, property: &str, value: &str) {
         if self.select_sheet(book, sheet) && self.reserve_writes(1) {
+            self.write_statement(&format!("{}.Activate", self.worksheet_receiver(sheet)));
             self.write_statement(&format!("ActiveWindow.{property} = {value}"));
+        }
+    }
+
+    fn record_panes(
+        &mut self,
+        book: &Presentation,
+        sheet: SlideId,
+        position: Option<(u32, u32)>,
+        frozen: bool,
+    ) {
+        if !self.select_sheet(book, sheet) || !self.reserve_writes(4) {
+            return;
+        }
+        self.write_statement(&format!("{}.Activate", self.worksheet_receiver(sheet)));
+        match position.filter(|&position| position != (0, 0)) {
+            Some((column, row)) => {
+                self.write_statement("ActiveWindow.FreezePanes = False");
+                self.write_statement(&format!("ActiveWindow.SplitRow = {row}"));
+                self.write_statement(&format!("ActiveWindow.SplitColumn = {column}"));
+                if frozen {
+                    self.write_statement("ActiveWindow.FreezePanes = True");
+                }
+            }
+            None if frozen => {
+                self.write_statement("If ActiveWindow.FreezePanes Then");
+                self.write_statement("    ActiveWindow.FreezePanes = False");
+                self.write_statement("    ActiveWindow.Split = False");
+                self.write_statement("End If");
+            }
+            None => self.write_statement("If Not ActiveWindow.FreezePanes Then ActiveWindow.Split = False"),
         }
     }
 
@@ -2620,6 +2661,36 @@ End Sub"#;
         assert_eq!(actual.undo_len(), 1);
         assert!(actual.undo());
         assert_eq!(actual.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_recorder_replays_frozen_and_split_panes_on_the_recorded_sheet() {
+        let mut original = Document::new(blank(Kind::Workbook));
+        let first = original.presentation().slides[0].id;
+        let second = ibis_doc_model::SlideId(first.0 + 31);
+        let shape = ibis_doc_model::ShapeId(91);
+        original.execute(vec![Command::Sheet(SheetCommand::AddSheet {
+            sheet: second, shape, index: 1, name: "Panes".into(),
+        })]).unwrap();
+        let commands = [
+            SheetCommand::Freeze { sheet: second, frozen: Some((1, 2)) },
+            SheetCommand::SetZoom { sheet: second, zoom: Some(135) },
+            SheetCommand::Freeze { sheet: second, frozen: None },
+            SheetCommand::Split { sheet: second, split: Some((0, 4)) },
+            SheetCommand::Freeze { sheet: second, frozen: None },
+        ].into_iter().map(Command::Sheet).collect::<Vec<_>>();
+        let capture = Recording::default().capture(&commands, original.presentation());
+        assert_eq!(capture.skipped(), 0);
+        let (procedure, source) = capture.draft("").unwrap();
+        let mut actual = Document::new(original.presentation().clone());
+        crate::vba_host::run_workbook_macro(&mut actual, first, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        let original_sheet = ibis_doc_model::sheet_calc::worksheet_by_id(actual.presentation(), first).unwrap();
+        let target_sheet = ibis_doc_model::sheet_calc::worksheet_by_id(actual.presentation(), second).unwrap();
+        assert_eq!((original_sheet.frozen, original_sheet.split, original_sheet.zoom), (None, None, None));
+        assert_eq!((target_sheet.frozen, target_sheet.split, target_sheet.zoom), (None, Some((0, 4)), Some(135)));
+        assert!(actual.undo());
+        assert_eq!(actual.presentation(), original.presentation());
     }
 
     #[test]
