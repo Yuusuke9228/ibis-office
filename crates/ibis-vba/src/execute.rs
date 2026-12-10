@@ -43,9 +43,13 @@ struct HostArguments<'a> {
 }
 
 fn automation_reference_matches(value: &Value, kind: i16, output_only: bool) -> bool {
-    // IUnknown and IDispatch both bind as a VBA Object. The host keeps the native
-    // descriptor so each pointer still reaches Automation with its proper tag.
-    let kind = if kind == 13 { 9 } else { kind };
+    // Automation's interface and native integer tags retain their pointer
+    // types at the host boundary while mapping to the equivalent VBA type.
+    let kind = match kind {
+        13 => 9, // IUnknown and IDispatch are both Object.
+        22 => 3, // VT_INT is a 32-bit VBA Long.
+        _ => kind,
+    };
     kind == 12 || value.type_code() == kind || (output_only && *value == Value::Empty)
 }
 

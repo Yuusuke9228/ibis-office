@@ -19,6 +19,7 @@ impl Host for Outputs {
             "outputs" | "failure" | "invalid" => vec![(0, 3, false), (1, 12, true)],
             "locked" => vec![(0, 3, false)],
             "objects" | "badobject" => vec![(0, 9, false), (1, 13, true)],
+            "nativeints" => vec![(0, 22, false), (1, 22, true)],
             _ => vec![],
         })
     }
@@ -49,6 +50,10 @@ impl Host for Outputs {
                 vec![Value::Long(12), Value::Text("complete".into())],
             )),
             "failure" => Err(HostError::new(5, "Rejected")),
+            "nativeints" => {
+                assert_eq!(inputs, [&Value::Long(5), &Value::Empty]);
+                Ok((Value::Empty, vec![Value::Long(6), Value::Long(i32::MIN)]))
+            }
             "invalid" => Ok((
                 Value::Empty,
                 vec![Value::Integer(4), Value::Text("incorrect".into())],
@@ -65,6 +70,23 @@ impl Host for Outputs {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn native_int_references_bind_as_vba_long_values() {
+    let module = parse_module(r#"
+Sub Run()
+    Dim n As Long, output As Variant
+    n = 5
+    Probe.NativeInts n, output
+    Debug.Print n, VarType(output), output
+    On Error Resume Next
+    Probe.NativeInts 12, output
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+    let result = module.load().unwrap().invoke_with_host("Run", &[], &mut Outputs).unwrap();
+    assert_eq!(result.immediate_output, ["6\t3\t-2147483648", "13"]);
 }
 
 #[test]

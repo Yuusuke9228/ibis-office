@@ -739,6 +739,7 @@ unsafe fn supplied_writable_parameters(
             ty.vt,
             VT_I2
                 | VT_I4
+                | VT_INT
                 | VT_I8
                 | VT_UI1
                 | VT_R4
@@ -974,7 +975,12 @@ fn dispatch_references(
             if out {
                 return Ok(Variant::from_parts(kind, VARIANT_0_0_0::default()));
             }
-            let owner = if kind == VT_UNKNOWN {
+            let owner = if kind == VT_INT {
+                let Value::Long(value) = value else {
+                    return Err(HostError::new(13, "COM ByRef input type mismatch"));
+                };
+                Variant::from_parts(VT_INT, VARIANT_0_0_0 { intVal: *value })
+            } else if kind == VT_UNKNOWN {
                 let identity = match value {
                     Value::Nothing => None,
                     Value::Object(handle) => Some(
@@ -1695,6 +1701,22 @@ mod tests {
             let arguments = unsafe { std::slice::from_raw_parts(parameters.rgvarg, 2) };
             let first = unsafe { &*arguments[1].Anonymous.Anonymous };
             let second = unsafe { &*arguments[0].Anonymous.Anonymous };
+            if member == 10 {
+                let tag = VARENUM(VT_INT.0 | VT_BYREF.0);
+                if first.vt != tag || second.vt != tag {
+                    return Err(DISP_E_TYPEMISMATCH.into());
+                }
+                let original = unsafe { first.Anonymous.byref.cast::<i32>().as_mut() }
+                    .ok_or(E_INVALIDARG)?;
+                let output = unsafe { second.Anonymous.byref.cast::<i32>().as_mut() }
+                    .ok_or(E_INVALIDARG)?;
+                if *original != -7 || *output != 0 {
+                    return Err(E_INVALIDARG.into());
+                }
+                *original = 11;
+                *output = i32::MIN;
+                return Ok(());
+            }
             if matches!(member, 8 | 9) {
                 if first.vt != VARENUM(VT_DISPATCH.0 | VT_BYREF.0)
                     || second.vt != VARENUM(VT_UNKNOWN.0 | VT_BYREF.0)
@@ -1798,6 +1820,24 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn vba_com_native_int_uses_its_own_tag_and_retains_signed_long_results() {
+        let object: IDispatch = ArrayEditor.into();
+        let kind = VT_INT.0 as i16;
+        let (_, updated) = invoke_references(
+            &object,
+            10,
+            DISPATCH_METHOD,
+            &[Value::Empty, Value::Empty],
+            &[Some(0), Some(1)],
+            &[&Value::Long(-7), &Value::Empty],
+            &[(kind, false), (kind, true)],
+            None,
+        )
+        .unwrap();
+        assert_eq!(updated, [Value::Long(11), Value::Long(i32::MIN)]);
     }
 
     #[test]
