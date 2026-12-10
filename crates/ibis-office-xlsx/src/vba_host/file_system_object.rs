@@ -6,6 +6,10 @@ const BASE: u64 = (1 << 58) | (1 << 49);
 const MAX_OBJECTS: u64 = 4096;
 const STREAM_BASE: u64 = BASE | (1 << 32);
 const FILE_BASE: u64 = BASE | (1 << 33);
+const FOLDER_BASE: u64 = BASE | (1 << 34);
+const FILES_BASE: u64 = BASE | (1 << 35);
+const FOLDERS_BASE: u64 = BASE | (1 << 36);
+const ORDINARY_FILE_ATTRIBUTES: i32 = 1 | 2 | 4 | 32 | 64;
 const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
@@ -13,6 +17,7 @@ pub(super) struct Objects {
     roots: u64,
     streams: Vec<Option<TextStream>>,
     files: Vec<std::path::PathBuf>,
+    folders: Vec<std::path::PathBuf>,
     open_units: usize,
 }
 
@@ -28,6 +33,166 @@ impl Objects {
 
     pub(super) fn contains(&self, handle: ObjectHandle) -> bool {
         (BASE..BASE + self.roots).contains(&handle.0)
+    }
+
+    pub(super) fn folder_object_type(&self, handle: ObjectHandle) -> Option<&'static str> {
+        [
+            (FOLDER_BASE, "Folder"),
+            (FILES_BASE, "Files"),
+            (FOLDERS_BASE, "Folders"),
+        ]
+        .into_iter()
+        .find_map(|(base, class)| self.folder_index(handle, base).map(|_| class))
+    }
+
+    fn folder_index(&self, handle: ObjectHandle, base: u64) -> Option<usize> {
+        let index = usize::try_from(handle.0.checked_sub(base)?).ok()?;
+        (index < self.folders.len()).then_some(index)
+    }
+
+    pub(super) fn folder(
+        &mut self,
+        workbook: Option<&str>,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let input = match arguments {
+            [] | [Value::Missing] => {
+                return Err(HostError::new(449, "GetFolder requires FolderSpec"));
+            }
+            [Value::Text(path)] => path,
+            [_] => return Err(HostError::new(13, "GetFolder requires a folder path")),
+            _ => return Err(HostError::new(450, "GetFolder takes one argument")),
+        };
+        let (path, _, _) = super::workbook_input::folder_info(workbook, input)?;
+        if let Some(index) = self.folders.iter().position(|existing| *existing == path) {
+            return Ok(Some(Value::Object(ObjectHandle(
+                FOLDER_BASE + index as u64,
+            ))));
+        }
+        if self.folders.len() == MAX_OBJECTS as usize {
+            return Err(HostError::new(28, "VBA Folder object limit exceeded"));
+        }
+        let handle = ObjectHandle(FOLDER_BASE + self.folders.len() as u64);
+        self.folders.push(path);
+        Ok(Some(Value::Object(handle)))
+    }
+
+    pub(super) fn folder_member(
+        &mut self,
+        handle: ObjectHandle,
+        workbook: Option<&str>,
+        name: &str,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if let Some(index) = self.folder_index(handle, FOLDER_BASE) {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "Folder properties take no arguments"));
+            }
+            let folder = self.folders[index].to_string_lossy();
+            let (path, metadata, attributes) =
+                super::workbook_input::folder_info(workbook, &folder)?;
+            let collection = match name {
+                "files" => Some(FILES_BASE),
+                "subfolders" => Some(FOLDERS_BASE),
+                _ => None,
+            };
+            if let Some(base) = collection {
+                self.validate_folder_collection(workbook, index)?;
+                return Ok(Some(Value::Object(ObjectHandle(base + index as u64))));
+            }
+            if name == "parentfolder" {
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| HostError::new(76, "No parent folder is available"))?;
+                return self.folder(
+                    workbook,
+                    &[Value::Text(parent.to_string_lossy().into_owned())],
+                );
+            }
+            return metadata_value(&path, &metadata, attributes, name);
+        }
+        let folders = self.folder_index(handle, FOLDERS_BASE).is_some();
+        let index = self
+            .folder_index(handle, if folders { FOLDERS_BASE } else { FILES_BASE })
+            .ok_or_else(|| HostError::new(91, "Folder collection is unavailable"))?;
+        self.validate_folder_collection(workbook, index)?;
+        match (name, arguments) {
+            ("count", []) => {
+                let names = list_folder_items(workbook, folders)?;
+                Ok(Some(Value::Long(names.len() as i32)))
+            }
+            ("item", [Value::Text(key)]) => {
+                let path = super::workbook_input::qualified_path(workbook, key)?;
+                if path == self.folders[index] {
+                    return Err(HostError::new(9, "The collection key must name a child"));
+                }
+                if folders {
+                    self.folder(workbook, arguments)
+                } else {
+                    self.file(workbook, arguments)
+                }
+            }
+            ("item", [] | [Value::Missing]) => {
+                Err(HostError::new(449, "A folder collection key is required"))
+            }
+            ("item", [_]) => Err(HostError::new(
+                13,
+                "The folder collection requires a file or folder name",
+            )),
+            ("count" | "item", _) => {
+                Err(HostError::new(450, "Invalid folder collection arguments"))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn folder_collection_items(
+        &mut self,
+        handle: ObjectHandle,
+        workbook: Option<&str>,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let (index, folders) = if let Some(index) = self.folder_index(handle, FILES_BASE) {
+            (index, false)
+        } else if let Some(index) = self.folder_index(handle, FOLDERS_BASE) {
+            (index, true)
+        } else {
+            return Ok(None);
+        };
+        self.validate_folder_collection(workbook, index)?;
+        let names = list_folder_items(workbook, folders)?;
+        if names.len() > MAX_OBJECTS as usize {
+            return Err(HostError::new(
+                28,
+                "Too many VBA folder entries to enumerate",
+            ));
+        }
+        names
+            .into_iter()
+            .map(|name| {
+                let args = [Value::Text(name)];
+                if folders {
+                    self.folder(workbook, &args)
+                } else {
+                    self.file(workbook, &args)
+                }
+                .map(|item| item.expect("a folder entry produces a handle"))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
+    fn validate_folder_collection(
+        &self,
+        workbook: Option<&str>,
+        index: usize,
+    ) -> Result<(), HostError> {
+        if super::workbook_input::qualified_path(workbook, ".")? == self.folders[index] {
+            return Ok(());
+        }
+        Err(HostError::new(
+            70,
+            "VBA can enumerate only the workbook folder",
+        ))
     }
 
     pub(super) fn file_index(&self, handle: ObjectHandle) -> Option<usize> {
@@ -94,31 +259,19 @@ impl Objects {
             }
         }
         let (path, metadata, attributes) = super::workbook_input::file_info(workbook, input)?;
-        let timestamp = |time: std::io::Result<std::time::SystemTime>| {
-            let time = time.map_err(|error| HostError::new(75, error.to_string()))?;
-            Value::from_system_time(time)
-                .map_err(|(number, message)| HostError::new(number, message))
-        };
-        let value = match name {
-            "name" => Value::Text(
-                path.file_name()
-                    .ok_or_else(|| HostError::new(75, "Invalid file name"))?
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            "path" => Value::Text(path.to_string_lossy().into_owned()),
-            "size" => i32::try_from(metadata.len())
-                .map_or_else(|_| Value::Double(metadata.len() as f64), Value::Long),
-            "attributes" => Value::Long(i32::from(attributes)),
-            "datecreated" => timestamp(metadata.created())?,
-            "datelastmodified" => timestamp(metadata.modified())?,
-            "datelastaccessed" => timestamp(metadata.accessed())?,
-            _ => return Ok(None),
-        };
         if !arguments.is_empty() {
             return Err(HostError::new(450, "File properties take no arguments"));
         }
-        Ok(Some(value))
+        if name == "parentfolder" {
+            let parent = path
+                .parent()
+                .ok_or_else(|| HostError::new(76, "No parent folder is available"))?;
+            return self.folder(
+                workbook,
+                &[Value::Text(parent.to_string_lossy().into_owned())],
+            );
+        }
+        metadata_value(&path, &metadata, attributes, name)
     }
 
     pub(super) fn stream_index(&self, handle: ObjectHandle) -> Option<usize> {
@@ -267,6 +420,43 @@ impl Objects {
         }
         stream.member(name, arguments)
     }
+}
+
+fn list_folder_items(workbook: Option<&str>, folders: bool) -> Result<Vec<String>, HostError> {
+    let attributes = ORDINARY_FILE_ATTRIBUTES | if folders { 16 } else { 0 };
+    let mut names = super::workbook_input::matching_files(workbook, "*", attributes)?;
+    if folders {
+        names.retain(|name| super::workbook_input::folder_info(workbook, name).is_ok());
+    }
+    Ok(names)
+}
+
+fn metadata_value(
+    path: &std::path::Path,
+    metadata: &std::fs::Metadata,
+    attributes: i16,
+    name: &str,
+) -> Result<Option<Value>, HostError> {
+    let timestamp = |time: std::io::Result<std::time::SystemTime>| {
+        let time = time.map_err(|error| HostError::new(75, error.to_string()))?;
+        Value::from_system_time(time).map_err(|(number, message)| HostError::new(number, message))
+    };
+    Ok(Some(match name {
+        "name" => Value::Text(
+            path.file_name()
+                .unwrap_or_else(|| path.as_os_str())
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        "path" => Value::Text(path.to_string_lossy().into_owned()),
+        "size" if metadata.is_file() => i32::try_from(metadata.len())
+            .map_or_else(|_| Value::Double(metadata.len() as f64), Value::Long),
+        "attributes" => Value::Long(i32::from(attributes)),
+        "datecreated" => timestamp(metadata.created())?,
+        "datelastmodified" => timestamp(metadata.modified())?,
+        "datelastaccessed" => timestamp(metadata.accessed())?,
+        _ => return Ok(None),
+    }))
 }
 
 struct TextStream {
@@ -501,7 +691,7 @@ pub(super) fn parameters(name: &str) -> &'static [&'static str] {
         "opentextfile" => &["filename", "iomode", "create", "format"],
         "createtextfile" => &["filename", "overwrite", "unicode"],
         "fileexists" | "getfile" => &["filespec"],
-        "folderexists" => &["folderspec"],
+        "folderexists" | "getfolder" => &["folderspec"],
         "getabsolutepathname"
         | "getbasename"
         | "getdrivename"
@@ -741,6 +931,70 @@ End Sub
                 "d\tTrue",
                 "62",
                 "62"
+            ]
+        );
+    }
+
+    #[test]
+    fn vba_file_system_object_enumerates_scoped_files_and_subfolders() {
+        let directory = tempfile::tempdir().unwrap();
+        let workbook = directory.path().join("Book.xlsm");
+        std::fs::write(directory.path().join("first.txt"), b"123").unwrap();
+        std::fs::write(directory.path().join(".hidden.txt"), b"45").unwrap();
+        std::fs::create_dir(directory.path().join("sub")).unwrap();
+        std::fs::write(directory.path().join("sub/private.txt"), b"private").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("first.txt", directory.path().join("link.txt")).unwrap();
+        let mut document =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(workbook.to_str().unwrap().into()));
+        let sheet = document.presentation().slides[0].id;
+        let result = super::super::run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Sub Probe()
+    Dim fs As Object, root As Object, files As Object, children As Object, item As Object
+    Dim bytes As Long
+    Set fs = CreateObject("Scripting.FileSystemObject")
+    Set root = fs.GetFolder(FolderSpec:=ThisWorkbook.Path)
+    Set files = root.Files
+    Set children = root.SubFolders
+    Debug.Print TypeName(root), TypeName(files), TypeName(children), files.Count, children.Count
+    For Each item In files
+        bytes = bytes + item.Size
+    Next item
+    Debug.Print bytes, files("first.txt").Name, files.Item(Key:=".hidden.txt").Size
+    For Each item In children
+        Debug.Print item.Name, (item.ParentFolder Is root)
+    Next item
+    Set item = children("sub")
+    Debug.Print item.Attributes And 16, (files("first.txt").ParentFolder Is root)
+    On Error Resume Next
+    Set item = fs.GetFolder("missing")
+    Debug.Print Err.Number
+    Err.Clear
+    Set item = fs.GetFolder("../outside")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print children.Item(Key:="sub").Files.Count
+    Debug.Print Err.Number
+End Sub
+"#,
+            "Probe",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "Folder\tFiles\tFolders\t2\t1",
+                "5\tfirst.txt\t2",
+                "sub\tTrue",
+                "16\tTrue",
+                "76",
+                "70",
+                "70",
             ]
         );
     }

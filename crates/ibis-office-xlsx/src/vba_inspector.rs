@@ -9214,17 +9214,26 @@ End Sub
             ("Dictionary", "Scripting.Dictionary"),
             ("File", ""),
             ("FileSystemObject", "Scripting.FileSystemObject"),
+            ("Files", ""),
+            ("Folder", ""),
+            ("Folders", ""),
             ("ScriptTools.Dictionary", "Scripting.Dictionary"),
             ("ScriptTools.File", ""),
             ("ScriptTools.FileSystemObject", "Scripting.FileSystemObject"),
+            ("ScriptTools.Files", ""),
+            ("ScriptTools.Folder", ""),
+            ("ScriptTools.Folders", ""),
             ("ScriptTools.TextStream", ""),
             ("TextStream", ""),
         ]);
         let mut runner = super::WorkbookMacro::load_with_bindings(r#"
 Sub Probe()
     Dim fs As ScriptTools.FileSystemObject, stream As ScriptTools.TextStream, localFile As ScriptTools.File
+    Dim folder As ScriptTools.Folder, entries As ScriptTools.Files
     Set fs = New ScriptTools.FileSystemObject
-    Set localFile = fs.GetFile(FileSpec:="table.csv")
+    Set folder = fs.GetFolder(FolderSpec:=ThisWorkbook.Path)
+    Set entries = folder.Files
+    Set localFile = entries.Item(Key:="table.csv")
     Set stream = localFile.OpenAsTextStream()
     Debug.Print fs.GetBaseName(localFile.Name), TypeName(localFile), stream.ReadAll
     stream.Close

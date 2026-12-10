@@ -8437,6 +8437,9 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.file_system_objects.file_index(object).is_some() {
             return Some("File");
         }
+        if let Some(class) = self.ranges.file_system_objects.folder_object_type(object) {
+            return Some(class);
+        }
         if self.header_footer_picture_object(object).is_some() {
             return Some("Graphic");
         }
@@ -8919,9 +8922,9 @@ impl Host for WorksheetHost<'_> {
         match (class, name) {
             ("worksheetfunction", "creator") => Some(3),
             ("application", "international") => Some(12),
-            ("file", "datecreated" | "datelastmodified" | "datelastaccessed") => Some(7),
-            ("file", "name" | "path") => Some(8),
-            ("file", "attributes") => Some(3),
+            ("file" | "folder", "datecreated" | "datelastmodified" | "datelastaccessed") => Some(7),
+            ("file" | "folder", "name" | "path") => Some(8),
+            ("file" | "folder", "attributes") | ("files" | "folders", "count") => Some(3),
             ("file", "size") => Some(12),
             ("worksheetfunction", function) => worksheet_function_vartype(function),
             ("pivottables" | "pivotfields" | "pivotitems", "count")
@@ -8949,6 +8952,12 @@ impl Host for WorksheetHost<'_> {
         match (receiver, name) {
             (Some("image"), "picture") if !indexed => Some("picture"),
             (Some("filesystemobject"), "getfile") => Some("file"),
+            (Some("filesystemobject"), "getfolder")
+            | (Some("file" | "folder"), "parentfolder")
+            | (Some("folders"), "item") => Some("folder"),
+            (Some("folder"), "files") => Some("files"),
+            (Some("folder"), "subfolders") => Some("folders"),
+            (Some("files"), "item") => Some("file"),
             (Some("file"), "openastextstream")
             | (Some("filesystemobject"), "opentextfile" | "createtextfile") => Some("textstream"),
             (None, "me") if !indexed => self.me.map(|object| {
@@ -9256,6 +9265,9 @@ impl Host for WorksheetHost<'_> {
         }
         if object_type == Some("File") && name == "openastextstream" {
             return &["iomode", "format"];
+        }
+        if matches!(object_type, Some("Files" | "Folders")) && name == "item" {
+            return &["key"];
         }
         if object_type == Some("TextStream") {
             return match name {
@@ -9647,6 +9659,9 @@ impl Host for WorksheetHost<'_> {
             if name == "getfile" {
                 return self.ranges.file_system_objects.file(self.book_path.as_deref(), arguments);
             }
+            if name == "getfolder" {
+                return self.ranges.file_system_objects.folder(self.book_path.as_deref(), arguments);
+            }
             if matches!(name, "opentextfile" | "createtextfile") {
                 #[cfg(not(target_family = "wasm"))]
                 {
@@ -9668,6 +9683,9 @@ impl Host for WorksheetHost<'_> {
             return self.ranges.file_system_objects.file_member(
                 index, self.book_path.as_deref(), name, arguments, code_page, self.debugger.is_none(),
             );
+        }
+        if self.ranges.file_system_objects.folder_object_type(object).is_some() {
+            return self.ranges.file_system_objects.folder_member(object, self.book_path.as_deref(), name, arguments);
         }
         if object == WORKSHEET_FUNCTION_OBJECT {
             return match (name, arguments) {
@@ -10595,6 +10613,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn collection_items(&mut self, object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
+        if self.ranges.file_system_objects.folder_object_type(object).is_some() {
+            return self.ranges.file_system_objects.folder_collection_items(object, self.book_path.as_deref());
+        }
         if self.ranges.opened_workbooks.class(object).is_some() {
             return self.ranges.opened_workbooks.enumerate(object);
         }
@@ -10784,6 +10805,9 @@ impl Host for WorksheetHost<'_> {
         object: ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if matches!(self.ranges.file_system_objects.folder_object_type(object), Some("Files" | "Folders")) {
+            return self.ranges.file_system_objects.folder_member(object, self.book_path.as_deref(), "item", arguments);
+        }
         if self.ranges.opened_workbooks.class(object).is_some() {
             return self.ranges.opened_workbooks.default_member(object, arguments);
         }

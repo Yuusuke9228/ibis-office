@@ -177,6 +177,23 @@ fn writable_name<'a>(
     Ok(filename)
 }
 
+pub(super) fn folder_info(
+    workbook: Option<&str>,
+    input: &str,
+) -> Result<(PathBuf, Metadata, i16), HostError> {
+    let path = qualified_path(workbook, input)?;
+    let metadata = fs::symlink_metadata(&path).map_err(path_error)?;
+    if metadata.is_symlink() || is_reparse_point(&metadata) {
+        return Err(permission_denied());
+    }
+    if !metadata.is_dir() {
+        return Err(HostError::new(76, "The VBA folder does not exist"));
+    }
+    let name = path.file_name().unwrap_or_else(|| path.as_os_str());
+    let attributes = attribute_bits(name, &metadata);
+    Ok((path, metadata, attributes))
+}
+
 pub(super) fn file_info(
     workbook: Option<&str>,
     input: &str,
@@ -199,7 +216,10 @@ pub(super) fn modified_time(workbook: Option<&str>, input: &str) -> Result<Syste
 pub(super) fn qualified_path(workbook: Option<&str>, input: &str) -> Result<PathBuf, HostError> {
     let root = workbook_root(workbook)?;
     let request = Path::new(input);
-    if request == Path::new(".") || workbook.and_then(|path| Path::new(path).parent()) == Some(request) {
+    if request == Path::new(".")
+        || request == root
+        || workbook.and_then(|path| Path::new(path).parent()) == Some(request)
+    {
         return Ok(root);
     }
     Ok(root.join(permitted_name(&root, request)?))
