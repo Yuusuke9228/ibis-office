@@ -4773,7 +4773,7 @@ impl Run<'_> {
     }
 
     fn call_host_global(&mut self, name: &str, arguments: Vec<Argument>) -> Result<Value, RuntimeError> {
-        if matches!(name, "show" | "hide")
+        if matches!(name, "show" | "hide" | "scroll")
             && let Some(form) = self.current.clone().filter(|form| form.0.form_state.is_some())
         {
             return self.invoke_designer_member(form, name, arguments)?

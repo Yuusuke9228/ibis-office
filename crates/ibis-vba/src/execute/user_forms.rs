@@ -284,6 +284,9 @@ impl Run<'_> {
         let values = if name == "controls" && !arguments.is_empty() {
             let [index] = self.bind_intrinsic_arguments(arguments, &["index"])?;
             vec![index.unwrap_or(Value::Missing)]
+        } else if name == "scroll" && !arguments.is_empty() {
+            let [x, y] = self.bind_intrinsic_arguments(arguments, &["actionx", "actiony"])?;
+            vec![x.unwrap_or(Value::Missing), y.unwrap_or(Value::Missing)]
         } else {
             arguments
                 .into_iter()

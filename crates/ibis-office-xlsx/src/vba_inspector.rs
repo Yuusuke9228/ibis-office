@@ -8591,6 +8591,8 @@ Public Sub Main()
     Set form = New UserForm1
     form.Show vbModeless
     Range("A1").Value2 = form.Visible
+    form.Scroll ActionY:=fmScrollActionEnd
+    Range("F1").Value2 = form.ScrollTop
 End Sub
 "#;
         let bytes = super::writer::create_workbook_project(program, "ThisWorkbook", &[])
@@ -8607,6 +8609,9 @@ End Sub
 Private clicks As Long
 Private Sub UserForm_Initialize()
     CheckBox1.ControlSource = "D1"
+    ScrollBars = fmScrollBarsVertical
+    Me.ScrollHeight = Me.Height + 36
+    Scroll ActionY:=fmScrollActionBegin
 End Sub
 Private Sub CheckBox1_Change()
     Range("E1").Value2 = CheckBox1.Value
@@ -8614,6 +8619,7 @@ End Sub
 Private Sub CommandButton1_Click()
     clicks = clicks + 1
     ThisWorkbook.Worksheets(1).Range("B1").Value2 = clicks
+    Range("G1").Value2 = Me.ScrollTop
 End Sub
 Private Sub CommandButton1_MouseDown(Button As Integer, Shift As Integer, X As Single, Y As Single)
     ThisWorkbook.Worksheets(1).Range("C1").Value2 = Button * 1000 + Shift * 100 + X * 10 + Y
@@ -8652,6 +8658,8 @@ End Sub
         assert!(bound_changes(&document).is_empty());
         assert!(document.redo());
         assert_eq!(bound_changes(&document), [(1, "1".into())]);
+        run(ModalFormAction::PositionViewport { parent: None, axis: 1, fraction: 0.5 },
+            &mut runtime, &mut runner, &mut document);
         run(ModalFormAction::Control(1, ControlAction::Click), &mut runtime, &mut runner, &mut document);
         run(ModalFormAction::Pointer {
             procedure: "CommandButton1_MouseDown".into(),
@@ -8670,6 +8678,8 @@ End Sub
         assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Number(1234.0));
         assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Bool(false));
         assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Bool(false));
+        assert_eq!(sheet.cell(0, 5).unwrap().value, CellValue::Number(36.));
+        assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Number(18.));
     }
 
     #[test]

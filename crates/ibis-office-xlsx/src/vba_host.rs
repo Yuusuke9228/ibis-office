@@ -7814,7 +7814,7 @@ impl Host for WorksheetHost<'_> {
         &mut self, instance: u64, name: &str, arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         self.with_program_form(instance, |host| {
-            if name != "hide" && name != "controls" && !arguments.is_empty() {
+            if !matches!(name, "hide" | "controls" | "scroll") && !arguments.is_empty() {
                 return Ok(None);
             }
             host.form_member(FORM_OBJECT, name, arguments)
@@ -7824,7 +7824,9 @@ impl Host for WorksheetHost<'_> {
     fn set_project_form_member(
         &mut self, instance: u64, name: &str, arguments: &[Value], value: Value,
     ) -> Result<bool, HostError> {
-        if !matches!(name, "caption" | "tag" | "width" | "height") {
+        if !matches!(name, "caption" | "tag" | "width" | "height" | "cycle")
+            && form_viewport::ScrollProperty::named(name).is_none()
+        {
             return Ok(false);
         }
         self.with_program_form(instance, |host| {
