@@ -8446,11 +8446,11 @@ impl Run<'_> {
                 .format_fixed(2, style == "percent")
                 .map_err(|fault| self.fault(fault))?,
         };
-        Ok(Value::Text(self.regional.format_number(
+        Ok(Value::Text(self.regional.format_number_with_sign(
             &rendered,
             number_style,
             true,
-            false,
+            if style == "currency" { None } else { Some(false) },
             matches!(style, "currency" | "standard"),
         )))
     }
@@ -8575,7 +8575,7 @@ impl Run<'_> {
         let default_digits = if currency {
             self.regional.currency_digits()
         } else {
-            2
+            self.regional.number_digits()
         };
         let digits = match digits
             .map(|value| self.array_index(value))
@@ -8586,9 +8586,9 @@ impl Run<'_> {
             digits @ 0..=99 => digits as u32,
             _ => return Err(self.fail(5, "Invalid number of fractional digits")),
         };
-        let leading = self.format_flag(leading, true)?;
-        let parentheses = self.format_flag(parentheses, false)?;
-        let grouping = self.format_flag(grouping, true)?;
+        let leading = self.format_flag(leading)?.unwrap_or_else(|| self.regional.number_leading_zero());
+        let parentheses = self.format_flag(parentheses)?;
+        let grouping = self.format_flag(grouping)?.unwrap_or(true);
         let value = self.scalar(expression)?;
         let target = if currency {
             Type::Currency
@@ -8599,7 +8599,7 @@ impl Run<'_> {
         let rendered = value
             .format_fixed(digits, matches!(intrinsic, Intrinsic::FormatPercent))
             .map_err(|fault| self.fault(fault))?;
-        Ok(Value::Text(self.regional.format_number(
+        Ok(Value::Text(self.regional.format_number_with_sign(
             &rendered,
             match intrinsic {
                 Intrinsic::FormatCurrency => crate::regional::NumberStyle::Currency,
@@ -8612,15 +8612,15 @@ impl Run<'_> {
         )))
     }
 
-    fn format_flag(&mut self, value: Option<Value>, default: bool) -> Result<bool, RuntimeError> {
+    fn format_flag(&mut self, value: Option<Value>) -> Result<Option<bool>, RuntimeError> {
         match value
             .map(|value| self.array_index(value))
             .transpose()?
             .unwrap_or(-2)
         {
-            -2 => Ok(default),
-            -1 => Ok(true),
-            0 => Ok(false),
+            -2 => Ok(None),
+            -1 => Ok(Some(true)),
+            0 => Ok(Some(false)),
             _ => Err(self.fail(5, "Invalid formatting option")),
         }
     }

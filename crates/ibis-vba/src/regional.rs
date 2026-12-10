@@ -45,6 +45,11 @@ pub(crate) struct Regional {
 
 struct LocaleConventions {
     number: Separators,
+    number_digits: u32,
+    number_leading_zero: bool,
+    number_negative: Option<usize>,
+    currency_negative: Option<usize>,
+    negative_sign: String,
     money: Separators,
     currency_symbol: String,
     currency_digits: u32,
@@ -129,6 +134,28 @@ struct Separators {
     group: Option<char>,
     first_group: usize,
     repeated_group: usize,
+}
+
+fn write_number_magnitude(
+    output: &mut String,
+    whole: &str,
+    fraction: &str,
+    separators: Separators,
+    leading: bool,
+    grouping: bool,
+) {
+    if whole != "0" || leading || fraction.is_empty() {
+        for (index, character) in whole.char_indices() {
+            if grouping && index > 0 && separators.boundary(whole.len() - index) {
+                output.extend(separators.group);
+            }
+            output.push(character);
+        }
+    }
+    if !fraction.is_empty() {
+        output.push(separators.decimal);
+        output.push_str(fraction);
+    }
 }
 
 impl Separators {
@@ -874,6 +901,14 @@ impl Regional {
         }
     }
 
+    pub(crate) fn number_digits(&self) -> u32 {
+        self.overrides.as_ref().map_or(2, |settings| settings.number_digits)
+    }
+
+    pub(crate) fn number_leading_zero(&self) -> bool {
+        self.overrides.as_ref().is_none_or(|settings| settings.number_leading_zero)
+    }
+
     pub(crate) fn number_decimal_separator(&self) -> char {
         self.separators(false).decimal
     }
@@ -921,6 +956,7 @@ impl Regional {
             ).to_owned()),
             27 => Value::Long(self.currency_digits() as i32),
             28 => Value::Long(self.negative_currency_style()),
+            29 => Value::Long(self.number_digits() as i32),
             30 | 31 => Value::Long(3),
             32 => Value::Long(match self.date_order {
                 DateOrder::MonthDayYear => 0, DateOrder::DayMonthYear => 1, DateOrder::YearMonthDay => 2,
@@ -935,7 +971,7 @@ impl Regional {
             }
             38 => Value::Boolean(self.negative_currency_style() != 0),
             39 => Value::Boolean(self.currency_digits() > 0),
-            40 => Value::Boolean(true),
+            40 => Value::Boolean(self.number_leading_zero()),
             41..=43 => {
                 let sample = NaiveDate::from_ymd_opt(2004, 1, 2)?;
                 let rendered = self.format_date(sample, false).ok()?;
@@ -969,12 +1005,49 @@ impl Regional {
         parentheses: bool,
         grouping: bool,
     ) -> String {
+        self.format_number_with_sign(rendered, style, leading, Some(parentheses), grouping)
+    }
+
+    pub(crate) fn format_number_with_sign(
+        &self,
+        rendered: &str,
+        style: NumberStyle,
+        leading: bool,
+        parentheses: Option<bool>,
+        grouping: bool,
+    ) -> String {
         let (negative, magnitude) = rendered
             .strip_prefix('-')
             .map_or((false, rendered), |text| (true, text));
         let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
         let currency = matches!(style, NumberStyle::Currency);
         let separators = self.separators(currency);
+        if negative && parentheses.is_none() && let Some(settings) = &self.overrides {
+            let pattern = match style {
+                NumberStyle::Currency => settings.currency_negative.and_then(|index| {
+                    ["($n)", "-$n", "$-n", "$n-", "(n$)", "-n$", "n-$", "n$-",
+                        "-n $", "-$ n", "n $-", "$ n-", "$ -n", "n- $", "($ n)", "(n $)", "$- n"]
+                        .get(index).copied()
+                }),
+                NumberStyle::Number => settings.number_negative.and_then(|index| {
+                    ["(n)", "-n", "- n", "n-", "n -"].get(index).copied()
+                }),
+                NumberStyle::Percent => None,
+            };
+            if let Some(pattern) = pattern {
+                let mut output = String::with_capacity(rendered.len() + settings.currency_symbol.len() + 8);
+                for character in pattern.chars() {
+                    match character {
+                        'n' => write_number_magnitude(&mut output, whole, fraction, separators, leading, grouping),
+                        '$' => output.push_str(&settings.currency_symbol),
+                        '-' => output.push_str(&settings.negative_sign),
+                        literal => output.push(literal),
+                    }
+                }
+                return output;
+            }
+        }
+        let parentheses = parentheses.unwrap_or(false);
         let swiss_money = currency && self.swiss_german() && self.overrides.is_none();
         let sign_after_symbol = swiss_money && negative && !parentheses;
         let (symbol, suffix, space) = self.overrides.as_ref().map_or_else(
@@ -1020,18 +1093,7 @@ impl Regional {
                 output.push('-');
             }
         }
-        if whole != "0" || leading || fraction.is_empty() {
-            for (index, ch) in whole.char_indices() {
-                if grouping && index > 0 && separators.boundary(whole.len() - index) {
-                    output.extend(separators.group);
-                }
-                output.push(ch);
-            }
-        }
-        if !fraction.is_empty() {
-            output.push(separators.decimal);
-            output.push_str(fraction);
-        }
+        write_number_magnitude(&mut output, whole, fraction, separators, leading, grouping);
         if let Some(symbol) = symbol.filter(|_| suffix) {
             output.extend(space);
             output.push_str(symbol);
@@ -1658,6 +1720,11 @@ mod tests {
             },
             currency_symbol: "¤".into(),
             currency_digits: 2,
+            number_digits: 3,
+            number_leading_zero: false,
+            number_negative: Some(4),
+            currency_negative: Some(12),
+            negative_sign: "−".into(),
             currency_suffix: true,
             currency_space: true,
             date_order: DateOrder::DayMonthYear,
@@ -1702,6 +1769,20 @@ mod tests {
             );
         }
         assert_eq!(settings.week_defaults(), (6, 4));
+        assert_eq!(settings.number_digits(), 3);
+        assert!(!settings.number_leading_zero());
+        assert_eq!(
+            settings.format_number_with_sign("-0.125", NumberStyle::Number, false, None, true),
+            ".125 −"
+        );
+        assert_eq!(
+            settings.format_number_with_sign("-1234.50", NumberStyle::Currency, true, None, true),
+            "¤ −1 234,50"
+        );
+        assert_eq!(
+            settings.format_number_with_sign("-1234.50", NumberStyle::Currency, true, Some(true), true),
+            "(1 234,50 ¤)"
+        );
         assert_eq!(
             settings.normalize_number("12,34,567.50", false).unwrap(),
             "1234567.50"
