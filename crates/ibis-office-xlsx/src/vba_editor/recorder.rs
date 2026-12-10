@@ -1047,10 +1047,45 @@ impl Recording {
             self.skipped += 1;
             return;
         }
-        if !self.select_sheet(book, sheet) || !self.reserve_writes(1) {
+        if !self.select_sheet(book, sheet) {
             return;
         }
         let anchor = self.receiver(sheet, range);
+        let previous = book.slide(sheet).and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+            .and_then(|sheet| sheet.hyperlinks.iter().find(|existing| existing.range == range));
+        if let Some(previous) = previous
+            && (link.display.is_some() || previous.display.is_none())
+        {
+            let changes = [("Address", &previous.target, &link.target),
+                ("SubAddress", &previous.location, &link.location)];
+            let tooltip_changed = previous.tooltip != link.tooltip;
+            let display = link.display.as_ref().filter(|display| previous.display.as_ref() != Some(display));
+            let writes = changes.iter().filter(|(_, old, new)| old != new).count()
+                + usize::from(tooltip_changed) + usize::from(display.is_some());
+            if !self.reserve_writes(writes) {
+                return;
+            }
+            for set_target in [true, false] {
+                for (member, old, new) in changes {
+                    if old != new && new.is_some() == set_target {
+                        self.write_text(new.as_deref().unwrap_or_default());
+                        self.write_statement(&format!("{anchor}.Hyperlinks(1).{member} = recordedText"));
+                    }
+                }
+            }
+            if tooltip_changed {
+                self.write_text(link.tooltip.as_deref().unwrap_or_default());
+                self.write_statement(&format!("{anchor}.Hyperlinks(1).ScreenTip = recordedText"));
+            }
+            if let Some(display) = display {
+                self.write_text(display);
+                self.write_statement(&format!("{anchor}.Hyperlinks(1).TextToDisplay = recordedText"));
+            }
+            return;
+        }
+        if !self.reserve_writes(1 + usize::from(previous.is_some()) + usize::from(link.display.is_some())) {
+            return;
+        }
         let target = link.target.as_deref().unwrap_or_default();
         self.write_range_action(sheet, range, "ClearHyperlinks");
         self.write_text(target);
@@ -1069,6 +1104,10 @@ impl Recording {
             statement.push_str(", ScreenTip:=recordedText3");
         }
         self.write_statement(&statement);
+        if let Some(display) = &link.display {
+            self.write_text(display);
+            self.write_statement(&format!("{anchor}.Hyperlinks(1).TextToDisplay = recordedText"));
+        }
     }
 
     fn record_name(
@@ -1578,6 +1617,37 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::*;
+
+    #[test]
+    fn vba_recorder_updates_a_hyperlink_without_resetting_its_cell_format() {
+        let mut book = Document::new(blank(Kind::Workbook));
+        let sheet = book.presentation().slides[0].id;
+        let seed = r#"Sub Seed()
+    ActiveSheet.Hyperlinks.Add Range("B2"), "https://example.org/external", , , "old"
+    Range("B2").Font.Color = RGB(128, 50, 5)
+End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut book, sheet, seed, "Seed", &[]).unwrap();
+        let data = ibis_doc_model::sheet_calc::sheet_of_slide(&book.presentation().slides[0]).unwrap();
+        let range = data.hyperlinks[0].range;
+        let hyperlink = ibis_doc_model::Hyperlink {
+            range, target: None, location: Some("Sheet1!D5".into()), tooltip: Some("明細".into()),
+            display: Some("updated".into()),
+        };
+        let commands = [
+            Command::Sheet(SheetCommand::SetCells { sheet, edits: vec![
+                CellEdit { row: 1, column: 1, input: CellInput::Value(CellValue::Text("updated".into())) }
+            ] }),
+            Command::Sheet(SheetCommand::SetHyperlink { sheet, range, link: Some(hyperlink) }),
+        ];
+        let recorder = Recording::default().capture(&commands, book.presentation());
+        assert_eq!(recorder.skipped(), 0);
+        let (procedure, source) = recorder.draft("").unwrap();
+        assert!(source.find(".SubAddress = ").unwrap() < source.find(".Address = ").unwrap());
+        let mut expected = Document::new(book.presentation().clone());
+        expected.execute(commands.to_vec()).unwrap();
+        crate::vba_host::run_workbook_macro(&mut book, sheet, &source, &procedure, &[]).unwrap();
+        assert_eq!(book.presentation(), expected.presentation());
+    }
 
     #[test]
     fn vba_recorder_replays_local_names_and_hyperlinks_with_screen_tips() {
