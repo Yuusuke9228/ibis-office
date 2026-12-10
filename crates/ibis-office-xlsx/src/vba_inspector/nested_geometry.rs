@@ -26,6 +26,7 @@ pub(super) struct Editor {
     pub root_site_text: super::site_text::Editor,
     site_text: super::site_text::Editor,
     text_options: super::form_text_options::Editor,
+    font_editor: super::form_font_editor::Editor,
     visible: Option<bool>,
     tab_stop: Option<bool>,
 }
@@ -43,6 +44,7 @@ impl Editor {
             root_site_text: super::site_text::Editor::new(window, cx),
             site_text: super::site_text::Editor::new(window, cx),
             text_options: super::form_text_options::Editor::new(window, cx),
+            font_editor: super::form_font_editor::Editor::new(window, cx),
             visible: None,
             tab_stop: None,
         }
@@ -84,6 +86,7 @@ pub(super) fn render(
             let name = child.name.to_owned();
             let (visible, tab_stop) = (child.visible, child.tab_stop);
             let text_options = child.text_options;
+            let font = child.font.clone();
             let accelerator = child.accelerator;
             DropdownItem::new(child.name)
                 .checked(editor.selected == Some(index))
@@ -116,6 +119,7 @@ pub(super) fn render(
                             .set(&name, &tag, &tooltip, source.as_deref(), window, cx);
                         editor.site_text.load_accelerator(accelerator, window, cx);
                         editor.text_options.load(text_options, window, cx);
+                        editor.font_editor.load(font.clone(), window, cx);
                         cx.notify();
                     }
                 }))
@@ -342,6 +346,18 @@ pub(super) fn render(
         )
     {
         body = body.child(options);
+    }
+    if let Some(child) = selected.filter(|child| child.font.is_some()) {
+        body = body.child(editor.font_editor.render(
+            module,
+            ControlTarget::Nested {
+                container: site.name.clone(),
+                page_id,
+                child: child.name.to_owned(),
+            },
+            &panel.output,
+            cx,
+        ));
     }
     if let Some(child) = selected
         && let Some((index, earlier, later)) = child.tab_order

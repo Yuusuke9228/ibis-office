@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- UserForm designer font family and point size can be saved for Label, CommandButton and ToggleButton in root and nested containers. The updated workbook copy retains other text fields, unknown trailing data and unrelated object streams. The serial `vba_userform` selection passed all seven tests (`target/vba-gates-14/VbaDesignerFontEdit2.log`). Native Excel designer and resave comparisons remain pending. See [MS-OFORMS TextProps](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/ebe980dd-676b-4940-b978-5c7c4644a520).
+
 - Custom worksheet separators also apply when VBA assigns numeric text through `Range.Value` or `Value2` (including arrays), replaces cell text, or uses `TextToColumns`. Its explicit separator arguments take precedence. Text-formatted cells retain the original characters. Both separator regressions passed (`target/vba-gates-14/VbaSeparatorRangeReadWrite.log`). The grid typing and external import paths are separate.
 
 - `Range.Text` applies the active custom decimal and grouping characters during numeric formatting and width fitting. Quoted literals, calendar formats and numeric storage are preserved. Twelve calculation-format tests and the VBA workbook regression passed (`VbaSeparatorNumfmt.log`, `VbaSeparatorRangeText.log` in `target/vba-gates-14`). Native UI and Excel comparison are pending.

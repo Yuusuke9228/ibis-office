@@ -1466,6 +1466,9 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::TextAlignment { target, alignment } => {
             Some(original.edit_text_alignment(objects, target, *alignment)?)
         }
+        super::form::ControlEdit::Font { target, family, height_twips } => {
+            Some(original.edit_font(objects, target, family, *height_twips)?)
+        }
         super::form::ControlEdit::TextOptions { target, options } => {
             Some(original.edit_text_options(objects, target, *options)?)
         }
@@ -1661,6 +1664,7 @@ pub(super) fn edit_form_controls(
         | super::form::ControlEdit::CaptionWrap { .. }
         | super::form::ControlEdit::Accelerator { .. }
         | super::form::ControlEdit::TextAlignment { .. }
+        | super::form::ControlEdit::Font { .. }
         | super::form::ControlEdit::TextOptions { .. }
         | super::form::ControlEdit::TabProperty { .. }
         | super::form::ControlEdit::AppendPage { .. }

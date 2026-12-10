@@ -296,6 +296,11 @@ pub(super) enum ControlEdit {
     CaptionWrap { target: ControlTarget, enabled: bool },
     Accelerator { target: ControlTarget, key: u16 },
     TextAlignment { target: ControlTarget, alignment: crate::vba_host::FormTextAlign },
+    Font {
+        target: ControlTarget,
+        family: String,
+        height_twips: u32,
+    },
     TextOptions {
         target: ControlTarget,
         options: TextOptions,
@@ -483,6 +488,7 @@ pub(super) struct ChildGeometry<'a> {
     pub caption_wrap: Option<bool>,
     pub accelerator: Option<u16>,
     pub text_alignment: Option<crate::vba_host::FormTextAlign>,
+    pub font: Option<crate::vba_host::form_fonts::FormFont>,
 }
 
 pub(super) struct ChildStreamsChange {
@@ -1586,6 +1592,7 @@ impl FormDesign {
                     caption_wrap: design.control_caption_wrap(objects, index),
                     accelerator: design.control_accelerator(objects, index),
                     text_alignment: design.control_text_alignment(objects, index),
+                    font: design.control_font(objects, index),
                 })
             })
             .collect()
@@ -1761,6 +1768,34 @@ impl FormDesign {
                 return Err("TextAlign requires a Label, TextBox or ComboBox".into());
             }
             write_control_text_alignment(bytes, class, alignment)
+        })
+    }
+
+    pub(super) fn control_font(
+        &self,
+        objects: &[u8],
+        index: usize,
+    ) -> Option<crate::vba_host::form_fonts::FormFont> {
+        let class = self.sites.get(index)?.kind;
+        if !matches!(class, 17 | 21 | 28) {
+            return None;
+        }
+        let range = self.streamed_object(objects, index).ok()?;
+        read_control_font(&objects[range], class).ok()
+    }
+
+    pub(super) fn edit_font(
+        &self,
+        root_objects: &[u8],
+        target: &ControlTarget,
+        family: &str,
+        height_twips: u32,
+    ) -> Result<ControlObjectChange, String> {
+        self.edit_target_object(root_objects, target, |class, bytes| {
+            if !matches!(class, 17 | 21 | 28) {
+                return Err("Font editing requires a Label, CommandButton or ToggleButton".into());
+            }
+            write_control_font(bytes, class, family, height_twips)
         })
     }
 
@@ -3326,6 +3361,9 @@ struct MorphSettings {
 
 const TEXT_PROPS_FIELDS: [usize; 8] = [4, 4, 4, 0, 1, 1, 1, 2];
 const PARAGRAPH_ALIGN: u32 = 1 << 6;
+const FONT_NAME: u32 = 1;
+const FONT_HEIGHT: u32 = 1 << 2;
+pub(super) const MAX_FONT_HEIGHT_TWIPS: u32 = 4_294_967;
 
 fn control_text_props(bytes: &[u8], class: u16) -> Result<(std::ops::Range<usize>, Reader<'_>), String> {
     let mut stream = Reader::new(bytes);
@@ -3351,11 +3389,11 @@ fn read_control_font(bytes: &[u8], class: u16) -> Result<crate::vba_host::form_f
     let (_, mut text) = control_text_props(bytes, class)?;
     let (mask, fields) = text.fields(&TEXT_PROPS_FIELDS)?;
     let mut font = FormFont::default();
-    if mask & 1 != 0 {
+    if mask & FONT_NAME != 0 {
         font.family = text.string(fields[0])?;
     }
-    if mask & (1 << 2) != 0 {
-        if fields[2] > 4_294_967 {
+    if mask & FONT_HEIGHT != 0 {
+        if fields[2] > MAX_FONT_HEIGHT_TWIPS {
             return Err(invalid());
         }
         font.size = i64::from(fields[2]) * 500;
@@ -3374,6 +3412,60 @@ fn read_control_font(bytes: &[u8], class: u16) -> Result<crate::vba_host::form_f
     font.underline = effects & 4 != 0;
     font.strikethrough = effects & 8 != 0;
     Ok(font)
+}
+
+fn write_control_font(
+    bytes: &[u8],
+    class: u16,
+    family: &str,
+    height_twips: u32,
+) -> Result<Vec<u8>, String> {
+    if family.trim().is_empty() || family.contains('\0') || family.encode_utf16().count() > 256
+        || !(1..=MAX_FONT_HEIGHT_TWIPS).contains(&height_twips)
+    {
+        return Err("Invalid UserForm font name or height".into());
+    }
+    let (range, mut text) = control_text_props(bytes, class)?;
+    let (mask, mut fields) = text.fields(&TEXT_PROPS_FIELDS)?;
+    if mask & !0xf7 != 0 {
+        return Err("The UserForm contains unknown text properties".into());
+    }
+    let old_extra_block = text.cursor;
+    let old_name = if mask & FONT_NAME != 0 {
+        text.string(fields[0])?
+    } else {
+        crate::vba_host::form_fonts::FormFont::default().family
+    };
+    let old_height = if mask & FONT_HEIGHT != 0 { fields[2] } else { 160 };
+    if family == old_name && height_twips == old_height {
+        return Ok(bytes.to_vec());
+    }
+    let mut new_mask = mask;
+    let mut name = text.bytes[old_extra_block..text.cursor].to_vec();
+    if family != old_name {
+        name = family.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        fields[0] = name.len() as u32;
+        name.resize(name.len().next_multiple_of(4), 0);
+        new_mask |= FONT_NAME;
+    }
+    if height_twips != old_height {
+        fields[2] = height_twips;
+        new_mask |= FONT_HEIGHT;
+    }
+    let mut body = new_mask.to_le_bytes().to_vec();
+    for (index, width) in TEXT_PROPS_FIELDS.into_iter().enumerate() {
+        if width != 0 && new_mask & (1 << index) != 0 {
+            body.resize(body.len().next_multiple_of(width), 0);
+            body.extend(&fields[index].to_le_bytes()[..width]);
+        }
+    }
+    body.resize(body.len().next_multiple_of(4), 0);
+    body.extend(name);
+    body.extend(&text.bytes[text.cursor..]);
+    let record = persisted_record(0x0200, &body)?;
+    let mut edited = bytes.to_vec();
+    edited.splice(range, record);
+    Ok(edited)
 }
 
 fn read_control_text_alignment(bytes: &[u8], class: u16) -> Result<crate::vba_host::FormTextAlign, String> {
@@ -8100,22 +8192,39 @@ End Sub
         let mut object = original;
         let (range, _) = super::control_text_props(&object, 17).unwrap();
         let mut body = Vec::new();
-        body.extend(0x97_u32.to_le_bytes()); // Name, effects, height, charset and weight.
+        body.extend(0xf7_u32.to_le_bytes());
         body.extend((0x8000_0000_u32 | 4).to_le_bytes());
         body.extend(0x0e_u32.to_le_bytes());
         body.extend(225_u32.to_le_bytes());
-        body.extend([128, 0]);
+        body.extend([128, 42, 3, 0]); // Charset, pitch/family, alignment and padding.
         body.extend(600_u16.to_le_bytes());
+        body.extend([0, 0]);
         body.extend(b"Test");
+        body.extend([0xde, 0xad, 0xbe, 0xef]);
         let mut record = vec![0, 2];
         record.extend((body.len() as u16).to_le_bytes());
         record.extend(body);
         object.splice(range, record);
+        object.extend([0x55, 0xaa]);
 
         let font = super::read_control_font(&object, 17).unwrap();
         assert_eq!(font.family, "Test");
         assert_eq!((font.size, font.weight, font.charset), (112_500, 600, 128));
         assert!(font.italic && font.underline && font.strikethrough);
+
+        assert_eq!(super::write_control_font(&object, 17, "Test", 225).unwrap(), object);
+        let edited = super::write_control_font(&object, 17, "游ゴシック", 232).unwrap();
+        let after = super::read_control_font(&edited, 17).unwrap();
+        assert_eq!(after.family, "游ゴシック");
+        assert_eq!(after.size, 116_000);
+        assert_eq!(after.weight, font.weight);
+        assert_eq!(after.charset, font.charset);
+        assert!(after.italic && after.underline && after.strikethrough);
+        let (range, mut properties) = super::control_text_props(&edited, 17).unwrap();
+        let (_, fields) = properties.fields(&super::TEXT_PROPS_FIELDS).unwrap();
+        assert_eq!((fields[5], fields[6]), (42, 3));
+        assert!(edited[..range.end].ends_with(&[0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(&edited[range.end..], [0x55, 0xaa]);
     }
 
     #[test]

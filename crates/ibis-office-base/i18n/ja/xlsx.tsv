@@ -3179,6 +3179,10 @@ xlsx.vba-form-save-control-caption	コントロールの表示文字列をコピ
 xlsx.vba-form-text-box-value	TextBox の初期文字列
 xlsx.vba-form-save-text-box-value	TextBox の初期文字列をコピーに保存
 xlsx.vba-form-input-locked	ロック
+xlsx.vba-form-font-family	フォント名
+xlsx.vba-form-font-size	フォントサイズ（pt）
+xlsx.vba-form-font-save	フォントをブックのコピーに保存
+xlsx.vba-form-font-size-invalid	ポイント単位で正のフォントサイズを入力してください。
 xlsx.vba-form-input-auto-tab	入力上限で次のコントロールへ移動
 xlsx.vba-form-input-match-required	リスト項目との一致を必須にする
 xlsx.vba-form-input-maximum-length	最大文字数（0 は無制限）

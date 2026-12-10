@@ -8,6 +8,7 @@ pub(crate) mod form;
 mod form_canvas;
 use form_canvas::VbaFormCanvasExtSuper as _;
 mod form_text_options;
+mod form_font_editor;
 pub(crate) mod formatting;
 mod highlighting;
 pub(crate) mod live_form;
@@ -222,6 +223,7 @@ pub(crate) struct VbaInspector {
     page_transition: page_transition::Editor,
     nested_geometry: nested_geometry::Editor,
     text_options: form_text_options::Editor,
+    font_editor: form_font_editor::Editor,
     form_left: Entity<InputState>,
     form_top: Entity<InputState>,
     form_width: Entity<InputState>,
@@ -395,6 +397,7 @@ impl SlideEditor {
         let form_left = cx.new(|cx| InputState::new(window, cx));
         let nested_geometry = nested_geometry::Editor::new(window, cx);
         let text_options = form_text_options::Editor::new(window, cx);
+        let font_editor = form_font_editor::Editor::new(window, cx);
         let page_transition = page_transition::Editor::new(window, cx);
         let form_top = cx.new(|cx| InputState::new(window, cx));
         let form_width = cx.new(|cx| InputState::new(window, cx));
@@ -473,6 +476,7 @@ impl SlideEditor {
             page_transition,
             nested_geometry,
             text_options,
+            font_editor,
             form_left,
             form_top,
             form_width,
@@ -3357,6 +3361,18 @@ impl SlideEditor {
                     {
                         body = body.child(editor);
                     }
+                    if !self.is_read_only()
+                        && !module.read_only
+                        && let Some(objects) = module.form_objects.as_deref()
+                        && design.control_font(objects, panel.form_site).is_some()
+                    {
+                        body = body.child(panel.font_editor.render(
+                            &module.name,
+                            form::ControlTarget::Root(site.name.clone()),
+                            &panel.output,
+                            cx,
+                        ));
+                    }
                     if matches!(site.kind, 14 | 17 | 21 | 23 | 26..=28)
                         && let Some(objects) = module.form_objects.as_deref()
                         && (site.kind != 14
@@ -3792,6 +3808,10 @@ impl VbaInspector {
             design?.control_text_options(module.form_objects.as_deref()?, index)
         });
         self.text_options.load(text_options, window, cx);
+        let font = self.modules.get(self.selected).and_then(|module| {
+            design?.control_font(module.form_objects.as_deref()?, index)
+        });
+        self.font_editor.load(font, window, cx);
         let control_size = self.modules.get(self.selected).and_then(|module| {
             design?
                 .control_size(module.form_objects.as_deref()?, index)
@@ -8611,7 +8631,7 @@ Sub Main()
     Dim aliasFont As Object
     Load UserForm1
     Set aliasFont = UserForm1.Label1.Font
-    Debug.Print VarType(aliasFont.Size), TypeName(aliasFont)
+    Debug.Print VarType(aliasFont.Size), TypeName(aliasFont), aliasFont.Name, aliasFont.Size
     With UserForm1.Label1.Font
         .Name = "Arial"
         .Size = 11.25
@@ -8630,6 +8650,15 @@ End Sub
             .and_then(|project| super::writer::edit_form_controls(
                 project, "UserForm1", &super::form::ControlEdit::Append(super::form::NewControl::Label),
             ))
+            .and_then(|project| super::writer::edit_form_controls(
+                project,
+                "UserForm1",
+                &super::form::ControlEdit::Font {
+                    target: super::form::ControlTarget::Root("Label1".into()),
+                    family: "游ゴシック".into(),
+                    height_twips: 205,
+                },
+            ))
             .unwrap();
         let modules = inspect_project(project).unwrap();
         let module = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
@@ -8637,7 +8666,43 @@ End Sub
         let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
         let result = runner.invoke(&mut document, sheet, "Main", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["6\tStdFont", "Arial\t11.25\t700\tTrue\tTrue", "380\t11.25"]);
+        assert_eq!(result.immediate_output, ["6\tStdFont\t游ゴシック\t10.25", "Arial\t11.25\t700\tTrue\tTrue", "380\t11.25"]);
+    }
+
+    #[test]
+    fn vba_userform_designer_persists_child_fonts_in_their_container_streams() {
+        use super::form::{ControlEdit, ControlTarget, NewControl};
+
+        let mut project = super::writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(super::writer::append_blank_form)
+            .unwrap();
+        for change in [
+            ControlEdit::Append(NewControl::Label),
+            ControlEdit::Append(NewControl::Frame),
+            ControlEdit::AppendInFrame { frame: "Frame1".into(), control: NewControl::CommandButton },
+        ] {
+            project = super::writer::edit_form_controls(project, "UserForm1", &change).unwrap();
+        }
+        let original = inspect_project(project.clone()).unwrap();
+        let before = original.iter().find(|component| component.name == "UserForm1").unwrap();
+        let edited = super::writer::edit_form_controls(project, "UserForm1", &ControlEdit::Font {
+            target: ControlTarget::Nested {
+                container: "Frame1".into(),
+                page_id: None,
+                child: "CommandButton1".into(),
+            },
+            family: "Arial".into(),
+            height_twips: 230,
+        }).unwrap();
+        let modules = inspect_project(edited).unwrap();
+        let after = modules.iter().find(|component| component.name == "UserForm1").unwrap();
+        assert_eq!(before.form_objects, after.form_objects);
+        let design = after.design.as_ref().unwrap().as_ref().unwrap();
+        let frame = design.sites.iter().position(|site| site.name == "Frame1").unwrap();
+        let child = &design.nested_geometries(frame, None)[0];
+        assert_eq!(child.name, "CommandButton1");
+        let font = child.font.as_ref().unwrap();
+        assert_eq!((font.family.as_str(), font.size), ("Arial", 115_000));
     }
 
     #[test]
