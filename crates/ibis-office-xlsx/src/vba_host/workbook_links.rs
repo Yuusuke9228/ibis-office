@@ -62,6 +62,82 @@ pub(super) fn read_link_workbook(
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn workbook_change_link(
+        &mut self,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let (name, new_path, kind) = match arguments {
+            [name, path] => (name, path, None),
+            [name, path, kind] => (name, path, Some(kind)),
+            [] | [_] => {
+                return Err(HostError::new(
+                    449,
+                    "Workbook.ChangeLink requires Name and NewName",
+                ));
+            }
+            _ => {
+                return Err(HostError::new(
+                    450,
+                    "Workbook.ChangeLink takes at most three arguments",
+                ));
+            }
+        };
+        if *name == Value::Missing || *new_path == Value::Missing {
+            return Err(HostError::new(
+                449,
+                "Workbook.ChangeLink requires Name and NewName",
+            ));
+        }
+        let (Value::Text(name), Value::Text(new_path)) = (name, new_path) else {
+            return Err(HostError::new(
+                13,
+                "Workbook.ChangeLink requires link names",
+            ));
+        };
+        link_type(kind)?;
+        let invalid = || HostError::new(1004, "External workbook link was not found");
+        let book_path = self.book_path.as_deref();
+        let workbook = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .ok_or_else(invalid)?;
+        let (index, link) = workbook
+            .external_books
+            .iter()
+            .enumerate()
+            .find(|(_, link)| matches_link(book_path, link, name))
+            .ok_or_else(invalid)?;
+        let folder = book_path.and_then(|path| Path::new(path).parent());
+        let destination = ibis_formats::link_path(new_path, folder)
+            .ok_or_else(|| HostError::new(70, "Save the workbook before changing a local link"))?;
+        let new_name = destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| HostError::new(1004, "Invalid replacement workbook filename"))?;
+        if workbook
+            .external_books
+            .iter()
+            .enumerate()
+            .any(|(other, book)| {
+                other != index && !book.broken && book.name.eq_ignore_ascii_case(new_name)
+            })
+        {
+            return Err(HostError::new(1004, "The replacement is already linked"));
+        }
+        let bytes = read_link_workbook(book_path, new_path)?;
+        let sheets = ibis_formats::replacement_sheets(link, &bytes)
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.execute_recalculating(SheetCommand::ChangeExternalBookSource {
+            index,
+            new_name: new_name.to_owned(),
+            new_path: new_path.clone(),
+            sheets,
+        })?;
+        Ok(Some(Value::Empty))
+    }
+
     pub(super) fn workbook_break_link(
         &mut self,
         arguments: &[Value],

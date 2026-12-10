@@ -461,6 +461,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("LinkSources", "([Type]) As Variant"),
                     property("UpdateLink", "([Name], [Type])"),
                     property("BreakLink", "(Name, Type)"),
+                    property("ChangeLink", "(Name, NewName, [Type])"),
                     property("ExportAsFixedFormat", FIXED_FORMAT_SIGNATURE),
                     member("BuiltinDocumentProperties", DocumentProperties),
                     member("CustomDocumentProperties", DocumentProperties),

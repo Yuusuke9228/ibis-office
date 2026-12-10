@@ -583,6 +583,18 @@ Sub ReadBrokenReport()
     Debug.Print IsEmpty(ThisWorkbook.LinkSources), IsEmpty(ActiveSheet.ConsolidationSources)
     Debug.Print Range("C4").HasFormula, Range("C5").Value2
 End Sub
+Sub ChangeBudgetLink(ByVal newName As String)
+    links = ThisWorkbook.LinkSources
+    ThisWorkbook.ChangeLink NewName:=newName, Name:=links(1)
+    ReadReport
+End Sub
+Sub RejectMissingWorksheet()
+    links = ThisWorkbook.LinkSources
+    On Error Resume Next
+    ThisWorkbook.ChangeLink Name:=links(1), NewName:="Wrong.xlsx"
+    Debug.Print Err.Number
+    ReadReport
+End Sub
 Sub RejectOutside(ByVal source As String)
     On Error Resume Next
     Range("D20").Consolidate Sources:=Array(source)
@@ -687,6 +699,50 @@ End Sub
                 .len(),
             1
         );
+        assert!(reopened.undo());
+        std::fs::write(
+            folder.path().join("Wrong.xlsx"),
+            blank_file(Kind::Workbook).unwrap(),
+        )
+        .unwrap();
+        let rejected =
+            run_workbook_macro(&mut reopened, sheet, code, "RejectMissingWorksheet", &[]).unwrap();
+        assert_eq!(
+            rejected.immediate_output,
+            ["1004", "7\t0", "'[Budget Q1.xlsx]Jan!''24'!R1C2:R2C2"]
+        );
+        run_workbook_macro(
+            &mut budget,
+            budget_sheet,
+            "Sub Replace()\nRange(\"B2\") = 35\nEnd Sub",
+            "Replace",
+            &[],
+        )
+        .unwrap();
+        let replacement = source
+            .source
+            .save(budget.presentation(), Default::default())
+            .unwrap();
+        std::fs::write(folder.path().join("Revised Budget.xlsx"), replacement).unwrap();
+        let changed = run_workbook_macro(
+            &mut reopened,
+            sheet,
+            code,
+            "ChangeBudgetLink",
+            &[Value::Text("Revised Budget.xlsx".into())],
+        )
+        .unwrap();
+        let expected = ["7\t35", "'[Revised Budget.xlsx]Jan!''24'!R1C2:R2C2"];
+        assert_eq!(changed.immediate_output, expected);
+        let saved = imported
+            .source
+            .save(reopened.presentation(), Default::default())
+            .unwrap();
+        let mut final_book = Document::new(open(saved).unwrap().presentation);
+        let final_sheet = final_book.presentation().slides[0].id;
+        let result =
+            run_workbook_macro(&mut final_book, final_sheet, code, "ReadReport", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
     }
 
     #[test]

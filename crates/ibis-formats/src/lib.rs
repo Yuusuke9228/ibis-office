@@ -72,7 +72,7 @@ pub mod save;
 mod style;
 mod table_style;
 pub use table_style::styled_with_table;
-pub use xlsx_external::{link_display, link_path, new_external_book, read_external_book, refreshed_sheets};
+pub use xlsx_external::{link_display, link_path, new_external_book, read_external_book, refreshed_sheets, replacement_sheets};
 pub use xlsx_pivot::{pivot_data, pivot_source, pivot_source_range, rebuilt_pivot, rebuilt_pivot_with_limit, refreshed_pivot};
 #[doc(hidden)]
 pub mod test_files;

@@ -3947,37 +3947,39 @@ fn change_external_book_source(
         Some(b) if !b.broken && !b.name.is_empty() => b.name.clone(),
         _ => return Err(EditError::IndexOutOfRange),
     };
+    if new_name.is_empty() || wb.external_books.iter().enumerate().any(|(position, book)| {
+        position != index && !book.broken && book.name.eq_ignore_ascii_case(&new_name)
+    }) {
+        return Err(EditError::IndexOutOfRange);
+    }
     let inverse = snapshot(presentation);
     if !old_name.eq_ignore_ascii_case(&new_name) {
+        let rebind = |formula: &str| ibis_calc::formula::rename_book(formula, &old_name, &new_name, Some(""));
+        let rebind_sheet = |sheet: &mut Sheet| {
+            for cell in sheet.cells.iter_mut() {
+                if let Some(formula) = cell.formula.as_mut().filter(|f| ibis_calc::formula::has_external_book(f)) {
+                    *formula = rebind(formula);
+                }
+            }
+            if let Some(settings) = &mut sheet.data_consolidate {
+                for source in &mut settings.data_refs {
+                    *source = rebind(source);
+                }
+            }
+            sheet.map_rule_formulas(&rebind);
+        };
         let slides: Vec<SlideId> = presentation.slides.iter().map(|s| s.id).collect();
         for slide in slides {
             let Ok(sheet) = sheet_mut(presentation, slide) else { continue };
-            for cell in sheet.cells.iter_mut() {
-                if let Some(f) = cell.formula.as_deref().filter(|f| ibis_calc::formula::has_external_book(f)) {
-                    let rewritten = ibis_calc::formula::rename_book(f, &old_name, &new_name, None);
-                    if rewritten != f {
-                        cell.formula = Some(rewritten);
-                    }
-                }
-            }
-            sheet.map_rule_formulas(&|f| ibis_calc::formula::rename_book(f, &old_name, &new_name, None));
+            rebind_sheet(sheet);
         }
         let wb = Arc::make_mut(presentation.workbook.as_mut().ok_or(EditError::IndexOutOfRange)?);
         for n in wb.names.iter_mut() {
-            n.formula = ibis_calc::formula::rename_book(&n.formula, &old_name, &new_name, None);
+            n.formula = rebind(&n.formula);
         }
         for s in wb.sheets.iter_mut() {
             if let Some(h) = s.hidden.as_mut() {
-                let h = Arc::make_mut(h);
-                for cell in h.cells.iter_mut() {
-                    if let Some(f) = cell.formula.as_deref().filter(|f| ibis_calc::formula::has_external_book(f)) {
-                        let rewritten = ibis_calc::formula::rename_book(f, &old_name, &new_name, None);
-                        if rewritten != f {
-                            cell.formula = Some(rewritten);
-                        }
-                    }
-                }
-                h.map_rule_formulas(&|f| ibis_calc::formula::rename_book(f, &old_name, &new_name, None));
+                rebind_sheet(Arc::make_mut(h));
             }
         }
     }

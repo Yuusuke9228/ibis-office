@@ -8799,6 +8799,7 @@ impl Host for WorksheetHost<'_> {
             ("linksources", Some("Workbook")) => &["type"],
             ("updatelink", Some("Workbook")) => &["name", "type"],
             ("breaklink", Some("Workbook")) => &["name", "type"],
+            ("changelink", Some("Workbook")) => &["name", "newname", "type"],
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("add", Some("Controls")) => &["progid", "name", "visible"],
             ("move", Some("Controls")) => &["x", "y"],
@@ -9265,6 +9266,7 @@ impl Host for WorksheetHost<'_> {
                 ("linksources", arguments) => self.workbook_link_sources(arguments),
                 ("updatelink", arguments) => self.workbook_update_link(arguments),
                 ("breaklink", arguments) => self.workbook_break_link(arguments),
+                ("changelink", arguments) => self.workbook_change_link(arguments),
                 #[cfg(not(target_family = "wasm"))]
                 ("savecopyas", arguments) => self.save_workbook_copy(arguments).map(Some),
                 #[cfg(not(target_family = "wasm"))]
