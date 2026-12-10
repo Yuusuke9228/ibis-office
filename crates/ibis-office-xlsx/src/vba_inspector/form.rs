@@ -994,7 +994,7 @@ impl FormDesign {
             if matches!(site.kind, 21 | 23 | 25) {
                 editing.text_align = read_control_text_alignment(bytes, site.kind).unwrap_or_default();
             }
-            if caption_font_class(site.kind) {
+            if text_props_font_class(site.kind) && !site.refedit {
                 editing.font = read_control_font(bytes, site.kind).ok();
             }
             controls.push(RuntimeControl {
@@ -1796,12 +1796,12 @@ impl FormDesign {
         objects: &[u8],
         index: usize,
     ) -> Option<crate::vba_host::form_fonts::FormFont> {
-        let class = self.sites.get(index)?.kind;
-        if !caption_font_class(class) {
+        let site = self.sites.get(index)?;
+        if !text_props_font_class(site.kind) || site.refedit {
             return None;
         }
         let range = self.streamed_object(objects, index).ok()?;
-        read_control_font(&objects[range], class).ok()
+        read_control_font(&objects[range], site.kind).ok()
     }
 
     pub(super) fn edit_font(
@@ -1812,8 +1812,8 @@ impl FormDesign {
         height_twips: u32,
     ) -> Result<ControlObjectChange, String> {
         self.edit_target_object(root_objects, target, |class, bytes| {
-            if !caption_font_class(class) {
-                return Err("This UserForm control does not expose editable caption fonts".into());
+            if !text_props_font_class(class) {
+                return Err("This UserForm control does not expose editable fonts".into());
             }
             write_control_font(bytes, class, family, height_twips)
         })
@@ -3385,8 +3385,8 @@ const FONT_NAME: u32 = 1;
 const FONT_HEIGHT: u32 = 1 << 2;
 pub(super) const MAX_FONT_HEIGHT_TWIPS: u32 = 4_294_967;
 
-fn caption_font_class(class: u16) -> bool {
-    matches!(class, 17 | 21 | 26..=28)
+fn text_props_font_class(class: u16) -> bool {
+    matches!(class, 17 | 21 | 23..=28)
 }
 
 fn control_text_props(bytes: &[u8], class: u16) -> Result<(std::ops::Range<usize>, Reader<'_>), String> {

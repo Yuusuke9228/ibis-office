@@ -8793,6 +8793,52 @@ End Sub
     }
 
     #[test]
+    fn vba_userform_text_and_list_fonts_preserve_morph_control_data() {
+        use super::form::{ControlEdit, ControlTarget, NewControl};
+        let mut project = super::writer::create_workbook_project(r#"
+Sub Main()
+    Load UserForm1
+    With UserForm1
+        .TextBox1.Text = "type here"
+        .ListBox1.AddItem "row"
+        .ComboBox1.AddItem "first"
+        .ComboBox1.ListIndex = 0
+        Debug.Print .TextBox1.Font.Name, .TextBox1.Font.Size, .TextBox1.Text
+        Debug.Print .ListBox1.Font.Name, .ListBox1.Font.Size, .ListBox1.List(0)
+        Debug.Print .ComboBox1.Font.Name, .ComboBox1.Font.Size, .ComboBox1.Text
+        .TextBox1.Font.Italic = True
+        Debug.Print .TextBox1.Font.Italic, .ListBox1.Font.Italic
+    End With
+End Sub
+"#, "ThisWorkbook", &[]).and_then(super::writer::append_blank_form).unwrap();
+        for change in [
+            ControlEdit::Append(NewControl::TextBox),
+            ControlEdit::Append(NewControl::ListBox),
+            ControlEdit::Append(NewControl::ComboBox),
+            ControlEdit::Font {
+                target: ControlTarget::Root("TextBox1".into()), family: "Arial".into(), height_twips: 220,
+            },
+            ControlEdit::Font {
+                target: ControlTarget::Root("ListBox1".into()), family: "Calibri".into(), height_twips: 235,
+            },
+            ControlEdit::Font {
+                target: ControlTarget::Root("ComboBox1".into()), family: "Tahoma".into(), height_twips: 230,
+            },
+        ] {
+            project = super::writer::edit_form_controls(project, "UserForm1", &change).unwrap();
+        }
+        let modules = inspect_project(project).unwrap();
+        let index = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
+        let mut runner = super::compile_workbook_module(&modules, index, &[]).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "Arial\t11\ttype here", "Calibri\t11.75\trow", "Tahoma\t11.5\tfirst", "True\tFalse",
+        ]);
+    }
+
+    #[test]
     fn vba_userform_choice_control_fonts_preserve_values_and_caption() {
         use super::form::{ControlEdit, ControlTarget, NewControl};
         let mut project = super::writer::create_workbook_project(r#"

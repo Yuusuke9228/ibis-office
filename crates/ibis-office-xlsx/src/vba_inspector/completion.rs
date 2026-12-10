@@ -2017,6 +2017,7 @@ fn members(kind: Kind) -> &'static [Member] {
         TextBox => {
             const {
                 &[
+                    member("Font", StdFont),
                     property("Name", "String"),
                     property("Parent", "Object"),
                     property("Text", "String"),
@@ -2031,6 +2032,7 @@ fn members(kind: Kind) -> &'static [Member] {
         ListBox | ComboBox => {
             const {
                 &[
+                    member("Font", StdFont),
                     property("Name", "String"),
                     property("Parent", "Object"),
                     property("Enabled", "Boolean"),

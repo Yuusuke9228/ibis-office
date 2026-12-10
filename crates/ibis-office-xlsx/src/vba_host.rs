@@ -9076,7 +9076,7 @@ impl Host for WorksheetHost<'_> {
     ) -> Option<&'static str> {
         match (receiver, name) {
             (Some("image"), "picture") if !indexed => Some("picture"),
-            (Some("label" | "commandbutton" | "checkbox" | "optionbutton" | "togglebutton" | "userform" | "frame"), "font") if !indexed => Some("stdfont"),
+            (Some("label" | "commandbutton" | "checkbox" | "optionbutton" | "togglebutton" | "userform" | "frame" | "textbox" | "listbox" | "combobox"), "font") if !indexed => Some("stdfont"),
             (Some("filesystemobject"), "getfile") => Some("file"),
             (Some("filesystemobject"), "getfolder")
             | (Some("file" | "folder"), "parentfolder")

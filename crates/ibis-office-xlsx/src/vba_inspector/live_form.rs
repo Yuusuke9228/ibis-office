@@ -3131,6 +3131,7 @@ fn render_controls(
                 {
                     Textarea::new(textarea)
                         .h(points(control.height))
+                        .when_some(control.editing.font.as_ref(), |field, font| font.caption(field, 4. / 3.))
                         .disabled(disabled)
                         .readonly(control.editing.locked)
                         .text_align(control.editing.text_align.rendered())
@@ -3138,6 +3139,7 @@ fn render_controls(
                         .into_any_element()
                 } else {
                     let field = Input::new(&input.single)
+                        .when_some(control.editing.font.as_ref(), |field, font| font.caption(field, 4. / 3.))
                         .disabled(disabled)
                         .readonly(control.editing.locked)
                         .text_align(control.editing.text_align.rendered())
@@ -3200,7 +3202,7 @@ fn render_controls(
                                     SharedString::from(list.row_cell(row, column).to_owned()),
                                     width,
                                 )
-                            })))
+                            })).when_some(control.editing.font.as_ref(), |row, font| font.caption(row, 4. / 3.)))
                             .when(list.show_option_buttons(), |button| {
                                 button.icon(Material(list_option_icon(selected, multi)))
                             })
@@ -3254,7 +3256,7 @@ fn render_controls(
                                     cx,
                                 );
                             }));
-                        if list.display_columns() != 1 || widths.len() != 1 {
+                        if list.display_columns() != 1 || widths.len() != 1 || control.editing.font.is_some() {
                             let columns = widths
                                 .iter()
                                 .map(|&(column, width)| {
@@ -3264,8 +3266,11 @@ fn render_controls(
                                     )
                                 })
                                 .collect::<Vec<_>>();
+                            let font = control.editing.font.clone();
                             item.content = Some(ItemContent::Custom(Rc::new(move || {
-                                list_column_row(columns.iter().cloned()).into_any_element()
+                                list_column_row(columns.iter().cloned())
+                                    .when_some(font.as_ref(), |row, font| font.caption(row, 4. / 3.))
+                                    .into_any_element()
                             })));
                         }
                         item.icon = list
@@ -3279,6 +3284,10 @@ fn render_controls(
                     .disabled(disabled || control.editing.locked)
                     .checkmarks(false)
                     .max_visible_rows(list.drop_down_rows())
+                    .when_some(control.editing.font.as_ref(), |dropdown, font| {
+                        dropdown.row_height((font.size as f32 / 7500. * 1.4).clamp(22., 1024.))
+                            .style_button(|button| font.caption(button, 4. / 3.))
+                    })
                     .list_width(ListWidth::Fixed(points(list_width).max(px(1.))))
                     .searchable(false);
                 if editable && let Some(input) = form.inputs[index].as_ref() {
@@ -3304,6 +3313,7 @@ fn render_controls(
                                 })
                                 .child(
                                     Input::new(&input.single)
+                                        .when_some(control.editing.font.as_ref(), |field, font| font.caption(field, 4. / 3.))
                                         .text_align(control.editing.text_align.rendered())
                                         .disabled(disabled)
                                         .readonly(control.editing.locked)

@@ -135,6 +135,10 @@ impl Dropdown {
     pub fn offset_x(mut self,offset:Pixels)->Self {self.options.offset_x=offset;self}
     pub fn list_width(mut self,width:ListWidth)->Self {self.options.width=width;self}
     pub fn button_width(mut self,width:Pixels)->Self {self.button=self.button.w(width);self.button_width=Some(width);self}
+    pub fn style_button(mut self, style: impl FnOnce(Button) -> Button) -> Self {
+        self.button = style(self.button);
+        self
+    }
     pub fn instance(mut self,index:usize)->Self {self.index=index;self}
     /// The button fills its parent (the control cell of a [`dropdown_row`]) so its right edge is the row's, like a `full_width` text field.
     pub fn fill_width(mut self)->Self {self.button=self.button.w_full();self.fill=true;self}
