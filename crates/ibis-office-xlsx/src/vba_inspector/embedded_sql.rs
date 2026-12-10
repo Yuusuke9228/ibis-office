@@ -667,6 +667,14 @@ pub(crate) fn raw_completion_edits(
         }
         return Some((range, Vec::new()));
     }
+    if before[..start].ends_with('$') && dialect == Dialect::SqlServer && starts_with_name("action", prefix) {
+        let tokens = outer_tokens(head.trim_end_matches('$'));
+        if main_statement(tokens.iter().copied()).is_some_and(|statement| statement.eq_ignore_ascii_case("MERGE"))
+            && in_output_clause(&tokens)
+        {
+            return Some((range.start - 1..range.end, vec![("$action".into(), SuggestionKind::Column)]));
+        }
+    }
     if let Some(before_marker) = before[..start].strip_suffix('@') {
         let items = if dialect.allows("DECLARE") && !before_marker.ends_with('@') {
             sql_server_variables(&batch[..batch.len() - prefix.len() - 1], prefix)
@@ -689,6 +697,15 @@ pub(crate) fn raw_completion_edits(
         let caret = context.len() - prefix.len();
         let (scope, enclosing) = active_query(full_sql, caret);
         if let Some(qualifier) = qualifier(head) {
+            if dialect.allows("MERGE") && merge_schema_prefix(head) {
+                let schema = identifier_text(qualifier);
+                let items = tables.values()
+                    .filter_map(|(name, _)| name.rsplit_once('.'))
+                    .filter(|(namespace, name)| namespace.eq_ignore_ascii_case(&schema) && starts_with_name(name, prefix))
+                    .map(|(_, name)| (identifier(name, dialect), SuggestionKind::Query))
+                    .collect();
+                return Some((range, items));
+            }
             let columns = qualified_columns(
                 full_sql, scope, &enclosing, caret, qualifier, tables, dialect,
             );
@@ -1365,7 +1382,11 @@ fn schema_names(
 ) -> Vec<(String, SuggestionKind)> {
     let query = query_tokens(sql);
     cte_schema(&query, tables, local);
-    if previous.is_some_and(|word| matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"])) {
+    let merge = merge_query(&query) && dialect.allows("MERGE");
+    if previous.is_some_and(|word| {
+        matches_any(word, &["FROM", "JOIN", "INTO", "UPDATE"])
+            || merge && matches_any(word, &["MERGE", "USING", "ONLY"])
+    }) {
         return local
             .values()
             .chain(
@@ -1640,7 +1661,7 @@ fn sql_server_output_columns(
         .iter()
         .position(|word| matches_any(word, &["INSERT", "UPDATE", "DELETE", "SELECT", "MERGE"]))?;
     let kind = outer[command];
-    if matches_any(kind, &["SELECT", "MERGE"]) {
+    if kind.eq_ignore_ascii_case("SELECT") {
         return None;
     }
     let mut target = &outer[command + 1..];
@@ -1673,15 +1694,7 @@ fn sql_server_output_columns(
         name.push(identifier_text(part).to_lowercase());
         tail = remaining;
     }
-    let marker = tail.iter().rposition(|word| {
-        matches_any(
-            word,
-            &[
-                "OUTPUT", "INTO", "WHERE", "FROM", "VALUES", "SELECT", "OPTION",
-            ],
-        )
-    })?;
-    if !tail[marker].eq_ignore_ascii_case("OUTPUT") || tail.get(marker + 1) == Some(&"=") {
+    if !in_output_clause(tail) {
         return None;
     }
     if kind.eq_ignore_ascii_case("INSERT") && qualifier == "deleted"
@@ -1750,6 +1763,35 @@ fn independent_subquery(head: &[&str]) -> bool {
     false
 }
 
+fn main_statement<'a>(outer: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    outer.into_iter().find(|word| matches_any(word, &["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"]))
+}
+
+fn merge_query(tokens: &[&str]) -> bool {
+    main_statement(top_level_tokens(tokens.iter().copied()))
+        .is_some_and(|word| word.eq_ignore_ascii_case("MERGE"))
+}
+
+fn merge_schema_prefix(head: &str) -> bool {
+    let tokens = outer_tokens(head);
+    if !merge_query(&tokens) {
+        return false;
+    }
+    let Some(marker) = tokens.iter().rposition(|word| {
+        matches_any(word, &["MERGE", "INTO", "USING", "ON", "WHEN", "OUTPUT", "RETURNING"])
+    }) else {
+        return false;
+    };
+    matches_any(tokens[marker], &["MERGE", "INTO", "USING"])
+        && matches!(&tokens[marker + 1..], [_, "."] | [_, _, "."])
+}
+
+fn in_output_clause(tokens: &[&str]) -> bool {
+    tokens.iter().rposition(|word| {
+        matches_any(word, &["OUTPUT", "INTO", "WHERE", "FROM", "VALUES", "SELECT", "OPTION"])
+    }).is_some_and(|marker| tokens[marker].eq_ignore_ascii_case("OUTPUT") && tokens.get(marker + 1) != Some(&"="))
+}
+
 fn query_sources<'q, 't>(
     query: &[&'q str],
     tables: &'t TableSchema,
@@ -1760,6 +1802,8 @@ fn query_sources<'q, 't>(
     let mut sources = Vec::new();
     let mut rest = query;
     let mut from_clause = false;
+    let mut merge = merge_query(query);
+    let mut merge_using = false;
     while let Some((token, tail)) = rest.split_first() {
         if *token == "(" {
             let Some((_, next)) = parenthesized(rest) else {
@@ -1786,15 +1830,30 @@ fn query_sources<'q, 't>(
         ) {
             from_clause = false;
         }
-        if !(matches_any(token, &["FROM", "JOIN", "APPLY", "UPDATE", "INTO"])
+        let merge_operand = merge && token.eq_ignore_ascii_case("MERGE")
+            || merge_using && token.eq_ignore_ascii_case("USING");
+        if merge && token.eq_ignore_ascii_case("MERGE") {
+            merge = false;
+            merge_using = true;
+            if rest.first().is_some_and(|word| word.eq_ignore_ascii_case("TOP"))
+                && let Some((_, after)) = parenthesized(&rest[1..])
+            {
+                rest = after;
+            }
+            if rest.first().is_some_and(|word| word.eq_ignore_ascii_case("PERCENT")) {
+                rest = &rest[1..];
+            }
+            if rest.first().is_some_and(|word| word.eq_ignore_ascii_case("INTO")) {
+                rest = &rest[1..];
+            }
+        } else if merge_using && token.eq_ignore_ascii_case("USING") {
+            merge_using = false;
+        } else if !(matches_any(token, &["FROM", "JOIN", "APPLY", "UPDATE", "INTO"])
             || from_clause && *token == ",")
         {
             continue;
         }
-        if rest
-            .first()
-            .is_some_and(|token| token.eq_ignore_ascii_case("LATERAL"))
-        {
+        if rest.first().is_some_and(|word| matches_any(word, &["LATERAL", "ONLY"])) {
             rest = &rest[1..];
         }
         let (name, columns) = if rest.first() == Some(&"(") {
@@ -1832,6 +1891,9 @@ fn query_sources<'q, 't>(
                 next = tail;
             }
             rest = next;
+            if merge_operand && rest.first() == Some(&"*") {
+                rest = &rest[1..];
+            }
             let lookup = names.last().unwrap();
             let table = if names.len() == 1 {
                 local.get(lookup).or_else(|| tables.get(lookup))
@@ -2347,6 +2409,42 @@ mod tests {
                 "INSERT INTO Inventory VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET stock = excluded.Sto|")
             .is_empty()
         );
+    }
+
+    #[test]
+    fn completes_merge_source_aliases_and_sql_server_output_columns() {
+        let tables = TableSchema::from([
+            ("dbo.inventory".into(), ("dbo.Inventory".into(), vec!["StockId".into(), "Quantity".into()])),
+            ("dbo.arrival".into(), ("dbo.Arrival".into(), vec!["ArrivalId".into()])),
+        ]);
+        let complete = |connection: &str, sql: &str| {
+            let sql = format!("cn.Open \"{connection}\"\nq = \"{sql}\"");
+            let caret = sql.find('|').unwrap();
+            let code = sql.replace('|', "");
+            let (range, items) = completion_edits(&code, caret, &tables).unwrap();
+            (code[range].to_owned(), items)
+        };
+        let cases = [
+            ("Provider=MSOLEDBSQL",
+             "MERGE TOP (1) dbo.Inventory t USING dbo.Arrival a ON t.StockId = a.Arr|ivalId WHEN MATCHED THEN DELETE",
+             "ArrivalId", SuggestionKind::Column),
+            ("Provider=MSOLEDBSQL",
+             "MERGE dbo.Inventory t USING dbo.Ar| ON t.StockId = s.ArrivalId WHEN MATCHED THEN DELETE",
+             "Arrival", SuggestionKind::Query),
+            ("Provider=MSOLEDBSQL",
+             "MERGE INTO dbo.Inventory t USING dbo.Arrival a ON t.StockId = a.ArrivalId WHEN MATCHED THEN DELETE OUTPUT deleted.Qu|antity",
+             "Quantity", SuggestionKind::Column),
+            ("Provider=MSOLEDBSQL",
+             "MERGE dbo.Inventory t USING dbo.Arrival a ON t.StockId = a.ArrivalId WHEN MATCHED THEN DELETE OUTPUT $act|ion",
+             "$action", SuggestionKind::Column),
+            ("Driver={PostgreSQL Unicode}",
+             "MERGE INTO ONLY dbo.Inventory t USING (SELECT ArrivalId FROM dbo.Arrival) AS a(id) ON a.i|d = t.StockId",
+             "id", SuggestionKind::Column),
+        ];
+        for (connection, sql, candidate, kind) in cases {
+            assert!(complete(connection, sql).1.contains(&(candidate.into(), kind)), "{sql}");
+        }
+        assert!(complete("Provider=MSOLEDBSQL", "SELECT $act|").1.is_empty());
     }
 
     #[test]
