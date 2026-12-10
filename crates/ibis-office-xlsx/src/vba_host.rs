@@ -114,6 +114,8 @@ pub(crate) use validation::validation_source;
 #[cfg(not(target_family = "wasm"))]
 #[path = "vba_host/workbook_input.rs"]
 mod workbook_input;
+#[path = "vba_host/open_workbooks.rs"]
+mod open_workbooks;
 #[path = "vba_host/workbook_links.rs"]
 mod workbook_links;
 #[cfg(not(target_family = "wasm"))]
@@ -2194,6 +2196,7 @@ impl WorkbookEventRuntime {
 #[derive(Default)]
 struct RangeObjects {
     file_system_objects: file_system_object::Objects,
+    opened_workbooks: open_workbooks::OpenWorkbooks,
     addin_caller_lifetime: Rc<()>,
     addin_callers: addins::CallerRegistry,
     custom_property_handles: document_properties::CustomHandles,
@@ -4269,11 +4272,26 @@ impl WorksheetHost<'_> {
                 Ok(Some(Value::Object(WORKBOOK_OBJECT)))
             }
             [_] if self.caller.is_some() => self.caller.as_mut().unwrap().global("workbooks", arguments),
-            [Value::Text(_)] => Err(HostError::new(9, "Workbook is not open")),
+            [Value::Text(name)] => self.ranges.opened_workbooks.named(name)
+                .map(|book| Some(Value::Object(book)))
+                .ok_or_else(|| HostError::new(9, "Workbook is not open")),
             [_] if self.ranges.isolated_addin => Err(HostError::new(9, "Workbook is not open")),
             [index] => {
-                excel_index(index, 0)?;
-                Ok(Some(Value::Object(WORKBOOK_OBJECT)))
+                let count = self.ranges.opened_workbooks.handles().count() as u32;
+                let index = excel_index(index, count).map_err(|error| {
+                    if error.number == 1004 {
+                        HostError::new(9, "Workbook is not open")
+                    } else {
+                        error
+                    }
+                })?;
+                let object = if index == 0 {
+                    WORKBOOK_OBJECT
+                } else {
+                    self.ranges.opened_workbooks.handles().nth(index as usize - 1)
+                        .expect("validated workbook index")
+                };
+                Ok(Some(Value::Object(object)))
             }
             _ => Err(HostError::new(450, "Workbooks.Item takes one argument")),
         }
@@ -5355,45 +5373,17 @@ impl WorksheetHost<'_> {
         };
         let area = range.areas[0];
         let worksheet = range.worksheet;
+        if range.view == RangeView::Cells {
+            let cell = cell_range_item(area, arguments)?;
+            return self.register_range(worksheet, Arc::from([cell]), RangeView::Cells);
+        }
         match arguments {
             [] | [Value::Missing] | [Value::Missing, _] => {
                 Err(HostError::new(449, "RowIndex is required"))
             }
-            [index] if range.view != RangeView::Cells => {
-                self.range_axis(worksheet, area, range.view, std::slice::from_ref(index))
-            }
-            [index] => {
-                let index = range_geometry_argument(Some(index))?.unwrap_or(0) - 1;
-                let width = i64::from(area.last_column - area.first_column + 1);
-                let row = bounded_coordinate(
-                    i64::from(area.first_row) + index.div_euclid(width),
-                    MAX_ROW,
-                )?;
-                let column = area.first_column + index.rem_euclid(width) as u32;
-                self.register_range(
-                    worksheet,
-                    Arc::from([corners(row, column, row, column)]),
-                    RangeView::Cells,
-                )
-            }
-            [row, column] if range.view == RangeView::Cells => {
-                let row = range_geometry_argument(Some(row))?.unwrap_or(0);
-                let row = bounded_coordinate(i64::from(area.first_row) + row - 1, MAX_ROW)?;
-                let column = bounded_coordinate(
-                    i64::from(area.first_column) + range_column_index(column)? - 1,
-                    MAX_COLUMN,
-                )?;
-                self.register_range(
-                    worksheet,
-                    Arc::from([corners(row, column, row, column)]),
-                    RangeView::Cells,
-                )
-            }
+            [index] => self.range_axis(worksheet, area, range.view, std::slice::from_ref(index)),
             [_, _] => Err(HostError::new(1004, "ColumnIndex requires a cell Range")),
-            _ => Err(HostError::new(
-                450,
-                "Range.Item takes at most two arguments",
-            )),
+            _ => Err(HostError::new(450, "Range.Item takes at most two arguments")),
         }
     }
 
@@ -6787,6 +6777,42 @@ fn r1c1_formula_property(property: &str) -> bool {
     matches!(property, "formular1c1" | "formula2r1c1")
 }
 
+fn read_range_values(
+    sheet: &Sheet,
+    workbook: Option<&ibis_doc_model::Workbook>,
+    first_area: CellRange,
+    name: &str,
+    separators: Option<formula_local::Separators>,
+) -> Result<Option<Value>, HostError> {
+    let count = range_count(first_area);
+    let (row, column) = (first_area.first_row, first_area.first_column);
+    if !matches!(name, "value" | "value2") {
+        legacy_arrays::check_array_inspection_budget(sheet, count as usize)?;
+    }
+    if count == 1 {
+        return read_cell_value(sheet, workbook, row, column, name, separators).map(Some);
+    }
+    if count > MAX_RANGE_INSPECT_CELLS {
+        return Err(HostError::new(28, "VBA range inspection limit exceeded"));
+    }
+    let mut values = Vec::with_capacity(count as usize);
+    let mut text_bytes = 0usize;
+    for (row, column) in range_cells(&[first_area]) {
+        let value = read_cell_value(sheet, workbook, row, column, name, separators)?;
+        if let Value::Text(text) = &value {
+            text_bytes = text_bytes.saturating_add(text.len());
+            if text_bytes > MAX_CELL_TEXT_BYTES {
+                return Err(HostError::new(14, "VBA cell text budget exceeded"));
+            }
+        }
+        values.push(value);
+    }
+    let rows = (first_area.last_row - first_area.first_row + 1) as i32;
+    let columns = (first_area.last_column - first_area.first_column + 1) as i32;
+    let array = VbaArray::matrix(rows, columns, values).expect("values fill the first area");
+    Ok(Some(Value::Array(Box::new(array))))
+}
+
 fn read_cell_value(
     sheet: &Sheet,
     workbook: Option<&ibis_doc_model::Workbook>,
@@ -7576,6 +7602,27 @@ fn excel_index(value: &Value, maximum: u32) -> Result<u32, HostError> {
     }
 }
 
+fn cell_range_item(area: CellRange, arguments: &[Value]) -> Result<CellRange, HostError> {
+    let (row, column) = match arguments {
+        [] | [Value::Missing] | [Value::Missing, _] => {
+            return Err(HostError::new(449, "RowIndex is required"));
+        }
+        [index] | [index, Value::Missing] => {
+            let index = range_geometry_argument(Some(index))?.unwrap_or(0) - 1;
+            let width = i64::from(area.last_column - area.first_column + 1);
+            (index.div_euclid(width), index.rem_euclid(width))
+        }
+        [row, column] => (
+            range_geometry_argument(Some(row))?.unwrap_or(0) - 1,
+            range_column_index(column)? - 1,
+        ),
+        _ => return Err(HostError::new(450, "Range.Item takes at most two arguments")),
+    };
+    let row = bounded_coordinate(i64::from(area.first_row) + row, MAX_ROW)?;
+    let column = bounded_coordinate(i64::from(area.first_column) + column, MAX_COLUMN)?;
+    Ok(corners(row, column, row, column))
+}
+
 fn range_column_index(value: &Value) -> Result<i64, HostError> {
     if let Value::Text(column) = value
         && !column.is_empty()
@@ -8254,6 +8301,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if let Some(class) = self.ranges.opened_workbooks.class(object) {
+            return Some(class);
+        }
         if self.ranges.file_system_objects.contains(object) {
             return Some("FileSystemObject");
         }
@@ -9153,6 +9203,10 @@ impl Host for WorksheetHost<'_> {
             ("modifyappliestorange", Some("FormatCondition" | "Top10" | "UniqueValues" | "AboveAverage" | "ColorScale" | "Databar")) => &["range"],
             ("ontime", Some("Application")) => &["earliesttime", "procedure", "latesttime", "schedule"],
             ("workbooks", Some("Application")) | ("item", Some("Workbooks")) => &["index"],
+            ("open", Some("Workbooks")) => open_workbooks::OPEN_PARAMETERS,
+            ("close", Some("Workbook")) if self.ranges.opened_workbooks.class(object).is_some() => {
+                open_workbooks::CLOSE_PARAMETERS
+            }
             ("windows", Some("Application" | "Workbook")) | ("item", Some("Windows")) => &["index"],
             ("sheets", Some("Application" | "Workbook")) | ("item", Some("Sheets")) => &["index"],
             ("add", Some("AllowEditRanges")) => &["title", "range", "password"],
@@ -9339,6 +9393,11 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if self.ranges.opened_workbooks.class(object).is_some() {
+            let separators = formula_local::canonical_member(name)
+                .map(|_| formula_local::Separators::for_host(self));
+            return self.ranges.opened_workbooks.member(object, name, arguments, separators);
+        }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
                 .member(object, name, arguments);
@@ -9586,11 +9645,17 @@ impl Host for WorksheetHost<'_> {
             return match (name, arguments) {
                 ("item", []) => Err(HostError::new(449, "Workbooks.Item requires Index")),
                 ("item", _) => self.workbooks(arguments),
+                ("open", _) if self.ranges.isolated_addin || self.caller.is_some() => {
+                    Err(HostError::new(1004, "Workbooks.Open is unavailable from an isolated add-in"))
+                }
+                ("open", _) => self.ranges.opened_workbooks.open(self.book_path.as_deref(), arguments).map(Some),
                 ("count", []) => {
                     if let Some(caller) = &mut self.caller {
                         return caller.host.member(WORKBOOKS_OBJECT, "count", &[]);
                     }
-                    Ok(Some(Value::Long(i32::from(!self.ranges.isolated_addin))))
+                    let count = i32::from(!self.ranges.isolated_addin)
+                        + self.ranges.opened_workbooks.handles().count() as i32;
+                    Ok(Some(Value::Long(count)))
                 }
                 ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
                 ("application" | "parent", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
@@ -10463,36 +10528,14 @@ impl Host for WorksheetHost<'_> {
         let sheet = self.sheet(worksheet)?;
         let workbook = self.staged.presentation().workbook.as_deref();
         let separators = canonical_name.map(|_| formula_local::Separators::for_host(self));
-        let first_area = areas[0];
-        let count = range_count(first_area);
-        if !matches!(name, "value" | "value2") {
-            legacy_arrays::check_array_inspection_budget(sheet, count as usize)?;
-        }
-        if count == 1 {
-            return read_cell_value(sheet, workbook, row, column, name, separators).map(Some);
-        }
-        if count > MAX_RANGE_INSPECT_CELLS {
-            return Err(HostError::new(28, "VBA range inspection limit exceeded"));
-        }
-        let mut values = Vec::with_capacity(count as usize);
-        let mut text_bytes = 0usize;
-        for (row, column) in range_cells(&[first_area]) {
-            let value = read_cell_value(sheet, workbook, row, column, name, separators)?;
-            if let Value::Text(text) = &value {
-                text_bytes = text_bytes.saturating_add(text.len());
-                if text_bytes > MAX_CELL_TEXT_BYTES {
-                    return Err(HostError::new(14, "VBA cell text budget exceeded"));
-                }
-            }
-            values.push(value);
-        }
-        let rows = (first_area.last_row - first_area.first_row + 1) as i32;
-        let columns = (first_area.last_column - first_area.first_column + 1) as i32;
-        let array = VbaArray::matrix(rows, columns, values).expect("values fill the first area");
-        Ok(Some(Value::Array(Box::new(array))))
+        read_range_values(sheet, workbook, areas[0], name, separators)
     }
 
     fn collection_items(&mut self, object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
+        if self.ranges.opened_workbooks.class(object).is_some() {
+            return self.ranges.opened_workbooks.enumerate(object);
+        }
+
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
                 .collection_items(object);
@@ -10543,9 +10586,9 @@ impl Host for WorksheetHost<'_> {
             if let Some(caller) = &mut self.caller {
                 return caller.enumerate_workbooks();
             }
-            return Ok(Some(if self.ranges.isolated_addin { Vec::new() } else {
-                vec![Value::Object(WORKBOOK_OBJECT)]
-            }));
+            let current = (!self.ranges.isolated_addin).then_some(WORKBOOK_OBJECT);
+            return Ok(Some(current.into_iter().chain(self.ranges.opened_workbooks.handles())
+                .map(Value::Object).collect()));
         }
         if object == WINDOWS_OBJECT {
             return Ok(Some(vec![Value::Object(WINDOW_OBJECT)]));
@@ -10678,6 +10721,9 @@ impl Host for WorksheetHost<'_> {
         object: ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if self.ranges.opened_workbooks.class(object).is_some() {
+            return self.ranges.opened_workbooks.default_member(object, arguments);
+        }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
                 .default_member(object, arguments);
@@ -10779,6 +10825,9 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if self.ranges.opened_workbooks.class(object).is_some() {
+            return Err(self.ranges.opened_workbooks.read_only(object));
+        }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
                 .set_default_member(object, arguments, value);
@@ -10846,6 +10895,9 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if self.ranges.opened_workbooks.class(object).is_some() {
+            return Err(self.ranges.opened_workbooks.read_only(object));
+        }
         if let Some(sort) = self.ranges.sorts.find(object) {
             return self.set_sort_member(sort, name, arguments, value);
         }

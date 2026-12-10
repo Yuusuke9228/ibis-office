@@ -1,0 +1,680 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ibis_doc_model::{CellRange, Presentation};
+use ibis_vba::{HostError, ObjectHandle, Value};
+
+use super::{
+    APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeAddress, XL_CREATOR_CODE, address_flag,
+    cell_range_item, corners, excel_index, formula_local, parse_range_at, range_count,
+    range_geometry_argument, read_range_values, workbook_input,
+};
+
+const BASE: u64 = 1 << 37;
+const MAX_OBJECTS: usize = 8192;
+const MAX_BOOKS: usize = 8;
+const MAX_BOOK_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(super) const OPEN_PARAMETERS: &[&str] = &[
+    "filename",
+    "updatelinks",
+    "readonly",
+    "format",
+    "password",
+    "writerespassword",
+    "ignorereadonlyrecommended",
+    "origin",
+    "delimiter",
+    "editable",
+    "notify",
+    "converter",
+    "addtomru",
+    "local",
+    "corruptload",
+];
+pub(super) const CLOSE_PARAMETERS: &[&str] = &["savechanges", "filename", "routeworkbook"];
+
+#[derive(Default)]
+pub(super) struct OpenWorkbooks {
+    books: Vec<(ObjectHandle, OpenBook)>,
+    handles: Vec<(ObjectHandle, ObjectKind)>,
+}
+
+struct OpenBook {
+    path: PathBuf,
+    name: String,
+    model: Presentation,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ObjectKind {
+    Workbook,
+    Worksheets,
+    Worksheet(usize),
+    Range(usize, Arc<[CellRange]>),
+}
+
+impl ObjectKind {
+    fn class(&self) -> &'static str {
+        match self {
+            Self::Workbook => "Workbook",
+            Self::Worksheets => "Worksheets",
+            Self::Worksheet(_) => "Worksheet",
+            Self::Range(..) => "Range",
+        }
+    }
+}
+
+impl OpenWorkbooks {
+    pub(super) fn handles(&self) -> impl Iterator<Item = ObjectHandle> + '_ {
+        self.books.iter().map(|(handle, _)| *handle)
+    }
+
+    pub(super) fn named(&self, name: &str) -> Option<ObjectHandle> {
+        let name = name.to_lowercase();
+        self.books
+            .iter()
+            .find_map(|(handle, book)| (book.name.to_lowercase() == name).then_some(*handle))
+    }
+
+    pub(super) fn open(
+        &mut self,
+        workbook_path: Option<&str>,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        if arguments.len() > OPEN_PARAMETERS.len() {
+            return Err(HostError::new(450, "Too many Workbooks.Open arguments"));
+        }
+        let name = match arguments.first() {
+            None | Some(Value::Missing) => return Err(HostError::new(449, "FileName is required")),
+            Some(Value::Text(name)) => name,
+            _ => return Err(HostError::new(13, "FileName must be a string")),
+        };
+        let extension = Path::new(name).extension().and_then(|value| value.to_str());
+        if !extension.is_some_and(|value| {
+            value.eq_ignore_ascii_case("xlsx") || value.eq_ignore_ascii_case("xlsm")
+        }) {
+            return Err(HostError::new(
+                1004,
+                "Expected an Excel .xlsx or .xlsm workbook",
+            ));
+        }
+        if !matches!(range_geometry_argument(arguments.get(1))?, None | Some(0))
+            || !address_flag(arguments.get(2), true)?
+        {
+            return Err(HostError::new(
+                1004,
+                "Workbooks.Open requires read-only access with no link updates",
+            ));
+        }
+        for (index, value) in arguments.iter().enumerate().skip(3) {
+            match (index, value) {
+                (_, Value::Missing) | (6, _) => {}
+                (9 | 10 | 12 | 13, _) if !address_flag(Some(value), false)? => {}
+                (14, _) if range_geometry_argument(Some(value))? == Some(0) => {}
+                _ => {
+                    return Err(HostError::new(
+                        1004,
+                        format!(
+                            "Unsupported Workbooks.Open option {}",
+                            OPEN_PARAMETERS[index]
+                        ),
+                    ));
+                }
+            }
+        }
+        let path = workbook_input::qualified_path(workbook_path, name)?;
+        if self.books.iter().any(|(_, book)| book.path == path) {
+            return Err(HostError::new(1004, "Workbook is already open"));
+        }
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| HostError::new(1004, "Workbook name is unavailable"))?
+            .to_owned();
+        if self.named(&name).is_some()
+            || workbook_path
+                .and_then(|path| Path::new(path).file_name())
+                .is_some_and(|current| {
+                    current.to_string_lossy().to_lowercase() == name.to_lowercase()
+                })
+        {
+            return Err(HostError::new(
+                1004,
+                "A workbook with the same name is already open",
+            ));
+        }
+        if self.books.len() == MAX_BOOKS {
+            return Err(HostError::new(28, "Too many VBA workbooks are open"));
+        }
+        let (path, bytes) =
+            workbook_input::read_sibling(workbook_path, &path.to_string_lossy(), MAX_BOOK_BYTES)?;
+        // Open only OOXML packages here. Text import and legacy converters have distinct options.
+        if !bytes.starts_with(b"PK\x03\x04") {
+            return Err(HostError::new(
+                1004,
+                "The file is not an Excel workbook package",
+            ));
+        }
+        let opened =
+            ibis_formats::open(bytes).map_err(|error| HostError::new(1004, error.to_string()))?;
+        if opened.source.kind() != ibis_formats::Kind::Workbook
+            || opened.presentation.workbook.is_none()
+        {
+            return Err(HostError::new(1004, "The file is not an Excel workbook"));
+        }
+        let object = self.next_handle()?;
+        self.handles.push((object, ObjectKind::Workbook));
+        self.books.push((
+            object,
+            OpenBook {
+                path,
+                name,
+                model: opened.presentation,
+            },
+        ));
+        Ok(Value::Object(object))
+    }
+
+    pub(super) fn class(&self, handle: ObjectHandle) -> Option<&'static str> {
+        self.object(handle).map(|(_, kind)| kind.class())
+    }
+
+    pub(super) fn read_only(&self, handle: ObjectHandle) -> HostError {
+        self.object(handle)
+            .and_then(|(book, _)| self.book(*book).ok())
+            .map_or_else(closed, |_| {
+                HostError::new(1004, "This VBA workbook is open as a read-only snapshot")
+            })
+    }
+
+    pub(super) fn member(
+        &mut self,
+        handle: ObjectHandle,
+        name: &str,
+        args: &[Value],
+        separators: Option<formula_local::Separators>,
+    ) -> Result<Option<Value>, HostError> {
+        let Some((book, kind)) = self.object(handle).cloned() else {
+            return Ok(None);
+        };
+        let state = self.book(book)?;
+        let model = state.model.workbook.as_deref().expect("validated at open");
+        if name == "application" && args.is_empty() {
+            return Ok(Some(Value::Object(APPLICATION_OBJECT)));
+        }
+        if name == "creator" && args.is_empty() {
+            return Ok(Some(Value::Long(XL_CREATOR_CODE)));
+        }
+
+        let value = match kind {
+            ObjectKind::Workbook => match (name, args) {
+                ("close", _) => {
+                    if args.len() > CLOSE_PARAMETERS.len() {
+                        return Err(HostError::new(450, "Too many Workbook.Close arguments"));
+                    }
+                    if address_flag(args.first(), false)?
+                        || args.get(1).is_some_and(|value| *value != Value::Missing)
+                        || address_flag(args.get(2), false)?
+                    {
+                        return Err(self.read_only(handle));
+                    }
+                    self.books.retain(|(candidate, _)| *candidate != book);
+                    Value::Empty
+                }
+                ("name", []) => Value::Text(state.name.clone()),
+                ("fullname", []) => Value::Text(state.path.to_string_lossy().into_owned()),
+                ("path", []) => Value::Text(
+                    state
+                        .path
+                        .parent()
+                        .expect("qualified path")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ("readonly" | "saved", []) => Value::Boolean(true),
+                ("date1904", []) => Value::Boolean(model.date1904),
+                ("parent", []) => Value::Object(APPLICATION_OBJECT),
+                ("worksheets", []) => self.register(book, ObjectKind::Worksheets)?,
+                ("worksheets", _) => {
+                    let index = worksheet_index(model, args)?;
+                    self.register(book, ObjectKind::Worksheet(index))?
+                }
+                ("activesheet", []) => {
+                    let index = model.active_tab;
+                    if model.sheets.get(index).is_none_or(|sheet| sheet.other) {
+                        return Err(HostError::new(438, "The active sheet is not a worksheet"));
+                    }
+                    self.register(book, ObjectKind::Worksheet(index))?
+                }
+                _ => return Ok(None),
+            },
+            ObjectKind::Worksheets => match (name, args) {
+                ("count", []) => {
+                    Value::Long(model.sheets.iter().filter(|sheet| !sheet.other).count() as i32)
+                }
+                ("parent", []) => Value::Object(book),
+                ("item", _) => {
+                    let index = worksheet_index(model, args)?;
+                    self.register(book, ObjectKind::Worksheet(index))?
+                }
+                _ => return Ok(None),
+            },
+            ObjectKind::Worksheet(index) => match (name, args) {
+                ("name", []) => Value::Text(model.sheets[index].name.clone()),
+                ("index", []) => Value::Long(index as i32 + 1),
+                ("parent", []) => Value::Object(book),
+                ("cells", _) => self.cells(book, index, args)?,
+                ("range", _) => {
+                    let areas = read_address(args)?;
+                    self.register(book, ObjectKind::Range(index, areas))?
+                }
+                _ => return Ok(None),
+            },
+            ObjectKind::Range(index, areas) => {
+                let sheet_id = model.sheets[index]
+                    .worksheet_id()
+                    .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+                let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(&state.model, sheet_id)
+                    .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+                let area = areas[0];
+                match (name, args) {
+                    (
+                        "value" | "value2" | "formula" | "formula2" | "formular1c1"
+                        | "formula2r1c1" | "formulalocal" | "formula2local" | "formular1c1local"
+                        | "formula2r1c1local",
+                        _,
+                    ) => {
+                        if name == "value" {
+                            super::range_value_arguments(args)?;
+                        } else if !args.is_empty() {
+                            return Err(HostError::new(450, "Range property takes no arguments"));
+                        }
+                        let name = formula_local::canonical_member(name).unwrap_or(name);
+                        return read_range_values(sheet, Some(model), area, name, separators);
+                    }
+                    ("row", []) => Value::Long(area.first_row as i32 + 1),
+                    ("column", []) => Value::Long(area.first_column as i32 + 1),
+                    ("count", []) => Value::Long(
+                        i32::try_from(areas.iter().copied().map(range_count).sum::<u64>())
+                            .map_err(|_| HostError::new(6, "Range.Count overflow"))?,
+                    ),
+                    ("address" | "addresslocal", []) => {
+                        let address = RangeAddress {
+                            row_absolute: true,
+                            column_absolute: true,
+                            r1c1: false,
+                            origin: (0, 0),
+                        };
+                        Value::Text(
+                            areas
+                                .iter()
+                                .map(|area| address.format(*area))
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        )
+                    }
+                    ("parent" | "worksheet", []) => {
+                        self.register(book, ObjectKind::Worksheet(index))?
+                    }
+                    ("item", _) => {
+                        let cell = cell_range_item(area, args)?;
+                        self.register(book, ObjectKind::Range(index, Arc::from([cell])))?
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+        Ok(Some(value))
+    }
+
+    fn cells(
+        &mut self,
+        book: ObjectHandle,
+        index: usize,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        let area = corners(0, 0, MAX_ROW, MAX_COLUMN);
+        let area = if args.is_empty() {
+            area
+        } else {
+            cell_range_item(area, args)?
+        };
+        self.register(book, ObjectKind::Range(index, Arc::from([area])))
+    }
+
+    pub(super) fn default_member(
+        &mut self,
+        handle: ObjectHandle,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let member = match (self.class(handle), args) {
+            (Some("Range"), []) => "value",
+            (Some("Worksheets" | "Range"), _) => "item",
+            _ => return Ok(None),
+        };
+        self.member(handle, member, args, None)
+    }
+
+    pub(super) fn enumerate(
+        &mut self,
+        handle: ObjectHandle,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let Some((book, kind)) = self.object(handle).cloned() else {
+            return Ok(None);
+        };
+        let model = self
+            .book(book)?
+            .model
+            .workbook
+            .as_deref()
+            .expect("validated at open");
+        let kinds: Vec<_> = match kind {
+            ObjectKind::Worksheets => model
+                .sheets
+                .iter()
+                .enumerate()
+                .filter_map(|(index, sheet)| (!sheet.other).then_some(ObjectKind::Worksheet(index)))
+                .collect(),
+            ObjectKind::Range(index, areas) => {
+                if areas.iter().copied().map(range_count).sum::<u64>() > MAX_OBJECTS as u64 {
+                    return Err(HostError::new(28, "Too many cells to enumerate"));
+                }
+                super::range_cells(&areas)
+                    .map(|(row, col)| {
+                        ObjectKind::Range(index, Arc::from([corners(row, col, row, col)]))
+                    })
+                    .collect()
+            }
+            _ => return Ok(None),
+        };
+        kinds
+            .into_iter()
+            .map(|kind| self.register(book, kind))
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+
+    fn book(&self, book: ObjectHandle) -> Result<&OpenBook, HostError> {
+        self.books
+            .iter()
+            .find_map(|(handle, state)| (*handle == book).then_some(state))
+            .ok_or_else(closed)
+    }
+
+    fn object(&self, object: ObjectHandle) -> Option<&(ObjectHandle, ObjectKind)> {
+        let index = usize::try_from(object.0.checked_sub(BASE)?).ok()?;
+        self.handles.get(index)
+    }
+
+    fn next_handle(&self) -> Result<ObjectHandle, HostError> {
+        if self.handles.len() == MAX_OBJECTS {
+            return Err(HostError::new(
+                28,
+                "VBA opened workbook object limit exceeded",
+            ));
+        }
+        Ok(ObjectHandle(BASE + self.handles.len() as u64))
+    }
+
+    fn register(&mut self, book: ObjectHandle, kind: ObjectKind) -> Result<Value, HostError> {
+        if let Some(index) = self
+            .handles
+            .iter()
+            .position(|(owner, existing)| *owner == book && *existing == kind)
+        {
+            return Ok(Value::Object(ObjectHandle(BASE + index as u64)));
+        }
+        let handle = self.next_handle()?;
+        self.handles.push((book, kind));
+        Ok(Value::Object(handle))
+    }
+}
+
+fn closed() -> HostError {
+    HostError::new(91, "The VBA workbook has been closed")
+}
+
+fn worksheet_index(model: &ibis_doc_model::Workbook, args: &[Value]) -> Result<usize, HostError> {
+    let worksheets = model
+        .sheets
+        .iter()
+        .enumerate()
+        .filter(|(_, sheet)| !sheet.other);
+    let not_found = || HostError::new(9, "Worksheet is not in the workbook");
+    match args {
+        [] | [Value::Missing] => Err(HostError::new(449, "Worksheet Index is required")),
+        [Value::Text(name)] => {
+            let name = name.to_lowercase();
+            worksheets
+                .filter_map(|(index, sheet)| (sheet.name.to_lowercase() == name).then_some(index))
+                .next()
+                .ok_or_else(not_found)
+        }
+        [index] => {
+            let index = excel_index(index, model.sheets.len() as u32).map_err(|error| {
+                if error.number == 1004 {
+                    not_found()
+                } else {
+                    error
+                }
+            })?;
+            worksheets
+                .skip(index as usize)
+                .map(|(index, _)| index)
+                .next()
+                .ok_or_else(not_found)
+        }
+        _ => Err(HostError::new(450, "Worksheets.Item takes one argument")),
+    }
+}
+
+fn read_address(args: &[Value]) -> Result<Arc<[CellRange]>, HostError> {
+    let address = match args {
+        [Value::Text(address)] | [Value::Text(address), Value::Missing] => address,
+        [] | [Value::Missing] | [Value::Missing, _] => {
+            return Err(HostError::new(449, "Cell1 is required"));
+        }
+        _ => {
+            return Err(HostError::new(
+                1004,
+                "A read-only worksheet range requires an A1 address",
+            ));
+        }
+    };
+    if address.len() > 4096 {
+        return Err(HostError::new(
+            28,
+            "The worksheet address exceeds the size limit",
+        ));
+    }
+    address
+        .split(',')
+        .map(|part| parse_range_at(part, None))
+        .collect::<Result<_, _>>()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use ibis_doc_model::{Document, sheet_calc::sheet_of_slide};
+    use ibis_formats::{Kind, blank, blank_file, open};
+
+    use super::super::run_workbook_macro;
+    use super::*;
+
+    #[test]
+    fn vba_open_workbooks_reads_macro_workbook_data_without_running_its_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut report = Document::new(source.presentation);
+        let sheet = report.presentation().slides[0].id;
+        run_workbook_macro(
+            &mut report,
+            sheet,
+            r#"Sub Seed()
+    Worksheets(1).Name = "Data"
+    Range("A1").Value2 = 12
+    Range("B1").Formula = "=A1*2"
+    Worksheets.Add(After:=Worksheets(1)).Name = "Private Data"
+    Worksheets("Private Data").Range("A1").Value2 = "hidden data"
+    Worksheets("Private Data").Visible = xlSheetVeryHidden
+End Sub"#,
+            "Seed",
+            &[],
+        )
+        .unwrap();
+        let import = dir.path().join("Report.xlsm");
+        crate::vba_inspector::save_new_project_copy(
+            &source.source,
+            report.presentation(),
+            "Sub Auto_Open()\nRange(\"A1\").Value2 = 999\nEnd Sub\n",
+            &import,
+        )
+        .unwrap();
+        let original_bytes = fs::read(&import).unwrap();
+        let mut destination = Document::new(blank(Kind::Workbook));
+        destination.set_file(Some(
+            dir.path().join("Dashboard.xlsm").to_str().unwrap().into(),
+        ));
+        let sheet = destination.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut destination, sheet,
+            r#"Sub ImportReport()
+    Dim external As Workbook, found As Workbook, data As Worksheet, values As Variant
+    Set external = Workbooks.Open(Filename:="Report.xlsm", ReadOnly:=True, UpdateLinks:=0)
+    Set found = Workbooks("report.xlsm")
+    Debug.Print (external Is found), Workbooks(2).Name, external.ReadOnly, Workbooks.Count, external.Worksheets.Count
+    For Each found In Workbooks
+        Debug.Print found.Name
+    Next found
+    Set data = external.Worksheets("data")
+    values = data.Range("A1:B1").Value2
+    Debug.Print data.Cells(1, "A").Value, data.Range("B1").Formula, data.Range("A1:B1").Address
+    Debug.Print external.Worksheets("Private Data").Cells(1, 1).Value2
+    Debug.Print ThisWorkbook.Name, ActiveWorkbook.Name
+    ThisWorkbook.Worksheets(1).Range("A1:B1").Value2 = values
+    external.Close SaveChanges:=False
+    Debug.Print Workbooks.Count
+    On Error Resume Next
+    Debug.Print data.Name
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print Workbooks("Report.xlsm").Name
+    Debug.Print Err.Number
+End Sub"#,
+            "ImportReport", &[],
+        ).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "True\tReport.xlsm\tTrue\t2\t2",
+                "Dashboard.xlsm",
+                "Report.xlsm",
+                "12\t=A1*2\t$A$1:$B$1",
+                "hidden data",
+                "Dashboard.xlsm\tDashboard.xlsm",
+                "1",
+                "91",
+                "9",
+            ]
+        );
+        let grid = sheet_of_slide(destination.presentation().slide(sheet).unwrap()).unwrap();
+        assert_eq!(
+            grid.cell(0, 0).unwrap().value,
+            ibis_doc_model::CellValue::Number(12.0)
+        );
+        assert_eq!(
+            grid.cell(0, 1).unwrap().value,
+            ibis_doc_model::CellValue::Number(24.0)
+        );
+        assert_eq!(destination.undo_len(), 1);
+        assert_eq!(fs::read(import).unwrap(), original_bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_rejects_writes_bad_options_and_paths_without_changing_the_collection() {
+        let folder = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let bytes = blank_file(Kind::Workbook).unwrap();
+        fs::write(folder.path().join("Local.xlsx"), &bytes).unwrap();
+        fs::write(folder.path().join("bad.xlsx"), b"a,b\n1,2").unwrap();
+        fs::write(outside.path().join("Outside.xlsx"), &bytes).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            outside.path().join("Outside.xlsx"),
+            folder.path().join("Link.xlsx"),
+        )
+        .unwrap();
+        let mut books = OpenWorkbooks::default();
+        let workbook = folder.path().join("Current.xlsm");
+        let root = workbook.to_str();
+        assert_eq!(
+            books
+                .open(root, &[Value::Text("../Outside.xlsx".into())])
+                .unwrap_err()
+                .number,
+            70
+        );
+        assert_eq!(
+            books
+                .open(root, &[Value::Text("bad.xlsx".into())])
+                .unwrap_err()
+                .number,
+            1004
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            books
+                .open(root, &[Value::Text("Link.xlsx".into())])
+                .unwrap_err()
+                .number,
+            70
+        );
+        assert_eq!(books.handles().count(), 0);
+
+        let mut document = Document::new(blank(Kind::Workbook));
+        document.set_file(root.map(str::to_owned));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Sub CheckScope()
+    Dim book As Workbook, oldSheet As Worksheet
+    On Error Resume Next
+    Set book = Workbooks.Open(Filename:="Local.xlsx", UpdateLinks:=3)
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    Set book = Workbooks.Open(Filename:="Local.xlsx", ReadOnly:=False)
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    Set book = Workbooks.Open("Local.xlsx")
+    Set oldSheet = book.Worksheets(1)
+    oldSheet.Range("A1").Value2 = 9
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    book.Close SaveChanges:=True
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    book.Close
+    Set book = Workbooks.Open("Local.xlsx")
+    Debug.Print book.Worksheets(1).Range("A1").Value2
+    Debug.Print oldSheet.Name
+    Debug.Print Err.Number, Workbooks.Count
+End Sub"#,
+            "CheckScope",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["1004\t1", "1004\t1", "1004\t2", "1004\t2", "", "91\t2"]
+        );
+        assert_eq!(document.undo_len(), 0);
+        assert_eq!(fs::read(folder.path().join("Local.xlsx")).unwrap(), bytes);
+    }
+}

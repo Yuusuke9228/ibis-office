@@ -495,6 +495,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("PrecisionAsDisplayed", "Boolean"),
                     property("RunAutoMacros", "(Which As XlRunAutoMacro)"),
                     property("SaveCopyAs", "(FileName As String)"),
+                    property("Close", "([SaveChanges], [FileName], [RouteWorkbook])"),
+                    property("ReadOnly", "Boolean"),
                     property("LinkSources", "([Type]) As Variant"),
                     property("UpdateLink", "([Name], [Type])"),
                     property("BreakLink", "(Name, Type)"),
@@ -530,6 +532,7 @@ fn members(kind: Kind) -> &'static [Member] {
         Workbooks => {
             const {
                 &[
+                    method("Open", Workbook, "(FileName, [UpdateLinks], [ReadOnly]) As Workbook"),
                     method("Item", Workbook, "(Index) As Workbook"),
                     property("Count", "Long"),
                     property("Creator", "Long"),
