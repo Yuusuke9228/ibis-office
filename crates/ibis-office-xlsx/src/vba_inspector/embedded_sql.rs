@@ -1906,6 +1906,8 @@ fn is_source_name(token: &str) -> bool {
     }
 }
 
+const MAX_PROJECTED_COLUMNS: usize = 16_384;
+
 fn projection_names(
     tokens: &[&str],
     tables: &TableSchema,
@@ -1941,7 +1943,6 @@ fn projection_names(
             )
         })
         .collect();
-    const MAX_PROJECTED_COLUMNS: usize = 16_384;
     let mut sources = None;
     for expression in projection.split(|token| *token == ",") {
         let wildcard = match expression {
@@ -1999,6 +2000,77 @@ fn anchor_query<'a, 's>(body: &'a [&'s str]) -> Option<&'a [&'s str]> {
         }
     }
     None
+}
+
+fn recursive_cte_outputs<'tokens, 'sql>(
+    mut tail: &'tokens [&'sql str],
+    columns: &mut Vec<String>,
+) -> &'tokens [&'sql str] {
+    fn set_column<'tokens, 'sql>(
+        mut input: &'tokens [&'sql str],
+    ) -> Option<(&'sql str, &'tokens [&'sql str])> {
+        while let [column, rest @ ..] = input {
+            if !is_source_name(column) {
+                return None;
+            }
+            match rest {
+                [",", rest @ ..] => input = rest,
+                [set, name, rest @ ..] if set.eq_ignore_ascii_case("SET") && is_source_name(name) => {
+                    return Some((name, rest));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    let mut append = |name| {
+        if columns.len() < MAX_PROJECTED_COLUMNS {
+            columns.push(identifier_text(name).into_owned());
+        }
+    };
+    if let [search, mode, first, by, list @ ..] = tail
+        && search.eq_ignore_ascii_case("SEARCH")
+        && (mode.eq_ignore_ascii_case("BREADTH") || mode.eq_ignore_ascii_case("DEPTH"))
+        && first.eq_ignore_ascii_case("FIRST")
+        && by.eq_ignore_ascii_case("BY")
+        && let Some((name, rest)) = set_column(list)
+    {
+        append(name);
+        tail = rest;
+    }
+    if let [cycle, list @ ..] = tail
+        && cycle.eq_ignore_ascii_case("CYCLE")
+        && let Some((mark, mut rest)) = set_column(list)
+    {
+        if rest.first().is_some_and(|token| token.eq_ignore_ascii_case("TO")) {
+            let mut depth = 0usize;
+            let mut has_default = false;
+            for (index, token) in rest.iter().copied().enumerate().skip(1) {
+                match token {
+                    "(" => depth += 1,
+                    ")" if depth == 0 => break,
+                    ")" => depth -= 1,
+                    "," | ";" if depth == 0 => break,
+                    token if depth == 0 && token.eq_ignore_ascii_case("DEFAULT") => has_default = true,
+                    token if depth == 0 && has_default && token.eq_ignore_ascii_case("USING") => {
+                        rest = &rest[index..];
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let [using, path, rest @ ..] = rest
+            && using.eq_ignore_ascii_case("USING")
+            && is_source_name(path)
+        {
+            append(mark);
+            append(path);
+            tail = rest;
+        }
+    }
+    tail
 }
 
 fn cte_schema_at(
@@ -2073,7 +2145,12 @@ fn cte_schema_at(
             break;
         };
         let name = identifier_text(name);
-        let columns = names.unwrap_or_else(|| projection_names(query, tables, result, 0));
+        let mut columns = names.unwrap_or_else(|| projection_names(query, tables, result, 0));
+        let tail = if explicit_recursive && anchor_query(query).is_some() {
+            recursive_cte_outputs(tail, &mut columns)
+        } else {
+            tail
+        };
         result.insert(name.to_lowercase(), (name.into_owned(), columns));
         let Some(tail) = tail.strip_prefix(&[","]) else {
             break;
@@ -2739,6 +2816,28 @@ q = "SELECT @M""#;
             complete_with_schema(&source, position, &tables).unwrap().1,
             [("depth".into(), SuggestionKind::Column)]
         );
+    }
+
+    #[test]
+    fn completes_postgresql_search_and_cycle_columns_outside_the_recursive_term() {
+        let complete_at = |marked: &str| {
+            let position = marked.find('|').unwrap();
+            let source = marked.replace('|', "");
+            complete(&source, position).unwrap().1
+        };
+        let definition = "WITH RECURSIVE walk(node, depth) AS (SELECT 1, 0 UNION ALL SELECT node + 1, depth + 1 FROM walk) SEARCH BREADTH FIRST BY node, depth SET traversal CYCLE node SET is_cycle TO 'Y' DEFAULT 'N' USING path";
+        for (prefix, expected) in [("tra", "traversal"), ("is_", "is_cycle"), ("pa", "path")] {
+            assert_eq!(
+                complete_at(&format!(r#"q = "{definition} SELECT w.{prefix}| FROM walk w""#)),
+                [(expected.into(), SuggestionKind::Column)]
+            );
+        }
+        assert_eq!(
+            complete_at(&format!(r#"q = "{definition}, summary AS (SELECT traversal, path FROM walk) SELECT s.pa| FROM summary s""#)),
+            [("path".into(), SuggestionKind::Column)]
+        );
+        let inner = definition.replace("SELECT node + 1", "SELECT walk.tra| + 1");
+        assert!(complete_at(&format!(r#"q = "{inner} SELECT * FROM walk""#)).is_empty());
     }
 
     #[test]
