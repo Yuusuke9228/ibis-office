@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Chart series formulas accept worksheet-qualified names for a local, absolute source range. Source edits and name renames refresh the plotted values and keep the symbolic reference in XLSX. The three series formula tests passed (`target/vba-gates-14/VbaChartSeriesNames.log`). Dynamic names, workbook-qualified names, cross-book targets and native comparisons remain open. See [Excel chart source names](https://learn.microsoft.com/en-us/troubleshoot/microsoft-365-apps/excel/defined-names-to-update-chart-range).
+
 - The Swedish VBA locale fallback now supplies localized dates, weekday and month names, ISO-style short dates, week defaults and SEK number formatting. Currency text with NBSP grouping and the locale minus sign can be converted back to Currency. The unit and integration suites passed (`target/vba-gates-14/VbaSwedishLocale.log`). Locale data was checked against macOS Foundation. Comparison with Excel's VBA host remains open.
 
 - Embedded SQL completion now resolves qualified table names in SELECT, JOIN, INSERT, UPDATE and DELETE, including nested queries, escaped identifiers and SQL Server catalog prefixes. The existing alias-qualified column completions remain distinct. All 48 embedded SQL tests passed (`target/vba-gates-14/VbaQualifiedSqlTables.log`). This completion uses the static schema catalog.

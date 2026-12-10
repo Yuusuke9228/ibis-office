@@ -77,7 +77,12 @@ pub fn sheet_of<'a>(workbook: &'a Presentation, sheet: &str) -> Option<&'a Sheet
 
 /// The cells of reference `formula`, in order (down a column, then across).
 pub(super) fn cells<'a>(workbook: &'a Presentation, formula: &str) -> Option<Vec<Option<&'a SheetCell>>> {
-    let (sheet, range) = parse_ref(formula)?;
+    let (sheet, range) = parse_ref(formula).or_else(|| {
+        let (sheet, range, _) = ibis_doc_model::chart_refresh::resolve_series_name(
+            workbook.workbook.as_deref()?, formula,
+        )?;
+        Some((crate::quote_sheet(sheet), range))
+    })?;
     let sheet = sheet_of(workbook, &sheet)?;
     let mut out = Vec::new();
     for column in range.first_column..=range.last_column {

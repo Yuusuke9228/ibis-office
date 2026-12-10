@@ -121,6 +121,27 @@ fn data_reference(
     Ok(ibis_formats::format_ref(&quoted, range))
 }
 
+fn name_reference(
+    book: &Presentation,
+    scope: Option<&ibis_calc::formula::SheetRef>,
+    name: &str,
+) -> Result<(String, ibis_doc_model::CellRange), HostError> {
+    let scope = scope.filter(|sheet| {
+        sheet.book.is_none() && sheet.path.is_none() && sheet.last.is_none()
+    }).ok_or_else(invalid)?;
+    let quoted = ibis_formats::quote_sheet(&scope.first);
+    let reference = format!("{quoted}!{name}");
+    let (_, range, actual_name) = ibis_doc_model::chart_refresh::resolve_series_name(
+        book.workbook.as_deref().ok_or_else(invalid)?, &reference,
+    ).ok_or_else(invalid)?;
+    if (range.first_row != range.last_row && range.first_column != range.last_column)
+        || range_count(range) > MAX_RANGE_INSPECT_CELLS
+    {
+        return Err(invalid());
+    }
+    Ok((format!("{quoted}!{actual_name}"), range))
+}
+
 fn scalar(expr: Expr) -> Result<Value, HostError> {
     match expr {
         Expr::Text(value) => Ok(Value::Text(value)),
@@ -144,6 +165,10 @@ fn data(book: &Presentation, owner: SlideId, expr: Expr) -> Result<Data, HostErr
     let (count, points) = match expr {
         Expr::Missing => return Ok(Data::Missing),
         Expr::Ref(area) => return data_reference(book, owner, &area).map(Data::Cells),
+        Expr::Name { sheet, name } => {
+            return name_reference(book, sheet.as_ref(), &name)
+                .map(|(reference, _)| Data::Cells(reference));
+        }
         Expr::Array(rows) => {
             if rows.len() > 1 && rows.iter().any(|row| row.len() != 1) {
                 return Err(invalid());
@@ -230,6 +255,13 @@ pub(super) fn write(
         Expr::Ref(area) if area.is_cell() => {
             let reference = data_reference(book, owner, &area)?;
             (series.name, _) = series_title_reference(book, &reference)?;
+            references.name = Some(reference);
+        }
+        Expr::Name { sheet, name } => {
+            let (reference, range) = name_reference(book, sheet.as_ref(), &name)?;
+            if range_count(range) != 1 {
+                return Err(invalid());
+            }
             references.name = Some(reference);
         }
         _ => return Err(invalid()),

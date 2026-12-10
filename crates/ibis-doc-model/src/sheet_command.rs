@@ -6304,6 +6304,17 @@ fn rename_name(presentation: &mut Presentation, old: &str, scope: Option<usize>,
             formula.to_owned()
         })
     });
+    crate::chart_refresh::rewrite_chart_references(&mut updated, &|formula| {
+        ibis_calc::formula::rename_name_uses(formula, &old, new, |written| {
+            let Some(index) = written.and_then(|name| workbook.sheet_index(name)) else {
+                return false;
+            };
+            scope.map_or_else(|| !local.contains(&index), |scope| index == scope)
+        }).unwrap_or_else(|| {
+            captured.set(true);
+            formula.to_owned()
+        })
+    });
     if captured.get() {
         return Err(EditError::DuplicateId);
     }
