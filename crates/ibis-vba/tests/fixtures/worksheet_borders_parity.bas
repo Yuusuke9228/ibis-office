@@ -26,5 +26,5 @@ Public Sub WorksheetBordersParity()
     Debug.Print Err.Number
     Err.Clear
     Range("A1,C1").Borders(xlEdgeLeft).Weight = xlThick
-    Debug.Print Err.Number
+    Debug.Print Err.Number, Range("A1").Borders(xlEdgeLeft).Weight, Range("C1").Borders(xlEdgeLeft).Weight
 End Sub

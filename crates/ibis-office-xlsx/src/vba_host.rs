@@ -15884,7 +15884,7 @@ End Sub
                 "-4118",
                 "-4142",
                 "1004",
-                "1004"
+                "0\t4\t4"
             ]
         );
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();

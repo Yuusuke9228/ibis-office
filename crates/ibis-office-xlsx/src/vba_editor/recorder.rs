@@ -2357,15 +2357,21 @@ End Sub"#;
         assert_eq!(actual.undo_len(), 1);
         assert!(actual.undo());
         assert_eq!(actual.presentation(), &original);
-        let invalid = [Command::Sheet(SheetCommand::MoveCells {
+        let overwrite = vec![Command::Sheet(SheetCommand::MoveCells {
             sheet,
             from,
             row: 4,
             column: 5,
         })];
-        let skipped = Recording::default().capture(&invalid, actual.presentation());
-        assert_eq!(skipped.skipped(), 1);
-        assert!(skipped.draft("").is_none());
+        let recording = Recording::default().capture(&overwrite, actual.presentation());
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(expected.undo());
+        expected.execute(overwrite).unwrap();
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[]).unwrap();
+        assert_eq!(actual.presentation(), expected.presentation());
+        let worksheet = ibis_doc_model::sheet_calc::sheet_of_slide(&actual.presentation().slides[0]).unwrap();
+        assert!(worksheet.hyperlinks.is_empty());
     }
 
     #[test]
