@@ -3929,6 +3929,7 @@ fn push_label(
     let show_category = point.and_then(|p| p.show_category).unwrap_or(settings.show_category);
     let show_value = point.and_then(|p| p.show_value).unwrap_or(settings.show_value);
     let show_percent = point.and_then(|p| p.show_percent).unwrap_or(settings.show_percent);
+    let show_bubble_size = point.and_then(|p| p.show_bubble_size).unwrap_or(settings.show_bubble_size);
     let piece_text = |piece: &LabelPiece| match piece {
         LabelPiece::Text(t) => t.clone(),
         // The labels' format is for the percentage when it is a percent
@@ -3966,6 +3967,9 @@ fn push_label(
             }
             if show_percent {
                 parts.push(piece_text(&LabelPiece::Percent));
+            }
+            if show_bubble_size && let Some(Some(size)) = series.bubble_sizes.get(index) {
+                parts.push(format_number(size.0, settings.format.as_deref().unwrap_or("General")));
             }
             if parts.is_empty() {
                 return;

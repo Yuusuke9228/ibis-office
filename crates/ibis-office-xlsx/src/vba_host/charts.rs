@@ -1440,6 +1440,12 @@ mod tests {
         if kind == NewChartKind::Histogram {
             run_workbook_macro(&mut workbook, sheet, "Sub Seed()\nRange(\"A1\") = 4\nRange(\"A2\") = 9\nEnd Sub", "Seed", &[]).unwrap();
         }
+        if kind == NewChartKind::Bubble {
+            run_workbook_macro(&mut workbook, sheet, r#"Sub Seed()
+    Range("A1:C1").Value2 = Array(4, 1, 15)
+    Range("A2:C2").Value2 = Array(9, 2, 30)
+End Sub"#, "Seed", &[]).unwrap();
+        }
         let origin = workbook.presentation().slides[0].shapes[0].frame;
         let id = workbook.ids().new_shape_id();
         let frame = EmuRect::new(
@@ -1458,6 +1464,8 @@ mod tests {
                 kind,
                 vec![SeriesRefs {
                     values: Some("Sheet1!$A$1:$A$2".into()),
+                    categories: (kind == NewChartKind::Bubble).then(|| "Sheet1!$B$1:$B$2".into()),
+                    sizes: (kind == NewChartKind::Bubble).then(|| "Sheet1!$C$1:$C$2".into()),
                     ..Default::default()
                 }],
             )
@@ -1820,6 +1828,39 @@ End Sub
         let read = crate::vba_host::run_workbook_macro(&mut restored, sheet, code, "ReadBack", &[]).unwrap();
         assert_eq!(read.immediate_output, ["調整済み\tFalse\t-4108", "1\tFalse", "False\t0"]);
         assert!(restored.undo());
+    }
+
+    #[test]
+    fn vba_bubble_data_labels_store_series_flags_and_point_overrides() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Bubble)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Edit()
+    Dim ser As Series
+    Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    ser.ApplyDataLabels Type:=xlDataLabelsShowBubbleSizes
+    Debug.Print ser.DataLabels(1).Text, ser.DataLabels(2).Text
+    ser.Points(2).DataLabel.ShowValue = True
+    ser.Points(2).DataLabel.ShowBubbleSize = False
+    Inspect
+End Sub
+Sub Inspect()
+    Dim ser As Series
+    Set ser = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Debug.Print ser.DataLabels.ShowBubbleSize, ser.DataLabels.Count
+    Debug.Print ser.Points(1).DataLabel.ShowBubbleSize, ser.Points(1).DataLabel.Text
+    Debug.Print ser.Points(2).DataLabel.ShowBubbleSize, ser.Points(2).DataLabel.Text
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "Edit", &[]).unwrap();
+        let expected = ["True\t2", "True\t15", "False\t9"];
+        assert_eq!(result.immediate_output, ["15\t30", expected[0], expected[1], expected[2]]);
+        let bytes = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, code, "Inspect", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
     }
 
     #[test]

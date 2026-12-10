@@ -17,6 +17,7 @@ const VALUE: i32 = 2;
 const PERCENT: i32 = 3;
 const CATEGORY: i32 = 4;
 const CATEGORY_AND_PERCENT: i32 = 5;
+const BUBBLE_SIZES: i32 = 6;
 const POSITIONS: &[(&str, i32, LabelPosition)] = &[
     ("xllabelpositionabove", 0, LabelPosition::Above),
     ("xllabelpositionbelow", 1, LabelPosition::Below),
@@ -49,6 +50,7 @@ pub(in crate::vba_host) fn constant(name: &str) -> Option<i32> {
         "xldatalabelsshowpercent" => PERCENT,
         "xldatalabelsshowlabel" => CATEGORY,
         "xldatalabelsshowlabelandpercent" => CATEGORY_AND_PERCENT,
+        "xldatalabelsshowbubblesizes" => BUBBLE_SIZES,
         _ => POSITIONS
             .iter()
             .find_map(|&(symbol, value, _)| (symbol == name).then_some(value))?,
@@ -147,6 +149,7 @@ impl WorksheetHost<'_> {
             "showpercentage" => Value::Boolean(labels.show_percent),
             "showcategoryname" => Value::Boolean(labels.show_category),
             "showseriesname" => Value::Boolean(labels.show_series_name),
+            "showbubblesize" => Value::Boolean(labels.show_bubble_size),
             "separator" => Value::Text(labels.separator.clone().unwrap_or_else(|| ", ".into())),
             "numberformat" => {
                 Value::Text(labels.format.clone().unwrap_or_else(|| "General".into()))
@@ -220,6 +223,7 @@ impl WorksheetHost<'_> {
             "showcategoryname" => Value::Boolean(flags[1]),
             "showvalue" => Value::Boolean(flags[2]),
             "showpercentage" => Value::Boolean(flags[3]),
+            "showbubblesize" => Value::Boolean(flags[4]),
             "position" => Value::Long(position_code(position)),
             "autotext" => Value::Boolean(settings.is_none_or(|p| p.text.is_none())),
             "text" | "caption" => {
@@ -298,6 +302,7 @@ impl WorksheetHost<'_> {
                         && !labels.show_category
                         && !labels.show_series_name
                         && !labels.show_percent
+                        && !labels.show_bubble_size
                         && point.text.is_none()
                     {
                         point.show_value = Some(true);
@@ -309,6 +314,10 @@ impl WorksheetHost<'_> {
                 }
                 "showseriesname" => {
                     point.show_series_name = Some(address_flag(Some(&value), false)?)
+                }
+                "showbubblesize" => {
+                    point.show_bubble_size =
+                        Some(bubble_size_flag(kind, address_flag(Some(&value), false)?)?)
                 }
                 "showpercentage" => {
                     let mut show = false;
@@ -350,6 +359,7 @@ impl WorksheetHost<'_> {
                 "showvalue" => labels.show_value = flag()?,
                 "showseriesname" => labels.show_series_name = flag()?,
                 "showcategoryname" => labels.show_category = flag()?,
+                "showbubblesize" => labels.show_bubble_size = bubble_size_flag(kind, flag()?)?,
                 "showpercentage" => update_percentage(kind, &mut labels.show_percent, flag()?)?,
                 "separator" => labels.separator = Some(label_text(value)?),
                 "numberformat" => labels.format = Some(label_text(value)?),
@@ -401,7 +411,7 @@ impl WorksheetHost<'_> {
         if args.len() > APPLY_PARAMETERS.len() {
             return Err(HostError::new(450, "Too many ApplyDataLabels arguments"));
         }
-        for position in [1, 2, 3, 8] {
+        for position in [1, 2, 3] {
             if args
                 .get(position)
                 .is_some_and(|value| *value != Value::Missing)
@@ -420,22 +430,25 @@ impl WorksheetHost<'_> {
             }
             let labels = labels.get_or_insert_with(DataLabels::default);
             let flag = |position, default| address_flag(args.get(position), default);
-            let (show_value, show_category, show_percent) = match i32::try_from(ty).ok() {
-                Some(VALUE) => (true, false, false),
-                Some(PERCENT) => (false, false, true),
-                Some(CATEGORY) => (false, true, false),
-                Some(CATEGORY_AND_PERCENT) => (false, true, true),
-                _ => {
-                    return Err(HostError::new(
-                        1004,
-                        "Invalid or unavailable data label type",
-                    ));
-                }
-            };
+            let (show_value, show_category, show_percent, bubble_size) =
+                match i32::try_from(ty).ok() {
+                    Some(VALUE) => (true, false, false, false),
+                    Some(PERCENT) => (false, false, true, false),
+                    Some(CATEGORY) => (false, true, false, false),
+                    Some(CATEGORY_AND_PERCENT) => (false, true, true, false),
+                    Some(BUBBLE_SIZES) => (false, false, false, true),
+                    _ => {
+                        return Err(HostError::new(
+                            1004,
+                            "Invalid or unavailable data label type",
+                        ));
+                    }
+                };
             labels.show_value = flag(6, show_value)?;
             labels.show_category = flag(5, show_category)?;
             labels.show_series_name = flag(4, false)?;
             update_percentage(kind, &mut labels.show_percent, flag(7, show_percent)?)?;
+            labels.show_bubble_size = bubble_size_flag(kind, flag(8, bubble_size)?)?;
             if let Some(value) = args.get(9).filter(|value| **value != Value::Missing) {
                 labels.separator = Some(label_text(value.clone())?);
             }
@@ -514,7 +527,7 @@ fn label_exists(labels: &DataLabels, point: Option<&PointLabel>) -> bool {
             || label_flags(labels, point).contains(&true))
 }
 
-fn label_flags(labels: &DataLabels, point: Option<&PointLabel>) -> [bool; 4] {
+fn label_flags(labels: &DataLabels, point: Option<&PointLabel>) -> [bool; 5] {
     [
         point
             .and_then(|p| p.show_series_name)
@@ -528,6 +541,9 @@ fn label_flags(labels: &DataLabels, point: Option<&PointLabel>) -> [bool; 4] {
         point
             .and_then(|p| p.show_percent)
             .unwrap_or(labels.show_percent),
+        point
+            .and_then(|p| p.show_bubble_size)
+            .unwrap_or(labels.show_bubble_size),
     ]
 }
 
@@ -555,7 +571,7 @@ fn display_label(
     labels: &DataLabels,
     point: Option<&PointLabel>,
     index: usize,
-    flags: [bool; 4],
+    flags: [bool; 5],
 ) -> String {
     let value = series.values[index].map_or(0.0, |number| number.0);
     let display = |piece: &LabelPiece| match piece {
@@ -596,6 +612,23 @@ fn display_label(
     .zip(flags)
     .filter(|(_, show)| *show)
     .map(|(piece, _)| display(piece))
+    .chain(
+        flags[4]
+            .then(|| {
+                series
+                    .bubble_sizes
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map(|size| {
+                        ibis_doc_model::format_number(
+                            size.0,
+                            labels.format.as_deref().unwrap_or("General"),
+                        )
+                    })
+            })
+            .flatten(),
+    )
     .collect::<Vec<_>>()
     .join(labels.separator.as_deref().unwrap_or(", "))
 }
@@ -606,6 +639,16 @@ fn label_text(value: Value) -> Result<String, HostError> {
         Value::Text(_) => Err(HostError::new(1004, "The data label text is too long")),
         _ => Err(HostError::new(13, "Expected a data label string")),
     }
+}
+
+fn bubble_size_flag(kind: ChartType, show: bool) -> Result<bool, HostError> {
+    if show && !matches!(kind, ChartType::Bubble { .. }) {
+        return Err(HostError::new(
+            1004,
+            "Bubble size data labels require a bubble chart",
+        ));
+    }
+    Ok(show)
 }
 
 fn update_percentage(kind: ChartType, current: &mut bool, next: bool) -> Result<(), HostError> {

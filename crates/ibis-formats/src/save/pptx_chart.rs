@@ -176,6 +176,7 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, old: Option<&ibis
             ("showCatName", b.show_category),
             ("showSerName", b.show_series_name),
             ("showPercent", b.show_percent),
+            ("showBubbleSize", b.show_bubble_size),
         ] {
             if let Some(node) = doc.child(d, name) {
                 doc.set_attr(node, "val", if on { "1" } else { "0" });
@@ -204,7 +205,7 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, old: Option<&ibis
         ("showCatName", b.show_category),
         ("showSerName", b.show_series_name),
         ("showPercent", b.show_percent),
-        ("showBubbleSize", false),
+        ("showBubbleSize", b.show_bubble_size),
     ] {
         let n = ordered_label_child(doc, labels, &prefix, name);
         doc.set_attr(n, "val", if on { "1" } else { "0" });
@@ -280,6 +281,7 @@ fn write_point_labels(
             ("showVal", old.and_then(|p| p.show_value), point.show_value),
             ("showCatName", old.and_then(|p| p.show_category), point.show_category),
             ("showSerName", old.and_then(|p| p.show_series_name), point.show_series_name),
+            ("showBubbleSize", old.and_then(|p| p.show_bubble_size), point.show_bubble_size),
             ("showPercent", old.and_then(|p| p.show_percent), point.show_percent),
         ] {
             if before != after {

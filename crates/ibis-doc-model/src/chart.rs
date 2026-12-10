@@ -200,6 +200,7 @@ pub struct PointLabel {
     pub show_percent: Option<bool>,
     pub show_category: Option<bool>,
     pub show_series_name: Option<bool>,
+    pub show_bubble_size: Option<bool>,
     /// Moved from its automatic position, in 100 000ths of the chart frame.
     pub offset: (i32, i32),
     /// Fixed text, with fields for the value and the like.
@@ -216,6 +217,7 @@ pub struct DataLabels {
     pub show_percent: bool,
     pub show_category: bool,
     pub show_series_name: bool,
+    pub show_bubble_size: bool,
     /// The text between the parts of a label (`c:separator`); `None` is ", ".
     pub separator: Option<String>,
     pub position: Option<LabelPosition>,

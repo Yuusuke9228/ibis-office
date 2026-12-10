@@ -1041,6 +1041,7 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
     let series_show_percent = val_bool(node, "showPercent").unwrap_or(false);
     let series_show_category = val_bool(node, "showCatName").unwrap_or(false);
     let series_show_series_name = val_bool(node, "showSerName").unwrap_or(false);
+    let series_show_bubble_size = val_bool(node, "showBubbleSize").unwrap_or(false);
     let points = children(node, "dLbl")
         .filter_map(|d| {
             let index = val_f64(d, "idx")? as usize;
@@ -1061,11 +1062,13 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
             let show_percent = val_bool(d, "showPercent");
             let show_category = val_bool(d, "showCatName");
             let show_series_name = val_bool(d, "showSerName");
+            let show_bubble_size = val_bool(d, "showBubbleSize");
             // A point's label may be switched off with showVal = 0 and nothing else.
             let shows_anything = show_value.unwrap_or(series_show_value)
                 || show_percent.unwrap_or(series_show_percent)
                 || show_category.unwrap_or(series_show_category)
-                || show_series_name.unwrap_or(series_show_series_name);
+                || show_series_name.unwrap_or(series_show_series_name)
+                || show_bubble_size.unwrap_or(series_show_bubble_size);
             Some(PointLabel {
                 index,
                 deleted: text.is_none() && !shows_anything,
@@ -1073,6 +1076,7 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
                 show_percent,
                 show_category,
                 show_series_name,
+                show_bubble_size,
                 offset,
                 text,
                 style: point_style,
@@ -1087,6 +1091,7 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
         show_percent: series_show_percent,
         show_category: series_show_category,
         show_series_name: series_show_series_name,
+        show_bubble_size: series_show_bubble_size,
         separator: child(node, "separator").and_then(|s| s.text()).map(str::to_string),
         position: val(node, "dLblPos").map(label_position),
         format,
