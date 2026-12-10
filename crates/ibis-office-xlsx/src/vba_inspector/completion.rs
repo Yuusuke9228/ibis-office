@@ -4,7 +4,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use gpui_kit::component::input::{CompletionProvider, DefinitionProvider, EditorState, HoverProvider, RopeExt};
@@ -2368,6 +2368,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
 
 #[derive(Clone, Default)]
 struct ModuleContext {
+    module_name: Option<String>,
     me: Option<Kind>,
     current_class: Option<String>,
     current_form: Option<String>,
@@ -2381,9 +2382,67 @@ struct ModuleContext {
 #[derive(Default)]
 pub(crate) struct EditorCompletions {
     context: RefCell<ModuleContext>,
+    paused_hover: RefCell<Weak<RefCell<PausedHover>>>,
     reference_bindings: RefCell<super::references::ReferenceBindings>,
     workbook_sql_schema: RefCell<super::embedded_sql::TableSchema>,
     external_sql_schema: RefCell<super::embedded_sql::TableSchema>,
+}
+
+#[derive(Default)]
+pub(crate) struct PausedHover {
+    pub visible: bool,
+    frame: Option<HoverFrame>,
+}
+
+struct HoverFrame {
+    module: Option<String>,
+    source: ropey::Rope,
+    procedure: Range<usize>,
+    values: BTreeMap<String, String>,
+}
+
+impl PausedHover {
+    pub(crate) fn clear(&mut self) {
+        self.frame = None;
+    }
+
+    pub(crate) fn remember(
+        &mut self,
+        module: Option<&str>,
+        source: &ropey::Rope,
+        stop: usize,
+        locals: &[ibis_vba::TraceLocal],
+    ) {
+        self.frame = procedure_body_at(&source.to_string(), stop).map(|procedure| HoverFrame {
+            module: module.map(str::to_lowercase),
+            source: source.clone(),
+            procedure,
+            values: locals.iter().map(|local| (local.name.to_lowercase(), local.value.clone())).collect(),
+        });
+    }
+
+    fn value(
+        &self,
+        rope: &ropey::Rope,
+        offset: usize,
+        module: Option<&str>,
+    ) -> Option<lsp_types::Hover> {
+        let frame = self.frame.as_ref().filter(|_| self.visible)?;
+        if module != frame.module.as_deref()
+            || !frame.procedure.contains(&offset)
+            || rope != &frame.source
+        {
+            return None;
+        }
+        let source = rope.to_string();
+        let lookup = definition_use(&source, offset)?;
+        if lookup.receiver.is_some() || lookup.type_name || !lookup.origin.contains(&offset) {
+            return None;
+        }
+        let spelling = &source[lookup.origin.clone()];
+        let value = frame.values.get(&lookup.name)?;
+        Some(vba_hover(rope, &lookup.origin, &format!("{spelling} = {value}")))
+    }
 }
 
 #[derive(Clone)]
@@ -2399,6 +2458,10 @@ struct ProjectDefinitions {
 }
 
 impl EditorCompletions {
+    pub(crate) fn bind_debug_hover(&self, hover: &Rc<RefCell<PausedHover>>) {
+        *self.paused_hover.borrow_mut() = Rc::downgrade(hover);
+    }
+
     pub(super) fn reference_bindings(&self) -> super::references::ReferenceBindings {
         self.reference_bindings.borrow().clone()
     }
@@ -2480,6 +2543,7 @@ impl EditorCompletions {
 
     pub(super) fn set_module(&self, module: &Module, workbook: bool) {
         let mut context = ModuleContext {
+            module_name: Some(module.name.to_lowercase()),
             me: match module.kind {
                 ModuleKind::Document if workbook => Some(Kind::Workbook),
                 ModuleKind::Document => Some(Kind::Worksheet),
@@ -4654,13 +4718,16 @@ fn hover_at(rope: &ropey::Rope, offset: usize, context: &ModuleContext) -> Optio
                 reference
             })
         })?;
-    let signature = bounded_hover_signature(&signature);
-    Some(lsp_types::Hover {
+    Some(vba_hover(rope, &lookup.origin, &signature))
+}
+
+fn vba_hover(rope: &ropey::Rope, range: &Range<usize>, content: &str) -> lsp_types::Hover {
+    lsp_types::Hover {
         contents: lsp_types::HoverContents::Scalar(lsp_types::MarkedString::LanguageString(
-            lsp_types::LanguageString { language: "vba".into(), value: signature },
+            lsp_types::LanguageString { language: "vba".into(), value: bounded_hover_signature(content) },
         )),
-        range: Some(to_lsp(rope, &lookup.origin)),
-    })
+        range: Some(to_lsp(rope, range)),
+    }
 }
 
 fn hover_declaration(
@@ -4723,13 +4790,52 @@ impl HoverProvider for EditorCompletions {
     ) -> Task<anyhow::Result<Option<lsp_types::Hover>>> {
         let rope = rope.clone();
         let context = self.context.borrow().clone();
-        cx.background_spawn(async move { Ok(hover_at(&rope, offset, &context)) })
+        let paused_hover = self.paused_hover.borrow().upgrade().and_then(|state| {
+            state.borrow().value(&rope, offset, context.module_name.as_deref())
+        });
+        cx.background_spawn(async move { Ok(paused_hover.or_else(|| hover_at(&rope, offset, &context))) })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{CompletionTextEdit, ModuleContext, RopeExt as _, candidates, items_at};
+
+    #[test]
+    fn vba_hover_shows_values_only_for_the_paused_procedure_and_revision() {
+        let source = "Sub First()\n    Debug.Print 数量, box.数量, \"数量\"\nEnd Sub\n\nSub Second()\n    Debug.Print 数量\nEnd Sub";
+        let rope = ropey::Rope::from_str(source);
+        let mut hover = super::PausedHover { visible: true, ..Default::default() };
+        hover.remember(Some("Main"), &rope, source.find("Debug.Print").unwrap(), &[
+            ibis_vba::TraceLocal {
+                name: "数量".into(),
+                value: "27".into(),
+                watchable: true,
+            },
+        ]);
+        let local = source.find("数量").unwrap();
+        let tip = hover.value(&rope, local, Some("main")).unwrap();
+        assert_eq!(tip.contents, lsp_types::HoverContents::Scalar(
+            lsp_types::MarkedString::LanguageString(lsp_types::LanguageString {
+                language: "vba".into(), value: "数量 = 27".into(),
+            }),
+        ));
+        let member = source.find(".数量").unwrap() + 1;
+        let string = source.find("\"数量\"").unwrap() + 1;
+        for offset in [member, string, source.rfind("数量").unwrap()] {
+            assert!(hover.value(&rope, offset, Some("main")).is_none());
+        }
+        assert!(hover.value(&rope, local, Some("other")).is_none());
+        let mut edited = rope.clone();
+        edited.insert(0, "' Changed\n");
+        assert!(hover.value(&edited, local, Some("main")).is_none());
+        hover.visible = false;
+        assert!(hover.value(&rope, local, Some("main")).is_none());
+        hover.visible = true;
+        assert!(hover.value(&rope, local, Some("main")).is_some());
+        hover.clear();
+        assert!(hover.value(&rope, local, Some("main")).is_none());
+    }
 
     #[test]
     fn vba_hover_shows_live_declarations_and_typed_excel_signatures() {

@@ -333,6 +333,7 @@ impl SlideEditor {
             }
         };
         let identity = Arc::clone(&run.identity);
+        panel.completions.bind_debug_hover(&run.hover);
         panel.debug_run = Some(run);
         panel.debug_expression = Some(ExpressionInput::new(
             window, cx, evaluate_expression, navigate_expression_history,
@@ -415,6 +416,7 @@ impl SlideEditor {
                                 run.remember_watch_options(&watch, &locals);
                                 panel.debug_marks.location =
                                     run.paused_module.clone().map(|module| (module, range));
+                                let hover = std::rc::Rc::clone(&run.hover);
                                 if let Some(index) = run.paused_module.as_ref().and_then(|module| {
                                     panel.modules.iter().position(|candidate| {
                                         candidate.name.to_lowercase() == *module
@@ -423,12 +425,17 @@ impl SlideEditor {
                                     if panel.selected != index {
                                         panel.select_module(index, window, cx);
                                     }
+                                    hover.borrow_mut().remember(
+                                        module.as_deref(), panel.code.read(cx).text(), range.start, &locals,
+                                    );
                                     panel.show_debug_marks(cx);
                                     panel.code.update(cx, |editor, cx| {
                                         let position =
                                             editor.text().offset_to_position(range.start);
                                         editor.set_cursor_position(position, window, cx);
                                     });
+                                } else {
+                                    hover.borrow_mut().clear();
                                 }
                                 watch.annotate(debugger::pause_output(
                                     range,
@@ -481,7 +488,7 @@ impl SlideEditor {
                                 text("xlsx.vba-debug-message-waiting").to_string()
                             }
                             DebugMessage::ConditionRejected { source, error } => {
-                                run.paused = true;
+                                run.set_paused(true);
                                 if let Some(expression) = &mut panel.debug_expression {
                                     expression.record_result(source, Err(error));
                                 }

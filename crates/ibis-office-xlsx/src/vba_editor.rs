@@ -863,6 +863,7 @@ impl SlideEditor {
             }
         };
         let identity = Arc::clone(&run.identity);
+        panel.completions.bind_debug_hover(&run.hover);
         panel.debug_run = Some(run);
         panel.debug_expression = Some(debug_expression::ExpressionInput::new(
             window, cx, Self::evaluate_draft_expression, Self::navigate_draft_expression_history,
@@ -921,6 +922,9 @@ impl SlideEditor {
                                     expression.clear_result();
                                 }
                                 run.remember_watch_options(&watch, &locals);
+                                run.hover.borrow_mut().remember(
+                                    None, panel.source.read(cx).text(), range.start, &locals,
+                                );
                                 panel
                                     .execution_mark
                                     .set(vec![execution_decoration(range)], cx);
@@ -971,7 +975,7 @@ impl SlideEditor {
                                 text("xlsx.vba-debug-message-waiting").to_string()
                             }
                             DebugMessage::ConditionRejected { source, error } => {
-                                run.paused = true;
+                                run.set_paused(true);
                                 if let Some(expression) = &mut panel.debug_expression {
                                     expression.record_result(source, Err(error));
                                 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,7 @@ use ibis_vba::{
 use crate::shell::chrome::{MenuItem, action_button, fill_menu};
 use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::{format, text};
+use crate::vba_inspector::completion::PausedHover;
 use crate::vba_host::{DebugDialogs, WorkbookMacro, WorkbookSelection};
 
 #[derive(Debug)]
@@ -402,6 +405,7 @@ pub(crate) struct DebugRun {
     actions: Sender<WorkerCommand>,
     pub identity: Arc<()>,
     pub paused: bool,
+    pub(crate) hover: Rc<RefCell<PausedHover>>,
     pub paused_module: Option<String>,
     paused_range: Option<SourceRange>,
     stack: Vec<DebugCallFrame>,
@@ -418,6 +422,11 @@ impl DebugRun {
 
     pub(crate) fn can_break(&self) -> bool {
         !self.paused && !self.stop_requested() && !self.break_requested.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.hover.borrow_mut().visible = paused;
     }
 
     pub(crate) fn request_break(&self) -> bool {
@@ -444,7 +453,7 @@ impl DebugRun {
         if !self.paused || self.actions.send(WorkerCommand::RunUntil { source, changed }).is_err() {
             return false;
         }
-        self.paused = false;
+        self.set_paused(false);
         true
     }
 
@@ -486,7 +495,7 @@ impl DebugRun {
         call_stack: &[DebugCallFrame],
     ) {
         self.break_requested.store(false, Ordering::Relaxed);
-        self.paused = true;
+        self.set_paused(true);
         self.paused_module = module.map(str::to_lowercase);
         self.paused_range = Some(range);
         self.stack.clear();
@@ -540,7 +549,7 @@ impl DebugRun {
             return false;
         }
         let sent = self.actions.send(WorkerCommand::Control(action)).is_ok();
-        self.paused = false;
+        self.set_paused(false);
         sent
     }
 
@@ -553,7 +562,7 @@ impl DebugRun {
         {
             return false;
         }
-        self.paused = false;
+        self.set_paused(false);
         true
     }
 }
@@ -694,6 +703,7 @@ pub(crate) fn start_run(
             actions,
             identity: Arc::new(()),
             paused: false,
+            hover: Rc::default(),
             paused_module: None,
             paused_range: None,
             stack: Vec::new(),
@@ -780,7 +790,7 @@ mod tests {
     };
     use ibis_doc_model::{Document, sheet_calc::sheet_of_slide};
     use ibis_vba::{DebugCallFrame, SourceRange};
-    use std::sync::{Arc, atomic::AtomicBool};
+    use std::{rc::Rc, sync::{Arc, atomic::AtomicBool}};
     use std::time::Duration;
 
     #[test]
@@ -790,6 +800,7 @@ mod tests {
             actions,
             identity: Arc::new(()),
             paused: false,
+            hover: Rc::default(),
             paused_module: None,
             paused_range: None,
             stack: Vec::new(),
@@ -1288,8 +1299,10 @@ End Sub"#;
         };
         assert_eq!(range.line, 5);
         assert_eq!(locals[0].value, "42");
-        run.paused = true;
+        run.set_paused(true);
+        assert!(run.hover.borrow().visible);
         assert!(run.control(DebugAction::StepOver));
+        assert!(!run.hover.borrow().visible);
         assert!(matches!(next(), DebugMessage::Finished(Ok(value)) if value == "42"));
         let original = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
         assert!(original.cell(0, 0).is_none());
