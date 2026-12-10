@@ -931,9 +931,6 @@ fn batch_table_schema<'a>(
         if !view && (replaces_view || !kind.eq_ignore_ascii_case("TABLE")) {
             continue;
         }
-        if alter && view {
-            continue;
-        }
         let guard: &[&str] = if create {
             &["IF", "NOT", "EXISTS"]
         } else {
@@ -963,11 +960,35 @@ fn batch_table_schema<'a>(
             rest = tail;
         }
         let key = name.to_lowercase();
-        if alter {
+        if alter && !view {
             alter_table_schema(&mut tables, &key, rest, dialect);
             continue;
         }
-        if !create {
+        if alter && view {
+            if matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+                && rest.first().is_some_and(|verb| verb.eq_ignore_ascii_case("RENAME"))
+            {
+                alter_table_schema(&mut tables, &key, rest, dialect);
+                continue;
+            }
+            if let [set, schema, to] = rest
+                && matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+                && set.eq_ignore_ascii_case("SET")
+                && schema.eq_ignore_ascii_case("SCHEMA")
+                && is_source_name(to)
+            {
+                if let Some((name, _)) = tables.get(&key) {
+                    let basename = name.rsplit_once('.').map_or(name.as_str(), |(_, name)| name);
+                    let name = format!("{}.{basename}", identifier_text(to));
+                    move_schema_relation(&mut tables, &key, name);
+                }
+                continue;
+            }
+            if !matches!(dialect, Dialect::Generic | Dialect::SqlServer | Dialect::MySql) {
+                continue;
+            }
+        }
+        if !create && !alter {
             if rest.is_empty() && tables.contains_key(&key) {
                 tables.to_mut().remove(&key);
             }
@@ -977,8 +998,24 @@ fn batch_table_schema<'a>(
             continue;
         }
         if view {
-            let (names, rest) = parenthesized(rest)
+            let (names, mut rest) = parenthesized(rest)
                 .map_or((None, rest), |(names, rest)| (Some(names), rest));
+            if let [with, arguments @ ..] = rest
+                && with.eq_ignore_ascii_case("WITH")
+            {
+                if matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+                    && let Some((_, tail)) = parenthesized(arguments)
+                {
+                    rest = tail;
+                } else if matches!(dialect, Dialect::Generic | Dialect::SqlServer)
+                    && let Some(position) = arguments.iter().position(|word| word.eq_ignore_ascii_case("AS"))
+                    && arguments[..position].split(|word| *word == ",").all(|option| {
+                        matches!(option, [name] if matches_any(name, &["ENCRYPTION", "SCHEMABINDING", "VIEW_METADATA"]))
+                    })
+                {
+                    rest = &arguments[position..];
+                }
+            }
             let [as_word, query @ ..] = rest else {
                 continue;
             };
@@ -1000,6 +1037,12 @@ fn batch_table_schema<'a>(
                 cte_schema(query, &tables, &mut ctes);
                 projection_names(query, &tables, &ctes, 0)
             };
+            if replaces_view && dialect == Dialect::PostgreSql
+                && let Some((_, existing)) = tables.get(&key)
+                && !columns.starts_with(existing)
+            {
+                continue;
+            }
             if !columns.is_empty() {
                 tables.to_mut().insert(key, (name, columns));
             }
@@ -1074,13 +1117,7 @@ fn alter_table_schema(
     {
         let next = identifier_text(next);
         let name = name.rsplit_once('.').map_or_else(|| next.to_string(), |(schema, _)| format!("{schema}.{next}"));
-        let new_key = name.to_lowercase();
-        if !tables.contains_key(&new_key) {
-            let columns = columns.clone();
-            let tables = tables.to_mut();
-            tables.remove(key);
-            tables.insert(new_key, (name, columns));
-        }
+        move_schema_relation(tables, key, name);
         return;
     }
 
@@ -1131,6 +1168,22 @@ fn alter_table_schema(
     }
     let updated = (name.clone(), next);
     tables.to_mut().insert(key.to_owned(), updated);
+}
+
+fn move_schema_relation(
+    tables: &mut Cow<'_, TableSchema>,
+    key: &str,
+    name: String,
+) {
+    let next = name.to_lowercase();
+    if !tables.contains_key(&next)
+        && let Some((_, columns)) = tables.get(key)
+    {
+        let columns = columns.clone();
+        let tables = tables.to_mut();
+        tables.remove(key);
+        tables.insert(next, (name, columns));
+    }
 }
 
 fn sql_server_variables(sql: &str, prefix: &str) -> Vec<(String, SuggestionKind)> {
@@ -2943,6 +2996,25 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn embedded_sql_follows_view_definition_changes_and_postgresql_schema_moves() {
+        let server = "CREATE VIEW dbo.t AS SELECT 1 AS old; ALTER VIEW dbo.t ([New Total]) WITH SCHEMABINDING, VIEW_METADATA AS SELECT 2; SELECT x. FROM dbo.t x";
+        let source = format!("cn = \"Driver=SQL Server;\"\nq = \"{server}\"");
+        let caret = source.find("x.").unwrap() + 2;
+        assert_eq!(complete(&source, caret).unwrap().1,
+            [("[New Total]".into(), SuggestionKind::Column)]);
+        let sqlite = super::batch_table_schema(server, &super::TableSchema::new(), super::Dialect::Sqlite).into_owned();
+        assert_eq!(sqlite["dbo.t"].1, ["old"]);
+
+        let postgres = "CREATE VIEW sales.t WITH (security_barrier = true) AS SELECT 1 AS old; ALTER VIEW sales.t RENAME COLUMN old TO total; ALTER VIEW sales.t SET SCHEMA reports; ALTER VIEW reports.t RENAME TO daily; CREATE OR REPLACE VIEW reports.daily AS SELECT 2 AS invalid;";
+        let source = format!("cn = \"Driver=PostgreSQL Unicode;\"\nq = \"{postgres} SELECT x. FROM reports.daily x; ALTER VIEW reports.daily RENAME COLUMN total TO future;\"");
+        let caret = source.find("x.").unwrap() + 2;
+        assert_eq!(complete(&source, caret).unwrap().1, [("total".into(), SuggestionKind::Column)]);
+        let mysql = "CREATE VIEW daily AS SELECT 1 AS old; ALTER VIEW daily AS SELECT 2 AS total;";
+        let schema = super::batch_table_schema(mysql, &super::TableSchema::new(), super::Dialect::MySql).into_owned();
+        assert_eq!(schema["daily"].1, ["total"]);
     }
 
     #[test]
