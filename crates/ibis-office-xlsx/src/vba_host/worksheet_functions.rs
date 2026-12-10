@@ -97,6 +97,7 @@ pub(super) fn signature(name: &str) -> Option<(&'static str, Option<i16>)> {
         "numbervalue" => ("NUMBERVALUE", Some(5)),
         "roman" => ("ROMAN", Some(8)),
         "transpose" => ("TRANSPOSE", Some(12)),
+        "webservice" => ("WEBSERVICE", Some(12)),
         "mmult" => ("MMULT", Some(12)),
         "minverse" => ("MINVERSE", Some(12)),
         "mdeterm" => ("MDETERM", Some(5)),
@@ -111,6 +112,7 @@ pub(super) fn signature(name: &str) -> Option<(&'static str, Option<i16>)> {
 
 pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
     match function {
+        "WEBSERVICE" => &["url"],
         name if information_function(name) => &RANGE_COMBINATION_PARAMETERS[..1],
         "COUNTBLANK" | "TRANSPOSE" | "MINVERSE" | "MDETERM" | "MUNIT" | "CLEAN" | "TRIM"
         | "PROPER" | "UNICHAR" | "UNICODE" => &RANGE_COMBINATION_PARAMETERS[..1],
@@ -347,6 +349,35 @@ impl WorksheetHost<'_> {
         }
         if function == "INDEX" {
             return self.call_index(arguments, throw_cell_errors).map(Some);
+        }
+        if function == "WEBSERVICE" {
+            let [url] = arguments else {
+                return Err(HostError::new(449, "WebService requires a URL"));
+            };
+            let url = match url {
+                Value::Text(url) => url,
+                Value::Object(range) => {
+                    let range = self.range(*range)?;
+                    let first = range.areas[0];
+                    let model = self.sheet(range.worksheet)?;
+                    match model.cell(first.first_row, first.first_column).map(|cell| &cell.value) {
+                        Some(CellValue::Text(url)) => url,
+                        Some(CellValue::Error(error)) =>
+                            return cell_result(CellValue::Error(*error), function, throw_cell_errors).map(Some),
+                        _ => return cell_result(CellValue::Error(CellError::Value), function, throw_cell_errors).map(Some),
+                    }
+                }
+                Value::Missing => return Err(HostError::new(449, "WebService requires a URL")),
+                Value::Error(code) => {
+                    let error = CELL_ERRORS.iter().find(|(_, known, _)| known == code)
+                        .map_or(CellError::Value, |(_, _, error)| *error);
+                    return cell_result(CellValue::Error(error), function, throw_cell_errors).map(Some);
+                }
+                _ => return cell_result(CellValue::Error(CellError::Value), function, throw_cell_errors).map(Some),
+            };
+            let result = super::webservice::get(url)
+                .map_or(CellValue::Error(CellError::Value), CellValue::Text);
+            return cell_result(result, function, throw_cell_errors).map(Some);
         }
         let book = BookView::new(self.staged.presentation());
         let sheet = book

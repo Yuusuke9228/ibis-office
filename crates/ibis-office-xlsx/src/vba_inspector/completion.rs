@@ -361,6 +361,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     member("Application", Application),
                     member("Parent", Application),
                     property("Creator", "XlCreator"),
+                    property("WebService", "(Url As String) As Variant"),
                     property("Sum", "(Arg1, [Arg2], ...) As Double"),
                     property("Average", "(Arg1, [Arg2], ...) As Double"),
                     property("Count", "(Arg1, [Arg2], ...) As Double"),

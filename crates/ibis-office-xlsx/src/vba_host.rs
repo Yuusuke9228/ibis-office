@@ -121,6 +121,8 @@ mod fixed_format;
 mod program_settings;
 #[cfg(windows)]
 mod recordset;
+#[path = "vba_host/webservice.rs"]
+mod webservice;
 #[path = "vba_host/worksheet_function_catalog.rs"]
 pub(crate) mod worksheet_function_catalog;
 #[path = "vba_host/worksheet_functions.rs"]
