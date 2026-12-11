@@ -2,7 +2,7 @@
 
 //! Windows Automation for host-approved VBA objects.
 
-use std::mem::ManuallyDrop;
+use std::{borrow::Cow, mem::ManuallyDrop};
 
 use ibis_vba::{HostError, ObjectHandle, Value, VbaArray, array_indices};
 use windows::{
@@ -21,7 +21,7 @@ use windows::{
             },
             Ole::{
                 DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
-                PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, SafeArrayCreate, SafeArrayGetDim,
+                PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, SafeArrayCreate, SafeArrayCreateVector, SafeArrayGetDim,
                 SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
                 SafeArrayGetVartype, SafeArrayPutElement, TYPEFLAG_FDUAL,
             },
@@ -461,11 +461,8 @@ impl Objects {
         let Some((dispatch, flags)) = self.get(object).zip(self.member_flags(object, name)) else {
             return Ok(Vec::new());
         };
-        let Ok(info) = (unsafe { dispatch.GetTypeInfo(0, 0) }) else {
-            return Ok(Vec::new());
-        };
         let member = resolve_member(dispatch, name)?;
-        inspect_dispatch_member(&info, member, flags, |function| {
+        inspect_object_member(dispatch, member, flags, |function| {
             // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
             unsafe { supplied_writable_parameters(function, count) }
         })
@@ -487,7 +484,12 @@ impl Objects {
         if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
             kind.validate_call(name, arguments)?;
         }
-        let parameters = self.writable_parameters(object, name, arguments.len())?;
+        let member = resolve_member(dispatch, name)?;
+        let (parameters, fixed) = inspect_object_member(dispatch, member, flags, |function| {
+            let parameters = unsafe { supplied_writable_parameters(function, arguments.len()) }?;
+            let fixed = unsafe { variadic_prefix(function) }?;
+            Ok(Some((parameters.unwrap_or_default(), fixed)))
+        })?.unwrap_or_default();
         let mut slots = vec![None; arrays.len()];
         for (position, kind, out) in parameters {
             let Some(index) = references.get(position).copied().flatten() else {
@@ -506,12 +508,13 @@ impl Objects {
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| HostError::new(450, "Missing COM parameter descriptor"))?;
+        let (arguments, references) = pack_variadic_references(arguments, references, fixed)?;
         let (value, updates) = dispatch_references(
             dispatch,
-            resolve_member(dispatch, name)?,
+            member,
             flags,
-            arguments,
-            references,
+            &arguments,
+            &references,
             arrays,
             &slots,
             Some(self),
@@ -538,13 +541,12 @@ impl Objects {
         if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
             kind.validate_call(name, arguments)?;
         }
-        let value = invoke_id(
-            dictionary,
-            resolve_member(dictionary, name)?,
-            flags,
-            arguments.iter().rev(),
-            Some(self),
-        )?;
+        let member = resolve_member(dictionary, name)?;
+        let fixed = inspect_object_member(dictionary, member, flags, |function| {
+            unsafe { variadic_prefix(function) }.map(Some)
+        })?.flatten();
+        let arguments = pack_variadic_arguments(arguments, fixed)?;
+        let value = invoke_id(dictionary, member, flags, arguments.iter().rev(), Some(self))?;
         self.decode_member_result(object, name, value).map(Some)
     }
 
@@ -675,6 +677,18 @@ fn safe_array_element(array: &TYPEDESC) -> Option<VARENUM> {
     automation_element_size(element).map(|_| element)
 }
 
+fn inspect_object_member<T>(
+    object: &IDispatch,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    inspect: impl FnMut(&FUNCDESC) -> Result<Option<T>, HostError>,
+) -> Result<Option<T>, HostError> {
+    let Ok(info) = (unsafe { object.GetTypeInfo(0, 0) }) else {
+        return Ok(None);
+    };
+    inspect_dispatch_member(&info, member, flags, inspect)
+}
+
 fn inspect_dispatch_member<T>(
     info: &ITypeInfo,
     member: i32,
@@ -773,6 +787,27 @@ fn is_visible_parameter(parameter: &ELEMDESC) -> bool {
     flags & (PARAMFLAG_FRETVAL.0 | PARAMFLAG_FLCID.0) == 0
 }
 
+/// The caller must keep the complete COM descriptor alive.
+unsafe fn variadic_prefix(function: &FUNCDESC) -> Result<Option<usize>, HostError> {
+    if function.cParamsOpt != -1 {
+        return Ok(None);
+    }
+    let params = unsafe { parameter_descriptors(function) }?;
+    let mut visible = params.iter().filter(|parameter| is_visible_parameter(parameter));
+    let tail = visible.next_back()
+        .ok_or_else(|| HostError::new(440, "COM varargs descriptor has no packing parameter"))?;
+    let flags = unsafe { tail.Anonymous.paramdesc.wParamFlags.0 };
+    let descriptor = if tail.tdesc.vt == VT_PTR {
+        unsafe { tail.tdesc.Anonymous.lptdesc.as_ref() }
+    } else {
+        Some(&tail.tdesc)
+    };
+    if flags & PARAMFLAG_FOUT.0 != 0 || descriptor.and_then(safe_array_element) != Some(VT_VARIANT) {
+        return Err(HostError::new(440, "Invalid COM varargs packing parameter"));
+    }
+    Ok(Some(visible.count()))
+}
+
 /// GetNames omits hidden parameters on dispinterfaces. Other interfaces can
 /// return names in the full descriptor order, including LCID and the result.
 unsafe fn visible_parameter_names(
@@ -781,16 +816,21 @@ unsafe fn visible_parameter_names(
 ) -> Result<Vec<String>, HostError> {
     let params = unsafe { parameter_descriptors(function) }?;
     let visible = params.iter().filter(|parameter| is_visible_parameter(parameter)).count();
-    if names.len() == params.len() {
-        return Ok(names.iter().zip(params)
+    let mut named: Vec<String> = if names.len() == params.len() {
+        names.iter().zip(params)
             .filter(|(_, parameter)| is_visible_parameter(parameter))
             .map(|(name, _)| name.to_string())
-            .collect());
+            .collect()
+    } else if names.len() == visible || (visible == params.len() && names.len() < visible) {
+        names.iter().map(BSTR::to_string).collect()
+    } else {
+        return Err(HostError::new(440, "Invalid COM parameter name metadata"));
+    };
+    if let Some(fixed) = unsafe { variadic_prefix(function) }? {
+        // The final descriptor describes the packing array, not a named VBA argument.
+        named.truncate(fixed);
     }
-    if names.len() == visible || (visible == params.len() && names.len() < visible) {
-        return Ok(names.iter().map(BSTR::to_string).collect());
-    }
-    Err(HostError::new(440, "Invalid COM parameter name metadata"))
+    Ok(named)
 }
 
 /// Read writable Automation descriptors for arguments present at the call site.
@@ -805,14 +845,22 @@ unsafe fn supplied_writable_parameters(
         .iter()
         .filter(|parameter| is_visible_parameter(parameter))
         .collect::<Vec<_>>();
+    let fixed = unsafe { variadic_prefix(function) }?;
     if optional > visible.len() {
         return Err(HostError::new(440, "Invalid COM optional parameter count"));
     }
-    if !(visible.len() - optional..=visible.len()).contains(&supplied) {
+    let positions = if let Some(fixed) = fixed {
+        if supplied < fixed {
+            return Ok(None);
+        }
+        fixed
+    } else if (visible.len() - optional..=visible.len()).contains(&supplied) {
+        supplied
+    } else {
         return Ok(None);
-    }
+    };
     let mut writable = Vec::new();
-    for (index, parameter) in visible.into_iter().take(supplied).enumerate() {
+    for (index, parameter) in visible.into_iter().take(positions).enumerate() {
         let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags.0 };
         if flags & PARAMFLAG_FOUT.0 == 0 {
             continue;
@@ -886,6 +934,40 @@ fn resolve_member(object: &IDispatch, name: &str) -> Result<i32, HostError> {
         .map_err(|error| HostError::new(438, error.to_string()))?;
 
     Ok(member)
+}
+
+fn pack_variadic_arguments(
+    arguments: &[Value],
+    fixed: Option<usize>,
+) -> Result<Cow<'_, [Value]>, HostError> {
+    let Some(fixed) = fixed else { return Ok(Cow::Borrowed(arguments)) };
+    let Some((prefix, trailing)) = arguments.split_at_checked(fixed) else {
+        return Err(HostError::new(449, "Required COM varargs prefix argument missing"));
+    };
+    if trailing.len() > MAX_ARRAY_ELEMENTS {
+        return Err(HostError::new(28, "COM array exceeds the execution limit"));
+    }
+    let array = VbaArray::from_automation_values(
+        vec![(0, trailing.len() as i32 - 1)], trailing.to_vec(),
+    ).ok_or_else(|| HostError::new(13, "Invalid COM varargs array"))?;
+    let mut packed = prefix.to_vec();
+    packed.push(Value::Array(Box::new(array)));
+    Ok(Cow::Owned(packed))
+}
+
+fn pack_variadic_references<'a>(
+    arguments: &'a [Value],
+    references: &'a [Option<usize>],
+    fixed: Option<usize>,
+) -> Result<(Cow<'a, [Value]>, Cow<'a, [Option<usize>]>), HostError> {
+    let packed = pack_variadic_arguments(arguments, fixed)?;
+    let Some(fixed) = fixed else { return Ok((packed, Cow::Borrowed(references))) };
+    if arguments.len() != references.len() || references[fixed..].iter().any(Option::is_some) {
+        return Err(HostError::new(450, "Invalid COM varargs reference mapping"));
+    }
+    let mut packed_references = references[..fixed].to_vec();
+    packed_references.push(None);
+    Ok((packed, Cow::Owned(packed_references)))
 }
 
 fn invoke_id<'a>(
@@ -1360,7 +1442,13 @@ impl Variant {
             .collect();
         // The OLE APIs take logical dimensions. The descriptor's internal
         // bound order is separate from the API indexes.
-        let pointer = unsafe { SafeArrayCreate(kind, bounds.len() as u32, bounds.as_ptr()) };
+        let pointer = unsafe {
+            if bounds.len() == 1 && bounds[0].cElements == 0 {
+                SafeArrayCreateVector(kind, bounds[0].lLbound, 0)
+            } else {
+                SafeArrayCreate(kind, bounds.len() as u32, bounds.as_ptr())
+            }
+        };
         if pointer.is_null() {
             return Err(HostError::new(7, "Could not allocate COM array"));
         }
@@ -1781,6 +1869,109 @@ mod tests {
         );
     }
 
+    #[test]
+    fn variadic_descriptors_keep_only_fixed_names_and_writable_slots() {
+        use windows::Win32::System::{
+            Com::{ELEMDESC_0, TYPEDESC_0},
+            Ole::PARAMDESC,
+        };
+
+        let mut variant = TYPEDESC { vt: VT_VARIANT, ..Default::default() };
+        let mut pack = TYPEDESC {
+            vt: VT_SAFEARRAY,
+            Anonymous: TYPEDESC_0 { lptdesc: &mut variant },
+        };
+        let mut long = TYPEDESC { vt: VT_I4, ..Default::default() };
+        let descriptor = |tdesc, flags| ELEMDESC {
+            tdesc,
+            Anonymous: ELEMDESC_0 {
+                paramdesc: PARAMDESC { wParamFlags: flags, ..Default::default() },
+            },
+        };
+        let mut parameters = [
+            descriptor(TYPEDESC { vt: VT_I4, ..Default::default() }, PARAMFLAG_FIN),
+            descriptor(
+                TYPEDESC { vt: VT_PTR, Anonymous: TYPEDESC_0 { lptdesc: &mut long } },
+                PARAMFLAG_FOUT,
+            ),
+            descriptor(pack, PARAMFLAG_FIN),
+            descriptor(TYPEDESC { vt: VT_I4, ..Default::default() }, PARAMFLAG_FRETVAL),
+        ];
+        let describe = |parameters: &mut [ELEMDESC]| FUNCDESC {
+            cParams: parameters.len() as i16,
+            cParamsOpt: -1,
+            lprgelemdescParam: parameters.as_mut_ptr(),
+            ..Default::default()
+        };
+        let function = describe(&mut parameters);
+        let names = ["id", "out", "packingArray", "returnValue"].map(BSTR::from);
+        assert_eq!(unsafe { visible_parameter_names(&function, &names) }.unwrap(), ["id", "out"]);
+        assert_eq!(unsafe { variadic_prefix(&function) }.unwrap(), Some(2));
+        assert!(unsafe { supplied_writable_parameters(&function, 1) }.unwrap().is_none());
+        for count in [2, 3, 6] {
+            assert_eq!(
+                unsafe { supplied_writable_parameters(&function, count) }.unwrap(),
+                Some(vec![(1, VT_I4.0 as i16, true)]),
+            );
+        }
+        parameters[2].tdesc = TYPEDESC {
+            vt: VT_PTR,
+            Anonymous: TYPEDESC_0 { lptdesc: &mut pack },
+        };
+        assert_eq!(unsafe { variadic_prefix(&describe(&mut parameters)) }.unwrap(), Some(2));
+        parameters[2].tdesc.vt = VT_I4;
+        assert!(unsafe { variadic_prefix(&describe(&mut parameters)) }.is_err());
+    }
+
+    fn variadic_fixture_values() -> [Value; 3] {
+        [Value::Long(-19), Value::Text("可変".into()), Value::Missing]
+    }
+
+    fn inspect_variadic_fixture(
+        member: i32,
+        params: &DISPPARAMS,
+    ) -> windows::core::Result<()> {
+        if params.cArgs != 3 || params.cNamedArgs != 0 || params.rgvarg.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        let wire = unsafe { std::slice::from_raw_parts(params.rgvarg, 3) };
+        let [packed, second, first] = wire else { unreachable!() };
+        let count = match member {
+            13 => 0,
+            14 => 1,
+            15 | 16 => 3,
+            _ => unreachable!(),
+        };
+        let stored_array = unsafe { &*packed.Anonymous.Anonymous };
+        if stored_array.vt != VARENUM(VT_ARRAY.0 | VT_VARIANT.0) {
+            return Err(DISP_E_TYPEMISMATCH.into());
+        }
+        let decode = |value| unsafe {
+            Variant::decode_raw(value, 0, &mut ArrayBudget::default())
+        }.map_err(|_| windows::core::Error::from(E_INVALIDARG));
+        let Value::Array(array) = decode(packed)? else { return Err(DISP_E_TYPEMISMATCH.into()) };
+        if array.bounds() != [(0, count as i32 - 1)] || decode(first)? != Value::Long(31) {
+            return Err(E_INVALIDARG.into());
+        }
+        for (index, expected) in variadic_fixture_values().into_iter().take(count).enumerate() {
+            if array.value_at(&[index as i32]) != Some(expected) {
+                return Err(E_INVALIDARG.into());
+            }
+        }
+        if member == 16 {
+            let second = unsafe { &*second.Anonymous.Anonymous };
+            if second.vt != VARENUM(VT_I4.0 | VT_BYREF.0) {
+                return Err(DISP_E_TYPEMISMATCH.into());
+            }
+            let output = unsafe { second.Anonymous.byref.cast::<i32>().as_mut() }
+                .ok_or(E_INVALIDARG)?;
+            *output = 23;
+        } else if decode(second)? != Value::Text("固定".into()) {
+            return Err(E_INVALIDARG.into());
+        }
+        Ok(())
+    }
+
     #[implement(IDispatch)]
     struct ArrayEditor;
 
@@ -1816,6 +2007,9 @@ mod tests {
             _: *mut u32,
         ) -> windows::core::Result<()> {
             let parameters = unsafe { parameters.as_ref() }.ok_or(E_INVALIDARG)?;
+            if matches!(member, 13..=16) {
+                return inspect_variadic_fixture(member, parameters);
+            }
             if parameters.cArgs != 2 || parameters.rgvarg.is_null() {
                 return Err(E_INVALIDARG.into());
             }
@@ -2277,6 +2471,30 @@ End Sub
         let result = module.load().unwrap()
             .invoke_with_host("Run", &[], &mut Probe(ArrayEditor.into())).unwrap();
         assert_eq!(result.immediate_output, ["23"]);
+    }
+
+    #[test]
+    fn dispatch_packs_zero_one_and_multiple_varargs_without_reversing_their_elements() {
+        let dispatch: IDispatch = ArrayEditor.into();
+        for (member, count) in [(13, 0), (14, 1), (15, 3)] {
+            let mut values = vec![Value::Long(31), Value::Text("固定".into())];
+            values.extend(variadic_fixture_values().into_iter().take(count));
+            let arguments = pack_variadic_arguments(&values, Some(2)).unwrap();
+            invoke_id(&dispatch, member, DISPATCH_METHOD, arguments.iter().rev(), None).unwrap();
+        }
+
+        let mut values = vec![Value::Long(31), Value::Empty];
+        values.extend(variadic_fixture_values());
+        let reference_positions = [None, Some(0), None, None, None];
+        let (arguments, references) =
+            pack_variadic_references(&values, &reference_positions, Some(2)).unwrap();
+        let (_, updates) = invoke_references(
+            &dispatch, 16, DISPATCH_METHOD, &arguments, &references,
+            &[&Value::Empty], &[(VT_I4.0 as i16, true)], None,
+        ).unwrap();
+        assert_eq!(updates, [Value::Long(23)]);
+        assert_eq!(pack_variadic_arguments(&values[..1], Some(2)).unwrap_err().number, 449);
+        assert!(pack_variadic_references(&values, &[None, Some(0), Some(0), None, None], Some(2)).is_err());
     }
 
     #[test]
