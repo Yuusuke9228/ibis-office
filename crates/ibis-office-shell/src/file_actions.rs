@@ -830,6 +830,13 @@ impl SlideEditor {
     /// The print made, with the settings of a presentation.
     pub fn print_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_pending_edit(window, cx);
+        match with_format!(self, before_user_print(self, cx)) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                return self.report(Err(crate::i18n::format("file.print-failed", &[("error", &error)])), cx);
+            }
+        }
         with_format!(self, prepare_print_or_export(self, cx));
         #[cfg(target_os = "macos")]
         {

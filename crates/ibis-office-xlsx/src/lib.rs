@@ -1220,6 +1220,16 @@ impl FormatEditor for Workbook {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    fn before_user_print(
+        editor: &mut SlideEditor,
+        cx: &mut Context<SlideEditor>,
+    ) -> Result<bool, String> {
+        let mut cancel = false;
+        editor.dispatch_vba_workbook_callback("Workbook_BeforePrint", None, Some(&mut cancel), cx)?;
+        Ok(!cancel)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn after_user_save(editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>) {
         if let Err(error) = editor.dispatch_vba_workbook_callback("Workbook_AfterSave", Some(success), None, cx) {
             editor.status = Some(error.into());

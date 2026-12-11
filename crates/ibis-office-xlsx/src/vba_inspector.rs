@@ -8683,6 +8683,10 @@ Private Sub App_WorkbookBeforeSave(ByVal Wb As Workbook, ByVal SaveAsUI As Boole
     Debug.Print "save", SaveAsUI, Cancel
     Cancel = deny Or Cancel
 End Sub
+Private Sub App_WorkbookBeforePrint(ByVal Wb As Workbook, Cancel As Boolean)
+    Debug.Print "print", Wb Is ThisWorkbook, Cancel
+    Cancel = deny Or Cancel
+End Sub
 Private Sub App_SheetBeforeRightClick(ByVal Sh As Object, ByVal Target As Range, Cancel As Boolean)
     Debug.Print Sh.Name, Target.Address, Cancel
     Cancel = deny Or Cancel
@@ -8703,6 +8707,10 @@ Private Sub Workbook_BeforeClose(Cancel As Boolean)
     Debug.Print "workbook"
     Cancel = True
 End Sub
+Private Sub Workbook_BeforePrint(Cancel As Boolean)
+    Debug.Print "workbook-print", Cancel
+    Me.Worksheets(1).Range("A1").Value2 = "ready"
+End Sub
 "#).unwrap()),
         };
         events.runtime.dispatch(
@@ -8718,6 +8726,11 @@ End Sub
         cancel = false;
         events.workbook_callback(&mut document, sheet, "Workbook_BeforeSave", Some(true), Some(&mut cancel)).unwrap();
         assert!(cancel);
+        cancel = false;
+        events.workbook_callback(&mut document, sheet, "Workbook_BeforePrint", None, Some(&mut cancel)).unwrap();
+        assert!(cancel);
+        let book_sheet = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        assert_eq!(book_sheet.cell(0, 0).unwrap().text, "ready");
         assert!(events.before_click(&mut document, sheet, super::SheetClickEvent::Right, 2, 1).unwrap());
 
         let output = events.runtime.event_output();
@@ -8727,9 +8740,13 @@ End Sub
         assert!(lines.next().unwrap().ends_with("\tTrue"));
         assert_eq!(lines.collect::<Vec<_>>(), [
             "save\tTrue\tFalse", "save\tTrue\tTrue",
+            "workbook-print\tFalse", "print\tTrue\tFalse", "print\tTrue\tTrue",
             "Sheet1\t$B$3\tFalse", "Sheet1\t$B$3\tTrue",
         ]);
         events.enabled = false;
+        cancel = false;
+        events.workbook_callback(&mut document, sheet, "Workbook_BeforePrint", None, Some(&mut cancel)).unwrap();
+        assert!(!cancel);
         assert!(!events.before_click(&mut document, sheet, super::SheetClickEvent::Right, 2, 1).unwrap());
     }
 

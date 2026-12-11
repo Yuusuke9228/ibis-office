@@ -1543,6 +1543,7 @@ pub(crate) fn application_workbook_event(procedure: &str) -> Option<&'static str
     match procedure {
         "Workbook_BeforeClose" => Some("WorkbookBeforeClose"),
         "Workbook_BeforeSave" => Some("WorkbookBeforeSave"),
+        "Workbook_BeforePrint" => Some("WorkbookBeforePrint"),
         "Workbook_AfterSave" => Some("WorkbookAfterSave"),
         "Workbook_Activate" => Some("WorkbookActivate"),
         "Workbook_Deactivate" => Some("WorkbookDeactivate"),
@@ -8639,7 +8640,7 @@ impl Host for WorksheetHost<'_> {
 
     fn writable_connection_argument(&self, event: &HostEvent) -> Option<usize> {
         match event.procedure.as_str() {
-            "Application_WorkbookBeforeClose" => Some(1),
+            "Application_WorkbookBeforeClose" | "Application_WorkbookBeforePrint" => Some(1),
             "Application_WorkbookBeforeSave" | "Application_SheetBeforeRightClick"
             | "Application_SheetBeforeDoubleClick" => Some(2),
             _ => None,

@@ -817,6 +817,14 @@ pub trait FormatEditor {
         Ok(true)
     }
 
+    /// Allow the active format to cancel a user-requested print before preparing its output.
+    fn before_user_print(
+        _editor: &mut SlideEditor,
+        _cx: &mut Context<SlideEditor>,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
     /// Report the result of a user-requested write to the active format.
     fn after_user_save(_editor: &mut SlideEditor, _success: bool, _cx: &mut Context<SlideEditor>) {}
 
@@ -1453,6 +1461,7 @@ pub trait FormatDriver: Sync {
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     fn file_opened(&self, _editor: &mut SlideEditor, _cx: &mut Context<SlideEditor>);
     fn before_user_save(&self, editor: &mut SlideEditor, save_as_ui: bool, cx: &mut Context<SlideEditor>) -> Result<bool, String>;
+    fn before_user_print(&self, editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) -> Result<bool, String>;
     fn after_user_save(&self, editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>);
     fn before_user_close(&self, editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) -> Result<bool, String>;
     fn document_closing(&self, editor: &mut SlideEditor, active: bool, cx: &mut Context<SlideEditor>);
@@ -1913,6 +1922,9 @@ impl<F: FormatEditor> FormatDriver for Driver<F> {
     }
     fn before_user_save(&self, editor: &mut SlideEditor, save_as_ui: bool, cx: &mut Context<SlideEditor>) -> Result<bool, String> {
         F::before_user_save(editor, save_as_ui, cx)
+    }
+    fn before_user_print(&self, editor: &mut SlideEditor, cx: &mut Context<SlideEditor>) -> Result<bool, String> {
+        F::before_user_print(editor, cx)
     }
     fn after_user_save(&self, editor: &mut SlideEditor, success: bool, cx: &mut Context<SlideEditor>) {
         F::after_user_save(editor, success, cx)
