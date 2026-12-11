@@ -95,11 +95,6 @@ fn styled_cells(sheet: &Sheet, base: &Sheet, table: &SheetTable, theme: &[(Strin
     out
 }
 
-/// Whether consecutive cells' formulas are one formula filled down.
-fn filled_down(above: &str, below: &str, rows: i64) -> bool {
-    ibis_calc::formula::shift(above, rows, 0) == below
-}
-
 #[ibis_office_macros::editor_ext(XlsxTableEdit)]
 impl SlideEditor {
     fn theme_colors(&self) -> Vec<(String, ibis_doc_model::Rgb)> {
@@ -310,10 +305,8 @@ impl SlideEditor {
                 if c == column || sheet.cell(row, c).is_some_and(|x| !x.value.is_empty() || x.formula.is_some()) {
                     continue;
                 }
-                let formulas: Vec<Option<String>> = data.clone().map(|rr| sheet.cell(rr, c).and_then(|x| x.formula.clone())).collect();
-                let calculated = !formulas.is_empty() && formulas.iter().all(Option::is_some) && formulas.windows(2).all(|w| filled_down(w[0].as_ref().unwrap(), w[1].as_ref().unwrap(), 1));
-                if calculated && let Some(Some(last)) = formulas.last() {
-                    contents.push((row, c, CellInput::Formula(ibis_calc::formula::shift(last, 1, 0))));
+                if let Some((first, formula)) = sheet.tables[index].calculated_column_formula(&sheet, c) {
+                    contents.push((row, c, CellInput::Formula(ibis_calc::formula::shift(formula, i64::from(row - first), 0))));
                 }
             }
         } else if column == r.last_column + 1 {

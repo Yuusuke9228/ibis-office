@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use ibis_doc_model::{CellEdit, CellInput, CellRange, Command, SheetCommand, SheetTable};
+use ibis_doc_model::sheet_command::{PutCell, shift_cell_band_formula};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::table_member_range;
@@ -449,6 +450,7 @@ impl WorksheetHost<'_> {
             last_row: row,
             ..area
         };
+        let mut cells = Vec::new();
         let (mut commands, writes) = if let Some(always_insert) = insert {
             let last = area
                 .last_row
@@ -457,7 +459,6 @@ impl WorksheetHost<'_> {
                 .ok_or_else(|| {
                     HostError::new(1004, "Table cannot extend past the last worksheet row")
                 })?;
-            table.range.last_row = last;
             let extension = CellRange {
                 first_row: last,
                 last_row: last,
@@ -467,7 +468,33 @@ impl WorksheetHost<'_> {
                 extension.contains_cell(cell.row, cell.column)
                     && (!cell.value.is_empty() || cell.formula.is_some())
             });
-            if always_insert || content_below || row <= area.last_row {
+            let shifts = always_insert || content_below || row <= area.last_row;
+            let sheet_name = ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation())
+                .find_map(|(id, name)| (id == Some(worksheet)).then_some(name))
+                .unwrap_or_default();
+            for column in area.first_column..=area.last_column {
+                let Some((first, formula)) = table.calculated_column_formula(sheet, column) else {
+                    continue;
+                };
+                let anchor = row.saturating_sub(1).max(first);
+                let formula = ibis_calc::formula::shift(formula, i64::from(anchor - first), 0);
+                let (anchor, formula) = if shifts {
+                    (anchor + u32::from(anchor >= row),
+                     shift_cell_band_formula(&formula, sheet_name, sheet_name, changed, true, true))
+                } else {
+                    (anchor, formula)
+                };
+                cells.push(PutCell {
+                    row,
+                    column,
+                    input: CellInput::Formula(ibis_calc::formula::shift(
+                        &formula, i64::from(row) - i64::from(anchor), 0,
+                    )),
+                    style: None,
+                });
+            }
+            table.range.last_row = last;
+            if shifts {
                 self.prepare_partial_insert(
                     worksheet,
                     changed,
@@ -495,7 +522,11 @@ impl WorksheetHost<'_> {
                     })
                     .into_iter()
                     .collect();
-                (expansion, 0)
+                let writes = cells.len();
+                if writes > MAX_CELL_WRITES - self.writes {
+                    return Err(HostError::new(28, "VBA cell write limit exceeded"));
+                }
+                (expansion, writes)
             }
         } else {
             if area.first_row == area.last_row {
@@ -526,7 +557,7 @@ impl WorksheetHost<'_> {
             sheet: worksheet,
             index: table_index,
             table: Some(table),
-            cells: Vec::new(),
+            cells,
         }));
         self.apply_cell_edits(worksheet, Some(&[changed]), Vec::new(), 0, commands)?;
         self.writes += writes;
@@ -597,7 +628,63 @@ mod tests {
     use super::{CellRange, SheetTable};
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::{Command, Document, SheetCommand};
-    use ibis_formats::{Kind, blank};
+    use ibis_formats::{Kind, blank, blank_file, open};
+
+    #[test]
+    fn vba_list_rows_fill_calculated_columns_on_insert_and_append() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub Seed()
+    Dim sales As ListObject
+    Range("A1:D1").Value2 = Array("Units", "Doubled", "Fixed", "Override")
+    Range("A2:A4").Value2 = 3
+    Range("A8").Value2 = 11
+    Range("B2:B4").FormulaR1C1 = "=RC[-1]*2"
+    Range("C2:C4").Formula = "=$A$8*2"
+    Range("D2").Value2 = 9
+    Range("D3").Formula = "=A3*5"
+    Set sales = ActiveSheet.ListObjects.Add(xlSrcRange, Range("A1:D4"), , xlYes)
+    sales.Name = "Sales"
+End Sub
+
+Sub AddRows()
+    Dim sales As ListObject
+    Set sales = ActiveSheet.ListObjects("Sales")
+    sales.ListRows.Add Position:=1
+    Debug.Print Range("B2").Formula, Range("C2").Formula, IsEmpty(Range("D2").Value2)
+    sales.ListRows.Add Position:=3
+    Debug.Print Range("B4").Formula, Range("C4").Formula, IsEmpty(Range("D4").Value2)
+    sales.ListRows.Add AlwaysInsert:=False
+    Debug.Print Range("B7").Formula, Range("C7").Formula, IsEmpty(Range("D7").Value2)
+    Debug.Print Range("C2").Value2, Range("C7").Value2, sales.ListRows.Count
+End Sub
+
+Sub Inspect()
+    Debug.Print Range("B7").Formula, Range("C7").Formula, Range("C7").Value2, ActiveSheet.ListObjects("Sales").ListRows.Count
+End Sub
+"#;
+        run_workbook_macro(&mut document, worksheet, code, "Seed", &[]).unwrap();
+        let result = run_workbook_macro(&mut document, worksheet, code, "AddRows", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "=A2*2\t=$A$9*2\tTrue",
+            "=A4*2\t=$A$10*2\tTrue",
+            "=A7*2\t=$A$10*2\tTrue",
+            "22\t22\t6",
+        ]);
+        assert!(document.undo());
+        let result = run_workbook_macro(&mut document, worksheet, code, "Inspect", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["\t\t\t3"]);
+        assert!(document.redo());
+
+        let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let mut document = Document::new(reopened.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, worksheet, code, "Inspect", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["=A7*2\t=$A$10*2\t22\t6"]);
+    }
 
     #[test]
     fn vba_rename_table_column_updates_header_and_structured_formulas_and_undo() {

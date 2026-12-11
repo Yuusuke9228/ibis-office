@@ -1825,6 +1825,29 @@ impl SheetTable {
     pub fn object_name(&self) -> &str {
         self.object_name.as_deref().unwrap_or(&self.name)
     }
+
+    /// The first data row and its formula when the column is filled down consistently.
+    pub fn calculated_column_formula<'a>(&self, sheet: &'a Sheet, column: u32) -> Option<(u32, &'a str)> {
+        if !(self.range.first_column..=self.range.last_column).contains(&column) {
+            return None;
+        }
+        let first_row = self.range.first_row + self.header_rows;
+        let last_row = self.range.last_row.checked_sub(self.totals_rows)?;
+        if first_row > last_row {
+            return None;
+        }
+        let first = sheet.cell(first_row, column)?.formula.as_deref()?.trim_start_matches('=');
+        if first.is_empty() {
+            return None;
+        }
+        for row in (first_row + 1)..=last_row {
+            let formula = sheet.cell(row, column)?.formula.as_deref()?.trim_start_matches('=');
+            if ibis_calc::formula::shift(first, i64::from(row - first_row), 0) != formula {
+                return None;
+            }
+        }
+        Some((first_row, first))
+    }
 }
 
 /// A column's cell of a table's 集計行: its function (`sum`, `average`,

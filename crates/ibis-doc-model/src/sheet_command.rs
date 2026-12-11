@@ -2861,8 +2861,34 @@ fn move_chart(
     Ok(inverse)
 }
 
-fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange, down: bool, insert: bool) -> Result<Command, EditError> {
+/// Rewrite references that move with a cell insertion or deletion in a worksheet band.
+pub fn shift_cell_band_formula(
+    formula: &str, own_sheet: &str, target_sheet: &str, range: CellRange, down: bool, insert: bool,
+) -> String {
     use ibis_calc::formula::Axis as FAxis;
+    let (axis, at, count) = if down {
+        (FAxis::Rows, range.first_row, range.last_row - range.first_row + 1)
+    } else {
+        (FAxis::Columns, range.first_column, range.last_column - range.first_column + 1)
+    };
+    let delta = if insert { i64::from(count) } else { -i64::from(count) };
+    ibis_calc::formula::rewrite_references(formula, |area| {
+        let fits = if down {
+            !area.whole_rows && area.start.column.min(area.end.column) >= range.first_column
+                && area.start.column.max(area.end.column) <= range.last_column
+        } else {
+            !area.whole_columns && area.start.row.min(area.end.row) >= range.first_row
+                && area.start.row.max(area.end.row) <= range.last_row
+        };
+        if fits {
+            ibis_calc::formula::adjust_area(area, own_sheet, target_sheet, axis, at, delta)
+        } else {
+            Some(area.clone())
+        }
+    })
+}
+
+fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange, down: bool, insert: bool) -> Result<Command, EditError> {
     let inverse = snapshot(presentation);
     let index = workbook_index(presentation, slide)?;
     let name = presentation.workbook.as_ref().map(|w| w.sheets[index].name.clone()).unwrap_or_default();
@@ -2949,18 +2975,7 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
     let names: Vec<String> = presentation.workbook.as_ref().map(|w| w.sheets.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
     let changed = crate::sheet_ops::rewrite_formulas(presentation, &|own, f| {
         let own = names.get(own).map(String::as_str).unwrap_or("");
-        ibis_calc::formula::rewrite_references(f, |a| {
-            let fits = if down {
-                !a.whole_rows && a.start.column.min(a.end.column) >= range.first_column && a.start.column.max(a.end.column) <= range.last_column
-            } else {
-                !a.whole_columns && a.start.row.min(a.end.row) >= range.first_row && a.start.row.max(a.end.row) <= range.last_row
-            };
-            if !fits {
-                return Some(a.clone());
-            }
-            let axis = if down { FAxis::Rows } else { FAxis::Columns };
-            ibis_calc::formula::adjust_area(a, own, &name, axis, at, if insert { count as i64 } else { -(count as i64) })
-        })
+        shift_cell_band_formula(f, own, &name, range, down, insert)
     });
     let mut all = changed;
     all.extend(crate::sheet_calc::BookView::new(presentation).formula_cells());

@@ -5258,31 +5258,12 @@ pub(crate) fn number_text(v: f64) -> String {
 /// part (`xl/tables/tableN.xml`, with `tableParts` in the sheet), one whose
 /// range or columns changed rewritten there. Taking a table off
 /// (範囲に変換) is not saved yet.
-/// The calculated column formula for column `col_index` of `table` in `sheet`,
-/// when all data rows of that column have formulas that are vertical shifts of
-/// the first data row's formula (as Excel's `calculatedColumnFormula`).
-fn calculated_column_formula(sheet: &Sheet, table: &ibis_doc_model::SheetTable, col_index: usize) -> Option<String> {
-    let col = table.range.first_column + col_index as u32;
-    let first_row = table.range.first_row + table.header_rows;
-    let last_row = table.range.last_row.checked_sub(table.totals_rows)?;
-    if first_row > last_row {
-        return None;
-    }
-    let first = sheet.cell(first_row, col)?.formula.as_deref()?.trim_start_matches('=');
-    if first.is_empty() {
-        return None;
-    }
-    for row in (first_row + 1)..=last_row {
-        let f = sheet.cell(row, col)?.formula.as_deref()?.trim_start_matches('=');
-        if ibis_calc::formula::shift(first, (row - first_row) as i64, 0) != f {
-            return None;
-        }
-    }
-    Some(first.to_string())
-}
 
 fn table_calculated_formulas(sheet: &Sheet, table: &ibis_doc_model::SheetTable) -> Vec<Option<String>> {
-    (0..table.columns.len()).map(|i| calculated_column_formula(sheet, table, i)).collect()
+    (0..table.columns.len()).map(|i| {
+        table.calculated_column_formula(sheet, table.range.first_column + i as u32)
+            .map(|(_, formula)| formula.to_owned())
+    }).collect()
 }
 
 fn table_calculated_formulas_eq(old: &Sheet, new: &Sheet) -> bool {
