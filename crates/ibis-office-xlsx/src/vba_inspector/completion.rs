@@ -4146,6 +4146,7 @@ fn candidates(
                     }
                     if matches!(kind, Kind::TextBox | Kind::ComboBox) {
                         insert("Locked", "Boolean", CompletionItemKind::PROPERTY);
+                        insert("EnterFieldBehavior", "fmEnterFieldBehavior", CompletionItemKind::PROPERTY);
                         insert("MaxLength", "Long", CompletionItemKind::PROPERTY);
                         insert("AutoTab", "Boolean", CompletionItemKind::PROPERTY);
                         insert("TextLength", "Long", CompletionItemKind::PROPERTY);

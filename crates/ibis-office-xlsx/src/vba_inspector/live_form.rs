@@ -31,8 +31,9 @@ use crate::shell::editor::SlideEditor;
 use crate::shell::i18n::text;
 use crate::shell::icons::Material;
 use crate::vba_host::{
-    BoundFormInput, ControlKind, FormControlState, FormPicture, ListSelectionGesture, RuntimeForm,
-    WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, form_tab_accelerator,
+    BoundFormInput, ControlKind, FormControlState, FormFocusSelection, FormPicture,
+    ListSelectionGesture, RuntimeForm, TextEditing, WorkbookEventRuntime, WorkbookExecution,
+    WorkbookMacro, form_tab_accelerator,
 };
 
 pub(crate) struct LiveForm {
@@ -75,6 +76,32 @@ impl FormInput {
             return input.clone().into();
         }
         self.single.clone().into()
+    }
+
+    fn selection_input(&self, kind: ControlKind, editing: &TextEditing, mode: FormFocusSelection) -> Option<AnyInputState> {
+        (matches!(kind, ControlKind::TextBox | ControlKind::ComboBox { editable: true })
+            && (mode == FormFocusSelection::End || !editing.recall_selection))
+            .then(|| self.active(editing.multiline))
+    }
+}
+
+fn form_selection_input(
+    model: &RuntimeForm, inputs: &[Option<FormInput>], index: usize, mode: FormFocusSelection,
+) -> Option<AnyInputState> {
+    let control = model.controls.get(index)?;
+    inputs.get(index)?.as_ref()?.selection_input(control.kind, &control.editing, mode)
+}
+
+fn apply_form_input_selection(input: Option<AnyInputState>, mode: FormFocusSelection, cx: &mut App) {
+    let Some(input) = input else { return };
+    let range = |length| match mode {
+        FormFocusSelection::Tab => 0..length,
+        FormFocusSelection::End => length..length,
+    };
+    if let Some(state) = input.as_input() {
+        state.update(cx, |state, cx| state.set_selected_range(range(state.value().as_str().len()), cx));
+    } else if let Some(state) = input.as_textarea() {
+        state.update(cx, |state, cx| state.set_selected_range(range(state.value().as_str().len()), cx));
     }
 }
 
@@ -600,8 +627,12 @@ impl LiveForm {
             .observe_control_focus(self.focused_control(window, cx));
     }
 
-    fn take_requested_focus(&mut self, cx: &App) -> Option<(usize, FocusHandle)> {
-        let index = self.model.take_requested_focus()?;
+    fn take_requested_focus(&mut self, cx: &mut App) -> Option<(usize, FocusHandle)> {
+        let (index, selection) = self.model.take_requested_focus_with_selection()?;
+        if let Some(mode) = selection {
+            let input = form_selection_input(&self.model, &self.inputs, index, mode);
+            apply_form_input_selection(input, mode, cx);
+        }
         Some((index, self.control_focus_at(index, cx)?))
     }
 
@@ -1310,8 +1341,12 @@ impl ModalFormPrompt {
                 }
             }
         }
-        if let Some(index) = self.model.take_requested_focus() {
+        if let Some((index, selection)) = self.model.take_requested_focus_with_selection() {
             if let Some(input) = self.inputs.get(index).and_then(Option::as_ref) {
+                if let Some(mode) = selection {
+                    let input = form_selection_input(&self.model, &self.inputs, index, mode);
+                    apply_form_input_selection(input, mode, cx);
+                }
                 input
                     .active(self.model.controls[index].editing.multiline)
                     .focus_handle(cx)
@@ -2201,6 +2236,10 @@ impl SlideEditor {
                     && let Some(target) = form.tab_target(focused, key.modifiers.shift)
                     && let Some(handle) = form.control_focus_at(target, cx)
                 {
+                    if Some(target) != focused {
+                        let selection = form_selection_input(&form.model, &form.inputs, target, FormFocusSelection::Tab);
+                        apply_form_input_selection(selection, FormFocusSelection::Tab, cx);
+                    }
                     handle.focus(window, cx);
                 }
             }
@@ -2645,12 +2684,16 @@ impl SlideEditor {
             let backwards = key.modifiers.shift;
             let (target, can_leave) = form_tab_route(&form.model, focused, backwards);
             let local_handle = target.and_then(|index| form.control_focus_at(index, cx));
+            let local_selection = target.filter(|&index| Some(index) != focused).and_then(|index| {
+                form_selection_input(&form.model, &form.inputs, index, FormFocusSelection::Tab)
+            });
             if key.key == "tab" && can_leave
                 && self.focus_next_modeless_form(backwards, window, cx)
             {
                 return true;
             }
             if let Some(handle) = local_handle {
+                apply_form_input_selection(local_selection, FormFocusSelection::Tab, cx);
                 handle.focus(window, cx);
                 return true;
             }
@@ -2705,9 +2748,15 @@ impl SlideEditor {
                     return None;
                 }
                 let form = panel.modeless_forms.get(&id)?;
-                form.model.control_enabled(index).then(|| form.control_focus_at(index, cx)).flatten()
+                if !form.model.control_enabled(index) {
+                    return None;
+                }
+                let focus = form.control_focus_at(index, cx)?;
+                let selection = form_selection_input(&form.model, &form.inputs, index, FormFocusSelection::Tab);
+                Some((focus, selection))
             });
-            if live.as_ref() == Some(&focus) {
+            if let Some((current, selection)) = live && current == focus {
+                apply_form_input_selection(selection, FormFocusSelection::Tab, cx);
                 focus.focus(window, cx);
             }
         });
@@ -4325,6 +4374,62 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn enter_field_behavior_selects_or_recalls_text_in_form_widgets() {
+        use super::{ControlKind, FormInput, FormFocusSelection, TextEditing, apply_form_input_selection};
+        use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
+        use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
+        use gpui_kit::component::input::{InputState, TextareaState};
+        use ibis_formats::Kind;
+
+        static DRIVER: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &DRIVER)];
+        app_hooks::register(app_hooks::AppHooks { app_init: gpui_kit::component::init, drivers: &DRIVERS });
+        let mut app = HeadlessAppContext::new(std::sync::Arc::new(NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let home = app.open_window(size(px(900.), px(600.)), |window, cx| {
+            cx.new(|cx| SlideEditor::new(ibis_formats::blank(Kind::Workbook), window, cx))
+        }).unwrap();
+        app.update(|cx| {
+            home.update(cx, |_, window, cx| {
+                let text = "東😀京";
+                let single = cx.new(|cx| {
+                    let mut input = InputState::new(window, cx);
+                    input.set_value(text, window, cx);
+                    input
+                });
+                let multiline = cx.new(|cx| {
+                    let mut input = TextareaState::new(window, cx);
+                    input.set_value(text, window, cx);
+                    input
+                });
+                let form = FormInput {
+                    single: single.clone(), multiline: Some(multiline.clone()), wraps: std::cell::Cell::new(false),
+                };
+                let mut editing = TextEditing::default();
+                let kind = ControlKind::TextBox;
+                let mode = FormFocusSelection::Tab;
+                assert!(form.selection_input(ControlKind::RefEdit, &editing, mode).is_none());
+                apply_form_input_selection(form.selection_input(kind, &editing, mode), mode, cx);
+                assert_eq!(single.read(cx).selected_range(), 0..text.len());
+
+                let emoji = "東".len().."東😀".len();
+                single.update(cx, |input, cx| input.set_selected_range(emoji.clone(), cx));
+                editing.recall_selection = true;
+                apply_form_input_selection(form.selection_input(kind, &editing, mode), mode, cx);
+                assert_eq!(single.read(cx).selected_range(), emoji);
+
+                editing.recall_selection = false;
+                editing.multiline = true;
+                apply_form_input_selection(form.selection_input(kind, &editing, mode), mode, cx);
+                assert_eq!(multiline.read(cx).selected_range(), 0..text.len());
+                let mode = FormFocusSelection::End;
+                apply_form_input_selection(form.selection_input(kind, &editing, mode), mode, cx);
+                assert_eq!(multiline.read(cx).selected_range(), text.len()..text.len());
+            }).unwrap();
+        });
+    }
+
     #[test]
     fn vba_modeless_windows_route_close_to_their_own_form_instance() {
         use crate::ext::*;

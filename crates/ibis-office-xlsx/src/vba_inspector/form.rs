@@ -3502,6 +3502,7 @@ fn read_site_class_id(mut record: Reader<'_>) -> Option<[u8; 16]> {
 const MORPH_DEFAULT_FLAGS: u32 = 0x2c80_081b;
 const MORPH_TEXT_FLAGS: u32 = MORPH_DEFAULT_FLAGS | (1 << 14);
 const MORPH_ENTER_KEY: u32 = 1 << 20;
+const MORPH_ENTER_FIELD: u32 = 1 << 21;
 const MORPH_TAB_KEY: u32 = 1 << 22;
 const MORPH_COLUMN_HEADS: u32 = 1 << 10;
 const MORPH_WORD_WRAP: u32 = 1 << 23;
@@ -3839,6 +3840,7 @@ fn read_morph_control(
             multiline: text_box && flags & MORPH_MULTI_LINE != 0,
             password_char: if text_box && low & (1 << 9) != 0 { values[9] as u16 } else { 0 },
             enter_key_behavior: text_box && flags & MORPH_ENTER_KEY != 0,
+            recall_selection: flags & MORPH_ENTER_FIELD != 0,
             tab_key_behavior: text_box && flags & MORPH_TAB_KEY != 0,
             auto_tab: flags & MORPH_AUTO_TAB != 0,
             locked: values[0] & (1 << 2) != 0,
@@ -8500,6 +8502,29 @@ End Sub
         }
         data[9] = 3;
         assert!(read_morph_control(&mut Reader::new(&data), ControlKind::ListBox).is_err());
+    }
+
+    #[test]
+    fn reads_enter_field_behavior_from_text_box_and_combo_box_morph_flags() {
+        use super::{MORPH_ENTER_FIELD, MORPH_TEXT_FLAGS};
+        for (kind, display, flags) in [
+            (ControlKind::TextBox, 1, MORPH_TEXT_FLAGS),
+            (ControlKind::ComboBox { editable: true }, 3, MORPH_TEXT_FLAGS),
+        ] {
+            for recall in [false, true] {
+                let mut data = Vec::new();
+                let mask = 1_u32 | (1 << 6) | (1 << 8);
+                let bits = flags | if recall { MORPH_ENTER_FIELD } else { 0 };
+                for field in [mask, 0, bits] {
+                    data.extend(field.to_le_bytes());
+                }
+                data.extend([display, 0, 0, 0]);
+                data.extend(5080_u32.to_le_bytes());
+                data.extend(635_u32.to_le_bytes());
+                let (_, settings) = read_morph_control(&mut Reader::new(&data), kind).unwrap();
+                assert_eq!(settings.editing.recall_selection, recall);
+            }
+        }
     }
 
     #[test]

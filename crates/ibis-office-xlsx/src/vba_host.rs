@@ -428,6 +428,7 @@ pub(crate) struct TextEditing {
     pub multiline: bool,
     pub password_char: u16,
     pub enter_key_behavior: bool,
+    pub recall_selection: bool,
     pub tab_key_behavior: bool,
     pub auto_tab: bool,
     pub locked: bool,
@@ -768,8 +769,15 @@ impl FormVisibility {
 pub(crate) struct FormControlFocus {
     active: Option<usize>,
     requested: Option<usize>,
+    requested_selection: Option<FormFocusSelection>,
     entered: Option<usize>,
     value_before_update: Option<program_forms::FormEditValue>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FormFocusSelection {
+    Tab,
+    End,
 }
 
 impl RuntimeForm {
@@ -811,16 +819,20 @@ impl RuntimeForm {
     }
 
     pub(crate) fn take_requested_focus(&mut self) -> Option<usize> {
-        self.focus
-            .requested
-            .take()
-            .filter(|&index| self.control_enabled(index))
+        self.take_requested_focus_with_selection().map(|(index, _)| index)
+    }
+
+    pub(crate) fn take_requested_focus_with_selection(&mut self) -> Option<(usize, Option<FormFocusSelection>)> {
+        let selection = self.focus.requested_selection.take();
+        let index = self.focus.requested.take().filter(|&index| self.control_enabled(index))?;
+        Some((index, selection))
     }
 
     pub(crate) fn schedule_auto_tab(&mut self, index: usize) {
         if self.focus.active == Some(index) && self.focus.requested.is_none() {
             self.focus.requested = crate::vba_inspector::live_form::form_tab_target(self, Some(index), false)
                 .filter(|&target| target != index);
+            self.focus.requested_selection = self.focus.requested.map(|_| FormFocusSelection::Tab);
         }
     }
 
@@ -830,6 +842,7 @@ impl RuntimeForm {
         };
         self.focus.active = Some(target);
         self.focus.requested = Some(target);
+        self.focus.requested_selection = None;
         true
     }
 
@@ -2926,6 +2939,7 @@ impl WorksheetHost<'_> {
                     "Cannot focus an unavailable UserForm control",
                 ));
             }
+            form.focus.requested_selection = Some(FormFocusSelection::End);
             return Ok(Some(Value::Empty));
         }
         if name == "move" {
@@ -3151,6 +3165,9 @@ impl WorksheetHost<'_> {
             }
             "enterkeybehavior" if control.kind == ControlKind::TextBox => {
                 return Ok(Some(Value::Boolean(control.editing.enter_key_behavior)));
+            }
+            "enterfieldbehavior" if matches!(control.kind, ControlKind::TextBox | ControlKind::ComboBox { .. }) => {
+                Some(Value::Long(i32::from(control.editing.recall_selection)))
             }
             "passwordchar" if control.kind == ControlKind::TextBox => {
                 let unit = control.editing.password_char;
@@ -3606,6 +3623,14 @@ impl WorksheetHost<'_> {
                 }
                 ("enterkeybehavior", value) if control.kind == ControlKind::TextBox => {
                     control.editing.enter_key_behavior = address_flag(Some(&value), false)?;
+                    Vec::new()
+                }
+                ("enterfieldbehavior", value) if matches!(control.kind, ControlKind::TextBox | ControlKind::ComboBox { .. }) => {
+                    control.editing.recall_selection = match range_geometry_argument(Some(&value))? {
+                        Some(0) => false,
+                        Some(1) => true,
+                        _ => return Err(HostError::new(380, "Invalid EnterFieldBehavior")),
+                    };
                     Vec::new()
                 }
                 ("passwordchar", value) if control.kind == ControlKind::TextBox => {
@@ -8206,6 +8231,8 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmscrollbarsboth" => Value::Long(3),
         "fmcycleallforms" => Value::Long(0),
         "fmcyclecurrentform" => Value::Long(2),
+        "fmenterfieldbehaviorselectall" => Value::Long(0),
+        "fmenterfieldbehaviorrecallselection" => Value::Long(1),
         "fmmultiselectsingle" => Value::Integer(0),
         "fmmultiselectmulti" => Value::Integer(1),
         "fmmultiselectextended" => Value::Integer(2),
@@ -12208,6 +12235,14 @@ Sub FocusControls()
     Input1.SetFocus 1
     Debug.Print Err.Number
 End Sub
+Sub EnterFieldBehaviorProbe()
+    Debug.Print Input1.EnterFieldBehavior
+    Input1.EnterFieldBehavior = MSForms.fmEnterFieldBehaviorRecallSelection
+    On Error Resume Next
+    Input1.EnterFieldBehavior = 2
+    Debug.Print Err.Number, Input1.EnterFieldBehavior
+    Input1.SetFocus
+End Sub
 Sub HideRequestedFocus()
     Input1.SetFocus
     Frame1.Visible = False
@@ -12408,6 +12443,11 @@ End Sub
         assert_eq!(focus.immediate_output, ["5", "450"]);
         assert_eq!(form.take_requested_focus(), Some(3));
         assert_eq!(form.take_requested_focus(), None);
+        let behavior = macro_
+            .invoke_form(&mut document, worksheet, "EnterFieldBehaviorProbe", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(behavior.immediate_output, ["0", "380\t1"]);
+        assert_eq!(form.take_requested_focus_with_selection(), Some((3, Some(super::FormFocusSelection::End))));
         for (procedure, target) in [("FocusFrame", 3), ("FocusFirstChild", 4)] {
             macro_
                 .invoke_form(&mut document, worksheet, procedure, &mut form, &mut true)
