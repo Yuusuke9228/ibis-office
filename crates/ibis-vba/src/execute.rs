@@ -11835,6 +11835,20 @@ fn check_class_types(
     code: &ModuleCode,
     has_class: &impl Fn(&str) -> bool,
 ) -> Result<(), SourceError> {
+    fn check_name(
+        name: &str,
+        range: SourceRange,
+        has_class: &impl Fn(&str) -> bool,
+    ) -> Result<(), SourceError> {
+        if crate::syntax::host_type(name).is_none() && !has_class(name) {
+            return Err(SourceError {
+                range,
+                message: format!("Unknown or unsupported VBA type {name}"),
+            });
+        }
+        Ok(())
+    }
+
     fn check(
         kind: &Type,
         range: SourceRange,
@@ -11843,14 +11857,8 @@ fn check_class_types(
         if let Type::Array(element, _) = kind {
             return check(element, range, has_class);
         }
-        if let Type::Class(name) = kind
-            && crate::syntax::host_type(name).is_none()
-            && !has_class(name)
-        {
-            return Err(SourceError {
-                range,
-                message: format!("Unknown or unsupported VBA type {name}"),
-            });
+        if let Type::Class(name) = kind {
+            check_name(name, range, has_class)?;
         }
         Ok(())
     }
@@ -11913,6 +11921,9 @@ fn check_class_types(
             check(kind, procedure.return_range, has_class)?;
         }
         inspect(&procedure.body, has_class)?;
+    }
+    for (name, range) in &code.expression_classes {
+        check_name(name, *range, has_class)?;
     }
     Ok(())
 }

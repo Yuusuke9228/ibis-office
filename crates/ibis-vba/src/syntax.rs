@@ -644,6 +644,7 @@ pub(crate) struct ModuleCode {
     pub(crate) procedures: Vec<Procedure>,
     pub(crate) events: BTreeMap<String, Vec<Parameter>>,
     pub(crate) implements: BTreeMap<String, SourceRange>,
+    pub(crate) expression_classes: Vec<(String, SourceRange)>,
     external_type_of_operands: Vec<(TypeOfReceiver, TypeOfOperand)>,
 }
 
@@ -1062,6 +1063,7 @@ struct Parser<'a> {
     local_constants: Option<BTreeMap<String, ConstantValue>>,
     with_paths: Vec<Option<TypeOfPath>>,
     operands: ProcedureOperands,
+    expression_classes: Vec<(String, SourceRange)>,
     loops: Vec<ParserLoop>,
     procedure_end: &'static str,
     static_procedure: bool,
@@ -1108,6 +1110,7 @@ impl<'a> Parser<'a> {
             local_constants: None,
             with_paths: Vec::new(),
             operands: ProcedureOperands::default(),
+            expression_classes: Vec::new(),
             loops: Vec::new(),
             procedure_end: "Sub",
             static_procedure: false,
@@ -1257,6 +1260,7 @@ impl<'a> Parser<'a> {
             procedures: Vec::new(),
             events: BTreeMap::new(),
             implements: BTreeMap::new(),
+            expression_classes: Vec::new(),
             external_type_of_operands: Vec::new(),
         };
         self.skip_separators();
@@ -1505,6 +1509,7 @@ impl<'a> Parser<'a> {
             )?;
         }
         module.external_type_of_operands = external_operands;
+        module.expression_classes = self.expression_classes;
         module.default_types = self.default_types;
         module.compare_text = self.compare_text;
         module.enums = self.enums;
@@ -3462,11 +3467,14 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Word(word) if word.eq_ignore_ascii_case("New") => {
                 self.offset += 1;
+                let mut range = self.token().range;
                 let mut name = self.name()?;
                 if self.eat_punctuation('.') {
                     name.push('.');
                     name.push_str(&self.name()?);
                 }
+                range.end = self.tokens[self.offset - 1].range.end;
+                self.expression_classes.push((name.clone(), range));
                 Expression::New(name)
             }
             TokenKind::Word(word) if word.eq_ignore_ascii_case("TypeOf") => {
@@ -3476,9 +3484,18 @@ impl<'a> Parser<'a> {
                 let object = self.expression(31, depth + 1)?;
                 range.end = self.tokens[self.offset - 1].range.end;
                 self.word("Is")?;
+                let mut type_range = self.token().range;
                 let kind = self.type_spec()?;
-                if !matches!(kind, Type::Object | Type::Class(_)) {
-                    return Err(self.error("TypeOf Is requires an object type"));
+                type_range.end = self.tokens[self.offset - 1].range.end;
+                match &kind {
+                    Type::Class(name) => self.expression_classes.push((name.clone(), type_range)),
+                    Type::Object => {}
+                    _ => {
+                        return Err(SourceError {
+                            range: type_range,
+                            message: "TypeOf Is requires an object type".into(),
+                        });
+                    }
                 }
                 let mut operand = &object;
                 while let Expression::Group(inner) = operand {

@@ -3,6 +3,46 @@
 use ibis_vba::parse_module;
 
 #[test]
+fn expression_class_references_link_even_in_unreachable_code() {
+    for (statement, name) in [
+        ("Set item = New MissingClass", "MissingClass"),
+        ("If TypeOf item Is MissingClass Then Stop", "MissingClass"),
+        ("If TypeOf item Is Tools.Dictionary Then Stop", "Tools.Dictionary"),
+    ] {
+        let source = format!(
+            "Sub Main()\nEnd Sub\n\nPrivate Sub Uncalled()\nDim item As Object\nIf False Then\n{statement}\nEnd If\nEnd Sub"
+        );
+        let module = parse_module(&source).unwrap();
+        let diagnostic = module.validate_declarations(&[]).unwrap_err();
+        assert_eq!(&source[diagnostic.range.start..diagnostic.range.end], name);
+        assert_eq!(diagnostic.range.line, 7);
+        assert!(diagnostic.message.contains(&name.to_lowercase()));
+        let error = module.load().err().expect("the project may not start");
+        assert_eq!(error.number, 35);
+        assert_eq!(error.range, Some(diagnostic.range));
+    }
+}
+
+#[test]
+fn expression_class_references_resolve_classes_from_other_modules() {
+    let source = r#"
+Sub Main()
+    Dim item As Object
+    Set item = New Customer
+    Debug.Print TypeOf item Is Customer, TypeOf item Is Object
+End Sub
+"#;
+    let module = parse_module(source).unwrap();
+    module.validate_declarations(&["Customer".into()]).unwrap();
+    let result = module
+        .load_with_classes(&[("Customer", parse_module("").unwrap())])
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+    assert_eq!(result.immediate_output, ["True\tTrue"]);
+}
+
+#[test]
 fn implements_exposes_private_implementations_through_the_correct_interface_view() {
     let contract = parse_module(
         r#"

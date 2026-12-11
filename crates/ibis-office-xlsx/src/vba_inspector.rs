@@ -7047,6 +7047,49 @@ End Sub
     }
 
     #[test]
+    fn project_diagnostics_bind_expression_classes_to_the_current_reference_alias() {
+        let mut module = super::Module {
+            name: "Module1".into(),
+            kind: super::ModuleKind::Standard,
+            source: "Sub Main()\nEnd Sub".into(),
+            code_page: 1252,
+            compiler_constants: Default::default(),
+            draft: Some(
+                "Sub Main()\nDim item As Object\nIf TypeOf item Is Tools.Dictionary Then Stop\nEnd Sub"
+                    .into(),
+            ),
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let project = std::slice::from_ref(&module);
+        let report = super::project_diagnostic_report(project, &[], Default::default());
+        let [(owner, range)] = report.locations.as_slice() else {
+            panic!("Expected the missing project reference diagnostic: {:?}", report.messages);
+        };
+        assert_eq!(*owner, 0);
+        assert_eq!(&module.draft.as_deref().unwrap()[range.start..range.end], "Tools.Dictionary");
+        let reference = ibis_vba::AutomationClass {
+            name: "Tools.Dictionary".into(),
+            program_id: "Scripting.Dictionary".into(),
+            object_type: "Dictionary".into(),
+        };
+        assert!(
+            super::project_diagnostic_report(project, std::slice::from_ref(&reference), Default::default())
+                .locations
+                .is_empty()
+        );
+
+        module.draft = Some("Sub Main()\nDim item As Object\nSet item = New Wrong.Dictionary\nEnd Sub".into());
+        let report = super::project_diagnostic_report(&[module], &[reference], Default::default());
+        let [(0, range)] = report.locations.as_slice() else {
+            panic!("Expected a diagnostic for the incorrect alias: {:?}", report.messages);
+        };
+        assert_eq!(range.line, 3);
+        assert!(report.messages[0].contains("wrong.dictionary"));
+    }
+
+    #[test]
     fn grid_line_edits_route_whole_rows_and_columns_without_expanding_them() {
         use ibis_doc_model::{CellRange, Command, SheetCommand, SlideId, sheet_command::Axis};
         let sheet = SlideId(1);
