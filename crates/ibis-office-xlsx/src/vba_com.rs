@@ -20,7 +20,8 @@ use windows::{
                 SAFEARRAYBOUND, TKIND_DISPATCH, TKIND_INTERFACE, TYPEDESC,
             },
             Ole::{
-                DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
+                DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMDESCEX,
+                PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
                 PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, SafeArrayCreate, SafeArrayCreateVector, SafeArrayGetDim,
                 SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
                 SafeArrayGetVartype, SafeArrayPutElement, TYPEFLAG_FDUAL,
@@ -29,7 +30,8 @@ use windows::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
                 VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_ERROR,
                 VT_I1, VT_I2, VT_I4, VT_I8, VT_INT, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY,
-                VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_UNKNOWN, VT_VARIANT, VariantCopyInd,
+                VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_UNKNOWN, VT_VARIANT, VariantCopy,
+                VariantCopyInd,
             },
         },
     },
@@ -510,10 +512,11 @@ impl Objects {
             kind.validate_call(name, arguments)?;
         }
         let member = resolve_member(dispatch, name)?;
-        let (parameters, fixed) = inspect_object_member(dispatch, member, flags, |function| {
+        let (parameters, fixed, defaults) = inspect_object_member(dispatch, member, flags, |function| {
             let parameters = unsafe { supplied_writable_parameters(function, arguments.len()) }?;
             let fixed = unsafe { variadic_prefix(function) }?;
-            Ok(Some((parameters.unwrap_or_default(), fixed)))
+            let defaults = unsafe { optional_defaults(function, arguments) }?.unwrap_or_default();
+            Ok(Some((parameters.unwrap_or_default(), fixed, defaults)))
         })?.unwrap_or_default();
         let mut slots = vec![None; arrays.len()];
         for (position, kind, out) in parameters {
@@ -543,6 +546,7 @@ impl Objects {
             arrays,
             &slots,
             Some(self),
+            defaults,
         )?;
         Ok((self.decode_member_result(object, name, value)?, updates))
     }
@@ -567,13 +571,26 @@ impl Objects {
             kind.validate_call(name, arguments)?;
         }
         let member = resolve_member(dictionary, name)?;
+        let mut defaults = Vec::new();
         let fixed = self.cached_variadic_prefix(object, member, flags, || {
-            inspect_object_member(dictionary, member, flags, |function| {
-                unsafe { variadic_prefix(function) }.map(Some)
+            let metadata = inspect_object_member(dictionary, member, flags, |function| {
+                let prefix = unsafe { variadic_prefix(function) }?;
+                let defaults = unsafe { optional_defaults(function, arguments) }?;
+                Ok(Some((prefix, defaults)))
+            })?;
+            Ok(match metadata {
+                Some((prefix, None)) => Some(prefix),
+                Some((_, Some(declared))) => {
+                    defaults = declared;
+                    None
+                }
+                None => None,
             })
         })?;
         let arguments = pack_variadic_arguments(arguments, fixed)?;
-        let value = invoke_id(dictionary, member, flags, arguments.iter().rev(), Some(self))?;
+        let value = invoke_id_with_defaults(
+            dictionary, member, flags, arguments.iter().rev(), Some(self), defaults,
+        )?;
         self.decode_member_result(object, name, value).map(Some)
     }
 
@@ -814,6 +831,100 @@ fn is_visible_parameter(parameter: &ELEMDESC) -> bool {
     flags & (PARAMFLAG_FRETVAL.0 | PARAMFLAG_FLCID.0) == 0
 }
 
+struct ArgumentDefault {
+    position: usize,
+    value: Variant,
+    by_ref: Option<VARENUM>,
+    decimal: Option<DECIMAL>,
+}
+
+/// Copy omitted defaults while their containing ITypeInfo descriptor is alive.
+/// An empty returned list still means the signature has declared defaults.
+unsafe fn optional_defaults(
+    function: &FUNCDESC,
+    arguments: &[Value],
+) -> Result<Option<Vec<ArgumentDefault>>, HostError> {
+    let mut defaults = None;
+    let mut text_bytes = 0usize;
+    let params = unsafe { parameter_descriptors(function) }?;
+    for (position, parameter) in params.iter().filter(|p| is_visible_parameter(p)).enumerate() {
+        let data = unsafe { parameter.Anonymous.paramdesc };
+        if data.wParamFlags.0 & PARAMFLAG_FHASDEFAULT.0 == 0 {
+            continue;
+        }
+        if function.cParamsOpt == -1 {
+            return Err(HostError::new(440, "COM varargs cannot declare defaults"));
+        }
+        let defaults = defaults.get_or_insert_with(Vec::new);
+        if arguments.get(position).is_some_and(|value| *value != Value::Missing) {
+            continue;
+        }
+        let extended = data.pparamdescex;
+        let size = unsafe { extended.cast::<u32>().as_ref() };
+        if !size.is_some_and(|&size| size as usize >= std::mem::size_of::<PARAMDESCEX>()) {
+            return Err(HostError::new(440, "Invalid COM default descriptor"));
+        }
+        let raw = unsafe { &(*extended).varDefaultValue };
+        let payload = unsafe { &raw.Anonymous.Anonymous };
+        let kind = payload.vt;
+        text_bytes = text_bytes.saturating_add(default_text_size(payload)?);
+        if text_bytes > MAX_ARRAY_TEXT_BYTES {
+            return Err(HostError::new(14, "COM default strings exceed the execution limit"));
+        }
+        let pointer_kind = if parameter.tdesc.vt == VT_PTR {
+            unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
+                .ok_or_else(|| HostError::new(440, "Missing COM default reference type"))?
+                .vt
+        } else {
+            VT_EMPTY
+        };
+        let writable = data.wParamFlags.0 & PARAMFLAG_FOUT.0 != 0;
+        if writable && pointer_kind == VT_EMPTY {
+            return Err(HostError::new(440, "Invalid COM writable default type"));
+        }
+        if writable && data.wParamFlags.0 & PARAMFLAG_FIN.0 == 0 {
+            return Err(HostError::new(440, "COM output-only parameter cannot have an input default"));
+        }
+        let by_ref = (writable || pointer_kind == VT_VARIANT || is_default_scalar(pointer_kind))
+            .then_some(pointer_kind);
+        if let Some(expected) = by_ref
+            && expected != VT_VARIANT && expected != kind
+            && !matches!((expected, kind), (VT_INT, VT_I4) | (VT_I4, VT_INT) | (VT_UINT, VT_UI4) | (VT_UI4, VT_UINT))
+        {
+            return Err(HostError::new(13, "COM ByRef default type mismatch"));
+        }
+        let decimal = (by_ref == Some(VT_DECIMAL)).then(|| {
+            let mut decimal = unsafe { raw.Anonymous.decVal };
+            decimal.wReserved = 0;
+            decimal
+        });
+        let mut value = Variant(VARIANT::default());
+        unsafe { VariantCopy(&mut value.0, raw) }
+            .map_err(|error| HostError::new(440, error.to_string()))?;
+        defaults.push(ArgumentDefault { position, value, by_ref, decimal });
+    }
+    Ok(defaults)
+}
+
+fn is_default_scalar(kind: VARENUM) -> bool {
+    matches!(
+        kind,
+        VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_INT | VT_UINT
+            | VT_R4 | VT_R8 | VT_DATE | VT_CY | VT_DECIMAL | VT_BOOL | VT_ERROR | VT_BSTR
+    )
+}
+
+fn default_text_size(value: &VARIANT_0_0) -> Result<usize, HostError> {
+    match value.vt {
+        VT_BSTR => Ok(unsafe { SysStringByteLen(&value.Anonymous.bstrVal) } as usize),
+        VT_EMPTY | VT_NULL => Ok(0),
+        VT_DISPATCH if unsafe { value.Anonymous.pdispVal.is_none() } => Ok(0),
+        VT_UNKNOWN if unsafe { value.Anonymous.punkVal.is_none() } => Ok(0),
+        kind if is_default_scalar(kind) => Ok(0),
+        _ => Err(HostError::new(13, "Unsupported COM default value")),
+    }
+}
+
 /// The caller must keep the complete COM descriptor alive.
 unsafe fn variadic_prefix(function: &FUNCDESC) -> Result<Option<usize>, HostError> {
     if function.cParamsOpt != -1 {
@@ -1004,10 +1115,68 @@ fn invoke_id<'a>(
     arguments: impl Iterator<Item = &'a Value>,
     objects: Option<&Objects>,
 ) -> Result<Variant, HostError> {
+    invoke_id_with_defaults(object, member, flags, arguments, objects, Vec::new())
+}
+
+fn invoke_id_with_defaults<'a>(
+    object: &IDispatch,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    arguments: impl Iterator<Item = &'a Value>,
+    objects: Option<&Objects>,
+    defaults: Vec<ArgumentDefault>,
+) -> Result<Variant, HostError> {
     let mut arguments = arguments
         .map(|value| Variant::from_value_with_objects(value, objects))
         .collect::<Result<Vec<_>, _>>()?;
-    dispatch(object, member, flags, &mut arguments)
+    dispatch_with_defaults(object, member, flags, &mut arguments, defaults)
+}
+
+fn dispatch_with_defaults(
+    object: &IDispatch,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    arguments: &mut Vec<Variant>,
+    mut defaults: Vec<ArgumentDefault>,
+) -> Result<Variant, HostError> {
+    let required = defaults.last().map_or(0, |entry| entry.position + 1);
+    let padding = required.saturating_sub(arguments.len());
+    if padding != 0 {
+        // The logical trailing arguments precede the supplied arguments on the COM wire.
+        arguments.splice(..0, (0..padding).map(|_| {
+            Variant::from_parts(VT_ERROR, VARIANT_0_0_0 { scode: DISP_E_PARAMNOTFOUND.0 })
+        }));
+    }
+    for entry in &mut defaults {
+        let index = arguments.len() - 1 - entry.position;
+        arguments[index] = if let Some(kind) = entry.by_ref {
+            // This temporary default is not attached to a VBA variable. Its
+            // owner lives until Invoke returns, even if COM changes the value.
+            Variant::from_parts(
+                VARENUM(kind.0 | VT_BYREF.0),
+                VARIANT_0_0_0 {
+                    byref: reference_pointer(&mut entry.value, kind, entry.decimal.as_mut()),
+                },
+            )
+        } else {
+            std::mem::replace(&mut entry.value, Variant(VARIANT::default()))
+        };
+    }
+    dispatch(object, member, flags, arguments)
+}
+
+fn reference_pointer(
+    owner: &mut Variant,
+    kind: VARENUM,
+    decimal: Option<&mut DECIMAL>,
+) -> *mut std::ffi::c_void {
+    if let Some(decimal) = decimal {
+        (decimal as *mut DECIMAL).cast()
+    } else if kind == VT_VARIANT {
+        (&raw mut owner.0).cast()
+    } else {
+        unsafe { (&raw mut (*owner.0.Anonymous.Anonymous).Anonymous).cast() }
+    }
 }
 
 fn dispatch(
@@ -1128,7 +1297,9 @@ fn invoke_references(
     slots: &[(i16, bool)],
     objects: Option<&Objects>,
 ) -> Result<(Value, Vec<Value>), HostError> {
-    let (value, outputs) = dispatch_references(object, member, flags, arguments, references, values, slots, objects)?;
+    let (value, outputs) = dispatch_references(
+        object, member, flags, arguments, references, values, slots, objects, Vec::new(),
+    )?;
     Ok((value.into_value_with_objects(objects)?, outputs))
 }
 
@@ -1142,6 +1313,7 @@ fn dispatch_references(
     values: &[&Value],
     slots: &[(i16, bool)],
     objects: Option<&Objects>,
+    defaults: Vec<ArgumentDefault>,
 ) -> Result<(Variant, Vec<Value>), HostError> {
     if arguments.len() != references.len() || values.len() != slots.len() {
         return Err(HostError::new(450, "Invalid COM argument mapping"));
@@ -1210,14 +1382,8 @@ fn dispatch_references(
         .zip(&mut decimals)
         .zip(slots)
         .map(|((owner, decimal), &(kind, _))| {
-            let pointer: *mut std::ffi::c_void = if let Some(decimal) = decimal {
-                (decimal as *mut DECIMAL).cast()
-            } else if kind as u16 == VT_VARIANT.0 {
-                (&raw mut owner.0).cast()
-            } else {
-                unsafe { (&raw mut (*owner.0.Anonymous.Anonymous).Anonymous).cast() }
-            };
-            (VARENUM(kind as u16), pointer)
+            let kind = VARENUM(kind as u16);
+            (kind, reference_pointer(owner, kind, decimal.as_mut()))
         })
         .collect();
     let mut encoded = arguments
@@ -1237,7 +1403,7 @@ fn dispatch_references(
             ))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let result = dispatch(object, member, flags, &mut encoded)?;
+    let result = dispatch_with_defaults(object, member, flags, &mut encoded, defaults)?;
     drop(encoded);
     let updates = owners
         .into_iter()
@@ -1999,6 +2165,100 @@ mod tests {
         Ok(())
     }
 
+    fn inspect_default_fixture(member: i32, params: &DISPPARAMS) -> windows::core::Result<()> {
+        if params.cArgs != 4 || params.cNamedArgs != 0 || params.rgvarg.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        let wire = unsafe { std::slice::from_raw_parts(params.rgvarg, 4) };
+        let [output, optional, text, fixed] = wire else { unreachable!() };
+        let decode = |value| {
+            unsafe { Variant::decode_raw(value, 0, &mut ArrayBudget::default()) }
+                .map_err(|_| windows::core::Error::from(E_INVALIDARG))
+        };
+        let (expected_text, expected_optional) = if member == 17 {
+            ("既定\0値", Value::Missing)
+        } else {
+            ("provided", Value::Error(2042))
+        };
+        if decode(fixed)? != Value::Long(31)
+            || decode(text)? != Value::Text(expected_text.into())
+            || decode(optional)? != expected_optional
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        let output = unsafe { &*output.Anonymous.Anonymous };
+        if output.vt != VARENUM(VT_I4.0 | VT_BYREF.0) {
+            return Err(DISP_E_TYPEMISMATCH.into());
+        }
+        let output = unsafe { output.Anonymous.byref.cast::<i32>().as_mut() }.ok_or(E_INVALIDARG)?;
+        if *output != 23 {
+            return Err(E_INVALIDARG.into());
+        }
+        *output = 45;
+        Ok(())
+    }
+
+    #[test]
+    fn com_defaults_fill_omissions_and_keep_explicit_errors_and_descriptor_values() {
+        use windows::Win32::System::{
+            Com::{ELEMDESC_0, TYPEDESC_0},
+            Ole::{PARAMDESC, PARAMFLAGS, PARAMFLAG_FOPT},
+        };
+
+        let make_default = |value| PARAMDESCEX {
+            cBytes: std::mem::size_of::<PARAMDESCEX>() as u32,
+            varDefaultValue: Variant::from_value(&value).unwrap().into_raw(),
+        };
+        let mut text = make_default(Value::Text("既定\0値".into()));
+        let mut number = make_default(Value::Long(23));
+        let mut long = TYPEDESC { vt: VT_I4, ..Default::default() };
+        let element = |tdesc, flags: u16, default| ELEMDESC {
+            tdesc,
+            Anonymous: ELEMDESC_0 {
+                paramdesc: PARAMDESC { pparamdescex: default, wParamFlags: PARAMFLAGS(flags) },
+            },
+        };
+        let ty = |vt| TYPEDESC { vt, ..Default::default() };
+        let default_input = PARAMFLAG_FIN.0 | PARAMFLAG_FHASDEFAULT.0 | PARAMFLAG_FOPT.0;
+        let mut parameters = [
+            element(ty(VT_I4), PARAMFLAG_FIN.0, std::ptr::null_mut()),
+            element(ty(VT_BSTR), default_input, &mut text),
+            element(ty(VT_VARIANT), PARAMFLAG_FOPT.0, std::ptr::null_mut()),
+            element(
+                TYPEDESC { vt: VT_PTR, Anonymous: TYPEDESC_0 { lptdesc: &mut long } },
+                default_input | PARAMFLAG_FOUT.0,
+                &mut number,
+            ),
+            element(ty(VT_I4), PARAMFLAG_FRETVAL.0, std::ptr::null_mut()),
+        ];
+        let function = FUNCDESC {
+            cParams: parameters.len() as i16,
+            cParamsOpt: 3,
+            lprgelemdescParam: parameters.as_mut_ptr(),
+            ..Default::default()
+        };
+        let dispatch: IDispatch = ArrayEditor.into();
+        let omitted = [Value::Long(31)];
+        let defaults = unsafe { optional_defaults(&function, &omitted) }.unwrap().unwrap();
+        assert_eq!(defaults.iter().map(|entry| entry.position).collect::<Vec<_>>(), [1, 3]);
+        invoke_id_with_defaults(&dispatch, 17, DISPATCH_METHOD, omitted.iter().rev(), None, defaults)
+            .unwrap();
+
+        let provided = [Value::Long(31), Value::Text("provided".into()), Value::Error(2042)];
+        let defaults = unsafe { optional_defaults(&function, &provided) }.unwrap().unwrap();
+        assert_eq!(defaults.iter().map(|entry| entry.position).collect::<Vec<_>>(), [3]);
+        let (_, updated) = dispatch_references(
+            &dispatch, 18, DISPATCH_METHOD, &provided, &[None; 3], &[], &[], None, defaults,
+        ).unwrap();
+        assert!(updated.is_empty());
+        let raw = unsafe { &*number.varDefaultValue.Anonymous.Anonymous };
+        assert_eq!(unsafe { raw.Anonymous.lVal }, 23);
+        let literal = unsafe {
+            Variant::decode_raw(&text.varDefaultValue, 0, &mut ArrayBudget::default())
+        }.unwrap();
+        assert_eq!(literal, Value::Text("既定\0値".into()));
+    }
+
     #[implement(IDispatch)]
     struct ArrayEditor;
 
@@ -2036,6 +2296,9 @@ mod tests {
             let parameters = unsafe { parameters.as_ref() }.ok_or(E_INVALIDARG)?;
             if matches!(member, 13..=16) {
                 return inspect_variadic_fixture(member, parameters);
+            }
+            if matches!(member, 17 | 18) {
+                return inspect_default_fixture(member, parameters);
             }
             if parameters.cArgs != 2 || parameters.rgvarg.is_null() {
                 return Err(E_INVALIDARG.into());
