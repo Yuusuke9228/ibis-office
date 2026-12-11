@@ -1268,6 +1268,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Height", "Variant"),
                     property("RowHeight", "Variant"),
                     property("ColumnWidth", "Variant"),
+                    property("UseStandardHeight", "Variant"),
+                    property("UseStandardWidth", "Variant"),
                     property("AutoFit", "Sub"),
                     member("EntireRow", Range),
                     member("EntireColumn", Range),

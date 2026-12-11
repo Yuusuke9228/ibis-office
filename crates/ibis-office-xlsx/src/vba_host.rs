@@ -9218,6 +9218,8 @@ impl Host for WorksheetHost<'_> {
                         | "showdetail"
                         | "rowheight"
                         | "columnwidth"
+                        | "usestandardheight"
+                        | "usestandardwidth"
                         | "countlarge"
                         | "top"
                         | "left"
@@ -9887,6 +9889,16 @@ impl Host for WorksheetHost<'_> {
         if let Some(class) = self.ranges.opened_workbooks.class(object) {
             if class == "Range" && name == "copy" {
                 return self.copy_open_workbook_range(object, arguments);
+            }
+            if class == "Range" && matches!(
+                name, "width" | "height" | "top" | "left" | "rowheight" | "columnwidth"
+                    | "usestandardheight" | "usestandardwidth"
+            ) {
+                let (value, work) = self.ranges.opened_workbooks.range_dimension(
+                    object, name, arguments, self.geometry_work,
+                )?;
+                self.geometry_work = work;
+                return Ok(value);
             }
             let settings = open_workbooks::ReadSettings {
                 formula: (formula_local::canonical_member(name).is_some()
@@ -10759,16 +10771,19 @@ impl Host for WorksheetHost<'_> {
                     .collect();
                 return self.register_range(worksheet, expanded.into(), RangeView::Cells);
             }
-            "rowheight" | "columnwidth" if range.view != RangeView::Areas => {
+            "rowheight" | "columnwidth" | "usestandardheight" | "usestandardwidth"
+                if range.view != RangeView::Areas =>
+            {
                 if !arguments.is_empty() {
                     return Err(HostError::new(450, "Range size takes no arguments"));
                 }
-                let axis = if name == "rowheight" {
+                let axis = if matches!(name, "rowheight" | "usestandardheight") {
                     Axis::Rows
                 } else {
                     Axis::Columns
                 };
-                return self.axis_size(worksheet, &areas, axis).map(Some);
+                let standard = matches!(name, "usestandardheight" | "usestandardwidth");
+                return self.axis_size(worksheet, &areas, axis, standard).map(Some);
             }
             "hidden" if range.view != RangeView::Areas => {
                 return self
@@ -11709,6 +11724,8 @@ impl Host for WorksheetHost<'_> {
                 | "showdetail"
                 | "rowheight"
                 | "columnwidth"
+                | "usestandardheight"
+                | "usestandardwidth"
                 | "pagebreak"
                 | "mergecells"
         ) || !arguments.is_empty()
@@ -11725,12 +11742,18 @@ impl Host for WorksheetHost<'_> {
         if let Some(property) = RangeStyleProperty::from_member(name) {
             return self.set_range_style_property(&range, property, &value);
         }
-        if matches!(name, "rowheight" | "columnwidth") {
-            let axis = if name == "rowheight" {
+        if matches!(name, "rowheight" | "columnwidth" | "usestandardheight" | "usestandardwidth") {
+            let axis = if matches!(name, "rowheight" | "usestandardheight") {
                 Axis::Rows
             } else {
                 Axis::Columns
             };
+            if matches!(name, "usestandardheight" | "usestandardwidth") {
+                if address_flag(Some(&value), false)? {
+                    self.reset_axis_size(&range, axis)?;
+                }
+                return Ok(());
+            }
             return self.set_axis_size(&range, axis, &value);
         }
         if name == "hidden" {
@@ -17946,6 +17969,53 @@ End Sub
         assert!(workbook.undo());
         let sheet = sheet_of_slide(workbook.presentation().slide(id).unwrap()).unwrap();
         assert!(sheet.cell(1, 1).is_none_or(|cell| cell.formula.is_none()));
+    }
+
+    #[test]
+    fn vba_range_use_standard_dimensions_reset_custom_sizes_and_reopen() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub SetSizes()
+    Range("A1").ColumnWidth = 24
+    Range("A1").RowHeight = 34
+End Sub
+
+Sub ResetSizes()
+    Debug.Print Range("A1").UseStandardHeight, Range("A1").UseStandardWidth
+    Debug.Print IsNull(Range("A1:B2").UseStandardHeight), IsNull(Range("A1:B2").UseStandardWidth)
+    Range("A1").UseStandardWidth = False
+    Debug.Print Range("A1").UseStandardWidth
+    Range("A1:B2").UseStandardHeight = True
+    Range("A1:B2").UseStandardWidth = True
+    ReadSizes
+    ActiveSheet.Protect
+    On Error Resume Next
+    Range("A1").UseStandardWidth = True
+    Debug.Print Err.Number
+    ActiveSheet.Unprotect
+End Sub
+
+Sub ReadSizes()
+    Debug.Print Range("A1:B2").UseStandardHeight, Range("A1:B2").UseStandardWidth
+End Sub
+"#;
+        run_workbook_macro(&mut workbook, sheet, source, "SetSizes", &[]).unwrap();
+        let result = run_workbook_macro(&mut workbook, sheet, source, "ResetSizes", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False\tFalse", "True\tTrue", "False", "True\tTrue", "1004"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(ibis_formats::open(saved).unwrap().presentation);
+        let restored = sheet_of_slide(&reopened.presentation().slides[0]).unwrap();
+        assert!(!restored.custom_rows.contains(&0));
+        assert!(!restored.custom_columns.contains(&0));
+        let sheet2 = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet2, source, "ReadSizes", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue"]);
+        assert!(workbook.undo());
+        let original = sheet_of_slide(&workbook.presentation().slides[0]).unwrap();
+        assert!(original.custom_rows.contains(&0));
+        assert!(original.custom_columns.contains(&0));
     }
 
     #[test]

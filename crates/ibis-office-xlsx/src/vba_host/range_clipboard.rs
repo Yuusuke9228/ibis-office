@@ -700,15 +700,21 @@ impl WorksheetHost<'_> {
         available_text: usize,
     ) -> Result<(CellPastePlan, usize), HostError> {
         let clip = &copied.clip;
+        let copying_formulas = matches!(
+            options.paste_type,
+            PasteType::All | PasteType::AllExceptBorders | PasteType::Formulas | PasteType::FormulasAndNumberFormats
+        );
+        let names = copied.linked_source.as_ref().filter(|_| copying_formulas)
+            .and_then(LinkedSource::constant_names).filter(|source| !source.names.is_empty());
         if clip.foreign {
             let depends_on_workbook = |formula: &String, qualify_sheets: bool| {
+                let known_name = |name: &str| qualify_sheets && names.as_ref().is_some_and(|source| {
+                    source.names.iter().any(|candidate| candidate.name.eq_ignore_ascii_case(name))
+                });
                 !ibis_calc::formula::parse(formula.trim_start_matches('='))
-                    .is_ok_and(|expr| transferable_formula(&expr, qualify_sheets))
+                    .is_ok_and(|expr| transferable_formula(&expr, qualify_sheets, &known_name))
             };
-            if matches!(
-                options.paste_type,
-                PasteType::All | PasteType::AllExceptBorders | PasteType::Formulas | PasteType::FormulasAndNumberFormats
-            ) && clip.cells.iter().filter_map(|source| source.cell.formula.as_ref())
+            if copying_formulas && clip.cells.iter().filter_map(|source| source.cell.formula.as_ref())
                 .any(|formula| depends_on_workbook(formula, true))
             {
                 return Err(HostError::new(1004, "Use PasteSpecial Values for a formula with workbook-specific references"));
@@ -772,7 +778,18 @@ impl WorksheetHost<'_> {
             && !dependencies.is_empty()
             && let Some(link) = self.plan_external_cache(external, &dependencies, dependencies.cache(external)?)?
         {
-            plan.prepend_external_link(link);
+            plan.prepend_metadata(vec![link]);
+        }
+        if let Some(names) = &names {
+            let formulas = plan.cells.iter().filter_map(|cell| match &cell.input {
+                ibis_doc_model::CellInput::Formula(formula) => Some(formula.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let (commands, name_bytes) = self.plan_copied_names(
+                worksheet, names, &formulas, available_text - text_bytes,
+            )?;
+            plan.prepend_metadata(commands);
+            text_bytes += name_bytes;
         }
         Ok((plan, text_bytes))
     }

@@ -335,6 +335,39 @@ impl OpenWorkbooks {
         })
     }
 
+    pub(super) fn range_dimension(
+        &self,
+        handle: ObjectHandle,
+        name: &str,
+        arguments: &[Value],
+        work: usize,
+    ) -> Result<(Option<Value>, usize), HostError> {
+        use ibis_doc_model::sheet_command::Axis;
+        use super::axis_visibility::{measure_axis_points, measure_axis_size};
+
+        let (book, kind) = self.object(handle).ok_or_else(closed)?;
+        let ObjectKind::Range(index, areas, _) = kind else { return Ok((None, work)) };
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Range dimensions take no arguments"));
+        }
+        let book = self.book(*book)?;
+        let sheet = sheet(book, *index)?;
+        let axis = if matches!(name, "height" | "top" | "rowheight" | "usestandardheight") {
+            Axis::Rows
+        } else {
+            Axis::Columns
+        };
+        let (value, work) = if matches!(name, "height" | "width" | "top" | "left") {
+            measure_axis_points(sheet, areas[0], axis, matches!(name, "top" | "left"), work)?
+        } else {
+            measure_axis_size(
+                &book.model, sheet, areas, axis,
+                matches!(name, "usestandardheight" | "usestandardwidth"), work,
+            )?
+        };
+        Ok((Some(value), work))
+    }
+
     pub(super) fn read_only(&self, handle: ObjectHandle) -> HostError {
         self.object(handle)
             .and_then(|(book, _)| self.book(*book).ok())
@@ -434,6 +467,25 @@ impl OpenWorkbooks {
                 }
                 ("index", []) => Value::Long(index as i32 + 1),
                 ("parent", []) => Value::Object(book),
+                ("next" | "previous", []) => {
+                    let adjacent = if name == "next" { index.checked_add(1) } else { index.checked_sub(1) };
+                    let Some((index, tab)) = adjacent.and_then(|index| model.sheets.get(index).map(|tab| (index, tab))) else {
+                        return Ok(Some(Value::Nothing));
+                    };
+                    if tab.other || tab.worksheet_id().is_none() {
+                        return Err(chart_sheet_unavailable());
+                    }
+                    self.register(book, ObjectKind::Worksheet(index))?
+                }
+                ("standardheight", []) => Value::Double(
+                    sheet(state, index)?.default_row as f64 / ibis_doc_model::EMU_PER_POINT as f64,
+                ),
+                ("standardwidth", []) => Value::Double(
+                    super::axis_visibility::column_width_characters(&state.model, sheet(state, index)?.default_column),
+                ),
+                ("next" | "previous" | "standardheight" | "standardwidth", _) => {
+                    return Err(HostError::new(450, "Worksheet properties take no arguments"));
+                }
                 ("names", args) => return self.names(book, Some(index), "names", args),
                 ("cells", _) => self.cells(book, index, args)?,
                 ("rows" | "columns", _) => {
@@ -1107,7 +1159,13 @@ Sub Seed()
     Set lookup = Worksheets.Add(After:=Worksheets(1))
     lookup.Name = "Lookup"
     lookup.Range("A1").Value2 = 40
+    lookup.StandardWidth = 18
+    lookup.Visible = xlSheetHidden
     Worksheets(1).Range("D1").Formula = "=Lookup!$A$1+2"
+    ThisWorkbook.Names.Add Name:="PricingConstant", RefersTo:="=25*2"
+    Worksheets(1).Range("E1").Formula = "=PricingConstant+3"
+    ThisWorkbook.Names.Add Name:="TaxConstant", RefersTo:="=4"
+    Worksheets(1).Range("F1").Formula = "=TaxConstant+3"
 End Sub
 "#;
         super::super::run_workbook_macro(&mut source, sheet, seed, "Seed", &[]).unwrap();
@@ -1123,6 +1181,13 @@ Sub CopyIn()
     Dim external As Workbook, origin As Worksheet
     Set external = Workbooks.Open(Filename:="Source.xlsx", ReadOnly:=True)
     Set origin = external.Worksheets(1)
+    Debug.Print origin.Previous Is Nothing, origin.Next Is external.Worksheets("Lookup")
+    Debug.Print origin.Next.Previous Is origin, origin.Next.Next Is Nothing, origin.Next.Visible
+    Debug.Print origin.Next.StandardWidth > origin.StandardWidth, origin.StandardHeight > 0
+    With origin.Range("B2")
+        Debug.Print .Left > 0, .Top > 0, .Height = .RowHeight, .ColumnWidth > 0
+        Debug.Print .UseStandardHeight, .UseStandardWidth
+    End With
     origin.Range("A1:B1").Copy Destination:=Range("D2")
     Debug.Print Range("D2").Value2, Range("E2").Formula, Range("E2").Value2, Range("D2").Font.Bold
     origin.Range("A1:C1").Copy
@@ -1138,6 +1203,18 @@ Sub CopyIn()
     On Error GoTo 0
     origin.Range("D1").Copy Destination:=Range("D3")
     Debug.Print Range("D3").Value2, InStr(Range("D3").Formula, "Source.xlsx") > 0
+    origin.Range("E1").Copy Destination:=Range("E3")
+    origin.Range("E1").Copy Destination:=Range("F3")
+    Debug.Print Range("E3").Value2, Range("F3").Value2, ThisWorkbook.Names.Item("PricingConstant").RefersTo
+    ThisWorkbook.Names.Add Name:="TaxConstant", RefersTo:="=100"
+    On Error Resume Next
+    origin.Range("F1").Copy Destination:=Range("G3")
+    Debug.Print Err.Number, IsEmpty(Range("G3").Value2)
+    On Error GoTo 0
+    Application.DisplayAlerts = False
+    origin.Range("F1").Copy Destination:=Range("G3")
+    Application.DisplayAlerts = True
+    Debug.Print Range("G3").Value2
     origin.Range("A1:B1").Copy
     external.Close
     Range("D5").Select
@@ -1148,7 +1225,7 @@ End Sub
         let output = super::super::run_workbook_macro(&mut workbook, sheet, code, "CopyIn", &[]).unwrap();
         assert_eq!(
             output.immediate_output,
-            ["6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6", "42\tTrue", "6\t18\tTrue"],
+            ["True\tTrue", "True\tTrue\t0", "True\tTrue", "True\tTrue\tTrue\tTrue", "True\tTrue", "6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6", "42\tTrue", "53\t53\t=25*2", "1004\tTrue", "103", "6\t18\tTrue"],
         );
         let saved = local.source.save(workbook.presentation(), Default::default()).unwrap();
         let reopened = ibis_formats::open(saved).unwrap().presentation;
@@ -1163,6 +1240,8 @@ End Sub
         assert_eq!(formula_copy.value, ibis_doc_model::CellValue::Number(42.));
         assert!(formula_copy.formula.as_ref().unwrap().contains("Lookup"));
         assert_eq!(link.sheets.len(), 2);
+        assert_eq!(worksheet.cell(2, 4).unwrap().value, ibis_doc_model::CellValue::Number(53.));
+        assert!(tabs.names.iter().any(|name| name.name == "PricingConstant"));
         assert!(workbook.undo());
         assert!(workbook.presentation().workbook.as_ref().unwrap().external_books.is_empty());
         assert_eq!(std::fs::read(input).unwrap(), bytes);

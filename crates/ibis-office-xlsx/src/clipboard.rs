@@ -1456,8 +1456,9 @@ pub(crate) struct CellPastePlan {
 }
 
 impl CellPastePlan {
-    pub(crate) fn prepend_external_link(&mut self, command: Command) {
-        self.before.insert(0, command);
+    pub(crate) fn prepend_metadata(&mut self, mut commands: Vec<Command>) {
+        commands.append(&mut self.before);
+        self.before = commands;
     }
 
     pub(crate) fn append_metadata(&mut self, commands: Vec<Command>) {

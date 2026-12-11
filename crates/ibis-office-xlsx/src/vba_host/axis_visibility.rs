@@ -119,6 +119,94 @@ fn span_points(
     total as f64 / ibis_doc_model::EMU_PER_POINT as f64
 }
 
+pub(super) fn measure_axis_points(
+    sheet: &Sheet,
+    area: CellRange,
+    axis: Axis,
+    offset: bool,
+    current_work: usize,
+) -> Result<(Value, usize), HostError> {
+    let (sizes, default, first, last) = match axis {
+        Axis::Rows => (
+            &sheet.rows,
+            sheet.default_row,
+            area.first_row,
+            area.last_row,
+        ),
+        Axis::Columns => (
+            &sheet.columns,
+            sheet.default_column,
+            area.first_column,
+            area.last_column,
+        ),
+    };
+    let (first, end) = if offset {
+        (0, first)
+    } else {
+        (first, last + 1)
+    };
+    let explicit = (end as usize)
+        .min(sizes.len())
+        .saturating_sub(first as usize);
+    let work = checked_geometry_work(current_work, explicit)?;
+    let points = span_points(sizes, default, first, end);
+    Ok((Value::Double(points), work))
+}
+
+pub(super) fn measure_axis_size(
+    presentation: &Presentation,
+    sheet: &Sheet,
+    areas: &[CellRange],
+    axis: Axis,
+    standard: bool,
+    current_work: usize,
+) -> Result<(Value, usize), HostError> {
+    let (sizes, default) = match axis {
+        Axis::Rows => (&sheet.rows, sheet.default_row),
+        Axis::Columns => (&sheet.columns, sheet.default_column),
+    };
+    let intervals = axis_intervals(areas, axis);
+    let first_size = sizes
+        .get(intervals[0].0 as usize)
+        .copied()
+        .unwrap_or(default);
+    let explicit = intervals
+        .iter()
+        .map(|&(first, last)| {
+            (last as usize + 1)
+                .min(sizes.len())
+                .saturating_sub(first as usize)
+        })
+        .sum();
+    let work = checked_geometry_work(current_work, explicit)?;
+    let uniform = intervals.iter().all(|&(first, last)| {
+        let end = (last as usize + 1).min(sizes.len());
+        (last < sizes.len() as u32 || first_size == default)
+            && sizes
+                .get(first as usize..end)
+                .unwrap_or_default()
+                .iter()
+                .all(|&size| size == first_size)
+    });
+    if !uniform {
+        return Ok((Value::Null, work));
+    }
+    if standard {
+        return Ok((Value::Boolean(first_size == default), work));
+    }
+    let points = first_size as f64 / EMU_PER_POINT as f64;
+    Ok((
+        Value::Double(match axis {
+            Axis::Rows => points,
+            Axis::Columns => {
+                let characters = column_width_characters(presentation, first_size);
+                (characters * 100.).round() / 100.
+            }
+        }),
+        work,
+    ))
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn geometry_points(
         &mut self,
@@ -127,33 +215,10 @@ impl WorksheetHost<'_> {
         axis: Axis,
         offset: bool,
     ) -> Result<Value, HostError> {
-        let sheet = self.sheet(sheet)?;
-        let (sizes, default, first, last) = match axis {
-            Axis::Rows => (
-                &sheet.rows,
-                sheet.default_row,
-                area.first_row,
-                area.last_row,
-            ),
-            Axis::Columns => (
-                &sheet.columns,
-                sheet.default_column,
-                area.first_column,
-                area.last_column,
-            ),
-        };
-        let (first, end) = if offset {
-            (0, first)
-        } else {
-            (first, last + 1)
-        };
-        let explicit = (end as usize)
-            .min(sizes.len())
-            .saturating_sub(first as usize);
-        let work = checked_geometry_work(self.geometry_work, explicit)?;
-        let points = span_points(sizes, default, first, end);
+        let (value, work) =
+            measure_axis_points(self.sheet(sheet)?, area, axis, offset, self.geometry_work)?;
         self.geometry_work = work;
-        Ok(Value::Double(points))
+        Ok(value)
     }
 
     pub(super) fn axis_size(
@@ -161,47 +226,18 @@ impl WorksheetHost<'_> {
         worksheet: SlideId,
         areas: &[CellRange],
         axis: Axis,
+        standard: bool,
     ) -> Result<Value, HostError> {
-        let sheet = self.sheet(worksheet)?;
-        let (sizes, default) = match axis {
-            Axis::Rows => (&sheet.rows, sheet.default_row),
-            Axis::Columns => (&sheet.columns, sheet.default_column),
-        };
-        let intervals = axis_intervals(areas, axis);
-        let first_size = sizes
-            .get(intervals[0].0 as usize)
-            .copied()
-            .unwrap_or(default);
-        let explicit = intervals
-            .iter()
-            .map(|&(first, last)| {
-                (last as usize + 1)
-                    .min(sizes.len())
-                    .saturating_sub(first as usize)
-            })
-            .sum();
-        let work = checked_geometry_work(self.geometry_work, explicit)?;
-        let uniform = intervals.iter().all(|&(first, last)| {
-            let end = (last as usize + 1).min(sizes.len());
-            (last < sizes.len() as u32 || first_size == default)
-                && sizes
-                    .get(first as usize..end)
-                    .unwrap_or_default()
-                    .iter()
-                    .all(|&size| size == first_size)
-        });
+        let (value, work) = measure_axis_size(
+            self.staged.presentation(),
+            self.sheet(worksheet)?,
+            areas,
+            axis,
+            standard,
+            self.geometry_work,
+        )?;
         self.geometry_work = work;
-        if !uniform {
-            return Ok(Value::Null);
-        }
-        let points = first_size as f64 / EMU_PER_POINT as f64;
-        Ok(Value::Double(match axis {
-            Axis::Rows => points,
-            Axis::Columns => {
-                let characters = column_width_characters(self.staged.presentation(), first_size);
-                (characters * 100.).round() / 100.
-            }
-        }))
+        Ok(value)
     }
 
     pub(super) fn set_axis_size(
@@ -210,20 +246,7 @@ impl WorksheetHost<'_> {
         axis: Axis,
         value: &Value,
     ) -> Result<(), HostError> {
-        let sheet = self.sheet(range.worksheet)?;
-        if sheet
-            .protection
-            .as_ref()
-            .is_some_and(|protection| match axis {
-                Axis::Rows => !protection.allowed.format_rows,
-                Axis::Columns => !protection.allowed.format_columns,
-            })
-        {
-            return Err(HostError::new(
-                1004,
-                "Worksheet protection restricts changing row or column sizes",
-            ));
-        }
+        self.require_axis_formatting(range.worksheet, axis)?;
         let units = match value {
             Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
             Value::Empty => Some(0.),
@@ -244,6 +267,57 @@ impl WorksheetHost<'_> {
             Axis::Columns => column_width_emu(self.staged.presentation(), units),
         };
         let intervals = axis_intervals(&range.areas, axis);
+        self.apply_axis_sizes(range.worksheet, axis, size, intervals, false)
+    }
+
+    fn require_axis_formatting(&self, worksheet: SlideId, axis: Axis) -> Result<(), HostError> {
+        let sheet = self.sheet(worksheet)?;
+        if sheet
+            .protection
+            .as_ref()
+            .is_some_and(|protection| match axis {
+                Axis::Rows => !protection.allowed.format_rows,
+                Axis::Columns => !protection.allowed.format_columns,
+            })
+        {
+            return Err(HostError::new(
+                1004,
+                "Worksheet protection restricts changing row or column sizes",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reset_axis_size(
+        &mut self,
+        range: &RangeObject,
+        axis: Axis,
+    ) -> Result<(), HostError> {
+        self.require_axis_formatting(range.worksheet, axis)?;
+        let sheet = self.sheet(range.worksheet)?;
+        let (size, length) = match axis {
+            Axis::Rows => (sheet.default_row, sheet.rows.len() as u32),
+            Axis::Columns => (sheet.default_column, sheet.columns.len() as u32),
+        };
+        let intervals = axis_intervals(&range.areas, axis)
+            .into_iter()
+            .filter(|&(first, _)| first < length)
+            .map(|(first, last)| (first, last.min(length - 1)))
+            .collect();
+        self.apply_axis_sizes(range.worksheet, axis, size, intervals, true)
+    }
+
+    fn apply_axis_sizes(
+        &mut self,
+        worksheet: SlideId,
+        axis: Axis,
+        size: Emu,
+        intervals: Vec<(u32, u32)>,
+        standard: bool,
+    ) -> Result<(), HostError> {
+        if intervals.is_empty() {
+            return Ok(());
+        }
         let count: usize = intervals
             .iter()
             .map(|&(first, last)| (last - first + 1) as usize)
@@ -254,12 +328,26 @@ impl WorksheetHost<'_> {
         let commands: Vec<_> = intervals
             .into_iter()
             .map(|(first, last)| {
-                Command::Sheet(SheetCommand::SetSize {
-                    sheet: range.worksheet,
-                    axis,
-                    first,
-                    last,
-                    size,
+                Command::Sheet(match (standard, axis) {
+                    (true, Axis::Rows) => SheetCommand::SetRowHeightFitted {
+                        sheet: worksheet,
+                        first,
+                        last,
+                        size,
+                    },
+                    (true, Axis::Columns) => SheetCommand::SetColumnWidthFitted {
+                        sheet: worksheet,
+                        first,
+                        last,
+                        size,
+                    },
+                    (false, _) => SheetCommand::SetSize {
+                        sheet: worksheet,
+                        axis,
+                        first,
+                        last,
+                        size,
+                    },
                 })
             })
             .collect();

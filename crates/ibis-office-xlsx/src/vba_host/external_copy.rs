@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 use ibis_calc::formula::{Expr, rewrite_references};
 use ibis_doc_model::{
@@ -16,6 +20,56 @@ pub(super) struct LinkedSource {
     pub(super) path: std::path::PathBuf,
     pub(super) sheet: String,
     pub(super) model: Arc<Presentation>,
+}
+
+impl LinkedSource {
+    pub(super) fn constant_names(&self) -> Option<crate::paste_names::NameSource> {
+        let workbook = self.model.workbook.as_ref()?;
+        let sheet = workbook.sheet_index(&self.sheet)?;
+        let scoped_names: BTreeSet<_> = workbook
+            .names
+            .iter()
+            .filter(|name| name.sheet == Some(sheet))
+            .map(|name| name.name.to_lowercase())
+            .collect();
+        let names = workbook
+            .names
+            .iter()
+            .filter(|name| !name.hidden && !name.name.starts_with("_xlnm."))
+            .filter(|name| {
+                name.sheet == Some(sheet)
+                    || (name.sheet.is_none() && !scoped_names.contains(&name.name.to_lowercase()))
+            })
+            .filter(|name| {
+                ibis_calc::formula::parse(name.formula.trim_start_matches('='))
+                    .is_ok_and(|value| is_constant_expression(&value))
+            })
+            .cloned()
+            .collect();
+        Some(crate::paste_names::NameSource {
+            names,
+            sheet_names: workbook
+                .sheets
+                .iter()
+                .map(|sheet| sheet.name.clone())
+                .collect(),
+            sheet: Some(sheet),
+            book: None,
+        })
+    }
+}
+
+fn is_constant_expression(expr: &Expr) -> bool {
+    match expr {
+        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => true,
+        Expr::Binary(_, left, right) => {
+            is_constant_expression(left) && is_constant_expression(right)
+        }
+        Expr::Neg(inner) | Expr::Plus(inner) | Expr::Percent(inner) => {
+            is_constant_expression(inner)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Default)]
@@ -131,6 +185,82 @@ impl ExternalRanges {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn plan_copied_names(
+        &self,
+        worksheet: ibis_doc_model::SlideId,
+        source: &crate::paste_names::NameSource,
+        formulas: &[String],
+        available_text: usize,
+    ) -> Result<(Vec<Command>, usize), HostError> {
+        let workbook = self
+            .staged
+            .presentation()
+            .workbook
+            .as_ref()
+            .ok_or_else(|| HostError::new(1004, "Workbook is unavailable"))?;
+        let index = self.workbook_sheet_index(worksheet)?;
+        let sheet_names = workbook
+            .sheets
+            .iter()
+            .map(|sheet| sheet.name.clone())
+            .collect::<Vec<_>>();
+        let imported = crate::paste_names::names_to_bring(
+            source,
+            formulas,
+            &workbook.names,
+            &sheet_names,
+            index,
+            false,
+            &[],
+        );
+        let differs = |name: &String| {
+            let source = source
+                .names
+                .iter()
+                .find(|item| item.name.eq_ignore_ascii_case(name));
+            let target = workbook
+                .names
+                .iter()
+                .filter(|item| {
+                    item.name.eq_ignore_ascii_case(name)
+                        && (item.sheet.is_none() || item.sheet == Some(index))
+                })
+                .max_by_key(|item| item.sheet.is_some());
+            source
+                .zip(target)
+                .is_none_or(|(source, target)| source.formula != target.formula)
+        };
+        if self.display_alerts && imported.conflicts.iter().any(differs) {
+            return Err(HostError::new(
+                1004,
+                "A copied defined name already exists in the destination workbook",
+            ));
+        }
+        let text_bytes = imported
+            .names
+            .iter()
+            .map(|(name, _, formula)| name.len().saturating_add(formula.len()))
+            .fold(0_usize, usize::saturating_add);
+        if text_bytes > available_text {
+            return Err(HostError::new(
+                14,
+                "Copied defined names exceed the text budget",
+            ));
+        }
+        let commands = imported
+            .names
+            .into_iter()
+            .map(|(name, sheet, formula)| {
+                Command::Sheet(SheetCommand::SetName {
+                    name,
+                    sheet,
+                    formula: Some(formula),
+                })
+            })
+            .collect();
+        Ok((commands, text_bytes))
+    }
+
     pub(super) fn plan_external_cache(
         &self,
         source: &LinkedSource,
@@ -195,35 +325,40 @@ impl WorksheetHost<'_> {
     }
 }
 
-pub(super) fn transferable_formula(expr: &Expr, qualify_sheets: bool) -> bool {
+pub(super) fn transferable_formula(
+    expr: &Expr,
+    qualify_sheets: bool,
+    known_name: &impl Fn(&str) -> bool,
+) -> bool {
     match expr {
         Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => true,
         Expr::Ref(area) => area
             .sheet
             .as_ref()
             .is_none_or(|sheet| qualify_sheets && sheet.book.is_none() && sheet.last.is_none()),
+        Expr::Name { sheet: None, name } => known_name(name),
         Expr::Name { .. } | Expr::Structured { .. } | Expr::Invoke { .. } => false,
         Expr::Array(rows) => rows
             .iter()
             .flatten()
-            .all(|expr| transferable_formula(expr, qualify_sheets)),
+            .all(|expr| transferable_formula(expr, qualify_sheets, known_name)),
         Expr::Call { name, args } => {
             ibis_calc::functions::table::function_info(name).is_some()
                 && args
                     .iter()
-                    .all(|expr| transferable_formula(expr, qualify_sheets))
+                    .all(|expr| transferable_formula(expr, qualify_sheets, known_name))
         }
         Expr::Union(areas) => areas
             .iter()
-            .all(|expr| transferable_formula(expr, qualify_sheets)),
+            .all(|expr| transferable_formula(expr, qualify_sheets, known_name)),
         Expr::Neg(inner)
         | Expr::Plus(inner)
         | Expr::Percent(inner)
         | Expr::Implicit(inner)
-        | Expr::Spill(inner) => transferable_formula(inner, qualify_sheets),
+        | Expr::Spill(inner) => transferable_formula(inner, qualify_sheets, known_name),
         Expr::Binary(_, left, right) | Expr::Range(left, right) | Expr::Intersect(left, right) => {
-            transferable_formula(left, qualify_sheets)
-                && transferable_formula(right, qualify_sheets)
+            transferable_formula(left, qualify_sheets, known_name)
+                && transferable_formula(right, qualify_sheets, known_name)
         }
     }
 }
