@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- VBA debugger expressions can inspect stored array elements on classes and records. LBound and UBound read the existing array dimensions without evaluating getters. The runtime regression checks negative and nonzero bounds, invalid dimensions and the read-only behavior (target/vba-gates-14/ParallelGatesBatch9.log).
+
 - The portable Excel catalog includes all 103 documented XlChartType constants, with the documented signed values. Standalone VBA accepts bare and qualified chart-type constants, including in Const initializers. The standalone and referenced enum regressions passed (target/vba-gates-14/ParallelGatesBatch9.log). See [XlChartType](https://learn.microsoft.com/en-us/office/vba/api/excel.xlcharttype).
 
 - TypeOf diagnostics resolve unqualified public members across standard modules, including the current inspector drafts. Local bindings shadow definitions, ambiguous members require qualification, and Option Private Module stays visible within its own VBA project. The 15 runtime TypeOf tests, inspector diagnostic regression and strict Clippy passed (target/vba-gates-14/VbaUnqualifiedTypeOfRetry.log, VbaUnqualifiedTypeOfClippy.log and ParallelGatesBatch8FullRetry.log).

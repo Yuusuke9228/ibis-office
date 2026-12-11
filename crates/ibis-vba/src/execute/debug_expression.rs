@@ -3,7 +3,7 @@
 use super::{Binding, Slots, trace_value, watched_value_eq};
 use crate::{
     Value,
-    array::SUBSCRIPT,
+    array::{SUBSCRIPT, VbaArray},
     collation::TextCollator,
     regional::Regional,
     syntax::{Binary, Expression, ModuleCode, Type, standalone_expression},
@@ -82,9 +82,7 @@ impl<'a> DebugExpressionContext<'a> {
             {
                 (self.array_bound(arguments, name == "ubound")?, false)
             }
-            Expression::Member { object, name, arguments } if arguments.is_empty() => {
-                self.stored_member(object, name)?
-            }
+            Expression::Member { object, name, arguments } => self.member_value(object, name, arguments)?,
             Expression::Group(inner) => return self.scalar(inner),
             Expression::Unary(operator, inner) => {
                 let (value, variant) = self.scalar(inner)?;
@@ -122,12 +120,23 @@ impl<'a> DebugExpressionContext<'a> {
         Ok((value, variant))
     }
 
-    fn stored_member(&self, object: &Expression, name: &str) -> Result<(Value, bool), String> {
+    fn member_value(&self, object: &Expression, name: &str, arguments: &[Expression]) -> Result<(Value, bool), String> {
+        let (value, variant) = self.stored_member(object, name, !arguments.is_empty())?;
+        if arguments.is_empty() {
+            return Ok((value, variant));
+        }
+        let Value::Array(array) = value else {
+            return Err(format!("Debugger cannot index {name} as an array"));
+        };
+        self.indexed_value(name, &array, variant, arguments)
+    }
+
+    fn stored_member(&self, object: &Expression, name: &str, allow_array: bool) -> Result<(Value, bool), String> {
         let (base, suffix) = Type::identifier_suffix(name);
         if self.owner_is_class && matches!(object, Expression::Name(owner) if owner == "me") {
             return read_binding(
                 self.owner.get(base).ok_or("Debugger expressions cannot invoke a class property getter")?,
-                base, suffix,
+                base, suffix, allow_array,
             );
         }
         match self.stored_receiver(object)? {
@@ -138,7 +147,7 @@ impl<'a> DebugExpressionContext<'a> {
                 if suffix.is_some_and(|suffix| !kind.matches_identifier_suffix(&suffix)) {
                     return Err(format!("Type-declaration character does not match {name}"));
                 }
-                if matches!(kind, Type::Array(_, _)) {
+                if !allow_array && matches!(kind, Type::Array(_, _)) {
                     return Err("Debugger cannot inspect an entire array field".into());
                 }
                 Ok((owner.read(index), *kind == Type::Variant))
@@ -152,7 +161,7 @@ impl<'a> DebugExpressionContext<'a> {
                 }
                 let fields = instance.0.fields.borrow();
                 let field = fields.get(base).ok_or_else(|| format!("Debugger cannot find class field {name}"))?;
-                read_binding(field, base, suffix)
+                read_binding(field, base, suffix, allow_array)
             }
             _ => Err("Debugger member access requires a stored record or a direct class instance".into()),
         }
@@ -161,8 +170,8 @@ impl<'a> DebugExpressionContext<'a> {
     fn stored_receiver(&self, expression: &Expression) -> Result<Value, String> {
         match expression {
             Expression::Name(name) => self.name(name).map(|(value, _)| value),
-            Expression::Member { object, name, arguments } if arguments.is_empty() => {
-                self.stored_member(object, name).map(|(value, _)| value)
+            Expression::Member { object, name, arguments } => {
+                self.member_value(object, name, arguments).map(|(value, _)| value)
             }
             Expression::Call(name, arguments) => self.array_element(name, arguments).map(|(value, _)| value),
             Expression::Group(inner) => self.stored_receiver(inner),
@@ -175,14 +184,14 @@ impl<'a> DebugExpressionContext<'a> {
         let binding = self
             .binding(base)
             .ok_or("Debugger expressions cannot call VBA procedures or host members")?;
-        let declared = binding.declared_kind();
-        if suffix.is_some_and(|suffix| !declared.matches_identifier_suffix(&suffix)) {
-            return Err(format!("Type-declaration character does not match {base}"));
-        }
-        let variable = binding.slot.borrow();
-        let Value::Array(array) = &variable.value else {
+        let (value, variant) = read_binding(binding, base, suffix, true)?;
+        let Value::Array(array) = value else {
             return Err(format!("Debugger cannot index {base} as an array"));
         };
+        self.indexed_value(base, &array, variant, arguments)
+    }
+
+    fn indexed_value(&self, name: &str, array: &VbaArray, variant: bool, arguments: &[Expression]) -> Result<(Value, bool), String> {
         if arguments.len() != array.bounds().len() {
             return Err(display_fault(SUBSCRIPT));
         }
@@ -196,7 +205,7 @@ impl<'a> DebugExpressionContext<'a> {
                 }
             })
             .collect::<Result<_, _>>()?;
-        let variant = declared == Type::Variant || array.element == Type::Variant;
+        let variant = variant || array.element == Type::Variant;
         let value = array
             .inspect_element(&indexes, |value| match value {
                 Value::Array(_) | Value::Object(_) | Value::Nothing => None,
@@ -204,7 +213,7 @@ impl<'a> DebugExpressionContext<'a> {
                 _ => Some(value.clone()),
             })
             .map_err(display_fault)?
-            .ok_or_else(|| format!("Debugger cannot inspect {base} element as a bounded scalar"))?;
+            .ok_or_else(|| format!("Debugger cannot inspect {name} element as a bounded scalar"))?;
         Ok((value, variant))
     }
 
@@ -222,29 +231,21 @@ impl<'a> DebugExpressionContext<'a> {
             }
             _ => return Err(display_fault((450, "Wrong number of arguments"))),
         };
-        let (binding, name, suffix) = match array {
+        let value = match array {
             Expression::Name(name) => {
                 let (base, suffix) = Type::identifier_suffix(name);
-                (self.binding(base), base, suffix)
+                let binding = self.binding(base).ok_or("Debugger bounds require a stored array variable")?;
+                read_binding(binding, base, suffix, true)?.0
             }
-            Expression::Member { object, name, arguments }
-                if self.owner_is_class && arguments.is_empty()
-                    && matches!(object.as_ref(), Expression::Name(receiver) if receiver == "me") =>
-            {
-                let (base, suffix) = Type::identifier_suffix(name);
-                (self.owner.get(base), base, suffix)
+            Expression::Member { object, name, arguments } if arguments.is_empty() => {
+                self.stored_member(object, name, true)?.0
             }
             _ => return Err("Debugger bounds require a stored array variable".into()),
         };
-        let binding = binding.ok_or("Debugger bounds require a stored array variable")?;
-        if suffix.is_some_and(|suffix| !binding.declared_kind().matches_identifier_suffix(&suffix)) {
-            return Err(format!("Type-declaration character does not match {name}"));
-        }
-        binding.slot.borrow().inspect_stored(|value| match value {
+        match value {
             Value::Array(array) => array.bound(dimension, upper).map(Value::Long),
             _ => Err((13, "Expected an array")),
-        })
-        .ok_or("Debugger bounds require a stored array variable")?
+        }
         .map_err(display_fault)
     }
 
@@ -258,7 +259,7 @@ impl<'a> DebugExpressionContext<'a> {
         }
         let (base, suffix) = Type::identifier_suffix(name);
         if let Some(binding) = self.binding(base) {
-            return read_binding(binding, base, suffix);
+            return read_binding(binding, base, suffix, false);
         }
         builtin_constant(name)
             .map(|value| (value, false))
@@ -319,6 +320,7 @@ fn read_binding(
     binding: &Binding,
     name: &str,
     suffix: Option<Type>,
+    allow_array: bool,
 ) -> Result<(Value, bool), String> {
     let declared = binding.declared_kind();
     if suffix.is_some_and(|suffix| !declared.matches_identifier_suffix(&suffix)) {
@@ -328,7 +330,8 @@ fn read_binding(
         .slot
         .borrow()
         .inspect_stored(|value| match value {
-            Value::Array(_) | Value::Object(_) | Value::Nothing => None,
+            Value::Array(_) if !allow_array => None,
+            Value::Object(_) | Value::Nothing => None,
             _ if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES => None,
             _ => Some(value.clone()),
         })

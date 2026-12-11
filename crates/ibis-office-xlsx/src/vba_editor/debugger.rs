@@ -1407,6 +1407,40 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_debugger_inspects_record_array_elements_and_bounds() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = "Private Type RowInfo\nAmounts(-1 To 1, 2 To 3) As Long\nEnd Type\nSub Main()\nDim row As RowInfo\nrow.Amounts(-1, 3) = 9\nDebug.Print row.Amounts(-1, 3)\nEnd Sub";
+        let (mut run, updates) = start(
+            document, sheet, None, source.into(), "Main".into(),
+            DebugSettings::default(), Launch::RunToLine(None, 7),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused { range, module, call_stack, .. } = next() else {
+            panic!("expected the record array to be initialized before inspecting it");
+        };
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        for (expression, expected) in [
+            ("row.Amounts(-1, 3)", "9"),
+            ("row.Amounts(1, 2)", "0"),
+            ("LBound(row.Amounts)", "-1"),
+            ("VBA.UBound(row.Amounts, 2)", "3"),
+        ] {
+            assert!(run.evaluate(expression.into()));
+            let message = next();
+            assert!(matches!(&message, DebugMessage::Expression { result: Ok(value), .. }
+                if value == expected), "{expression}: {message:?}");
+        }
+        for expression in ["row.Amounts", "row.Amounts(-2, 3)", "UBound(row.Amounts, 3)"] {
+            assert!(run.evaluate(expression.into()));
+            let message = next();
+            assert!(matches!(message, DebugMessage::Expression { result: Err(_), .. }), "{expression}: {message:?}");
+        }
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(value)) if value == "9"));
+    }
+
+    #[test]
     fn debugger_reads_nested_record_fields_without_invoking_a_property() {
         let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
