@@ -1041,6 +1041,43 @@ mod tests {
     }
 
     #[test]
+    fn vba_debugger_set_next_uses_the_caret_within_shared_and_continued_lines() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = "Sub Main()\n    Dim value As Long\n    value = 1\n    value = 9: value = value + 5\n    value = _\n        value * 2\n    Debug.Print value\nEnd Sub";
+        let (mut run, updates) = start(
+            document, sheet, None, source.into(), "Main".into(),
+            DebugSettings::default(), Launch::RunToLine(None, 3),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(next(), DebugMessage::Paused { range, .. } if range.line == 3));
+        run.paused = true;
+        assert!(run.control(DebugAction::SetNextStatementAt {
+            offset: source.find("As Long").unwrap() + 3, line: 2,
+        }));
+        assert!(matches!(next(), DebugMessage::Paused { range, rejected_line: Some(2), .. }
+            if range.line == 3));
+        run.paused = true;
+        assert!(run.control(DebugAction::SetNextStatementAt {
+            offset: source.find("value + 5").unwrap() + 8, line: 4,
+        }));
+        assert!(matches!(next(), DebugMessage::Paused { range, rejected_line: None, .. }
+            if range.start == source.find("value = value + 5").unwrap()));
+        run.paused = true;
+        assert!(run.control(DebugAction::StepInto));
+        assert!(matches!(next(), DebugMessage::Paused { range, .. } if range.line == 5));
+        run.paused = true;
+        assert!(run.control(DebugAction::SetNextStatementAt {
+            offset: source.find("value * 2").unwrap() + 8, line: 6,
+        }));
+        assert!(matches!(next(), DebugMessage::Paused { range, rejected_line: None, .. }
+            if range.line == 5 && range.start == source.find("value = _").unwrap()));
+        run.paused = true;
+        assert!(run.control(DebugAction::Continue));
+        assert!(matches!(next(), DebugMessage::Finished(Ok(value)) if value == "10"));
+    }
+
+    #[test]
     fn vba_debugger_previews_suspended_caller_locals_after_a_byref_write() {
         let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;

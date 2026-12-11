@@ -348,6 +348,7 @@ pub(crate) enum PropertyKind {
 #[derive(Debug)]
 pub(crate) struct Statement {
     pub range: SourceRange,
+    pub selection_end: usize,
     pub kind: Instruction,
 }
 
@@ -2460,6 +2461,7 @@ impl<'a> Parser<'a> {
         self.eat_punctuation(':');
         Ok(Some(Statement {
             range,
+            selection_end: range.end,
             kind: Instruction::Label(label),
         }))
     }
@@ -2548,6 +2550,7 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self) -> Result<Statement, SourceError> {
+        let first = self.offset;
         let range = self.token().range;
         let kind = if self.word_is("Dim") || self.word_is("Static") {
             let persistent = self.eat_word("Static");
@@ -2852,9 +2855,11 @@ impl<'a> Parser<'a> {
                 let name = self.name()?;
                 self.word("In")?;
                 let collection = self.expression(0, 0)?;
+                let selection_end = self.tokens[self.offset - 1].range.end;
                 let (body, _) = self.for_body(&name, counter_range)?;
                 return Ok(Statement {
                     range,
+                    selection_end,
                     kind: Instruction::ForEach {
                         name,
                         collection,
@@ -2942,7 +2947,25 @@ impl<'a> Parser<'a> {
                 Instruction::Evaluate(target)
             }
         };
-        Ok(Statement { range, kind })
+        let consumed = &self.tokens[first..self.offset];
+        let selection_end = if branch_bodies(&kind).next().is_some() {
+            let mut end = range.end;
+            for token in consumed {
+                if matches!(token.kind, TokenKind::EndLine | TokenKind::Punctuation(':')) {
+                    break;
+                }
+                end = token.range.end;
+                if matches!(kind, Instruction::Branch { .. })
+                    && matches!(token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("Then"))
+                {
+                    break;
+                }
+            }
+            end
+        } else {
+            consumed.last().map_or(range.end, |token| token.range.end)
+        };
+        Ok(Statement { range, selection_end, kind })
     }
 
     fn statement_arguments(&mut self) -> Result<Vec<Expression>, SourceError> {

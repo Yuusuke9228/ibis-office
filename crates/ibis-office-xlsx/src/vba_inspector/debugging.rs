@@ -27,7 +27,7 @@ use crate::vba_editor::{
     debug_input,
     debugger::{self, DebugMessage},
     execution_decoration, is_vba_definition_back_key, is_vba_definition_key, is_vba_format_key, is_vba_immediate_key,
-    is_vba_workspace_key, is_vba_wrap_key, navigate_vba_procedures, select_sub_at_cursor,
+    is_vba_workspace_key, is_vba_wrap_key, navigate_vba_procedures, select_sub_at_cursor, set_next_at_caret,
     vba_procedure_direction,
 };
 
@@ -597,8 +597,8 @@ impl SlideEditor {
         }) {
             return false;
         }
-        let line = panel.code.read(cx).cursor_position().line + 1;
-        self.control_inspected_debugger(DebugAction::SetNextStatement { line }, cx);
+        let action = set_next_at_caret(panel.code.read(cx));
+        self.control_inspected_debugger(action, cx);
         true
     }
 

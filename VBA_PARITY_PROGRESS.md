@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Set Next Statement now uses the caret position, so it can select a second colon-separated statement or a continued statement on its following line. Selecting a declaration retains the current execution position. The live worker regression and standalone runtime probe passed (target/vba-gates-14/ParallelGatesBatch14.log). Windows VBE interaction remains open.
+
 - Windows regional numeric grouping now supports finite sequences and repeated final groups, including 3;2 and 3;2;1;0. The same grouping rules drive formatted output and number parsing. The 28 regional and Format regressions passed (target/vba-gates-14/VbaCompleteDigitGrouping.log). Native Windows Excel comparison remains open. See [LOCALE_SGROUPING](https://learn.microsoft.com/en-us/windows/win32/intl/locale-sgrouping).
 
 - MSForms ReturnInteger and ReturnSingle now route default Value access through the worksheet host, including scalar conversion and assignment without an explicit .Value. The keyboard and saved-frame scroll regressions passed (target/vba-gates-14/ParallelGatesFormDefaultMembers.log and ParallelGatesScrollDefaultMembers.log). The macOS desktop application built successfully (ParallelGatesDesktopBuildRetry.log). Windows Excel event interaction remains open.

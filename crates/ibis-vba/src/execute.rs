@@ -400,6 +400,8 @@ pub enum DebugAction {
     StepOver,
     StepOut,
     SetNextStatement { line: u32 },
+    /// Move to the executable statement containing this source byte offset.
+    SetNextStatementAt { offset: usize, line: u32 },
     Stop,
 }
 
@@ -2314,9 +2316,12 @@ impl ProcedureExecution<'_> {
             .map_or(0, |&(_, number)| number)
     }
 
-    fn next_statement(&self, statements: &[Statement], line: u32) -> Option<usize> {
+    fn next_statement(&self, statements: &[Statement], line: u32, offset: Option<usize>) -> Option<usize> {
         for statement in statements {
-            if statement.range.line == line
+            let selected = offset.map_or(statement.range.line == line, |offset| {
+                (statement.range.start..=statement.selection_end).contains(&offset)
+            });
+            if selected
                 && !matches!(
                     statement.kind,
                     Instruction::Declare { .. } | Instruction::Label(_)
@@ -2324,16 +2329,16 @@ impl ProcedureExecution<'_> {
             {
                 return Some(statement.range.start);
             }
-            let offset = statement.range.start;
+            let statement_start = statement.range.start;
             let initialized = match statement.kind {
-                Instruction::For { .. } => self.for_bounds.borrow().contains_key(&offset),
-                Instruction::ForEach { .. } => self.for_each.borrow().contains_key(&offset),
-                Instruction::With { .. } => self.with_receivers.borrow().contains_key(&offset),
+                Instruction::For { .. } => self.for_bounds.borrow().contains_key(&statement_start),
+                Instruction::ForEach { .. } => self.for_each.borrow().contains_key(&statement_start),
+                Instruction::With { .. } => self.with_receivers.borrow().contains_key(&statement_start),
                 _ => true,
             };
             if initialized
                 && let Some(target) = crate::syntax::branch_bodies(&statement.kind)
-                    .find_map(|branch| self.next_statement(branch, line))
+                    .find_map(|branch| self.next_statement(branch, line, offset))
             {
                 return Some(target);
             }
@@ -11271,10 +11276,12 @@ impl Run<'_> {
                         })
                     });
             }
-            let DebugAction::SetNextStatement { line } = action else {
-                break action;
+            let (line, offset) = match action {
+                DebugAction::SetNextStatement { line } => (line, None),
+                DebugAction::SetNextStatementAt { offset, line } => (line, Some(offset)),
+                _ => break action,
             };
-            if let Some(next) = procedure.next_statement(procedure.statements, line) {
+            if let Some(next) = procedure.next_statement(procedure.statements, line, offset) {
                 self.debug_step = DebugStep::Into;
                 return Ok(Some(next));
             }
@@ -11287,7 +11294,9 @@ impl Run<'_> {
             DebugAction::StepOver => DebugStep::AtDepth(depth),
             DebugAction::StepOut if depth > 0 => DebugStep::AtDepth(depth - 1),
             DebugAction::StepOut => DebugStep::Continue,
-            DebugAction::SetNextStatement { .. } => unreachable!("relocation handled above"),
+            DebugAction::SetNextStatement { .. } | DebugAction::SetNextStatementAt { .. } => {
+                unreachable!("relocation handled above")
+            }
             DebugAction::Stop => return Err(self.abort_debugger()),
         };
         Ok(None)

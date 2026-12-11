@@ -315,6 +315,16 @@ pub(crate) fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecora
     Some(TextDecoration::new(range, style))
 }
 
+pub(crate) fn set_next_at_caret(editor: &EditorState) -> DebugAction {
+    let position = editor.cursor_position();
+    let text = editor.text();
+    let row = position.line as usize;
+    let offset = text.position_to_offset(&position);
+    let offset = text.slice_line(row).to_string().find(|ch: char| !ch.is_whitespace())
+        .map_or(offset, |first| offset.max(text.line_start_offset(row) + first));
+    DebugAction::SetNextStatementAt { offset, line: position.line + 1 }
+}
+
 pub(crate) fn execution_decoration(range: ibis_vba::SourceRange) -> TextDecoration {
     TextDecoration::new(
         range.start..range.end,
@@ -1112,8 +1122,8 @@ impl SlideEditor {
         if !panel.debug_run.as_ref().is_some_and(|run| run.paused) {
             return false;
         }
-        let line = panel.source.read(cx).cursor_position().line + 1;
-        self.control_vba_debugger(DebugAction::SetNextStatement { line }, cx);
+        let action = set_next_at_caret(panel.source.read(cx));
+        self.control_vba_debugger(action, cx);
         true
     }
 
