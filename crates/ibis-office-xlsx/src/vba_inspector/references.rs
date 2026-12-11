@@ -6,6 +6,8 @@ use std::{collections::BTreeSet, io::Cursor, ops::Range, sync::Arc};
 
 use super::{MAX_DIRECTORY_BYTES, decompress, read_stream};
 
+mod ado;
+
 pub(super) type ReferenceEnumNames = Arc<BTreeSet<String>>;
 
 #[derive(Clone, Default)]
@@ -263,7 +265,7 @@ pub(super) fn startup_reference_enums(bytes: &[u8]) -> Vec<CatalogType> {
             "{420b2830-e718-11cf-893d-00a0c9054228}" if id.major == 1 => "Scripting",
             "{0d452ee1-e08f-101a-852e-02608c4d0bb4}" if id.major == 2 => "MSForms",
             "{f5078f18-c551-11d3-89b9-0000f81fe221}" if id.major == 6 && id.minor == 0 => "MSXML2",
-            _ if is_ado(&id) => "ADODB",
+            _ if ado::library_guid(&id).is_some() => "ADODB",
             _ => continue,
         };
         if let Ok(registered) = registered_windows::enum_catalog(
@@ -324,6 +326,10 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                     "MSForms",
                     FORMS_ENUMS,
                 ),
+                (0x0d, _, _) => {
+                    let Some(guid) = ado::library_guid(&id) else { continue };
+                    (guid, "ADODB", ado::ENUMS)
+                }
                 _ => continue,
             };
         let library = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or(library);
@@ -618,6 +624,7 @@ const FORMS_ENUMS: Enumerations = &[
         ("fmScrollBarsVertical", 2), ("fmScrollBarsBoth", 3),
     ]),
     ("fmCycle", &[("fmCycleAllForms", 0), ("fmCycleCurrentForm", 2)]),
+    ("fmEnterFieldBehavior", &[("fmEnterFieldBehaviorSelectAll", 0), ("fmEnterFieldBehaviorRecallSelection", 1)]),
     ("fmTextAlign", &[("fmTextAlignLeft", 1), ("fmTextAlignCenter", 2), ("fmTextAlignRight", 3)]),
     ("fmTabOrientation", &[
         ("fmTabOrientationTop", 0), ("fmTabOrientationBottom", 1),
@@ -685,7 +692,7 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
         let Some(id) = library_id(&reference.identifier) else {
             continue;
         };
-        if is_ado(&id) {
+        if ado::library_guid(&id).is_some() {
             let library = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("ADODB");
             for class in ["Connection", "Command", "Recordset", "Parameter", "Parameters", "Field", "Fields", "Error", "Errors", "Property", "Properties"] {
                 let program_id = if matches!(class, "Connection" | "Command" | "Recordset" | "Parameter") {
@@ -851,11 +858,6 @@ struct LibraryId<'a> {
     major: u16,
     minor: u16,
     lcid: u32,
-}
-
-fn is_ado(id: &LibraryId<'_>) -> bool {
-    (id.major == 2 && id.minor == 8 && id.guid.eq_ignore_ascii_case("{2A75196C-D9EB-4129-B803-931327F72D5C}"))
-        || (id.major == 6 && id.minor == 1 && id.guid.eq_ignore_ascii_case("{B691E011-1797-432E-907A-4D8C69339129}"))
 }
 
 fn library_id(libid: &str) -> Option<LibraryId<'_>> {
@@ -2305,6 +2307,125 @@ End Sub
             ["-4132\t-4133\t51\t119\t-4169", "2\t2\t-4114"]
         );
         assert_eq!(super::portable_excel_enum_member("XlScaleType", "xlValue"), None);
+    }
+
+    #[test]
+    fn vba_ado_enums_bind_aliased_references_in_a_saved_macro() {
+        use ibis_doc_model::{CellValue, Document};
+        use ibis_formats::{Kind, blank_file, open};
+
+        use super::super::writer::{create_workbook_project, edit_references};
+
+        const SOURCE: &str = r#"
+Option Explicit
+
+Public Sub Auto_Open()
+    Const TextField As Long = Db.DataTypeEnum.adVarWChar
+    Dim Cursor As Db.Recordset
+    Dim Location As Db.CursorLocationEnum
+    Dim FieldType As DataTypeEnum
+    Dim State As Db.ObjectStateEnum
+
+    Location = Db.adUseClientBatch
+    FieldType = adInteger
+    State = Db.ObjectStateEnum.adStateClosed
+    Range("B2").Value2 = State
+    Range("C2").Value2 = Db.RecordStatusEnum.adRecPermissionDenied Or adRecSchemaViolation
+    Range("D2").Value2 = Location
+    Range("E2").Value2 = FieldType
+    Range("F2").Value2 = TextField
+End Sub
+"#;
+        #[cfg(windows)]
+        const RECORDSET: &str = r#"
+    Set Cursor = New Db.Recordset
+    Cursor.CursorLocation = Location
+    Cursor.Fields.Append "Quantity", FieldType
+    Cursor.Fields.Append "Label", TextField, 40
+    Cursor.Open
+    Cursor.AddNew Array("Quantity", "Label"), Array(42, "In memory")
+    Cursor.MoveFirst
+    Range("A2").Value2 = Range("A1").CopyFromRecordset(Cursor)
+    Cursor.Close
+"#;
+        #[cfg(windows)]
+        let source = &SOURCE.replace("End Sub", &format!("{RECORDSET}End Sub"));
+        #[cfg(not(windows))]
+        let source = SOURCE;
+
+        for (guid, version) in [
+            ("{2A75196C-D9EB-4129-B803-931327F72D5C}", "2.8"),
+            ("{B691E011-1797-432E-907A-4D8C69339129}", "6.1"),
+        ] {
+            let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            let bytes = workbook.source.save_with_new_workbook_vba_project(
+                &workbook.presentation,
+                |book, sheets| {
+                    let project = create_workbook_project(source, book, sheets)
+                        .and_then(|project| edit_references(project, &super::Edit::AddRegistered {
+                            name: "Db".into(),
+                            libid: format!(r"*\G{guid}#{version}#0#C:\WorkbookProvided\db.tlb#ADO"),
+                        }));
+                    project.map_err(ibis_formats::Error::new)
+                },
+            ).unwrap();
+            let workbook = open(bytes).unwrap();
+            let mut events = super::super::saved_workbook_events(&workbook.source).unwrap();
+            let mut document = Document::new(workbook.presentation);
+            let sheet = document.presentation().slides[0].id;
+            events.run_open(&mut document, sheet).unwrap();
+            let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+            #[cfg(windows)]
+            {
+                assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Number(42.0));
+                assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Text("In memory".into()));
+                assert_eq!(sheet.cell(1, 0).unwrap().value, CellValue::Number(1.0));
+            }
+            assert_eq!(sheet.cell(1, 1).unwrap().value, CellValue::Number(0.0));
+            assert_eq!(sheet.cell(1, 2).unwrap().value, CellValue::Number(196_608.0));
+            assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(3.0));
+            assert_eq!(sheet.cell(1, 4).unwrap().value, CellValue::Number(3.0));
+            assert_eq!(sheet.cell(1, 5).unwrap().value, CellValue::Number(202.0));
+        }
+    }
+
+    #[test]
+    fn vba_ado_enums_require_a_supported_identity_and_follow_reference_precedence() {
+        use super::super::writer::create_workbook_project;
+
+        let project = create_workbook_project("", "ThisWorkbook", &[]).unwrap();
+        let mut directory = super::read_directory(&project).unwrap();
+        let first = ReferenceDirectory::read(&directory).unwrap().entries.len();
+        for (name, identity) in [
+            ("UnknownVersion", "{2A75196C-D9EB-4129-B803-931327F72D5C}#2.7"),
+            ("ModernDb", "{B691E011-1797-432E-907A-4D8C69339129}#6.1"),
+        ] {
+            super::apply(&mut directory, &super::Edit::AddRegistered {
+                name: name.into(),
+                libid: format!(r"*\G{identity}#0##ADO"),
+            }).unwrap();
+        }
+        let parsed = ReferenceDirectory::read(&directory).unwrap();
+        let catalog = super::portable_reference_enums(&parsed);
+        assert!(!catalog.iter().any(|kind| kind.library == "UnknownVersion"));
+        assert_eq!(catalog.iter().filter(|kind| kind.library == "ModernDb").count(), 11);
+        let priority = |directory: &[u8], alias: &str| {
+            let parsed = ReferenceDirectory::read(directory).unwrap();
+            super::portable_reference_enums(&parsed).into_iter().find(|kind| {
+                kind.library == alias && kind.name == "DataTypeEnum"
+            }).unwrap().priority
+        };
+        assert_eq!(priority(&directory, "ModernDb"), first + 1);
+        super::apply(&mut directory, &super::Edit::MoveUp(first + 1)).unwrap();
+        assert_eq!(priority(&directory, "ModernDb"), first);
+        super::apply(&mut directory, &super::Edit::Remove(first + 1)).unwrap();
+        super::apply(&mut directory, &super::Edit::AddRegistered {
+            name: "ClassicDb".into(),
+            libid: r"*\G{2A75196C-D9EB-4129-B803-931327F72D5C}#2.8#0##ADO".into(),
+        }).unwrap();
+        assert!(priority(&directory, "ModernDb") < priority(&directory, "ClassicDb"));
+        super::apply(&mut directory, &super::Edit::MoveUp(first + 1)).unwrap();
+        assert!(priority(&directory, "ClassicDb") < priority(&directory, "ModernDb"));
     }
 
     #[test]
