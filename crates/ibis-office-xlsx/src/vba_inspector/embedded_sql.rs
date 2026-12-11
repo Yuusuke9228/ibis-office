@@ -1090,11 +1090,17 @@ fn update_schema_statement(
         }
         rest = tail;
     }
-    if create
-        && rest
-            .first()
-            .is_some_and(|word| matches_any(word, &["TEMP", "TEMPORARY"]))
-    {
+    let temporary = create && rest.first().is_some_and(|word| matches_any(word, &["TEMP", "TEMPORARY"]));
+    if temporary {
+        rest = &rest[1..];
+    }
+    let materialized = rest.first().is_some_and(|word| word.eq_ignore_ascii_case("MATERIALIZED"));
+    if materialized {
+        if temporary || replaces_view || !matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+            || !rest.get(1).is_some_and(|word| word.eq_ignore_ascii_case("VIEW"))
+        {
+            return;
+        }
         rest = &rest[1..];
     }
     let Some((kind, mut rest)) = rest.split_first() else {
@@ -1160,12 +1166,17 @@ fn update_schema_statement(
             return;
         }
     }
-    if guarded && tables.contains_key(&key) {
+    if (guarded || materialized) && tables.contains_key(&key) {
         return;
     }
     if view {
         let (names, mut rest) = parenthesized(rest)
             .map_or((None, rest), |(names, rest)| (Some(names), rest));
+        if materialized && let [using, method, tail @ ..] = rest
+            && using.eq_ignore_ascii_case("USING") && is_source_name(method)
+        {
+            rest = tail;
+        }
         if let [with, arguments @ ..] = rest
             && with.eq_ignore_ascii_case("WITH")
         {
@@ -1182,13 +1193,18 @@ fn update_schema_statement(
                 rest = &arguments[position..];
             }
         }
+        if materialized && let [tablespace, name, tail @ ..] = rest
+            && tablespace.eq_ignore_ascii_case("TABLESPACE") && is_source_name(name)
+        {
+            rest = tail;
+        }
         let [as_word, query @ ..] = rest else {
             return;
         };
         if !as_word.eq_ignore_ascii_case("AS") || query.is_empty() {
             return;
         }
-        let columns = if let Some(names) = names {
+        let explicit = if let Some(names) = names {
             let Some(columns) = names.split(|token| *token == ",")
                 .map(|part| match part {
                     [name] if is_source_name(name) => Some(identifier_text(name).into_owned()),
@@ -1197,6 +1213,24 @@ fn update_schema_statement(
                 .collect::<Option<Vec<_>>>() else {
                     return;
                 };
+            Some(columns)
+        } else {
+            None
+        };
+        let columns = if materialized {
+            let mut columns = materialized_view_projection(query, tables);
+            if let Some(explicit) = explicit {
+                if columns.is_empty() {
+                    columns = explicit;
+                } else {
+                    if explicit.len() > columns.len() {
+                        return;
+                    }
+                    columns.splice(..explicit.len(), explicit);
+                }
+            }
+            columns
+        } else if let Some(columns) = explicit {
             columns
         } else {
             let mut ctes = TableSchema::new();
@@ -1236,6 +1270,33 @@ fn update_schema_statement(
     if !columns.is_empty() {
         tables.to_mut().insert(key, (name, columns));
     }
+}
+
+fn materialized_view_projection(query: &[&str], tables: &TableSchema) -> Vec<String> {
+    let query = match query {
+        [body @ .., with, no, data] if with.eq_ignore_ascii_case("WITH")
+            && no.eq_ignore_ascii_case("NO") && data.eq_ignore_ascii_case("DATA") => body,
+        [body @ .., with, data] if with.eq_ignore_ascii_case("WITH")
+            && data.eq_ignore_ascii_case("DATA") => body,
+        _ => query,
+    };
+    if let [verb, rest @ ..] = query {
+        if verb.eq_ignore_ascii_case("TABLE") {
+            return schema_relation_name(rest)
+                .and_then(|(name, _)| tables.get(&name.to_lowercase()))
+                .map_or_else(Vec::new, |(_, columns)| columns.clone());
+        }
+        if verb.eq_ignore_ascii_case("VALUES") {
+            let Some((columns, _)) = parenthesized(rest) else { return Vec::new() };
+            let count = 1 + top_level_tokens(columns.iter().copied()).filter(|word| *word == ",").count();
+            return (1..=count.min(MAX_PROJECTED_COLUMNS))
+                .map(|column| format!("column{column}"))
+                .collect();
+        }
+    }
+    let mut ctes = TableSchema::new();
+    cte_schema(query, tables, &mut ctes);
+    projection_names(query, tables, &ctes, 0)
 }
 
 fn declared_table_variables<'a, 'sql>(
@@ -3728,6 +3789,35 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
         let mysql = "CREATE VIEW daily AS SELECT 1 AS old; ALTER VIEW daily AS SELECT 2 AS total;";
         let schema = super::batch_table_schema(mysql, &super::TableSchema::new(), super::Dialect::MySql).into_owned();
         assert_eq!(schema["daily"].1, ["total"]);
+    }
+
+    #[test]
+    fn embedded_sql_tracks_postgresql_materialized_view_columns() {
+        use super::{Dialect, TableSchema, batch_table_schema};
+        let initial = "CREATE TABLE sales (sku INT, amount INT);";
+        let sql = format!(
+            "{initial} CREATE MATERIALIZED VIEW IF NOT EXISTS stage.daily (product) USING heap \
+            WITH (fillfactor = 90) TABLESPACE fast AS TABLE sales WITH NO DATA; \
+            CREATE MATERIALIZED VIEW stage.daily AS SELECT 1 AS would_overwrite; \
+            ALTER MATERIALIZED VIEW stage.daily RENAME COLUMN amount TO total; \
+            ALTER MATERIALIZED VIEW stage.daily SET SCHEMA reports;"
+        );
+        let source = format!("cn = \"Driver=PostgreSQL Unicode;\"\nq = \"{sql} SELECT x. FROM reports.daily x\"");
+        let caret = source.find("x.").unwrap() + 2;
+        assert_eq!(
+            complete(&source, caret).unwrap().1,
+            ["product", "total"].map(|name| (name.to_owned(), SuggestionKind::Column)),
+        );
+        let base = TableSchema::new();
+        let sql = format!("{sql} CREATE MATERIALIZED VIEW numbers AS VALUES (1, COALESCE(NULL, 2)) WITH DATA; DROP MATERIALIZED VIEW reports.daily;");
+        let schema = batch_table_schema(&sql, &base, Dialect::PostgreSql);
+        assert_eq!(schema["numbers"].1, ["column1", "column2"]);
+        assert!(!schema.contains_key("reports.daily"));
+        let sqlite = batch_table_schema(&sql, &base, Dialect::Sqlite);
+        assert_eq!(sqlite.len(), 1);
+        assert!(sqlite.contains_key("sales"));
+        let invalid = "CREATE TEMP MATERIALIZED VIEW bad AS SELECT 1 AS x; CREATE OR REPLACE MATERIALIZED VIEW bad AS SELECT 1 AS x;";
+        assert!(batch_table_schema(invalid, &base, Dialect::PostgreSql).is_empty());
     }
 
     #[test]
