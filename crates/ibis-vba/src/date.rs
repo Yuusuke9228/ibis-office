@@ -732,7 +732,7 @@ pub(crate) fn format_datetime(
     let time = time_of_day(serial);
     Ok(match style {
         0 if date == epoch() => regional.format_time(time, true),
-        0 if time == NaiveTime::MIN => regional.format_date(date, false)?,
+        0 if serial.fract() == 0.0 => regional.format_date(date, false)?,
         0 => format!(
             "{} {}",
             regional.format_date(date, false)?,
@@ -1003,6 +1003,46 @@ pub(crate) fn text(serial: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_date_pictures_keep_fractional_times_that_display_as_midnight() {
+        struct English;
+        impl crate::Host for English {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+        let result = crate::parse_module(
+            r#"
+Sub Main()
+    Dim part As Double
+    part = 0.25 / 86400#
+    Debug.Print Format$(CDate(2 + part), "General Date")
+    Debug.Print Format$(CDate(2 + part), "c")
+    Debug.Print FormatDateTime(CDate(-1 - part), vbGeneralDate)
+    Debug.Print Format$(CDate(2), "c")
+    Debug.Print Format$(CDate(0), "General Date")
+    Debug.Print Format$(CDate(-0.25), "c")
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut English)
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "1/1/1900 12:00:00 AM",
+                "1/1/1900 12:00:00 AM",
+                "12/29/1899 12:00:00 AM",
+                "1/1/1900",
+                "12:00:00 AM",
+                "6:00:00 AM",
+            ]
+        );
+    }
 
     #[test]
     #[cfg(not(windows))]
