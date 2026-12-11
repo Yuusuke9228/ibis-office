@@ -198,16 +198,16 @@ impl NumericPicture {
         value: &Value,
         regional: &Regional,
     ) -> Result<Option<Value>, Fault> {
-        let number = if matches!(value, Value::Null) {
-            let Some(null_section) = self.sections.get(3) else {
-                return Ok(None);
-            };
-            return literal_section(null_section, regional)
-                .map(|units| Some(Value::from_utf16(units)));
-        } else {
-            value.number()?
-        };
-        let selected = if number < 0. {
+        let null = matches!(value, Value::Null);
+        if null && self.sections.len() < 4 {
+            return Ok(None);
+        }
+        let zero = Value::Integer(0);
+        let value = if null { &zero } else { value };
+        let number = value.number()?;
+        let selected = if null {
+            3
+        } else if number < 0. {
             1
         } else if number == 0. {
             2
@@ -1024,6 +1024,41 @@ End Sub
                 .as_deref(),
             Some("12,")
         );
+    }
+
+    #[test]
+    fn numeric_null_section_uses_placeholders_and_inherits_an_empty_section() {
+        struct English;
+        impl crate::Host for English {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+        let output = crate::parse_module(
+            r#"
+Sub Main()
+    Dim quote As String, fallback As String
+    quote = Chr$(34)
+    fallback = quote & "missing" & quote & ";0;0;"
+    Debug.Print Format(Null, fallback)
+    Debug.Print "[" & Format(Null, fallback & quote & quote) & "]"
+    Debug.Print Format(Null, "00;0;0;")
+    Debug.Print "[" & Format(Null, "0;0;0;#.00") & "]"
+    Debug.Print "[" & Format(Null, "0;0;0;#") & "]"
+    Debug.Print IsNull(Format(Null, "0;0;0"))
+    On Error Resume Next
+    Debug.Print Format$(Null, fallback)
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut English)
+        .unwrap()
+        .immediate_output;
+        assert_eq!(output, ["missing", "[]", "00", "[.00]", "[]", "True", "94"]);
     }
 
     #[test]
