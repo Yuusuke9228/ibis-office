@@ -55,6 +55,12 @@ impl MatchEntry {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ComboEditValue {
+    selected: Option<usize>,
+    text: String,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ListBox {
     pub items: Vec<Vec<String>>,
@@ -637,6 +643,23 @@ impl ListBox {
                 .edit_text
                 .as_ref()
                 .is_some_and(|text| self.find_row(&self.items, text, true, true).is_some())
+    }
+
+    pub(super) fn edit_value(&self) -> ComboEditValue {
+        ComboEditValue { selected: self.selected, text: self.text().into_owned() }
+    }
+
+    pub(super) fn restore_edit_value(&mut self, saved: ComboEditValue) -> Result<(), HostError> {
+        self.completion_start = None;
+        if let Some(selected) = saved.selected
+            .filter(|&row| row < self.items.len() && self.project_text(&self.items, Some(row)) == saved.text)
+            .or_else(|| saved.selected.and_then(|_| self.find_row(&self.items, &saved.text, true, true)))
+        {
+            self.select(Some(selected));
+        } else {
+            self.set_free_text(saved.text)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn completion_selection(&self) -> Option<std::ops::Range<usize>> {

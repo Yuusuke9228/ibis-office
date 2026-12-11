@@ -769,7 +769,7 @@ pub(crate) struct FormControlFocus {
     active: Option<usize>,
     requested: Option<usize>,
     entered: Option<usize>,
-    text_before_update: Option<String>,
+    value_before_update: Option<program_forms::FormEditValue>,
 }
 
 impl RuntimeForm {
@@ -848,7 +848,7 @@ impl RuntimeForm {
         }
         self.focus.active = Some(index);
         self.focus.entered = Some(index);
-        self.focus.text_before_update = None;
+        self.focus.value_before_update = None;
         Some(format!("{}_Enter", self.controls[index].name))
     }
 

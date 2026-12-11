@@ -28,6 +28,38 @@ pub(super) fn is_return_boolean(handle: ObjectHandle) -> bool {
     (RETURN_BOOLEAN_START..RETURN_BOOLEAN_END).contains(&handle.0)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum FormEditValue {
+    TextBox(String),
+    ComboBox(super::list_box::ComboEditValue),
+}
+
+impl FormEditValue {
+    fn capture(control: &RuntimeControl) -> Option<Self> {
+        if control.editing.source.is_some() {
+            return None;
+        }
+        match control.kind {
+            ControlKind::TextBox => Some(Self::TextBox(control.value.clone())),
+            ControlKind::ComboBox { editable: true } => control.list.as_ref()
+                .map(|list| Self::ComboBox(list.edit_value())),
+            _ => None,
+        }
+    }
+
+    fn restore(self, control: &mut RuntimeControl) -> Result<(), HostError> {
+        match self {
+            Self::TextBox(text) => control.value = text,
+            Self::ComboBox(value) => {
+                if let Some(list) = control.list.as_mut() {
+                    list.restore_edit_value(value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 struct FocusAction {
     index: usize,
     action: ControlAction,
@@ -54,7 +86,7 @@ impl CancelDecision {
 }
 
 enum FocusCallback {
-    BeforeUpdate { decision: CancelDecision, original: String },
+    BeforeUpdate { decision: CancelDecision, original: FormEditValue },
     AfterUpdate,
     Exit(CancelDecision),
 }
@@ -441,17 +473,20 @@ impl WorksheetHost<'_> {
                 }
                 return Ok(());
             }
-            let initial_text = (matches!(action, ControlAction::Text(_))
-                && control.kind == ControlKind::TextBox
-                && control.editing.source.is_none()
+            let initial_value = if matches!(action, ControlAction::Text(_))
                 && form.focus.entered == Some(index)
-                && form.focus.text_before_update.is_none()).then(|| control.value.clone());
+                && form.focus.value_before_update.is_none()
+            {
+                FormEditValue::capture(control)
+            } else {
+                None
+            };
             let mut drag = form.visibility.modal_drag.take();
             let result = apply_control_action(form, index, action, &mut drag, &None);
             form.visibility.modal_drag = drag;
             if let Some(events) = result? {
-                if let Some(initial) = initial_text.filter(|_| events.changed.contains(&index)) {
-                    form.focus.text_before_update = Some(initial);
+                if let Some(initial) = initial_value.filter(|_| events.changed.contains(&index)) {
+                    form.focus.value_before_update = Some(initial);
                 }
                 let changed: Vec<_> = events
                     .changed
@@ -493,8 +528,8 @@ impl WorksheetHost<'_> {
             previous != target && form.contains_control(previous)
         });
         if let Some(previous) = previous {
-            let original = form.focus.text_before_update.take()
-                .filter(|original| original != &form.controls[previous].value);
+            let original = form.focus.value_before_update.take()
+                .filter(|original| FormEditValue::capture(&form.controls[previous]).as_ref() != Some(original));
             let decision = CancelDecision::new()?;
             let callback = match original {
                 Some(original) => FocusCallback::BeforeUpdate { decision, original },
@@ -560,7 +595,7 @@ impl WorksheetHost<'_> {
                 if let FocusCallback::BeforeUpdate { original, .. } = callback
                     && form.contains_control(transition.previous)
                 {
-                    form.controls[transition.previous].value = original;
+                    original.restore(&mut form.controls[transition.previous])?;
                 }
                 form.request_control_focus(transition.previous);
             } else {
