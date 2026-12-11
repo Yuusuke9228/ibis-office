@@ -3456,31 +3456,24 @@ End Sub"#;
             "../../../ibis-vba/tests/fixtures/format_optional_placeholders_parity.bas"
         );
         let (_, body) = source.split_once('\n').unwrap();
-        if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_OPTIONAL_PROBE_PATH") {
-            let source = format!(
-                "{body}\nPublic Sub Auto_Open()\n    ProbeFormatOptionalPlaceholders\n    ThisWorkbook.Save\nEnd Sub"
-            );
-            prepare_probe(Path::new(&path), &source, false);
-        }
-        let read = |model: &ibis_doc_model::Sheet| {
-            (0..20)
-                .map(|row| {
-                    model
-                        .cell(row, 0)
+        let values = compare_native_probe(
+            "IBIS_VBA_FORMAT_OPTIONAL",
+            body,
+            "ProbeFormatOptionalPlaceholders",
+            None,
+            |sheet| {
+                std::array::from_fn::<_, 20, _>(|row| {
+                    sheet
+                        .cell(row as u32, 0)
                         .map_or(CellValue::Empty, |cell| cell.value.clone())
                 })
-                .collect::<Vec<_>>()
-        };
-        let mut document = Document::new(open(blank_file(Kind::Workbook).unwrap()).unwrap().presentation);
-        let sheet = document.presentation().slides[0].id;
-        crate::vba_host::run_workbook_macro(&mut document, sheet, body, "ProbeFormatOptionalPlaceholders", &[])
-            .unwrap();
-        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
-        eprintln!("Rust: {rust:?}");
-        if let Some(path) = std::env::var_os("IBIS_VBA_FORMAT_OPTIONAL_EXCEL_RESULT") {
-            let native = open(std::fs::read(path).unwrap()).unwrap();
-            eprintln!("Excel: {:?}", read(sheet_of_slide(&native.presentation.slides[0]).unwrap()));
-        }
+            },
+        );
+        assert!(
+            values
+                .iter()
+                .all(|value| matches!(value, CellValue::Text(text) if text.ends_with("|0")))
+        );
     }
 
     #[test]
@@ -4070,6 +4063,65 @@ End Sub
             read,
         );
         assert!(values.iter().all(|value| matches!(value, CellValue::Text(_))));
+    }
+
+    #[test]
+    fn vba_japanese_date_pictures_native_probe() {
+        let source =
+            include_str!("../../../ibis-vba/tests/fixtures/japanese_date_picture_parity.bas");
+        let (_, source) = source.split_once('\n').unwrap();
+        let startup = format!("{source}\nPublic Sub Auto_Open()\n    WriteJapaneseDatePictures\n");
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("JapaneseDatePictures.xlsm");
+        save_new_project_copy(
+            &blank.source,
+            &blank.presentation,
+            &format!("{startup}End Sub\n"),
+            &path,
+        )
+        .unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_JAPANESE_PICTURES_PROBE_PATH") {
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &format!("{startup}    ThisWorkbook.Save\nEnd Sub\n"),
+                Path::new(&path),
+            )
+            .unwrap();
+        }
+
+        let book = open(std::fs::read(path).unwrap()).unwrap();
+        let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+        events
+            .runtime
+            .set_regional_test_profile("ja-JP", cfg!(windows));
+        let mut document = Document::new(book.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, worksheet).unwrap();
+        let read = |model: &ibis_doc_model::Sheet| {
+            std::array::from_fn::<_, 6, _>(|row| model.cell(row as u32, 0).unwrap().value.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(
+            rust,
+            [
+                "平成31|令和01",
+                "S64|H1",
+                "大15|昭1",
+                "明治45|大正1",
+                "日 日曜日 4月|R4 (2022)",
+                "g e a o"
+            ]
+            .map(|text| CellValue::Text(text.into()))
+        );
+        if let Some(path) = std::env::var_os("IBIS_VBA_JAPANESE_PICTURES_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(
+                read(sheet_of_slide(&native.presentation.slides[0]).unwrap()),
+                rust
+            );
+        }
     }
 
     #[test]
