@@ -39,6 +39,8 @@ enum Language {
     Turkish,
 }
 
+const ARABIC_MERIDIEM: [&str; 2] = ["ص", "م"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ChineseLocale {
     traditional: bool,
@@ -955,6 +957,9 @@ impl Regional {
     }
 
     pub(crate) fn weekday_name(&self, weekday: u32, abbreviated: bool) -> String {
+        const ARABIC: [&str; 7] = [
+            "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت",
+        ];
         const JAPANESE: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
         const GERMAN: [&str; 7] = [
             "Sonntag",
@@ -1007,6 +1012,8 @@ impl Regional {
             }
         }
         match (self.language, abbreviated) {
+            (Language::Arabic, true) => ARABIC[index].trim_start_matches("ال").into(),
+            (Language::Arabic, false) => ARABIC[index].into(),
             (Language::Japanese, true) => JAPANESE[index].into(),
             (Language::Japanese, false) => format!("{}曜日", JAPANESE[index]),
             (Language::Chinese(chinese), _) => {
@@ -1140,6 +1147,7 @@ impl Regional {
             .map(|clock| clock.designators[usize::from(afternoon)].as_str())
             .filter(|marker| !marker.is_empty())
             .unwrap_or(match (self.language, afternoon) {
+                (Language::Arabic, _) => ARABIC_MERIDIEM[usize::from(afternoon)],
                 (Language::Japanese, false) => "午前",
                 (Language::Japanese, true) => "午後",
                 (Language::Chinese(_), false) => "上午",
@@ -1174,6 +1182,8 @@ impl Regional {
             } else {
                 &clock.designators[usize::from(afternoon)]
             }
+        } else if self.language == Language::Arabic {
+            ARABIC_MERIDIEM[usize::from(afternoon)]
         } else if self.language == Language::Turkish {
             if afternoon { "ÖS" } else { "ÖÖ" }
         } else if self.language == Language::Korean {
@@ -1873,6 +1883,34 @@ mod tests {
         ClockConventions, DateOrder, DigitGrouping, LocaleConventions, NumberStyle, Regional,
         Separators, write_number_magnitude,
     };
+
+    #[test]
+    fn arabic_hijri_pictures_and_time_input_use_local_day_periods() {
+        let locale = "ar-SA".parse().unwrap();
+        let mut regional = Regional::from_locale(Some(&locale));
+        regional.overrides = None;
+        regional.hijri = Some(0);
+        let serial = crate::date::parse("2024-02-09 16:05:06").unwrap();
+        let picture = crate::date::DatePicture::parse("ddd dddd h:nn AMPM").unwrap();
+        assert_eq!(
+            picture.format(serial, &regional, 0, 1).unwrap(),
+            "جمعة الجمعة 4:05 م"
+        );
+        let explicit = crate::date::DatePicture::parse("h:nn AM/PM").unwrap();
+        assert_eq!(
+            explicit.format(serial, &regional, 0, 1).unwrap(),
+            "4:05 PM"
+        );
+        assert_eq!(crate::date::format_medium_time(serial, &regional), "4:05 م");
+        assert_eq!(
+            crate::date::parse_localized("٤:٠٥:٠٦ م", &regional),
+            crate::date::parse("16:05:06")
+        );
+        assert_eq!(
+            crate::date::parse_localized("١٢:٠٥ ص", &regional),
+            crate::date::parse("00:05")
+        );
+    }
 
     #[test]
     fn spanish_spain_fallback_localizes_pictures_and_accepts_formatted_date_and_currency() {
