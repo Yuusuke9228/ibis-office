@@ -137,7 +137,8 @@ pub(super) fn inspect_registered_types(
             .entries
             .get(index)
             .ok_or("Reference number is out of range")?;
-        let library = library_id(&reference.identifier)
+        let library = reference
+            .catalog_identity()
             .ok_or("This reference has no registered type library identifier")?;
         let alias = reference.name.as_deref().filter(|alias| !alias.is_empty());
         let (expected, type_name, member) = selected_browser_query(type_name, alias)?;
@@ -203,16 +204,26 @@ fn find_registered_type<T>(
         return Err("Enter a reference number to browse or a type name to find".into());
     }
     for (priority, reference) in entries.iter().enumerate() {
-        if reference.kind != 0x0d {
+        if !matches!(reference.kind, 0x0d | 0x2f) {
             continue;
         }
-        let check_library_name = match (library_name, reference.name.as_deref()) {
+        let check_library_name = match (
+            library_name,
+            reference.name.as_deref().filter(|name| !name.is_empty()),
+        ) {
             (Some(name), Some(recorded)) if !name.eq_ignore_ascii_case(recorded) => continue,
             (Some(name), None) => Some(name),
             _ => None,
         };
-        let library = library_id(&reference.identifier)
-            .ok_or_else(|| format!("Invalid registered type library: {}", reference.label()))?;
+        let Some(library) = reference.catalog_identity() else {
+            if reference.kind == 0x2f {
+                continue;
+            }
+            return Err(format!(
+                "Invalid registered type library: {}",
+                reference.label()
+            ));
+        };
         let matched = lookup(library, check_library_name, type_name, priority)
             .map_err(|error| format!("{}: {error}", reference.label()))?;
         if let Some(matched) = matched {
@@ -232,32 +243,54 @@ pub(super) fn startup_reference_enums(bytes: &[u8]) -> Vec<CatalogType> {
     let mut result = portable_reference_enums(&parsed);
     #[cfg(windows)]
     for (priority, reference) in parsed.entries.iter().enumerate() {
-        let Some(id) = library_id(&reference.identifier) else { continue };
-        if reference.kind != 0x0d {
+        let Some(id) = reference.catalog_identity() else {
             continue;
-        }
+        };
         // These libraries are recognized by identity. Workbook paths never reach OLE.
         let default_name = match id.guid.to_ascii_lowercase().as_str() {
             "{00020813-0000-0000-c000-000000000046}" if id.major == 1 => "Excel",
             "{2df8d04c-5bfa-101b-bde5-00aa0044de52}" if id.major == 2 => "Office",
             "{420b2830-e718-11cf-893d-00a0c9054228}" if id.major == 1 => "Scripting",
+            "{0d452ee1-e08f-101a-852e-02608c4d0bb4}" if id.major == 2 => "MSForms",
             "{f5078f18-c551-11d3-89b9-0000f81fe221}" if id.major == 6 && id.minor == 0 => "MSXML2",
             _ if is_ado(&id) => "ADODB",
             _ => continue,
         };
         if let Ok(registered) = registered_windows::enum_catalog(
-            id, reference.name.as_deref().or(Some(default_name)), priority,
+            id,
+            reference
+                .name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .or(Some(default_name)),
+            priority,
         ) {
-            for entry in registered {
-                if !result.iter().any(|builtin| builtin.priority == priority &&
-                    builtin.name.eq_ignore_ascii_case(&entry.name)) {
-                    result.push(entry);
-                }
-            }
+            merge_registered_enums(&mut result, registered);
         }
     }
     result.sort_by_key(|entry| entry.priority);
     result
+}
+
+#[cfg(any(windows, test))]
+fn merge_registered_enums(catalog: &mut Vec<CatalogType>, registered: Vec<CatalogType>) {
+    for entry in registered {
+        if let Some(builtin) = catalog.iter_mut().find(|builtin| {
+            builtin.priority == entry.priority && builtin.name.eq_ignore_ascii_case(&entry.name)
+        }) {
+            for member in entry.members {
+                if !builtin
+                    .members
+                    .iter()
+                    .any(|existing| existing.name.eq_ignore_ascii_case(&member.name))
+                {
+                    builtin.members.push(member);
+                }
+            }
+        } else {
+            catalog.push(entry);
+        }
+    }
 }
 
 type Enumerations = &'static [(&'static str, &'static [(&'static str, i32)])];
@@ -265,7 +298,7 @@ type Enumerations = &'static [(&'static str, &'static [(&'static str, i32)])];
 fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
     let mut result = Vec::new();
     for (priority, reference) in parsed.entries.iter().enumerate() {
-        let Some(id) = library_id(&reference.identifier) else { continue };
+        let Some(id) = reference.catalog_identity() else { continue };
         let (guid, library, enums): (u128, &str, Enumerations) =
             match (reference.kind, id.guid.to_ascii_lowercase().as_str(), id.major) {
                 (0x0d, "{2df8d04c-5bfa-101b-bde5-00aa0044de52}", 2) => (
@@ -668,6 +701,22 @@ struct Reference {
 }
 
 impl Reference {
+    // The design-time extended library may reside in a workbook or EXD file.
+    // Only the original control library identity can be resolved via OLE.
+    fn catalog_identity(&self) -> Option<LibraryId<'_>> {
+        let library = library_id(&self.identifier)?;
+        match self.kind {
+            0x0d => Some(library),
+            0x2f if self
+                .control_library
+                .is_some_and(|guid| compound_guid(library.guid) == Some(guid)) =>
+            {
+                Some(library)
+            }
+            _ => None,
+        }
+    }
+
     fn resolution(&self) -> &'static str {
         if self.is_external_project() {
             return "xlsx.vba-reference-status-external";
@@ -689,9 +738,10 @@ impl Reference {
         }
         #[cfg(windows)]
         {
-            return if registered_windows::registered_path(&identity)
-                .is_ok_and(|(_, path)| std::path::Path::new(&path).is_file())
-            {
+            return if self.catalog_identity().as_ref().is_some_and(|identity| {
+                registered_windows::registered_path(identity)
+                    .is_ok_and(|(_, path)| std::path::Path::new(&path).is_file())
+            }) {
                 "xlsx.vba-reference-status-registered"
             } else {
                 "xlsx.vba-reference-status-unavailable"
@@ -816,7 +866,7 @@ impl ReferenceDirectory {
                         .is_ok(),
                     remove: self.removable_entry(index).is_ok(),
                     #[cfg(windows)]
-                    browse: reference.kind == 0x0d && library_id(&reference.identifier).is_some(),
+                    browse: reference.catalog_identity().is_some(),
                 }
             })
             .collect()
@@ -1551,6 +1601,125 @@ End Sub"#;
             before[registered_index].detail
         );
         assert_eq!(read_directory(&project).unwrap(), original);
+    }
+
+    #[test]
+    fn vba_registered_enum_catalog_extends_portable_members_and_keeps_reference_priority() {
+        let project = crate::vba_inspector::writer::create_workbook_project(
+            "Sub Main()\nEnd Sub",
+            "ThisWorkbook",
+            &[],
+        )
+        .unwrap();
+        let directory = super::read_directory(&project).unwrap();
+        let parsed = ReferenceDirectory::read(&directory).unwrap();
+        let mut types = super::portable_reference_enums(&parsed);
+        let visible = types
+            .iter()
+            .find(|kind| kind.name == "XlSheetVisibility")
+            .unwrap();
+        let member = |name: &str, value| super::CatalogMember {
+            name: name.into(),
+            detail: format!("Const {name} As Long = {value}"),
+            kind: lsp_types::CompletionItemKind::ENUM_MEMBER,
+            result: None,
+            enum_value: Some(value),
+        };
+        let mut registered = visible.clone();
+        registered.name = registered.name.to_lowercase();
+        registered.members = vec![member("XLSHEETVISIBLE", -2), member("xlNewMember", 17)];
+        let mut other_library = registered.clone();
+        other_library.priority += 1;
+        other_library.library = "Other".into();
+        super::merge_registered_enums(&mut types, vec![registered, other_library]);
+        let visible = types
+            .iter()
+            .find(|kind| kind.name == "XlSheetVisibility")
+            .unwrap();
+        assert_eq!(visible.members.len(), 4);
+        assert_eq!(
+            visible
+                .members
+                .iter()
+                .find(|m| m.name == "xlSheetVisible")
+                .unwrap()
+                .enum_value,
+            Some(-1)
+        );
+        assert_eq!(
+            visible
+                .members
+                .iter()
+                .find(|m| m.name == "xlNewMember")
+                .unwrap()
+                .enum_value,
+            Some(17)
+        );
+        let other = types.iter().find(|kind| kind.library == "Other").unwrap();
+        assert_eq!(other.members.len(), 2);
+        assert!(visible.priority < other.priority);
+    }
+
+    #[test]
+    fn vba_type_search_binds_the_original_registered_forms_library() {
+        use super::{Edit, apply, ensure_forms_reference, find_registered_type, read_directory};
+        use crate::vba_inspector::writer::create_workbook_project;
+
+        let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let mut directory = read_directory(&project).unwrap();
+        let first = ReferenceDirectory::read(&directory).unwrap().entries.len();
+        ensure_forms_reference(&mut directory).unwrap();
+        apply(
+            &mut directory,
+            &Edit::AddRegistered {
+                name: "Later".into(),
+                libid: r"*\G{01234567-89AB-CDEF-1098-76543210ABCD}#1.0#0##Later".into(),
+            },
+        )
+        .unwrap();
+        let parsed = ReferenceDirectory::read(&directory).unwrap();
+        let entries = &parsed.entries[first..];
+        let control = &entries[0];
+        assert_eq!(control.kind, 0x2f);
+        let original = control.catalog_identity().unwrap();
+        assert_eq!(original.guid, "{0D452EE1-E08F-101A-852E-02608C4D0BB4}");
+        assert_eq!((original.major, original.minor, original.lcid), (2, 0, 0));
+        #[cfg(windows)]
+        assert!(parsed.choices()[first].browse);
+        let lookup =
+            |library: super::LibraryId<'_>, expected: Option<&str>, name: &str, priority| {
+                assert!(expected.is_none());
+                assert_eq!(name, "TextBox");
+                if priority == 0 {
+                    assert_eq!(library, original);
+                }
+                Ok(Some(priority))
+            };
+        assert_eq!(find_registered_type(entries, "TextBox", lookup).unwrap(), 0);
+        assert_eq!(
+            find_registered_type(entries, "msforms.TextBox", lookup).unwrap(),
+            0
+        );
+        assert_eq!(
+            find_registered_type(entries, "Later.TextBox", lookup).unwrap(),
+            1
+        );
+
+        let unregistered_control = super::Reference {
+            name: control.name.clone(),
+            identifier: r"*\G{11111111-1111-1111-1111-111111111111}#2.0#0#C:\Workbook.exd#Extended"
+                .into(),
+            record: control.record.clone(),
+            kind: control.kind,
+            control_library: control.control_library,
+        };
+        assert!(unregistered_control.catalog_identity().is_none());
+        assert!(
+            find_registered_type::<()>(&[unregistered_control], "TextBox", |_, _, _, _| {
+                panic!("A design-time generated identifier must not be sent to the registry")
+            })
+            .is_err()
+        );
     }
 
     #[test]
