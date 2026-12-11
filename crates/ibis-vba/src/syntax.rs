@@ -2903,6 +2903,9 @@ impl<'a> Parser<'a> {
             };
             let head = if matches!(self.token().kind, TokenKind::Punctuation('.' | '!')) {
                 self.with_object()?
+            } else if let TokenKind::Foreign(text) = self.token().kind {
+                self.offset += 1;
+                Expression::Call("evaluate".into(), vec![Expression::Text(text.into())])
             } else {
                 let name = self.referenced_name()?;
                 if self.eat_punctuation('(') {
@@ -2913,8 +2916,17 @@ impl<'a> Parser<'a> {
                 }
             };
             let bare_call = !call && !set && !let_assignment && alignment.is_none();
-            let target = self.member_tail(head, 0, bare_call)?;
+            let mut target = self.member_tail(head, 0, bare_call)?;
+            let foreign_member = matches!(self.tokens[self.offset - 1].kind, TokenKind::Foreign(_))
+                && matches!(target, Expression::Member { .. });
             if !call && self.eat_operator("=") {
+                if foreign_member {
+                    target = Expression::Member {
+                        object: Box::new(target),
+                        name: "value".into(),
+                        arguments: Vec::new(),
+                    };
+                }
                 let value = self.expression(0, 0)?;
                 if set {
                     Instruction::Set(target, value)
@@ -3315,17 +3327,26 @@ impl<'a> Parser<'a> {
                 }
             }
             if self.eat_punctuation('.') {
-                let name = self.name()?;
-                let arguments = if self.eat_punctuation('(') {
-                    self.arguments(')', depth + 1, input_function_name(&name))?
+                if let TokenKind::Foreign(text) = self.token().kind {
+                    self.offset += 1;
+                    root = Expression::Member {
+                        object: Box::new(root),
+                        name: "evaluate".into(),
+                        arguments: vec![Expression::Text(text.into())],
+                    };
                 } else {
-                    Vec::new()
-                };
-                root = Expression::Member {
-                    object: Box::new(root),
-                    name,
-                    arguments,
-                };
+                    let name = self.name()?;
+                    let arguments = if self.eat_punctuation('(') {
+                        self.arguments(')', depth + 1, input_function_name(&name))?
+                    } else {
+                        Vec::new()
+                    };
+                    root = Expression::Member {
+                        object: Box::new(root),
+                        name,
+                        arguments,
+                    };
+                }
             } else if self.token().kind == TokenKind::Punctuation('!') {
                 let key = self.dictionary_key(matches!(root, Expression::WithObject))?;
                 root = Expression::Index(Box::new(root), vec![Expression::Text(key)]);
@@ -3504,6 +3525,10 @@ impl<'a> Parser<'a> {
                 } else {
                     Expression::Name(name)
                 }
+            }
+            TokenKind::Foreign(text) => {
+                self.offset += 1;
+                Expression::Call("evaluate".into(), vec![Expression::Text(text.into())])
             }
             TokenKind::Date(text) => {
                 let serial =

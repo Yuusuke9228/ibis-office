@@ -11,7 +11,7 @@ use super::defined_names::{
     resolve_name_range, unknown_name,
 };
 use super::{
-    APPLICATION_OBJECT, MAX_COLUMN, MAX_ROW, RangeView, XL_CREATOR_CODE, address_flag,
+    APPLICATION_OBJECT, MAX_COLUMN, MAX_RANGE_AREAS, MAX_ROW, RangeView, XL_CREATOR_CODE, address_flag,
     adjusted_range, cell_range_item, corners, excel_index, format_range_address, formula_local,
     parse_range_at, range_axis_selection, range_count, range_end_cell, range_geometry_argument,
     read_range_values, workbook_input, worksheet_used_range, worksheet_visibility,
@@ -100,6 +100,66 @@ impl OpenWorkbooks {
         self.books
             .iter()
             .find_map(|(handle, book)| (book.name.to_lowercase() == name).then_some(*handle))
+    }
+
+    pub(super) fn evaluate_external(
+        &mut self,
+        qualifier: &ibis_calc::formula::SheetRef,
+        expr: &ibis_calc::formula::Expr,
+    ) -> Result<Option<Value>, HostError> {
+        let Some(book) = qualifier.book.as_deref().and_then(|name| self.named(name)) else {
+            return Ok(None);
+        };
+        let opened = self.book(book)?;
+        if qualifier.last.is_some()
+            || qualifier.path.as_ref().is_some_and(|path| {
+                std::path::Path::new(path).join(&opened.name) != opened.path
+            })
+        {
+            return super::evaluate::evaluate_error(ibis_doc_model::CellError::Ref);
+        }
+        let Some(sheet) = opened.model.workbook.as_ref().and_then(|workbook| {
+            workbook.sheet_index(&qualifier.first)
+        }) else {
+            return super::evaluate::evaluate_error(ibis_doc_model::CellError::Ref);
+        };
+        self.evaluate_in_workbook(book, sheet, expr)
+    }
+
+    fn evaluate_in_workbook(
+        &mut self,
+        book: ObjectHandle,
+        worksheet: usize,
+        expr: &ibis_calc::formula::Expr,
+    ) -> Result<Option<Value>, HostError> {
+        use ibis_calc::eval::{Ctx, Stored, Value as CalcValue};
+        use ibis_doc_model::{CellError, sheet_calc::BookView};
+
+        let opened = self.book(book)?;
+        let model = BookView::new(&opened.model);
+        let mut context = Ctx::new(&model, &Stored, worksheet, 0, 0);
+        let result = context.eval(expr);
+        if context.unsupported || context.image.is_some() {
+            return super::evaluate::evaluate_error(CellError::Name);
+        }
+        if let CalcValue::Ref(areas) = result {
+            let Some(first) = areas.first() else {
+                return super::evaluate::evaluate_error(CellError::Null);
+            };
+            if areas.len() > MAX_RANGE_AREAS
+                || areas.iter().any(|area| area.sheet != first.sheet || area.last_sheet != first.sheet)
+                || sheet(opened, first.sheet).is_err()
+            {
+                return super::evaluate::evaluate_error(CellError::Ref);
+            }
+            let sheet_index = first.sheet;
+            let areas = areas.iter().map(|area| {
+                corners(area.first_row, area.first_column, area.last_row, area.last_column)
+            }).collect::<Vec<_>>();
+            self.register(book, cell_range(sheet_index, areas.into())).map(Some)
+        } else {
+            super::evaluate::evaluate_scalar(result)
+        }
     }
 
     pub(super) fn existing_path(
@@ -350,6 +410,12 @@ impl OpenWorkbooks {
                 ("usedrange", []) => {
                     let used = worksheet_used_range(sheet(state, index)?);
                     self.register(book, cell_range(index, Arc::from([used])))?
+                }
+                ("evaluate", args) => {
+                    let Some(expr) = super::evaluate::evaluate_expression(args)? else {
+                        return super::evaluate::evaluate_error(ibis_doc_model::CellError::Value);
+                    };
+                    return self.evaluate_in_workbook(book, index, &expr);
                 }
                 ("range", _) => {
                     let areas = self.read_address(book, index, args)?;

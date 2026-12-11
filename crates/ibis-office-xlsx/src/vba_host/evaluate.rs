@@ -2,7 +2,7 @@
 
 use ibis_calc::{
     eval::{Ctx, Stored, Value as CalcValue},
-    formula::parse,
+    formula::{Expr, SheetRef, parse},
 };
 use ibis_doc_model::{CellError, CellValue, SlideId, sheet_calc::BookView};
 use ibis_vba::{HostError, Value};
@@ -12,38 +12,86 @@ use super::{
     worksheet_functions::{array_result, cell_result},
 };
 
+pub(super) fn evaluate_expression(arguments: &[Value]) -> Result<Option<Expr>, HostError> {
+    let source = match arguments {
+        [Value::Text(text)] => text,
+        [] | [Value::Missing] => {
+            return Err(HostError::new(449, "Evaluate requires Name"));
+        }
+        [Value::Null] => return Err(HostError::new(94, "Invalid use of Null")),
+        [_] => {
+            return Err(HostError::new(
+                13,
+                "Evaluate requires a name or formula string",
+            ));
+        }
+        _ => return Err(HostError::new(450, "Evaluate requires one argument")),
+    };
+    if source.encode_utf16().count() > 255 {
+        return Err(HostError::new(
+            1004,
+            "Evaluate accepts at most 255 characters",
+        ));
+    }
+    let source = source.trim();
+    let source = source.strip_prefix('=').unwrap_or(source);
+    Ok(parse(source)
+        .or_else(|_| parse(&format!("({source})")))
+        .ok())
+}
+
+pub(super) fn evaluate_error(error: CellError) -> Result<Option<Value>, HostError> {
+    cell_result(CellValue::Error(error), "Evaluate", false).map(Some)
+}
+
+pub(super) fn evaluate_scalar(value: CalcValue) -> Result<Option<Value>, HostError> {
+    match value {
+        CalcValue::Array(array) => {
+            if array.data.len() > MAX_RANGE_INSPECT_CELLS as usize {
+                return Err(HostError::new(
+                    28,
+                    "Evaluate result exceeds the array element limit",
+                ));
+            }
+            array_result(&array, "Evaluate").map(Some)
+        }
+        value => cell_result(value.to_cell(), "Evaluate", false).map(Some),
+    }
+}
+
+fn external_reference(expr: &Expr) -> Option<(&SheetRef, Expr)> {
+    let qualifier = match expr {
+        Expr::Ref(area) => area.sheet.as_ref()?,
+        Expr::Name { sheet, .. } => sheet.as_ref()?,
+        _ => return None,
+    };
+    qualifier.book.as_ref()?;
+    let mut local = expr.clone();
+    match &mut local {
+        Expr::Ref(area) => area.sheet = None,
+        Expr::Name { sheet, .. } => *sheet = None,
+        _ => unreachable!(),
+    }
+    Some((qualifier, local))
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn evaluate(
         &mut self,
         worksheet: SlideId,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let source = match arguments {
-            [Value::Text(text)] => text,
-            [] | [Value::Missing] => {
-                return Err(HostError::new(449, "Evaluate requires Name"));
-            }
-            [Value::Null] => return Err(HostError::new(94, "Invalid use of Null")),
-            [_] => {
-                return Err(HostError::new(
-                    13,
-                    "Evaluate requires a name or formula string",
-                ));
-            }
-            _ => return Err(HostError::new(450, "Evaluate requires one argument")),
+        let Some(expr) = evaluate_expression(arguments)? else {
+            return evaluate_error(CellError::Value);
         };
-        if source.encode_utf16().count() > 255 {
-            return Err(HostError::new(
-                1004,
-                "Evaluate accepts at most 255 characters",
-            ));
+        if let Some((qualifier, local)) = external_reference(&expr)
+            && let Some(value) = self
+                .ranges
+                .opened_workbooks
+                .evaluate_external(qualifier, &local)?
+        {
+            return Ok(Some(value));
         }
-        let source = source.trim();
-        let error = |error| cell_result(CellValue::Error(error), "Evaluate", false).map(Some);
-        let source = source.strip_prefix('=').unwrap_or(source);
-        let Ok(expr) = parse(source).or_else(|_| parse(&format!("({source})"))) else {
-            return error(CellError::Value);
-        };
         let book = BookView::new(self.staged.presentation());
         let sheet = book
             .index_of_slide(worksheet)
@@ -56,12 +104,12 @@ impl WorksheetHost<'_> {
         let mut context = Ctx::new(&book, &Stored, sheet, row, column);
         let result = context.eval(&expr);
         if context.unsupported || context.image.is_some() {
-            return error(CellError::Name);
+            return evaluate_error(CellError::Name);
         }
         match result {
             CalcValue::Ref(areas) => {
                 let Some(first) = areas.first() else {
-                    return error(CellError::Null);
+                    return evaluate_error(CellError::Null);
                 };
                 if areas.len() > MAX_RANGE_AREAS {
                     return Err(HostError::new(1004, "Evaluate range has too many areas"));
@@ -70,10 +118,10 @@ impl WorksheetHost<'_> {
                     .iter()
                     .any(|area| area.sheet != first.sheet || area.last_sheet != first.sheet)
                 {
-                    return error(CellError::Ref);
+                    return evaluate_error(CellError::Ref);
                 }
                 let Some(worksheet) = book.slide_of(first.sheet) else {
-                    return error(CellError::Ref);
+                    return evaluate_error(CellError::Ref);
                 };
                 let ranges = areas
                     .iter()
@@ -88,16 +136,7 @@ impl WorksheetHost<'_> {
                     .collect();
                 self.register_range(worksheet, ranges, RangeView::Cells)
             }
-            CalcValue::Array(array) => {
-                if array.data.len() > MAX_RANGE_INSPECT_CELLS as usize {
-                    return Err(HostError::new(
-                        28,
-                        "Evaluate result exceeds the array element limit",
-                    ));
-                }
-                array_result(&array, "Evaluate").map(Some)
-            }
-            value => cell_result(value.to_cell(), "Evaluate", false).map(Some),
+            value => evaluate_scalar(value),
         }
     }
 }
@@ -108,6 +147,78 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_evaluate_brackets_pass_raw_excel_expressions_and_support_assignment() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Check()
+    Dim cells As Range
+    [A2] = 11
+    Worksheets(1).[B2] = 6
+    With Worksheets(1)
+        Set cells = .[A2:B2]
+        Debug.Print cells.Address, .[SUM(A2:B2)]
+    End With
+    Debug.Print [A2].Value2, [LEN("]")]
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Check", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["$A$2:$B$2	17", "11	1"]);
+    }
+
+    #[test]
+    fn vba_evaluate_resolves_read_only_workbook_references_and_sheet_context() {
+        let temporary = tempfile::tempdir().unwrap();
+        let imported_path = temporary.path().join("Linked Data.xlsx");
+        let opened = ibis_formats::open(ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut imported = Document::new(opened.presentation);
+        let sheet = imported.presentation().slides[0].id;
+        let prepare = r#"
+Sub Seed()
+    Worksheets(1).Name = "Sales Totals"
+    Range("A1:A2").Value2 = 5
+    Range("B1").Value2 = 3
+    ThisWorkbook.Names.Add Name:="ResultValue", RefersTo:="='Sales Totals'!$B$1"
+End Sub
+"#;
+        run_workbook_macro(&mut imported, sheet, prepare, "Seed", &[]).unwrap();
+        let bytes = opened
+            .source
+            .save(imported.presentation(), Default::default())
+            .unwrap();
+        std::fs::write(&imported_path, &bytes).unwrap();
+
+        let mut main = Document::new(blank(Kind::Workbook));
+        main.set_file(Some(
+            temporary.path().join("Main.xlsm").to_str().unwrap().into(),
+        ));
+        let sheet = main.presentation().slides[0].id;
+        let evaluate = r#"
+Option Explicit
+Sub Probe()
+    Dim other As Workbook, area As Range, named As Range
+    Set other = Workbooks.Open(Filename:="Linked Data.xlsx", ReadOnly:=True, UpdateLinks:=0)
+    Set area = Application.Evaluate("'[Linked Data.xlsx]Sales Totals'!A1:A2")
+    Set named = ['[Linked Data.xlsx]Sales Totals'!ResultValue]
+    Debug.Print area.Parent.Parent Is other, area.Address, named.Value2
+    Debug.Print other.Worksheets("Sales Totals").Evaluate("SUM(A1:A2)")
+    Set area = other.Worksheets("Sales Totals").Evaluate("A2:B2")
+    Debug.Print area.Address, area.Parent.Name
+    On Error Resume Next
+    area.Value2 = 99
+    Debug.Print Err.Number
+End Sub
+"#;
+        let run = run_workbook_macro(&mut main, sheet, evaluate, "Probe", &[]).unwrap();
+        assert_eq!(
+            run.immediate_output,
+            ["True	$A$1:$A$2	3", "10", "$A$2:$B$2	Sales Totals", "1004",]
+        );
+        assert_eq!(std::fs::read(imported_path).unwrap(), bytes);
+    }
 
     #[test]
     fn vba_evaluate_returns_workbook_values_arrays_and_range_objects() {

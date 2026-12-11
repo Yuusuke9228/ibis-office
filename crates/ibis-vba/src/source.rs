@@ -42,6 +42,7 @@ pub enum TokenKind<'a> {
     Number(&'a str),
     Text(String),
     Date(&'a str),
+    Foreign(&'a str),
     Operator(&'a str),
     Punctuation(char),
     EndLine,
@@ -241,6 +242,38 @@ impl<'a> Scanner<'a> {
         Ok(TokenKind::Word(&self.source[start.offset..self.at.offset]))
     }
 
+    fn bracket_expression(&mut self, start: Position) -> Result<TokenKind<'a>, SourceError> {
+        self.advance();
+        let content = self.at.offset;
+        let mut nested = 0usize;
+        let mut quoted = None;
+        while let Some(character) = self.peek().filter(|c| !LINE_TERMINATORS.contains(c)) {
+            let offset = self.at.offset;
+            self.advance();
+            if let Some(quote) = quoted {
+                if character == quote {
+                    if self.peek() == Some(quote) {
+                        self.advance();
+                    } else {
+                        quoted = None;
+                    }
+                }
+                continue;
+            }
+            match character {
+                '"' | '\'' => quoted = Some(character),
+                '[' => nested += 1,
+                ']' if nested == 0 && offset > content => {
+                    return Ok(TokenKind::Foreign(&self.source[content..offset]));
+                }
+                ']' if nested != 0 => nested -= 1,
+                ']' => return Err(self.error(start, "Empty bracket expression")),
+                _ => {}
+            }
+        }
+        Err(self.error(start, "Unclosed bracket expression"))
+    }
+
     fn operator(&mut self, start: Position) -> TokenKind<'a> {
         match (self.advance(), self.peek()) {
             (Some('<'), Some('=' | '>')) | (Some('>'), Some('=')) | (Some(':'), Some('=')) => {
@@ -372,7 +405,8 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
             {
                 scanner.dictionary_foreign_name(start)?
             }
-            ':' | '.' | ',' | '(' | ')' | ';' | '[' | ']' | '!' => {
+            '[' => scanner.bracket_expression(start)?,
+            ':' | '.' | ',' | '(' | ')' | ';' | ']' | '!' => {
                 scanner.advance();
                 TokenKind::Punctuation(character)
             }
