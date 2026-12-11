@@ -9857,11 +9857,11 @@ impl Host for WorksheetHost<'_> {
         if find_format::object_type(object).is_some() {
             return self.cell_format_member(object, name, arguments);
         }
-        if form_viewport::is_return_single(object) && name == "value" && arguments.is_empty() {
-            return self.return_single(object).map(|value| Some(Value::Single(*value)));
         if program_forms::is_return_boolean(object) && name == "value" && arguments.is_empty() {
             return self.ranges.program_forms.return_boolean(object).map(|value| Some(Value::Boolean(*value)));
         }
+        if form_viewport::is_return_single(object) && name == "value" && arguments.is_empty() {
+            return self.return_single(object).map(|value| Some(Value::Single(*value)));
         }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             return self
@@ -11032,14 +11032,14 @@ impl Host for WorksheetHost<'_> {
         object: ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if program_forms::is_return_boolean(object) && arguments.is_empty() {
+            return self.member(object, "value", arguments);
+        }
         if matches!(self.ranges.file_system_objects.folder_object_type(object), Some("Files" | "Folders")) {
             return self.ranges.file_system_objects.folder_member(object, self.book_path.as_deref(), "item", arguments);
         }
         if self.ranges.opened_workbooks.class(object).is_some() {
             return self.ranges.opened_workbooks.default_member(object, arguments);
-        }
-        if program_forms::is_return_boolean(object) && arguments.is_empty() {
-            return self.member(object, "value", arguments);
         }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
@@ -11143,15 +11143,15 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if program_forms::is_return_boolean(object) && arguments.is_empty() {
+            return self.set_member(object, "value", arguments, value);
+        }
         if self.ranges.opened_workbooks.class(object).is_some() {
             return Err(self.ranges.opened_workbooks.read_only(object));
         }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
                 .set_default_member(object, arguments, value);
-        if program_forms::is_return_boolean(object) && arguments.is_empty() {
-            return self.set_member(object, "value", arguments, value);
-        }
         }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
@@ -11280,18 +11280,18 @@ impl Host for WorksheetHost<'_> {
         if find_format::object_type(object).is_some() {
             return self.set_cell_format_member(object, name, arguments, value);
         }
-        if form_viewport::is_return_single(object) && name == "value" && arguments.is_empty() {
-            *self.return_single(object)? = form_point(value, false)? as f32;
-            return Ok(());
-        }
-        if is_return_integer(object) && name == "value" && arguments.is_empty() {
-            let (_, code) = self
         if program_forms::is_return_boolean(object) && name == "value" && arguments.is_empty() {
             let state = self.ranges.program_forms.return_boolean(object)?;
             *state = boolean_control_value(value)?
                 .ok_or_else(|| HostError::new(94, "Invalid use of Null"))?;
             return Ok(());
         }
+        if form_viewport::is_return_single(object) && name == "value" && arguments.is_empty() {
+            *self.return_single(object)? = form_point(value, false)? as f32;
+            return Ok(());
+        }
+        if is_return_integer(object) && name == "value" && arguments.is_empty() {
+            let (_, code) = self
                 .form
                 .as_mut()
                 .and_then(|form| form.return_integer.as_mut())
