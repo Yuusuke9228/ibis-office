@@ -94,6 +94,15 @@ struct ClockConventions {
 }
 
 impl ClockConventions {
+    fn marker(&self, afternoon: bool, abbreviated: bool) -> &str {
+        let marker = &self.designators[usize::from(afternoon)];
+        if abbreviated && let Some((end, _)) = marker.char_indices().nth(1) {
+            &marker[..end]
+        } else {
+            marker
+        }
+    }
+
     fn format_picture(&self, time: NaiveTime) -> Option<String> {
         use std::fmt::Write as _;
 
@@ -105,18 +114,81 @@ impl ClockConventions {
                 'm' => time.minute(),
                 's' => time.second(),
                 't' => {
-                    let marker = &self.designators[usize::from(time.hour() >= 12)];
-                    if width == 1 {
-                        text.extend(marker.chars().take(1));
-                    } else {
-                        text.push_str(marker);
-                    }
+                    text.push_str(self.marker(time.hour() >= 12, width == 1));
                     return Some(());
                 }
                 _ => unreachable!(),
             };
             write!(text, "{number:0width$}").ok()
         })
+    }
+
+    fn parse_picture(&self, input: &str) -> Option<NaiveTime> {
+        let input = input.to_lowercase();
+        let mut rest = input.as_str();
+        let mut components = [None; 3];
+        let mut twelve_hour = false;
+        let mut afternoon = None;
+        visit_profile_picture(&self.picture, "hHmst", |part| {
+            match part {
+                ProfilePicturePart::Literal(ch) => {
+                    for ch in ch.to_lowercase() {
+                        rest = rest.strip_prefix(ch)?;
+                    }
+                }
+                ProfilePicturePart::Field('t', width) => {
+                    let am = self.marker(false, width == 1).to_lowercase();
+                    let pm = self.marker(true, width == 1).to_lowercase();
+                    let morning = rest.strip_prefix(&am).filter(|_| !am.is_empty());
+                    let evening = rest.strip_prefix(&pm).filter(|_| !pm.is_empty());
+                    let (is_afternoon, remaining) = match (morning, evening) {
+                        (Some(remaining), None) => (false, remaining),
+                        (None, Some(remaining)) => (true, remaining),
+                        (Some(a), Some(b)) if a.len() < b.len() => (false, a),
+                        (Some(a), Some(b)) if b.len() < a.len() => (true, b),
+                        _ => return None,
+                    };
+                    if afternoon.replace(is_afternoon).is_some() {
+                        return None;
+                    }
+                    rest = remaining;
+                }
+                ProfilePicturePart::Field(field, width) => {
+                    let slot = match field {
+                        'h' | 'H' => {
+                            twelve_hour = field == 'h';
+                            &mut components[0]
+                        }
+                        'm' => &mut components[1],
+                        's' => &mut components[2],
+                        _ => unreachable!("validated clock picture"),
+                    };
+                    let digits = rest.bytes().take(2).take_while(u8::is_ascii_digit).count();
+                    if digits < width.min(2) || slot.is_some() {
+                        return None;
+                    }
+                    *slot = Some(rest[..digits].parse::<u32>().ok()?);
+                    rest = &rest[digits..];
+                }
+            }
+            Some(())
+        })?;
+        let [hour, minute, second] = components;
+        let mut hour = hour?;
+        if !rest.is_empty()
+            || twelve_hour && !(1..=12).contains(&hour)
+            || minute.is_none() && second.is_none() && afternoon.is_none()
+        {
+            return None;
+        }
+        if let Some(afternoon) = afternoon {
+            if twelve_hour {
+                hour = hour % 12 + if afternoon { 12 } else { 0 };
+            } else if afternoon != (hour >= 12) {
+                return None;
+            }
+        }
+        NaiveTime::from_hms_opt(hour, minute.unwrap_or(0), second.unwrap_or(0))
     }
 }
 
@@ -126,23 +198,43 @@ fn format_profile_picture(
     mut format_field: impl FnMut(&mut String, char, usize) -> Option<()>,
 ) -> Option<String> {
     let mut text = String::with_capacity(picture.len());
+    visit_profile_picture(picture, fields, |part| match part {
+        ProfilePicturePart::Literal(ch) => {
+            text.push(ch);
+            Some(())
+        }
+        ProfilePicturePart::Field(token, width) => format_field(&mut text, token, width),
+    })?;
+    (!text.is_empty()).then_some(text)
+}
+
+enum ProfilePicturePart {
+    Literal(char),
+    Field(char, usize),
+}
+
+fn visit_profile_picture(
+    picture: &str,
+    fields: &str,
+    mut visit: impl FnMut(ProfilePicturePart) -> Option<()>,
+) -> Option<()> {
     let mut chars = picture.chars().peekable();
     let mut quoted = false;
     while let Some(ch) = chars.next() {
         if ch == '\'' {
             if chars.next_if_eq(&ch).is_some() {
-                text.push(ch);
+                visit(ProfilePicturePart::Literal(ch))?;
             } else {
                 quoted = !quoted;
             }
         } else if !quoted && fields.contains(ch) {
             let width = 1 + std::iter::from_fn(|| chars.next_if_eq(&ch)).count();
-            format_field(&mut text, ch, width)?;
+            visit(ProfilePicturePart::Field(ch, width))?;
         } else {
-            text.push(ch);
+            visit(ProfilePicturePart::Literal(ch))?;
         }
     }
-    (!quoted && !text.is_empty()).then_some(text)
+    (!quoted).then_some(())
 }
 
 #[derive(Clone, Copy)]
@@ -641,8 +733,8 @@ impl Regional {
                 return None;
             }
             let mut has_numeric_day = false;
-            format_profile_picture(picture, "d", |_, _, width| {
-                has_numeric_day |= width <= 2;
+            visit_profile_picture(picture, "d", |part| {
+                has_numeric_day |= matches!(part, ProfilePicturePart::Field('d', 1 | 2));
                 Some(())
             })?;
             has_numeric_day.then_some(name.as_str())
@@ -1033,6 +1125,10 @@ impl Regional {
         self.overrides
             .as_ref()
             .map_or(":", |settings| settings.time_separator.as_str())
+    }
+
+    pub(crate) fn parse_clock_picture(&self, input: &str) -> Option<NaiveTime> {
+        self.overrides.as_ref()?.clock.as_ref()?.parse_picture(input)
     }
 
     pub(crate) fn format_medium_time(&self, time: NaiveTime) -> String {
@@ -2430,6 +2526,27 @@ mod tests {
             .picture = "H.mm.ss tt".into();
         assert_eq!(settings.format_time(time, true), "16.05.06 p.m.");
         settings.hijri = None;
+        let clock = settings.overrides.as_mut().unwrap().clock.as_mut().unwrap();
+        clock.picture = "HH:mm''ss".into();
+        let mixed = settings.format_time(time, true);
+        assert_eq!(mixed, "16:05'06");
+        assert_eq!(
+            crate::date::parse_localized(&format!("29·02·2024 {mixed}"), &settings),
+            Ok(serial)
+        );
+        assert!(crate::date::parse_localized("29·02·2024 16:65'06", &settings).is_err());
+        let clock = settings.overrides.as_mut().unwrap().clock.as_mut().unwrap();
+        clock.picture = "tt h'時' mm'分' ss'秒'".into();
+        clock.twenty_four_hour = false;
+        let mixed = settings.format_time(time, true);
+        assert_eq!(mixed, "p.m. 4時 05分 06秒");
+        assert_eq!(
+            crate::date::parse_localized(&format!("29·02·2024 {mixed}"), &settings),
+            Ok(serial)
+        );
+        assert_eq!(crate::date::parse_localized("A.M. 12時 00分 00秒", &settings), Ok(0.));
+        assert_eq!(crate::date::parse_localized("P.M. 12時 00分 00秒", &settings), Ok(0.5));
+        assert!(crate::date::parse_localized("p.m. 14時 05分 06秒", &settings).is_err());
         settings.overrides.as_mut().unwrap().date_patterns =
             ["yyyy-MM-dd".into(), "dddd, d 'de' MMMM 'de' yyyy".into()];
         let date = chrono::NaiveDate::from_ymd_opt(2024, 1, 7).unwrap();

@@ -269,6 +269,11 @@ fn parse_date(
 }
 
 fn parse_time(text: &str, japanese: bool, regional: Option<&Regional>) -> Option<NaiveTime> {
+    parse_separated_time(text, japanese, regional)
+        .or_else(|| regional?.parse_clock_picture(text))
+}
+
+fn parse_separated_time(text: &str, japanese: bool, regional: Option<&Regional>) -> Option<NaiveTime> {
     let text = text.trim().to_lowercase();
     let text = if japanese {
         let (text, meridiem) = [("午前", " am"), ("午後", " pm")]
