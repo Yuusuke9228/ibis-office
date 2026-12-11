@@ -54,6 +54,15 @@ pub(super) struct OpenWorkbooks {
     handles: Vec<(ObjectHandle, ObjectKind)>,
 }
 
+pub(super) struct CopySource<'a> {
+    pub(super) worksheet: SlideId,
+    pub(super) sheet: &'a Sheet,
+    pub(super) area: CellRange,
+    pub(super) book_name: &'a str,
+    pub(super) path: &'a Path,
+    pub(super) sheet_name: &'a str,
+}
+
 struct OpenBook {
     path: PathBuf,
     name: String,
@@ -302,7 +311,7 @@ impl OpenWorkbooks {
         self.object(handle).map(|(_, kind)| kind.class())
     }
 
-    pub(super) fn copy_source(&self, handle: ObjectHandle) -> Result<(SlideId, &Sheet, CellRange), HostError> {
+    pub(super) fn copy_source(&self, handle: ObjectHandle) -> Result<CopySource<'_>, HostError> {
         let (book, kind) = self.object(handle).ok_or_else(closed)?;
         let ObjectKind::Range(index, areas, _) = kind else {
             return Err(HostError::new(13, "Range.Copy requires a Range"));
@@ -311,10 +320,17 @@ impl OpenWorkbooks {
             return Err(HostError::new(1004, "Range.Copy requires contiguous source cells"));
         };
         let book = self.book(*book)?;
-        let worksheet = book.model.workbook.as_ref().and_then(|workbook| {
-            workbook.sheets.get(*index)?.worksheet_id()
-        }).ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
-        Ok((worksheet, sheet(book, *index)?, *area))
+        let tab = book.model.workbook.as_ref().and_then(|workbook| workbook.sheets.get(*index))
+            .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+        let worksheet = tab.worksheet_id().ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+        Ok(CopySource {
+            worksheet,
+            sheet: sheet(book, *index)?,
+            area: *area,
+            book_name: &book.name,
+            path: &book.path,
+            sheet_name: &tab.name,
+        })
     }
 
     pub(super) fn read_only(&self, handle: ObjectHandle) -> HostError {
@@ -1090,7 +1106,8 @@ End Sub
         let bytes = opened.source.save(source.presentation(), Default::default()).unwrap();
         std::fs::write(&input, &bytes).unwrap();
 
-        let mut workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let local = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(local.presentation);
         workbook.set_file(Some(folder.path().join("Local.xlsm").to_string_lossy().into_owned()));
         let sheet = workbook.presentation().slides[0].id;
         let code = r#"
@@ -1110,14 +1127,30 @@ Sub CopyIn()
     Err.Clear
     Range("D2").Copy Destination:=origin.Range("A1")
     Debug.Print Err.Number, origin.Range("A1").Value2
+    On Error GoTo 0
+    origin.Range("A1:B1").Copy
+    external.Close
+    Range("D5").Select
+    ActiveSheet.Paste Link:=True
+    Debug.Print Range("D5").Value2, Range("E5").Value2, IsArray(ThisWorkbook.LinkSources)
 End Sub
 "#;
         let output = super::super::run_workbook_macro(&mut workbook, sheet, code, "CopyIn", &[]).unwrap();
         assert_eq!(
             output.immediate_output,
-            ["6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6"],
+            ["6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6", "6\t18\tTrue"],
         );
+        let saved = local.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = ibis_formats::open(saved).unwrap().presentation;
+        let tabs = reopened.workbook.as_ref().unwrap();
+        let [link] = tabs.external_books.as_slice() else { panic!("expected one workbook link") };
+        assert_eq!(link.name, "Source.xlsx");
+        let worksheet = ibis_doc_model::sheet_calc::sheet_of_slide(&reopened.slides[0]).unwrap();
+        let linked = worksheet.cell(4, 4).unwrap();
+        assert_eq!(linked.value, ibis_doc_model::CellValue::Number(18.));
+        assert!(linked.formula.as_ref().unwrap().contains("Source.xlsx"));
         assert!(workbook.undo());
+        assert!(workbook.presentation().workbook.as_ref().unwrap().external_books.is_empty());
         assert_eq!(std::fs::read(input).unwrap(), bytes);
     }
 

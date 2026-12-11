@@ -34,6 +34,13 @@ pub(super) struct CopiedRange {
     clip: Clip,
     hyperlinks: Vec<Hyperlink>,
     conditional: Vec<ConditionalFormat>,
+    linked_source: Option<LinkedSource>,
+}
+
+struct LinkedSource {
+    book: String,
+    path: std::path::PathBuf,
+    sheet: String,
 }
 
 impl RangeClipboard {
@@ -238,9 +245,14 @@ impl WorksheetHost<'_> {
         if arguments.len() > 1 {
             return Err(HostError::new(450, "Range.Copy takes one Destination"));
         }
-        let (worksheet, sheet, range) = self.ranges.opened_workbooks.copy_source(object)?;
-        let mut clip = Self::capture_sheet_clip(worksheet, sheet, range)?;
+        let source = self.ranges.opened_workbooks.copy_source(object)?;
+        let mut clip = Self::capture_sheet_clip(source.worksheet, source.sheet, source.area)?;
         clip.clip.foreign = true;
+        clip.linked_source = Some(LinkedSource {
+            book: source.book_name.to_owned(),
+            path: source.path.to_owned(),
+            sheet: source.sheet_name.to_owned(),
+        });
         self.copy_clip(clip, arguments.first())
     }
 
@@ -359,7 +371,7 @@ impl WorksheetHost<'_> {
         }
         match self.clipboard.clone() {
             Some(RangeClipboard::Copy(clip)) if link => {
-                self.paste_linked_cells(worksheet, &destination.areas, &clip.clip)?;
+                self.paste_linked_cells(worksheet, &destination.areas, &clip)?;
             }
             Some(RangeClipboard::Cut { .. }) if link => {
                 return Err(HostError::new(1004, "A linked paste requires a copied range"));
@@ -402,11 +414,9 @@ impl WorksheetHost<'_> {
         &mut self,
         worksheet: SlideId,
         areas: &[CellRange],
-        clip: &Clip,
+        copied: &CopiedRange,
     ) -> Result<(), HostError> {
-        if clip.foreign {
-            return Err(HostError::new(1004, "Paste Link requires a source in the current workbook"));
-        }
+        let clip = &copied.clip;
         let source = clip.range;
         let count = range_count(source);
         let budget: u64 = areas.iter().map(|&area| range_count(area).max(count)).sum();
@@ -419,18 +429,24 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(1004, "Cannot paste links into this selection"))?;
         let sheet = self.sheet(worksheet)?;
         validate_paste_targets(sheet, &targets, true)?;
-        let source_sheet = self.staged.presentation().workbook.as_ref()
-            .and_then(|book| book.sheets.iter().find(|sheet| sheet.worksheet_id() == Some(clip.slide)))
-            .ok_or_else(|| HostError::new(1004, "The copied worksheet is unavailable"))?;
+        let book = self.staged.presentation().workbook.as_ref()
+            .ok_or_else(|| HostError::new(1004, "Workbook is unavailable"))?;
+        let linked_name = if let Some(external) = &copied.linked_source {
+            format!("[{}]{}", external.book, external.sheet)
+        } else {
+            book.sheets.iter().find(|sheet| sheet.worksheet_id() == Some(clip.slide))
+                .ok_or_else(|| HostError::new(1004, "The copied worksheet is unavailable"))?
+                .name.clone()
+        };
         let mut edits = Vec::new();
         let mut bytes = 0;
         for area in &targets {
-            let qualify = clip.slide != worksheet || count == 1 && range_count(*area) > 1;
+            let qualify = clip.foreign || clip.slide != worksheet || count == 1 && range_count(*area) > 1;
             for (row, column) in range_cells(std::slice::from_ref(area)) {
                 let formula = crate::clipboard::linked_cell_formula(
                     source.first_row + (row - area.first_row) % rows,
                     source.first_column + (column - area.first_column) % cols,
-                    count == 1, qualify.then_some(source_sheet.name.as_str()),
+                    count == 1, qualify.then_some(linked_name.as_str()),
                 );
                 bytes += formula.len();
                 if bytes > MAX_CELL_TEXT_BYTES - self.text_bytes {
@@ -441,7 +457,63 @@ impl WorksheetHost<'_> {
                 });
             }
         }
+        if let Some(external) = &copied.linked_source
+            && let Some(link) = self.plan_external_paste_link(external, clip)?
+        {
+            // The cache must exist when the staged SetCells first evaluates the formula.
+            let count = edits.len();
+            self.apply_cell_edits(
+                worksheet, Some(&targets), Vec::new(), bytes,
+                vec![link, Command::Sheet(SheetCommand::SetCells { sheet: worksheet, edits })],
+            )?;
+            self.writes += count;
+            return Ok(());
+        }
         self.apply_cell_edits(worksheet, Some(&targets), edits, bytes, Vec::new())
+    }
+
+    fn plan_external_paste_link(
+        &self,
+        source: &LinkedSource,
+        clip: &Clip,
+    ) -> Result<Option<Command>, HostError> {
+        use ibis_doc_model::{ExternalBook, ExternalSheet};
+        use std::path::Path;
+
+        let workbook = self.staged.presentation().workbook.as_ref()
+            .ok_or_else(|| HostError::new(1004, "Workbook is unavailable"))?;
+        let cells = clip.cells.iter()
+            .map(|cell| ((cell.orig_row, cell.orig_column), cell.cell.value.clone()))
+            .collect();
+        let cached_sheet = ExternalSheet { name: source.sheet.clone(), cells };
+        let mut links = workbook.external_books.iter().enumerate();
+        if let Some((index, existing)) = links.find(|(_, existing)| {
+            !existing.broken && existing.name.eq_ignore_ascii_case(&source.book)
+        }) {
+            let folder = self.book_path.as_deref().and_then(|path| Path::new(path).parent());
+            let path = ibis_formats::link_path(&existing.path, folder);
+            if path.as_deref() != Some(source.path.as_path()) {
+                return Err(HostError::new(1004, "Another linked workbook has the same name"));
+            }
+            let mut sheets = existing.sheets.clone();
+            if let Some(sheet) = sheets.iter_mut().find(|sheet| sheet.name.eq_ignore_ascii_case(&source.sheet)) {
+                sheet.cells.retain(|&(row, column), _| !clip.range.contains_cell(row, column));
+                sheet.cells.extend(cached_sheet.cells);
+            } else {
+                sheets.push(cached_sheet);
+            }
+            return Ok((sheets != existing.sheets).then(|| {
+                Command::Sheet(SheetCommand::RefreshExternalBook { index, sheets })
+            }));
+        }
+        Ok(Some(Command::Sheet(SheetCommand::AddExternalBook {
+            book: ExternalBook {
+                name: source.book.clone(),
+                path: source.path.to_string_lossy().into_owned(),
+                sheets: vec![cached_sheet],
+                broken: false,
+            },
+        })))
     }
 
     fn capture_clip(&self, worksheet: SlideId, range: CellRange) -> Result<CopiedRange, HostError> {
@@ -564,7 +636,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(14, "VBA conditional format copy exceeds the text budget"));
         }
         let conditional = conditional.cloned().collect();
-        Ok(CopiedRange { clip, hyperlinks, conditional })
+        Ok(CopiedRange { clip, hyperlinks, conditional, linked_source: None })
     }
 
     fn paste_clip(
