@@ -4136,7 +4136,7 @@ End Sub
         let startup = format!("{source}\nPublic Sub Auto_Open()\n    ProbeWorkbookChartApi\n");
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let temporary = tempfile::tempdir().unwrap();
-        let path = temporary.path().join("WorkbookChartApiParity.xlsm");
+        let path = temporary.path().join("WorkbookChartApiParityV2.xlsm");
         let save = |path: &Path, save_statement: &str| {
             save_new_project_copy(
                 &blank.source,
@@ -4146,7 +4146,7 @@ End Sub
             ).unwrap();
         };
         save(&path, "");
-        if let Some(path) = std::env::var_os("IBIS_VBA_CHART_API_PROBE_PATH") {
+        if let Some(path) = std::env::var_os("IBIS_VBA_CHART_API_V2_PROBE_PATH") {
             save(Path::new(&path), "    ThisWorkbook.Save\n");
         }
 
@@ -4158,7 +4158,7 @@ End Sub
         events.run_open(&mut document, worksheet).unwrap();
         let read = |document: &Document| {
             let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
-            std::array::from_fn::<_, 12, _>(|row| sheet.cell(row as u32, 7).unwrap().value.clone())
+            std::array::from_fn::<_, 27, _>(|row| sheet.cell(row as u32, 7).unwrap().value.clone())
         };
         let rust = read(&document);
         assert_eq!(rust, [
@@ -4174,8 +4174,23 @@ End Sub
             CellValue::Bool(true),
             CellValue::Text("Parity check".into()),
             CellValue::Bool(false),
+            CellValue::Bool(true),
+            CellValue::Bool(false),
+            CellValue::Bool(false),
+            CellValue::Bool(true),
+            CellValue::Bool(true),
+            CellValue::Bool(false),
+            CellValue::Number(2.),
+            CellValue::Number(1.),
+            CellValue::Number(3.),
+            CellValue::Text("Jan".into()),
+            CellValue::Number(5.),
+            CellValue::Number(9.),
+            CellValue::Number(-4142.),
+            CellValue::Text("Jan|Feb|Mar".into()),
+            CellValue::Text("JanFebMar".into()),
         ]);
-        if let Some(path) = std::env::var_os("IBIS_VBA_CHART_API_EXCEL_RESULT") {
+        if let Some(path) = std::env::var_os("IBIS_VBA_CHART_API_V2_EXCEL_RESULT") {
             let workbook = open(std::fs::read(path).unwrap()).unwrap();
             assert_eq!(read(&Document::new(workbook.presentation)), rust);
         }
