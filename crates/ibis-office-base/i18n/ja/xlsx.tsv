@@ -3290,6 +3290,9 @@ xlsx.vba-form-keep-focus-in-copy	コピーではクリック時にフォーカ�
 xlsx.vba-debug-change-on-copy	コピーでChangeイベントをデバッグ
 xlsx.vba-debug-change-and-apply	Changeを再現してブックに反映
 xlsx.vba-debug-no-change-handler	選択したシートにChangeイベントハンドラーがありません。
+xlsx.vba-debug-selection-on-copy	コピーでSelectionChangeイベントをデバッグ
+xlsx.vba-debug-no-selection-handler	選択したシートにSelectionChangeイベントハンドラーがありません。
+xlsx.vba-debug-selection-target	SelectionChangeを再現する前に、対象のシートでセルを選択してください。
 xlsx.vba-form-input-multiline	複数行を入力
 xlsx.vba-form-input-word-wrap	文字列を折り返す
 xlsx.vba-form-input-enter-key	Enter キーで改行を挿入

@@ -2370,6 +2370,14 @@ impl SlideEditor {
                                         this.debug_inspected_change_and_apply(window, cx);
                                     })),
                             )
+                            .child(
+                                crate::shell::chrome::action_button("vba-debug-selection-on-copy")
+                                    .label(text("xlsx.vba-debug-selection-on-copy"))
+                                    .disabled(self.is_read_only() || panel.debug_run.is_some() || panel.live.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.debug_inspected_selection_on_copy(window, cx);
+                                    })),
+                            )
                         })
                         .child(
                             crate::shell::chrome::action_button("vba-import-sql-schema")

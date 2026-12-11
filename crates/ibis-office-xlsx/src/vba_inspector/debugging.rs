@@ -173,7 +173,14 @@ fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + '
     move || drafts
 }
 
-fn debug_change(
+#[derive(Clone, Copy)]
+enum ReplayEvent {
+    Change,
+    SelectionChange,
+}
+
+fn debug_event(
+    event: ReplayEvent,
     document: &mut Document,
     events: &mut super::WorkbookEvents,
     target_sheet: ibis_doc_model::SlideId,
@@ -181,15 +188,24 @@ fn debug_change(
     debugger: &mut (dyn ibis_vba::Debugger + 'static),
     dialogs: &mut (dyn crate::vba_host::DebugDialogs + 'static),
 ) -> Result<String, String> {
-    if !events.sheets.get(&target_sheet).is_some_and(|runner| runner.has_procedure("Worksheet_Change"))
-        && !events.workbook.as_ref().is_some_and(|runner| runner.has_procedure("Workbook_SheetChange"))
+    let (sheet_handler, book_handler, missing_handler) = match event {
+        ReplayEvent::Change => (
+            "Worksheet_Change", "Workbook_SheetChange", "xlsx.vba-debug-no-change-handler",
+        ),
+        ReplayEvent::SelectionChange => (
+            "Worksheet_SelectionChange", "Workbook_SheetSelectionChange",
+            "xlsx.vba-debug-no-selection-handler",
+        ),
+    };
+    if !events.sheets.get(&target_sheet).is_some_and(|runner| runner.has_procedure(sheet_handler))
+        && !events.workbook.as_ref().is_some_and(|runner| runner.has_procedure(book_handler))
     {
-        return Err(text("xlsx.vba-debug-no-change-handler").to_string());
+        return Err(text(missing_handler).to_string());
     }
     events.runtime.dispatch_inner(
         document, target_sheet,
         crate::vba_host::WorkbookExecution::Event {
-            procedures: ("Worksheet_Change", "Workbook_SheetChange"),
+            procedures: (sheet_handler, book_handler),
             target: regions, amend: false,
         },
         &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
@@ -205,19 +221,23 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_inspected_debugger_entry(launch, false, false, window, cx);
+        self.start_inspected_debugger_entry(launch, None, false, window, cx);
     }
 
     pub(crate) fn debug_inspected_change_on_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_inspected_debugger_entry(debugger::Launch::Step, true, false, window, cx);
+        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(ReplayEvent::Change), false, window, cx);
     }
 
     pub(crate) fn debug_inspected_change_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_inspected_debugger_entry(debugger::Launch::Step, true, true, window, cx);
+        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(ReplayEvent::Change), true, window, cx);
+    }
+
+    pub(crate) fn debug_inspected_selection_on_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(ReplayEvent::SelectionChange), false, window, cx);
     }
 
     fn start_inspected_debugger_entry(
-        &mut self, launch: debugger::Launch, change_event: bool, apply_edits: bool,
+        &mut self, launch: debugger::Launch, event: Option<ReplayEvent>, apply_edits: bool,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if cfg!(target_family = "wasm") || self.is_read_only() {
@@ -241,7 +261,7 @@ impl SlideEditor {
         };
         if panel.debug_run.is_some() || panel.live.is_some()
             || panel.modules.get(panel.selected).is_none_or(|module| {
-                module.kind != if change_event { ModuleKind::Document } else { ModuleKind::Standard }
+                module.kind != if event.is_some() { ModuleKind::Document } else { ModuleKind::Standard }
             }) {
             return;
         }
@@ -249,7 +269,7 @@ impl SlideEditor {
         let procedure = panel.procedure.read(cx).value().trim().to_owned();
         let references = panel.completions.reference_bindings();
         let breakpoints = panel.breakpoints.clone();
-        let started = if change_event {
+        let started = if let Some(event) = event {
             let names = source.as_ref().and_then(|source| source.worksheet_vba_code_names().ok()).unwrap_or_default();
             let workbook_name = source.as_ref().and_then(|source| source.workbook_vba_code_name().ok().flatten());
             let workbook = super::workbook_module_index(&panel.modules, workbook_name.as_deref());
@@ -260,11 +280,20 @@ impl SlideEditor {
                 let Some((matching, _)) = names.iter().find(|(_, code)| code.eq_ignore_ascii_case(name)) else { return };
                 *matching
             };
-            let regions = selection.as_ref().filter(|selection| selection.worksheet == target_sheet)
-                .map(|selection| selection.areas.clone()).filter(|areas| !areas.is_empty())
-                .unwrap_or_else(|| vec![ibis_doc_model::CellRange {
+            let regions = match selection.as_ref()
+                .filter(|selection| selection.worksheet == target_sheet && !selection.areas.is_empty())
+            {
+                Some(selection) => selection.areas.clone(),
+                None if matches!(event, ReplayEvent::SelectionChange) => {
+                    panel.output.update(cx, |output, cx| {
+                        output.set_value(text("xlsx.vba-debug-selection-target"), window, cx);
+                    });
+                    return;
+                }
+                None => vec![ibis_doc_model::CellRange {
                     first_row: 0, last_row: 0, first_column: 0, last_column: 0,
-                }]);
+                }],
+            };
             let drafts = project_drafts(&panel.modules);
             let automation = panel.automation.clone();
             debugger::start_run(breakpoints, launch, move |debugger, dialogs| {
@@ -275,7 +304,7 @@ impl SlideEditor {
                 if apply_edits {
                     events.runtime.capture_debug_edits();
                 }
-                let output = debug_change(&mut document, &mut events, target_sheet, regions, debugger, dialogs)?;
+                let output = debug_event(event, &mut document, &mut events, target_sheet, regions, debugger, dialogs)?;
                 if apply_edits {
                     let _ = edits_sender.send(DebugEdits {
                         commands: events.runtime.take_debug_edits(),
@@ -617,7 +646,7 @@ impl SlideEditor {
         let Some(module) = panel.modules.get(panel.selected) else {
             return;
         };
-        if !clear && !matches!(module.kind, ModuleKind::Standard | ModuleKind::Class) {
+        if !clear && module.kind == ModuleKind::Unknown {
             return;
         }
         let line = panel.code.read(cx).cursor_position().line + 1;
@@ -857,7 +886,7 @@ pub(super) fn toolbar(
     let mut row = div().flex().flex_wrap().gap_2().child(
         action_button("vba-inspector-breakpoint")
             .label(text("xlsx.vba-debug-toggle-breakpoint"))
-            .disabled(!usable || !matches!(module.kind, ModuleKind::Standard | ModuleKind::Class))
+            .disabled(!usable || module.kind == ModuleKind::Unknown)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.edit_inspected_breakpoints(false, window, cx)
             })),
@@ -975,7 +1004,7 @@ pub(super) fn toolbar(
                         return;
                     }
                     this.start_inspected_debugger_entry(
-                        debugger::Launch::Step, false, true, window, cx,
+                        debugger::Launch::Step, None, true, window, cx,
                     );
                 })),
         );
@@ -1046,7 +1075,7 @@ mod tests {
                 let mut events = super::super::build_workbook_events(
                     &[module], &[(sheet, "Sheet1".into())], None, &[], Default::default(),
                 )?;
-                super::debug_change(
+                super::debug_event(super::ReplayEvent::Change,
                     &mut copy, &mut events, sheet,
                     vec![ibis_doc_model::CellRange { first_row: 1, last_row: 3, first_column: 2, last_column: 2 }],
                     debugger, dialogs,
@@ -1068,6 +1097,64 @@ mod tests {
         );
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&original.presentation().slides[0]).unwrap();
         assert!(sheet.cell(0, 25).is_none());
+    }
+
+    #[test]
+    fn vba_debugger_replays_selection_event_and_breaks_in_both_document_modules() {
+        use ibis_doc_model::CellRange;
+
+        let original = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let mut copy = Document::new(original.presentation().clone());
+        let sheet = copy.presentation().slides[0].id;
+        let module = |name: &str, source: &str| Module {
+            code_page: 1252,
+            compiler_constants: Arc::default(),
+            name: name.into(),
+            kind: ModuleKind::Document,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let modules = [
+            module("Sheet1", "Private Sub Worksheet_SelectionChange(ByVal Target As Range)\nDebug.Print \"sheet:\" & Target.Address\nRange(\"Z1\").Value2 = Target.Areas.Count\nEnd Sub"),
+            module("ThisWorkbook", "Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)\nDebug.Print \"book:\" & Sh.Range(\"Z1\").Value2 & \":\" & Target.Address\nEnd Sub"),
+        ];
+        let breakpoints = debugger::DebugSettings::default();
+        for module in &modules {
+            breakpoints.lock().unwrap().insert(module.name.to_lowercase(), [2].into());
+        }
+        let (mut run, updates) = debugger::start_run(
+            breakpoints,
+            debugger::Launch::Continue,
+            move |debugger, dialogs| {
+                let mut events = super::super::build_workbook_events(
+                    &modules, &[(sheet, "Sheet1".into())], Some(1), &[], Default::default(),
+                )?;
+                let regions = vec![
+                    CellRange { first_row: 1, last_row: 3, first_column: 2, last_column: 2 },
+                    CellRange { first_row: 5, last_row: 5, first_column: 4, last_column: 4 },
+                ];
+                super::debug_event(
+                    super::ReplayEvent::SelectionChange,
+                    &mut copy, &mut events, sheet, regions, debugger, dialogs,
+                )
+            },
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(10)).unwrap();
+        for name in ["sheet1", "thisworkbook"] {
+            let message = next();
+            assert!(matches!(message, DebugMessage::Paused { range, module: Some(ref module), .. }
+                if range.line == 2 && module == name), "{message:?}");
+            run.paused = true;
+            assert!(run.control(DebugAction::Continue));
+        }
+        let message = next();
+        assert!(matches!(&message, DebugMessage::Finished(Ok(output))
+            if output == "sheet:$C$2:$C$4,$E$6\nbook:2:$C$2:$C$4,$E$6"), "{message:?}");
+        let original = ibis_doc_model::sheet_calc::sheet_of_slide(&original.presentation().slides[0]).unwrap();
+        assert!(original.cell(0, 25).is_none());
     }
 
     #[test]
