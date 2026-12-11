@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::sync::Arc;
+
+use ibis_calc::formula::Axis;
+use ibis_doc_model::sheet_calc::sheet_of_slide;
+use ibis_doc_model::sheet_command::{observe_sheet_calculations, sheet_mut};
+use ibis_doc_model::{
+    CalcMode, CellEdit, CellInput, CellRange, CellValue, Command, Document, EmuRect, EmuSize,
+    Presentation, Shape, ShapeKind, Sheet, SheetCell, SheetCommand, Slide, SlideId, Workbook,
+    WorkbookSheet,
+};
+
+fn workbook() -> (Document, SlideId) {
+    let mut presentation = Presentation::empty(EmuSize::WIDESCREEN);
+    let id = presentation.new_slide_id();
+    let mut slide = Slide::new(id);
+    slide.name = Some("Sheet1".into());
+    slide.shapes.push(Shape {
+        id: presentation.new_shape_id(),
+        frame: EmuRect::new(0, 0, 300, 500),
+        rotation: 0,
+        flip_h: false,
+        flip_v: false,
+        kind: ShapeKind::Sheet(Arc::new(Sheet {
+            columns: vec![100; 3],
+            rows: vec![100; 5],
+            ..Sheet::default()
+        })),
+        floating: None,
+    });
+    presentation.slides.push(slide);
+    presentation.workbook = Some(Arc::new(Workbook {
+        sheets: vec![WorkbookSheet {
+            name: "Sheet1".into(),
+            state: Default::default(),
+            slide: Some(id),
+            hidden: None,
+            other: false,
+        }],
+        ..Default::default()
+    }));
+    (Document::new(presentation), id)
+}
+
+fn sheet_of(presentation: &Presentation, id: SlideId) -> &Sheet {
+    sheet_of_slide(presentation.slide(id).unwrap()).unwrap()
+}
+
+fn cell(document: &Document, sheet: SlideId, row: u32, column: u32) -> Option<&SheetCell> {
+    sheet_of(document.presentation(), sheet).cell(row, column)
+}
+
+fn workbook_with_stale_formula_caches() -> (Document, SlideId) {
+    let (mut doc, sheet) = workbook();
+    doc.execute(vec![Command::Sheet(SheetCommand::SetCells {
+        sheet,
+        edits: vec![
+            CellEdit {
+                row: 0,
+                column: 0,
+                input: CellInput::Value(CellValue::Number(1.0)),
+            },
+            CellEdit {
+                row: 0,
+                column: 1,
+                input: CellInput::Formula("A1+1".into()),
+            },
+            CellEdit {
+                row: 0,
+                column: 2,
+                input: CellInput::Formula("B1*10".into()),
+            },
+            CellEdit {
+                row: 0,
+                column: 3,
+                input: CellInput::Formula("A1*2".into()),
+            },
+        ],
+    })])
+    .unwrap();
+    // Simulate a loaded workbook whose cached results date from before A1 changed.
+    let mut presentation = doc.presentation().clone();
+    let target = sheet_mut(&mut presentation, sheet).unwrap();
+    let mut input = target.cell(0, 0).unwrap().clone();
+    input.value = CellValue::Number(8.0);
+    input.text = "8".into();
+    target.put_cell(0, 0, Some(input));
+    (Document::new(presentation), sheet)
+}
+
+#[test]
+fn dirty_range_recalculates_selected_roots_and_dependents_in_auto_mode() {
+    let (mut doc, sheet) = workbook_with_stale_formula_caches();
+    let range = CellRange {
+        first_row: 0,
+        last_row: 1_048_575,
+        first_column: 1,
+        last_column: 1,
+    };
+    let (result, calculated) = observe_sheet_calculations(|| {
+        doc.execute(vec![Command::Sheet(SheetCommand::DirtyRange {
+            sheet,
+            ranges: vec![range, range],
+        })])
+    });
+    result.unwrap();
+    assert_eq!(calculated, [sheet]);
+    assert_eq!(
+        cell(&doc, sheet, 0, 1).unwrap().value,
+        CellValue::Number(9.0)
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 2).unwrap().value,
+        CellValue::Number(90.0)
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 3).unwrap().value,
+        CellValue::Number(2.0)
+    );
+    assert!(!sheet_of(doc.presentation(), sheet).has_pending_calculation());
+    assert!(doc.undo());
+    assert_eq!(
+        cell(&doc, sheet, 0, 1).unwrap().value,
+        CellValue::Number(2.0)
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 2).unwrap().value,
+        CellValue::Number(20.0)
+    );
+}
+
+#[test]
+fn dirty_range_keeps_manual_caches_until_the_relevant_calculation() {
+    let (mut doc, sheet) = workbook_with_stale_formula_caches();
+    doc.execute(vec![Command::Sheet(SheetCommand::SetCalculationMode {
+        mode: CalcMode::Manual,
+    })])
+    .unwrap();
+    let before = sheet_of(doc.presentation(), sheet).cells.content_id();
+    let b1 = CellRange {
+        first_row: 0,
+        last_row: 0,
+        first_column: 1,
+        last_column: 1,
+    };
+    let d1 = CellRange {
+        first_row: 0,
+        last_row: 0,
+        first_column: 3,
+        last_column: 3,
+    };
+    let (result, calculated) = observe_sheet_calculations(|| {
+        doc.execute(vec![Command::Sheet(SheetCommand::DirtyRange {
+            sheet,
+            ranges: vec![b1, d1, b1],
+        })])
+    });
+    result.unwrap();
+    assert!(calculated.is_empty());
+    let target = sheet_of(doc.presentation(), sheet);
+    assert_eq!(target.cells.content_id(), before);
+    assert_eq!(
+        target.pending_formula_calculations.as_ref(),
+        &[(0, 1), (0, 3)].into()
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 1).unwrap().value,
+        CellValue::Number(2.0)
+    );
+    assert!(doc.undo());
+    assert!(!sheet_of(doc.presentation(), sheet).has_pending_calculation());
+    assert!(doc.redo());
+    assert!(sheet_of(doc.presentation(), sheet).formula_calculation_is_pending(0, 1));
+
+    doc.execute(vec![Command::Sheet(SheetCommand::CalculateRange {
+        sheet,
+        ranges: vec![b1],
+        row_major: false,
+    })])
+    .unwrap();
+    let target = sheet_of(doc.presentation(), sheet);
+    assert!(!target.formula_calculation_is_pending(0, 1));
+    assert!(target.formula_calculation_is_pending(0, 3));
+    assert_eq!(
+        cell(&doc, sheet, 0, 1).unwrap().value,
+        CellValue::Number(9.0)
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 2).unwrap().value,
+        CellValue::Number(20.0)
+    );
+
+    doc.execute(vec![Command::Sheet(SheetCommand::CalculateNow)])
+        .unwrap();
+    assert_eq!(
+        cell(&doc, sheet, 0, 2).unwrap().value,
+        CellValue::Number(90.0)
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 3).unwrap().value,
+        CellValue::Number(16.0)
+    );
+    assert!(!sheet_of(doc.presentation(), sheet).has_pending_calculation());
+}
+
+#[test]
+fn pending_formulas_follow_regular_manual_edits_and_structural_moves() {
+    let (mut doc, sheet) = workbook_with_stale_formula_caches();
+    doc.execute(vec![Command::Sheet(SheetCommand::SetCalculationMode {
+        mode: CalcMode::Manual,
+    })])
+    .unwrap();
+    let change = |column, input| {
+        Command::Sheet(SheetCommand::SetCells {
+            sheet,
+            edits: vec![CellEdit {
+                row: 0,
+                column,
+                input,
+            }],
+        })
+    };
+    doc.execute(vec![change(0, CellInput::Value(CellValue::Number(5.0)))])
+        .unwrap();
+    let target = sheet_of(doc.presentation(), sheet);
+    assert_eq!(
+        target.pending_formula_calculations.as_ref(),
+        &[(0, 1), (0, 2), (0, 3)].into()
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 1).unwrap().value,
+        CellValue::Number(2.0)
+    );
+
+    doc.execute(vec![change(1, CellInput::Clear)]).unwrap();
+    assert!(!sheet_of(doc.presentation(), sheet).formula_calculation_is_pending(0, 1));
+    assert!(doc.undo());
+    assert!(sheet_of(doc.presentation(), sheet).formula_calculation_is_pending(0, 1));
+
+    doc.execute(vec![Command::Sheet(SheetCommand::Insert {
+        sheet,
+        axis: Axis::Rows,
+        at: 0,
+        count: 1,
+    })])
+    .unwrap();
+    let target = sheet_of(doc.presentation(), sheet);
+    assert!(!target.formula_calculation_is_pending(0, 1));
+    assert!(target.formula_calculation_is_pending(1, 1));
+    doc.execute(vec![Command::Sheet(SheetCommand::CalculateSheet { sheet })])
+        .unwrap();
+    assert!(!sheet_of(doc.presentation(), sheet).has_pending_calculation());
+    assert_eq!(
+        cell(&doc, sheet, 1, 2).unwrap().value,
+        CellValue::Number(60.0)
+    );
+}

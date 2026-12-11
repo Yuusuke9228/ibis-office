@@ -1103,6 +1103,8 @@ pub struct Sheet {
     pub widened_columns: std::collections::BTreeSet<u32>,
     /// Cells with a value or a visible format, in row-major order.
     pub cells: Cells,
+    /// Formula coordinates awaiting calculation in this workbook session.
+    pub pending_formula_calculations: Arc<std::collections::BTreeSet<(u32, u32)>>,
     pub styles: Vec<CellStyle>,
     pub merges: Vec<CellRange>,
     /// Whether to draw the grid lines between cells.
@@ -1274,6 +1276,7 @@ impl Default for Sheet {
             columns: Vec::new(),
             rows: Vec::new(),
             cells: Cells::default(),
+            pending_formula_calculations: Arc::default(),
             styles: Vec::new(),
             merges: Vec::new(),
             grid_lines: false,

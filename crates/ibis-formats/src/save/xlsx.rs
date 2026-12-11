@@ -1203,6 +1203,7 @@ impl Writer<'_> {
         // Cells, formats, sizes (hidden rows and columns too) and merged ranges can be saved so far.
         let bare = |s: &Sheet| Sheet {
             cells: Default::default(),
+            pending_formula_calculations: Default::default(),
             styles: Vec::new(),
             columns: Vec::new(),
             rows: Vec::new(),
@@ -1466,7 +1467,8 @@ impl Writer<'_> {
         changes.sort_by_key(|c| (c.0, c.1));
         // Dynamic arrays whose area changed (their cells may not have).
         let respilled: Vec<(u32, u32)> = new.spills.iter().filter(|(a, r)| old.spills.get(a) != Some(r)).map(|(a, _)| *a).filter(|a| !changes.iter().any(|c| (c.0, c.1) == *a)).collect();
-        if changes.is_empty() && respilled.is_empty() && old.data_tables == new.data_tables {
+        let pending_changed = old.pending_formula_calculations != new.pending_formula_calculations;
+        if changes.is_empty() && respilled.is_empty() && !pending_changed && old.data_tables == new.data_tables {
             return Ok(());
         }
         // Single-cell dynamic results must keep their calculation mode: a
@@ -1612,6 +1614,21 @@ impl Writer<'_> {
                 self.calc.removed.push((sheet_id, cell_name(column, row)));
             } else if has && !had {
                 self.calc.added.push((sheet_id, cell_name(column, row)));
+            }
+        }
+        if pending_changed {
+            let changes = old.pending_formula_calculations
+                .symmetric_difference(&new.pending_formula_calculations);
+            for &(row, column) in changes {
+                let Some(cell) = sheet.find_cell(row, column) else { continue; };
+                let Some(formula) = sheet.formula(cell) else { continue; };
+                if new.formula_calculation_is_pending(row, column) {
+                    sheet.doc.set_attr(formula, "ca", "1");
+                } else if !new.cell(row, column).is_some_and(|cell| {
+                    cell.value == CellValue::Error(ibis_doc_model::CellError::Spill)
+                }) {
+                    sheet.doc.remove_attr(formula, "ca");
+                }
             }
         }
         for (row, column) in respilled {

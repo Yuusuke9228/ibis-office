@@ -2153,6 +2153,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
     }
 
     let mut cells = Vec::new();
+    let mut pending_calculation = std::collections::BTreeSet::new();
     let mut phonetic_shown: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     let mut cell_images: Vec<ibis_doc_model::CellImage> = Vec::new();
     let mut heights: HashMap<u32, Emu> = HashMap::new();
@@ -2356,7 +2357,8 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
                 let (row_input, column_input) = if flag("dt2D") { (input("r1"), input("r2")) } else if flag("dtr") { (input("r1"), None) } else { (None, input("r1")) };
                 data_tables.push(ibis_doc_model::DataTable { range, row_input, column_input });
             }
-            let formula = elements(c).find(|n| n.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f"))).and_then(|f| {
+            let formula_node = elements(c).find(|n| n.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f")));
+            let formula = formula_node.and_then(|f| {
                 let own = f.text().map(ibis_calc::formula::from_file).filter(|t| !t.is_empty());
                 if unqualified_attr(f, "t") != Some("shared") {
                     return own;
@@ -2374,6 +2376,11 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
                 }
             });
             let style = format.map(|f| f.style.clone()).unwrap_or_default();
+            if formula.is_some()
+                && formula_node.is_some_and(|f| matches!(unqualified_attr(f, "ca"), Some("1" | "true")))
+            {
+                pending_calculation.insert((row_index, column));
+            }
             let visible = formula.is_some()
                 // Typed empty text and values hidden by number formats still
                 // establish Excel's print extent (Windows Office controls:
@@ -2719,6 +2726,7 @@ pub(crate) fn read_sheet(root: Node, styles: &Styles, strings: &[String], extras
         hide_ink: false,
         view: view_position,
         book_context: Default::default(),
+        pending_formula_calculations: pending_calculation.into(),
     };
     if let Some(f) = &sheet.auto_filter {
         sheet.filtered_rows = ibis_doc_model::sheet_command::filtered_rows(&sheet, f, styles.date1904).into_iter().filter(|&row| sheet.rows.get(row as usize) == Some(&0)).collect();

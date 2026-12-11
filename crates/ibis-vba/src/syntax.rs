@@ -170,7 +170,7 @@ fn library_enum(name: &str) -> bool {
         (library, name),
         (
             None | Some("excel"),
-            "xlcalculation" | "xlapplicationinternational"
+            "xlcalculation" | "xlcalculationstate" | "xlapplicationinternational"
                 | "xltotalscalculation"
                 | "xlenableselection"
                 | "xlreferencestyle"

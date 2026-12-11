@@ -104,6 +104,8 @@ pub struct SheetPatch {
     /// The pictures IMAGE asked for in cells (`Sheet::web_images`) as they were, so that an undo gives back the picture
     /// with the formula.
     pub images: Vec<((u32, u32), Option<ibis_calc::eval::ImageSpec>)>,
+    /// Copy-on-write formula calculation flags before an edit changed them.
+    pub pending_formula_calculations: Option<Arc<std::collections::BTreeSet<(u32, u32)>>>,
 }
 
 /// An edge of a cell, for borders.
@@ -296,6 +298,9 @@ pub enum SheetCommand {
     CalculateSheet { sheet: SlideId },
     /// Calculate the selected formulas in manual mode, and the workbook's volatile chain in automatic mode.
     CalculateRange { sheet: SlideId, ranges: Vec<CellRange>, row_major: bool },
+    /// Mark formulas in the ranges for the next calculation in manual mode.
+    /// Otherwise recalculate them and their dependents immediately.
+    DirtyRange { sheet: SlideId, ranges: Vec<CellRange> },
     /// Change the format of every cell of the ranges (cells are made where
     /// there are none).
     SetFormat { sheet: SlideId, ranges: Vec<CellRange>, change: StyleChange },
@@ -1038,26 +1043,14 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
         }
         SheetCommand::CalculateRange { sheet: slide, ranges, row_major } => {
             let inverse = snapshot(presentation);
-            let view = crate::sheet_calc::BookView::new(presentation);
-            let Some(index) = view.index_of_slide(slide) else {
-                return Err(EditError::NoSuchSlide(slide));
-            };
+            let view = BookView::new(presentation);
             let manual = calc_mode(presentation) == CalcMode::Manual;
-            let cells: Vec<_> = if manual || row_major {
-                let sheet = crate::sheet_calc::worksheet_by_id(presentation, slide)
-                    .ok_or(EditError::NoSuchSlide(slide))?;
-                let mut targets = std::collections::BTreeSet::new();
-                const MAX_RANGE_CHECKS: usize = 1_000_000;
-                let mut remaining = MAX_RANGE_CHECKS;
-                for range in ranges {
-                    let cells = sheet.cells_in_rows(range.first_row, range.last_row);
-                    remaining = remaining.checked_sub(cells.len()).ok_or(EditError::IndexOutOfRange)?;
-                    targets.extend(cells.iter()
-                        .filter(|cell| cell.formula.is_some() && range.contains_cell(cell.row, cell.column))
-                        .map(|cell| (index, cell.row, cell.column)));
-                }
-                targets.into_iter().collect()
+            let cells = if manual || row_major {
+                formula_cells_in_ranges(presentation, &view, slide, &ranges)?
             } else {
+                if view.index_of_slide(slide).is_none() {
+                    return Err(EditError::NoSuchSlide(slide));
+                }
                 view.volatile_formula_cells()
             };
             if cells.is_empty() {
@@ -1071,6 +1064,30 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
                 CalculationScope::Dependents
             };
             recalculate_cells_deep(presentation, &cells, 0, scope)?;
+            Ok(inverse)
+        }
+        SheetCommand::DirtyRange { sheet: slide, ranges } => {
+            if ranges.iter().any(|range| {
+                range.first_row > range.last_row || range.first_column > range.last_column
+                    || range.last_row >= 1_048_576 || range.last_column >= 16_384
+            }) {
+                return Err(EditError::IndexOutOfRange);
+            }
+            let cells = formula_cells_in_ranges(presentation, &BookView::new(presentation), slide, &ranges)?;
+            if cells.is_empty() {
+                return Ok(Command::Batch(Vec::new()));
+            }
+            let inverse = snapshot(presentation);
+            if calc_mode(presentation) != CalcMode::Manual {
+                recalculate_cells_deep(presentation, &cells, 0, CalculationScope::Dependents)?;
+                return Ok(inverse);
+            }
+            let sheet = sheet_metadata_mut(presentation, slide)?;
+            if cells.iter().all(|&(_, row, column)| sheet.formula_calculation_is_pending(row, column)) {
+                return Ok(Command::Batch(Vec::new()));
+            }
+            Arc::make_mut(&mut sheet.pending_formula_calculations)
+                .extend(cells.into_iter().map(|(_, row, column)| (row, column)));
             Ok(inverse)
         }
         SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert } => shift_cells(presentation, slide, range, down, insert),
@@ -1720,6 +1737,12 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
 
 /// The worksheet on `slide`, to change.
 pub fn sheet_mut(presentation: &mut Presentation, slide: SlideId) -> Result<&mut Sheet, EditError> {
+    let sheet = sheet_metadata_mut(presentation, slide)?;
+    sheet.cells.bump_content_id();
+    Ok(sheet)
+}
+
+fn sheet_metadata_mut(presentation: &mut Presentation, slide: SlideId) -> Result<&mut Sheet, EditError> {
     let sheet = if let Some(index) = presentation.slide_index(slide) {
         presentation.slides[index].shapes.iter_mut().find_map(|shape| match &mut shape.kind {
             ShapeKind::Sheet(sheet) => Some(sheet),
@@ -1730,9 +1753,7 @@ pub fn sheet_mut(presentation: &mut Presentation, slide: SlideId) -> Result<&mut
         Arc::make_mut(book).sheets.iter_mut().filter_map(|entry| entry.hidden.as_mut())
             .find(|sheet| sheet.detached_slide == Some(slide)).ok_or(EditError::NoSuchSlide(slide))?
     };
-    let sheet = Arc::make_mut(sheet);
-    sheet.cells.bump_content_id();
-    Ok(sheet)
+    Ok(Arc::make_mut(sheet))
 }
 
 /// The worksheet on `slide`, to change only its zoom (leaving `cells.content_id()` unchanged).
@@ -1862,9 +1883,37 @@ impl Sheet {
         }
     }
 
+    /// Whether any formula is waiting for a calculation.
+    pub fn has_pending_calculation(&self) -> bool {
+        !self.pending_formula_calculations.is_empty()
+    }
+
+    /// Whether the formula at these coordinates is waiting for calculation.
+    pub fn formula_calculation_is_pending(&self, row: u32, column: u32) -> bool {
+        self.pending_formula_calculations.contains(&(row, column))
+    }
+
+    fn set_formula_calculation_pending(&mut self, row: u32, column: u32, pending: bool) {
+        if self.formula_calculation_is_pending(row, column) != pending {
+            let entries = Arc::make_mut(&mut self.pending_formula_calculations);
+            if pending {
+                entries.insert((row, column));
+            } else {
+                entries.remove(&(row, column));
+            }
+        }
+    }
+
     /// Put `cell` at (row, column), or take the cell there away.
     pub fn put_cell(&mut self, row: u32, column: u32, cell: Option<SheetCell>) {
-        match (self.cells.binary_search_by_key(&(row, column), |c| (c.row, c.column)), cell) {
+        let at = self.cells.binary_search_by_key(&(row, column), |c| (c.row, c.column));
+        if self.formula_calculation_is_pending(row, column)
+            && at.ok().and_then(|i| self.cells[i].formula.as_ref())
+                != cell.as_ref().and_then(|cell| cell.formula.as_ref())
+        {
+            self.set_formula_calculation_pending(row, column, false);
+        }
+        match (at, cell) {
             (Ok(i), Some(c)) => self.cells[i] = c,
             (Ok(i), None) => {
                 self.cells.remove(i);
@@ -1905,7 +1954,10 @@ impl Undo {
         match self.patches.iter().position(|p| p.slide == slide) {
             Some(i) => &mut self.patches[i],
             None => {
-                self.patches.push(SheetPatch { slide, cells: Vec::new(), styles: None, images: Vec::new() });
+                self.patches.push(SheetPatch {
+                    slide, cells: Vec::new(), styles: None, images: Vec::new(),
+                    pending_formula_calculations: None,
+                });
                 self.patches.last_mut().unwrap()
             }
         }
@@ -1919,8 +1971,16 @@ impl Undo {
         }
     }
 
+    fn remember_pending_calculation(&mut self, slide: SlideId, sheet: &Sheet) {
+        self.patch(slide).pending_formula_calculations
+            .get_or_insert_with(|| Arc::clone(&sheet.pending_formula_calculations));
+    }
+
     fn remember(&mut self, slide: SlideId, sheet: &Sheet, row: u32, column: u32) {
         if self.seen.insert((slide, row, column)) {
+            if sheet.formula_calculation_is_pending(row, column) {
+                self.remember_pending_calculation(slide, sheet);
+            }
             self.patch(slide).cells.push(CellSlot { row, column, cell: sheet.cell(row, column).cloned() });
         }
     }
@@ -2308,6 +2368,11 @@ fn recalculate_after_edit(
         let edited = target == slide && changed.contains(&(row, column));
         // In manual calculation mode, do not update dependent formula cells.
         if mode == CalcMode::Manual && !edited {
+            let sheet = sheet_metadata_mut(presentation, target)?;
+            if !sheet.formula_calculation_is_pending(row, column) && sheet.cell(row, column).is_some_and(|cell| cell.formula.is_some()) {
+                undo.remember_pending_calculation(target, sheet);
+                sheet.set_formula_calculation_pending(row, column, true);
+            }
             continue;
         }
         // The picture IMAGE asks for (kept apart from the value, which stays as it was).
@@ -2323,6 +2388,10 @@ fn recalculate_after_edit(
         }
         let sheet = sheet_mut(presentation, target)?;
         let Some(cell) = sheet.cell(row, column).cloned() else { continue };
+        if !r.unsupported && sheet.formula_calculation_is_pending(row, column) {
+            undo.remember_pending_calculation(target, sheet);
+            sheet.set_formula_calculation_pending(row, column, false);
+        }
         if mode != CalcMode::Manual && !r.unsupported && cell.formula.is_some() {
             record_sheet_calculation(target);
         }
@@ -2510,10 +2579,15 @@ fn restore(presentation: &mut Presentation, patches: Vec<SheetPatch>) -> Result<
     let mut inverse = Vec::with_capacity(patches.len());
     for p in patches.into_iter().rev() {
         let sheet = sheet_mut(presentation, p.slide)?;
+        let pending_formula_calculations = p.pending_formula_calculations.as_ref()
+            .map(|_| Arc::clone(&sheet.pending_formula_calculations));
         let mut cells = Vec::with_capacity(p.cells.len());
         for slot in p.cells.into_iter().rev() {
             cells.push(CellSlot { row: slot.row, column: slot.column, cell: sheet.cell(slot.row, slot.column).cloned() });
             sheet.put_cell(slot.row, slot.column, slot.cell);
+        }
+        if let Some(pending) = p.pending_formula_calculations {
+            sheet.pending_formula_calculations = pending;
         }
         let styles = p.styles.map(|s| std::mem::replace(&mut sheet.styles, s));
         let mut images = Vec::with_capacity(p.images.len());
@@ -2525,7 +2599,7 @@ fn restore(presentation: &mut Presentation, patches: Vec<SheetPatch>) -> Result<
             };
         }
         cells.reverse();
-        inverse.push(SheetPatch { slide: p.slide, cells, styles, images });
+        inverse.push(SheetPatch { slide: p.slide, cells, styles, images, pending_formula_calculations });
     }
     inverse.reverse();
     Ok(Command::Sheet(SheetCommand::Restore(inverse)))
@@ -2791,6 +2865,7 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
         }
         let limit = if down { sheet.rows.len() as u32 } else { sheet.columns.len() as u32 };
         let moved: Vec<SheetCell> = sheet.cells.iter().filter(|c| in_band(c.row, c.column)).cloned().collect();
+        let pending = Arc::clone(&sheet.pending_formula_calculations);
         for c in &moved {
             sheet.put_cell(c.row, c.column, None);
         }
@@ -2808,7 +2883,11 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
                 continue;
             }
             let (row, column) = if down { (new as u32, c.column) } else { (c.row, new as u32) };
+            let dirty = pending.contains(&(c.row, c.column));
             sheet.put_cell(row, column, Some(SheetCell { row, column, ..c }));
+            if dirty {
+                sheet.set_formula_calculation_pending(row, column, true);
+            }
         }
         let shift = |m: &CellRange| -> Option<CellRange> {
             let all_in = (m.first_row..=m.last_row).all(|r| (m.first_column..=m.last_column).all(|c| in_band(r, c)));
@@ -7206,6 +7285,28 @@ pub fn calculate_volatile_on_open(presentation: &mut Presentation) -> Result<(),
     res
 }
 
+fn formula_cells_in_ranges(
+    presentation: &Presentation,
+    view: &BookView<'_>,
+    slide: SlideId,
+    ranges: &[CellRange],
+) -> Result<Vec<(usize, u32, u32)>, EditError> {
+    let index = view.index_of_slide(slide).ok_or(EditError::NoSuchSlide(slide))?;
+    let sheet = crate::sheet_calc::worksheet_by_id(presentation, slide)
+        .ok_or(EditError::NoSuchSlide(slide))?;
+    let mut targets = std::collections::BTreeSet::new();
+    const MAX_RANGE_CHECKS: usize = 1_000_000;
+    let mut remaining = MAX_RANGE_CHECKS;
+    for range in ranges {
+        let cells = sheet.cells_in_rows(range.first_row, range.last_row);
+        remaining = remaining.checked_sub(cells.len()).ok_or(EditError::IndexOutOfRange)?;
+        targets.extend(cells.iter()
+            .filter(|cell| cell.formula.is_some() && range.contains_cell(cell.row, cell.column))
+            .map(|cell| (index, cell.row, cell.column)));
+    }
+    Ok(targets.into_iter().collect())
+}
+
 /// Calculate again the given formula cells and what depends on them.
 fn recalculate_cells(presentation: &mut Presentation, changed: &[(usize, u32, u32)]) -> Result<(), EditError> {
     if calc_mode(presentation) == CalcMode::Manual {
@@ -7265,6 +7366,7 @@ fn recalculate_cells_deep(
             },
         };
         let Some(cell) = sheet.cell(row, column).cloned() else { continue };
+        sheet.set_formula_calculation_pending(row, column, false);
         if let Some(target) = target
             && cell.formula.is_some()
         {

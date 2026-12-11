@@ -360,6 +360,9 @@ pub(crate) fn portable_excel_enum_member(enumeration: &str, member: &str) -> Opt
 const EXCEL_ENUMS: Enumerations = &[
     ("XlApplicationInternational", crate::vba_host::international::SETTINGS),
     ("XlSheetVisibility", &[("xlSheetHidden", 0), ("xlSheetVeryHidden", 2), ("xlSheetVisible", -1)]),
+    ("XlCalculationState", &[
+        ("xlDone", 0), ("xlCalculating", 1), ("xlPending", 2),
+    ]),
     ("XlCalculation", &[
         ("xlCalculationAutomatic", -4105), ("xlCalculationManual", -4135),
         ("xlCalculationSemiautomatic", 2),

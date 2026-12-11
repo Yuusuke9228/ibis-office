@@ -134,6 +134,16 @@ fn change_line_ids(sheet: &mut Sheet, axis: Axis, at: u32, count: i64) {
 /// The sheet's own changes: cells, merged ranges, sizes, print settings.
 fn change_sheet(sheet: &mut Sheet, axis: Axis, at: u32, count: i64) {
     change_line_ids(sheet, axis, at, count);
+    if sheet.has_pending_calculation() {
+        sheet.pending_formula_calculations = Arc::new(sheet.pending_formula_calculations.iter()
+            .filter_map(|&(row, column)| {
+                match axis {
+                    Axis::Rows => Some((move_index(row, at, count)?, column)),
+                    Axis::Columns => Some((row, move_index(column, at, count)?)),
+                }
+            })
+            .collect());
+    }
     let mut cells = std::mem::take(&mut sheet.cells);
     cells.retain_mut(|c| {
         let i = if axis == Axis::Rows { c.row } else { c.column };

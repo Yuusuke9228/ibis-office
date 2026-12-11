@@ -8076,6 +8076,9 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlsrcmodel" => Value::Long(4),
         "xlcalculationautomatic" => Value::Long(XL_CALC_AUTOMATIC),
         "xlcalculationmanual" => Value::Long(XL_CALC_MANUAL),
+        "xldone" => Value::Long(0),
+        "xlcalculating" => Value::Long(1),
+        "xlpending" => Value::Long(2),
         "xlnormalview" => Value::Long(workbook_window::NORMAL_VIEW),
         "xlpagebreakpreview" => Value::Long(workbook_window::PAGE_BREAK_PREVIEW),
         "xlpagelayoutview" => Value::Long(workbook_window::PAGE_LAYOUT_VIEW),
@@ -8944,6 +8947,17 @@ impl Host for WorksheetHost<'_> {
                 450,
                 "Application calculation methods take no arguments",
             )),
+            ("calculationstate", []) => {
+                let presentation = self.staged.presentation();
+                let pending = presentation.slides.iter()
+                    .filter_map(ibis_doc_model::sheet_calc::sheet_of_slide)
+                    .any(|sheet| sheet.has_pending_calculation())
+                    || presentation.workbook.iter().flat_map(|book| &book.sheets)
+                        .filter_map(|sheet| sheet.hidden.as_deref())
+                        .any(|sheet| sheet.has_pending_calculation());
+                Ok(Some(Value::Long(if pending { 2 } else { 0 })))
+            }
+            ("calculationstate", _) => Err(HostError::new(450, "CalculationState takes no arguments")),
             ("worksheetfunction", []) => Ok(Some(Value::Object(WORKSHEET_FUNCTION_OBJECT))),
             ("inchestopoints" | "centimeterstopoints", arguments) => {
                 page_setup::measurement(name, arguments)
@@ -9966,7 +9980,7 @@ impl Host for WorksheetHost<'_> {
         }
         if object == APPLICATION_OBJECT {
             if let Some(caller) = &mut self.caller {
-                if matches!(name, "enableevents" | "displayalerts" | "international")
+                if matches!(name, "enableevents" | "displayalerts" | "international" | "calculationstate")
                     || international::is_separator_setting(name)
                 {
                     return caller.host.member(object, name, arguments);
@@ -10031,6 +10045,7 @@ impl Host for WorksheetHost<'_> {
                     | "calculate"
                     | "calculatefull"
                     | "calculatefullrebuild"
+                    | "calculationstate"
                     | "names"
                     | "activecell"
                     | "selection",
@@ -10728,6 +10743,16 @@ impl Host for WorksheetHost<'_> {
                     ));
                 }
                 self.clear_range_annotations(worksheet, &areas, name)?;
+                return Ok(Some(Value::Empty));
+            }
+            "dirty" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "Range.Dirty takes no arguments"));
+                }
+                self.execute_recalculating(SheetCommand::DirtyRange {
+                    sheet: worksheet,
+                    ranges: areas.to_vec(),
+                })?;
                 return Ok(Some(Value::Empty));
             }
             "calculate" | "calculaterowmajororder" if range.view != RangeView::Areas => {
@@ -13395,6 +13420,78 @@ End Sub
             .invoke(&mut document, second, "BadReference", &[])
             .unwrap_err();
         assert!(matches!(error, WorkbookMacroError::Runtime(error) if error.number == 91));
+    }
+
+    #[test]
+    fn vba_range_dirty_tracks_pending_formulas_and_respects_calculation_modes() {
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let macro_source = r#"
+Option Explicit
+Sub Check()
+    Dim state As Excel.XlCalculationState
+    Range("A1").Value2 = 1
+    Range("B1").Formula = "=A1+1"
+    Range("B3").Formula = "=9*7"
+    Application.Calculation = xlCalculationManual
+    state = Application.CalculationState
+    Debug.Print state = xlDone
+    Range("A1").Value2 = 9
+    Debug.Print Range("B1").Value2, CalculationState = xlPending
+    Range("B1,B3").Dirty
+    Range("B1").Calculate
+    Debug.Print Range("B1").Value2, CalculationState = xlPending
+    Range("B3").Calculate
+    Debug.Print Range("B3").Value2, CalculationState = xlDone
+    Application.Calculation = xlCalculationAutomatic
+    Range("B1,B3").Dirty
+    Debug.Print CalculationState = xlDone
+    On Error Resume Next
+    Range("B1").Dirty 1
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, macro_source, "Check", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "True", "2	True", "10	True", "63	True", "True", "450",
+        ]);
+    }
+
+    #[test]
+    fn vba_range_dirty_preserves_pending_formulas_in_xlsx() {
+        let opened = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub MakePending()
+    Range("A1").Value2 = 2
+    Range("B1").Formula = "=A1*3"
+    Range("B2").Formula = "=5+6"
+    Application.Calculation = xlCalculationManual
+    Application.CalculateBeforeSave = False
+    Range("A1").Value2 = 10
+    Range("B2").Dirty
+End Sub
+Sub Complete()
+    Debug.Print CalculationState = xlPending, Range("B1").Value2
+    Range("B2").Calculate
+    Debug.Print CalculationState = xlPending
+    Range("B1").Calculate
+    Debug.Print CalculationState = xlDone, Range("B1").Value2
+End Sub
+"#;
+        run_workbook_macro(&mut document, sheet, source, "MakePending", &[]).unwrap();
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = ibis_formats::open(bytes).unwrap();
+        let mut document = Document::new(reopened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, sheet, source, "Complete", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True	6", "True", "True	30"]);
+        let bytes = reopened.source.save(document.presentation(), Default::default()).unwrap();
+        let restored = ibis_formats::open(bytes).unwrap();
+        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&restored.presentation.slides[0]).unwrap();
+        assert!(!sheet.has_pending_calculation());
     }
 
     #[test]
