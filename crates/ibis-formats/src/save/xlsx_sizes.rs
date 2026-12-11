@@ -481,6 +481,30 @@ pub(crate) fn write_validations(doc: &mut XmlDocument, rules: &[ibis_doc_model::
 /// Outline levels (グループ化): `row/@outlineLevel` (rows made if need be),
 /// `col/@outlineLevel` (col elements split as for widths), and
 /// `sheetFormatPr/@outlineLevelRow`・`@outlineLevelCol`.
+pub(crate) fn write_outline_position(doc: &mut XmlDocument, old: &Sheet, new: &Sheet) -> Result<(), Error> {
+    let root = doc.root_element().ok_or_else(|| Error::new("シートが空です"))?;
+    let prefix = prefix_of(doc, root);
+    let properties = if let Some(properties) = doc.child(root, "sheetPr") {
+        properties
+    } else {
+        doc.insert_element(root, 0, &format!("{prefix}sheetPr"))
+    };
+    let outline = if let Some(outline) = doc.child(properties, "outlinePr") {
+        outline
+    } else {
+        let index = doc.children(properties).iter().position(|&node| doc.local_name(node) == "pageSetUpPr")
+            .unwrap_or_else(|| doc.children(properties).len());
+        doc.insert_element(properties, index, &format!("{prefix}outlinePr"))
+    };
+    if old.outline_summary_below != new.outline_summary_below {
+        doc.set_attr(outline, "summaryBelow", if new.outline_summary_below { "1" } else { "0" });
+    }
+    if old.outline_summary_right != new.outline_summary_right {
+        doc.set_attr(outline, "summaryRight", if new.outline_summary_right { "1" } else { "0" });
+    }
+    Ok(())
+}
+
 pub(crate) fn write_outline(doc: &mut XmlDocument, old: &Sheet, new: &Sheet, digit: f64) -> Result<(), Error> {
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
     let prefix = prefix_of(doc, root);

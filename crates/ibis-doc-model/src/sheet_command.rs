@@ -342,6 +342,8 @@ pub enum SheetCommand {
     Ungroup { sheet: SlideId, axis: Axis, first: u32, last: u32 },
     /// Set the zero-based outline depth for rows or columns.
     SetOutlineLevel { sheet: SlideId, axis: Axis, first: u32, last: u32, level: u8 },
+    /// Position the outline summary after or before its detailed rows or columns.
+    SetOutlineSummaryPosition { sheet: SlideId, axis: Axis, after: bool },
     /// A hyperlink on `range` (the links there replaced), or (`None`) the
     /// links there taken off.
     SetHyperlink { sheet: SlideId, range: CellRange, link: Option<crate::sheet::Hyperlink> },
@@ -1091,6 +1093,15 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             Ok(inverse)
         }
         SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert } => shift_cells(presentation, slide, range, down, insert),
+        SheetCommand::SetOutlineSummaryPosition { sheet, axis, after } => {
+            let worksheet = sheet_metadata_mut(presentation, sheet)?;
+            let position = match axis {
+                Axis::Rows => &mut worksheet.outline_summary_below,
+                Axis::Columns => &mut worksheet.outline_summary_right,
+            };
+            let previous = std::mem::replace(position, after);
+            Ok(Command::Sheet(SheetCommand::SetOutlineSummaryPosition { sheet, axis, after: previous }))
+        }
         SheetCommand::Group { sheet: slide, axis, first, last }
         | SheetCommand::Ungroup { sheet: slide, axis, first, last }
         | SheetCommand::SetOutlineLevel { sheet: slide, axis, first, last, .. } => {

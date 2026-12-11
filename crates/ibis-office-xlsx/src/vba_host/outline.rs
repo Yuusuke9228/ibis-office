@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::collections::BTreeMap;
+use std::{cmp::Reverse, collections::{BTreeMap, BTreeSet}};
 
-use ibis_doc_model::{Command, Sheet, SheetCommand, SlideId};
+use ibis_calc::formula::{Expr, parse};
+
+use ibis_doc_model::{CellRange, Command, Sheet, SheetCommand, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
-    APPLICATION_OBJECT, Axis, MAX_CELL_WRITES, RangeObject, RangeView, WORKSHEET_HANDLE_MASK,
+    APPLICATION_OBJECT, Axis, MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeObject, RangeView, WORKSHEET_HANDLE_MASK,
     WorksheetHost, XL_CREATOR_CODE,
     axis_visibility::{axis_intervals, index_is_hidden, whole_axis},
     range_geometry_argument,
@@ -47,8 +49,48 @@ impl WorksheetHost<'_> {
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
             ("showlevels", args) => self.show_outline_levels(worksheet, args).map(Some),
+            ("summaryrow", []) => {
+                Ok(Some(Value::Long(i32::from(self.sheet(worksheet)?.outline_summary_below))))
+            }
+            ("summarycolumn", []) => {
+                let column = if self.sheet(worksheet)?.outline_summary_right { -4152 } else { -4131 };
+                Ok(Some(Value::Long(column)))
+            }
+            ("summaryrow" | "summarycolumn", _) => {
+                Err(HostError::new(450, "Outline summary properties take no arguments"))
+            }
             _ => Ok(None),
         }
+    }
+
+    pub(super) fn set_outline_member(
+        &mut self,
+        worksheet: SlideId,
+        name: &str,
+        arguments: &[Value],
+        value: &Value,
+    ) -> Result<(), HostError> {
+        if !matches!(name, "summaryrow" | "summarycolumn") {
+            return Err(HostError::new(438, "Outline property is unavailable for assignment"));
+        }
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Outline summary properties take no arguments"));
+        }
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(1004, "Worksheet protection restricts the outline"));
+        }
+        let (axis, after, previous) = match (name, range_geometry_argument(Some(value))?) {
+            ("summaryrow", Some(position @ (0 | 1))) => (Axis::Rows, position == 1, sheet.outline_summary_below),
+            ("summarycolumn", Some(position @ (-4131 | -4152))) => (Axis::Columns, position == -4152, sheet.outline_summary_right),
+            _ => return Err(HostError::new(1004, "Invalid outline summary position")),
+        };
+        if after != previous {
+            self.execute_recalculating(SheetCommand::SetOutlineSummaryPosition {
+                sheet: worksheet, axis, after,
+            })?;
+        }
+        Ok(())
     }
 
     fn show_outline_levels(
@@ -212,6 +254,53 @@ impl WorksheetHost<'_> {
         self.change_outline(range, Change::Set(level as u8 - 1))
     }
 
+    pub(super) fn auto_outline(
+        &mut self,
+        range: &RangeObject,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if !arguments.is_empty() {
+            return Err(HostError::new(450, "Range.AutoOutline takes no arguments"));
+        }
+        let [selection] = range.areas.as_ref() else {
+            return Err(HostError::new(1004, "AutoOutline requires a contiguous range"));
+        };
+        let selection = if selection.first_row == selection.last_row && selection.first_column == selection.last_column {
+            super::corners(0, 0, MAX_ROW, MAX_COLUMN)
+        } else {
+            *selection
+        };
+        let worksheet = range.worksheet;
+        let sheet = self.sheet(worksheet)?;
+        if sheet.protection.is_some() {
+            return Err(HostError::new(1004, "Worksheet protection restricts the outline"));
+        }
+        let rows = automatic_outline_groups(sheet, selection, Axis::Rows)?;
+        let columns = automatic_outline_groups(sheet, selection, Axis::Columns)?;
+        if rows.is_empty() && columns.is_empty() {
+            return Err(HostError::new(1004, "AutoOutline could not detect summary ranges"));
+        }
+        let count = sheet.outline_rows.len() + sheet.outline_columns.len()
+            + rows.iter().chain(&columns).map(|&(first, last)| (last - first + 1) as usize).sum::<usize>();
+        if count > MAX_CELL_WRITES - self.writes {
+            return Err(HostError::new(28, "VBA row or column write limit exceeded"));
+        }
+        let mut commands = clear_outline_commands(sheet, worksheet);
+        for (axis, groups) in [(Axis::Rows, rows), (Axis::Columns, columns)] {
+            commands.extend(groups.into_iter().map(|(first, last)| {
+                Command::Sheet(SheetCommand::Group { sheet: worksheet, axis, first, last })
+            }));
+        }
+        let (result, calculated) = ibis_doc_model::sheet_command::observe_sheet_calculations(|| self.staged.execute(commands.clone()));
+        result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.extend(commands);
+        self.writes += count;
+        for worksheet in calculated {
+            self.queue_calculation(worksheet)?;
+        }
+        Ok(Some(Value::Boolean(true)))
+    }
+
     pub(super) fn clear_outline(&mut self, worksheet: SlideId) -> Result<Value, HostError> {
         let sheet = self.sheet(worksheet)?;
         if sheet.protection.is_some() {
@@ -230,34 +319,7 @@ impl WorksheetHost<'_> {
             return Ok(Value::Boolean(true));
         }
 
-        let mut commands = Vec::new();
-        for axis in [Axis::Rows, Axis::Columns] {
-            let grouped = outline_levels(sheet, axis)
-                .iter()
-                .filter_map(|(&index, &level)| (level != 0).then_some(index));
-            let hidden = grouped.clone().filter(|&index| match axis {
-                Axis::Rows => sheet.is_row_hidden(index),
-                Axis::Columns => sheet.is_col_hidden(index),
-            });
-            commands.extend(consecutive_spans(grouped).into_iter().map(|(first, last)| {
-                Command::Sheet(SheetCommand::SetOutlineLevel {
-                    sheet: worksheet,
-                    axis,
-                    first,
-                    last,
-                    level: 0,
-                })
-            }));
-            commands.extend(consecutive_spans(hidden).into_iter().map(|(first, last)| {
-                Command::Sheet(SheetCommand::SetHidden {
-                    sheet: worksheet,
-                    axis,
-                    first,
-                    last,
-                    hidden: false,
-                })
-            }));
-        }
+        let commands = clear_outline_commands(sheet, worksheet);
         if !commands.is_empty() {
             let (result, recalculated) =
                 ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
@@ -377,6 +439,124 @@ fn outline_children(
     Some((first.min(last), first.max(last)))
 }
 
+fn clear_outline_commands(sheet: &Sheet, worksheet: SlideId) -> Vec<Command> {
+    let mut commands = Vec::new();
+    for axis in [Axis::Rows, Axis::Columns] {
+        let grouped = outline_levels(sheet, axis)
+            .iter()
+            .filter_map(|(&index, &level)| (level != 0).then_some(index));
+        let hidden = grouped.clone().filter(|&index| match axis {
+            Axis::Rows => sheet.is_row_hidden(index),
+            Axis::Columns => sheet.is_col_hidden(index),
+        });
+        commands.extend(consecutive_spans(grouped).into_iter().map(|(first, last)| {
+            Command::Sheet(SheetCommand::SetOutlineLevel {
+                sheet: worksheet,
+                axis,
+                first,
+                last,
+                level: 0,
+            })
+        }));
+        commands.extend(consecutive_spans(hidden).into_iter().map(|(first, last)| {
+            Command::Sheet(SheetCommand::SetHidden {
+                sheet: worksheet,
+                axis,
+                first,
+                last,
+                hidden: false,
+            })
+        }));
+    }
+    commands
+}
+
+fn automatic_outline_groups(
+    sheet: &Sheet,
+    selection: CellRange,
+    axis: Axis,
+) -> Result<Vec<(u32, u32)>, HostError> {
+    let after = match axis {
+        Axis::Rows => sheet.outline_summary_below,
+        Axis::Columns => sheet.outline_summary_right,
+    };
+    let mut groups = BTreeSet::new();
+    let start = sheet.cells.partition_point(|cell| cell.row < selection.first_row);
+    for (count, cell) in sheet.cells.iter().skip(start).take_while(|cell| cell.row <= selection.last_row).enumerate() {
+        if count as u64 >= super::MAX_RANGE_INSPECT_CELLS {
+            return Err(HostError::new(28, "AutoOutline inspection limit exceeded"));
+        }
+        if !selection.contains_cell(cell.row, cell.column) {
+            continue;
+        }
+        let Some(formula) = cell.formula.as_ref() else { continue };
+        let Ok(Expr::Call { name, args }) = parse(formula.trim_start_matches('=')) else { continue };
+        let details = match name.as_str() {
+            "SUM" | "COUNT" | "COUNTA" | "AVERAGE" | "MIN" | "MAX" | "PRODUCT" => args.as_slice(),
+            "SUBTOTAL" => args.get(1..).unwrap_or_default(),
+            _ => continue,
+        };
+        let (summary, lane) = match axis {
+            Axis::Rows => (cell.row, cell.column),
+            Axis::Columns => (cell.column, cell.row),
+        };
+        if let Some(group) = summary_details(details, selection, axis, summary, lane, after) {
+            groups.insert(group);
+        }
+    }
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by_key(|&(first, last)| (first, Reverse(last)));
+    let mut active = Vec::new();
+    for &(first, last) in &groups {
+        while active.last().is_some_and(|&end| end < first) {
+            active.pop();
+        }
+        if active.len() >= usize::from(MAX_DEPTH) || active.last().is_some_and(|&end| last > end) {
+            return Err(HostError::new(1004, "Overlapping summary ranges cannot form an outline"));
+        }
+        active.push(last);
+    }
+    Ok(groups)
+}
+
+fn summary_details(
+    arguments: &[Expr],
+    selection: CellRange,
+    axis: Axis,
+    summary: u32,
+    lane: u32,
+    after: bool,
+) -> Option<(u32, u32)> {
+    let mut intervals = arguments.iter().map(|argument| {
+        let Expr::Ref(reference) = argument else { return None };
+        if reference.sheet.is_some()
+            || !selection.contains_cell(reference.start.row, reference.start.column)
+            || !selection.contains_cell(reference.end.row, reference.end.column)
+        {
+            return None;
+        }
+        match axis {
+            Axis::Rows if reference.start.column == lane && reference.end.column == lane => {
+                Some((reference.start.row.min(reference.end.row), reference.start.row.max(reference.end.row)))
+            }
+            Axis::Columns if reference.start.row == lane && reference.end.row == lane => {
+                Some((reference.start.column.min(reference.end.column), reference.start.column.max(reference.end.column)))
+            }
+            _ => None,
+        }
+    }).collect::<Option<Vec<_>>>()?;
+    intervals.sort_unstable();
+    let (first, mut last) = *intervals.first()?;
+    for &(start, end) in &intervals[1..] {
+        if start > last + 1 {
+            return None;
+        }
+        last = last.max(end);
+    }
+    (first != last && if after { last + 1 == summary } else { summary + 1 == first })
+        .then_some((first, last))
+}
+
 fn consecutive_spans(indices: impl Iterator<Item = u32>) -> Vec<(u32, u32)> {
     let mut spans: Vec<(u32, u32)> = Vec::new();
     for index in indices {
@@ -412,6 +592,108 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, SaveOptions, blank_file, open};
+
+    #[test]
+    fn vba_outline_infers_nested_row_and_column_groups_from_summary_ranges() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Seed()
+    Rows(1).Group
+    Range("B2:B3").Value2 = 2
+    Range("B4").Formula = "=SUM(B2:B3)"
+    Range("B5:B6").Value2 = 4
+    Range("B7").Formula = "=SUBTOTAL(9,B5:B6)"
+    Range("B8").Formula = "=SUM(B2:B7)"
+    Range("B10:D10").Value2 = 3
+    Range("E10").Formula = "=SUM(B10:D10)"
+End Sub
+
+Sub Infer()
+    Range("A1").AutoOutline
+    ReadOutline
+    On Error Resume Next
+    Range("A12:B13").AutoOutline
+    Debug.Print Err.Number
+    ReadOutline
+End Sub
+
+Sub ReadOutline()
+    Debug.Print Rows(1).OutlineLevel, Rows(2).OutlineLevel, Rows(4).OutlineLevel, Rows(8).OutlineLevel
+    Debug.Print Columns(2).OutlineLevel, Columns(5).OutlineLevel, Range("B8").Value2
+End Sub
+"#;
+        run_workbook_macro(&mut workbook, sheet, source, "Seed", &[]).unwrap();
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Infer", &[]).unwrap();
+        let expected = ["1\t3\t2\t1", "2\t1\t24"];
+        assert_eq!(result.immediate_output, [
+            expected[0], expected[1], "1004", expected[0], expected[1],
+        ]);
+        let bytes = opened.source.save(workbook.presentation(), SaveOptions::default()).unwrap();
+        let mut restored = Document::new(open(bytes).unwrap().presentation);
+        let restored_sheet = restored.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut restored, restored_sheet, source, "ReadOutline", &[]).unwrap();
+        assert_eq!(result.immediate_output, expected);
+        assert!(workbook.undo());
+        let result = run_workbook_macro(&mut workbook, sheet, source, "ReadOutline", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["2\t1\t1\t1", "1\t1\t24"]);
+    }
+
+    #[test]
+    fn vba_outline_summary_positions_persist_and_control_summary_cells() {
+        let mut package = ibis_ooxml::Package::open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let part = package.xml_mut("xl/worksheets/sheet1.xml").unwrap();
+        let root = part.root_element().unwrap();
+        let properties = part.child(root, "sheetPr").unwrap_or_else(|| part.insert_element(root, 0, "sheetPr"));
+        let outline = part.child(properties, "outlinePr").unwrap_or_else(|| part.append_element(properties, "outlinePr"));
+        part.set_attr(outline, "applyStyles", "1");
+        let opened = open(package.save(Default::default()).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub SetPositions()
+    Dim rowPosition As Excel.XlSummaryRow, columnPosition As Excel.XlSummaryColumn
+    rowPosition = Excel.XlSummaryRow.xlSummaryAbove
+    columnPosition = Excel.XlSummaryColumn.xlSummaryOnLeft
+    Debug.Print ActiveSheet.Outline.SummaryRow, ActiveSheet.Outline.SummaryColumn
+    With ActiveSheet.Outline
+        .SummaryRow = rowPosition
+        .SummaryColumn = columnPosition
+    End With
+    Rows("2:3").Group
+    Columns("B:C").Group
+    Rows(1).ShowDetail = False
+    Columns(1).ShowDetail = False
+    ReadPositions
+    On Error Resume Next
+    ActiveSheet.Outline.SummaryRow = 2
+    Debug.Print Err.Number
+End Sub
+
+Sub ReadPositions()
+    Debug.Print ActiveSheet.Outline.SummaryRow, ActiveSheet.Outline.SummaryColumn
+    Debug.Print Rows(2).Hidden, Columns(2).Hidden
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "SetPositions", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\t-4152", "0\t-4131", "True\tTrue", "1004"]);
+        let bytes = opened.source.save(workbook.presentation(), SaveOptions::default()).unwrap();
+        let package = ibis_ooxml::Package::open(bytes.clone()).unwrap();
+        let part = package.xml("xl/worksheets/sheet1.xml").unwrap();
+        let outline = part.path(part.root_element().unwrap(), &["sheetPr", "outlinePr"]).unwrap();
+        assert_eq!(part.attr(outline, "applyStyles"), Some("1"));
+        assert_eq!(part.attr(outline, "summaryBelow"), Some("0"));
+        assert_eq!(part.attr(outline, "summaryRight"), Some("0"));
+        let mut restored = Document::new(open(bytes).unwrap().presentation);
+        let restored_sheet = restored.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut restored, restored_sheet, source, "ReadPositions", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["0\t-4131", "True\tTrue"]);
+        assert!(workbook.undo());
+        let result = run_workbook_macro(&mut workbook, sheet, source, "ReadPositions", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\t-4152", "False\tFalse"]);
+    }
 
     #[test]
     fn vba_show_detail_reopens_nested_and_reverse_outline_ranges() {

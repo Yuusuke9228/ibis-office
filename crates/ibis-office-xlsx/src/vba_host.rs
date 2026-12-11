@@ -8171,6 +8171,10 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "xlup" | "xlshiftup" => Value::Long(XL_UP as i32),
         "xltoleft" | "xlshifttoleft" => Value::Long(XL_TO_LEFT as i32),
         "xltoright" | "xlshifttoright" => Value::Long(XL_TO_RIGHT as i32),
+        "xlabove" | "xlsummaryabove" => Value::Long(0),
+        "xlbelow" | "xlsummarybelow" => Value::Long(1),
+        "xlleft" | "xlsummaryonleft" => Value::Long(-4131),
+        "xlright" | "xlsummaryonright" => Value::Long(-4152),
         "xlformatfromleftorabove" => Value::Long(0),
         "xlformatfromrightorbelow" => Value::Long(1),
         "xlascending" | "xlyes" | "xlsorttextasnumbers" | "xlsortcolumns"
@@ -9275,6 +9279,7 @@ impl Host for WorksheetHost<'_> {
                         | "fillright"
                         | "autofill"
                         | "clearoutline"
+                        | "autooutline"
                 )
     }
 
@@ -10846,6 +10851,9 @@ impl Host for WorksheetHost<'_> {
                 }
                 return self.outline_detail(&RangeObject { areas, ..range }, None).map(Some);
             }
+            "autooutline" if range.view != RangeView::Areas => {
+                return self.auto_outline(&RangeObject { areas, ..range }, arguments);
+            }
             "clearoutline" if range.view != RangeView::Areas => {
                 if !arguments.is_empty() {
                     return Err(HostError::new(450, "Range.ClearOutline takes no arguments"));
@@ -11457,6 +11465,9 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(shape) = self.ranges.shapes.get(object) {
             return self.set_shape_member(shape, name, arguments, value);
+        }
+        if let Some(worksheet) = self.outline_worksheet(object) {
+            return self.set_outline_member(worksheet, name, arguments, &value);
         }
         if object == WORKBOOK_OBJECT && name == "saved" {
             if !arguments.is_empty() {

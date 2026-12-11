@@ -1240,6 +1240,8 @@ impl Writer<'_> {
             comments: Vec::new(),
             outline_rows: Default::default(),
             outline_columns: Default::default(),
+            outline_summary_below: true,
+            outline_summary_right: true,
             print: Default::default(),
             print_area: None,
             grid_lines: true,
@@ -1277,6 +1279,11 @@ impl Writer<'_> {
         };
         if bare(old) != bare(new) {
             return Err(unsupported("表示・印刷などシートの設定の変更"));
+        }
+        if old.outline_summary_below != new.outline_summary_below
+            || old.outline_summary_right != new.outline_summary_right
+        {
+            sizes::write_outline_position(self.package.xml_mut(part)?, old, new)?;
         }
         if old.outline_rows != new.outline_rows || old.outline_columns != new.outline_columns {
             let digit = self.map.digit;

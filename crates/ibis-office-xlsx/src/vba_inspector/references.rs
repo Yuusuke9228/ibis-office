@@ -496,6 +496,8 @@ const EXCEL_ENUMS: Enumerations = &[
         ],
     ),
     ("XlAxisGroup", &[("xlPrimary", 1), ("xlSecondary", 2)]),
+    ("XlSummaryRow", &[("xlSummaryAbove", 0), ("xlSummaryBelow", 1), ("xlAbove", 0), ("xlBelow", 1)]),
+    ("XlSummaryColumn", &[("xlSummaryOnLeft", -4131), ("xlSummaryOnRight", -4152), ("xlLeft", -4131), ("xlRight", -4152)]),
     (
         "XlAxisType",
         &[("xlCategory", 1), ("xlValue", 2), ("xlSeriesAxis", 3)],

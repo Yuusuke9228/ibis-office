@@ -638,6 +638,8 @@ fn members(kind: Kind) -> &'static [Member] {
             member("Application", Application),
             property("Creator", "Long"),
             property("ShowLevels", "([RowLevels], [ColumnLevels])"),
+            property("SummaryColumn", "XlSummaryColumn"),
+            property("SummaryRow", "XlSummaryRow"),
         ] },
         PageSetup => {
             const { &[
@@ -1259,6 +1261,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("FormulaHidden", "Variant"),
                     property("Hidden", "Variant"),
                     property("OutlineLevel", "Variant"),
+                    property("AutoOutline", "()"),
+                    property("ClearOutline", "()"),
                     property("ShowDetail", "Variant"),
                     property("Group", "Sub"),
                     property("Ungroup", "Sub"),
