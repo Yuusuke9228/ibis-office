@@ -16,7 +16,8 @@ use windows::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CY, CoCreateInstance,
                 CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
                 DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUTREF, DISPPARAMS,
-                EXCEPINFO, FUNCDESC, IDispatch, INVOKEKIND, SAFEARRAY, SAFEARRAYBOUND, TYPEDESC,
+                ELEMDESC, EXCEPINFO, FUNCDESC, IDispatch, ITypeInfo, INVOKEKIND, SAFEARRAY,
+                SAFEARRAYBOUND, TYPEDESC,
             },
             Ole::{
                 DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
@@ -408,10 +409,7 @@ impl Objects {
         object: ObjectHandle,
         name: &str,
     ) -> Result<Option<Vec<String>>, HostError> {
-        let Some(dispatch) = self
-            .get(object)
-            .filter(|_| self.member_flags(object, name).is_some())
-        else {
+        let Some((dispatch, flags)) = self.get(object).zip(self.member_flags(object, name)) else {
             return Ok(None);
         };
         let Ok(info) = (unsafe { dispatch.GetTypeInfo(0, 0) }) else {
@@ -428,7 +426,13 @@ impl Objects {
             .ok()
             .filter(|&count| count <= names.len())
             .ok_or_else(|| HostError::new(440, "Invalid COM parameter metadata"))?;
-        Ok(Some(names[1..count].iter().map(BSTR::to_string).collect()))
+        let names = &names[1..count];
+        let names = inspect_dispatch_member(&info, member, flags, |function| {
+            // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
+            unsafe { visible_parameter_names(function, names) }.map(Some)
+        })?
+        .unwrap_or_else(|| names.iter().map(BSTR::to_string).collect());
+        Ok((!names.is_empty()).then_some(names))
     }
 
     pub(crate) fn array_reference_parameters(
@@ -460,32 +464,11 @@ impl Objects {
             return Ok(Vec::new());
         };
         let member = resolve_member(dispatch, name)?;
-        let attributes = unsafe { info.GetTypeAttr() }
-            .map_err(|error| HostError::new(440, error.to_string()))?;
-        let Some(attributes_ref) = (unsafe { attributes.as_ref() }) else {
-            return Err(HostError::new(440, "COM returned no type attributes"));
-        };
-        let functions = attributes_ref.cFuncs;
-        unsafe { info.ReleaseTypeAttr(attributes) };
-        for index in 0..u32::from(functions.min(4096)) {
-            let descriptor = unsafe { info.GetFuncDesc(index) }
-                .map_err(|error| HostError::new(440, error.to_string()))?;
-            let Some(function) = (unsafe { descriptor.as_ref() }) else {
-                return Err(HostError::new(440, "COM returned no function descriptor"));
-            };
-            let result =
-                if function.memid == member && function.invkind == INVOKEKIND(i32::from(flags.0)) {
-                    // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
-                    unsafe { supplied_writable_parameters(function, count) }
-                } else {
-                    Ok(None)
-                };
-            unsafe { info.ReleaseFuncDesc(descriptor) };
-            if let Some(parameters) = result? {
-                return Ok(parameters);
-            }
-        }
-        Ok(Vec::new())
+        inspect_dispatch_member(&info, member, flags, |function| {
+            // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
+            unsafe { supplied_writable_parameters(function, count) }
+        })
+        .map(Option::unwrap_or_default)
     }
 
     pub(crate) fn member_with_array_references(
@@ -691,30 +674,89 @@ fn safe_array_element(array: &TYPEDESC) -> Option<VARENUM> {
     automation_element_size(element).map(|_| element)
 }
 
+fn inspect_dispatch_member<T>(
+    info: &ITypeInfo,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    mut inspect: impl FnMut(&FUNCDESC) -> Result<Option<T>, HostError>,
+) -> Result<Option<T>, HostError> {
+    let attributes = unsafe { info.GetTypeAttr() }
+        .map_err(|error| HostError::new(440, error.to_string()))?;
+    let Some(attributes_ref) = (unsafe { attributes.as_ref() }) else {
+        return Err(HostError::new(440, "COM returned no type attributes"));
+    };
+    let functions = attributes_ref.cFuncs;
+    unsafe { info.ReleaseTypeAttr(attributes) };
+    for index in 0..u32::from(functions.min(4096)) {
+        let descriptor = unsafe { info.GetFuncDesc(index) }
+            .map_err(|error| HostError::new(440, error.to_string()))?;
+        let Some(function) = (unsafe { descriptor.as_ref() }) else {
+            return Err(HostError::new(440, "COM returned no function descriptor"));
+        };
+        let result = if function.memid == member && function.invkind == INVOKEKIND(i32::from(flags.0)) {
+            inspect(function)
+        } else {
+            Ok(None)
+        };
+        unsafe { info.ReleaseFuncDesc(descriptor) };
+        if let Some(result) = result? {
+            return Ok(Some(result));
+        }
+    }
+    Ok(None)
+}
+
+/// The caller must keep the complete COM descriptor alive.
+unsafe fn parameter_descriptors(function: &FUNCDESC) -> Result<&[ELEMDESC], HostError> {
+    let declared = usize::try_from(function.cParams)
+        .ok()
+        .filter(|&count| count <= 256)
+        .ok_or_else(|| HostError::new(440, "Invalid COM parameter count"))?;
+    if declared == 0 {
+        return Ok(&[]);
+    }
+    if function.lprgelemdescParam.is_null() {
+        return Err(HostError::new(440, "COM returned no parameter descriptors"));
+    }
+    Ok(unsafe { std::slice::from_raw_parts(function.lprgelemdescParam, declared) })
+}
+
+fn is_visible_parameter(parameter: &ELEMDESC) -> bool {
+    let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags.0 };
+    flags & (PARAMFLAG_FRETVAL.0 | PARAMFLAG_FLCID.0) == 0
+}
+
+/// GetNames omits hidden parameters on dispinterfaces. Other interfaces can
+/// return names in the full descriptor order, including LCID and the result.
+unsafe fn visible_parameter_names(
+    function: &FUNCDESC,
+    names: &[BSTR],
+) -> Result<Vec<String>, HostError> {
+    let params = unsafe { parameter_descriptors(function) }?;
+    let visible = params.iter().filter(|parameter| is_visible_parameter(parameter)).count();
+    if names.len() == params.len() {
+        return Ok(names.iter().zip(params)
+            .filter(|(_, parameter)| is_visible_parameter(parameter))
+            .map(|(name, _)| name.to_string())
+            .collect());
+    }
+    if names.len() == visible || (visible == params.len() && names.len() < visible) {
+        return Ok(names.iter().map(BSTR::to_string).collect());
+    }
+    Err(HostError::new(440, "Invalid COM parameter name metadata"))
+}
+
 /// Read writable Automation descriptors for arguments present at the call site.
 /// The caller must keep the complete COM descriptor alive for this call.
 unsafe fn supplied_writable_parameters(
     function: &FUNCDESC,
     supplied: usize,
 ) -> Result<Option<Vec<(usize, i16, bool)>>, HostError> {
-    let declared = usize::try_from(function.cParams)
-        .ok()
-        .filter(|&count| count <= 256)
-        .ok_or_else(|| HostError::new(440, "Invalid COM parameter count"))?;
+    let params = unsafe { parameter_descriptors(function) }?;
     let optional = usize::try_from(function.cParamsOpt).unwrap_or_default();
-    if declared == 0 {
-        return Ok((supplied == 0).then(Vec::new));
-    }
-    if function.lprgelemdescParam.is_null() {
-        return Err(HostError::new(440, "COM returned no parameter descriptors"));
-    }
-    let params = unsafe { std::slice::from_raw_parts(function.lprgelemdescParam, declared) };
     let visible = params
         .iter()
-        .filter(|param| {
-            let flags = unsafe { param.Anonymous.paramdesc.wParamFlags.0 };
-            flags & (PARAMFLAG_FRETVAL.0 | PARAMFLAG_FLCID.0) == 0
-        })
+        .filter(|parameter| is_visible_parameter(parameter))
         .collect::<Vec<_>>();
     if optional > visible.len() {
         return Err(HostError::new(440, "Invalid COM optional parameter count"));
@@ -1672,6 +1714,15 @@ mod tests {
             lprgelemdescParam: params.as_mut_ptr(),
             ..Default::default()
         };
+        let full_names = ["locale", "output", "inOut", "result"].map(BSTR::from);
+        let caller_names = ["output", "inOut"].map(BSTR::from);
+        for names in [full_names.as_slice(), caller_names.as_slice()] {
+            assert_eq!(
+                unsafe { visible_parameter_names(&f, names) }.unwrap(),
+                ["output", "inOut"]
+            );
+        }
+        assert!(unsafe { visible_parameter_names(&f, &full_names[..3]) }.is_err());
         assert_eq!(
             unsafe { supplied_writable_parameters(&f, 2) }.unwrap(),
             Some(vec![(0, 3, true), (1, 3, false)])
