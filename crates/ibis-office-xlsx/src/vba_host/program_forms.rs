@@ -366,7 +366,7 @@ impl Registry {
             .then_some("Controls")
     }
 
-    fn control(&self, target: Target) -> Option<&RuntimeControl> {
+    pub(super) fn control(&self, target: Target) -> Option<&RuntimeControl> {
         let form = self.instances.get(&target.instance)?;
         let index = usize::try_from(target.local.0.checked_sub(CONTROL_HANDLE_MASK)?).ok()?;
         form.contains_control(index).then(|| &form.controls[index])

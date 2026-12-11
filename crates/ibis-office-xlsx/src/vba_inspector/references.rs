@@ -307,6 +307,8 @@ fn merge_registered_enums(catalog: &mut Vec<CatalogType>, registered: Vec<Catalo
 
 type Enumerations = &'static [(&'static str, &'static [(&'static str, i32)])];
 
+const FORMS_LIBRARY_GUID: &str = "{0d452ee1-e08f-101a-852e-02608c4d0bb4}";
+
 fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
     let mut result = Vec::new();
     for (priority, reference) in parsed.entries.iter().enumerate() {
@@ -321,7 +323,7 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                     "Excel",
                     EXCEL_ENUMS,
                 ),
-                (0x0d | 0x2f, "{0d452ee1-e08f-101a-852e-02608c4d0bb4}", 2) => (
+                (0x0d | 0x2f, FORMS_LIBRARY_GUID, 2) => (
                     0x0d452ee1_e08f_101a_852e_02608c4d0bb4,
                     "MSForms",
                     FORMS_ENUMS,
@@ -797,12 +799,36 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
     };
     let mut classes = Vec::new();
     for reference in &parsed.entries {
+        let Some(id) = reference.catalog_identity() else {
+            continue;
+        };
+        if id.major == 2 && id.guid.eq_ignore_ascii_case(FORMS_LIBRARY_GUID) {
+            if let Some(alias) = reference.name.as_deref().filter(|name| {
+                !name.is_empty() && !name.eq_ignore_ascii_case("MSForms")
+            }) {
+                for class in [
+                    "Control", "Controls", "Frame", "Label", "Image", "CommandButton",
+                    "TextBox", "CheckBox", "OptionButton", "ToggleButton", "ListBox",
+                    "ComboBox", "SpinButton", "ScrollBar", "TabStrip", "Tabs", "Tab",
+                    "MultiPage", "Pages", "Page", "ReturnBoolean", "ReturnInteger",
+                    "ReturnSingle",
+                ] {
+                    let object_type = match class {
+                        "Page" | "Tab" => format!("MSForms.{class}"),
+                        _ => class.into(),
+                    };
+                    classes.push(ibis_vba::AutomationClass {
+                        name: format!("{alias}.{class}"),
+                        program_id: String::new(),
+                        object_type,
+                    });
+                }
+            }
+            continue;
+        }
         if reference.kind != 0x0d {
             continue;
         }
-        let Some(id) = library_id(&reference.identifier) else {
-            continue;
-        };
         if ado::library_guid(&id).is_some() {
             let library = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("ADODB");
             for class in ["Connection", "Command", "Recordset", "Parameter", "Parameters", "Field", "Fields", "Error", "Errors", "Property", "Properties"] {
@@ -2334,6 +2360,85 @@ End Function
         let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
         for (col, value) in [1.0, -1.0, 4.0, 3.0, 10.0].into_iter().enumerate() {
             assert_eq!(sheet.cell(0, col as u32).unwrap().value, CellValue::Number(value));
+        }
+    }
+
+    #[test]
+    fn vba_forms_reference_binds_aliased_classes_to_live_controls() {
+        use ibis_doc_model::{CellValue, Document};
+        use ibis_formats::{Kind, blank_file, open};
+
+        use super::super::{
+            form::{ControlEdit, NewControl},
+            writer::{append_blank_form, create_workbook_project, edit_form_controls, edit_references},
+        };
+
+        const SOURCE: &str = r#"
+Option Explicit
+
+Public Sub Auto_Open()
+    Dim Box As FormsLib.TextBox
+    Dim PageItem As FormsLib.Page
+    Dim TabItem As FormsLib.Tab
+    Load UserForm1
+    Set Box = UserForm1.Controls("TextBox1")
+    Box.Value = "typed"
+    Set PageItem = UserForm1.MultiPage1.Pages(0)
+    Set TabItem = UserForm1.TabStrip1.Tabs(0)
+    Range("A1").Value2 = Box.Value
+    Range("B1").Value2 = TypeOf Box Is FormsLib.Control
+    Range("C1").Value2 = TypeOf PageItem Is FormsLib.Page
+    Range("D1").Value2 = TypeOf PageItem Is Excel.Page
+    Range("E1").Value2 = TypeOf TabItem Is FormsLib.Tab
+    Range("F1").Value2 = TypeOf TabItem Is Excel.Tab
+    Range("G1").Value2 = TypeOf PageItem Is FormsLib.Tab
+    Range("H1").Value2 = TypeOf PageItem Is FormsLib.Control
+    Unload UserForm1
+End Sub
+"#;
+
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = workbook.source.save_with_new_workbook_vba_project(
+            &workbook.presentation,
+            |book, sheets| {
+                let build = || {
+                    let project = create_workbook_project(SOURCE, book, sheets)?;
+                    let type_names = |project: &[u8]| {
+                        super::automation_classes(project).into_iter()
+                            .map(|binding| (binding.name, binding.object_type, binding.program_id))
+                            .collect::<Vec<_>>()
+                    };
+                    assert!(type_names(&project).is_empty());
+                    let other_library = edit_references(project.clone(), &super::Edit::AddRegistered {
+                        name: "FormsLib".into(),
+                        libid: r"*\G{11111111-1111-1111-1111-111111111111}#2.0#0##Other Library".into(),
+                    })?;
+                    assert!(type_names(&other_library).is_empty());
+                    let registered = edit_references(project, &super::Edit::AddRegistered {
+                        name: "FormsLib".into(),
+                        libid: r"*\G{0D452EE1-E08F-101A-852E-02608C4D0BB4}#2.0#0#C:\WorkbookProvided\FM20.DLL#Forms".into(),
+                    })?;
+                    let registered_types = type_names(&registered);
+                    assert!(registered_types.contains(&("FormsLib.Page".into(), "MSForms.Page".into(), String::new())));
+                    let mut project = append_blank_form(registered)?;
+                    assert_eq!(type_names(&project), registered_types);
+                    for kind in [NewControl::TextBox, NewControl::MultiPage, NewControl::TabStrip] {
+                        project = edit_form_controls(project, "UserForm1", &ControlEdit::Append(kind))?;
+                    }
+                    Ok::<_, String>(project)
+                };
+                build().map_err(ibis_formats::Error::new)
+            },
+        ).unwrap();
+        let workbook = open(bytes).unwrap();
+        let mut events = super::super::saved_workbook_events(&workbook.source).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, sheet).unwrap();
+        let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Text("typed".into()));
+        for (col, value) in [true, true, false, true, false, false, false].into_iter().enumerate() {
+            assert_eq!(sheet.cell(0, (col + 1) as u32).unwrap().value, CellValue::Bool(value));
         }
     }
 

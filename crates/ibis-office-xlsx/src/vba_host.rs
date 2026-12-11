@@ -8917,7 +8917,8 @@ impl Host for WorksheetHost<'_> {
             return self.worksheet_tab_sheet(object).is_some();
         }
         if class.eq_ignore_ascii_case("msforms.tab") {
-            return tab_strip::tab(object).is_some();
+            return self.worksheet_tab_sheet(object).is_none()
+                && self.object_type(object) == Some("Tab");
         }
         if class.eq_ignore_ascii_case("excel.page") {
             return self
@@ -8929,6 +8930,10 @@ impl Host for WorksheetHost<'_> {
                 && self.object_type(object) == Some("Page");
         }
         if class.eq_ignore_ascii_case("control") {
+            if let Ok(Some(target)) = self.ranges.program_forms.target(object) {
+                return self.ranges.program_forms.control(target)
+                    .is_some_and(|control| control.kind != ControlKind::Page);
+            }
             return self.form_control_index(object).is_some_and(|index| {
                 self.form.as_ref().unwrap().controls[index].kind != ControlKind::Page
             });
