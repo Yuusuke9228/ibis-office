@@ -4100,7 +4100,7 @@ End Sub
         let worksheet = document.presentation().slides[0].id;
         events.run_open(&mut document, worksheet).unwrap();
         let read = |model: &ibis_doc_model::Sheet| {
-            std::array::from_fn::<_, 6, _>(|row| model.cell(row as u32, 0).unwrap().value.clone())
+            std::array::from_fn::<_, 7, _>(|row| model.cell(row as u32, 0).unwrap().value.clone())
         };
         let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
         assert_eq!(
@@ -4111,7 +4111,12 @@ End Sub
                 "大15|昭1",
                 "明治45|大正1",
                 "日 日曜日 4月|R4 (2022)",
-                "g e a o"
+                "g e a o",
+                if cfg!(windows) {
+                    "Sun Sunday Apr April"
+                } else {
+                    "日 日曜日 4月 4月"
+                },
             ]
             .map(|text| CellValue::Text(text.into()))
         );

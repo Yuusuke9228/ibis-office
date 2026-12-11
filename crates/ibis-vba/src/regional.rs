@@ -932,6 +932,9 @@ impl Regional {
         let pattern = match (self.date_order, long) {
             (_, false) => "%H:%M",
             (DateOrder::MonthDayYear, true) => "%-I:%M:%S %p",
+            (_, true) if cfg!(target_os = "macos") && self.language == Language::Japanese => {
+                "%-H:%M:%S"
+            }
             _ => "%H:%M:%S",
         };
         time.format(pattern)

@@ -3,14 +3,14 @@ Option Explicit
 
 Public Sub ProbeJapaneseDatePictures()
     Dim index As Long
-    For index = 1 To 6
+    For index = 1 To 7
         Debug.Print JapaneseDatePictureResult(index)
     Next
 End Sub
 
 Public Sub WriteJapaneseDatePictures()
     Dim index As Long
-    For index = 1 To 6
+    For index = 1 To 7
         ThisWorkbook.Worksheets(1).Cells(index, 1).Value2 = JapaneseDatePictureResult(index)
     Next
 End Sub
@@ -29,5 +29,7 @@ Private Function JapaneseDatePictureResult(ByVal index As Long) As String
             JapaneseDatePictureResult = Format$(#4/3/2022#, "aaa aaaa oooo") & "|" & VBA.Format(#4/3/2022#, "ge (yyyy)")
         Case 6
             JapaneseDatePictureResult = Format$(#4/3/2022#, "\g \e \a \o")
+        Case 7
+            JapaneseDatePictureResult = Format$(#4/3/2022#, "ddd dddd mmm mmmm")
     End Select
 End Function

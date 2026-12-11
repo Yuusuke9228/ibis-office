@@ -28,6 +28,11 @@ fn japanese_vba_date_pictures_render_era_and_localized_tokens() {
             "明治45|大正1",
             "日 日曜日 4月|R4 (2022)",
             "g e a o",
+            if cfg!(windows) {
+                "Sun Sunday Apr April"
+            } else {
+                "日 日曜日 4月 4月"
+            },
         ],
     );
 }

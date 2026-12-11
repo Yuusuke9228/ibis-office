@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Mac Excel's saved Japanese optional-picture workbook exposed an extra leading zero on midnight with General Date and picture c. The runtime now agrees with all 20 cells in that workbook (target/vba-gates-14/VbaRecordedOptionalPictureReadback.log). Windows Japanese custom pictures distinguish English ddd/dddd and mmm/mmmm from the localized weekday and month aliases. The seven-row Rust workbook probe passed and generated target/vba-gates-14/JapaneseDatePicturesV2.xlsm for pending native Windows comparison.
+
 - Selecting a paused caller in the VBA debugger now previews its current locals. The interpreter retains weak slot handles while frames run, so the preview sees ByRef writes without extending object lifetime. The regression stops in a callee after a ByRef mutation and reads the updated caller value (target/vba-gates-14/ParallelGatesBatch7Retry.log). Live event debugging and Windows editor interaction remain open.
 
 - Chart value axes support ScaleType and LogBase. The macro updates the rendering model and saves the base in the chart part. The VBA regression checks the default base, invalid values, undo, linear reset and XLSX reopen. Axis and Range completion describes the new members. It also finds untyped Variant locals and parameters in comma-separated declarations while respecting shadowing. All 57 focused tests passed (target/vba-gates-14/ParallelGatesBatch6.log). Native default and boundary semantics remain open. See [Axis.ScaleType](https://learn.microsoft.com/en-us/office/vba/api/excel.axis.scaletype) and [Axis.LogBase](https://learn.microsoft.com/en-us/office/vba/api/excel.axis.logbase).

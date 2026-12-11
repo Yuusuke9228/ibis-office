@@ -877,6 +877,7 @@ impl DatePicture {
         } else {
             time.hour()
         };
+        let japanese_windows_picture = cfg!(windows) && regional.uses_japanese_era_pictures();
         let mut after_hour = false;
         let mut text = Vec::new();
         for item in &self.0 {
@@ -904,8 +905,13 @@ impl DatePicture {
                 "c" => format_datetime(serial, 0, regional)?,
                 "d" => day.to_string(),
                 "dd" => format!("{day:02}"),
-                "ddd" | "dddd" | "aaa" | "aaaa" => {
-                    regional.picture_weekday(date, pattern.len() == 3)
+                "ddd" | "dddd" if japanese_windows_picture => {
+                    date.format(if pattern == "ddd" { "%a" } else { "%A" })
+                        .to_string()
+                }
+                "ddd" | "dddd" => regional.picture_weekday(date, pattern == "ddd"),
+                "aaa" | "aaaa" => {
+                    regional.weekday_name(date.weekday().num_days_from_sunday(), pattern == "aaa")
                 }
                 "ddddd" | "dddddd" => regional.format_date(date, pattern == "dddddd")?,
                 "w" | "ww" | "q" | "y" => {
@@ -917,6 +923,10 @@ impl DatePicture {
                 "mm" if after_hour => format!("{:02}", time.minute()),
                 "m" => month.to_string(),
                 "mm" => format!("{month:02}"),
+                "mmm" | "mmmm" if japanese_windows_picture => {
+                    date.format(if pattern == "mmm" { "%b" } else { "%B" })
+                        .to_string()
+                }
                 "mmm" | "mmmm" | "oooo" => regional.month_name(month, pattern == "mmm"),
                 "g" | "gg" | "ggg" | "e" | "ee" if regional.uses_japanese_era_pictures() => {
                     format_japanese_era(date, pattern)?
