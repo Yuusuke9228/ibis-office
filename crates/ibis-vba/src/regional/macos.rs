@@ -296,8 +296,8 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         currency_suffix,
         currency_space,
         date_order,
-        date_patterns: [short_picture, long_picture],
-        medium_date_pattern,
+        date_patterns: [short_picture.into(), long_picture.into()],
+        medium_date_pattern: medium_date_pattern.map(Into::into),
         two_digit_year_max: None,
         date_separator: date_separator.to_string(),
         time_separator: time_separator.to_string(),
@@ -334,6 +334,7 @@ Sub Main()
     value = #2/9/2024 4:05:06 PM#
     Debug.Print Format$(value, "Short Date")
     Debug.Print Format$(value, "Medium Date")
+    Debug.Print CDate(Format$(value, "Medium Date")) = DateValue(value)
     Debug.Print Format$(value, "Long Date")
     Debug.Print Format$(value, "Long Time")
     money = Format$(1234567.5, "Currency")
@@ -350,6 +351,7 @@ End Sub
                 [
                     "09.02.2024",
                     "9 февр. 2024\u{202f}г.",
+                    "True",
                     "пятница, 9 февраля 2024\u{202f}г.",
                     "16:05:06",
                     "1\u{a0}234\u{a0}567,50\u{a0}₽",
@@ -362,6 +364,7 @@ End Sub
                 [
                     "9.02.2024",
                     "9 lut 2024",
+                    "True",
                     "piątek, 9 lutego 2024",
                     "16:05:06",
                     "1\u{a0}234\u{a0}567,50\u{a0}zł",
@@ -374,6 +377,7 @@ End Sub
                 [
                     "09/02/24",
                     "9 Feb 2024",
+                    "True",
                     "Friday, 9 February 2024",
                     "4:05:06\u{202f}PM",
                     "₹12,34,567.50",

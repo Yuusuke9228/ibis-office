@@ -124,6 +124,25 @@ fn parse_date(
     regional: Option<&Regional>,
     today: impl FnOnce() -> Option<NaiveDate>,
 ) -> Option<NaiveDate> {
+    if let Some(regional) = regional
+        && let Some((year, month, day)) = regional.parse_profile_date(text)
+    {
+        return calendar_date(
+            year_value(year, regional.two_digit_year_max()),
+            month,
+            day,
+            regional.hijri,
+        );
+    }
+    parse_separated_date(text, order, regional, today)
+}
+
+fn parse_separated_date(
+    text: &str,
+    order: DateOrder,
+    regional: Option<&Regional>,
+    today: impl FnOnce() -> Option<NaiveDate>,
+) -> Option<NaiveDate> {
     let adjustment = regional.and_then(|regional| regional.hijri);
     let text = if regional.is_some_and(Regional::uses_korean_date_syntax)
         && text.matches('.').count() == 3

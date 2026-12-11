@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 
 use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use icu_locale_core::Locale;
@@ -71,9 +72,9 @@ struct LocaleConventions {
     currency_suffix: bool,
     currency_space: Option<char>,
     date_order: DateOrder,
-    date_patterns: [String; 2],
+    date_patterns: [RegionalDatePicture; 2],
     #[cfg(target_os = "macos")]
-    medium_date_pattern: Option<String>,
+    medium_date_pattern: Option<RegionalDatePicture>,
     #[cfg(windows)]
     era_calendar: Option<windows::EraCalendar>,
     two_digit_year_max: Option<i32>,
@@ -85,6 +86,72 @@ struct LocaleConventions {
     alternative_months_are_genitive: bool,
     weekdays: [[String; 7]; 2],
     week_rules: Option<(u32, u32)>,
+}
+
+#[derive(Default)]
+struct RegionalDatePicture {
+    source: String,
+    parser: OnceCell<Option<fancy_regex::Regex>>,
+}
+
+impl From<String> for RegionalDatePicture {
+    fn from(source: String) -> Self {
+        Self {
+            source,
+            parser: OnceCell::new(),
+        }
+    }
+}
+
+impl RegionalDatePicture {
+    fn parser(&self, date_order: DateOrder) -> Option<&fancy_regex::Regex> {
+        self.parser
+            .get_or_init(|| {
+                let mut expression = String::from(r"(?i)\A");
+                let mut order = String::new();
+                let mut needs_picture = false;
+                let mut previous_field = false;
+                visit_profile_picture(&self.source, "dMyg", |part| {
+                    let (token, width) = match part {
+                        ProfilePicturePart::Literal(ch) => {
+                            needs_picture |= !ch.is_whitespace() && !matches!(ch, '/' | '-' | ',');
+                            previous_field = false;
+                            expression.push_str(&fancy_regex::escape(ch.encode_utf8(&mut [0; 4])));
+                            return Some(());
+                        }
+                        ProfilePicturePart::Field(token, width) => (token, width),
+                    };
+                    order.push(token);
+                    needs_picture |= previous_field;
+                    previous_field = true;
+                    expression.push_str(match (token, width) {
+                        ('d', 1) => r"(?P<day>[0-9]{1,2})",
+                        ('d', 2) => r"(?P<day>[0-9]{2})",
+                        ('M', 1) => r"(?P<month>[0-9]{1,2})",
+                        ('M', 2) => r"(?P<month>[0-9]{2})",
+                        ('M', 3 | 4) => r"(?P<month>.+?)",
+                        ('y', 1) => r"(?P<year>[0-9])",
+                        ('y', 2) => r"(?P<year>[0-9]{2})",
+                        ('y', 4 | 5) => r"(?P<year>[0-9]{4})",
+                        // VBA CDate does not read a long date that contains a weekday.
+                        _ => return None,
+                    });
+                    Some(())
+                })?;
+                let standard_order = match date_order {
+                    DateOrder::MonthDayYear => "Mdy",
+                    DateOrder::DayMonthYear => "dMy",
+                    DateOrder::YearMonthDay => "yMd",
+                };
+                // Leave ordinary separated dates to the existing permissive parser.
+                if order.len() != 3 || !needs_picture && order == standard_order {
+                    return None;
+                }
+                expression.push_str(r"\z");
+                fancy_regex::Regex::new(&expression).ok()
+            })
+            .as_ref()
+    }
 }
 
 struct ClockConventions {
@@ -588,9 +655,9 @@ impl Regional {
             && let Some(picture) = self
                 .overrides
                 .as_ref()
-                .and_then(|settings| settings.medium_date_pattern.as_deref())
+                .and_then(|settings| settings.medium_date_pattern.as_ref())
             && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
-            && let Some(formatted) = self.format_profile_date(date, picture)
+            && let Some(formatted) = self.format_profile_date(date, &picture.source)
         {
             return formatted;
         }
@@ -629,7 +696,7 @@ impl Regional {
             return Ok(formatted);
         }
         if let Some(formatted) = self.overrides.as_ref().and_then(|profile| {
-            self.format_profile_date(date, &profile.date_patterns[usize::from(long)])
+            self.format_profile_date(date, &profile.date_patterns[usize::from(long)].source)
         }) {
             return Ok(formatted);
         }
@@ -759,6 +826,29 @@ impl Regional {
                 _ => return None,
             }
             Some(())
+        })
+    }
+
+    pub(crate) fn parse_profile_date(&self, input: &str) -> Option<(i32, u32, u32)> {
+        let settings = self.overrides.as_ref()?;
+        let pictures = settings.date_patterns.iter();
+        #[cfg(target_os = "macos")]
+        let pictures = pictures.chain(settings.medium_date_pattern.iter());
+        let mut pictures = pictures;
+        pictures.find_map(|picture| {
+            let matches = picture.parser(self.date_order)?.captures(input).ok()??;
+            let day = matches.name("day")?.as_str().parse().ok()?;
+            let year = matches.name("year")?.as_str().parse().ok()?;
+            let month = matches.name("month")?.as_str();
+            let month = month.parse().ok().or_else(|| {
+                let month = if self.hijri.is_some() {
+                    crate::hijri::named_month(month)
+                } else {
+                    self.localized_month(month)
+                }?;
+                u32::try_from(month).ok()
+            })?;
+            Some((year, month, day))
         })
     }
 
@@ -2586,7 +2676,7 @@ mod tests {
         assert_eq!(crate::date::parse_localized("P.M. 12時 00分 00秒", &settings), Ok(0.5));
         assert!(crate::date::parse_localized("p.m. 14時 05分 06秒", &settings).is_err());
         settings.overrides.as_mut().unwrap().date_patterns =
-            ["yyyy-MM-dd".into(), "dddd, d 'de' MMMM 'de' yyyy".into()];
+            ["yyyy-MM-dd", "dddd, d 'de' MMMM 'de' yyyy"].map(|s| s.to_owned().into());
         let date = chrono::NaiveDate::from_ymd_opt(2024, 1, 7).unwrap();
         assert_eq!(settings.format_date(date, false).unwrap(), "2024-01-07");
         assert_eq!(
@@ -2614,6 +2704,41 @@ mod tests {
             settings.format_profile_date(date, "d MMM yy").unwrap(),
             "7 ene. 24"
         );
+        settings.overrides.as_mut().unwrap().date_patterns =
+            ["yy' year 'MMMM''dd", "dddd, d MMMM yyyy"].map(|s| s.to_owned().into());
+        let custom = settings.format_date(date, false).unwrap();
+        assert_eq!(custom, "24 year січня'07");
+        let parsed_date = |input| {
+            crate::date::parse_localized(input, &settings).and_then(crate::date::calendar_day)
+        };
+        assert_eq!(parsed_date(&custom), Ok(date));
+        assert_eq!(
+            parsed_date("49 year СІЧНЯ'07"),
+            Ok(chrono::NaiveDate::from_ymd_opt(2049, 1, 7).unwrap())
+        );
+        assert_eq!(
+            parsed_date("50 year січня'07"),
+            Ok(chrono::NaiveDate::from_ymd_opt(1950, 1, 7).unwrap())
+        );
+        assert!(parsed_date("domingo, 7 enero 2024").is_err());
+
+        settings.date_order = DateOrder::YearMonthDay;
+        settings.overrides.as_mut().unwrap().date_patterns =
+            ["yyyy-dd-MM", "dddd, d MMMM yyyy"].map(|s| s.to_owned().into());
+        let parsed_date = |input| {
+            crate::date::parse_localized(input, &settings).and_then(crate::date::calendar_day)
+        };
+        assert_eq!(
+            parsed_date("2024-29-02"),
+            Ok(chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap())
+        );
+        assert_eq!(
+            parsed_date("2024-03-02"),
+            Ok(chrono::NaiveDate::from_ymd_opt(2024, 2, 3).unwrap())
+        );
+        assert!(parsed_date("2023-29-02").is_err());
+        assert!(parsed_date("2024-01-13").is_err());
+
         settings.overrides.as_mut().unwrap().number.grouping = DigitGrouping::parse("3;2").unwrap();
         let picture = crate::format_picture::NumericPicture::parse("#,##0.00").unwrap();
         assert_eq!(

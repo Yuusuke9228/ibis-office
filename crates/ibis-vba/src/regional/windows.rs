@@ -162,7 +162,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         currency_space: (currency_arrangement & 2 != 0).then_some(' '),
         date_order,
         date_patterns: [LOCALE_SSHORTDATE, LOCALE_SLONGDATE]
-            .map(|kind| text(kind).unwrap_or_default()),
+            .map(|kind| text(kind).unwrap_or_default().into()),
         era_calendar,
         two_digit_year_max: two_digit_year_max(name),
         date_separator: text(LOCALE_SDATE)
