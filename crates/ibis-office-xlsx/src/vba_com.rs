@@ -17,13 +17,13 @@ use windows::{
                 CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
                 DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUTREF, DISPPARAMS,
                 ELEMDESC, EXCEPINFO, FUNCDESC, IDispatch, ITypeInfo, INVOKEKIND, SAFEARRAY,
-                SAFEARRAYBOUND, TYPEDESC,
+                SAFEARRAYBOUND, TKIND_DISPATCH, TKIND_INTERFACE, TYPEDESC,
             },
             Ole::{
                 DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
                 PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, SafeArrayCreate, SafeArrayGetDim,
                 SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
-                SafeArrayGetVartype, SafeArrayPutElement,
+                SafeArrayGetVartype, SafeArrayPutElement, TYPEFLAG_FDUAL,
             },
             Variant::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
@@ -680,13 +680,58 @@ fn inspect_dispatch_member<T>(
     flags: DISPATCH_FLAGS,
     mut inspect: impl FnMut(&FUNCDESC) -> Result<Option<T>, HostError>,
 ) -> Result<Option<T>, HostError> {
-    let attributes = unsafe { info.GetTypeAttr() }
-        .map_err(|error| HostError::new(440, error.to_string()))?;
-    let Some(attributes_ref) = (unsafe { attributes.as_ref() }) else {
-        return Err(HostError::new(440, "COM returned no type attributes"));
-    };
-    let functions = attributes_ref.cFuncs;
-    unsafe { info.ReleaseTypeAttr(attributes) };
+    let mut info = info.clone();
+    for _ in 0..8 {
+        let attributes = unsafe { info.GetTypeAttr() }
+            .map_err(|error| HostError::new(440, error.to_string()))?;
+        let Some(attributes_ref) = (unsafe { attributes.as_ref() }) else {
+            return Err(HostError::new(440, "COM returned no type attributes"));
+        };
+        let (guid, functions, bases, kind, type_flags) = (
+            attributes_ref.guid, attributes_ref.cFuncs, attributes_ref.cImplTypes,
+            attributes_ref.typekind, attributes_ref.wTypeFlags,
+        );
+        unsafe { info.ReleaseTypeAttr(attributes) };
+        if guid == IUnknown::IID || guid == IDispatch::IID {
+            break;
+        }
+
+        let (declared_here, result) = inspect_own_dispatch_member(
+            &info, functions, member, flags, &mut inspect,
+        )?;
+        if declared_here {
+            return Ok(result);
+        }
+
+        let reference_at = |index| unsafe {
+            info.GetRefTypeOfImplType(index)
+                .and_then(|reference| info.GetRefTypeInfo(reference))
+                .ok()
+        };
+        // A dual dispatch description can point directly to IDispatch.
+        // Its vtable counterpart specifies the actual base interface.
+        let dual = kind == TKIND_DISPATCH && type_flags & TYPEFLAG_FDUAL.0 as u16 != 0;
+        let next = dual.then(|| reference_at(u32::MAX)).flatten().or_else(|| {
+            if bases > 0 && matches!(kind, TKIND_DISPATCH | TKIND_INTERFACE) {
+                reference_at(0)
+            } else {
+                None
+            }
+        });
+        let Some(next) = next else { break };
+        info = next;
+    }
+    Ok(None)
+}
+
+fn inspect_own_dispatch_member<T>(
+    info: &ITypeInfo,
+    functions: u16,
+    member: i32,
+    flags: DISPATCH_FLAGS,
+    inspect: &mut impl FnMut(&FUNCDESC) -> Result<Option<T>, HostError>,
+) -> Result<(bool, Option<T>), HostError> {
+    let mut declared_here = false;
     for index in 0..u32::from(functions.min(4096)) {
         let descriptor = unsafe { info.GetFuncDesc(index) }
             .map_err(|error| HostError::new(440, error.to_string()))?;
@@ -694,16 +739,17 @@ fn inspect_dispatch_member<T>(
             return Err(HostError::new(440, "COM returned no function descriptor"));
         };
         let result = if function.memid == member && function.invkind == INVOKEKIND(i32::from(flags.0)) {
+            declared_here = true;
             inspect(function)
         } else {
             Ok(None)
         };
         unsafe { info.ReleaseFuncDesc(descriptor) };
         if let Some(result) = result? {
-            return Ok(Some(result));
+            return Ok((true, Some(result)));
         }
     }
-    Ok(None)
+    Ok((declared_here, None))
 }
 
 /// The caller must keep the complete COM descriptor alive.
@@ -2027,6 +2073,53 @@ mod tests {
         }
         assert!(objects.create("VBScript.RegExp.Unregistered").is_err());
         assert!(objects.member(root, "add", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn vba_com_finds_dispatch_descriptors_in_a_registered_base_interface() {
+        let mut objects = Objects::default();
+        let Value::Object(document) = objects.create("MSXML2.DOMDocument.6.0").unwrap() else {
+            panic!("expected an MSXML document");
+        };
+        assert_eq!(
+            objects.member(document, "loadxml", &[Value::Text("<sample/>".into())]).unwrap(),
+            Some(Value::Boolean(true)),
+        );
+        let Some(Value::Object(element)) = objects.member(document, "documentelement", &[]).unwrap() else {
+            panic!("expected the root XML element");
+        };
+        let dispatch = objects.get(element).unwrap();
+        let reported = unsafe { dispatch.GetTypeInfo(0, 0) }.unwrap();
+        let attributes = unsafe { reported.GetTypeAttr() }.unwrap();
+        let kind = unsafe { (*attributes).typekind };
+        unsafe { reported.ReleaseTypeAttr(attributes) };
+        let interface = if kind == TKIND_DISPATCH {
+            let reference = unsafe { reported.GetRefTypeOfImplType(u32::MAX) }.unwrap();
+            unsafe { reported.GetRefTypeInfo(reference) }.unwrap()
+        } else {
+            reported.clone()
+        };
+        let attributes = unsafe { interface.GetTypeAttr() }.unwrap();
+        let functions = unsafe { (*attributes).cFuncs };
+        unsafe { interface.ReleaseTypeAttr(attributes) };
+        let member = resolve_member(dispatch, "nodeName").unwrap();
+        let mut inspect = |function: &FUNCDESC| Ok(Some(function.invkind));
+        assert_eq!(
+            inspect_own_dispatch_member(
+                &interface, functions, member, DISPATCH_PROPERTYGET, &mut inspect,
+            ).unwrap(),
+            (false, None),
+        );
+        for info in [&interface, &reported] {
+            assert_eq!(
+                inspect_dispatch_member(info, member, DISPATCH_PROPERTYGET, &mut inspect).unwrap(),
+                Some(INVOKEKIND(i32::from(DISPATCH_PROPERTYGET.0))),
+            );
+        }
+        assert_eq!(
+            objects.member(element, "nodename", &[]).unwrap(),
+            Some(Value::Text("sample".into())),
+        );
     }
 
     #[test]
