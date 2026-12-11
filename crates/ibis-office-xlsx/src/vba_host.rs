@@ -8189,6 +8189,9 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         _ if let Some((_, value, _)) = XL_UNDERLINES.iter().find(|entry| entry.0 == name) => {
             Value::Long(*value)
         }
+        _ if name.starts_with("xl") => {
+            Value::Long(crate::vba_inspector::portable_excel_enum_member("XlChartType", name)?)
+        }
         _ => return None,
     })
 }

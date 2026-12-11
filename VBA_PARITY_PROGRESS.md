@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- The portable Excel catalog includes all 103 documented XlChartType constants, with the documented signed values. Standalone VBA accepts bare and qualified chart-type constants, including in Const initializers. The standalone and referenced enum regressions passed (target/vba-gates-14/ParallelGatesBatch9.log). See [XlChartType](https://learn.microsoft.com/en-us/office/vba/api/excel.xlcharttype).
+
 - TypeOf diagnostics resolve unqualified public members across standard modules, including the current inspector drafts. Local bindings shadow definitions, ambiguous members require qualification, and Option Private Module stays visible within its own VBA project. The 15 runtime TypeOf tests, inspector diagnostic regression and strict Clippy passed (target/vba-gates-14/VbaUnqualifiedTypeOfRetry.log, VbaUnqualifiedTypeOfClippy.log and ParallelGatesBatch8FullRetry.log).
 
 - Range.CreateNames now shares the desktop selection naming logic. VBA can choose any of the four label edges using named arguments and create workbook names in one edit. With omitted flags the implementation infers the strongest text heading. The Rust test covers all four edges, inferred headings, name sanitization, Undo and XLSX save/reopen (target/vba-gates-14/ParallelGatesBatch7Retry.log). Excel's edge inference and duplicate-name prompts still need comparison. See [Range.CreateNames](https://learn.microsoft.com/en-us/office/vba/api/excel.range.createnames).

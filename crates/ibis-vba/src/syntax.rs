@@ -227,6 +227,7 @@ fn library_enum(name: &str) -> bool {
                 | "xlfileformat"
                 | "xlaxiscrosses"
                 | "xlscaletype"
+                | "xlcharttype"
                 | "xlhalign"
                 | "xlvalign"
                 | "xlpapersize"
