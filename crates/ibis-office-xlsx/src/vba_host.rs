@@ -9112,6 +9112,7 @@ impl Host for WorksheetHost<'_> {
                         | "indentlevel"
                         | "insertindent"
                         | "listnames"
+                        | "createnames"
                         | "orientation"
                         | "text"
                         | "hasformula"
@@ -9690,6 +9691,7 @@ impl Host for WorksheetHost<'_> {
             ("findnext" | "findprevious", Some("Range")) => &["after"],
             ("specialcells", Some("Range")) => &["type", "value"],
             ("insertindent", Some("Range")) => &["insertamount"],
+            ("createnames", Some("Range")) => &["top", "left", "bottom", "right"],
             ("rowdifferences" | "columndifferences", Some("Range")) => &["comparison"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
             ("additem", Some("ListBox" | "ComboBox")) => &["item", "varindex"],
@@ -10324,6 +10326,10 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "autofilter" && range.view != RangeView::Areas {
             return self.filter_range(&range, arguments);
+        }
+        if name == "createnames" && range.view != RangeView::Areas {
+            self.create_range_names(&range, arguments)?;
+            return Ok(Some(Value::Empty));
         }
         if name == "listnames" && range.view != RangeView::Areas {
             self.list_range_names(&range, arguments)?;

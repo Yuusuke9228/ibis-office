@@ -305,6 +305,50 @@ impl WorksheetHost<'_> {
             .transpose()
     }
 
+    pub(super) fn create_range_names(
+        &mut self,
+        range: &RangeObject,
+        args: &[Value],
+    ) -> Result<(), HostError> {
+        use crate::names::{LabelEdge, names_from_range};
+
+        if args.len() > 4 {
+            return Err(HostError::new(450, "Range.CreateNames takes at most four arguments"));
+        }
+        let [area] = range.areas.as_ref() else {
+            return Err(HostError::new(1004, "Range.CreateNames requires a contiguous range"));
+        };
+        let edge_cells = 2 * ((area.last_row - area.first_row) + (area.last_column - area.first_column) + 2);
+        if edge_cells > super::MAX_CELL_WRITES as u32 {
+            return Err(HostError::new(28, "VBA name creation limit exceeded"));
+        }
+        let mut flags = [false; 4];
+        for (value, flag) in args.iter().zip(&mut flags) {
+            *flag = address_flag(Some(value), false)?;
+        }
+        let sheet = self.sheet(range.worksheet)?;
+        let edges = if args.iter().all(|value| matches!(value, Value::Missing)) {
+            vec![LabelEdge::guess(sheet, *area)]
+        } else {
+            LabelEdge::from_options(flags)
+        };
+        let book = self.name_book()?;
+        let index = self.name_scope_index(Some(range.worksheet))?.ok_or_else(unknown_name)?;
+        let commands = names_from_range(sheet, &book.sheets[index].name, *area, &edges);
+        if commands.is_empty() {
+            return Err(HostError::new(1004, "The range did not contain usable labels and data cells"));
+        }
+        let (result, recalculated) = ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
+            self.staged.execute(commands.clone())
+        });
+        result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.commands.extend(commands);
+        for sheet in recalculated {
+            self.queue_calculation(sheet)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn list_range_names(
         &mut self,
         range: &RangeObject,
@@ -887,6 +931,44 @@ End Sub
         let active = document.presentation().slides[0].id;
         let result = run_workbook_macro(&mut document, active, source, "CheckHiddenNames", &[]).unwrap();
         assert_eq!(result.immediate_output, expected);
+    }
+
+    #[test]
+    fn vba_range_create_names_uses_four_edges_and_guesses_a_header() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub CreateLabels()
+    Range("B1").Value2 = "Gross Profit"
+    Range("A2").Value2 = "January"
+    Range("B4").Value2 = "Year End"
+    Range("D3").Value2 = "Forecast"
+    Range("A1:D4").CreateNames Left:=True, Bottom:=True, Right:=True, Top:=True
+    Range("J5").Value2 = "Metric"
+    Range("J6").Value2 = 44
+    Range("J5:J6").CreateNames
+    ShowLabels
+End Sub
+
+Sub ShowLabels()
+    Debug.Print Range("Gross_Profit").Address
+    Debug.Print Range("January").Address
+    Debug.Print Range("Year_End").Address
+    Debug.Print Range("Forecast").Address
+    Debug.Print Range("Metric").Address
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, worksheet, code, "CreateLabels", &[]).unwrap();
+        let expected = ["$B$2:$B$3", "$B$2:$C$2", "$B$2:$B$3", "$B$3:$C$3", "$J$6"];
+        assert_eq!(run.immediate_output, expected);
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let worksheet = reopened.presentation().slides[0].id;
+        let run = run_workbook_macro(&mut reopened, worksheet, code, "ShowLabels", &[]).unwrap();
+        assert_eq!(run.immediate_output, expected);
+        assert!(document.undo());
+        assert!(document.presentation().workbook.as_ref().unwrap().names.is_empty());
     }
 
     #[test]

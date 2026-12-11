@@ -8,7 +8,7 @@
 //! and deletes names.
 
 use gpui_kit::*;
-use ibis_doc_model::{Command, SheetCommand};
+use ibis_doc_model::{CellRange, CellValue, Command, Sheet, SheetCommand};
 
 use crate::shell::editor::SlideEditor;
 use crate::ext::*;
@@ -29,15 +29,13 @@ pub(crate) fn sanitize_name(text: &str) -> Option<String> {
     if !first.is_alphabetic() && first != '_' && first != '\\' {
         out.push('_');
     }
-    for c in text.chars() {
+    let budget = if out.is_empty() { 255 } else { 254 };
+    for c in text.chars().take(budget) {
         if c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?') {
             out.push(c);
         } else {
             out.push('_');
         }
-    }
-    if out.chars().count() > 255 {
-        out = out.chars().take(255).collect();
     }
     if valid_name(&out) {
         Some(out)
@@ -49,6 +47,112 @@ pub(crate) fn sanitize_name(text: &str) -> Option<String> {
             None
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LabelEdge {
+    Top,
+    Left,
+    Bottom,
+    Right,
+}
+
+impl LabelEdge {
+    const ALL: [Self; 4] = [Self::Top, Self::Left, Self::Bottom, Self::Right];
+
+    fn horizontal(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
+    }
+
+    fn labels(self, area: CellRange) -> impl Iterator<Item = (u32, u32)> {
+        let along_columns = self.horizontal();
+        let (first, last, fixed) = match self {
+            Self::Top => (area.first_column, area.last_column, area.first_row),
+            Self::Bottom => (area.first_column, area.last_column, area.last_row),
+            Self::Left => (area.first_row, area.last_row, area.first_column),
+            Self::Right => (area.first_row, area.last_row, area.last_column),
+        };
+        (first..=last).map(move |moving| {
+            if along_columns { (fixed, moving) } else { (moving, fixed) }
+        })
+    }
+
+    pub(crate) fn guess(sheet: &Sheet, area: CellRange) -> Self {
+        // Prefer the edge with the highest share of text headings, with
+        // top and left winning ties in conventional table layouts.
+        let score = |edge: Self| {
+            let width = area.last_column - area.first_column + 1;
+            let height = area.last_row - area.first_row + 1;
+            if edge.horizontal() && height < 2 || !edge.horizontal() && width < 2 {
+                return 0;
+            }
+            let labels = edge.labels(area).filter(|&(row, col)| {
+                matches!(sheet.cell(row, col).map(|cell| &cell.value),
+                    Some(CellValue::Text(text)) if !text.trim().is_empty())
+            }).count();
+            (labels as u64) * 1_000_000 / u64::from(if edge.horizontal() { width } else { height })
+        };
+        Self::ALL.into_iter().rev().max_by_key(|&edge| score(edge)).unwrap_or(Self::Top)
+    }
+
+    pub(crate) fn from_options(flags: [bool; 4]) -> Vec<Self> {
+        Self::ALL.into_iter().zip(flags)
+            .filter_map(|(edge, enabled)| enabled.then_some(edge))
+            .collect()
+    }
+}
+
+pub(crate) fn names_from_range(
+    sheet: &Sheet, sheet_name: &str, area: CellRange, edges: &[LabelEdge],
+) -> Vec<Command> {
+    let vertical_data = area.first_row < area.last_row;
+    let horizontal_data = area.first_column < area.last_column;
+    let mut data = area;
+    for edge in edges {
+        match edge {
+            LabelEdge::Top if vertical_data => data.first_row += 1,
+            LabelEdge::Bottom if vertical_data => data.last_row -= 1,
+            LabelEdge::Left if horizontal_data => data.first_column += 1,
+            LabelEdge::Right if horizontal_data => data.last_column -= 1,
+            _ => {}
+        }
+    }
+    if data.first_row > data.last_row || data.first_column > data.last_column {
+        return Vec::new();
+    }
+    let quoted = ibis_calc::formula::quote_sheet(sheet_name);
+    let coordinate = |row, column| format!(
+        "${}${}", ibis_doc_model::cell_name(column, 0).trim_end_matches('1'), row + 1,
+    );
+    let mut commands = Vec::new();
+    for &edge in edges {
+        if edge.horizontal() && !vertical_data || !edge.horizontal() && !horizontal_data {
+            continue;
+        }
+        for (row, column) in edge.labels(area) {
+            let (start, end) = if edge.horizontal() {
+                if !(data.first_column..=data.last_column).contains(&column) { continue; }
+                (coordinate(data.first_row, column), coordinate(data.last_row, column))
+            } else {
+                if !(data.first_row..=data.last_row).contains(&row) { continue; }
+                (coordinate(row, data.first_column), coordinate(row, data.last_column))
+            };
+            let Some(cell) = sheet.cell(row, column) else { continue; };
+            let name = match &cell.value {
+                CellValue::Text(text) => sanitize_name(text),
+                CellValue::Number(number) => sanitize_name(&number.to_string()),
+                _ => None,
+            };
+            if let Some(name) = name {
+                commands.push(Command::Sheet(SheetCommand::SetName {
+                    name,
+                    sheet: None,
+                    formula: Some(format!("{quoted}!{start}:{end}")),
+                }));
+            }
+        }
+    }
+    commands
 }
 
 #[ibis_office_macros::editor_ext(Names)]
@@ -163,59 +267,9 @@ impl SlideEditor {
     pub(crate) fn create_names_from_selection(&mut self, top_row: bool, left_column: bool, cx: &mut Context<Self>) -> usize {
         let Some(range) = self.selected_range() else { return 0 };
         let Some((_, sheet)) = self.current_sheet() else { return 0 };
-        let sheet_name = match &self.slide().name {
-            Some(n) => ibis_calc::formula::quote_sheet(n),
-            None => return 0,
-        };
-        let mut commands = Vec::new();
-        let (first_col, last_col, first_row, last_row) = (range.first_column, range.last_column, range.first_row, range.last_row);
-
-        let cell_text = |col: u32, row: u32| -> Option<String> {
-            sheet.cell(row, col).and_then(|c| match &c.value {
-                ibis_doc_model::CellValue::Text(t) => Some(t.clone()),
-                ibis_doc_model::CellValue::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-        };
-
-        let col_name = |c: u32| ibis_doc_model::cell_name(c, 0).trim_end_matches('1').to_string();
-
-        if top_row && last_row > first_row {
-            let data_first_row = first_row + 1;
-            let start_col = if left_column && last_col > first_col { first_col + 1 } else { first_col };
-            for col in start_col..=last_col {
-                if let Some(text) = cell_text(col, first_row) {
-                    if let Some(name) = sanitize_name(&text) {
-                        let c = col_name(col);
-                        let formula = format!("{sheet_name}!${c}${}:${c}${}", data_first_row + 1, last_row + 1);
-                        commands.push(Command::Sheet(SheetCommand::SetName {
-                            name,
-                            sheet: None,
-                            formula: Some(formula),
-                        }));
-                    }
-                }
-            }
-        }
-
-        if left_column && last_col > first_col {
-            let data_first_col = first_col + 1;
-            let start_row = if top_row && last_row > first_row { first_row + 1 } else { first_row };
-            for row in start_row..=last_row {
-                if let Some(text) = cell_text(first_col, row) {
-                    if let Some(name) = sanitize_name(&text) {
-                        let c1 = col_name(data_first_col);
-                        let c2 = col_name(last_col);
-                        let formula = format!("{sheet_name}!${c1}${}:${c2}${}", row + 1, row + 1);
-                        commands.push(Command::Sheet(SheetCommand::SetName {
-                            name,
-                            sheet: None,
-                            formula: Some(formula),
-                        }));
-                    }
-                }
-            }
-        }
+        let Some(sheet_name) = &self.slide().name else { return 0 };
+        let edges = LabelEdge::from_options([top_row, left_column, false, false]);
+        let commands = names_from_range(sheet, sheet_name, range, &edges);
 
         let count = commands.len();
         if !commands.is_empty() {

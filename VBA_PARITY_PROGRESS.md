@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Range.CreateNames now shares the desktop selection naming logic. VBA can choose any of the four label edges using named arguments and create workbook names in one edit. With omitted flags the implementation infers the strongest text heading. The Rust test covers all four edges, inferred headings, name sanitization, Undo and XLSX save/reopen (target/vba-gates-14/ParallelGatesBatch7Retry.log). Excel's edge inference and duplicate-name prompts still need comparison. See [Range.CreateNames](https://learn.microsoft.com/en-us/office/vba/api/excel.range.createnames).
+
 - Mac Excel's saved Japanese optional-picture workbook exposed an extra leading zero on midnight with General Date and picture c. The runtime now agrees with all 20 cells in that workbook (target/vba-gates-14/VbaRecordedOptionalPictureReadback.log). Windows Japanese custom pictures distinguish English ddd/dddd and mmm/mmmm from the localized weekday and month aliases. The seven-row Rust workbook probe passed and generated target/vba-gates-14/JapaneseDatePicturesV2.xlsm for pending native Windows comparison.
 
 - Selecting a paused caller in the VBA debugger now previews its current locals. The interpreter retains weak slot handles while frames run, so the preview sees ByRef writes without extending object lifetime. The regression stops in a callee after a ByRef mutation and reads the updated caller value (target/vba-gates-14/ParallelGatesBatch7Retry.log). Live event debugging and Windows editor interaction remain open.
