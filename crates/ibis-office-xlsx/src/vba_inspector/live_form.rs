@@ -4411,6 +4411,7 @@ Private Sub ChoiceEdit_BeforeUpdate(ByVal Cancel As MSForms.ReturnBoolean)
 End Sub
 Private Sub ChoiceEdit_AfterUpdate()
     Range("D3").Value2 = Range("D3").Value2 & "After;"
+    Me.Controls("ChoiceEdit").MatchRequired = True
 End Sub
 Private Sub ChoiceEdit_Exit(ByVal Cancel As MSForms.ReturnBoolean)
     Range("D3").Value2 = Range("D3").Value2 & "Exit;"
@@ -4583,6 +4584,48 @@ End Sub
             assert_eq!((list.selected, list.text().as_ref()), (Some(1), "Accepted"));
             assert_eq!(sheet.cell(2, 3).unwrap().value, CellValue::Text("Before;Before;After;Exit;".into()));
         });
+        for (target, action) in [
+            (2, Some(ControlAction::Text("miss".into()))),
+            (0, Some(ControlAction::CancelEdit)),
+            (0, None),
+        ] {
+            app.update_window(*handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let editor = home.entity(cx).unwrap();
+                let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+                panel.modeless_forms[first].control_focus_at(target, cx).unwrap().focus(window, cx);
+            }).unwrap();
+            app.run_until_parked();
+            if let Some(action) = action {
+                app.update_window(*handle, |_, window, cx| {
+                    let editor = home.entity(cx).unwrap();
+                    editor.update(cx, |editor, cx| {
+                        if matches!(action, ControlAction::CancelEdit) {
+                            let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                            let form = &panel.modeless_forms[first];
+                            let list = form.model.controls[2].list.as_ref().unwrap();
+                            assert_eq!((list.selected, list.text().as_ref()), (None, "miss"));
+                            assert!(form.control_focus_at(2, cx).unwrap().is_focused(window));
+                        }
+                        editor.modeless_vba_form_action(
+                            *first, super::ModalFormAction::Control(2, action), window, cx,
+                        );
+                    });
+                }).unwrap();
+                app.run_until_parked();
+            }
+        }
+        app.update_window(*handle, |_, window, cx| {
+            let editor = home.entity(cx).unwrap();
+            let editor = editor.read(cx);
+            let (_, sheet) = editor.current_sheet().unwrap();
+            let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+            let form = &panel.modeless_forms[first];
+            let list = form.model.controls[2].list.as_ref().unwrap();
+            assert_eq!((list.selected, list.text().as_ref()), (Some(1), "Accepted"));
+            assert!(form.control_focus_at(0, cx).unwrap().is_focused(window));
+            assert_eq!(sheet.cell(2, 3).unwrap().value, CellValue::Text("Before;Before;After;Exit;Exit;".into()));
+        }).unwrap();
         for (id, handle, caption) in forms {
             if caption == "First" {
                 app.update_window(handle, |_, window, cx| {

@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Editable programmatic ComboBoxes enforce MatchRequired on focus transfer. An unmatched user entry keeps focus, and the Escape action restores the prior selection before the next transfer. The native-window regression passed and verifies that validation does not dispatch a successful update (target/vba-gates-14/ParallelGatesBatch14.log). Windows MSForms interaction comparison remains open. See [MatchRequired](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/matchrequired-property).
+
 - Set Next Statement now uses the caret position, so it can select a second colon-separated statement or a continued statement on its following line. Selecting a declaration retains the current execution position. The live worker regression and standalone runtime probe passed (target/vba-gates-14/ParallelGatesBatch14.log). Windows VBE interaction remains open.
 
 - Windows regional numeric grouping now supports finite sequences and repeated final groups, including 3;2 and 3;2;1;0. The same grouping rules drive formatted output and number parsing. The 28 regional and Format regressions passed (target/vba-gates-14/VbaCompleteDigitGrouping.log). Native Windows Excel comparison remains open. See [LOCALE_SGROUPING](https://learn.microsoft.com/en-us/windows/win32/intl/locale-sgrouping).

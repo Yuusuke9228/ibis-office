@@ -441,6 +441,18 @@ impl WorksheetHost<'_> {
                 super::form_binding::refresh_rows(host.staged.presentation(), list)?;
             }
             let control = &form.controls[index];
+            if matches!(action, ControlAction::CancelEdit)
+                && form.focus.entered == Some(index)
+                && matches!(control.kind, ControlKind::ComboBox { editable: true })
+            {
+                if let Some(original) = form.focus.value_before_update.take()
+                    && FormEditValue::capture(control).as_ref() != Some(&original)
+                {
+                    original.restore(&mut form.controls[index])?;
+                    host.queue_form_change(index);
+                }
+                return Ok(());
+            }
             let input = if control.editing.source.is_some() {
                 match &mut action {
                     ControlAction::Text(text)
@@ -528,6 +540,14 @@ impl WorksheetHost<'_> {
             previous != target && form.contains_control(previous)
         });
         if let Some(previous) = previous {
+            let control = &form.controls[previous];
+            if control.editing.match_required && !control.editing.locked && form.control_enabled(previous)
+                && form.focus.value_before_update.is_some()
+                && control.list.as_ref().is_some_and(|list| !list.has_matching_text())
+            {
+                form.request_control_focus(previous);
+                return Ok(());
+            }
             let original = form.focus.value_before_update.take()
                 .filter(|original| FormEditValue::capture(&form.controls[previous]).as_ref() != Some(original));
             let decision = CancelDecision::new()?;
