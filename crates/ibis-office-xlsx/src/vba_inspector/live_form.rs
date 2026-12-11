@@ -4384,6 +4384,13 @@ Private Sub MaskedEntry_Enter()
         Range("E1").Value2 = Err.Number
     End If
 End Sub
+Private Sub MaskedEntry_BeforeUpdate(ByVal Cancel As MSForms.ReturnBoolean)
+    Range("D2").Value2 = Range("D2").Value2 & "Before;"
+    If Me.Controls("MaskedEntry").Text = "reject" Then Cancel = True
+End Sub
+Private Sub MaskedEntry_AfterUpdate()
+    Range("D2").Value2 = Range("D2").Value2 & "After;"
+End Sub
 Private Sub MaskedEntry_Exit(ByVal Cancel As MSForms.ReturnBoolean)
     Range("D1").Value2 = Range("D1").Value2 & "Text Exit;"
     Set exitArgument = Cancel
@@ -4485,6 +4492,42 @@ End Sub
             ));
             assert_eq!(sheet.cell(0, 4).unwrap().value, ibis_doc_model::CellValue::Number(91.));
         });
+        for (text, expected, focused) in [
+            ("reject", "fixture", 1),
+            ("accept", "accept", 0),
+        ] {
+            app.update_window(*handle, |_, window, cx| {
+                let editor = home.entity(cx).unwrap();
+                editor.update(cx, |editor, cx| {
+                    editor.modeless_vba_form_action(
+                        *first, super::ModalFormAction::Control(1, ControlAction::Text(text.into())), window, cx,
+                    );
+                });
+            }).unwrap();
+            app.run_until_parked();
+            app.update_window(*handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let editor = home.entity(cx).unwrap();
+                let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+                panel.modeless_forms[first].control_focus_at(0, cx).unwrap().focus(window, cx);
+            }).unwrap();
+            app.run_until_parked();
+            app.update_window(*handle, |_, window, cx| {
+                let editor = home.entity(cx).unwrap();
+                let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+                let form = &panel.modeless_forms[first];
+                assert_eq!(form.model.controls[1].value, expected, "after edit {text}");
+                assert!(form.control_focus_at(focused, cx).unwrap().is_focused(window), "after edit {text}");
+            }).unwrap();
+        }
+        app.update(|cx| {
+            let editor = home.entity(cx).unwrap();
+            let (_, sheet) = editor.read(cx).current_sheet().unwrap();
+            assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Text("Before;Before;After;".into()));
+            assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Text(
+                "Text Enter;Text Exit;Text Exit;List Enter;List Exit;Text Enter;Text Exit;List Enter;".into()
+            ));
+        });
         for (id, handle, caption) in forms {
             if caption == "First" {
                 app.update_window(handle, |_, window, cx| {
@@ -4513,7 +4556,7 @@ End Sub
     }
 
     use super::{
-        ControlAction, ControlKind, ListSelectionGesture, LiveForm, RuntimeForm, WorkbookMacro,
+        ControlAction, ControlKind, ListSelectionGesture, LiveForm, LiveFormExtPrivate, RuntimeForm, WorkbookMacro,
     };
     use crate::vba_host::{NumericControl, RuntimeControl};
     use gpui_kit::{Modifiers, px};

@@ -33,12 +33,66 @@ struct FocusAction {
     action: ControlAction,
 }
 
-struct PendingExit {
-    handle: ObjectHandle,
+struct FocusTransition {
     previous: usize,
     target: usize,
     action: Option<FocusAction>,
+}
+
+struct CancelDecision {
+    handle: u64,
     canceled: bool,
+}
+
+impl CancelDecision {
+    fn new() -> Result<Self, HostError> {
+        let handle = NEXT_RETURN_BOOLEAN.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            (id < RETURN_BOOLEAN_END).then_some(id + 1)
+        }).map_err(|_| HostError::new(7, "Too many UserForm event arguments"))?;
+        Ok(Self { handle, canceled: false })
+    }
+}
+
+enum FocusCallback {
+    BeforeUpdate { decision: CancelDecision, original: String },
+    AfterUpdate,
+    Exit(CancelDecision),
+}
+
+impl FocusCallback {
+    fn suffix(&self) -> &'static str {
+        match self {
+            Self::BeforeUpdate { .. } => "BeforeUpdate",
+            Self::AfterUpdate => "AfterUpdate",
+            Self::Exit(_) => "Exit",
+        }
+    }
+
+    fn decision(&self) -> Option<&CancelDecision> {
+        match self {
+            Self::BeforeUpdate { decision, .. } | Self::Exit(decision) => Some(decision),
+            Self::AfterUpdate => None,
+        }
+    }
+}
+
+struct PendingFocus {
+    transition: FocusTransition,
+    callback: FocusCallback,
+    procedure: String,
+}
+
+impl PendingFocus {
+    fn matches(&self, event: &HostEvent) -> bool {
+        if self.procedure != event.procedure {
+            return false;
+        }
+        match (self.callback.decision(), event.arguments.as_slice()) {
+            (Some(decision), [Value::Object(handle)]) => decision.handle == handle.0,
+            (None, []) => true,
+            _ => false,
+        }
+    }
 }
 
 struct PendingEnter {
@@ -86,7 +140,7 @@ pub(super) struct Registry {
     lifetimes: BTreeMap<u64, Weak<()>>,
     handles: Vec<Target>,
     by_target: BTreeMap<(u64, u64), ObjectHandle>,
-    exiting: BTreeMap<u64, PendingExit>,
+    updating_focus: BTreeMap<u64, PendingFocus>,
     entering: BTreeMap<u64, PendingEnter>,
 }
 
@@ -120,7 +174,7 @@ impl Registry {
 
     pub(super) fn unload(&mut self, instance: u64) {
         self.instances.remove(&instance);
-        self.exiting.remove(&instance);
+        self.updating_focus.remove(&instance);
         self.entering.remove(&instance);
         self.lifetimes.remove(&instance);
         self.by_target.retain(|&(owner, _), _| owner != instance);
@@ -128,7 +182,7 @@ impl Registry {
 
     pub(super) fn clear_instances(&mut self) {
         self.instances.clear();
-        self.exiting.clear();
+        self.updating_focus.clear();
         self.entering.clear();
         self.lifetimes.clear();
         self.by_target.clear();
@@ -137,7 +191,7 @@ impl Registry {
 
     fn retain_loaded(&mut self) {
         self.lifetimes.retain(|_, token| token.strong_count() != 0);
-        self.exiting.retain(|id, _| self.lifetimes.contains_key(id));
+        self.updating_focus.retain(|id, _| self.lifetimes.contains_key(id));
         self.entering.retain(|id, _| self.lifetimes.contains_key(id));
         self.instances
             .retain(|identity, _| self.lifetimes.contains_key(identity));
@@ -148,9 +202,13 @@ impl Registry {
     pub(super) fn snapshots(&mut self) -> Vec<(u64, RuntimeForm)> {
         self.retain_loaded();
         self.instances
-            .iter()
+            .iter_mut()
             .filter(|(_, form)| form.visibility.visible())
-            .map(|(&id, form)| (id, form.as_ref().clone()))
+            .map(|(&id, form)| {
+                let snapshot = form.as_ref().clone();
+                form.take_requested_focus();
+                (id, snapshot)
+            })
             .collect()
     }
 
@@ -204,9 +262,11 @@ impl Registry {
     }
 
     pub(super) fn return_boolean(&mut self, handle: ObjectHandle) -> Result<&mut bool, HostError> {
-        self.exiting.values_mut().find(|exit| exit.handle == handle)
-            .map(|exit| &mut exit.canceled)
-            .ok_or_else(|| HostError::new(91, "The form event argument is no longer available"))
+        self.updating_focus.values_mut().find_map(|pending| match &mut pending.callback {
+            FocusCallback::BeforeUpdate { decision, .. } | FocusCallback::Exit(decision)
+                if decision.handle == handle.0 => Some(&mut decision.canceled),
+            _ => None,
+        }).ok_or_else(|| HostError::new(91, "The form event argument is no longer available"))
     }
 
     pub(super) fn visible(&self, instance: u64) -> bool {
@@ -381,10 +441,18 @@ impl WorksheetHost<'_> {
                 }
                 return Ok(());
             }
+            let initial_text = (matches!(action, ControlAction::Text(_))
+                && control.kind == ControlKind::TextBox
+                && control.editing.source.is_none()
+                && form.focus.entered == Some(index)
+                && form.focus.text_before_update.is_none()).then(|| control.value.clone());
             let mut drag = form.visibility.modal_drag.take();
             let result = apply_control_action(form, index, action, &mut drag, &None);
             form.visibility.modal_drag = drag;
             if let Some(events) = result? {
+                if let Some(initial) = initial_text.filter(|_| events.changed.contains(&index)) {
+                    form.focus.text_before_update = Some(initial);
+                }
                 let changed: Vec<_> = events
                     .changed
                     .iter()
@@ -414,29 +482,47 @@ impl WorksheetHost<'_> {
         &mut self, instance: u64, target: usize, action: Option<FocusAction>,
     ) -> Result<(), HostError> {
         let registry = &mut self.ranges.program_forms;
-        let form = registry.instances.get(&instance).ok_or_else(unavailable)?;
-        if !form.control_enabled(target) || !form.controls[target].kind.can_take_focus() {
+        let form = registry.instances.get_mut(&instance).ok_or_else(unavailable)?;
+        if target >= form.controls.len() || !form.control_enabled(target)
+            || !form.controls[target].kind.can_take_focus()
+        {
             return Ok(());
         }
 
-        if let Some(previous) = form.focus.entered.filter(|&previous| previous != target) {
-            let id = NEXT_RETURN_BOOLEAN.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id < RETURN_BOOLEAN_END).then_some(id + 1)
-            }).map_err(|_| HostError::new(7, "Too many UserForm event arguments"))?;
-            let handle = ObjectHandle(id);
-            self.pending_events.push(HostEvent {
-                procedure: format!("{}_Exit", form.controls[previous].name),
-                arguments: vec![Value::Object(handle)],
-                route: Some(FORM_EVENT_ROUTE),
-                context: Some(instance),
-            });
-            registry.exiting.insert(instance, PendingExit {
-                handle, previous, target, action, canceled: false,
-            });
+        let previous = form.focus.entered.filter(|&previous| {
+            previous != target && form.contains_control(previous)
+        });
+        if let Some(previous) = previous {
+            let original = form.focus.text_before_update.take()
+                .filter(|original| original != &form.controls[previous].value);
+            let decision = CancelDecision::new()?;
+            let callback = match original {
+                Some(original) => FocusCallback::BeforeUpdate { decision, original },
+                None => FocusCallback::Exit(decision),
+            };
+            self.queue_program_form_focus(instance, FocusTransition { previous, target, action }, callback);
             Ok(())
         } else {
             self.enter_program_form_control(instance, target, action)
         }
+    }
+
+    fn queue_program_form_focus(
+        &mut self, instance: u64, transition: FocusTransition, callback: FocusCallback,
+    ) {
+        let registry = &mut self.ranges.program_forms;
+        let Some(form) = registry.instances.get(&instance) else { return; };
+        let Some(control) = form.controls.get(transition.previous) else { return; };
+        let procedure = format!("{}_{}", control.name, callback.suffix());
+        let arguments = callback.decision().map(|decision| Value::Object(ObjectHandle(decision.handle)))
+            .into_iter().collect();
+        self.pending_events.push(HostEvent {
+            procedure: procedure.clone(),
+            arguments,
+            route: Some(FORM_EVENT_ROUTE),
+            context: Some(instance),
+        });
+        registry.updating_focus.insert(instance, PendingFocus { transition, callback, procedure });
     }
 
     fn enter_program_form_control(
@@ -465,16 +551,30 @@ impl WorksheetHost<'_> {
     ) -> Result<(), HostError> {
         let Some(instance) = Registry::event_instance(event) else { return Ok(()); };
         let registry = &mut self.ranges.program_forms;
-        if let [Value::Object(handle)] = event.arguments.as_slice()
-            && registry.exiting.get(&instance).is_some_and(|exit| exit.handle == *handle)
-            && let Some(exit) = registry.exiting.remove(&instance)
+        if registry.updating_focus.get(&instance).is_some_and(|pending| pending.matches(event))
+            && let Some(PendingFocus { transition, callback, .. }) = registry.updating_focus.remove(&instance)
         {
-            if exit.canceled || !succeeded {
-                if let Some(form) = registry.instances.get_mut(&instance) {
-                    form.request_control_focus(exit.previous);
+            let Some(form) = registry.instances.get_mut(&instance) else { return Ok(()); };
+            let canceled = callback.decision().is_some_and(|decision| decision.canceled);
+            if canceled || !succeeded {
+                if let FocusCallback::BeforeUpdate { original, .. } = callback
+                    && form.contains_control(transition.previous)
+                {
+                    form.controls[transition.previous].value = original;
                 }
-            } else if registry.instances.contains_key(&instance) {
-                self.enter_program_form_control(instance, exit.target, exit.action)?;
+                form.request_control_focus(transition.previous);
+            } else {
+                match callback {
+                    FocusCallback::BeforeUpdate { .. } => {
+                        self.queue_program_form_focus(instance, transition, FocusCallback::AfterUpdate);
+                    }
+                    FocusCallback::AfterUpdate => {
+                        self.queue_program_form_focus(instance, transition, FocusCallback::Exit(CancelDecision::new()?));
+                    }
+                    FocusCallback::Exit(_) => {
+                        self.enter_program_form_control(instance, transition.target, transition.action)?;
+                    }
+                }
             }
         } else if event.arguments.is_empty()
             && registry.entering.get(&instance).is_some_and(|enter| enter.procedure == event.procedure)

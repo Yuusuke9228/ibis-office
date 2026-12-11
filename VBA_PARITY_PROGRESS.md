@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Unbound TextBox edits in running UserForms now dispatch cancellable BeforeUpdate and then AfterUpdate before Exit. Cancellation restores the previous text and focus. Focus restoration is consumed once so the next accepted transition can move focus. The headless desktop regression passed with cancel and retry (target/vba-gates-14/ParallelGatesBatch5.log). Bound text boxes, other control types and Windows Excel comparison remain open. See [BeforeUpdate](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/beforeupdate-event) and [AfterUpdate](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/afterupdate-event).
+
 - Regional profiles without a built-in preset now use the active macOS Core Foundation locale conventions for date and time styles, weekdays, names, currency symbols and numeric grouping. The Russian, Polish and Indian English VBA regressions passed. The checked Windows ARM64 source continues to use Windows NLS (target/vba-gates-14/VbaReferenceGatesWindowsArm64Check.log). Native Excel comparison remains open.
 
 - The SQL editor completes named WINDOW references after OVER in PostgreSQL, MySQL and SQLite, including declarations after the caret. It keeps names scoped to their SELECT arm and respects quoting and framed-window restrictions. The embedded SQL tests passed in target/vba-gates-14/ParallelGatesBatch3Final.log. See [PostgreSQL SELECT](https://www.postgresql.org/docs/current/sql-select.html) and [SQLite window functions](https://www.sqlite.org/windowfunctions.html).
