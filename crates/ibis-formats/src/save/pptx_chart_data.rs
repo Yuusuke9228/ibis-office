@@ -704,6 +704,11 @@ pub fn refs_range(refs: &[SeriesRefs]) -> Option<(String, CellRange, bool)> {
     Some((sheet?, all?, by_columns))
 }
 
+/// Current worksheet data bounds and series orientation of a linked chart.
+pub fn sheet_chart_data_range(chart: &Chart) -> Option<(String, CellRange, bool)> {
+    refs_range(&refs_of(chart))
+}
+
 /// The series of a chart over `range` of `sheet` (as written), the first row
 /// naming them and the first column the categories: in columns, or in rows.
 /// `None` when the range has no such heading row and column of text.

@@ -3,7 +3,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use ibis_doc_model::{
-    CategoryLiterals, Chart, ChartText, ChartTitle, ChartType, Command, DispBlanksAs,
+    CategoryLiterals, CellRange, Chart, ChartText, ChartTitle, ChartType, Command, DispBlanksAs,
     EMU_PER_POINT, EmuRect, Legend, LegendPosition, ObjectPlacement, Presentation, Shape, ShapeId,
     ShapeKind, Side, Slide, SlideId,
 };
@@ -965,6 +965,11 @@ impl WorksheetHost<'_> {
                 areas::AreaPart::PlotArea.object((object.0 - OBJECT_BASE) / 4)
             }
             (Kind::Chart, "plotvisibleonly") => Value::Boolean(chart.plot_vis_only),
+            (Kind::Chart, "plotby") => Value::Long(if chart_plots_by_columns(chart) {
+                XL_COLUMNS
+            } else {
+                XL_ROWS
+            }),
             (Kind::Chart, "displayblanksas") => {
                 Value::Long(match chart.disp_blanks_as.unwrap_or_default() {
                     DispBlanksAs::Gap => XL_NOT_PLOTTED,
@@ -1041,55 +1046,88 @@ impl WorksheetHost<'_> {
             ));
         };
         if range_count(*area) > MAX_RANGE_INSPECT_CELLS {
-            return Err(HostError::new(
-                28,
-                "Chart source range exceeds the execution limit",
-            ));
+            return Err(HostError::new(28, "Chart source range exceeds the execution limit"));
         }
         let book = self.staged.presentation();
         let worksheet = ibis_doc_model::sheet_calc::worksheet_tabs(book)
             .find_map(|(sheet, name)| (sheet == Some(range.worksheet)).then_some(name))
             .ok_or_else(|| HostError::new(1004, "Chart source worksheet is unavailable"))?;
         let worksheet = ibis_formats::quote_sheet(worksheet);
-        let shape = book
-            .slide(sheet)
-            .and_then(|slide| slide.shape(id))
+        let by_columns = plot_direction(args.get(1))?
+            .unwrap_or_else(|| ibis_formats::preferred_series_columns(book, &worksheet, *area));
+        self.replace_chart_source_data(sheet, id, &worksheet, *area, by_columns)?;
+        Ok(Value::Empty)
+    }
+
+    fn set_chart_plot_direction(
+        &mut self,
+        sheet: SlideId,
+        id: ShapeId,
+        value: &Value,
+    ) -> Result<(), HostError> {
+        let by_columns = plot_direction(Some(value))?
+            .ok_or_else(|| HostError::new(1004, "Invalid PlotBy value"))?;
+        let chart = self.chart_on_sheet(sheet, id)?;
+        if chart.is_pivot_chart() {
+            return Err(HostError::new(1004, "PivotChart.PlotBy is read-only"));
+        }
+        if chart_plots_by_columns(chart) == by_columns {
+            return Ok(());
+        }
+        if chart.cell_refs.iter().any(|series| series.values.is_none()) {
+            return Err(HostError::new(1004, "PlotBy requires linked chart series"));
+        }
+        let (worksheet, range, _) = ibis_formats::sheet_chart_data_range(chart)
+            .ok_or_else(|| HostError::new(1004, "PlotBy requires one worksheet data range"))?;
+        if range_count(range) > MAX_RANGE_INSPECT_CELLS {
+            return Err(HostError::new(28, "Chart source range exceeds the execution limit"));
+        }
+        self.replace_chart_source_data(sheet, id, &worksheet, range, by_columns)
+    }
+
+    fn chart_on_sheet(&self, sheet: SlideId, id: ShapeId) -> Result<&Chart, HostError> {
+        let shape = self.drawing_slide(sheet).map_err(|_| missing_chart())?
+            .shape(id)
             .ok_or_else(missing_chart)?;
-        let ShapeKind::Chart(chart) = &shape.kind else {
-            return Err(missing_chart());
-        };
+        match &shape.kind {
+            ShapeKind::Chart(chart) => Ok(chart),
+            _ => Err(missing_chart()),
+        }
+    }
+
+    fn replace_chart_source_data(
+        &mut self,
+        sheet: SlideId,
+        id: ShapeId,
+        worksheet: &str,
+        range: CellRange,
+        by_columns: bool,
+    ) -> Result<(), HostError> {
+        let book = self.staged.presentation();
+        let chart = self.chart_on_sheet(sheet, id)?;
         if chart.ex.is_some()
             || chart.is_pivot_chart()
-            || chart
-                .groups
-                .iter()
-                .any(|group| matches!(group.kind, ChartType::Stock { .. }))
+            || chart.groups.iter().any(|group| matches!(group.kind, ChartType::Stock { .. }))
         {
             return Err(HostError::new(
                 445,
-                "SetSourceData is unavailable for this chart type",
+                "Changing the chart data range is unavailable for this chart type",
             ));
         }
-        let by_columns = match range_geometry_argument(args.get(1))? {
-            None => ibis_formats::preferred_series_columns(book, &worksheet, *area),
-            Some(value) if value == i64::from(XL_ROWS) => false,
-            Some(value) if value == i64::from(XL_COLUMNS) => true,
-            _ => return Err(HostError::new(1004, "Invalid PlotBy value")),
-        };
         let references = if chart
             .groups
             .iter()
             .any(|group| matches!(group.kind, ChartType::Bubble { .. }))
         {
-            ibis_formats::bubble_refs_for_range(book, &worksheet, *area, by_columns)
+            ibis_formats::bubble_refs_for_range(book, worksheet, range, by_columns)
         } else if chart
             .groups
             .iter()
             .any(|group| matches!(group.kind, ChartType::Scatter { .. }))
         {
-            ibis_formats::scatter_refs_for_range(book, &worksheet, *area, by_columns)
+            ibis_formats::scatter_refs_for_range(book, worksheet, range, by_columns)
         } else {
-            ibis_formats::refs_for_range(book, &worksheet, *area, by_columns)
+            ibis_formats::refs_for_range(book, worksheet, range, by_columns)
         }
         .filter(|refs| refs.len() <= SERIES_PER_CHART as usize)
         .ok_or_else(|| HostError::new(1004, "The range cannot supply chart series"))?;
@@ -1117,14 +1155,14 @@ impl WorksheetHost<'_> {
                 "The chart cannot hold the selected series",
             ));
         }
-        if updated != **chart {
+        if updated != *chart {
             self.write_worksheet_shape_command(sheet, Command::SetShapeKind {
                 slide: sheet,
                 shape: id,
                 kind: Box::new(ShapeKind::Chart(Box::new(updated))),
             })?;
         }
-        Ok(Value::Empty)
+        Ok(())
     }
 
     pub(super) fn set_chart_member(
@@ -1242,6 +1280,7 @@ impl WorksheetHost<'_> {
                     kind: Box::new(ShapeKind::Chart(Box::new(updated))),
                 }
             }
+            (Kind::Chart, "plotby") => return self.set_chart_plot_direction(sheet, id, &value),
             (Kind::Chart, "plotvisibleonly" | "displayblanksas") => {
                 if chart.ex.is_some() {
                     return Err(HostError::new(
@@ -1543,6 +1582,20 @@ impl WorksheetHost<'_> {
         self.writes += 1;
         Ok(())
     }
+}
+
+fn plot_direction(value: Option<&Value>) -> Result<Option<bool>, HostError> {
+    match range_geometry_argument(value)? {
+        None => Ok(None),
+        Some(value) if value == i64::from(XL_ROWS) => Ok(Some(false)),
+        Some(value) if value == i64::from(XL_COLUMNS) => Ok(Some(true)),
+        _ => Err(HostError::new(1004, "Invalid PlotBy value")),
+    }
+}
+
+fn chart_plots_by_columns(chart: &Chart) -> bool {
+    chart.is_pivot_chart()
+        || ibis_formats::sheet_chart_data_range(chart).is_none_or(|(_, _, by_columns)| by_columns)
 }
 
 fn chart_array_elements(array: &VbaArray) -> Result<impl Iterator<Item = Value> + '_, HostError> {
@@ -2519,13 +2572,24 @@ Sub CreateAndBind()
     Set box = Worksheets(1).ChartObjects.Add(50, 20, 288, 160)
     direction = Excel.xlColumns
     box.Chart.SetSourceData PlotBy:=direction, Source:=dataSheet.Range("A1:C4")
+    Debug.Print box.Chart.PlotBy
     dataSheet.Range("B2") = 99
     On Error Resume Next
     box.Chart.SetSourceData dataSheet.Range("B1:C4"), 7
     Debug.Print Err.Number
 End Sub
 Sub BindRows()
-    Worksheets(1).ChartObjects(1).Chart.SetSourceData Worksheets("Quarter data").Range("A1:C4"), xlRows
+    With Worksheets(1).ChartObjects(1).Chart
+        .PlotBy = xlRows
+        Debug.Print .PlotBy
+        On Error Resume Next
+        .PlotBy = 7
+        Debug.Print Err.Number, .PlotBy
+    End With
+End Sub
+
+Sub ReadDirection()
+    Debug.Print Worksheets(1).ChartObjects(1).Chart.PlotBy
 End Sub
 Sub ReadSeries()
     Dim plot As Excel.Chart, entries As Excel.SeriesCollection, entry As Excel.Series
@@ -2576,7 +2640,7 @@ End Sub
                 .invoke(&mut workbook, sheet, "CreateAndBind", &[])
                 .unwrap()
                 .immediate_output,
-            ["1004"]
+            ["2", "1004"]
         );
         fn chart_from_workbook(workbook: &Document) -> &ibis_doc_model::Chart {
             workbook.presentation().slides[0]
@@ -2625,16 +2689,21 @@ End Sub
                 "1004",
             ]
         );
-        runtime
-            .invoke(&mut workbook, sheet, "BindRows", &[])
-            .unwrap();
+        assert_eq!(
+            runtime.invoke(&mut workbook, sheet, "BindRows", &[]).unwrap().immediate_output,
+            ["1", "1004\t1"]
+        );
         assert!(workbook.undo());
         verify_columns(&workbook);
         assert!(workbook.redo());
         let bytes = source
             .save(workbook.presentation(), Default::default())
             .unwrap();
-        let reloaded = Document::new(open(bytes).unwrap().presentation);
+        let mut reloaded = Document::new(open(bytes).unwrap().presentation);
+        assert_eq!(
+            runtime.invoke(&mut reloaded, sheet, "ReadDirection", &[]).unwrap().immediate_output,
+            ["1"]
+        );
         let chart = chart_from_workbook(&reloaded);
         assert_eq!(chart.groups[0].series.len(), 3);
         assert_eq!(chart.groups[0].series[0].name, "Jan");

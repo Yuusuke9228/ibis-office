@@ -930,6 +930,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("HasDataTable", "Boolean"),
                     member("DataTable", DataTable),
                     property("PlotVisibleOnly", "Boolean"),
+                    property("PlotBy", "Long"),
                     property("DisplayBlanksAs", "XlDisplayBlanksAs"),
                     property("SetSourceData", "(Source As Range, [PlotBy As XlRowCol])"),
                 ]

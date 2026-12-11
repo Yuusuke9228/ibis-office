@@ -1916,12 +1916,18 @@ Sub Report()
         Set layout = plot.PivotLayout
         Debug.Print layout.Parent Is plot, layout.PivotTable Is .PivotTables(1)
         Debug.Print layout.PivotFields.Count, layout.PivotFields(Index:="Region").Name
+        Debug.Print plot.PlotBy
+        On Error Resume Next
+        plot.PlotBy = xlRows
+        Debug.Print Err.Number, plot.PlotBy
     End With
 End Sub"#;
         let mut runner = super::super::WorkbookMacro::load(code).unwrap();
         runner.set_workbook_source(Some(source.clone()));
         let result = runner.invoke(&mut document, sheet, "CopyReport", &[]).unwrap();
-        let expected = ["2\t1\tPivotTable1\t1", "True", "15", "True\tTrue", "2\tRegion"];
+        let expected = [
+            "2\t1\tPivotTable1\t1", "True", "15", "True\tTrue", "2\tRegion", "2", "1004\t2",
+        ];
         assert_eq!(result.immediate_output, expected);
 
         let saved = source.save(document.presentation(), Default::default()).unwrap();
