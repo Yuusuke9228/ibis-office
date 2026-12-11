@@ -19,6 +19,8 @@ use super::{
 mod areas;
 #[path = "charts/axes.rs"]
 mod axes;
+#[path = "charts/chart_type.rs"]
+mod chart_type;
 #[path = "charts/groups.rs"]
 mod groups;
 #[path = "charts/points.rs"]
@@ -903,6 +905,7 @@ impl WorksheetHost<'_> {
             }
             (Kind::Chart | Kind::Title, "parent") => Value::Object(ObjectHandle(object.0 - 1)),
             (Kind::Legend, "parent") => Value::Object(ObjectHandle(object.0 - 2)),
+            (Kind::Chart, "charttype") => Value::Long(chart_type::code(chart)?),
             (Kind::Chart, "hastitle") => Value::Boolean(chart.title.is_some()),
             (Kind::Chart, "haslegend") => Value::Boolean(chart.legend.is_some()),
             (Kind::Chart, "chartarea") => {
@@ -1155,6 +1158,14 @@ impl WorksheetHost<'_> {
                     slide: sheet,
                     shape: id,
                     placement,
+                }
+            }
+            (Kind::Chart, "charttype") => {
+                let Some(updated) = chart_type::set(chart, &value)? else { return Ok(()); };
+                Command::SetShapeKind {
+                    slide: sheet,
+                    shape: id,
+                    kind: Box::new(ShapeKind::Chart(Box::new(updated))),
                 }
             }
             (Kind::Chart, "plotvisibleonly" | "displayblanksas") => {
@@ -1577,8 +1588,16 @@ mod tests {
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut workbook = Document::new(opened.presentation);
         let sheet = workbook.presentation().slides[0].id;
-        if kind == NewChartKind::Histogram {
-            run_workbook_macro(&mut workbook, sheet, "Sub Seed()\nRange(\"A1\") = 4\nRange(\"A2\") = 9\nEnd Sub", "Seed", &[]).unwrap();
+        let labels = matches!(kind, NewChartKind::Waterfall | NewChartKind::Pareto | NewChartKind::Funnel);
+        if kind == NewChartKind::Histogram || labels {
+            run_workbook_macro(&mut workbook, sheet, r#"
+Sub Seed()
+    Range("A1").Value2 = 4
+    Range("A2").Value2 = 9
+    Range("B1").Value2 = "First"
+    Range("B2").Value2 = "Second"
+End Sub
+"#, "Seed", &[]).unwrap();
         }
         if kind == NewChartKind::Bubble {
             run_workbook_macro(&mut workbook, sheet, r#"Sub Seed()
@@ -1604,7 +1623,7 @@ End Sub"#, "Seed", &[]).unwrap();
                 kind,
                 vec![SeriesRefs {
                     values: Some("Sheet1!$A$1:$A$2".into()),
-                    categories: (kind == NewChartKind::Bubble).then(|| "Sheet1!$B$1:$B$2".into()),
+                    categories: (labels || kind == NewChartKind::Bubble).then(|| "Sheet1!$B$1:$B$2".into()),
                     sizes: (kind == NewChartKind::Bubble).then(|| "Sheet1!$C$1:$C$2".into()),
                     ..Default::default()
                 }],
@@ -3767,6 +3786,68 @@ End Sub
                 [expected]
             );
         }
+    }
+
+    #[test]
+    fn vba_chart_type_reads_extended_worksheet_chart_layouts() {
+        let source = r#"
+Sub ReadChartType()
+    Debug.Print ActiveSheet.ChartObjects(1).Chart.ChartType
+End Sub
+"#;
+        for (kind, expected) in [
+            (NewChartKind::Histogram, "118"),
+            (NewChartKind::Waterfall, "119"),
+            (NewChartKind::Pareto, "122"),
+            (NewChartKind::Funnel, "123"),
+        ] {
+            let opened = open(chart_workbook_bytes_with_kind(kind)).unwrap();
+            let mut workbook = Document::new(opened.presentation);
+            let sheet = workbook.presentation().slides[0].id;
+            let result = run_workbook_macro(&mut workbook, sheet, source, "ReadChartType", &[]).unwrap();
+            assert_eq!(result.immediate_output, [expected]);
+        }
+    }
+
+    #[test]
+    fn vba_chart_type_converts_column_to_line_and_preserves_data() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub ChangeChart()
+    Dim c As Chart, kind As Excel.XlChartType
+    Set c = ActiveSheet.ChartObjects(1).Chart
+    Dim initial As Variant
+    initial = c.SeriesCollection(1).Values
+    Debug.Print c.ChartType
+    kind = Excel.XlChartType.xlColumnStacked
+    c.ChartType = kind
+    Debug.Print c.ChartType
+    c.ChartType = xlLineMarkersStacked
+    Debug.Print c.ChartType
+    c.ChartType = xlAreaStacked100
+    Debug.Print c.ChartType
+    c.ChartType = xlLine
+    Dim current As Variant
+    current = c.SeriesCollection(1).Values
+    Debug.Print c.ChartType, initial(1) = current(1)
+    On Error Resume Next
+    c.ChartType = xlPie
+    Debug.Print Err.Number, c.ChartType
+End Sub
+
+Sub ReadChart()
+    Debug.Print ActiveSheet.ChartObjects(1).Chart.ChartType
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "ChangeChart", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["51", "52", "66", "77", "4	True", "1004	4"]);
+        let bytes = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, code, "ReadChart", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["4"]);
     }
 
     #[test]
