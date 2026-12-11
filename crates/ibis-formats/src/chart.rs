@@ -252,7 +252,8 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
                 gap_depth: val_f64(node, "gapDepth").map_or(150, |v| v.clamp(0.0, 500.0) as u32),
             }
         });
-        groups.push(ChartGroup { kind, of_pie, grouping: grouping(node), series, axes, three_d });
+        let line_markers = node.has_tag_name("lineChart").then(|| val_bool(node, "marker")).flatten();
+        groups.push(ChartGroup { kind, of_pie, grouping: grouping(node), line_markers, series, axes, three_d });
     }
     if groups.is_empty() {
         return None;

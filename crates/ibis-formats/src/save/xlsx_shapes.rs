@@ -431,6 +431,7 @@ fn add_shape(package: &mut Package, original: &Package, drawing: &str, sheet: &i
                             kind: t_g.kind,
                             three_d: t_g.three_d,
                             grouping: t_g.grouping,
+                            line_markers: t_g.line_markers,
                             of_pie: t_g.of_pie.clone(),
                             axes: t_g.axes.clone(),
                             series: a_g.series.clone(),

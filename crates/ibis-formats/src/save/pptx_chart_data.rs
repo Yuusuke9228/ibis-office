@@ -336,7 +336,8 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
             if !follow || groups != 1 || want == 0 {
                 continue;
             }
-            group.series.extend((0..want).map(|index| empty_sheet_chart_series(workbook, index)));
+            let line_markers = group.line_markers == Some(true);
+            group.series.extend((0..want).map(|index| empty_sheet_chart_series(workbook, index, line_markers)));
         }
         while group.series.len() < want {
             let mut extra = group.series.last().cloned().expect("a series");
@@ -392,7 +393,9 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
 }
 
 /// A blank worksheet chart series with its ordinal's default name and theme accent.
-pub fn empty_sheet_chart_series(workbook: &Presentation, index: usize) -> ibis_doc_model::Series {
+pub fn empty_sheet_chart_series(
+    workbook: &Presentation, index: usize, line_markers: bool,
+) -> ibis_doc_model::Series {
     const OFFICE_ACCENTS: [u32; 6] = [0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5, 0x70ad47];
     let accent = index % OFFICE_ACCENTS.len();
     let key = format!("accent{}", accent + 1);
@@ -411,7 +414,15 @@ pub fn empty_sheet_chart_series(workbook: &Presentation, index: usize) -> ibis_d
         explosion: 0,
         inner_shadow: None,
         point_explosions: Vec::new(),
-        marker: None,
+        marker: line_markers.then(|| ibis_doc_model::Marker {
+            source: Some(ibis_doc_model::MarkerSource {
+                symbol: Some(ibis_doc_model::MarkerSourceSymbol::Auto),
+                size: Some(5),
+            }),
+            symbol: ibis_doc_model::MarkerSymbol::Circle,
+            size: 5,
+            fill: ibis_doc_model::Fill::Solid(ibis_doc_model::Color::opaque(accent)),
+        }),
         labels: None,
         trendline: None,
         error_bars: None,

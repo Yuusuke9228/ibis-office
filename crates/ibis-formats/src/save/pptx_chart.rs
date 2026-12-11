@@ -592,6 +592,26 @@ fn series_sp_pr(doc: &mut XmlDocument, ser: NodeId, c: &str) -> NodeId {
     p
 }
 
+pub(crate) fn write_line_marker_default(doc: &mut XmlDocument, group: NodeId, enabled: Option<bool>) {
+    let Some(enabled) = enabled else { return };
+    if doc.local_name(group) != "lineChart" {
+        return;
+    }
+    let value = if enabled { "1" } else { "0" };
+    if let Some(marker) = doc.child(group, "marker") {
+        if !matches!((enabled, doc.attr(marker, "val")), (true, Some("1" | "true")) | (false, Some("0" | "false"))) {
+            doc.set_attr(marker, "val", value);
+        }
+    } else {
+        let prefix = doc.name(group).split_once(':').map(|(p, _)| format!("{p}:")).unwrap_or_default();
+        let before = doc.elements(group).find(|&child| matches!(doc.local_name(child), "smooth" | "axId" | "extLst"));
+        let position = before.and_then(|child| doc.children(group).iter().position(|&next| next == child))
+            .unwrap_or_else(|| doc.children(group).len());
+        let marker = doc.insert_element(group, position, &format!("{prefix}marker"));
+        doc.set_attr(marker, "val", value);
+    }
+}
+
 pub(crate) fn write_series_marker(doc: &mut XmlDocument, ser: NodeId, marker: Option<&ibis_doc_model::chart::Marker>, c: &str, a: &str) -> Result<(), Error> {
     use ibis_doc_model::chart::{MarkerSourceSymbol, MarkerSymbol};
     // ECMA-376 dml-chart.xsd: marker belongs to Line/Scatter/Radar series (Stock uses LineSer).
@@ -853,8 +873,13 @@ pub(crate) fn write_chart(package: &mut Package, part: &str, old: &Chart, new: &
         } else {
             a
         };
-        // The group's own settings (its kind, grouping, axes, …) stay.
-        if a.series.len() != b.series.len() || (ibis_doc_model::ChartGroup { series: b.series.clone(), ..a.clone() }) != *b {
+        if a.line_markers != b.line_markers {
+            write_line_marker_default(doc, node, b.line_markers);
+        }
+        // The group's other settings stay.
+        if a.series.len() != b.series.len() || (ibis_doc_model::ChartGroup {
+            series: b.series.clone(), line_markers: b.line_markers, ..a.clone()
+        }) != *b {
             return Err(refuse("group_settings"));
         }
         let sers: Vec<NodeId> = doc.elements(node).filter(|&n| doc.local_name(n) == "ser").collect();

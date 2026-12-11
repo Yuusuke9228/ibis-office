@@ -2317,6 +2317,7 @@ fn build_chart_block_from_spec(
                     },
                     of_pie: None,
                     grouping: Grouping::Standard,
+                    line_markers: None,
                     series: temp_series,
                     axes: Vec::new(),
                     three_d: None,

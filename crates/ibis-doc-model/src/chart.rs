@@ -541,6 +541,8 @@ pub struct ChartGroup {
     pub kind: ChartType,
     pub of_pie: Option<OfPieSettings>,
     pub grouping: Grouping,
+    /// The default marker setting of a 2D line group (c:marker).
+    pub line_markers: Option<bool>,
     pub series: Vec<Series>,
     /// Ids of the category and value axes, in the file's order.
     pub axes: Vec<u32>,

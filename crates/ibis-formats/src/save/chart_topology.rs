@@ -375,6 +375,12 @@ fn sync_impl(
             doc.detach(node);
         }
     }
+    let line_groups = doc.elements(plot)
+        .filter(|&node| doc.local_name(node).ends_with("Chart"))
+        .collect::<Vec<_>>();
+    for (node, group) in line_groups.into_iter().zip(&after.groups) {
+        super::pptx_chart::write_line_marker_default(doc, node, group.line_markers);
+    }
     let old_axes = doc
         .elements(plot)
         .filter(|&n| matches!(doc.local_name(n), "catAx" | "dateAx" | "valAx" | "serAx"))

@@ -3442,6 +3442,7 @@ fn pivot_chart_base(ca: &ibis_doc_model::Chart, cb: &ibis_doc_model::Chart) -> i
             kind: ca_g.kind,
             three_d: ca_g.three_d,
             grouping: ca_g.grouping,
+            line_markers: ca_g.line_markers,
             of_pie: ca_g.of_pie.clone(),
             axes: cb_g.axes.clone(),
             series: cb_g
@@ -5017,6 +5018,9 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 }) {
                     g_el = new_el;
                 }
+            }
+            if old_g.line_markers != new_g.line_markers {
+                super::pptx_chart::write_line_marker_default(doc, g_el, new_g.line_markers);
             }
             if let (ibis_doc_model::ChartType::Bar { gap_width: o_gap, overlap: o_ov, .. }, ibis_doc_model::ChartType::Bar { gap_width: n_gap, overlap: n_ov, .. }) = (&old_g.kind, &new_g.kind) {
                 if o_gap != n_gap {

@@ -3291,6 +3291,7 @@ pub fn update_chart_from_pivot(chart: &mut Chart, pivot: &PivotTable, built: &Pi
         kind: chart_type,
         of_pie,
         grouping,
+        line_markers: existing_group.and_then(|group| group.line_markers),
         series: new_series,
         axes: group_axes,
         three_d,

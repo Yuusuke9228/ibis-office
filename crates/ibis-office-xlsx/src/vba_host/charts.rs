@@ -506,6 +506,7 @@ impl WorksheetHost<'_> {
             .push(ibis_formats::empty_sheet_chart_series(
                 self.staged.presentation(),
                 index,
+                group.line_markers == Some(true),
             ));
         updated.cell_refs.resize_with(index + 1, Default::default);
         self.write_worksheet_shape_command(sheet, Command::SetShapeKind {
@@ -4118,6 +4119,62 @@ End Sub
         let chart = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
         let ShapeKind::Chart(chart) = &chart.kind else { panic!("expected worksheet chart") };
         assert!(chart.data_table.is_none());
+    }
+
+    #[test]
+    fn vba_chart_line_marker_defaults_survive_empty_chart_and_new_series() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = Arc::new(opened.source);
+        let code = r#"
+Sub CreateEmpty()
+    With ActiveSheet.ChartObjects.Add(20, 25, 240, 150).Chart
+        .ChartType = xlLineMarkers
+        Debug.Print .ChartType, .SeriesCollection.Count
+    End With
+End Sub
+
+Sub ReadType()
+    With ActiveSheet.ChartObjects(1).Chart
+        Debug.Print .ChartType, .SeriesCollection.Count
+    End With
+End Sub
+
+Sub AddSeries()
+    Dim plot As Chart, points As Series
+    Set plot = ActiveSheet.ChartObjects(1).Chart
+    Set points = plot.SeriesCollection.NewSeries
+    points.Values = Array(1, 2, 3)
+    Debug.Print plot.ChartType, points.MarkerStyle, points.MarkerSize
+    Range("A1:A3").Value2 = 12
+    plot.SetSourceData Range("A1:A3")
+End Sub
+
+Sub ReadSeries()
+    With ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+        Debug.Print .MarkerStyle, .MarkerSize
+    End With
+End Sub
+"#;
+        let mut runtime = WorkbookMacro::load(code).unwrap();
+        runtime.set_workbook_source(Some(source.clone()));
+        let result = runtime.invoke(&mut workbook, sheet, "CreateEmpty", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["65\t0"]);
+        let saved = source.save(workbook.presentation(), Default::default()).unwrap();
+        let opened = open(saved).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = runtime.invoke(&mut workbook, sheet, "ReadType", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["65\t0"]);
+        let result = runtime.invoke(&mut workbook, sheet, "AddSeries", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["65\t-4105\t5"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = runtime.invoke(&mut workbook, sheet, "ReadSeries", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["-4105\t5"]);
     }
 
     #[test]

@@ -70,12 +70,13 @@ pub(super) fn code(chart: &Chart) -> Result<i32, HostError> {
         Grouping::PercentStacked => percent,
     };
     let exploded = group.series.iter().any(|series| series.explosion != 0);
-    let markers = group.series.iter().any(|series| {
-        series
-            .marker
-            .as_ref()
-            .is_some_and(|marker| marker.symbol != MarkerSymbol::None)
-    });
+    let markers = group.series.is_empty() && group.line_markers == Some(true)
+        || group.series.iter().any(|series| {
+            series
+                .marker
+                .as_ref()
+                .is_some_and(|marker| marker.symbol != MarkerSymbol::None)
+        });
     let result = match (group.kind, group.three_d) {
         (
             ChartType::Bar {
@@ -178,6 +179,7 @@ pub(super) fn set(chart: &Chart, value: &Value) -> Result<Option<Chart>, HostErr
         return Err(unsupported());
     };
     if preset == ChartPreset::Line {
+        group.line_markers = Some(requested >= 65);
         group.grouping = match requested {
             63 | 66 => Grouping::Stacked,
             64 | 67 => Grouping::PercentStacked,
