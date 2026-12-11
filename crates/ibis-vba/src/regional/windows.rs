@@ -184,6 +184,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         },
         months,
         alternative_months,
+        alternative_months_are_genitive: true,
         weekdays,
         week_rules,
     })
@@ -302,5 +303,17 @@ mod tests {
         assert_eq!(regional.localized_month("СІЧЕНЬ"), Some(1));
         assert_eq!(regional.localized_month("січня"), Some(1));
         assert_eq!(regional.localized_month("січенько"), None);
+        let date = NaiveDate::from_ymd_opt(2024, 1, 5).unwrap();
+        assert_eq!(
+            regional.format_profile_date(date, "d MMMM").unwrap(),
+            "5 січня"
+        );
+        assert_eq!(
+            regional
+                .format_profile_date(date, "MMMM")
+                .unwrap()
+                .to_lowercase(),
+            "січень"
+        );
     }
 }

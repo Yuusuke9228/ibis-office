@@ -304,6 +304,7 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         clock: Some(clock),
         months: [month_symbols(full_months)?, month_symbols(short_months)?],
         alternative_months,
+        alternative_months_are_genitive: false,
         weekdays: [
             weekday_symbols(full_weekdays)?,
             weekday_symbols(short_weekdays)?,

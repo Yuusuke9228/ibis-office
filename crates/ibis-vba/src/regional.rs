@@ -80,6 +80,7 @@ struct LocaleConventions {
     clock: Option<ClockConventions>,
     months: [[String; 12]; 2],
     alternative_months: [[String; 12]; 2],
+    alternative_months_are_genitive: bool,
     weekdays: [[String; 7]; 2],
     week_rules: Option<(u32, u32)>,
 }
@@ -627,6 +628,25 @@ impl Regional {
             Some(adjustment) => crate::hijri::parts(date, adjustment)?,
             None => (date.year(), date.month(), date.day()),
         };
+        let genitive_month = self.overrides.as_ref().and_then(|settings| {
+            if self.hijri.is_some()
+                || !settings.alternative_months_are_genitive
+                || !picture.contains("MMMM")
+            {
+                return None;
+            }
+            let index = (month - 1) as usize;
+            let name = &settings.alternative_months[0][index];
+            if name.is_empty() || name == &settings.months[0][index] {
+                return None;
+            }
+            let mut has_numeric_day = false;
+            format_profile_picture(picture, "d", |_, _, width| {
+                has_numeric_day |= width <= 2;
+                Some(())
+            })?;
+            has_numeric_day.then_some(name.as_str())
+        });
         format_profile_picture(picture, "dMyg", |text, token, width| {
             match (token, width) {
                 ('d', 1 | 2) => write!(text, "{:0width$}", day).ok()?,
@@ -634,7 +654,10 @@ impl Regional {
                     &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
                 ),
                 ('M', 1 | 2) => write!(text, "{:0width$}", month).ok()?,
-                ('M', 3 | 4) => text.push_str(&self.month_name(month, width == 3)),
+                ('M', 3 | 4) => match genitive_month.filter(|_| width == 4) {
+                    Some(name) => text.push_str(name),
+                    None => text.push_str(&self.month_name(month, width == 3)),
+                },
                 ('y', 1) => write!(text, "{}", year.rem_euclid(10)).ok()?,
                 ('y', 2) => write!(text, "{:02}", year.rem_euclid(100)).ok()?,
                 ('y', 4 | 5) => write!(text, "{:04}", year).ok()?,
@@ -2233,6 +2256,7 @@ mod tests {
             }),
             months: [const { [const { String::new() }; 12] }; 2],
             alternative_months: Default::default(),
+            alternative_months_are_genitive: true,
             weekdays: [const { [const { String::new() }; 7] }; 2],
             week_rules: Some((6, 4)),
         });
@@ -2419,6 +2443,21 @@ mod tests {
                 .format_profile_date(date, "d 'o''clock' MMM yy")
                 .unwrap(),
             "7 o'clock ene. 24"
+        );
+        settings.overrides.as_mut().unwrap().alternative_months[0][0] = "січня".into();
+        assert_eq!(
+            settings.format_profile_date(date, "d MMMM yyyy").unwrap(),
+            "7 січня 2024"
+        );
+        assert_eq!(
+            settings
+                .format_profile_date(date, "dddd 'dd' MMMM yyyy")
+                .unwrap(),
+            "domingo dd enero 2024"
+        );
+        assert_eq!(
+            settings.format_profile_date(date, "d MMM yy").unwrap(),
+            "7 ene. 24"
         );
         settings.overrides.as_mut().unwrap().number.grouping = DigitGrouping::parse("3;2").unwrap();
         let picture = crate::format_picture::NumericPicture::parse("#,##0.00").unwrap();
