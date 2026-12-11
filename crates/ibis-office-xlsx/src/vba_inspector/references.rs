@@ -473,6 +473,20 @@ const EXCEL_ENUMS: Enumerations = &[
             ("xlXYScatterSmoothNoMarkers", 73),
         ],
     ),
+    ("XlAxisGroup", &[("xlPrimary", 1), ("xlSecondary", 2)]),
+    (
+        "XlAxisType",
+        &[("xlCategory", 1), ("xlValue", 2), ("xlSeriesAxis", 3)],
+    ),
+    (
+        "XlAxisCrosses",
+        &[
+            ("xlAxisCrossesAutomatic", -4105),
+            ("xlAxisCrossesCustom", -4114),
+            ("xlAxisCrossesMaximum", 2),
+            ("xlAxisCrossesMinimum", 4),
+        ],
+    ),
     (
         "XlScaleType",
         &[("xlScaleLinear", -4132), ("xlScaleLogarithmic", -4133)],
@@ -2277,12 +2291,16 @@ Sub Main()
     scale = Excel.XlScaleType.xlScaleLogarithmic
     chartKind = xlColumnClustered
     Debug.Print Linear, scale, chartKind, WaterfallKind, Excel.XlChartType.xlXYScatter
+    Debug.Print Excel.XlAxisType.xlValue, Excel.XlAxisGroup.xlSecondary, Excel.XlAxisCrosses.xlAxisCrossesCustom
 End Sub
 "#;
         let mut book = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = book.presentation().slides[0].id;
         let result = crate::vba_host::run_workbook_macro(&mut book, sheet, source, "Main", &[]).unwrap();
-        assert_eq!(result.immediate_output, ["-4132\t-4133\t51\t119\t-4169"]);
+        assert_eq!(
+            result.immediate_output,
+            ["-4132\t-4133\t51\t119\t-4169", "2\t2\t-4114"]
+        );
         assert_eq!(super::portable_excel_enum_member("XlScaleType", "xlValue"), None);
     }
 

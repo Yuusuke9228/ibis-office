@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Implements contract checking now requires both Property Let and Property Set for Variant interface fields, compares actual optional defaults, and rejects ambiguous interface prefixes and invalid member names. All 352 runtime unit tests, all six interface tests, the remaining runtime suites and strict Clippy passed (target/vba-gates-14/VbaInterfaceBindingFullSuite.log and VbaInterfaceBindingStrictClippy.log). Qualified AxisType, AxisGroup and AxisCrosses constants also passed the workbook regression. External interfaces and COM event sinks remain open. See [MS-VBAL](https://download.microsoft.com/download/0/a/6/0a6f7755-9af5-448b-907d-13985accf53e/%5Bms-vbal%5D.pdf#page=59).
+
 - VBA regional date and time separators now retain multiple characters. Custom numeric and date pictures, date parsing and Application.International share the full separators while escaped literals stay as written. The runtime regression passed (target/vba-gates-14/VbaMultiCharacterPictureSeparators.log). Windows accepts multi-character separators through NLS. Native Excel comparison remains open. See [LOCALE_SDATE](https://learn.microsoft.com/en-us/windows/win32/intl/locale-sdate) and [LOCALE_STIME](https://learn.microsoft.com/en-us/windows/win32/intl/locale-stime-constants).
 
 - VBA editor completion and definition navigation now expose public project procedures on worksheet and workbook code names, including a custom workbook code name. Built-in Excel members still resolve through that same receiver. The source-navigation regression passed (target/vba-gates-14/ParallelGatesBatch9.log).

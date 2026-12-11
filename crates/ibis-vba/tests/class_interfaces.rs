@@ -91,3 +91,137 @@ fn a_linked_class_requires_all_interface_members_and_matching_parameter_mechanis
         assert!(error.message.contains("itarget.assign"));
     }
 }
+
+#[test]
+fn matching_interface_defaults_are_compared_after_constant_evaluation() {
+    let main = parse_module(
+        "Sub Main()\nDim item As IMeasure\nSet item = New Measure\nDebug.Print item.Read()\nEnd Sub",
+    )
+    .unwrap();
+    let interface = parse_module(
+        "Public Function Read(Optional ByVal units As Long = 1 + 1) As Long\nEnd Function",
+    )
+    .unwrap();
+    let implementation = |default| {
+        parse_module(&format!(
+            "Implements IMeasure\nPrivate Function IMeasure_Read(Optional ByVal count As Long = {default}) As Long\nIMeasure_Read = count\nEnd Function"
+        ))
+        .unwrap()
+    };
+    let error = main
+        .load_with_classes(&[
+            ("IMeasure", interface.clone()),
+            ("Measure", implementation(3)),
+        ])
+        .err()
+        .expect("different optional defaults are incompatible");
+    assert!(error.message.contains("imeasure.read"), "{error:?}");
+
+    let result = main
+        .load_with_classes(&[("IMeasure", interface), ("Measure", implementation(2))])
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+    assert_eq!(result.immediate_output, ["2"]);
+}
+
+#[test]
+fn variant_interface_fields_expose_both_value_and_object_assignments() {
+    let contract = parse_module("Public Payload As Variant").unwrap();
+    let class = r#"
+Implements IData
+Private storage As Variant
+
+Private Property Get IData_Payload() As Variant
+    If IsObject(storage) Then
+        Set IData_Payload = storage
+    Else
+        IData_Payload = storage
+    End If
+End Property
+
+Private Property Let IData_Payload(ByVal value As Variant)
+    storage = value
+End Property
+"#;
+    let main = parse_module(
+        r#"
+Sub Main()
+    Dim item As IData
+    Set item = New DataHolder
+    item.Payload = 7
+    Debug.Print item.Payload
+    Set item.Payload = New Collection
+    Debug.Print TypeOf item.Payload Is Collection
+End Sub
+"#,
+    )
+    .unwrap();
+    let error = main
+        .load_with_classes(&[
+            ("IData", contract.clone()),
+            ("DataHolder", parse_module(class).unwrap()),
+        ])
+        .err()
+        .expect("a Variant field has no Property Set implementation");
+    assert!(error.message.contains("idata.payload"), "{error:?}");
+
+    let class = format!(
+        "{class}\nPrivate Property Set IData_Payload(ByVal value As Variant)\nSet storage = value\nEnd Property"
+    );
+    let result = main
+        .load_with_classes(&[
+            ("IData", contract),
+            ("DataHolder", parse_module(&class).unwrap()),
+        ])
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+    assert_eq!(result.immediate_output, ["7", "True"]);
+}
+
+#[test]
+fn interface_linking_rejects_overlapping_prefixes_and_public_member_underscores() {
+    let main = parse_module("Sub Main()\nEnd Sub").unwrap();
+    let empty = parse_module("").unwrap();
+    let ambiguous = parse_module("Implements IValue\nImplements IValue_Extended").unwrap();
+    let error = main
+        .load_with_classes(&[
+            ("IValue", empty.clone()),
+            ("IValue_Extended", empty),
+            ("Container", ambiguous),
+        ])
+        .err()
+        .expect("ambiguous interface prefixes are invalid");
+    assert!(error.message.contains("ivalue_"), "{error:?}");
+
+    let contract = parse_module("Public Function Get_Value() As Long\nEnd Function").unwrap();
+    let implementation = parse_module(
+        "Implements IValue\nPrivate Function IValue_Get_Value() As Long\nEnd Function",
+    )
+    .unwrap();
+    let error = main
+        .load_with_classes(&[("IValue", contract), ("Container", implementation)])
+        .err()
+        .expect("an interface member cannot contain an underscore");
+    assert!(error.message.contains("ivalue.get_value"), "{error:?}");
+}
+
+#[test]
+fn property_value_parameter_is_by_value_in_interface_implementations() {
+    let main = parse_module("Sub Main()\nDim item As IValue\nSet item = New Holder\nitem.Amount = 12\nDebug.Print item.Amount\nEnd Sub").unwrap();
+    let contract = parse_module(
+        "Public Property Get Amount() As Long\nEnd Property\nPublic Property Let Amount(ByRef value As Long)\nEnd Property",
+    )
+    .unwrap();
+    let implementation = parse_module(
+        "Implements IValue\nPrivate stored As Long\nPrivate Property Get IValue_Amount() As Long\nIValue_Amount = stored\nEnd Property\nPrivate Property Let IValue_Amount(ByVal input As Long)\nstored = input\nEnd Property",
+    )
+    .unwrap();
+    let result = main
+        .load_with_classes(&[("IValue", contract), ("Holder", implementation)])
+        .unwrap()
+        .invoke("Main", &[])
+        .unwrap();
+    assert_eq!(result.immediate_output, ["12"]);
+}

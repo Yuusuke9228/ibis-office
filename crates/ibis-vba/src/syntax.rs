@@ -773,14 +773,29 @@ impl ModuleCode {
             if std::ptr::eq(contract, self) {
                 return Err(SourceError { range, message: format!("A class cannot implement itself: {name}") });
             }
+            let unqualified = name.rsplit('.').next().unwrap_or(name);
+            let overlaps = self.implements.keys().filter(|&other| other != name).any(|other| {
+                let other = other.rsplit('.').next().unwrap_or(other);
+                other == unqualified || other.strip_prefix(unqualified).is_some_and(|rest| rest.starts_with('_'))
+            });
+            if overlaps {
+                return Err(SourceError { range, message: format!("Overlapping VBA interface prefix: {unqualified}_") });
+            }
             let find = |member: &str, property| {
-                let implementation = format!("{}_{member}", name.rsplit('.').next().unwrap_or(name));
+                let implementation = format!("{unqualified}_{member}");
                 self.procedures.iter().find(|procedure| procedure.name == implementation && procedure.property == property)
             };
             for prototype in contract.procedures.iter().filter(|procedure| !procedure.private) {
+                if prototype.name.contains('_') {
+                    return Err(SourceError { range, message: format!("VBA interface member {name}.{} contains an underscore", prototype.name) });
+                }
                 if !find(&prototype.name, prototype.property).is_some_and(|implementation| {
                     implementation.returns == prototype.returns
-                        && interface_parameters_match(&implementation.parameters, &prototype.parameters)
+                        && interface_parameters_match(
+                            &implementation.parameters,
+                            &prototype.parameters,
+                            matches!(prototype.property, Some(PropertyKind::Let | PropertyKind::Set)),
+                        )
                         && implementation.param_array.as_ref().map(|p| &p.kind)
                             == prototype.param_array.as_ref().map(|p| &p.kind)
                 }) {
@@ -791,22 +806,24 @@ impl ModuleCode {
                 }
             }
             for field in contract.declarations.iter().filter(|field| field.public && field.constant.is_none()) {
-                let getter = find(&field.name, Some(PropertyKind::Get));
-                let setter = find(&field.name, Some(if matches!(field.kind, Type::Object | Type::Class(_)) {
-                    PropertyKind::Set
-                } else {
-                    PropertyKind::Let
-                }));
-                let getter_matches = getter.is_some_and(|procedure| {
+                if field.name.contains('_') {
+                    return Err(SourceError { range, message: format!("VBA interface member {name}.{} contains an underscore", field.name) });
+                }
+                let getter_matches = find(&field.name, Some(PropertyKind::Get)).is_some_and(|procedure| {
                     procedure.returns.as_ref() == Some(&field.kind)
                         && procedure.parameters.is_empty() && procedure.param_array.is_none()
                 });
-                let setter_matches = setter.is_some_and(|procedure| {
-                    procedure.param_array.is_none()
-                        && matches!(procedure.parameters.as_slice(), [parameter]
-                            if parameter.declaration.kind == field.kind && parameter.default.is_none())
-                });
-                if !getter_matches || !setter_matches {
+                let setter_matches = |property| {
+                    find(&field.name, Some(property)).is_some_and(|procedure| {
+                        procedure.param_array.is_none()
+                            && matches!(procedure.parameters.as_slice(), [parameter]
+                                if parameter.declaration.kind == field.kind && parameter.default.is_none())
+                    })
+                };
+                let is_object = matches!(field.kind, Type::Object | Type::Class(_));
+                let set_matches = !(is_object || field.kind == Type::Variant) || setter_matches(PropertyKind::Set);
+                let let_matches = is_object || setter_matches(PropertyKind::Let);
+                if !getter_matches || !set_matches || !let_matches {
                     return Err(SourceError { range, message: format!("Missing or incompatible implementation of {name}.{}", field.name) });
                 }
             }
@@ -829,12 +846,18 @@ impl ModuleCode {
     }
 }
 
-fn interface_parameters_match(implementation: &[Parameter], prototype: &[Parameter]) -> bool {
-    implementation.len() == prototype.len() && implementation.iter().zip(prototype).all(|(actual, expected)| {
-        actual.by_value == expected.by_value
-            && actual.declaration.kind == expected.declaration.kind
-            && actual.default.is_some() == expected.default.is_some()
-    })
+fn interface_parameters_match(
+    implementation: &[Parameter],
+    prototype: &[Parameter],
+    setter: bool,
+) -> bool {
+    implementation.len() == prototype.len()
+        && implementation.iter().zip(prototype).enumerate().all(|(index, (actual, expected))| {
+            // The value parameter of a property assignment is always ByVal.
+            (setter && index + 1 == prototype.len() || actual.by_value == expected.by_value)
+                && actual.declaration.kind == expected.declaration.kind
+                && actual.default == expected.default
+        })
 }
 
 #[derive(Default, Debug)]
