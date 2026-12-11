@@ -1031,7 +1031,7 @@ impl Value {
         }
     }
 
-    pub(crate) fn floating_coercion_text(&self, decimal_separator: char) -> Option<String> {
+    pub(crate) fn floating_coercion_text(&self, decimal_separator: &str) -> Option<String> {
         let (number, significant_digits) = match self {
             Self::Single(number) => (f64::from(*number), 7),
             Self::Double(number) => (*number, 15),
@@ -1054,7 +1054,7 @@ impl Value {
             let fixed = format!("{number:.fractional_digits$}");
             if fractional_digits != 0 {
                 let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
-                return Some(trimmed.replace('.', &decimal_separator.to_string()));
+                return Some(trimmed.replace('.', decimal_separator));
             }
             if fixed.trim_start_matches('-').len() <= significant_digits as usize {
                 return Some(fixed);
@@ -1066,7 +1066,7 @@ impl Value {
         let (mantissa, exponent) = rounded.split_once('E').expect("finite VBA number");
         let exponent: i32 = exponent.parse().expect("valid scientific exponent");
         let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
-        let mut output = mantissa.replace('.', &decimal_separator.to_string());
+        let mut output = mantissa.replace('.', decimal_separator);
         output.push_str(&format!("E{exponent:+}"));
         Some(output)
     }
@@ -1284,7 +1284,7 @@ impl Value {
             Type::Boolean => self.truth().map(Self::Boolean),
             Type::String if self.is_string() => Ok(self),
             Type::String => Ok(Self::Text(
-                self.floating_coercion_text('.')
+                self.floating_coercion_text(".")
                     .unwrap_or_else(|| self.text()),
             )),
             Type::FixedString(length) => {

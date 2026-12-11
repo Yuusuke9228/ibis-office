@@ -166,16 +166,16 @@ impl NumberFormatter {
                 kCFNumberFormatterSecondaryGroupingSize,
             )
         };
-        let decimal = self.text(decimal_key)?.chars().next()?;
-        let group = self.text(group_key).and_then(|text| text.chars().next());
+        let decimal = self.text(decimal_key).filter(|text| !text.is_empty())?;
+        let group = self.text(group_key).filter(|text| !text.is_empty());
         let first_group = self.number(first_key).filter(|&size| size > 0).unwrap_or(3);
         let repeated_group = self
             .number(secondary_key)
             .filter(|&size| size > 0)
             .unwrap_or(first_group);
         Some(Separators {
-            decimal,
-            group,
+            decimal: decimal.into(),
+            group: group.map(Into::into),
             grouping: DigitGrouping::repeat_after_first(first_group, repeated_group),
         })
     }
@@ -201,7 +201,7 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
     let decimal = NumberFormatter::new(handle, kCFNumberFormatterDecimalStyle)?;
     let currency = NumberFormatter::new(handle, kCFNumberFormatterCurrencyStyle)?;
     let number = decimal.separators(false)?;
-    let money = currency.separators(true).unwrap_or(number);
+    let money = currency.separators(true).unwrap_or_else(|| number.clone());
     // The global keys below are immutable CFString constants with process lifetime.
     let (
         months,

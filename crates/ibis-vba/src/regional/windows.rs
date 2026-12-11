@@ -240,17 +240,14 @@ fn locale_text(name: PCWSTR, kind: u32) -> Option<String> {
 
 fn separators(decimal: String, group: String, grouping: String) -> Option<Separators> {
     let grouping = DigitGrouping::parse(&grouping)?;
+    if decimal.is_empty() {
+        return None;
+    }
     Some(Separators {
-        decimal: single_char(&decimal)?,
-        group: single_char(&group).filter(|_| grouping.widths[0] != 0),
+        decimal: decimal.into(),
+        group: (!group.is_empty() && grouping.widths[0] != 0).then_some(group.into()),
         grouping,
     })
-}
-
-fn single_char(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let first = chars.next()?;
-    chars.next().is_none().then_some(first)
 }
 
 #[cfg(test)]

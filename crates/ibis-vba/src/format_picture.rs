@@ -326,11 +326,7 @@ impl NumericPicture {
             regional,
         )?;
         if decimal.is_some() {
-            result.extend_from_slice(
-                regional
-                    .number_decimal_separator()
-                    .encode_utf16(&mut [0; 2]),
-            );
+            result.extend(regional.number_decimal_separator().encode_utf16());
         }
         render_digit_side(
             &mut result,
@@ -497,11 +493,7 @@ fn append_literal(result: &mut Vec<u16>, token: &Token, regional: &Regional) -> 
         Token::Literal(literal) => result.extend_from_slice(literal),
         Token::Percent => result.push(b'%' as u16),
         Token::Group => result.push(b',' as u16),
-        Token::Decimal => result.extend_from_slice(
-            regional
-                .number_decimal_separator()
-                .encode_utf16(&mut [0; 2]),
-        ),
+        Token::Decimal => result.extend(regional.number_decimal_separator().encode_utf16()),
         Token::DateSeparator => {
             result.extend(regional.date_separator().encode_utf16())
         }
@@ -549,7 +541,7 @@ fn render_digit_side(
             && remaining != total
             && let Some(separator) = regional.number_group_separator(remaining)
         {
-            result.extend_from_slice(separator.encode_utf16(&mut [0; 2]));
+            result.extend(separator.encode_utf16());
         }
         result.push(digit as u16);
         remaining -= 1;
