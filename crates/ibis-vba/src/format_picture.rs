@@ -503,10 +503,10 @@ fn append_literal(result: &mut Vec<u16>, token: &Token, regional: &Regional) -> 
                 .encode_utf16(&mut [0; 2]),
         ),
         Token::DateSeparator => {
-            result.extend_from_slice(regional.date_separator().encode_utf16(&mut [0; 2]))
+            result.extend(regional.date_separator().encode_utf16())
         }
         Token::TimeSeparator => {
-            result.extend_from_slice(regional.time_separator().encode_utf16(&mut [0; 2]))
+            result.extend(regional.time_separator().encode_utf16())
         }
         _ => return Err((5, "Unsupported literals in VBA Format picture")),
     }

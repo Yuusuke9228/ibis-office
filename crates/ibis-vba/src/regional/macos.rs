@@ -292,8 +292,8 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         date_patterns: [short_picture, long_picture],
         medium_date_pattern,
         two_digit_year_max: None,
-        date_separator,
-        time_separator,
+        date_separator: date_separator.to_string(),
+        time_separator: time_separator.to_string(),
         clock: Some(clock),
         months: [month_symbols(full_months)?, month_symbols(short_months)?],
         weekdays: [

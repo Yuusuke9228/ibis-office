@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Datelike, Days, Local, Months, NaiveDate, NaiveTime, TimeDelta, Timelike};
 
 use crate::regional::{DateOrder, Regional};
@@ -97,6 +99,25 @@ fn named_month(text: &str) -> Option<i32> {
         .map(|index| index as i32 + 1)
 }
 
+fn normalize_separator<'a>(
+    text: &'a str,
+    separator: Option<&str>,
+    standard: &str,
+) -> (Cow<'a, str>, Option<char>) {
+    let Some(separator) = separator.filter(|separator| !separator.is_empty()) else {
+        return (Cow::Borrowed(text), None);
+    };
+    if separator.chars().nth(1).is_none() {
+        return (Cow::Borrowed(text), separator.chars().next());
+    }
+    let text = if text.contains(separator) {
+        Cow::Owned(text.replace(separator, standard))
+    } else {
+        Cow::Borrowed(text)
+    };
+    (text, None)
+}
+
 fn parse_date(
     text: &str,
     order: DateOrder,
@@ -113,7 +134,8 @@ fn parse_date(
     };
     let hijri = adjustment.is_some();
     let window_end = regional.map_or(2029, Regional::two_digit_year_max);
-    let regional_separator = regional.map(Regional::date_separator);
+    let (text, regional_separator) =
+        normalize_separator(text, regional.map(Regional::date_separator), "/");
     let dots = regional_separator == Some('.') && !text.chars().any(char::is_alphabetic);
     let punctuation = |ch| {
         matches!(ch, '/' | '-' | ',')
@@ -288,7 +310,8 @@ fn parse_time(text: &str, japanese: bool, regional: Option<&Regional>) -> Option
             })
             .unwrap_or((&text, None))
     });
-    let local_separator = regional.map(Regional::time_separator);
+    let (digits, local_separator) =
+        normalize_separator(digits, regional.map(Regional::time_separator), ":");
     let parts = digits
         .split(|ch| matches!(ch, ':' | '.') || local_separator == Some(ch))
         .map(|part| part.trim().parse::<u32>())
@@ -891,12 +914,12 @@ impl DatePicture {
                     continue;
                 }
                 DatePictureItem::DateSeparator => {
-                    text.extend_from_slice(regional.date_separator().encode_utf16(&mut [0; 2]));
+                    text.extend(regional.date_separator().encode_utf16());
                     after_hour = false;
                     continue;
                 }
                 DatePictureItem::TimeSeparator => {
-                    text.extend_from_slice(regional.time_separator().encode_utf16(&mut [0; 2]));
+                    text.extend(regional.time_separator().encode_utf16());
                     continue;
                 }
                 DatePictureItem::Token { pattern, original } => (*pattern, original),

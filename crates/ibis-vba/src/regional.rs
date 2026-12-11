@@ -75,8 +75,8 @@ struct LocaleConventions {
     #[cfg(windows)]
     era_calendar: Option<windows::EraCalendar>,
     two_digit_year_max: Option<i32>,
-    date_separator: char,
-    time_separator: char,
+    date_separator: String,
+    time_separator: String,
     clock: Option<ClockConventions>,
     months: [[String; 12]; 2],
     weekdays: [[String; 7]; 2],
@@ -575,7 +575,7 @@ impl Regional {
         };
         let mut text = date.format(pattern).to_string();
         if !long {
-            text = text.replace('/', &self.date_separator().to_string());
+            text = text.replace('/', self.date_separator());
         }
         Ok(text)
     }
@@ -939,27 +939,27 @@ impl Regional {
         };
         time.format(pattern)
             .to_string()
-            .replace(':', &self.time_separator().to_string())
+            .replace(':', self.time_separator())
     }
 
-    pub(crate) fn date_separator(&self) -> char {
+    pub(crate) fn date_separator(&self) -> &str {
         self.overrides.as_ref().map_or_else(
             || {
                 match (self.language, self.date_order) {
-                    (Language::German | Language::Korean | Language::Turkish, _) => '.',
+                    (Language::German | Language::Korean | Language::Turkish, _) => ".",
                     (Language::Dutch | Language::Swedish, _)
-                    | (Language::French, DateOrder::YearMonthDay) => '-',
-                    _ => '/',
+                    | (Language::French, DateOrder::YearMonthDay) => "-",
+                    _ => "/",
                 }
             },
-            |settings| settings.date_separator,
+            |settings| settings.date_separator.as_str(),
         )
     }
 
-    pub(crate) fn time_separator(&self) -> char {
+    pub(crate) fn time_separator(&self) -> &str {
         self.overrides
             .as_ref()
-            .map_or(':', |settings| settings.time_separator)
+            .map_or(":", |settings| settings.time_separator.as_str())
     }
 
     pub(crate) fn format_medium_time(&self, time: NaiveTime) -> String {
@@ -1107,8 +1107,8 @@ impl Regional {
                 text(if index < 8 { letter } else { letter.to_ascii_lowercase() })
             }
             15 => text(';'),
-            17 => text(self.date_separator()),
-            18 => text(self.time_separator()),
+            17 => Value::Text(self.date_separator().into()),
+            18 => Value::Text(self.time_separator().into()),
             25 => Value::Text(self.overrides.as_ref().map_or_else(
                 || self.currency_symbols.first().copied().unwrap_or_default(),
                 |settings| settings.currency_symbol.as_str(),
@@ -2144,8 +2144,8 @@ mod tests {
             #[cfg(windows)]
             era_calendar: None,
             two_digit_year_max: Some(2049),
-            date_separator: '-',
-            time_separator: '.',
+            date_separator: "-".into(),
+            time_separator: ".".into(),
             clock: Some(ClockConventions {
                 picture: String::new(),
                 twenty_four_hour: false,
@@ -2260,8 +2260,8 @@ mod tests {
             Some(".1.50-:/".into())
         );
         let overrides = settings.overrides.as_mut().unwrap();
-        overrides.date_separator = '·';
-        overrides.time_separator = '∶';
+        overrides.date_separator = "·".into();
+        overrides.time_separator = "∶".into();
         assert_eq!(settings.format_date(date, false).unwrap(), "29·02·2024");
         let time = chrono::NaiveTime::from_hms_opt(16, 5, 6).unwrap();
         assert_eq!(settings.format_time(time, true), "p.m. 04∶05∶06");
@@ -2273,6 +2273,30 @@ mod tests {
             );
         }
         assert!(crate::date::parse_localized("29··02·2024", &settings).is_err());
+        let overrides = settings.overrides.as_mut().unwrap();
+        overrides.date_separator = "·/·".into();
+        overrides.time_separator = "∶.".into();
+        let date_picture = crate::date::DatePicture::parse(r"dd/mm/yyyy hh:mm:ss AMPM \:\/").unwrap();
+        assert_eq!(
+            date_picture.format(serial, &settings, 0, 1).unwrap(),
+            "29·/·02·/·2024 04∶.05∶.06 p.m. :/"
+        );
+        let numeric_picture = crate::format_picture::NumericPicture::parse(r":0.00/\:\/").unwrap();
+        assert_eq!(
+            numeric_picture.format(&Value::Double(1.5), &settings).unwrap(),
+            Some("∶.1.50·/·:/".into())
+        );
+        assert_eq!(settings.worksheet_international(17), Some(Value::Text("·/·".into())));
+        assert_eq!(settings.worksheet_international(18), Some(Value::Text("∶.".into())));
+        assert_eq!(settings.format_time(time, false), "16∶.05");
+        assert_eq!(
+            crate::date::parse_localized("29·/·02·/·2024 p.m. 04∶.05∶.06", &settings).unwrap(),
+            serial
+        );
+        assert!(crate::date::parse_localized("29·/·02·/·2024 16∶.∶.05", &settings).is_err());
+        let overrides = settings.overrides.as_mut().unwrap();
+        overrides.date_separator = "·".into();
+        overrides.time_separator = "∶".into();
         settings.hijri = Some(0);
         let hijri = settings.format_date(date, false).unwrap();
         assert!(hijri.contains('·'));

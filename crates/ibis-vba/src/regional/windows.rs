@@ -159,10 +159,12 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
             .map(|kind| text(kind).unwrap_or_default()),
         era_calendar,
         two_digit_year_max: two_digit_year_max(name),
-        date_separator: single_char(&text(LOCALE_SDATE)?).unwrap_or('/'),
+        date_separator: text(LOCALE_SDATE)
+            .filter(|separator| !separator.is_empty())
+            .unwrap_or_else(|| "/".into()),
         time_separator: text(LOCALE_STIME)
-            .and_then(|text| single_char(&text))
-            .unwrap_or(':'),
+            .filter(|separator| !separator.is_empty())
+            .unwrap_or_else(|| ":".into()),
         clock: match text(LOCALE_ITIME).as_deref() {
             Some(mode @ ("0" | "1")) => Some(ClockConventions {
                 picture: text(LOCALE_STIMEFORMAT).unwrap_or_default(),

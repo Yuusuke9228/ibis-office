@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- VBA regional date and time separators now retain multiple characters. Custom numeric and date pictures, date parsing and Application.International share the full separators while escaped literals stay as written. The runtime regression passed (target/vba-gates-14/VbaMultiCharacterPictureSeparators.log). Windows accepts multi-character separators through NLS. Native Excel comparison remains open. See [LOCALE_SDATE](https://learn.microsoft.com/en-us/windows/win32/intl/locale-sdate) and [LOCALE_STIME](https://learn.microsoft.com/en-us/windows/win32/intl/locale-stime-constants).
+
 - VBA editor completion and definition navigation now expose public project procedures on worksheet and workbook code names, including a custom workbook code name. Built-in Excel members still resolve through that same receiver. The source-navigation regression passed (target/vba-gates-14/ParallelGatesBatch9.log).
 
 - VBA debugger expressions can inspect stored array elements on classes and records. LBound and UBound read the existing array dimensions without evaluating getters. The runtime regression checks negative and nonzero bounds, invalid dimensions and the read-only behavior (target/vba-gates-14/ParallelGatesBatch9.log).
