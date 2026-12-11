@@ -1293,6 +1293,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("WrapText", "Variant"),
                     property("ShrinkToFit", "Variant"),
                     property("IndentLevel", "Variant"),
+                    property("InsertIndent", "(InsertAmount As Long)"),
                     property("Orientation", "Variant"),
                     property("Text", "Variant"),
                     property(
@@ -2560,6 +2561,7 @@ struct ProjectDefinitions {
     public: BTreeMap<String, Symbol>,
     controls: BTreeMap<String, (String, Kind)>,
     records: BTreeMap<String, RecordDeclaration>,
+    enumerations: BTreeMap<String, EnumDeclaration>,
 }
 
 impl EditorCompletions {
@@ -2641,6 +2643,7 @@ impl EditorCompletions {
                     public,
                     controls: form_controls(definition).map(|(_, name, kind)| (name.to_lowercase(), (name, kind))).collect(),
                     records: declarations.records,
+                    enumerations: declarations.enumerations,
                 }
             })
             .collect();
@@ -2766,6 +2769,7 @@ struct Symbols {
     procedures: BTreeMap<String, Symbol>,
     locals: BTreeMap<String, Symbol>,
     records: BTreeMap<String, RecordDeclaration>,
+    enumerations: BTreeMap<String, EnumDeclaration>,
     active_sub: Option<String>,
     procedure_body: Option<Range<usize>>,
 }
@@ -2774,6 +2778,12 @@ struct Symbols {
 struct RecordDeclaration {
     symbol: Symbol,
     fields: BTreeMap<String, Symbol>,
+}
+
+#[derive(Clone)]
+struct EnumDeclaration {
+    symbol: Symbol,
+    members: BTreeMap<String, Symbol>,
 }
 
 impl Symbols {
@@ -2897,8 +2907,8 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
     let mut procedure: Option<(usize, Option<String>)> = None;
     let mut locals = BTreeMap::new();
     let mut record: Option<RecordDeclaration> = None;
+    let mut enumeration: Option<EnumDeclaration> = None;
     for (start, line) in logical_lines(source) {
-        let offset = start + line.len();
         let Ok(tokens) = tokenize(line) else { continue };
         let count = tokens
             .iter()
@@ -2944,6 +2954,24 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 if let Some(mut symbol) = tokens.get(head + 1).and_then(|token| Symbol::from_token(token, start, None)) {
                     symbol.public = !private;
                     record = Some(RecordDeclaration { symbol, fields: BTreeMap::new() });
+                }
+                continue;
+            }
+            if let Some(current) = &mut enumeration {
+                if is_word(first, "End") && tokens.get(1).is_some_and(|token| is_word(token, "Enum")) {
+                    let current = enumeration.take().expect("open Enum declaration");
+                    result.enumerations.insert(current.symbol.name.to_lowercase(), current);
+                } else if (tokens.len() == 1 || tokens[1].kind == TokenKind::Operator("="))
+                    && let Some(member) = Symbol::from_token(first, start, None)
+                {
+                    current.members.insert(member.name.to_lowercase(), member);
+                }
+                continue;
+            }
+            if procedure.is_none() && declaration.is_some_and(|token| is_word(token, "Enum")) {
+                if let Some(mut symbol) = tokens.get(head + 1).and_then(|token| Symbol::from_token(token, start, None)) {
+                    symbol.public = !private;
+                    enumeration = Some(EnumDeclaration { symbol, members: BTreeMap::new() });
                 }
                 continue;
             }
@@ -3013,7 +3041,8 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 continue;
             }
             let dim = declaration.is_some_and(|token| is_word(token, "Dim"));
-            if head == 0 && !is_procedure && !dim {
+            let constant = declaration.is_some_and(|token| is_word(token, "Const"));
+            if head == 0 && !is_procedure && !dim && !constant {
                 continue;
             }
             let target = if procedure.is_some() {
@@ -3041,7 +3070,6 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                     _ => {}
                 }
             }
-            let constant = declaration.is_some_and(|token| is_word(token, "Const"));
             if !is_procedure
                 && let Some(mut symbol) = tokens
                     .get(head + usize::from(dim || constant))
@@ -3413,7 +3441,7 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
     if record_declaration(name, context, symbols).is_some() {
         return ReceiverType::Record(name.clone());
     }
-    if project_class(context, name) {
+    if project_class(context, name) || source_enum(name, context, symbols).is_some() {
         return kind;
     }
     if let Some(catalog) = reference_type(context, name) {
@@ -3606,6 +3634,66 @@ fn indexed_kind(kind: Kind) -> Kind {
 
 type Candidate = (String, String, CompletionItemKind);
 
+fn unique<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn visible_enumerations<'a>(
+    context: &'a ModuleContext,
+    symbols: &'a Symbols,
+) -> impl Iterator<Item = (&'a EnumDeclaration, Option<&'a ProjectDefinitions>)> {
+    symbols.enumerations.values().map(|declaration| (declaration, None)).chain(
+        context.project.iter().flat_map(|module| {
+            module.enumerations.values().filter_map(move |declaration| {
+                declaration.symbol.public.then_some((declaration, Some(module)))
+            })
+        }),
+    )
+}
+
+fn source_enum<'a>(
+    name: &str,
+    context: &'a ModuleContext,
+    symbols: &'a Symbols,
+) -> Option<(&'a EnumDeclaration, Option<&'a ProjectDefinitions>)> {
+    if let Some(local) = symbols.enumerations.get(name) {
+        return Some((local, None));
+    }
+    unique(visible_enumerations(context, symbols).filter(|(declaration, _)| {
+        declaration.symbol.name.eq_ignore_ascii_case(name)
+    }))
+}
+
+fn source_enum_receiver<'a>(
+    receiver: &Receiver<'_>,
+    context: &'a ModuleContext,
+    symbols: &'a Symbols,
+) -> Option<(&'a EnumDeclaration, Option<&'a ProjectDefinitions>)> {
+    let name = receiver.explicit_name()?.to_lowercase();
+    if symbols.declaration(&name).is_some()
+        || symbols.procedures.contains_key(&name)
+        || project_module(context, &name).is_some()
+    {
+        return None;
+    }
+    source_enum(&name, context, symbols)
+}
+
+fn source_enum_constant<'a>(
+    name: &str,
+    context: &'a ModuleContext,
+    symbols: &'a Symbols,
+) -> Option<(&'a Symbol, Option<&'a ProjectDefinitions>)> {
+    let local = unique(symbols.enumerations.values().filter_map(|declaration| declaration.members.get(name)));
+    if let Some(local) = local {
+        return Some((local, None));
+    }
+    unique(visible_enumerations(context, symbols).filter_map(|(declaration, owner)| {
+        declaration.members.get(name).map(|member| (member, owner))
+    }))
+}
+
 fn enum_scope<'a>(
     receiver: &Receiver<'_>,
     symbols: &Symbols,
@@ -3621,6 +3709,7 @@ fn enum_scope<'a>(
         || symbols.procedures.contains_key(&key)
         || project_class(context, &key)
         || project_module(context, &key).is_some()
+        || source_enum(&key, context, symbols).is_some()
     {
         return None;
     }
@@ -3877,6 +3966,10 @@ fn candidates(
             for record in module.records.values().filter(|record| record.symbol.public) {
                 insert(&record.symbol.name, "Type", CompletionItemKind::STRUCT);
             }
+        } else if let Some((enumeration, _)) = source_enum_receiver(&receiver, context, &symbols) {
+            for member in enumeration.members.values() {
+                insert(&member.name, &enumeration.symbol.name, CompletionItemKind::ENUM_MEMBER);
+            }
         } else if let Some(enums) = enum_scope(&receiver, &symbols, context) {
             for catalog in enums {
                 for member in catalog
@@ -4027,6 +4120,14 @@ fn candidates(
             if let Some(name) = context.current_class.as_ref().or(context.current_form.as_ref()) {
                 insert(name, "VBA", CompletionItemKind::CLASS);
             }
+            if !constructing {
+                for (enumeration, _) in visible_enumerations(context, &symbols) {
+                    let name = &enumeration.symbol.name;
+                    if source_enum(&name.to_lowercase(), context, &symbols).is_some() {
+                        insert(name, "VBA Enum", CompletionItemKind::ENUM);
+                    }
+                }
+            }
             for catalog in context.references.iter() {
                 insert(
                     &catalog.library,
@@ -4105,6 +4206,16 @@ fn candidates(
         }
         for symbol in public.into_values().flatten() {
             insert(&symbol.name, "VBA", CompletionItemKind::REFERENCE);
+        }
+        for (enumeration, _) in visible_enumerations(context, &symbols) {
+            for (name, member) in &enumeration.members {
+                if name.starts_with(prefix)
+                    && source_enum_constant(name, context, &symbols)
+                        .is_some_and(|(selected, _)| std::ptr::eq(selected, member))
+                {
+                    insert(&member.name, &enumeration.symbol.name, CompletionItemKind::ENUM_MEMBER);
+                }
+            }
         }
         for catalog in context
             .references
@@ -4476,6 +4587,7 @@ struct DefinitionUse<'a> {
     name: String,
     receiver: Option<Receiver<'a>>,
     type_name: bool,
+    enum_type_name: bool,
     module_qualifier: bool,
     origin: Range<usize>,
 }
@@ -4513,6 +4625,7 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
         name: word(token)?.to_lowercase(),
         receiver,
         type_name,
+        enum_type_name: previous.is_some_and(|keyword| keyword.eq_ignore_ascii_case("as")),
         module_qualifier,
         origin: line_start + token.range.start..line_start + token.range.end,
     })
@@ -4528,6 +4641,9 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
             lookup.name
         };
         if record_declaration(&name, context, &symbols).is_some() || project_class(context, &name) {
+            return None;
+        }
+        if source_enum(&name, context, &symbols).is_some() {
             return None;
         }
         if let Some(catalog) = reference_type(context, &name) {
@@ -4701,9 +4817,14 @@ fn definition_link(
         let position = lsp_types::Position::new(line, 0);
         (format!("vba://project-module/{}", module.module), lsp_types::Range::new(position, position))
     };
+    let source_link = |symbol: &Symbol, owner: Option<&ProjectDefinitions>| {
+        owner.map_or_else(|| current(symbol), |module| external(module, symbol))
+    };
     let (uri, target) = if lookup.type_name && lookup.receiver.is_none() {
         if let Some((record, owner)) = record_declaration(&lookup.name, context, &symbols) {
-            owner.map_or_else(|| current(&record.symbol), |module| external(module, &record.symbol))
+            source_link(&record.symbol, owner)
+        } else if lookup.enum_type_name && let Some((enumeration, owner)) = source_enum(&lookup.name, context, &symbols) {
+            source_link(&enumeration.symbol, owner)
         } else {
             let module = context.project.iter().find(|module| {
                 matches!(module.kind, ModuleKind::Class | ModuleKind::Form) && module.name == lookup.name
@@ -4723,6 +4844,10 @@ fn definition_link(
                 module.public.get(&lookup.name)?
             };
             external(module, symbol)
+        } else if !lookup.type_name
+            && let Some((enumeration, owner)) = source_enum_receiver(&receiver, context, &symbols)
+        {
+            source_link(enumeration.members.get(&lookup.name)?, owner)
         } else {
             match receiver.resolve(&text[..lookup.origin.start], &symbols, context)? {
                 ReceiverType::Me => current(
@@ -4765,9 +4890,14 @@ fn definition_link(
     {
         current(local)
     } else if lookup.module_qualifier {
-        module_link(project_module(context, &lookup.name)?)
+        if let Some(module) = project_module(context, &lookup.name) {
+            module_link(module)
+        } else {
+            let (enumeration, owner) = source_enum(&lookup.name, context, &symbols)?;
+            source_link(&enumeration.symbol, owner)
+        }
     } else {
-        let mut matches = context
+        let matches = context
             .project
             .iter()
             .filter(|module| module.kind == ModuleKind::Standard)
@@ -4777,11 +4907,12 @@ fn definition_link(
                     .get(&lookup.name)
                     .map(|symbol| (module, symbol))
             });
-        let (module, member) = matches.next()?;
-        if matches.next().is_some() {
-            return None;
+        if let Some((module, member)) = unique(matches) {
+            external(module, member)
+        } else {
+            let (member, owner) = source_enum_constant(&lookup.name, context, &symbols)?;
+            source_link(member, owner)
         }
-        external(module, member)
     };
     Some(lsp_types::LocationLink {
         origin_selection_range: Some(to_lsp(source, &lookup.origin)),
@@ -5226,6 +5357,15 @@ End Sub
             labels("Range(\"A1:A2\").AutoFill Range(\"A1:A5\"), xlGrowth"),
             ["xlGrowthTrend"]
         );
+    }
+
+    #[test]
+    fn range_insert_indent_completes_its_long_argument_signature() {
+        let source = "Range(\"A1\").InsertIn";
+        let (_, items) = candidates(source, source.len(), &ModuleContext::default()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].0, "InsertIndent");
+        assert_eq!(items[0].1, "(InsertAmount As Long)");
     }
 
     #[test]
@@ -6229,10 +6369,13 @@ End Function
         assert_eq!(definition(shadowed), None);
     }
 
-    #[test]
-    fn resolves_public_project_definitions_from_qualified_and_unqualified_calls() {
-        use super::{EditorCompletions, Module, ModuleKind, definition_link};
-        let make_module = |name: &str, kind, source: &str, draft: Option<&str>| Module {
+    fn definition_test_module(
+        name: &str,
+        kind: super::ModuleKind,
+        source: &str,
+        draft: Option<&str>,
+    ) -> super::Module {
+        super::Module {
             name: name.into(),
             kind,
             source: source.into(),
@@ -6242,7 +6385,13 @@ End Function
             design: None,
             form_objects: None,
             read_only: false,
-        };
+        }
+    }
+
+    #[test]
+    fn resolves_public_project_definitions_from_qualified_and_unqualified_calls() {
+        use super::{EditorCompletions, ModuleKind, definition_link};
+        let make_module = definition_test_module;
         let modules = [
             make_module("Current", ModuleKind::Standard, "", None),
             make_module(
@@ -6308,6 +6457,77 @@ Call Helpers.Build()", "Helpers").unwrap();
         assert!(link_at("Dim Helpers As Object\nCall Helpers.Build()", "Build").is_none());
         assert!(link_at("Call Obj.Helpers.Build()", "Build").is_none());
         assert!(link_at("Call Helpers.Old()", "Old").is_none());
+    }
+
+    #[test]
+    fn source_enumerations_complete_and_navigate_with_project_visibility() {
+        use super::{CompletionItemKind, EditorCompletions, ModuleKind, definition_link};
+        let definitions = "Enum JobState\r\n    JobPending = 1\r\n    JobDone\r\nEnd Enum\r\nPrivate Enum JobHidden\r\n    JobSecret\r\nEnd Enum";
+        let duplicate = "Public Enum AnotherState\n    JobPending\nEnd Enum";
+        let modules = [
+            definition_test_module("Main", ModuleKind::Standard, "", None),
+            definition_test_module("Types", ModuleKind::Standard, definitions, None),
+            definition_test_module("Duplicate", ModuleKind::Standard, duplicate, None),
+        ];
+        let provider = EditorCompletions::default();
+        provider.set_project(&modules, 0);
+        let context = provider.context.borrow();
+        let link_at = |body: &str, token: &str| {
+            let source = format!("Sub Run()\n{body}\nEnd Sub");
+            definition_link(
+                &ropey::Rope::from_str(&source),
+                source.rfind(token).unwrap() + 1,
+                &context,
+            )
+        };
+        for (expression, token, line) in [
+            ("Dim state As JobState", "JobState", 0),
+            ("Debug.Print JobState.JobPending", "JobState", 0),
+            ("Debug.Print JobState. _\r\n JobPending", "JobPending", 1),
+            ("Debug.Print JobDone", "JobDone", 2),
+        ] {
+            let link = link_at(expression, token).unwrap();
+            assert_eq!(link.target_uri.as_str(), "vba://project-module/1");
+            assert_eq!(link.target_range.start.line, line);
+        }
+        for (expression, token) in [
+            ("Debug.Print JobPending", "JobPending"),
+            ("Debug.Print JobState.JobSecret", "JobSecret"),
+            ("Debug.Print JobHidden.JobSecret", "JobSecret"),
+            ("Dim state As Types.JobState", "JobState"),
+            ("Dim state As New JobState", "JobState"),
+            ("Dim JobState As Object\nDebug.Print JobState.JobDone", "JobDone"),
+        ] {
+            assert!(link_at(expression, token).is_none(), "{expression}");
+        }
+        let local = link_at("Const JobDone = 8\nDebug.Print JobDone", "JobDone").unwrap();
+        assert_eq!(local.target_uri.as_str(), "vba://current-module");
+        assert_eq!(local.target_range.start.line, 1);
+
+        for (expression, expected) in [
+            ("Dim state As Job", vec!["JobState"]),
+            ("Dim state As New Job", vec![]),
+            ("Debug.Print JobState.", vec!["JobDone", "JobPending"]),
+            ("Debug.Print Job", vec!["JobDone"]),
+        ] {
+            let source = format!("Sub Run()\n{expression}\nEnd Sub");
+            let caret = source.find(expression).unwrap() + expression.len();
+            let (_, items) = super::candidates(&source, caret, &context).unwrap();
+            let enums = items.iter().filter_map(|(name, _, kind)| {
+                matches!(*kind, CompletionItemKind::ENUM | CompletionItemKind::ENUM_MEMBER)
+                    .then_some(name.as_str())
+            }).collect::<Vec<_>>();
+            assert_eq!(enums, expected, "{expression}");
+        }
+
+        let source = format!("{definitions}\nSub Run()\nDebug.Print JobSecret\nEnd Sub");
+        let link = definition_link(
+            &ropey::Rope::from_str(&source),
+            source.rfind("JobSecret").unwrap() + 1,
+            &ModuleContext::default(),
+        ).unwrap();
+        assert_eq!(link.target_uri.as_str(), "vba://current-module");
+        assert_eq!(link.target_range.start.line, 5);
     }
 
     #[test]

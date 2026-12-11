@@ -9095,6 +9095,7 @@ impl Host for WorksheetHost<'_> {
                         | "indentlevel"
                         | "orientation"
                         | "text"
+                        | "insertindent"
                         | "hasformula"
                         | "hasarray"
                         | "formulaarray"
@@ -9672,6 +9673,7 @@ impl Host for WorksheetHost<'_> {
             ("specialcells", Some("Range")) => &["type", "value"],
             ("rowdifferences" | "columndifferences", Some("Range")) => &["comparison"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
+            ("insertindent", Some("Range")) => &["insertamount"],
             ("additem", Some("ListBox" | "ComboBox")) => &["item", "varindex"],
             ("list", Some("ListBox" | "ComboBox")) => &["row", "column"],
             ("column", Some("ListBox" | "ComboBox")) => &["column", "row"],
@@ -10307,6 +10309,10 @@ impl Host for WorksheetHost<'_> {
         }
         if name == "consolidate" && range.view != RangeView::Areas {
             return self.consolidate_range(&range, arguments);
+        if name == "insertindent" && range.view != RangeView::Areas {
+            self.insert_range_indent(&range, arguments)?;
+            return Ok(Some(Value::Empty));
+        }
         }
         if name == "advancedfilter" && range.view != RangeView::Areas {
             return self.advanced_filter(&range, arguments);

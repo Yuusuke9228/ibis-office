@@ -383,6 +383,44 @@ impl WorksheetHost<'_> {
         self.apply_range_format(range, Some(property.change(value)?))
     }
 
+    pub(super) fn insert_range_indent(
+        &mut self,
+        range: &RangeObject,
+        arguments: &[Value],
+    ) -> Result<(), HostError> {
+        let value = match arguments {
+            [] | [Value::Missing] => return Err(HostError::new(449, "InsertAmount is required")),
+            [value] => value,
+            _ => return Err(HostError::new(450, "Range.InsertIndent takes one argument")),
+        };
+        let amount = range_geometry_argument(Some(value))?
+            .ok_or_else(|| HostError::new(449, "InsertAmount is required"))?;
+        let count = self.format_count(range)?;
+        if amount == 0 {
+            return Ok(());
+        }
+        let sheet = self.sheet(range.worksheet)?;
+        let default_indent = self.staged.presentation().workbook.as_ref()
+            .and_then(|book| book.default_style.as_ref()).map_or(0, |style| style.indent);
+        let mut groups: BTreeMap<u32, Vec<_>> = BTreeMap::new();
+        for (row, column) in range_cells(&range.areas) {
+            let indent = sheet.cell(row, column).and_then(|cell| sheet.styles.get(cell.style as usize))
+                .map_or(default_indent, |style| style.indent);
+            let result = i64::from(indent).checked_add(amount)
+                .filter(|value| (0..=15).contains(value))
+                .ok_or_else(|| HostError::new(1004, "Range.InsertIndent would exceed the range 0 to 15"))?;
+            groups.entry(result as u32).or_default().push((row, column));
+        }
+        let commands = groups.into_iter().map(|(level, cells)| {
+            Command::Sheet(SheetCommand::SetFormat {
+                sheet: range.worksheet,
+                ranges: ranges_from_cells(cells),
+                change: StyleChange::IndentLevel(level),
+            })
+        }).collect();
+        self.write_formats(commands, count)
+    }
+
     pub(super) fn effective_format(&self, sheet: &ibis_doc_model::Sheet) -> Result<Option<(ibis_doc_model::Sheet, crate::conditional::Overlay)>, HostError> {
         let mut remaining = MAX_RANGE_INSPECT_CELLS;
         let grid = CellRange {
@@ -778,6 +816,44 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::{WorkbookMacroError, run_workbook_macro};
+
+    #[test]
+    fn vba_range_insert_indent_offsets_each_cell_atomically_and_round_trips() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = r#"
+Sub IndentCells()
+    Range("A1").IndentLevel = 2
+    Range("B1").IndentLevel = 15
+    Range("C1").IndentLevel = 4
+    Range("A1,C1").InsertIndent InsertAmount:=2
+    On Error Resume Next
+    Range("A1:B1").InsertIndent 1
+    Debug.Print Err.Number
+    Err.Clear
+    Range("A1").InsertIndent -5
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Range("C1").InsertIndent -6
+    ReadIndent
+End Sub
+Sub ReadIndent()
+    Debug.Print Range("A1").IndentLevel, Range("B1").IndentLevel, Range("C1").IndentLevel
+End Sub
+"#;
+        let mut document = Document::new(opened.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, sheet, source, "IndentCells", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004", "1004", "4	15	0"]);
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let result = run_workbook_macro(&mut document, sheet, source, "ReadIndent", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["0	0	0"]);
+        let mut reopened = Document::new(open(bytes).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, source, "ReadIndent", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["4	15	0"]);
+    }
 
     #[test]
     fn vba_display_format_reads_live_conditional_styles_and_rejects_assignment() {
