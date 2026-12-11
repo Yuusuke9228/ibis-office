@@ -9,10 +9,10 @@ use std::{
 use ibis_doc_model::{Presentation, SlideId};
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
-use crate::vba_inspector::live_form::{ControlAction, ModalFormAction, apply_control_action};
+use crate::vba_inspector::live_form::{ControlAction, ModalFormAction, apply_control_action, form_tab_target};
 
 use super::{
-    CONTROL_HANDLE_MASK, CONTROLS_HANDLE_MASK, ControlKind, FORM_OBJECT, RuntimeControl,
+    CONTROL_HANDLE_MASK, CONTROLS_HANDLE_MASK, ControlKind, FORM_OBJECT, FormFocusSelection, RuntimeControl,
     RuntimeForm, WorksheetHost, form_fonts, tab_strip,
 };
 
@@ -69,6 +69,7 @@ struct FocusTransition {
     previous: usize,
     target: usize,
     action: Option<FocusAction>,
+    selection: Option<FormFocusSelection>,
 }
 
 struct CancelDecision {
@@ -165,6 +166,11 @@ pub(super) struct Target {
     pub local: ObjectHandle,
 }
 
+enum KeyInputResult {
+    Report(Arc<AtomicI16>),
+    Tab { origin: Option<usize>, backwards: bool },
+}
+
 #[derive(Default)]
 pub(super) struct Registry {
     pub designs: Option<Arc<Designs>>,
@@ -174,7 +180,7 @@ pub(super) struct Registry {
     by_target: BTreeMap<(u64, u64), ObjectHandle>,
     updating_focus: BTreeMap<u64, PendingFocus>,
     entering: BTreeMap<u64, PendingEnter>,
-    key_input_results: BTreeMap<u64, Arc<AtomicI16>>,
+    key_input_results: BTreeMap<u64, KeyInputResult>,
 }
 
 impl Registry {
@@ -328,20 +334,30 @@ impl Registry {
         })
     }
 
-    pub(super) fn finish_key_argument(&mut self, event: &HostEvent, succeeded: bool) {
+    fn finish_key_argument(&mut self, event: &HostEvent, succeeded: bool) -> Option<(u64, usize)> {
         if let Some(id) = Self::event_instance(event)
             && let Some(Value::Object(object)) = event.arguments.first()
         {
-            let code = self.instances.get_mut(&id)
+            let result = self.key_input_results.remove(&object.0);
+            let form = self.instances.get_mut(&id)
                 .filter(|form| form.return_integer.is_some_and(|(handle, _)| handle == *object))
-                .and_then(|form| form.finish_key_event());
-            if let Some(result) = self.key_input_results.remove(&object.0)
-                && succeeded
-                && let Some(code) = code
-            {
-                result.store(code, Ordering::Relaxed);
+                .map(Box::as_mut);
+            if let Some(form) = form && let Some(code) = form.finish_key_event() && succeeded {
+                match result {
+                    Some(KeyInputResult::Report(result)) => result.store(code, Ordering::Relaxed),
+                    Some(KeyInputResult::Tab { origin, backwards }) if code != 0 => {
+                        if form.focus.active.filter(|&index| form.control_enabled(index)).is_none_or(|active| Some(active) == origin)
+                            && let Some(target) = form_tab_target(form, origin, backwards)
+                            && Some(target) != origin
+                        {
+                            return Some((id, target));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+        None
     }
 
     pub(super) fn object_type(&self, target: Target) -> Option<&'static str> {
@@ -454,10 +470,15 @@ impl WorksheetHost<'_> {
             ModalFormAction::ScrollViewport { .. } | ModalFormAction::PositionViewport { .. } => {
                 return self.with_program_form(instance, |host| host.apply_viewport_action(action));
             }
-            ModalFormAction::Focus(target) => return self.change_program_form_focus(instance, target, None),
-            ModalFormAction::KeyUp { control, code, shift } => {
+            ModalFormAction::Focus(target) => return self.change_program_form_focus(instance, target, None, None),
+            ModalFormAction::KeyUp { control, code, shift, after_tab_navigation } => {
                 return self.with_program_form(instance, |host| {
                     let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
+                    let control = if after_tab_navigation {
+                        form.focus.active.filter(|&index| form.control_enabled(index)).or(control)
+                    } else {
+                        control
+                    };
                     let name = match control {
                         Some(index) if form.control_enabled(index) => form.controls[index].name.as_str(),
                         Some(_) => return Ok(()),
@@ -475,33 +496,17 @@ impl WorksheetHost<'_> {
                 });
             }
             ModalFormAction::KeyInput { control, code, shift, result } => {
-                return self.with_program_form(instance, |host| {
-                    let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
-                    let name = match control {
-                        Some(index) if form.control_enabled(index)
-                            && (shift.is_some() || !form.controls[index].editing.locked) => form.controls[index].name.as_str(),
-                        Some(_) => return Ok(()),
-                        None => "UserForm",
-                    };
-                    let event = if shift.is_some() { "KeyDown" } else { "KeyPress" };
-                    let procedure = format!("{name}_{event}");
-                    let key = form.begin_key_event(code)?;
-                    if let Value::Object(handle) = key {
-                        host.ranges.program_forms.key_input_results.insert(handle.0, result);
-                    }
-                    let mut arguments = vec![key];
-                    arguments.extend(shift.map(Value::Integer));
-                    host.pending_events.push(HostEvent {
-                        procedure,
-                        arguments,
-                        route: None,
-                        context: None,
-                    });
-                    Ok(())
-                });
+                return self.queue_form_key_input(instance, control, code, shift, KeyInputResult::Report(result));
+            }
+            ModalFormAction::TabKey { focused, shift } => {
+                let form = self.ranges.program_forms.instances.get(&instance).ok_or_else(unavailable)?;
+                let origin = form.focus.active.filter(|&index| form.control_enabled(index))
+                    .or_else(|| focused.filter(|&index| form.control_enabled(index)));
+                let result = KeyInputResult::Tab { origin, backwards: shift & 1 != 0 };
+                return self.queue_form_key_input(instance, origin, 9, Some(shift), result);
             }
             ModalFormAction::FocusedControl { index, action, focus: Some(target) } => {
-                return self.change_program_form_focus(instance, target, Some(FocusAction { index, action }));
+                return self.change_program_form_focus(instance, target, Some(FocusAction { index, action }), None);
             }
             ModalFormAction::Control(index, action)
             | ModalFormAction::FocusedControl { index, action, focus: None } => (index, action),
@@ -600,8 +605,32 @@ impl WorksheetHost<'_> {
         })
     }
 
+    fn queue_form_key_input(
+        &mut self, instance: u64, control: Option<usize>, code: i16, shift: Option<i16>, result: KeyInputResult,
+    ) -> Result<(), HostError> {
+        self.with_program_form(instance, |host| {
+            let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
+            let name = match control {
+                Some(index) if form.control_enabled(index)
+                    && (shift.is_some() || !form.controls[index].editing.locked) => form.controls[index].name.as_str(),
+                Some(_) => return Ok(()),
+                None => "UserForm",
+            };
+            let event = if shift.is_some() { "KeyDown" } else { "KeyPress" };
+            let procedure = format!("{name}_{event}");
+            let key = form.begin_key_event(code)?;
+            if let Value::Object(handle) = key {
+                host.ranges.program_forms.key_input_results.insert(handle.0, result);
+            }
+            let mut arguments = vec![key];
+            arguments.extend(shift.map(Value::Integer));
+            host.pending_events.push(HostEvent { procedure, arguments, route: None, context: None });
+            Ok(())
+        })
+    }
+
     fn change_program_form_focus(
-        &mut self, instance: u64, target: usize, action: Option<FocusAction>,
+        &mut self, instance: u64, target: usize, action: Option<FocusAction>, selection: Option<FormFocusSelection>,
     ) -> Result<(), HostError> {
         let registry = &mut self.ranges.program_forms;
         let form = registry.instances.get_mut(&instance).ok_or_else(unavailable)?;
@@ -630,10 +659,10 @@ impl WorksheetHost<'_> {
                 Some(original) => FocusCallback::BeforeUpdate { decision, original },
                 None => FocusCallback::Exit(decision),
             };
-            self.queue_program_form_focus(instance, FocusTransition { previous, target, action }, callback);
+            self.queue_program_form_focus(instance, FocusTransition { previous, target, action, selection }, callback);
             Ok(())
         } else {
-            self.enter_program_form_control(instance, target, action)
+            self.enter_program_form_control(instance, target, action, selection)
         }
     }
 
@@ -656,10 +685,13 @@ impl WorksheetHost<'_> {
     }
 
     fn enter_program_form_control(
-        &mut self, instance: u64, target: usize, action: Option<FocusAction>,
+        &mut self, instance: u64, target: usize, action: Option<FocusAction>, selection: Option<FormFocusSelection>,
     ) -> Result<(), HostError> {
         let registry = &mut self.ranges.program_forms;
         let form = registry.instances.get_mut(&instance).ok_or_else(unavailable)?;
+        if selection.is_some() && form.request_control_focus(target) {
+            form.focus.requested_selection = selection;
+        }
         if let Some(procedure) = form.enter_control(target) {
             if let Some(action) = action {
                 registry.entering.insert(instance, PendingEnter { procedure: procedure.clone(), action });
@@ -672,6 +704,15 @@ impl WorksheetHost<'_> {
             });
         } else if let Some(FocusAction { index, action }) = action {
             self.apply_program_form_action(instance, ModalFormAction::Control(index, action))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_program_form_key(
+        &mut self, event: &HostEvent, succeeded: bool,
+    ) -> Result<(), HostError> {
+        if let Some((instance, target)) = self.ranges.program_forms.finish_key_argument(event, succeeded) {
+            self.change_program_form_focus(instance, target, None, Some(FormFocusSelection::Tab))?;
         }
         Ok(())
     }
@@ -702,7 +743,7 @@ impl WorksheetHost<'_> {
                         self.queue_program_form_focus(instance, transition, FocusCallback::Exit(CancelDecision::new()?));
                     }
                     FocusCallback::Exit(_) => {
-                        self.enter_program_form_control(instance, transition.target, transition.action)?;
+                        self.enter_program_form_control(instance, transition.target, transition.action, transition.selection)?;
                     }
                 }
             }

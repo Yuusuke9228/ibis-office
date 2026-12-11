@@ -1302,6 +1302,93 @@ End Sub
     }
 
     #[test]
+    fn vba_debugger_modal_tab_waits_for_cancellable_key_down_and_routes_release() {
+        use super::super::{inspect_project, writer, form::{ControlEdit, NewControl}, live_form::ModalFormAction};
+        use crate::vba_host::FormFocusSelection;
+
+        let mut bytes = writer::create_workbook_project(
+            "Sub Main()\nUserForm1.Show\nDebug.Print \"after\"\nEnd Sub", "ThisWorkbook", &[],
+        ).and_then(writer::append_blank_form).unwrap();
+        for _ in 0..2 {
+            bytes = writer::edit_form_controls(bytes, "UserForm1", &ControlEdit::Append(NewControl::TextBox)).unwrap();
+        }
+        let mut modules = inspect_project(bytes).unwrap();
+        let form = modules.iter_mut().find(|module| module.kind == ModuleKind::Form).unwrap();
+        form.draft = Some(r#"
+Private attempts As Integer
+Private exits As Integer
+Private Sub UserForm_Activate()
+    Me.TextBox1.SetFocus
+End Sub
+Private Sub TextBox1_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As MSForms.fmShiftState)
+    attempts = attempts + 1
+    Debug.Print "first", KeyCode.Value, Shift
+    If attempts = 1 Then KeyCode.Value = 0
+End Sub
+Private Sub TextBox1_Enter()
+    Debug.Print "enter first"
+End Sub
+Private Sub TextBox1_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    exits = exits + 1
+    Debug.Print "leave first"
+    If exits = 1 Then Cancel.Value = True
+End Sub
+Private Sub TextBox2_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As MSForms.fmShiftState)
+    Debug.Print "second", KeyCode.Value, Shift
+End Sub
+Private Sub TextBox2_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As MSForms.fmShiftState)
+    Debug.Print "release", KeyCode.Value, Shift
+End Sub
+Private Sub TextBox2_Enter()
+    Debug.Print "enter second"
+End Sub
+Private Sub TextBox2_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    Debug.Print "leave second"
+End Sub
+"#.into());
+        let current = modules.iter().position(|module| module.kind == ModuleKind::Standard).unwrap();
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let (_run, updates) = debugger::start_project(
+            document, sheet, None, "Main".into(), debugger::DebugSettings::default(),
+            debugger::Launch::Continue, super::project_loader(&modules, current, Vec::new(), Default::default()),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let prompt = || match next() {
+            DebugMessage::UserForm { form, response, .. } => (form, response),
+            other => panic!("expected modal UserForm, got {other:?}"),
+        };
+        let (mut form, response) = prompt();
+        assert_eq!(form.take_requested_focus(), Some(0));
+        response.send(ModalFormAction::Focus(0)).unwrap();
+        let (_, response) = prompt();
+        response.send(ModalFormAction::TabKey { focused: Some(0), shift: 0 }).unwrap();
+        let (mut form, response) = prompt();
+        assert_eq!(form.take_requested_focus(), None);
+        assert_eq!(form.active_control(None), Some(0));
+        response.send(ModalFormAction::TabKey { focused: Some(0), shift: 0 }).unwrap();
+        let (mut form, response) = prompt();
+        assert_eq!(form.take_requested_focus(), Some(0));
+        assert_eq!(form.active_control(None), Some(0));
+        response.send(ModalFormAction::TabKey { focused: Some(0), shift: 0 }).unwrap();
+        let (mut form, response) = prompt();
+        assert_eq!(form.take_requested_focus_with_selection(), Some((1, Some(FormFocusSelection::Tab))));
+        response.send(ModalFormAction::KeyUp {
+            control: Some(0), code: 9, shift: 0, after_tab_navigation: true,
+        }).unwrap();
+        let (_, response) = prompt();
+        response.send(ModalFormAction::TabKey { focused: Some(0), shift: 1 }).unwrap();
+        let (mut form, response) = prompt();
+        assert_eq!(form.take_requested_focus_with_selection(), Some((0, Some(FormFocusSelection::Tab))));
+        response.send(ModalFormAction::Close).unwrap();
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output))
+            if output == concat!(
+                "enter first\nfirst\t9\t0\nfirst\t9\t0\nleave first\nfirst\t9\t0\nleave first\n",
+                "enter second\nrelease\t9\t0\nsecond\t9\t1\nleave second\nenter first\nafter",
+            )));
+    }
+
+    #[test]
     fn vba_inspector_debugger_run_to_cursor_matches_only_the_selected_module() {
         let module = |name: &str, source: &str| Module {
             code_page: 1252,

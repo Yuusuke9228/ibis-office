@@ -160,8 +160,9 @@ pub(crate) enum ModalFormAction {
     QueueOverflow,
     ScrollViewport { parent: Option<usize>, actions: [i32; 2], delta: [f64; 2] },
     PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
-    KeyUp { control: Option<usize>, code: i16, shift: i16 },
+    KeyUp { control: Option<usize>, code: i16, shift: i16, after_tab_navigation: bool },
     KeyInput { control: Option<usize>, code: i16, shift: Option<i16>, result: Arc<AtomicI16> },
+    TabKey { focused: Option<usize>, shift: i16 },
     Control(usize, ControlAction),
     Focus(usize),
     FocusedControl {
@@ -2691,8 +2692,10 @@ impl SlideEditor {
         {
             return false;
         }
-        let Some(form) = self.wb_mut().panels.vba_inspector.as_mut()
-            .and_then(|panel| panel.program_form_at_mut(window))
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut()
+        else { return false };
+        let is_modal = panel.debug_form.is_some() && panel.native_modeless_form(window).is_none();
+        let Some(form) = panel.program_form_at_mut(window)
         else { return false };
         let focused = form.focused_control(window, cx);
         if let Some(index) = focused {
@@ -2735,6 +2738,10 @@ impl SlideEditor {
                 form.enter_release_target = Some(index);
             }
             self.inspected_vba_form_action(index, ControlAction::Click, window, cx);
+            return true;
+        }
+        if is_modal && key.key == "tab" {
+            form.respond(ModalFormAction::TabKey { focused, shift: forms_shift_state(key.modifiers) });
             return true;
         }
         if key.key == "tab" || (key.key == "enter" && focused.is_some_and(|index| {
@@ -2808,6 +2815,7 @@ impl SlideEditor {
         }
         let Some(code) = forms_key_code(&event.keystroke.key) else { return };
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        let is_modal = panel.debug_form.is_some() && panel.native_modeless_form(window).is_none();
         let Some(form) = panel.program_form_at_mut(window) else { return };
         let command_target = if code == 13 { form.enter_release_target.take() } else { None };
         let control = command_target.or_else(|| form.focused_control(window, cx));
@@ -2820,8 +2828,11 @@ impl SlideEditor {
             return;
         }
         let instance = form.instance;
-        let action = ModalFormAction::KeyUp { control, code, shift: forms_shift_state(event.keystroke.modifiers) };
-        if panel.native_modeless_form(window).is_none() && let Some(form) = &mut panel.debug_form {
+        let action = ModalFormAction::KeyUp {
+            control, code, shift: forms_shift_state(event.keystroke.modifiers),
+            after_tab_navigation: is_modal && code == 9,
+        };
+        if is_modal && let Some(form) = &mut panel.debug_form {
             form.respond(action);
             cx.notify();
         } else {
@@ -4624,7 +4635,7 @@ mod tests {
 
     #[test]
     fn vba_program_form_tab_key_behavior_inserts_only_into_editable_multiline_fields() {
-        use super::{ControlKind, Keystroke, ModalFormPrompt, Modifiers, RuntimeForm, TextEditing};
+        use super::{ControlKind, Keystroke, ModalFormAction, ModalFormPrompt, Modifiers, RuntimeForm, TextEditing};
         use crate::ext::*;
         use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
         use crate::vba_host::RuntimeControl;
@@ -4688,9 +4699,12 @@ mod tests {
                 assert!(editor.program_form_command_key(&tab, window, cx));
                 assert_eq!(editors[1].read(cx).value().as_str(), "AB");
                 assert!(targets[1].is_focused(window));
+                let (response, request) = std::sync::mpsc::channel();
+                editor.wb_mut().panels.vba_inspector.as_mut().unwrap().debug_form.as_mut().unwrap().response = Some(response);
                 tab.modifiers.shift = true;
                 assert!(editor.program_form_command_key(&tab, window, cx));
-                assert!(targets[0].is_focused(window));
+                assert!(targets[1].is_focused(window));
+                assert!(matches!(request.try_recv(), Ok(ModalFormAction::TabKey { focused: Some(1), shift: 1 })));
             }).unwrap();
         });
     }
