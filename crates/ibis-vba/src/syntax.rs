@@ -639,22 +639,19 @@ impl ModuleCode {
         resolve_class: impl Fn(&str) -> Option<&'a Self>,
         resolve_standard: impl Fn(&str) -> Option<&'a Self>,
     ) -> Result<(), SourceError> {
-        'operands: for (receiver, operand) in &self.external_type_of_operands {
-            let receiver = match receiver {
-                TypeOfReceiver::Class(name) => resolve_class(name),
-                TypeOfReceiver::Standard(name) => resolve_standard(name),
-            };
-            if let Some(mut module) = receiver {
-                for (name, indexed) in &operand.intermediate {
-                    let (name, _) = Type::identifier_suffix(name);
-                    let (Some(Type::Class(next)), _) = declared_type_of_member(module, name, *indexed, true) else {
-                        continue 'operands;
-                    };
-                    let Some(next) = resolve_class(next) else { continue 'operands };
-                    module = next;
+        let class_owner =
+            |name: &str| resolve_class(name).map(|module| TypeOfOwner::Module(module, true));
+        for (receiver, operand) in &self.external_type_of_operands {
+            let owner = match receiver {
+                TypeOfReceiver::Class(name) => class_owner(name),
+                TypeOfReceiver::Standard(name) => {
+                    resolve_standard(name).map(|module| TypeOfOwner::Module(module, true))
                 }
-                let (name, _) = Type::identifier_suffix(&operand.name);
-                let (kind, constant) = declared_type_of_member(module, name, operand.indexed, true);
+            };
+            if let Some(owner) = owner
+                && let TypeOfResolution::Known(kind, constant) =
+                    resolve_type_of_members(owner, operand, class_owner)
+            {
                 check_type_of_operand(kind, constant, operand.range)?;
             }
         }
@@ -932,11 +929,13 @@ enum TypeOfReceiver {
     Standard(String),
 }
 
+type TypeOfPath = Vec<(String, bool)>;
+
 #[derive(Debug)]
 struct TypeOfOperand {
     receiver: Option<String>,
     receiver_indexed: bool,
-    intermediate: Vec<(String, bool)>,
+    intermediate: TypeOfPath,
     name: String,
     indexed: bool,
     range: SourceRange,
@@ -964,7 +963,7 @@ struct Parser<'a> {
     record_types: BTreeMap<String, Arc<RecordType>>,
     public_records: BTreeSet<String>,
     local_constants: Option<BTreeMap<String, ConstantValue>>,
-    with_depth: u8,
+    with_paths: Vec<Option<TypeOfPath>>,
     operands: ProcedureOperands,
     loops: Vec<ParserLoop>,
     procedure_end: &'static str,
@@ -1010,7 +1009,7 @@ impl<'a> Parser<'a> {
             record_types: BTreeMap::new(),
             public_records: BTreeSet::new(),
             local_constants: None,
-            with_depth: 0,
+            with_paths: Vec::new(),
             operands: ProcedureOperands::default(),
             loops: Vec::new(),
             procedure_end: "Sub",
@@ -2108,7 +2107,7 @@ impl<'a> Parser<'a> {
 
     fn array_target(&mut self) -> Result<Expression, SourceError> {
         let mut target = if self.token().kind == TokenKind::Punctuation('.') {
-            if self.with_depth == 0 {
+            if self.with_paths.is_empty() {
                 return Err(self.error("Unqualified member outside With block"));
             }
             Expression::WithObject
@@ -2710,9 +2709,9 @@ impl<'a> Parser<'a> {
         } else if self.eat_word("With") {
             let object = self.expression(0, 0)?;
             self.end_statement()?;
-            self.with_depth += 1;
+            self.with_paths.push(self.type_of_path(&object));
             let body = self.block(&["End"])?;
-            self.with_depth -= 1;
+            self.with_paths.pop();
             self.word("End")?;
             self.word("With")?;
             Instruction::With { object, body }
@@ -3190,7 +3189,7 @@ impl<'a> Parser<'a> {
                 let previous = self.tokens[self.offset - 1].range;
                 if previous.line == separator.line && previous.end != separator.start {
                     // A spaced With expression can be the first argument of a bare call.
-                    if bare_call && self.with_depth > 0 {
+                    if bare_call && !self.with_paths.is_empty() {
                         break;
                     }
                     return Err(self.error("Unexpected whitespace before VBA member access"));
@@ -3259,10 +3258,35 @@ impl<'a> Parser<'a> {
     }
 
     fn with_object(&self) -> Result<Expression, SourceError> {
-        if self.with_depth == 0 {
+        if self.with_paths.is_empty() {
             return Err(self.error("Unqualified member requires a With block"));
         }
         Ok(Expression::WithObject)
+    }
+
+    fn type_of_path(&self, mut expression: &Expression) -> Option<TypeOfPath> {
+        let mut members = Vec::new();
+        let mut path = loop {
+            match expression {
+                Expression::Member {
+                    object,
+                    name,
+                    arguments,
+                } => {
+                    members.push((name.clone(), !arguments.is_empty()));
+                    expression = object;
+                }
+                Expression::Group(inner) => expression = inner,
+                Expression::Name(name) => break vec![(name.clone(), false)],
+                Expression::Call(name, arguments) => {
+                    break vec![(name.clone(), !arguments.is_empty())];
+                }
+                Expression::WithObject => break self.with_paths.last()?.clone()?,
+                _ => return None,
+            }
+        };
+        path.extend(members.into_iter().rev());
+        Some(path)
     }
 
     fn expression(&mut self, minimum: u8, depth: u8) -> Result<Expression, SourceError> {
@@ -3321,45 +3345,6 @@ impl<'a> Parser<'a> {
                     operand = inner;
                 }
                 match operand {
-                    Expression::Name(name) | Expression::Call(name, _) => {
-                        self.operands.type_of.push(TypeOfOperand {
-                            receiver: None,
-                            receiver_indexed: false,
-                            intermediate: Vec::new(),
-                            name: name.clone(),
-                            indexed: matches!(operand, Expression::Call(_, arguments) if !arguments.is_empty()),
-                            range,
-                        });
-                    }
-                    Expression::Member {
-                        object,
-                        name,
-                        arguments,
-                    } => {
-                        let mut intermediate = Vec::new();
-                        let mut root = object.as_ref();
-                        loop {
-                            match root {
-                                Expression::Member { object, name, arguments } => {
-                                    intermediate.push((name.clone(), !arguments.is_empty()));
-                                    root = object;
-                                }
-                                Expression::Group(inner) => root = inner,
-                                _ => break,
-                            }
-                        }
-                        if let Expression::Name(receiver) | Expression::Call(receiver, _) = root {
-                            intermediate.reverse();
-                            self.operands.type_of.push(TypeOfOperand {
-                                receiver: Some(receiver.clone()),
-                                receiver_indexed: matches!(root, Expression::Call(_, args) if !args.is_empty()),
-                                intermediate,
-                                name: name.clone(),
-                                indexed: !arguments.is_empty(),
-                                range,
-                            });
-                        }
-                    }
                     Expression::Number(_)
                     | Expression::Text(_)
                     | Expression::Date(_)
@@ -3371,7 +3356,24 @@ impl<'a> Parser<'a> {
                             message: TYPE_OF_OPERAND.into(),
                         });
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(mut path) = self.type_of_path(operand)
+                            && let Some((name, indexed)) = path.pop()
+                        {
+                            let mut remaining = path.into_iter();
+                            let (receiver, receiver_indexed) = remaining
+                                .next()
+                                .map_or((None, false), |(name, indexed)| (Some(name), indexed));
+                            self.operands.type_of.push(TypeOfOperand {
+                                receiver,
+                                receiver_indexed,
+                                intermediate: remaining.collect(),
+                                name,
+                                indexed,
+                                range,
+                            });
+                        }
+                    }
                 }
                 Expression::TypeOf(Box::new(object), kind)
             }
@@ -3714,6 +3716,55 @@ pub(crate) fn branch_bodies(instruction: &Instruction) -> impl Iterator<Item = &
 
 const TYPE_OF_OPERAND: &str = "TypeOf requires an object, user-defined type, or Variant expression";
 
+enum TypeOfOwner<'a> {
+    Module(&'a ModuleCode, bool),
+    Record(&'a RecordType),
+}
+
+impl<'a> TypeOfOwner<'a> {
+    fn member(&self, name: &str, indexed: bool) -> (Option<&'a Type>, bool) {
+        let (name, _) = Type::identifier_suffix(name);
+        match self {
+            Self::Module(module, public_only) => {
+                declared_type_of_member(module, name, indexed, *public_only)
+            }
+            Self::Record(record) => (
+                record
+                    .field(name)
+                    .map(|(_, kind)| type_of_indexed_variable(kind, indexed)),
+                false,
+            ),
+        }
+    }
+}
+
+enum TypeOfResolution<'a> {
+    Known(Option<&'a Type>, bool),
+    LinkClass(&'a str, usize),
+    Dynamic,
+}
+
+fn resolve_type_of_members<'a>(
+    mut owner: TypeOfOwner<'a>,
+    operand: &TypeOfOperand,
+    find_class: impl Fn(&str) -> Option<TypeOfOwner<'a>>,
+) -> TypeOfResolution<'a> {
+    for (index, (name, indexed)) in operand.intermediate.iter().enumerate() {
+        owner = match owner.member(name, *indexed).0 {
+            Some(Type::Record(record)) => TypeOfOwner::Record(record),
+            Some(Type::Class(class)) => {
+                let Some(next) = find_class(class) else {
+                    return TypeOfResolution::LinkClass(class, index + 1);
+                };
+                next
+            }
+            _ => return TypeOfResolution::Dynamic,
+        };
+    }
+    let (kind, constant) = owner.member(&operand.name, operand.indexed);
+    TypeOfResolution::Known(kind, constant)
+}
+
 fn declared_type_of_member<'a>(
     module: &'a ModuleCode,
     name: &str,
@@ -3853,29 +3904,34 @@ fn validate_procedure_bindings(
             let root_kind = bindings.get(receiver)
                 .map(|(kind, _)| type_of_indexed_variable(kind, operand.receiver_indexed))
                 .or_else(|| type_of_procedure_result(module, receiver, operand.receiver_indexed, false));
-            match root_kind {
-                _ if receiver == "me" => {}
-                Some(Type::Class(class)) if module_matches(class) => {}
+            let owner = match root_kind {
+                _ if receiver == "me" => TypeOfOwner::Module(module, false),
+                Some(Type::Class(class)) if module_matches(class) => {
+                    TypeOfOwner::Module(module, false)
+                }
                 Some(Type::Class(class)) => {
                     external_operands.push((TypeOfReceiver::Class(class.clone()), operand));
                     continue;
                 }
-                None if module_matches(receiver) => {}
+                Some(Type::Record(record)) => TypeOfOwner::Record(record),
+                None if module_matches(receiver) => TypeOfOwner::Module(module, false),
                 None if !operand.receiver_indexed => {
                     external_operands.push((TypeOfReceiver::Standard(receiver.into()), operand));
                     continue;
                 }
                 _ => continue,
-            }
-            if let Some((member, indexed)) = operand.intermediate.first() {
-                let (base, _) = Type::identifier_suffix(member);
-                if let (Some(Type::Class(class)), _) = declared_type_of_member(module, base, *indexed, false) {
-                    operand.intermediate.remove(0);
-                    external_operands.push((TypeOfReceiver::Class(class.clone()), operand));
+            };
+            match resolve_type_of_members(owner, &operand, |class| {
+                module_matches(class).then_some(TypeOfOwner::Module(module, false))
+            }) {
+                TypeOfResolution::Known(kind, constant) => (kind, constant),
+                TypeOfResolution::LinkClass(class, consumed) => {
+                    operand.intermediate.drain(..consumed);
+                    external_operands.push((TypeOfReceiver::Class(class.into()), operand));
+                    continue;
                 }
-                continue;
+                TypeOfResolution::Dynamic => continue,
             }
-            declared_type_of_member(module, name, operand.indexed, false)
         } else if let Some(&(kind, constant)) = bindings.get(name) {
             (
                 Some(type_of_indexed_variable(kind, operand.indexed)),
@@ -4131,6 +4187,75 @@ End Sub
         }
         let entry = parse_module("Sub Check(peer As Branch)\nIf TypeOf peer.Child.Item Is Object Then Stop\nIf TypeOf peer.Late.Count Is Object Then Stop\nEnd Sub").unwrap();
         assert!(entry.load_with_classes(&classes).is_ok());
+    }
+
+    #[test]
+    fn type_of_resolves_nested_record_fields_and_array_elements() {
+        let declarations = "Private Type Leaf\n Count As Long\n Item As Object\nEnd Type\nPrivate Type Branch\n Children(1 To 2) As Leaf\nEnd Type";
+        for expression in [
+            "data.Children(1).Count",
+            "rows(1).Children(2).Count",
+            "data.Children",
+        ] {
+            let source = format!(
+                "{declarations}\nSub Check(data As Branch)\nDim rows(1 To 2) As Branch\nIf TypeOf {expression} Is Object Then Stop\nEnd Sub"
+            );
+            let error = parse_module(&source).err().unwrap();
+            assert_eq!(error.message, super::TYPE_OF_OPERAND);
+            assert_eq!(&source[error.range.start..error.range.end], expression);
+        }
+
+        let source = format!(
+            "{declarations}\nSub Check(data As Branch)\nIf TypeOf data.Children(1).Item Is Object Then Stop\nEnd Sub"
+        );
+        assert!(parse_module(&source).is_ok());
+    }
+
+    #[test]
+    fn type_of_uses_nested_with_record_and_class_types() {
+        let records = "Private Type Leaf\n Count As Long\nEnd Type\nPrivate Type Branch\n Children(1 To 2) As Leaf\nEnd Type\nSub Check(data As Branch)\nWith data\nWith .Children(1)\nIf TypeOf .Count Is Object Then Stop\nEnd With\nEnd With\nEnd Sub";
+        let error = parse_module(records).err().unwrap();
+        assert_eq!(error.message, super::TYPE_OF_OPERAND);
+        assert_eq!(&records[error.range.start..error.range.end], ".Count");
+
+        let source = "Sub Check(data As Branch)\nWith data\nWith .Child\nIf TypeOf .Count Is Object Then Stop\nEnd With\nEnd With\nEnd Sub";
+        let classes = [
+            ("Branch", parse_module("Public Child As Leaf").unwrap()),
+            ("Leaf", parse_module("Public Count As Long").unwrap()),
+        ];
+        let error = parse_module(source)
+            .unwrap()
+            .load_with_classes(&classes)
+            .err()
+            .unwrap();
+        let range = error.range.unwrap();
+        assert_eq!(error.message, super::TYPE_OF_OPERAND);
+        assert_eq!(&source[range.start..range.end], ".Count");
+        let late_bound = source.replace("data As Branch", "data As Object");
+        assert!(
+            parse_module(&late_bound)
+                .unwrap()
+                .load_with_classes(&classes)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn type_of_links_record_members_returned_by_standard_modules() {
+        let source = "Sub Run()\nDebug.Print 1 / 0\nEnd Sub\nSub Check()\nIf TypeOf Helpers.Root.Children(1).Count Is Object Then Stop\nEnd Sub";
+        let helper = parse_module("Public Type Leaf\n Count As Long\nEnd Type\nPublic Type Branch\n Children(1 To 2) As Leaf\nEnd Type\nPublic Root As Branch").unwrap();
+        let mut entry = parse_module(source).unwrap().load().unwrap();
+        let mut project =
+            std::collections::BTreeMap::from([("helpers".into(), helper.load().unwrap())]);
+        let error = entry
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap_err();
+        assert_eq!(error.message, super::TYPE_OF_OPERAND);
+        let range = error.range.unwrap();
+        assert_eq!(
+            &source[range.start..range.end],
+            "Helpers.Root.Children(1).Count"
+        );
     }
 
     #[test]

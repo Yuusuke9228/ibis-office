@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- TypeOf compile-time validation follows statically declared record fields, indexed arrays of records, cross-module function results and nested With targets. Late-bound Object expressions still defer type checks to execution. All 348 VBA unit tests passed, including the three new operand regressions (target/vba-gates-14/VbaLinkedRecordWithTypes.log). Excel comparison and further type inference remain open.
+
 - The VBA debugger can replay a saved selection transition on its isolated workbook copy. Breakpoints in the sheet and workbook SelectionChange handlers stop in dispatch order and share the same Target. The inspector now lets users set breakpoints in document and form code. The new debugger regression passed in the 57-test batch (target/vba-gates-14/ParallelGatesBatch2.log). Debugging live events and native UI comparison remain open.
 
 - Range.InsertIndent applies its signed offset to each selected cell and validates all resulting levels before writing. The Rust regression passed for a noncontiguous range, per-cell values, boundary errors, undo and XLSX save/reopen. Editor completion shows its Long argument. Source Enum types and members now complete and navigate across modules, respecting visibility, qualification and shadowing. The 57-test XLSX batch passed (target/vba-gates-14/ParallelGatesBatch2.log). Native Excel comparison remains open. See [Range.InsertIndent](https://learn.microsoft.com/en-us/office/vba/api/excel.range.insertindent).
