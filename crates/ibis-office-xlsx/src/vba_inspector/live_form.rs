@@ -159,7 +159,7 @@ pub(crate) enum ModalFormAction {
     QueueOverflow,
     ScrollViewport { parent: Option<usize>, actions: [i32; 2], delta: [f64; 2] },
     PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
-    CommandKeyUp { index: usize, shift: i16 },
+    KeyUp { control: Option<usize>, code: i16, shift: i16 },
     Control(usize, ControlAction),
     Focus(usize),
     FocusedControl {
@@ -1531,7 +1531,7 @@ impl ModalFormPrompt {
                     cx.stop_propagation();
                 }
             }))
-            .capture_key_up(cx.listener(SlideEditor::program_form_command_key_up))
+            .capture_key_up(cx.listener(SlideEditor::program_form_key_up))
             .child(render_controls(&view, None, surface, &pointer, cx))
     }
 
@@ -2722,24 +2722,36 @@ impl SlideEditor {
         key.key == "escape"
     }
 
-    fn program_form_command_key_up(
+    fn program_form_key_up(
         &mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key != "enter" {
+        if event.keystroke.modifiers.platform {
             return;
         }
+        let Some(code) = forms_key_code(&event.keystroke.key) else { return };
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
         let Some(form) = panel.program_form_at_mut(window) else { return };
-        let Some(index) = form.enter_release_target.take() else { return };
+        let command_target = if code == 13 { form.enter_release_target.take() } else { None };
+        let control = command_target.or_else(|| form.focused_control(window, cx));
+        if code == 27 && form_command_button(&form.model, "escape", control).is_some() {
+            return;
+        }
+        if control.is_none() && form.model.controls.iter().enumerate().any(|(index, control)| {
+            control.kind.can_take_focus() && form.model.control_enabled(index)
+        }) {
+            return;
+        }
         let instance = form.instance;
-        let action = ModalFormAction::CommandKeyUp { index, shift: forms_shift_state(event.keystroke.modifiers) };
+        let action = ModalFormAction::KeyUp { control, code, shift: forms_shift_state(event.keystroke.modifiers) };
         if panel.native_modeless_form(window).is_none() && let Some(form) = &mut panel.debug_form {
             form.respond(action);
             cx.notify();
         } else {
             self.modeless_vba_form_action(instance, action, window, cx);
         }
-        cx.stop_propagation();
+        if command_target.is_some() {
+            cx.stop_propagation();
+        }
     }
 
     fn focus_next_modeless_form(
@@ -4580,6 +4592,9 @@ Sub Main()
     Dim accept As Object
     Set accept = first.Controls.Add("Forms.CommandButton.1", "AcceptButton")
     accept.Default = True
+    Dim dismiss As Object
+    Set dismiss = first.Controls.Add("Forms.CommandButton.1", "DismissButton")
+    dismiss.Cancel = True
     Debug.Print input.PasswordChar, input.Text
     first.Show vbModeless
     Set second = New UserForm1
@@ -4615,6 +4630,15 @@ Private Sub AcceptButton_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shi
     Range("G1").Value2 = Range("G1").Value2 & KeyCode.Value & ":" & Shift & ";"
     KeyCode.Value = 0
     Set keyArgument = KeyCode
+End Sub
+Private Sub DismissButton_Click()
+    Range("K1").Value2 = "Cancel"
+End Sub
+Private Sub ListBox1_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    Range("I1").Value2 = Range("I1").Value2 & KeyCode.Value & ":" & Shift & ";"
+End Sub
+Private Sub UserForm_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    Range("J1").Value2 = Me.Caption & ":" & KeyCode.Value & ":" & Shift
 End Sub
 Private Sub MaskedEntry_Enter()
     Range("C1").Value2 = Range("C1").Value2 + 1
@@ -4868,11 +4892,30 @@ End Sub
                 let enter = super::Keystroke { key: "enter".into(), key_char: None, modifiers: Modifiers::default() };
                 for _ in 0..2 {
                     assert!(editor.program_form_command_key(&enter, window, cx));
-                    editor.program_form_command_key_up(&super::KeyUpEvent { keystroke: enter.clone() }, window, cx);
+                    editor.program_form_key_up(&super::KeyUpEvent { keystroke: enter.clone() }, window, cx);
                 }
+                let key = super::Keystroke {
+                    key: "a".into(), key_char: None,
+                    modifiers: Modifiers { shift: true, control: true, ..Default::default() },
+                };
+                editor.program_form_key_up(&super::KeyUpEvent { keystroke: key }, window, cx);
+                let escape = super::Keystroke { key: "escape".into(), key_char: None, modifiers: Modifiers::default() };
+                assert!(editor.program_form_command_key(&escape, window, cx));
+                editor.program_form_key_up(&super::KeyUpEvent { keystroke: escape }, window, cx);
                 let (_, sheet) = editor.current_sheet().unwrap();
                 assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Text("Click;13:0;Click;13:0;".into()));
                 assert_eq!(sheet.cell(0, 7).unwrap().value, CellValue::Number(91.));
+                assert_eq!(sheet.cell(0, 8).unwrap().value, CellValue::Text("65:3;".into()));
+                assert_eq!(sheet.cell(0, 10).unwrap().value, CellValue::Text("Cancel".into()));
+            });
+        }).unwrap();
+        app.update_window(forms[1].1, |_, window, cx| {
+            let editor = home.entity(cx).unwrap();
+            editor.update(cx, |editor, cx| {
+                let keystroke = super::Keystroke { key: "f3".into(), key_char: None, modifiers: Modifiers::default() };
+                editor.program_form_key_up(&super::KeyUpEvent { keystroke }, window, cx);
+                let (_, sheet) = editor.current_sheet().unwrap();
+                assert_eq!(sheet.cell(0, 9).unwrap().value, CellValue::Text("Second:114:0".into()));
             });
         }).unwrap();
         for (id, handle, caption) in forms {

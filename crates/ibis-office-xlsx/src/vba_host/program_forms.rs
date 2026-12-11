@@ -447,14 +447,16 @@ impl WorksheetHost<'_> {
                 return self.with_program_form(instance, |host| host.apply_viewport_action(action));
             }
             ModalFormAction::Focus(target) => return self.change_program_form_focus(instance, target, None),
-            ModalFormAction::CommandKeyUp { index, shift } => {
+            ModalFormAction::KeyUp { control, code, shift } => {
                 return self.with_program_form(instance, |host| {
                     let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
-                    if !form.control_enabled(index) {
-                        return Ok(());
-                    }
-                    let procedure = format!("{}_KeyUp", form.controls[index].name);
-                    let key = form.begin_key_event(13)?;
+                    let name = match control {
+                        Some(index) if form.control_enabled(index) => form.controls[index].name.as_str(),
+                        Some(_) => return Ok(()),
+                        None => "UserForm",
+                    };
+                    let procedure = format!("{name}_KeyUp");
+                    let key = form.begin_key_event(code)?;
                     host.pending_events.push(HostEvent {
                         procedure,
                         arguments: vec![key, Value::Integer(shift)],
