@@ -2,7 +2,7 @@
 
 //! Windows Automation for host-approved VBA objects.
 
-use std::{borrow::Cow, mem::ManuallyDrop};
+use std::{borrow::Cow, cell::RefCell, collections::HashMap, mem::ManuallyDrop};
 
 use ibis_vba::{HostError, ObjectHandle, Value, VbaArray, array_indices};
 use windows::{
@@ -39,6 +39,7 @@ use windows::{
 const DICTIONARY_CLSID: GUID = GUID::from_u128(0xee09b103_97e0_11cf_978f_00a02463e06f);
 const COM_OBJECT_BASE: u64 = 1 << 60;
 const MAX_OBJECTS: usize = 256;
+const MAX_CACHED_VARIADIC_SIGNATURES: usize = 4096;
 const MAX_ARRAY_ELEMENTS: usize = 65_536;
 const MAX_ARRAY_DIMENSIONS: usize = 8;
 const MAX_ARRAY_DEPTH: usize = 8;
@@ -246,6 +247,7 @@ impl ObjectKind {
 #[derive(Default)]
 pub(crate) struct Objects {
     objects: Vec<(ObjectKind, IDispatch)>,
+    variadic_signatures: RefCell<HashMap<(ObjectHandle, i32, u16), Option<usize>>>,
     // Drop native objects before uninitializing the apartment.
     apartment: Option<Apartment>,
 }
@@ -352,6 +354,29 @@ impl Objects {
 
     fn member_flags(&self, object: ObjectHandle, name: &str) -> Option<DISPATCH_FLAGS> {
         self.kind(object)?.member_flags(name)
+    }
+
+    fn cached_variadic_prefix(
+        &self,
+        object: ObjectHandle,
+        member: i32,
+        flags: DISPATCH_FLAGS,
+        inspect: impl FnOnce() -> Result<Option<Option<usize>>, HostError>,
+    ) -> Result<Option<usize>, HostError> {
+        let key = (object, member, flags.0);
+        if let Some(prefix) = self.variadic_signatures.borrow().get(&key).copied() {
+            return Ok(prefix);
+        }
+        // Cache fixed and variadic descriptors. Unavailable metadata can be
+        // queried again, and no RefCell borrow is held while calling COM.
+        let inspected = inspect()?;
+        if let Some(prefix) = inspected {
+            let mut signatures = self.variadic_signatures.borrow_mut();
+            if signatures.len() < MAX_CACHED_VARIADIC_SIGNATURES {
+                signatures.insert(key, prefix);
+            }
+        }
+        Ok(inspected.flatten())
     }
 
     fn retain_result(&mut self, item: Variant, kind: ObjectKind) -> Result<Value, HostError> {
@@ -542,9 +567,11 @@ impl Objects {
             kind.validate_call(name, arguments)?;
         }
         let member = resolve_member(dictionary, name)?;
-        let fixed = inspect_object_member(dictionary, member, flags, |function| {
-            unsafe { variadic_prefix(function) }.map(Some)
-        })?.flatten();
+        let fixed = self.cached_variadic_prefix(object, member, flags, || {
+            inspect_object_member(dictionary, member, flags, |function| {
+                unsafe { variadic_prefix(function) }.map(Some)
+            })
+        })?;
         let arguments = pack_variadic_arguments(arguments, fixed)?;
         let value = invoke_id(dictionary, member, flags, arguments.iter().rev(), Some(self))?;
         self.decode_member_result(object, name, value).map(Some)
@@ -2495,6 +2522,67 @@ End Sub
         assert_eq!(updates, [Value::Long(23)]);
         assert_eq!(pack_variadic_arguments(&values[..1], Some(2)).unwrap_err().number, 449);
         assert!(pack_variadic_references(&values, &[None, Some(0), Some(0), None, None], Some(2)).is_err());
+    }
+
+    #[test]
+    fn caches_only_confirmed_variadic_metadata_per_object_and_call_kind() {
+        let objects = Objects::default();
+        let first = ObjectHandle(COM_OBJECT_BASE);
+        let second = ObjectHandle(COM_OBJECT_BASE + 1);
+        let method = DISPATCH_METHOD;
+        let getter = DISPATCH_PROPERTYGET;
+        let member = 3;
+        let no_lookup = || -> Result<Option<Option<usize>>, HostError> {
+            panic!("expected a cached descriptor")
+        };
+
+        assert_eq!(
+            objects.cached_variadic_prefix(first, member, method, || Ok(Some(Some(2)))).unwrap(),
+            Some(2),
+        );
+        assert_eq!(
+            objects.cached_variadic_prefix(first, member, method, no_lookup).unwrap(),
+            Some(2),
+        );
+        assert_eq!(
+            objects.cached_variadic_prefix(second, member, method, || Ok(Some(None))).unwrap(),
+            None,
+        );
+        assert_eq!(
+            objects.cached_variadic_prefix(second, member, method, no_lookup).unwrap(),
+            None,
+        );
+        assert_eq!(
+            objects.cached_variadic_prefix(first, member, getter, || Ok(None)).unwrap(),
+            None,
+        );
+        assert_eq!(
+            objects.cached_variadic_prefix(first, member, getter, || Ok(Some(Some(0)))).unwrap(),
+            Some(0),
+        );
+        assert_eq!(
+            Objects::default().cached_variadic_prefix(first, member, method, || Ok(Some(None))).unwrap(),
+            None,
+        );
+    }
+
+    #[test]
+    fn variadic_signature_cache_stops_growing_at_its_limit() {
+        let objects = Objects::default();
+        let object = ObjectHandle(COM_OBJECT_BASE);
+        for member in 0..MAX_CACHED_VARIADIC_SIGNATURES as i32 {
+            objects.cached_variadic_prefix(object, member, DISPATCH_METHOD, || Ok(Some(None))).unwrap();
+        }
+        let uncached = MAX_CACHED_VARIADIC_SIGNATURES as i32;
+        assert_eq!(
+            objects.cached_variadic_prefix(object, uncached, DISPATCH_METHOD, || Ok(Some(Some(1)))).unwrap(),
+            Some(1),
+        );
+        assert_eq!(objects.variadic_signatures.borrow().len(), MAX_CACHED_VARIADIC_SIGNATURES);
+        assert_eq!(
+            objects.cached_variadic_prefix(object, uncached, DISPATCH_METHOD, || Ok(Some(None))).unwrap(),
+            None,
+        );
     }
 
     #[test]
