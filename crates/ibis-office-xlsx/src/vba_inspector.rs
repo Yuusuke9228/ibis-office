@@ -373,7 +373,7 @@ impl SlideEditor {
         let workbook_module = workbook_module_index(&modules, workbook_code_name.as_deref());
         if let Some(first) = modules.first() {
             completions.set_module(first, workbook_module == Some(0));
-            completions.set_project(&modules, 0);
+            completions.set_project(&modules, 0, workbook_module);
         }
         let procedure = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
@@ -3915,7 +3915,7 @@ impl VbaInspector {
             .update(cx, |input, cx| input.set_value(description, window, cx));
         self.completions
             .set_module(module, self.workbook_module == Some(index));
-        self.completions.set_project(&self.modules, index);
+        self.completions.set_project(&self.modules, index, self.workbook_module);
         self.code.update(cx, |input, cx| {
             input.set_value(module_source(module), window, cx)
         });

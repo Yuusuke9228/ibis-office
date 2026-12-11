@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- VBA editor completion and definition navigation now expose public project procedures on worksheet and workbook code names, including a custom workbook code name. Built-in Excel members still resolve through that same receiver. The source-navigation regression passed (target/vba-gates-14/ParallelGatesBatch9.log).
+
 - VBA debugger expressions can inspect stored array elements on classes and records. LBound and UBound read the existing array dimensions without evaluating getters. The runtime regression checks negative and nonzero bounds, invalid dimensions and the read-only behavior (target/vba-gates-14/ParallelGatesBatch9.log).
 
 - The portable Excel catalog includes all 103 documented XlChartType constants, with the documented signed values. Standalone VBA accepts bare and qualified chart-type constants, including in Const initializers. The standalone and referenced enum regressions passed (target/vba-gates-14/ParallelGatesBatch9.log). See [XlChartType](https://learn.microsoft.com/en-us/office/vba/api/excel.xlcharttype).

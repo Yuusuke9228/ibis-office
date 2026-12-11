@@ -2560,6 +2560,7 @@ struct ProjectDefinitions {
     name: String,
     spelling: String,
     kind: ModuleKind,
+    document: Option<Kind>,
     source: ropey::Rope,
     public: BTreeMap<String, Symbol>,
     controls: BTreeMap<String, (String, Kind)>,
@@ -2621,12 +2622,13 @@ impl EditorCompletions {
         self.context.borrow_mut().sql_tables = tables;
     }
 
-    pub(super) fn set_project(&self, modules: &[Module], current: usize) {
+    pub(super) fn set_project(&self, modules: &[Module], current: usize, workbook: Option<usize>) {
         self.context.borrow_mut().project = modules
             .iter()
             .enumerate()
             .filter(|(index, module)| {
-                *index != current && matches!(module.kind, ModuleKind::Standard | ModuleKind::Class | ModuleKind::Form)
+                *index != current && matches!(module.kind,
+                    ModuleKind::Standard | ModuleKind::Class | ModuleKind::Form | ModuleKind::Document)
             })
             .map(|(module, definition)| {
                 let source = super::module_source(definition);
@@ -2642,6 +2644,9 @@ impl EditorCompletions {
                     name: definition.name.to_lowercase(),
                     spelling: definition.name.clone(),
                     kind: definition.kind,
+                    document: (definition.kind == ModuleKind::Document).then_some(
+                        if Some(module) == workbook { Kind::Workbook } else { Kind::Worksheet },
+                    ),
                     source: ropey::Rope::from_str(source),
                     public,
                     controls: form_controls(definition).map(|(_, name, kind)| (name.to_lowercase(), (name, kind))).collect(),
@@ -3349,7 +3354,8 @@ fn project_module<'a>(context: &'a ModuleContext, name: &str) -> Option<&'a Proj
     context
         .project
         .iter()
-        .find(|module| module.kind == ModuleKind::Standard && module.name.eq_ignore_ascii_case(name))
+        .find(|module| matches!(module.kind, ModuleKind::Standard | ModuleKind::Document)
+            && module.name.eq_ignore_ascii_case(name))
 }
 
 fn class_members<'a>(
@@ -3519,10 +3525,15 @@ fn receiver_type(
     {
         symbol.kind.clone()?
     } else if let Some(module) = (!indexed).then(|| project_module(context, &root)).flatten() {
-        let (member, tail) = rest.split_first()?;
-        indexed = member.1;
-        rest = tail;
-        module.public.get(&member.0.to_lowercase())?.kind.clone()?
+        if let Some((member, tail)) = rest.split_first()
+            && let Some(symbol) = module.public.get(&member.0.to_lowercase())
+        {
+            indexed = member.1;
+            rest = tail;
+            symbol.kind.clone()?
+        } else {
+            ReceiverType::Host(module.document?)
+        }
     } else {
         let mut declarations = context
             .project
@@ -4005,6 +4016,11 @@ fn candidates(
             for record in module.records.values().filter(|record| record.symbol.public) {
                 insert(&record.symbol.name, "Type", CompletionItemKind::STRUCT);
             }
+            if let Some(kind) = module.document {
+                for member in members(kind) {
+                    insert(member.name, member.detail, CompletionItemKind::PROPERTY);
+                }
+            }
         } else if let Some((enumeration, _)) = source_enum_receiver(&receiver, context, &symbols) {
             for member in enumeration.members.values() {
                 insert(&member.name, &enumeration.symbol.name, CompletionItemKind::ENUM_MEMBER);
@@ -4245,6 +4261,9 @@ fn candidates(
         }
         for symbol in public.into_values().flatten() {
             insert(&symbol.name, "VBA", CompletionItemKind::REFERENCE);
+        }
+        for module in context.project.iter().filter(|module| module.document.is_some()) {
+            insert(&module.spelling, "VBA document", CompletionItemKind::REFERENCE);
         }
         for (enumeration, _) in visible_enumerations(context, &symbols) {
             for (name, member) in &enumeration.members {
@@ -5026,7 +5045,9 @@ fn hover_declaration(
         let kind = match module.kind {
             ModuleKind::Class => "Class",
             ModuleKind::Form => "UserForm",
-            ModuleKind::Document | ModuleKind::Standard | ModuleKind::Unknown => "Module",
+            ModuleKind::Document if module.document == Some(Kind::Workbook) => "Workbook",
+            ModuleKind::Document => "Worksheet",
+            ModuleKind::Standard | ModuleKind::Unknown => "Module",
         };
         return Some(format!("{kind} {}", module.spelling));
     }
@@ -5138,7 +5159,7 @@ mod tests {
             ),
         ];
         let provider = EditorCompletions::default();
-        provider.set_project(&project, 0);
+        provider.set_project(&project, 0, None);
         let text = r#"
 Sub Check()
     Dim data As Excel.Range
@@ -5778,7 +5799,7 @@ End Sub
         let current = modules.iter().position(|module| module.kind == super::ModuleKind::Standard).unwrap();
         let provider = super::EditorCompletions::default();
         provider.set_module(&modules[current], false);
-        provider.set_project(&modules, current);
+        provider.set_project(&modules, current, None);
         let suggest = |source: &str| super::candidates(source, source.len(), &provider.context.borrow())
             .map_or_else(Vec::new, |(_, items)| items.into_iter().map(|(label, _, _)| label).collect::<Vec<_>>());
         assert_eq!(suggest("Sub Main()\nDim f As New UserFo"), ["UserForm1"]);
@@ -5848,7 +5869,7 @@ End Sub
                 )),
             ),
         ];
-        provider.set_project(&modules, 0);
+        provider.set_project(&modules, 0, None);
         provider.set_module(&modules[0], false);
         let labels = |source: &str| {
             candidates(source, source.len(), &provider.context.borrow())
@@ -5902,7 +5923,7 @@ End Sub
             module("Folder", ModuleKind::Class, "Public ActiveReport As Report"),
         ];
         let provider = EditorCompletions::default();
-        provider.set_project(&modules, 0);
+        provider.set_project(&modules, 0, None);
         provider.set_module(&modules[0], false);
         let labels = |source: &str| {
             candidates(source, source.len(), &provider.context.borrow())
@@ -5944,7 +5965,7 @@ End Sub
         assert!(find("Sub Main()\nDim item As Report\nitem.Reset", "Reset").is_none());
 
         assert_eq!(labels("Debug.Print VBA.vbG"), ["vbGet"]);
-        provider.set_project(&modules, 1);
+        provider.set_project(&modules, 1, None);
         provider.set_module(&modules[1], false);
         assert_eq!(
             labels(&format!(
@@ -6471,7 +6492,7 @@ End Function
             make_module("EntryForm", ModuleKind::Form, "Option Explicit", None),
         ];
         let provider = EditorCompletions::default();
-        provider.set_project(&modules, 0);
+        provider.set_project(&modules, 0, None);
         let context = provider.context.borrow();
         let link_at = |body: &str, token: &str| {
             let source = format!("Sub Main()\n{body}\nEnd Sub");
@@ -6506,10 +6527,52 @@ Call Helpers.Build()", "Helpers").unwrap();
         assert_eq!(limit.target_range.start.line, 4);
         assert!(link_at("Call Build()", "Build").is_none());
         assert!(link_at("Call Helpers.Hidden()", "Hidden").is_none());
-        assert!(link_at("Call Sheet1.DocumentOnly()", "DocumentOnly").is_none());
+        let document = link_at("Call Sheet1.DocumentOnly()", "DocumentOnly").unwrap();
+        assert_eq!(document.target_uri.as_str(), "vba://project-module/3");
         assert!(link_at("Dim Helpers As Object\nCall Helpers.Build()", "Build").is_none());
         assert!(link_at("Call Obj.Helpers.Build()", "Build").is_none());
         assert!(link_at("Call Helpers.Old()", "Old").is_none());
+    }
+
+    #[test]
+    fn worksheet_and_workbook_code_names_expose_public_code_and_excel_members() {
+        use super::{EditorCompletions, ModuleKind, definition_link};
+        let modules = [
+            definition_test_module("Main", ModuleKind::Standard, "", None),
+            definition_test_module(
+                "DataCode",
+                ModuleKind::Document,
+                "Public Function Snapshot() As Range\nEnd Function\nPrivate Sub Hidden()\nEnd Sub",
+                None,
+            ),
+            definition_test_module("BookCode", ModuleKind::Document, "Option Explicit", None),
+        ];
+        let provider = EditorCompletions::default();
+        provider.set_project(&modules, 0, Some(2));
+        let context = provider.context.borrow();
+        for (source, expected) in [
+            ("DataCode.Snap", "Snapshot"),
+            ("DataCode.Snapshot().Addr", "Address"),
+            ("DataCode.Range(\"A1\").Addr", "Address"),
+            ("BookCode.Worksheets(1).Ran", "Range"),
+            ("BookCode.FileF", "FileFormat"),
+        ] {
+            let (_, items) = candidates(source, source.len(), &context).unwrap();
+            assert!(items.iter().any(|(name, _, _)| name == expected), "{source}: {items:?}");
+        }
+        let code = "DataCode.Snapshot()";
+        let link = definition_link(&ropey::Rope::from_str(code), 10, &context).unwrap();
+        assert_eq!(link.target_uri.as_str(), "vba://project-module/1");
+        assert_eq!(link.target_range.start.line, 0);
+        for (code, member) in [
+            ("DataCode.Hidden", "Hidden"),
+            ("DataCode.Range(\"A1\")", "Range"),
+            ("Dim DataCode As Object\nDataCode.Snapshot()", "Snapshot"),
+        ] {
+            assert!(definition_link(
+                &ropey::Rope::from_str(code), code.rfind(member).unwrap() + 1, &context,
+            ).is_none(), "{code}");
+        }
     }
 
     #[test]
@@ -6523,7 +6586,7 @@ Call Helpers.Build()", "Helpers").unwrap();
             definition_test_module("Duplicate", ModuleKind::Standard, duplicate, None),
         ];
         let provider = EditorCompletions::default();
-        provider.set_project(&modules, 0);
+        provider.set_project(&modules, 0, None);
         let context = provider.context.borrow();
         let link_at = |body: &str, token: &str| {
             let source = format!("Sub Run()\n{body}\nEnd Sub");
@@ -6596,7 +6659,7 @@ Call Helpers.Build()", "Helpers").unwrap();
             ),
         ];
         let provider = EditorCompletions::default();
-        provider.set_project(&project, 0);
+        provider.set_project(&project, 0, None);
         let context = provider.context.borrow();
         let source = "Sub Check(ByVal input, row As Range, Optional loose)\nDim first, Range, cells(2, 3) As Range, tail\nDebug.Print input, loose, tail, cells(1, 1).Addr, counters.Addr, Range.Addr, row.Addr, two\nEnd Sub";
         let rope = ropey::Rope::from_str(source);
