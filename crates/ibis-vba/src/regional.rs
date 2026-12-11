@@ -1208,7 +1208,7 @@ impl Regional {
                 time.second()
             );
             let marker = self.clock_designator(time.hour() >= 12);
-            return if marker.is_empty() {
+            return if clock.twenty_four_hour || marker.is_empty() {
                 time_text
             } else if clock.marker_first {
                 format!("{marker} {time_text}")
@@ -1306,11 +1306,7 @@ impl Regional {
         if let Some(settings) = &self.overrides
             && let Some(clock) = &settings.clock
         {
-            if clock.twenty_four_hour {
-                ""
-            } else {
-                &clock.designators[usize::from(afternoon)]
-            }
+            &clock.designators[usize::from(afternoon)]
         } else if self.language == Language::Arabic {
             ARABIC_MERIDIEM[usize::from(afternoon)]
         } else if self.language == Language::Turkish {
@@ -2697,6 +2693,41 @@ mod tests {
             .unwrap()
             .twenty_four_hour = true;
         assert_eq!(settings.format_time(time, true), "16∶05∶06");
+
+        let local_period = crate::date::DatePicture::parse("hh:mm:ss ampm").unwrap();
+        let explicit_period = crate::date::DatePicture::parse("hh:mm A/P").unwrap();
+        let midnight = crate::date::parse("00:00:00").unwrap();
+        let noon = crate::date::parse("12:00:00").unwrap();
+        for (date_time, expected) in [
+            (serial, "04∶05∶06 p.m."),
+            (midnight, "12∶00∶00 a.m."),
+            (noon, "12∶00∶00 p.m."),
+        ] {
+            let text = local_period.format(date_time, &settings, 0, 1).unwrap();
+            assert_eq!(text, expected);
+            let day_fraction = date_time - date_time.trunc();
+            let parsed = crate::date::parse_localized(&text, &settings).unwrap();
+            assert!((parsed - day_fraction).abs() < 1.0e-11, "{text}");
+        }
+        let clock = settings.overrides.as_mut().unwrap().clock.as_mut().unwrap();
+        let designators = std::mem::take(&mut clock.designators);
+        assert_eq!(
+            local_period.format(serial, &settings, 0, 1).unwrap(),
+            "04∶05∶06 "
+        );
+        assert_eq!(
+            explicit_period.format(serial, &settings, 0, 1).unwrap(),
+            "04∶05 P"
+        );
+        settings
+            .overrides
+            .as_mut()
+            .unwrap()
+            .clock
+            .as_mut()
+            .unwrap()
+            .designators = designators;
+
         let clock = settings.overrides.as_mut().unwrap().clock.as_mut().unwrap();
         clock.picture = "t hh'時' m'分' ss'秒' 'o''clock'".into();
         assert_eq!(settings.format_time(time, true), "p 04時 5分 06秒 o'clock");
