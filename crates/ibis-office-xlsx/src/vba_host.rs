@@ -8689,6 +8689,7 @@ impl Host for WorksheetHost<'_> {
         &mut self, event: &HostEvent, succeeded: bool,
     ) -> Result<(), HostError> {
         self.finish_event(event, succeeded);
+        self.ranges.program_forms.finish_key_argument(event);
         self.finish_program_form_focus(event, succeeded)
     }
 
@@ -9984,7 +9985,9 @@ impl Host for WorksheetHost<'_> {
                 .as_ref()
                 .and_then(|form| form.return_integer)
                 .filter(|(handle, _)| *handle == object)
-                .map(|(_, value)| Some(Value::Integer(value)))
+                .map(|(_, value)| value)
+                .or_else(|| self.ranges.program_forms.key_argument(object).copied())
+                .map(|value| Some(Value::Integer(value)))
                 .ok_or_else(|| {
                     HostError::new(91, "The form event argument is no longer available")
                 });
@@ -11426,11 +11429,13 @@ impl Host for WorksheetHost<'_> {
             return Ok(());
         }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
-            let (_, code) = self
+            let code = self
                 .form
                 .as_mut()
                 .and_then(|form| form.return_integer.as_mut())
                 .filter(|(handle, _)| *handle == object)
+                .map(|(_, code)| code)
+                .or_else(|| self.ranges.program_forms.key_argument_mut(object))
                 .ok_or_else(|| {
                     HostError::new(91, "The form event argument is no longer available")
                 })?;

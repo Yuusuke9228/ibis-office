@@ -159,6 +159,7 @@ pub(crate) enum ModalFormAction {
     QueueOverflow,
     ScrollViewport { parent: Option<usize>, actions: [i32; 2], delta: [f64; 2] },
     PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
+    CommandKeyUp { index: usize, shift: i16 },
     Control(usize, ControlAction),
     Focus(usize),
     FocusedControl {
@@ -1181,6 +1182,17 @@ pub(super) struct ModalFormPrompt {
     pointer_capture: Option<(PointerTarget, i16)>,
     pending: VecDeque<ModalFormAction>,
     waiting_for_worker: bool,
+    enter_release_target: Option<usize>,
+}
+
+impl super::VbaInspector {
+    fn program_form_at_mut(&mut self, window: &Window) -> Option<&mut ModalFormPrompt> {
+        if let Some(id) = self.native_modeless_form(window) {
+            return self.modeless_forms.get_mut(&id);
+        }
+        let inline = self.inline_modeless_form();
+        self.debug_form.as_mut().or_else(|| self.modeless_forms.get_mut(&inline?))
+    }
 }
 
 impl ModalFormPrompt {
@@ -1211,6 +1223,7 @@ impl ModalFormPrompt {
             pointer_capture: None,
             pending: VecDeque::new(),
             waiting_for_worker: false,
+            enter_release_target: None,
         };
         prompt.sync_widgets(window, cx);
         prompt.response = response;
@@ -1518,6 +1531,7 @@ impl ModalFormPrompt {
                     cx.stop_propagation();
                 }
             }))
+            .capture_key_up(cx.listener(SlideEditor::program_form_command_key_up))
             .child(render_controls(&view, None, surface, &pointer, cx))
     }
 
@@ -2638,14 +2652,9 @@ impl SlideEditor {
         {
             return false;
         }
-        let Some(form) = self.wb().panels.vba_inspector.as_ref().and_then(|panel| {
-            if let Some(id) = panel.native_modeless_form(window) {
-                return panel.modeless_forms.get(&id);
-            }
-            panel.debug_form.as_ref().or_else(|| {
-                panel.inline_modeless_form().and_then(|id| panel.modeless_forms.get(&id))
-            })
-        }) else { return false };
+        let Some(form) = self.wb_mut().panels.vba_inspector.as_mut()
+            .and_then(|panel| panel.program_form_at_mut(window))
+        else { return false };
         let focused = form.focused_control(window, cx);
         if let Some(index) = focused {
             let control = &form.model.controls[index];
@@ -2683,6 +2692,9 @@ impl SlideEditor {
             return true;
         }
         if let Some(index) = form_command_button(&form.model, key.key.as_str(), focused) {
+            if key.key == "enter" {
+                form.enter_release_target = Some(index);
+            }
             self.inspected_vba_form_action(index, ControlAction::Click, window, cx);
             return true;
         }
@@ -2708,6 +2720,26 @@ impl SlideEditor {
         }
         // Prevent the surrounding dialog's cancel key from implicitly unloading a UserForm.
         key.key == "escape"
+    }
+
+    fn program_form_command_key_up(
+        &mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key != "enter" {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        let Some(form) = panel.program_form_at_mut(window) else { return };
+        let Some(index) = form.enter_release_target.take() else { return };
+        let instance = form.instance;
+        let action = ModalFormAction::CommandKeyUp { index, shift: forms_shift_state(event.keystroke.modifiers) };
+        if panel.native_modeless_form(window).is_none() && let Some(form) = &mut panel.debug_form {
+            form.respond(action);
+            cx.notify();
+        } else {
+            self.modeless_vba_form_action(instance, action, window, cx);
+        }
+        cx.stop_propagation();
     }
 
     fn focus_next_modeless_form(
@@ -4545,6 +4577,9 @@ Sub Main()
     combo.AddItem "Accepted"
     combo.MatchEntry = 1
     combo.ListIndex = 0
+    Dim accept As Object
+    Set accept = first.Controls.Add("Forms.CommandButton.1", "AcceptButton")
+    accept.Default = True
     Debug.Print input.PasswordChar, input.Text
     first.Show vbModeless
     Set second = New UserForm1
@@ -4566,6 +4601,21 @@ End Sub
 Private hadClose As Boolean
 Private hadExit As Boolean
 Private exitArgument As Object
+Private keyArgument As Object
+Private Sub AcceptButton_Click()
+    Range("G1").Value2 = Range("G1").Value2 & "Click;"
+    If Not keyArgument Is Nothing Then
+        On Error Resume Next
+        Dim code As Integer
+        code = keyArgument.Value
+        Range("H1").Value2 = Err.Number
+    End If
+End Sub
+Private Sub AcceptButton_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    Range("G1").Value2 = Range("G1").Value2 & KeyCode.Value & ":" & Shift & ";"
+    KeyCode.Value = 0
+    Set keyArgument = KeyCode
+End Sub
 Private Sub MaskedEntry_Enter()
     Range("C1").Value2 = Range("C1").Value2 + 1
     Range("D1").Value2 = Range("D1").Value2 & "Text Enter;"
@@ -4811,6 +4861,19 @@ End Sub
             assert_eq!((list.selected, list.text().as_ref()), (Some(1), "Accepted"));
             assert!(form.control_focus_at(0, cx).unwrap().is_focused(window));
             assert_eq!(sheet.cell(2, 3).unwrap().value, CellValue::Text("Before;Before;After;Exit;Exit;".into()));
+        }).unwrap();
+        app.update_window(*handle, |_, window, cx| {
+            let editor = home.entity(cx).unwrap();
+            editor.update(cx, |editor, cx| {
+                let enter = super::Keystroke { key: "enter".into(), key_char: None, modifiers: Modifiers::default() };
+                for _ in 0..2 {
+                    assert!(editor.program_form_command_key(&enter, window, cx));
+                    editor.program_form_command_key_up(&super::KeyUpEvent { keystroke: enter.clone() }, window, cx);
+                }
+                let (_, sheet) = editor.current_sheet().unwrap();
+                assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Text("Click;13:0;Click;13:0;".into()));
+                assert_eq!(sheet.cell(0, 7).unwrap().value, CellValue::Number(91.));
+            });
         }).unwrap();
         for (id, handle, caption) in forms {
             if caption == "First" {

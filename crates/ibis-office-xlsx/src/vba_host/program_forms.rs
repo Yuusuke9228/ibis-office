@@ -314,6 +314,28 @@ impl Registry {
         None
     }
 
+    pub(super) fn key_argument(&self, object: ObjectHandle) -> Option<&i16> {
+        self.instances.values().find_map(|form| {
+            form.return_integer.as_ref().filter(|(handle, _)| *handle == object).map(|(_, value)| value)
+        })
+    }
+
+    pub(super) fn key_argument_mut(&mut self, object: ObjectHandle) -> Option<&mut i16> {
+        self.instances.values_mut().find_map(|form| {
+            form.return_integer.as_mut().filter(|(handle, _)| *handle == object).map(|(_, value)| value)
+        })
+    }
+
+    pub(super) fn finish_key_argument(&mut self, event: &HostEvent) {
+        if let Some(id) = Self::event_instance(event)
+            && let Some(Value::Object(object)) = event.arguments.first()
+            && let Some(form) = self.instances.get_mut(&id)
+            && form.return_integer.is_some_and(|(handle, _)| handle == *object)
+        {
+            form.finish_key_event();
+        }
+    }
+
     pub(super) fn object_type(&self, target: Target) -> Option<&'static str> {
         let form = self.instances.get(&target.instance)?;
         if target.local == FORM_OBJECT {
@@ -425,6 +447,23 @@ impl WorksheetHost<'_> {
                 return self.with_program_form(instance, |host| host.apply_viewport_action(action));
             }
             ModalFormAction::Focus(target) => return self.change_program_form_focus(instance, target, None),
+            ModalFormAction::CommandKeyUp { index, shift } => {
+                return self.with_program_form(instance, |host| {
+                    let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
+                    if !form.control_enabled(index) {
+                        return Ok(());
+                    }
+                    let procedure = format!("{}_KeyUp", form.controls[index].name);
+                    let key = form.begin_key_event(13)?;
+                    host.pending_events.push(HostEvent {
+                        procedure,
+                        arguments: vec![key, Value::Integer(shift)],
+                        route: None,
+                        context: None,
+                    });
+                    Ok(())
+                });
+            }
             ModalFormAction::FocusedControl { index, action, focus: Some(target) } => {
                 return self.change_program_form_focus(instance, target, Some(FocusAction { index, action }));
             }
