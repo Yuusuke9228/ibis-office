@@ -67,6 +67,7 @@ fn incoming_array_element(kind: VARENUM) -> Option<(usize, VARENUM)> {
         VT_INT => (4, VT_I4),
         VT_UI4 | VT_UINT => (4, VT_I8),
         VT_UI8 => (8, VT_VARIANT),
+        VT_ERROR => (std::mem::size_of::<i32>(), VT_VARIANT),
         VT_DECIMAL => (std::mem::size_of::<DECIMAL>(), VT_VARIANT),
         _ => (automation_element_size(kind)?, kind),
     })
@@ -2902,6 +2903,16 @@ End Sub
             decimals.value_at(&[-3]),
             Value::from_decimal_parts(-9_007_199_254_740_993, 4)
         );
+
+        for (scode, expected) in [
+            (0x800a_07fa_u32 as i32, Value::Error(2042)),
+            (2007, Value::Error(2007)),
+            (DISP_E_PARAMNOTFOUND.0, Value::Missing),
+        ] {
+            let errors = round_trip(VT_ERROR, scode);
+            assert_eq!(errors.element_type_code(), VT_VARIANT.0 as i16);
+            assert_eq!(errors.value_at(&[-3]), Some(expected));
+        }
     }
 
     #[test]
