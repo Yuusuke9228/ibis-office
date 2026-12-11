@@ -1454,6 +1454,7 @@ impl WorkbookMacro {
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled,
             display_alerts: true,
+            saved_override: None,
             me: None,
             form: form.map(program_forms::Access::Borrowed),
             debugger,
@@ -2036,6 +2037,7 @@ impl WorkbookEventRuntime {
             find_work: MAX_FIND_PATTERN_WORK,
             events_enabled: enabled,
             display_alerts: true,
+            saved_override: None,
             me: None,
             form: None,
             debugger,
@@ -2577,6 +2579,7 @@ struct WorksheetHost<'a> {
     find_work: usize,
     events_enabled: &'a mut bool,
     display_alerts: bool,
+    saved_override: Option<(usize, bool)>,
     me: Option<ObjectHandle>,
     form: Option<program_forms::Access<'a>>,
     debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
@@ -2782,6 +2785,7 @@ impl WorksheetHost<'_> {
     }
 
     fn commit(mut self, amend: bool) -> Result<(), WorkbookMacroError> {
+        let saved_override = self.saved_at_last_edit();
         if !self.commands.is_empty() {
             let commands = std::mem::take(&mut self.commands);
             let captured = self.ranges.debug_edits.as_ref().map(|_| commands.clone());
@@ -2811,7 +2815,20 @@ impl WorksheetHost<'_> {
         self.ranges.selection_permissions = self.selection_permissions;
         self.ranges.notes.commit(self.note_changes);
         self.ranges.edit_ranges.commit(self.edit_range_changes);
+        if let Some(saved) = saved_override {
+            if saved {
+                self.document.mark_clean();
+            } else {
+                self.document.mark_dirty();
+            }
+        }
         Ok(())
+    }
+
+    fn saved_at_last_edit(&self) -> Option<bool> {
+        self.saved_override
+            .filter(|&(edits, _)| edits == self.commands.len())
+            .map(|(_, saved)| saved)
     }
 
     fn form_font_owner(&self, object: ObjectHandle) -> Option<form_fonts::Owner> {
@@ -10234,8 +10251,9 @@ impl Host for WorksheetHost<'_> {
                     self.workbook_protection_member(name, arguments)
                 }
                 ("saved", []) => Ok(Some(Value::Boolean(
-                    !self.document.is_dirty() && self.commands.is_empty(),
+                    self.saved_at_last_edit().unwrap_or_else(|| !self.document.is_dirty() && self.commands.is_empty()),
                 ))),
+                ("saved", _) => Err(HostError::new(450, "Workbook.Saved takes no arguments")),
                 ("precisionasdisplayed", []) => Ok(Some(Value::Boolean(
                     self.staged.presentation().workbook.as_ref()
                         .is_some_and(|book| !book.full_precision),
@@ -11417,6 +11435,14 @@ impl Host for WorksheetHost<'_> {
         }
         if let Some(shape) = self.ranges.shapes.get(object) {
             return self.set_shape_member(shape, name, arguments, value);
+        }
+        if object == WORKBOOK_OBJECT && name == "saved" {
+            if !arguments.is_empty() {
+                return Err(HostError::new(450, "Workbook.Saved takes no arguments"));
+            }
+            let saved = address_flag(Some(&value), false)?;
+            self.saved_override = Some((self.commands.len(), saved));
+            return Ok(());
         }
         if object == WORKBOOK_OBJECT && name == "precisionasdisplayed" && arguments.is_empty() {
             let full_precision = !address_flag(Some(&value), false)?;
@@ -15288,6 +15314,46 @@ End Sub
         .unwrap();
         assert_eq!(result.immediate_output, ["18", "C3"]);
         assert_eq!(document.undo_len(), 1);
+    }
+
+    #[test]
+    fn vba_workbook_saved_controls_dirty_state_in_statement_order() {
+        let mut workbook = Document::new(ibis_formats::blank(Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub MarkSaved()
+    Debug.Print ThisWorkbook.Saved
+    Range("A1").Value2 = 11
+    Debug.Print ThisWorkbook.Saved
+    ThisWorkbook.Saved = True
+    Debug.Print ThisWorkbook.Saved
+    Range("B1").Value2 = 22
+    Debug.Print ThisWorkbook.Saved
+    ThisWorkbook.Saved = True
+End Sub
+
+Sub MarkDirty()
+    Debug.Print ThisWorkbook.Saved
+    ThisWorkbook.Saved = False
+    Debug.Print ThisWorkbook.Saved
+End Sub
+
+Sub AbortBeforeCommit()
+    ThisWorkbook.Saved = True
+    Err.Raise 5
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "MarkSaved", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True", "False", "True", "False"]);
+        assert!(!workbook.is_dirty());
+        let saved = sheet_of_slide(&workbook.presentation().slides[0]).unwrap();
+        assert_eq!(saved.cell(0, 1).unwrap().value, CellValue::Number(22.));
+        let result = run_workbook_macro(&mut workbook, sheet, source, "MarkDirty", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True", "False"]);
+        assert!(workbook.is_dirty());
+        assert!(run_workbook_macro(&mut workbook, sheet, source, "AbortBeforeCommit", &[]).is_err());
+        assert!(workbook.is_dirty());
+        assert!(workbook.undo());
     }
 
     #[test]
