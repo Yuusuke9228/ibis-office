@@ -1417,6 +1417,7 @@ impl Value {
                     number.checked_mul(scale)
                 }
             }
+            && (!number.is_zero() || exponent == 0 || self.number()? == 0.0)
         {
             let rounded = number.round_dp_with_strategy(
                 digits.min(28),
@@ -1425,11 +1426,29 @@ impl Value {
             let precision = digits as usize;
             return Ok(format!("{rounded:.precision$}"));
         }
-        let number = self.number()? * 10f64.powi(exponent);
+        let number = self.number()?;
         if !number.is_finite() {
             return Err(OVERFLOW);
         }
         let precision = digits as usize;
+        if exponent != 0 {
+            // Keep the scale out of a floating-point temporary: the scale alone can
+            // overflow or underflow even when the final magnitude is representable.
+            let exact = crate::format_picture::exact_number_text(self);
+            let binary = exact.is_none();
+            let text = exact.unwrap_or_else(|| match self {
+                Self::Single(number) => number.to_string(),
+                _ => number.to_string(),
+            });
+            let mut result = crate::format_picture::exact_fixed(&text, precision, exponent);
+            if binary && !result.parse::<f64>().is_ok_and(f64::is_finite) {
+                return Err(OVERFLOW);
+            }
+            if number < 0.0 {
+                result.insert(0, '-');
+            }
+            return Ok(result);
+        }
         Ok(format!("{number:.precision$}"))
     }
 

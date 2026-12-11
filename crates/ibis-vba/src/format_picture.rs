@@ -412,7 +412,7 @@ fn scientific_parts(
     Ok((digits, exponent))
 }
 
-fn exact_number_text(value: &Value) -> Option<String> {
+pub(crate) fn exact_number_text(value: &Value) -> Option<String> {
     match value {
         Value::Byte(_)
         | Value::Integer(_)
@@ -424,7 +424,7 @@ fn exact_number_text(value: &Value) -> Option<String> {
     }
 }
 
-fn exact_fixed(text: &str, places: usize, shift: i32) -> String {
+pub(crate) fn exact_fixed(text: &str, places: usize, shift: i32) -> String {
     // Place the decimal point in the digit sequence to avoid a fixed-point or
     // Double intermediate when a percentage exceeds the source type's range.
     let text = text.trim_start_matches('-');
@@ -1061,6 +1061,47 @@ End Sub
                 "{value:?}: {picture}",
             );
         }
+    }
+
+    #[test]
+    fn scaled_fixed_pictures_preserve_finite_magnitudes_and_named_decimal_percent() {
+        struct English;
+        impl crate::Host for English {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+        let output = crate::parse_module(
+            r#"
+Sub Main()
+    Debug.Print Format$(1E-307#, "0.0" & String$(155, "%"))
+    Debug.Print Format$(1E300#, "0" & String$(117, ",") & "." & String$(53, "0"))
+    Debug.Print Format$(1E-30#, "0.000000" & String$(12, "%"))
+    Debug.Print Format$(CDec("79228162514264337593543950335"), "Percent")
+    Debug.Print FormatPercent(CDec("-79228162514264337593543950335"), 2, , vbFalse, vbFalse)
+    On Error Resume Next
+    Debug.Print Format$(1E308#, "0%")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut English)
+        .unwrap()
+        .immediate_output;
+        assert_eq!(
+            output,
+            [
+                format!("1000.0{}", "%".repeat(155)),
+                format!("0.{}100", "0".repeat(50)),
+                format!("0.000001{}", "%".repeat(12)),
+                "7922816251426433759354395033500.00%".into(),
+                "-7922816251426433759354395033500.00%".into(),
+                "6".into(),
+            ]
+        );
     }
 
     #[test]
