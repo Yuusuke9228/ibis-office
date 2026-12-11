@@ -891,6 +891,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Application", Application),
+                    property("ChartType", "XlChartType"),
                     member("Parent", ChartObject),
                     member("ChartTitle", ChartTitle),
                     member("ChartArea", ChartArea),
@@ -1310,6 +1311,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ClearContents", "Sub"),
                     property("CopyFromRecordset", "Long"),
                     property("ListNames", "() As Variant"),
+                    property("CreateNames", "([Top], [Left], [Bottom], [Right]) As Variant"),
                     property("ClearComments", "Sub"),
                     property("ClearNotes", "Sub"),
                     property("ClearHyperlinks", "Sub"),
@@ -2563,6 +2565,7 @@ struct ProjectDefinitions {
     document: Option<Kind>,
     source: ropey::Rope,
     public: BTreeMap<String, Symbol>,
+    property_writers: PropertyWriters,
     controls: BTreeMap<String, (String, Kind)>,
     records: BTreeMap<String, RecordDeclaration>,
     enumerations: BTreeMap<String, EnumDeclaration>,
@@ -2649,6 +2652,8 @@ impl EditorCompletions {
                     ),
                     source: ropey::Rope::from_str(source),
                     public,
+                    property_writers: PropertyWriters(declarations.property_writers.0
+                        .into_iter().filter(|(_, symbol)| symbol.public).collect()),
                     controls: form_controls(definition).map(|(_, name, kind)| (name.to_lowercase(), (name, kind))).collect(),
                     records: declarations.records,
                     enumerations: declarations.enumerations,
@@ -2753,6 +2758,7 @@ struct Symbol {
     range: Range<usize>,
     public: bool,
     external: bool,
+    property: bool,
 }
 
 impl Symbol {
@@ -2767,6 +2773,7 @@ impl Symbol {
             range: line_start + token.range.start..line_start + token.range.end,
             public: false,
             external: false,
+            property: false,
         })
     }
 }
@@ -2775,11 +2782,36 @@ impl Symbol {
 struct Symbols {
     globals: BTreeMap<String, Symbol>,
     procedures: BTreeMap<String, Symbol>,
+    property_writers: PropertyWriters,
     locals: BTreeMap<String, Symbol>,
     records: BTreeMap<String, RecordDeclaration>,
     enumerations: BTreeMap<String, EnumDeclaration>,
     active_sub: Option<String>,
     procedure_body: Option<Range<usize>>,
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum PropertyWrite {
+    Let,
+    Set,
+}
+
+#[derive(Clone, Default)]
+struct PropertyWriters(BTreeMap<(String, PropertyWrite), Symbol>);
+
+impl PropertyWriters {
+    fn definition<'a>(
+        &'a self,
+        name: &str,
+        write: Option<PropertyWrite>,
+        read: Option<&'a Symbol>,
+    ) -> Option<&'a Symbol> {
+        match write {
+            Some(write) => self.0.get(&(name.to_owned(), write))
+                .or_else(|| read.filter(|symbol| !symbol.property)),
+            None => read,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -3032,14 +3064,15 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                     .any(|name| is_word(token, name))
             });
             if is_procedure {
+                let property = declaration.is_some_and(|token| is_word(token, "Property"));
                 let name_index = head
-                    + if declaration.is_some_and(|token| is_word(token, "Property")) {
+                    + if property {
                         2
                     } else {
                         1
                     };
                 let getter = declaration.is_some_and(|token| is_word(token, "Function"))
-                    || declaration.is_some_and(|token| is_word(token, "Property"))
+                    || property
                         && tokens
                             .get(head + 1)
                             .is_some_and(|token| is_word(token, "Get"));
@@ -3052,10 +3085,23 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 {
                     symbol.public = !private;
                     symbol.external = external;
+                    symbol.property = property;
                     let sub = declaration
                         .filter(|token| is_word(token, "Sub"))
                         .map(|_| symbol.name.clone());
                     let key = symbol.name.to_lowercase();
+                    if property && let Some(accessor) = tokens.get(head + 1).and_then(|token| word(token)) {
+                        let write = if accessor.eq_ignore_ascii_case("Let") {
+                            Some(PropertyWrite::Let)
+                        } else if accessor.eq_ignore_ascii_case("Set") {
+                            Some(PropertyWrite::Set)
+                        } else {
+                            None
+                        };
+                        if let Some(write) = write {
+                            result.property_writers.0.insert((key.clone(), write), symbol.clone());
+                        }
+                    }
                     if getter || !result.procedures.contains_key(&key) {
                         result.procedures.insert(key, symbol);
                     }
@@ -4647,7 +4693,57 @@ struct DefinitionUse<'a> {
     type_name: bool,
     enum_type_name: bool,
     module_qualifier: bool,
+    property_write: Option<PropertyWrite>,
     origin: Range<usize>,
+}
+
+fn property_write_at(tokens: &[Token<'_>], index: usize) -> Option<PropertyWrite> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (index, token) in tokens[..index].iter().enumerate() {
+        match token.kind {
+            TokenKind::Punctuation('(') => depth += 1,
+            TokenKind::Punctuation(')') => depth = depth.saturating_sub(1),
+            TokenKind::Punctuation(':') if depth == 0 => start = index + 1,
+            _ if depth == 0 && (is_word(token, "Then") || is_word(token, "Else")) => start = index + 1,
+            _ => {}
+        }
+    }
+    let mut receiver = &tokens[start..index];
+    let write = if receiver.first().is_some_and(|token| is_word(token, "Set")) {
+        receiver = &receiver[1..];
+        PropertyWrite::Set
+    } else {
+        if receiver.first().is_some_and(|token| is_word(token, "Let")) {
+            receiver = &receiver[1..];
+        }
+        PropertyWrite::Let
+    };
+    let mut expect_name = true;
+    let mut depth = 0usize;
+    for token in receiver {
+        match token.kind {
+            TokenKind::Punctuation('(') if depth > 0 || !expect_name => depth += 1,
+            TokenKind::Punctuation(')') if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            TokenKind::Word(_) if expect_name => expect_name = false,
+            TokenKind::Punctuation('.') if !expect_name || receiver.first() == Some(token) => expect_name = true,
+            _ => return None,
+        }
+    }
+    if !expect_name || depth != 0 {
+        return None;
+    }
+    for token in &tokens[index + 1..] {
+        match token.kind {
+            TokenKind::Punctuation('(') => depth += 1,
+            TokenKind::Punctuation(')') if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            TokenKind::Operator("=") => return Some(write),
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
@@ -4685,6 +4781,7 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
         type_name,
         enum_type_name: previous.is_some_and(|keyword| keyword.eq_ignore_ascii_case("as")),
         module_qualifier,
+        property_write: property_write_at(&tokens, index),
         origin: line_start + token.range.start..line_start + token.range.end,
     })
 }
@@ -4899,7 +4996,7 @@ fn definition_link(
             let symbol = if lookup.type_name {
                 &module.records.get(&lookup.name).filter(|record| record.symbol.public)?.symbol
             } else {
-                module.public.get(&lookup.name)?
+                module.property_writers.definition(&lookup.name, lookup.property_write, module.public.get(&lookup.name))?
             };
             external(module, symbol)
         } else if !lookup.type_name
@@ -4908,12 +5005,10 @@ fn definition_link(
             source_link(enumeration.members.get(&lookup.name)?, owner)
         } else {
             match receiver.resolve(&text[..lookup.origin.start], &symbols, context)? {
-                ReceiverType::Me => current(
-                    symbols
-                        .globals
-                        .get(&lookup.name)
-                        .or_else(|| symbols.procedures.get(&lookup.name))?,
-                ),
+                ReceiverType::Me => current(symbols.property_writers.definition(
+                    &lookup.name, lookup.property_write,
+                    symbols.globals.get(&lookup.name).or_else(|| symbols.procedures.get(&lookup.name)),
+                )?),
                 ReceiverType::Class(class) => {
                     if context
                         .current_class
@@ -4921,15 +5016,18 @@ fn definition_link(
                         .or(context.current_form.as_ref())
                         .is_some_and(|name| name.eq_ignore_ascii_case(&class))
                     {
-                        let member = class_members(&class, context, &symbols)
-                            .find(|member| member.name.eq_ignore_ascii_case(&lookup.name))?;
+                        let read = class_members(&class, context, &symbols)
+                            .find(|member| member.name.eq_ignore_ascii_case(&lookup.name));
+                        let member = symbols.property_writers.definition(&lookup.name, lookup.property_write, read)?;
                         current(member)
                     } else {
                         let module = context
                             .project
                             .iter()
                             .find(|module| matches!(module.kind, ModuleKind::Class | ModuleKind::Form) && module.name == class)?;
-                        external(module, module.public.get(&lookup.name)?)
+                        let read = module.public.get(&lookup.name);
+                        let member = module.property_writers.definition(&lookup.name, lookup.property_write, read)?;
+                        external(module, member)
                     }
                 }
                 ReceiverType::Record(name) => {
@@ -4944,7 +5042,9 @@ fn definition_link(
         }
     } else if let Some(local) = symbols
         .declaration(&lookup.name)
-        .or_else(|| symbols.procedures.get(&lookup.name))
+        .or_else(|| symbols.property_writers.definition(
+            &lookup.name, lookup.property_write, symbols.procedures.get(&lookup.name),
+        ))
     {
         current(local)
     } else if lookup.module_qualifier {
@@ -4960,9 +5060,8 @@ fn definition_link(
             .iter()
             .filter(|module| module.kind == ModuleKind::Standard)
             .filter_map(|module| {
-                module
-                    .public
-                    .get(&lookup.name)
+                module.property_writers
+                    .definition(&lookup.name, lookup.property_write, module.public.get(&lookup.name))
                     .map(|symbol| (module, symbol))
             });
         if let Some((module, member)) = unique(matches) {
@@ -5429,11 +5528,13 @@ End Sub
     }
 
     #[test]
-    fn completes_axis_scale_and_list_names_signatures() {
+    fn completes_axis_scale_chart_type_and_defined_name_signatures() {
         for (source, name, detail) in [
             ("ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).ScaleT", "ScaleType", "XlScaleType"),
             ("ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).LogB", "LogBase", "Double"),
             ("Range(\"A1\").ListNa", "ListNames", "() As Variant"),
+            ("ActiveSheet.ChartObjects(1).Chart.ChartTy", "ChartType", "XlChartType"),
+            ("Range(\"A1\").CreateNa", "CreateNames", "([Top], [Left], [Bottom], [Right]) As Variant"),
         ] {
             let (_, items) = candidates(source, source.len(), &ModuleContext::default()).unwrap();
             assert_eq!(items.len(), 1, "{source}");
@@ -6532,6 +6633,39 @@ Call Helpers.Build()", "Helpers").unwrap();
         assert!(link_at("Dim Helpers As Object\nCall Helpers.Build()", "Build").is_none());
         assert!(link_at("Call Obj.Helpers.Build()", "Build").is_none());
         assert!(link_at("Call Helpers.Old()", "Old").is_none());
+    }
+
+    #[test]
+    fn definition_navigates_let_and_set_accessors_for_assignments() {
+        use super::{EditorCompletions, ModuleKind, definition_link};
+        let class = "Public Property Get Item(ByVal index As Long) As Variant\nEnd Property\nPublic Property Let Item(ByVal index As Long, ByVal value As Variant)\nEnd Property\nPublic Property Set Item(ByVal index As Long, ByVal value As Object)\nEnd Property\nPublic Property Get ReadOnlyItem() As Long\nEnd Property\nPrivate Property Let ReadOnlyItem(ByVal value As Long)\nEnd Property";
+        let modules = [
+            definition_test_module("Main", ModuleKind::Standard, "", None),
+            definition_test_module("EntryBox", ModuleKind::Class, class, None),
+        ];
+        let provider = EditorCompletions::default();
+        provider.set_project(&modules, 0, None);
+        let context = provider.context.borrow();
+        let link = |body: &str, member: &str| {
+            let source = format!("Sub Main()\nDim box As New EntryBox\n{body}\nEnd Sub");
+            definition_link(&ropey::Rope::from_str(&source), source.rfind(member).unwrap() + 1, &context)
+        };
+        for (body, line) in [
+            ("Debug.Print box.Item(1)", 0),
+            ("If box.Item(1) = 3 Then Debug.Print 0", 0),
+            ("x = box.Item(1) = 3", 0),
+            ("box.Item(1) = 7", 2),
+            ("If ready Then Let box.Item(1) = 7", 2),
+            ("Debug.Print 0: Let box.Item(1) = 7", 2),
+            ("Set box.Item(1) = obj", 4),
+            ("With box\nSet .Item(2) = obj\nEnd With", 4),
+        ] {
+            let target = link(body, "Item").unwrap_or_else(|| panic!("{body}"));
+            assert_eq!(target.target_uri.as_str(), "vba://project-module/1");
+            assert_eq!(target.target_range.start.line, line, "{body}");
+        }
+        assert!(link("box.ReadOnlyItem = 7", "ReadOnlyItem").is_none());
+        assert_eq!(link("x = box.ReadOnlyItem", "ReadOnlyItem").unwrap().target_range.start.line, 6);
     }
 
     #[test]
