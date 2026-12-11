@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- The reference browser now accepts explicit library paths for a selected reference, handles Unicode aliases, and recognizes type libraries embedded as resources in a registered server file. The portable Excel catalog binds the documented paste, cell selection, AutoFilter and axis-scale enums by exact type and member, including qualified constants in standalone macros. Reference and workbook regressions passed (target/vba-gates-14/ParallelGatesBatch6.log). The registered MSForms opt-in test cross-compiled for Windows ARM64 (target/vba-gates-14/VbaReferenceGatesWindowsArm64Check.log) and awaits native execution.
+
 - The debugger can inspect nested public class-instance fields in Immediate and watches without evaluating property getters. A Rust workbook regression paused inside a class-backed expression and checked the stored value, private-field visibility and suppressed getter side effects (target/vba-gates-14/ParallelGatesBatch5.log). Native and live-event debugging comparison remain open.
 
 - The Format optional-picture probe now asserts its saved cell results. The Japanese date-picture probe generates a disposable XLSM and compares six exact results against an Excel-saved copy when one is supplied. Both local workbook paths passed (target/vba-gates-14/VbaJapaneseAndOptionalPictures.log). The generated target/vba-gates-14/JapaneseDatePictures.xlsm is ready for the Windows comparison batch. Supply its Excel-saved copy as IBIS_VBA_JAPANESE_PICTURES_EXCEL_RESULT and run the vba_japanese_date_pictures_native_probe test.

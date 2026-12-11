@@ -106,6 +106,11 @@ fn browser_query(text: &str, selected: bool) -> Result<(&str, Option<&str>), Str
     }
 }
 
+fn reference_names_match(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || (!left.is_ascii() || !right.is_ascii()) && left.to_lowercase() == right.to_lowercase()
+}
+
 #[cfg(any(windows, test))]
 fn selected_browser_query<'a>(
     text: &'a str,
@@ -114,12 +119,17 @@ fn selected_browser_query<'a>(
     let (query, member) = browser_query(text, true)?;
     if let Some((library, name)) = query.split_once('.') {
         return match alias {
-            Some(alias) if !alias.eq_ignore_ascii_case(library) => Err(format!(
+            Some(alias) if !reference_names_match(alias, library) => Err(format!(
                 "Use the selected reference name {alias} in the qualifier"
             )),
             Some(_) => Ok((None, name, member)),
             None => Ok((Some(library), name, member)),
         };
+    }
+    if let Some(type_name) = member
+        && alias.is_some_and(|alias| reference_names_match(alias, query))
+    {
+        return Ok((None, type_name, None));
     }
     Ok((None, query, member))
 }
@@ -211,7 +221,7 @@ fn find_registered_type<T>(
             library_name,
             reference.name.as_deref().filter(|name| !name.is_empty()),
         ) {
-            (Some(name), Some(recorded)) if !name.eq_ignore_ascii_case(recorded) => continue,
+            (Some(name), Some(recorded)) if !reference_names_match(name, recorded) => continue,
             (Some(name), None) => Some(name),
             _ => None,
         };
@@ -337,6 +347,16 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
     result
 }
 
+pub(crate) fn portable_excel_enum_member(enumeration: &str, member: &str) -> Option<i32> {
+    let (_, members) = EXCEL_ENUMS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(enumeration))?;
+    members
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(member))
+        .map(|(_, value)| *value)
+}
+
 const EXCEL_ENUMS: Enumerations = &[
     ("XlApplicationInternational", crate::vba_host::international::SETTINGS),
     ("XlSheetVisibility", &[("xlSheetHidden", 0), ("xlSheetVeryHidden", 2), ("xlSheetVisible", -1)]),
@@ -345,6 +365,10 @@ const EXCEL_ENUMS: Enumerations = &[
         ("xlCalculationSemiautomatic", 2),
     ]),
     ("XlReferenceStyle", &[("xlA1", 1), ("xlR1C1", -4150)]),
+    (
+        "XlScaleType",
+        &[("xlScaleLinear", -4132), ("xlScaleLogarithmic", -4133)],
+    ),
     ("XlPlacement", &[("xlFreeFloating", 3), ("xlMove", 2), ("xlMoveAndSize", 1)]),
     ("XlFindLookIn", &[
         ("xlComments", -4144), ("xlCommentsThreaded", -4184),
@@ -352,6 +376,73 @@ const EXCEL_ENUMS: Enumerations = &[
     ]),
     ("XlLookAt", &[("xlWhole", 1), ("xlPart", 2)]),
     ("XlSearchOrder", &[("xlByRows", 1), ("xlByColumns", 2)]),
+    (
+        "XlAutoFilterOperator",
+        &[
+            ("xlAnd", 1),
+            ("xlOr", 2),
+            ("xlTop10Items", 3),
+            ("xlBottom10Items", 4),
+            ("xlTop10Percent", 5),
+            ("xlBottom10Percent", 6),
+            ("xlFilterValues", 7),
+            ("xlFilterCellColor", 8),
+            ("xlFilterFontColor", 9),
+            ("xlFilterIcon", 10),
+            ("xlFilterDynamic", 11),
+        ],
+    ),
+    (
+        "XlCellType",
+        &[
+            ("xlCellTypeAllFormatConditions", -4172),
+            ("xlCellTypeAllValidation", -4174),
+            ("xlCellTypeBlanks", 4),
+            ("xlCellTypeComments", -4144),
+            ("xlCellTypeConstants", 2),
+            ("xlCellTypeFormulas", -4123),
+            ("xlCellTypeLastCell", 11),
+            ("xlCellTypeSameFormatConditions", -4173),
+            ("xlCellTypeSameValidation", -4175),
+            ("xlCellTypeVisible", 12),
+        ],
+    ),
+    (
+        "XlSpecialCellsValue",
+        &[
+            ("xlNumbers", 1),
+            ("xlTextValues", 2),
+            ("xlLogical", 4),
+            ("xlErrors", 16),
+        ],
+    ),
+    (
+        "XlPasteType",
+        &[
+            ("xlPasteAll", -4104),
+            ("xlPasteAllExceptBorders", 7),
+            ("xlPasteAllMergingConditionalFormats", 14),
+            ("xlPasteAllUsingSourceTheme", 13),
+            ("xlPasteColumnWidths", 8),
+            ("xlPasteComments", -4144),
+            ("xlPasteFormats", -4122),
+            ("xlPasteFormulas", -4123),
+            ("xlPasteFormulasAndNumberFormats", 11),
+            ("xlPasteValidation", 6),
+            ("xlPasteValues", -4163),
+            ("xlPasteValuesAndNumberFormats", 12),
+        ],
+    ),
+    (
+        "XlPasteSpecialOperation",
+        &[
+            ("xlPasteSpecialOperationNone", -4142),
+            ("xlPasteSpecialOperationAdd", 2),
+            ("xlPasteSpecialOperationSubtract", 3),
+            ("xlPasteSpecialOperationMultiply", 4),
+            ("xlPasteSpecialOperationDivide", 5),
+        ],
+    ),
     ("XlSearchDirection", &[("xlNext", 1), ("xlPrevious", 2)]),
     ("XlLink", &[("xlExcelLinks", 1), ("xlOLELinks", 2), ("xlPublishers", 5), ("xlSubscribers", 6)]),
     ("XlLinkType", &[("xlLinkTypeExcelLinks", 1), ("xlLinkTypeOLELinks", 2)]),
@@ -601,7 +692,7 @@ pub(super) fn has_library_name(bytes: &[u8], name: &str) -> Result<bool, String>
             entry
                 .name
                 .as_deref()
-                .is_some_and(|lib| name.eq_ignore_ascii_case(lib))
+                .is_some_and(|lib| reference_names_match(name, lib))
         }))
 }
 
@@ -692,6 +783,19 @@ fn compound_guid(guid: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
+#[cfg(any(windows, test))]
+fn registered_type_library_file_exists(path: &std::path::Path) -> bool {
+    path.is_file()
+        || path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|resource| {
+                resource.bytes().all(|byte| byte.is_ascii_digit())
+                    && resource.parse::<u16>().is_ok()
+            })
+            && path.parent().is_some_and(std::path::Path::is_file)
+}
+
 struct Reference {
     name: Option<String>,
     identifier: String,
@@ -740,7 +844,7 @@ impl Reference {
         {
             return if self.catalog_identity().as_ref().is_some_and(|identity| {
                 registered_windows::registered_path(identity)
-                    .is_ok_and(|(_, path)| std::path::Path::new(&path).is_file())
+                    .is_ok_and(|(_, path)| registered_type_library_file_exists(std::path::Path::new(&path)))
             }) {
                 "xlsx.vba-reference-status-registered"
             } else {
@@ -1070,7 +1174,7 @@ pub(super) fn apply(directory: &mut Vec<u8>, edit: &Edit) -> Result<(), String> 
                     entry
                         .name
                         .as_ref()
-                        .is_some_and(|existing| existing.to_lowercase() == name.to_lowercase())
+                        .is_some_and(|existing| reference_names_match(existing, name))
                         || library_id(&entry.identifier).is_some_and(|existing| {
                             existing.guid.eq_ignore_ascii_case(identity.guid)
                         })
@@ -1242,6 +1346,14 @@ mod tests {
         );
         assert_eq!(
             selected_browser_query("sCRIPts.CompareMethod.TextCompare", alias).unwrap(),
+            (None, "CompareMethod", Some("TextCompare"))
+        );
+        assert_eq!(
+            selected_browser_query("sCRIPts.CompareMethod", alias).unwrap(),
+            (None, "CompareMethod", None)
+        );
+        assert_eq!(
+            selected_browser_query("École.CompareMethod.TextCompare", Some("école")).unwrap(),
             (None, "CompareMethod", Some("TextCompare"))
         );
         assert_eq!(
@@ -1730,7 +1842,7 @@ End Sub"#;
         let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
         let mut directory = read_directory(&project).unwrap();
         let reference_count = ReferenceDirectory::read(&directory).unwrap().entries.len();
-        for (name, suffix) in [("First", '1'), ("Second", '2')] {
+        for (name, suffix) in [("First", '1'), ("SÉcond", '2')] {
             apply(
                 &mut directory,
                 &Edit::AddRegistered {
@@ -1757,7 +1869,7 @@ End Sub"#;
             })
         };
         assert_eq!(find(&directory, "Flag", false).unwrap(), "First");
-        assert_eq!(find(&directory, "second.FLAG", true).unwrap(), "Second");
+        assert_eq!(find(&directory, "sécond.FLAG", true).unwrap(), "Second");
         assert_eq!(find(&directory, "SecondOnly", false).unwrap(), "Second");
         assert!(
             find(&directory, "Missing", false)
@@ -1844,6 +1956,34 @@ End Sub"#;
                 uuid::uuid!("C62A69F0-16DC-11CE-9E98-00AA00574A4F")
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the registered Microsoft Forms 2.0 library from Office"]
+    fn vba_registered_msforms_control_reference_browses_members_and_nonportable_enums() {
+        use crate::vba_inspector::writer::{append_blank_form, create_workbook_project};
+
+        let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let project = append_blank_form(project).unwrap();
+        let forms_index = super::choices(&project)
+            .unwrap()
+            .iter()
+            .position(|entry| entry.name.ends_with(" MSForms"))
+            .unwrap();
+        let property = super::inspect_registered_types(&project, Some(forms_index), "MSForms.TextBox.Font")
+            .unwrap();
+        assert!(property.message.contains("Property Get Font"), "{}", property.message);
+
+        let catalog = super::startup_reference_enums(&project);
+        let border_style = catalog
+            .iter()
+            .find(|kind| kind.library == "MSForms" && kind.name.eq_ignore_ascii_case("fmBorderStyle"))
+            .expect("MSForms.fmBorderStyle from registered metadata");
+        assert_eq!(border_style.priority, forms_index);
+        assert!(border_style.members.iter().any(|member| {
+            member.name.eq_ignore_ascii_case("fmBorderStyleSingle") && member.enum_value == Some(1)
+        }));
     }
 
     #[test]
@@ -1961,6 +2101,92 @@ End Sub
             panic!("expected a worksheet");
         };
         assert_eq!(sheet.print.row_breaks, [9]);
+    }
+
+    #[test]
+    fn vba_excel_reference_enumerations_apply_qualified_paste_and_special_cells_arguments() {
+        let workbook = crate::vba_inspector::writer::create_workbook_project(
+            "Sub Main()\nEnd Sub",
+            "ThisWorkbook",
+            &[],
+        )
+        .unwrap();
+        let completion = super::super::completion::EditorCompletions::default();
+        completion.set_reference_types(super::startup_reference_enums(&workbook));
+        let bindings = completion.reference_bindings();
+        let constants = crate::vba_host::workbook_compile_bindings()
+            .with_library_enums(bindings.enums)
+            .with_library_longs(bindings.longs.clone());
+        let module = ibis_vba::parse_module_with_bindings(
+            r#"
+Option Explicit
+Sub Main()
+    Const NumericConstants As Long = Excel.XlSpecialCellsValue.xlNumbers
+    Dim pasteKind As Excel.XlPasteType
+    Dim pasteOperation As Excel.XlPasteSpecialOperation
+    Dim filterKind As Excel.XlAutoFilterOperator
+    Dim selectionType As Excel.XlCellType
+    Dim axisScale As Excel.XlScaleType
+    Dim numericCell As Range
+    pasteKind = Excel.XlPasteType.xlPasteValues
+    pasteOperation = Excel.XlPasteSpecialOperation.xlPasteSpecialOperationAdd
+    filterKind = Excel.XlAutoFilterOperator.xlFilterDynamic
+    selectionType = Excel.XlCellType.xlCellTypeConstants
+    axisScale = Excel.XlScaleType.xlScaleLogarithmic
+    Range("A1").Value2 = 5
+    Range("B1").Value2 = 2
+    Range("B2").Value2 = "text"
+    Range("A1").Copy
+    Range("B1").PasteSpecial Paste:=pasteKind, Operation:=pasteOperation
+    Set numericCell = Range("B1:B2").SpecialCells(Type:=selectionType, Value:=NumericConstants)
+    Debug.Print numericCell.Address, numericCell.Value2, filterKind, axisScale
+End Sub
+"#,
+            &[],
+            &[],
+            &constants,
+        )
+        .unwrap();
+        let mut runner =
+            crate::vba_host::WorkbookMacro::load_parsed_with_bindings(&module, &[], &[]).unwrap();
+        runner.set_reference_constants(bindings.longs);
+        let mut book =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = book.presentation().slides[0].id;
+        let result = runner.invoke(&mut book, sheet, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["$B$1\t7\t11\t-4133"]);
+    }
+
+    #[test]
+    fn vba_excel_reference_enumerations_resolve_in_standalone_macro() {
+        let source = r#"
+Option Explicit
+Sub Main()
+    Const Linear As Long = Excel.XlScaleType.xlScaleLinear
+    Dim scale As Excel.XlScaleType
+    scale = Excel.XlScaleType.xlScaleLogarithmic
+    Debug.Print Linear, scale
+End Sub
+"#;
+        let mut book = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = book.presentation().slides[0].id;
+        let result = crate::vba_host::run_workbook_macro(&mut book, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["-4132\t-4133"]);
+        assert_eq!(super::portable_excel_enum_member("XlScaleType", "xlValue"), None);
+    }
+
+    #[test]
+    fn vba_registered_library_path_can_point_to_an_embedded_resource() {
+        let library = tempfile::NamedTempFile::new().unwrap();
+        let exists = super::registered_type_library_file_exists;
+        assert!(exists(library.path()));
+        assert!(exists(&library.path().join("3")));
+        for invalid in ["named", "+3", "65536"] {
+            assert!(!exists(&library.path().join(invalid)));
+        }
+        assert!(!exists(&library.path().join("3").join("4")));
+        let missing = tempfile::tempdir().unwrap().path().join("Missing.dll");
+        assert!(!exists(&missing.join("3")));
     }
 
     #[test]

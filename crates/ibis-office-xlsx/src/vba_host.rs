@@ -8195,7 +8195,16 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
 
 fn qualified_library_constant(library: &str, name: &str) -> Option<Value> {
     match library {
-        "excel" if name.starts_with("xl") => workbook_library_constant(name),
+        "excel" => {
+            if let Some((enumeration, member)) = name.split_once('.') {
+                return crate::vba_inspector::portable_excel_enum_member(enumeration, member)
+                    .map(Value::Long);
+            }
+            if name.starts_with("xl") {
+                return workbook_library_constant(name);
+            }
+            None
+        }
         "msforms" if name.starts_with("fm") => workbook_library_constant(name),
         "office" if name.starts_with("msopropertytype") => workbook_library_constant(name),
         "office" => shapes::constant(name).map(Value::Long),
@@ -8856,6 +8865,12 @@ impl Host for WorksheetHost<'_> {
         self.reference_constants
             .get(&format!("{library}.{enumeration}.{name}"))
             .copied()
+            .or_else(|| {
+                if library == "excel" {
+                    return crate::vba_inspector::portable_excel_enum_member(enumeration, name);
+                }
+                None
+            })
             .map(Value::Long)
     }
 
@@ -9674,9 +9689,9 @@ impl Host for WorksheetHost<'_> {
             ("find", Some("Range")) => FIND_PARAMETERS,
             ("findnext" | "findprevious", Some("Range")) => &["after"],
             ("specialcells", Some("Range")) => &["type", "value"],
+            ("insertindent", Some("Range")) => &["insertamount"],
             ("rowdifferences" | "columndifferences", Some("Range")) => &["comparison"],
             ("value", Some("Range")) => &["rangevaluedatatype"],
-            ("insertindent", Some("Range")) => &["insertamount"],
             ("additem", Some("ListBox" | "ComboBox")) => &["item", "varindex"],
             ("list", Some("ListBox" | "ComboBox")) => &["row", "column"],
             ("column", Some("ListBox" | "ComboBox")) => &["column", "row"],
