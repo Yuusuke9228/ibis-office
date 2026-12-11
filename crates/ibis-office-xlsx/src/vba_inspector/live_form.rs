@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicI16, Ordering}};
 use std::time::Duration;
 
 use gpui_kit::base::ElementExt as _;
@@ -161,7 +161,7 @@ pub(crate) enum ModalFormAction {
     ScrollViewport { parent: Option<usize>, actions: [i32; 2], delta: [f64; 2] },
     PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
     KeyUp { control: Option<usize>, code: i16, shift: i16 },
-    KeyPress { index: usize, code: i16, result: Arc<std::sync::atomic::AtomicI16> },
+    KeyInput { control: Option<usize>, code: i16, shift: Option<i16>, result: Arc<AtomicI16> },
     Control(usize, ControlAction),
     Focus(usize),
     FocusedControl {
@@ -1550,9 +1550,7 @@ impl ModalFormPrompt {
             }))
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
-                if editor.program_form_command_key(&event.keystroke, window, cx)
-                    || editor.modeless_form_key_press(&event.keystroke, window, cx)
-                {
+                if editor.program_form_key_down(&event.keystroke, window, cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -1789,6 +1787,13 @@ impl super::VbaInspector {
 
     fn modeless_form_at(&self, window: &Window) -> Option<u64> {
         self.native_modeless_form(window).or_else(|| self.inline_modeless_form())
+    }
+
+    fn modeless_input_form(&self, window: &Window) -> Option<&ModalFormPrompt> {
+        let instance = self.native_modeless_form(window).or_else(|| {
+            self.debug_form.is_none().then(|| self.inline_modeless_form()).flatten()
+        })?;
+        self.modeless_forms.get(&instance)
     }
 }
 
@@ -2667,6 +2672,14 @@ impl SlideEditor {
         }));
     }
 
+    fn program_form_key_down(
+        &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        self.modeless_form_cancels_key_down(key, window, cx)
+            || self.program_form_command_key(key, window, cx)
+            || self.modeless_form_key_press(key, window, cx)
+    }
+
     fn program_form_command_key(
         &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
@@ -2748,6 +2761,45 @@ impl SlideEditor {
         key.key == "escape"
     }
 
+    fn modeless_form_cancels_key_down(
+        &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if key.modifiers.platform {
+            return false;
+        }
+        let Some(code) = forms_key_code(&key.key) else { return false };
+        let Some(form) = self.wb().panels.vba_inspector.as_ref()
+            .and_then(|panel| panel.modeless_input_form(window))
+        else { return false };
+        let control = form.focused_control(window, cx);
+        if (matches!(key.key.as_str(), "enter" | "escape")
+                && form_command_button(&form.model, &key.key, control).is_some())
+            || control.is_none() && form.model.controls.iter().enumerate().any(|(index, control)| {
+                control.kind.can_take_focus() && form.model.control_enabled(index)
+            })
+        {
+            return false;
+        }
+        if let Some(index) = control
+            && let Some(input) = form.inputs.get(index).and_then(Option::as_ref)
+        {
+            use gpui_kit::EntityInputHandler as _;
+            let input = input.active(form.model.controls[index].editing.multiline);
+            let marked = if let Some(state) = input.as_textarea() {
+                state.update(cx, |state, cx| state.marked_text_range(window, cx).is_some())
+            } else if let Some(state) = input.as_input() {
+                state.update(cx, |state, cx| state.marked_text_range(window, cx).is_some())
+            } else {
+                false
+            };
+            if marked {
+                return false;
+            }
+        }
+        let instance = form.instance;
+        self.modeless_key_decision(instance, control, code, Some(forms_shift_state(key.modifiers)), window, cx) == 0
+    }
+
     fn program_form_key_up(
         &mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>,
     ) {
@@ -2784,7 +2836,6 @@ impl SlideEditor {
         &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
         use gpui_kit::EntityInputHandler as _;
-        use std::sync::atomic::{AtomicI16, Ordering};
 
         if key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
             return false;
@@ -2792,12 +2843,10 @@ impl SlideEditor {
         let Some(code) = forms_character(key).filter(|code| (32..=126).contains(code)) else {
             return false;
         };
-        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return false };
-        if panel.debug_form.is_some() && panel.native_modeless_form(window).is_none() {
-            return false;
-        }
-        let Some(instance) = panel.modeless_form_at(window) else { return false };
-        let Some(form) = panel.modeless_forms.get(&instance) else { return false };
+        let Some(form) = self.wb().panels.vba_inspector.as_ref()
+            .and_then(|panel| panel.modeless_input_form(window))
+        else { return false };
+        let instance = form.instance;
         let Some(index) = form.focused_control(window, cx) else { return false };
         let control = &form.model.controls[index];
         if control.kind != ControlKind::TextBox || !form.model.control_enabled(index) || control.editing.locked {
@@ -2815,11 +2864,7 @@ impl SlideEditor {
         if marked {
             return false;
         }
-        let result = Arc::new(AtomicI16::new(0));
-        self.modeless_vba_form_action(instance,
-            ModalFormAction::KeyPress { index, code, result: Arc::clone(&result) }, window, cx,
-        );
-        let returned = result.load(Ordering::Relaxed);
+        let returned = self.modeless_key_decision(instance, Some(index), code, None, window, cx);
         if returned == 0 {
             return true;
         }
@@ -2837,6 +2882,16 @@ impl SlideEditor {
         }
         replace_form_input(&input, char::from(returned as u8), window, cx);
         true
+    }
+
+    fn modeless_key_decision(
+        &mut self, instance: u64, control: Option<usize>, code: i16, shift: Option<i16>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) -> i16 {
+        let result = Arc::new(AtomicI16::new(0));
+        let action = ModalFormAction::KeyInput { control, code, shift, result: Arc::clone(&result) };
+        self.modeless_vba_form_action(instance, action, window, cx);
+        result.load(Ordering::Relaxed)
     }
 
     fn focus_next_modeless_form(
@@ -4731,6 +4786,12 @@ Private Sub MaskedEntry_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
     If KeyAscii.Value = 97 Then KeyAscii.Value = 90
     If KeyAscii.Value = 101 Then Err.Raise 5
 End Sub
+Private Sub MaskedEntry_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As MSForms.fmShiftState)
+    If KeyCode.Value = 9 Or KeyCode.Value = 66 Then
+        Range("M1").Value2 = Range("M1").Value2 & KeyCode.Value & ":" & Shift & ";"
+        If Shift = 0 Then KeyCode.Value = 0
+    End If
+End Sub
 Private Sub MaskedEntry_Enter()
     Range("C1").Value2 = Range("C1").Value2 + 1
     Range("D1").Value2 = Range("D1").Value2 & "Text Enter;"
@@ -4982,7 +5043,7 @@ End Sub
             editor.update(cx, |editor, cx| {
                 let enter = super::Keystroke { key: "enter".into(), key_char: None, modifiers: Modifiers::default() };
                 for _ in 0..2 {
-                    assert!(editor.program_form_command_key(&enter, window, cx));
+                    assert!(editor.program_form_key_down(&enter, window, cx));
                     editor.program_form_key_up(&super::KeyUpEvent { keystroke: enter.clone() }, window, cx);
                 }
                 let key = super::Keystroke {
@@ -4991,7 +5052,7 @@ End Sub
                 };
                 editor.program_form_key_up(&super::KeyUpEvent { keystroke: key }, window, cx);
                 let escape = super::Keystroke { key: "escape".into(), key_char: None, modifiers: Modifiers::default() };
-                assert!(editor.program_form_command_key(&escape, window, cx));
+                assert!(editor.program_form_key_down(&escape, window, cx));
                 editor.program_form_key_up(&super::KeyUpEvent { keystroke: escape }, window, cx);
                 let (_, sheet) = editor.current_sheet().unwrap();
                 assert_eq!(sheet.cell(0, 6).unwrap().value, CellValue::Text("Click;13:0;Click;13:0;".into()));
@@ -5037,16 +5098,27 @@ End Sub
             let editor = home.entity(cx).unwrap();
             editor.update(cx, |editor, cx| {
                 let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
-                let input = panel.modeless_forms[first].inputs[1].as_ref().unwrap().single.clone();
+                let form = &panel.modeless_forms[first];
+                let input = form.inputs[1].as_ref().unwrap().single.clone();
+                let text_focus = form.control_focus_at(1, cx).unwrap();
+                let previous_focus = form.control_focus_at(0, cx).unwrap();
                 let key = |letter: &str| super::Keystroke {
                     key: letter.into(), key_char: Some(letter.into()), modifiers: Modifiers::default(),
                 };
-                assert!(!editor.modeless_form_key_press(&key("q"), window, cx));
-                assert!(editor.modeless_form_key_press(&key("e"), window, cx));
+                assert!(!editor.program_form_key_down(&key("q"), window, cx));
+                assert!(editor.program_form_key_down(&key("e"), window, cx));
                 assert_eq!(input.read(cx).value().as_str(), "aZcept");
+                assert!(editor.program_form_key_down(&key("b"), window, cx));
+                let mut tab = super::Keystroke { key: "tab".into(), key_char: None, modifiers: Modifiers::default() };
+                assert!(editor.program_form_key_down(&tab, window, cx));
+                assert!(text_focus.is_focused(window));
+                tab.modifiers.shift = true;
+                assert!(editor.program_form_key_down(&tab, window, cx));
+                assert!(previous_focus.is_focused(window));
                 let (_, sheet) = editor.current_sheet().unwrap();
                 // The failed event rolls its worksheet write back.
                 assert_eq!(sheet.cell(0, 11).unwrap().value, CellValue::Text("120;97;113;".into()));
+                assert_eq!(sheet.cell(0, 12).unwrap().value, CellValue::Text("66:0;9:0;9:1;".into()));
             });
         }).unwrap();
         for (id, handle, caption) in forms {

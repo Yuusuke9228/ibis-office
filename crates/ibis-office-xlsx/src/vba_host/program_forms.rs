@@ -174,7 +174,7 @@ pub(super) struct Registry {
     by_target: BTreeMap<(u64, u64), ObjectHandle>,
     updating_focus: BTreeMap<u64, PendingFocus>,
     entering: BTreeMap<u64, PendingEnter>,
-    key_press_results: BTreeMap<u64, Arc<AtomicI16>>,
+    key_input_results: BTreeMap<u64, Arc<AtomicI16>>,
 }
 
 impl Registry {
@@ -217,7 +217,7 @@ impl Registry {
         self.instances.clear();
         self.updating_focus.clear();
         self.entering.clear();
-        self.key_press_results.clear();
+        self.key_input_results.clear();
         self.lifetimes.clear();
         self.by_target.clear();
         // Previously exposed handles cannot be reassigned to another object.
@@ -335,7 +335,7 @@ impl Registry {
             let code = self.instances.get_mut(&id)
                 .filter(|form| form.return_integer.is_some_and(|(handle, _)| handle == *object))
                 .and_then(|form| form.finish_key_event());
-            if let Some(result) = self.key_press_results.remove(&object.0)
+            if let Some(result) = self.key_input_results.remove(&object.0)
                 && succeeded
                 && let Some(code) = code
             {
@@ -474,20 +474,26 @@ impl WorksheetHost<'_> {
                     Ok(())
                 });
             }
-            ModalFormAction::KeyPress { index, code, result } => {
+            ModalFormAction::KeyInput { control, code, shift, result } => {
                 return self.with_program_form(instance, |host| {
                     let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
-                    if !form.control_enabled(index) || form.controls[index].editing.locked {
-                        return Ok(());
-                    }
-                    let procedure = format!("{}_KeyPress", form.controls[index].name);
+                    let name = match control {
+                        Some(index) if form.control_enabled(index)
+                            && (shift.is_some() || !form.controls[index].editing.locked) => form.controls[index].name.as_str(),
+                        Some(_) => return Ok(()),
+                        None => "UserForm",
+                    };
+                    let event = if shift.is_some() { "KeyDown" } else { "KeyPress" };
+                    let procedure = format!("{name}_{event}");
                     let key = form.begin_key_event(code)?;
                     if let Value::Object(handle) = key {
-                        host.ranges.program_forms.key_press_results.insert(handle.0, result);
+                        host.ranges.program_forms.key_input_results.insert(handle.0, result);
                     }
+                    let mut arguments = vec![key];
+                    arguments.extend(shift.map(Value::Integer));
                     host.pending_events.push(HostEvent {
                         procedure,
-                        arguments: vec![key],
+                        arguments,
                         route: None,
                         context: None,
                     });
