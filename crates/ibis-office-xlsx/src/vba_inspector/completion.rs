@@ -409,6 +409,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("MaxChange", "Double"),
                     property("EnableEvents", "Boolean"),
                     property("DisplayAlerts", "Boolean"),
+                    property("StatusBar", "Variant"),
                     property("CutCopyMode", "XlCutCopyMode"),
                     property("Goto", "([Reference], [Scroll])"),
                     property("PreviousSelections", "([Index]) As Variant"),

@@ -424,6 +424,7 @@ impl SlideEditor {
             .unwrap_or_default();
         event_runtime.share_search_options(self.wb().panels.find_options.clone());
         event_runtime.share_selection_history(self.wb().panels.vba_previous_selections.clone());
+        event_runtime.share_status_bar(self.wb().panels.vba_status_bar.clone());
         let worksheet_code_names = self
             .source
             .as_ref()
@@ -1217,6 +1218,7 @@ impl SlideEditor {
         cx: &mut Context<Self>,
     ) -> String {
         events.runtime.share_search_options(self.wb().panels.find_options.clone());
+        events.runtime.share_status_bar(self.wb().panels.vba_status_bar.clone());
         events.runtime.set_workbook_source(self.source.clone());
         events.runtime.set_selection(self.vba_current_selection());
         events.runtime.enable_scheduler();

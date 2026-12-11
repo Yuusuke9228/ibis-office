@@ -350,7 +350,7 @@ pub trait FormatEditor {
         false
     }
 
-    /// The screen's own hint for the status bar, in the UI's language: shown while the shell has none of its own (a
+    /// The screen's own display-ready hint for the status bar: shown while the shell has none of its own (a
     /// tool's, a text edit's, a status message). A sheet: the mode of the cell being typed into.
     fn status_hint(_editor: &SlideEditor) -> Option<SharedString> {
         None

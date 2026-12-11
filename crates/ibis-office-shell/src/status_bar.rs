@@ -22,20 +22,22 @@ impl SlideEditor {
     pub fn status_texts(&self) -> Vec<SharedString> {
         let slides = &self.presentation().slides;
         let index = self.presentation().slide_index(self.current_slide).unwrap_or(0);
+        let tr = |t: &str| crate::i18n::text(t);
         let hint: SharedString = match (self.tool, self.editing.is_some(), &self.status) {
             (Tool::TextBox, _, _) => crate::i18n::text("status.hint.textbox"),
             (Tool::Shape(_) | Tool::Line { .. }, _, _) => crate::i18n::text("status.hint.shape"),
             (_, true, _) => crate::i18n::text("status.hint.esc"),
-            (_, _, Some(status)) => status.clone(),
+            (_, _, Some(status)) => tr(status),
             // The screen's own hint (`FormatEditor::status_hint`; a sheet's cell being typed into), then the notice of
             // a web image that could not be fetched.
-            _ => with_format!(self, status_hint(self)).unwrap_or_else(|| if crate::render::web_image::curl_missing_notice() { "xlsx.image.curl-missing".into() } else { "".into() }),
+            _ => with_format!(self, status_hint(self)).unwrap_or_else(|| {
+                if crate::render::web_image::curl_missing_notice() { tr("xlsx.image.curl-missing") } else { "".into() }
+            }),
         };
         // In the UI's language (the tables' texts by the Japanese one).
-        let tr = |t: &str| crate::i18n::text(t);
         let mut texts = vec![SharedString::from(format!("{} {} / {}", tr(with_format!(self, page_noun())), index + 1, slides.len()))];
         texts.extend(with_format!(self, status_items(self)).into_iter().map(|t| tr(&t)));
-        texts.push(tr(&hint));
+        texts.push(hint);
         texts
     }
 
@@ -111,7 +113,7 @@ impl SlideEditor {
                 }
             }))
             .children(left_texts)
-            .child(div().flex_1().child(hint))
+            .child(div().flex_1().min_w_0().truncate().child(hint))
             .child(
                 h_flex()
                     .relative()

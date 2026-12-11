@@ -844,12 +844,15 @@ impl FormatEditor for Workbook {
     }
 
     fn document_loaded(editor: &mut SlideEditor) {
-        #[cfg(not(target_family = "wasm"))]
         if let Some(state) = editor.sheet_state_mut() {
-            state.panels.vba_inspector = None;
-            state.panels.vba_events = None;
-            state.panels.vba_project_available = false;
-            *state.panels.vba_previous_selections.borrow_mut() = Default::default();
+            state.panels.vba_status_bar.clear();
+            #[cfg(not(target_family = "wasm"))]
+            {
+                state.panels.vba_inspector = None;
+                state.panels.vba_events = None;
+                state.panels.vba_project_available = false;
+                *state.panels.vba_previous_selections.borrow_mut() = Default::default();
+            }
         }
         editor.restore_sheet_views();
     }
@@ -1412,11 +1415,13 @@ impl FormatEditor for Workbook {
 
     /// A cell being typed into: Excel's 入力 (Enter) or 編集 (Edit), which the arrows tell apart.
     fn status_hint(editor: &SlideEditor) -> Option<SharedString> {
-        let edit = editor.cell_edit()?;
-        Some(crate::shell::i18n::text(match edit.mode {
-            crate::shell::edit_mode::EditMode::Edit => "xlsx.status.mode-edit",
-            _ => "xlsx.status.mode-enter",
-        }))
+        if let Some(edit) = editor.cell_edit() {
+            return Some(crate::shell::i18n::text(match edit.mode {
+                crate::shell::edit_mode::EditMode::Edit => "xlsx.status.mode-edit",
+                _ => "xlsx.status.mode-enter",
+            }));
+        }
+        editor.sheet_state()?.panels.vba_status_bar.text().map(Into::into)
     }
 
     /// The sheet tabs' scroll: the status bar gives it a scrollbar.

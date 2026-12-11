@@ -27,6 +27,7 @@ pub struct EditPanels {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) vba_previous_selections:
         std::rc::Rc<std::cell::RefCell<super::vba_host::SelectionHistory>>,
+    pub(crate) vba_status_bar: super::vba_host::VbaStatusBar,
     /// データ > テキスト/CSV から…
     pub import_text: Option<super::import_text::ImportTextPanel>,
     /// データ > テーブルまたは範囲から: the クエリ エディター, which takes the place of the sheet.

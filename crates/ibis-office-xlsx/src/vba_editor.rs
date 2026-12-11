@@ -1335,6 +1335,7 @@ impl SlideEditor {
         let selection = self.vba_current_selection();
         let history = self.wb().panels.vba_previous_selections.clone();
         let find_options = self.wb().panels.find_options.clone();
+        let status_bar = self.wb().panels.vba_status_bar.clone();
         let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())
@@ -1369,6 +1370,7 @@ impl SlideEditor {
                 project.set_selection(selection);
                 project.share_selection_history(history);
                 project.share_search_options(find_options);
+                project.share_status_bar(status_bar);
                 let result = project.invoke(
                     &mut self.document,
                     self.current_slide,
@@ -1859,6 +1861,54 @@ mod tests {
         is_vba_definition_key, is_vba_workspace_key,
     };
     use gpui_kit::component::input::{Rope, RopeExt as _};
+
+    #[test]
+    fn vba_status_bar_displays_literal_draft_macro_text_and_preserves_editor_hints() {
+        use super::VbaEditorExtPrivate as _;
+        use crate::ext::*;
+        use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
+        use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
+        use ibis_formats::Kind;
+
+        static WORKBOOK: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &WORKBOOK)];
+        app_hooks::register(app_hooks::AppHooks {
+            app_init: gpui_kit::component::init,
+            drivers: &DRIVERS,
+        });
+        let mut app = HeadlessAppContext::new(std::sync::Arc::new(NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let home = app.open_window(size(px(900.), px(600.)), |window, cx| {
+            cx.new(|cx| SlideEditor::new(ibis_formats::blank(Kind::Workbook), window, cx))
+        }).unwrap();
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                editor.open_vba_editor(window, cx);
+                let baseline = editor.status_texts();
+                let literal = "xlsx.status.mode-edit";
+                assert_ne!(super::text(literal).as_ref(), literal);
+                let source = editor.wb().panels.vba.as_ref().unwrap().source.clone();
+                source.update(cx, |source, cx| {
+                    source.set_value("Sub Main()\nApplication.StatusBar = \"xlsx.status.mode-edit\"\nEnd Sub", window, cx);
+                });
+                editor.run_vba_draft(false, window, cx);
+                let status = editor.status_texts();
+                assert_eq!(status.last().unwrap().as_ref(), literal);
+                assert_eq!(status[..status.len() - 1], baseline[..baseline.len() - 1]);
+
+                editor.status = Some("status.hint.shape".into());
+                assert_eq!(editor.status_texts().last().unwrap(), &super::text("status.hint.shape"));
+                editor.status = None;
+                assert_eq!(editor.status_texts().last().unwrap().as_ref(), literal);
+
+                source.update(cx, |source, cx| {
+                    source.set_value("Sub Main()\nApplication.StatusBar = False\nEnd Sub", window, cx);
+                });
+                editor.run_vba_draft(false, window, cx);
+                assert_eq!(editor.status_texts(), baseline);
+            }).unwrap();
+        });
+    }
 
     #[test]
     fn vba_workspace_restores_sizes_and_clamps_stale_or_invalid_values() {

@@ -1113,6 +1113,41 @@ impl RuntimeControl {
 
 pub(crate) type ReferenceConstants = Arc<BTreeMap<String, i32>>;
 
+#[derive(Clone, Default)]
+pub(crate) struct VbaStatusBar(Rc<RefCell<Option<Value>>>);
+
+impl VbaStatusBar {
+    fn value(&self) -> Value {
+        self.0.borrow().clone().unwrap_or(Value::Boolean(false))
+    }
+
+    fn set(&self, value: Value) -> Result<(), HostError> {
+        let text = match value {
+            Value::Boolean(false) => None,
+            value @ (Value::Text(_) | Value::Utf16(_) | Value::ByteString(_)) => Some(value),
+            Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+            _ => return Err(HostError::new(13, "StatusBar requires text or Boolean False")),
+        };
+        *self.0.borrow_mut() = text;
+        Ok(())
+    }
+
+    pub(crate) fn text(&self) -> Option<String> {
+        match self.0.borrow().as_ref()? {
+            Value::Text(text) => Some(text.clone()),
+            Value::Utf16(units) => Some(String::from_utf16_lossy(units)),
+            Value::ByteString(bytes) => Some(char::decode_utf16(
+                bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes),
+            ).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        *self.0.borrow_mut() = None;
+    }
+}
+
 pub(crate) struct WorkbookMacro {
     session: Session,
     project: BTreeMap<String, Session>,
@@ -1162,6 +1197,10 @@ impl WorkbookMacro {
 
     pub(crate) fn share_search_options(&self, options: SharedSearchOptions) {
         self.ranges.borrow_mut().search_options = options;
+    }
+
+    pub(crate) fn share_status_bar(&self, status_bar: VbaStatusBar) {
+        self.ranges.borrow_mut().status_bar = status_bar;
     }
 
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
@@ -1720,6 +1759,10 @@ impl WorkbookEventRuntime {
 
     pub(crate) fn share_search_options(&self, options: SharedSearchOptions) {
         self.ranges.borrow_mut().search_options = options;
+    }
+
+    pub(crate) fn share_status_bar(&self, status_bar: VbaStatusBar) {
+        self.ranges.borrow_mut().status_bar = status_bar;
     }
 
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
@@ -2282,6 +2325,7 @@ struct RangeObjects {
     scheduler_active: bool,
     scheduled_macros: BTreeMap<(i64, String), Option<i64>>,
     number_separators: international::NumberSeparators,
+    status_bar: VbaStatusBar,
     #[cfg(test)]
     regional_test_profile: Option<(&'static str, bool)>,
     entries: Vec<RangeObject>,
@@ -9980,7 +10024,7 @@ impl Host for WorksheetHost<'_> {
         }
         if object == APPLICATION_OBJECT {
             if let Some(caller) = &mut self.caller {
-                if matches!(name, "enableevents" | "displayalerts" | "international" | "calculationstate")
+                if matches!(name, "enableevents" | "displayalerts" | "international" | "calculationstate" | "statusbar")
                     || international::is_separator_setting(name)
                 {
                     return caller.host.member(object, name, arguments);
@@ -10053,6 +10097,7 @@ impl Host for WorksheetHost<'_> {
                 ) => self.global(name, arguments),
                 ("enableevents", []) => Ok(Some(Value::Boolean(*self.events_enabled))),
                 ("displayalerts", []) => Ok(Some(Value::Boolean(self.display_alerts))),
+                ("statusbar", []) => Ok(Some(self.ranges.status_bar.value())),
                 ("cutcopymode", []) => Ok(Some(
                     self.clipboard
                         .as_ref()
@@ -11487,6 +11532,12 @@ impl Host for WorksheetHost<'_> {
             return Err(HostError::new(438, "Worksheet range is unavailable"));
         }
         if object == APPLICATION_OBJECT {
+            if name == "statusbar" && arguments.is_empty() {
+                if let Some(caller) = &mut self.caller {
+                    return caller.host.set_member(object, name, arguments, value);
+                }
+                return self.ranges.status_bar.set(value);
+            }
             if international::is_separator_setting(name) {
                 if let Some(caller) = &mut self.caller {
                     return caller.host.set_member(object, name, arguments, value);
@@ -11778,6 +11829,47 @@ mod tests {
     use super::{WorkbookMacro, WorkbookMacroError, run_workbook_macro};
     use ibis_doc_model::{CalcMode, CellValue, Document, sheet_calc::sheet_of_slide};
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn vba_status_bar_shares_text_per_workbook_and_false_resets_it() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let baseline = document.presentation().clone();
+        let sheet = baseline.slides[0].id;
+        let source = r#"
+Sub ReadStatus()
+    Debug.Print TypeName(Application.StatusBar), Application.StatusBar
+End Sub
+Sub SetStatus()
+    Application.StatusBar = "処理しています"
+End Sub
+Sub CheckedStatus()
+    On Error Resume Next
+    Application.StatusBar = Null
+    Debug.Print Err.Number
+    Application.StatusBar = ChrW(&HD800)
+    Debug.Print AscW(Application.StatusBar)
+End Sub
+Sub ResetStatus()
+    Application.StatusBar = False
+End Sub
+"#;
+        let mut first = WorkbookMacro::load(source).unwrap();
+        let mut second = WorkbookMacro::load(source).unwrap();
+        let mut isolated = WorkbookMacro::load(source).unwrap();
+        let status_bar = super::VbaStatusBar::default();
+        first.share_status_bar(status_bar.clone());
+        second.share_status_bar(status_bar.clone());
+        assert_eq!(first.invoke(&mut document, sheet, "ReadStatus", &[]).unwrap().immediate_output, ["Boolean\tFalse"]);
+        first.invoke(&mut document, sheet, "SetStatus", &[]).unwrap();
+        assert_eq!(second.invoke(&mut document, sheet, "ReadStatus", &[]).unwrap().immediate_output, ["String\t処理しています"]);
+        assert_eq!(isolated.invoke(&mut document, sheet, "ReadStatus", &[]).unwrap().immediate_output, ["Boolean\tFalse"]);
+        assert_eq!(second.invoke(&mut document, sheet, "CheckedStatus", &[]).unwrap().immediate_output, ["94", "-10240"]);
+        assert_eq!(status_bar.text().as_deref(), Some("�"));
+        second.invoke(&mut document, sheet, "ResetStatus", &[]).unwrap();
+        assert_eq!(first.invoke(&mut document, sheet, "ReadStatus", &[]).unwrap().immediate_output, ["Boolean\tFalse"]);
+        assert_eq!(status_bar.text(), None);
+        assert_eq!(*document.presentation(), baseline);
+    }
 
     #[test]
     fn vba_get_object_binds_the_loaded_workbook_and_application() {
