@@ -87,6 +87,11 @@ struct LocaleConventions {
     week_rules: Option<(u32, u32)>,
 }
 
+#[cfg(target_os = "macos")]
+const PROFILE_DATE_FIELDS: &str = "dMLyg";
+#[cfg(not(target_os = "macos"))]
+const PROFILE_DATE_FIELDS: &str = "dMyg";
+
 #[derive(Default)]
 struct RegionalDatePicture {
     source: String,
@@ -110,7 +115,7 @@ impl RegionalDatePicture {
                 let mut order = String::new();
                 let mut needs_picture = false;
                 let mut previous_field = false;
-                visit_profile_picture(&self.source, "dMyg", |part| {
+                visit_profile_picture(&self.source, PROFILE_DATE_FIELDS, |part| {
                     let (token, width) = match part {
                         ProfilePicturePart::Literal(ch) => {
                             needs_picture |= !ch.is_whitespace() && !matches!(ch, '/' | '-' | ',');
@@ -120,15 +125,15 @@ impl RegionalDatePicture {
                         }
                         ProfilePicturePart::Field(token, width) => (token, width),
                     };
-                    order.push(token);
+                    order.push(if token == 'L' { 'M' } else { token });
                     needs_picture |= previous_field;
                     previous_field = true;
                     expression.push_str(match (token, width) {
                         ('d', 1) => r"(?P<day>[0-9]{1,2})",
                         ('d', 2) => r"(?P<day>[0-9]{2})",
-                        ('M', 1) => r"(?P<month>[0-9]{1,2})",
-                        ('M', 2) => r"(?P<month>[0-9]{2})",
-                        ('M', 3 | 4) => r"(?P<month>.+?)",
+                        ('M' | 'L', 1) => r"(?P<month>[0-9]{1,2})",
+                        ('M' | 'L', 2) => r"(?P<month>[0-9]{2})",
+                        ('M' | 'L', 3 | 4) => r"(?P<month>.+?)",
                         ('y', 1) => r"(?P<year>[0-9])",
                         ('y', 2) => r"(?P<year>[0-9]{2})",
                         ('y', 4 | 5) => r"(?P<year>[0-9]{4})",
@@ -847,17 +852,36 @@ impl Regional {
             })?;
             has_numeric_day.then_some(name.as_str())
         });
-        format_profile_picture(picture, "dMyg", |text, token, width| {
+        format_profile_picture(picture, PROFILE_DATE_FIELDS, |text, token, width| {
             match (token, width) {
                 ('d', 1 | 2) => write!(text, "{:0width$}", day).ok()?,
                 ('d', 3 | 4) => text.push_str(
                     &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
                 ),
-                ('M', 1 | 2) => write!(text, "{:0width$}", month).ok()?,
+                ('M' | 'L', 1 | 2) => write!(text, "{:0width$}", month).ok()?,
                 ('M', 3 | 4) => match genitive_month.filter(|_| width == 4) {
                     Some(name) => text.push_str(name),
                     None => text.push_str(&self.month_name(month, width == 3)),
                 },
+                ('L', 3 | 4) => {
+                    let abbreviated = width == 3;
+                    let name = self
+                        .overrides
+                        .as_ref()
+                        .filter(|settings| {
+                            self.hijri.is_none() && !settings.alternative_months_are_genitive
+                        })
+                        .map(|settings| {
+                            settings.alternative_months[usize::from(abbreviated)]
+                                [(month - 1) as usize]
+                                .as_str()
+                        })
+                        .filter(|name| !name.is_empty());
+                    match name {
+                        Some(name) => text.push_str(name),
+                        None => text.push_str(&self.month_name(month, abbreviated)),
+                    }
+                }
                 ('y', 1) => write!(text, "{}", year.rem_euclid(10)).ok()?,
                 ('y', 2) => write!(text, "{:02}", year.rem_euclid(100)).ok()?,
                 ('y', 4 | 5) => write!(text, "{:04}", year).ok()?,

@@ -85,7 +85,7 @@ fn profile_picture(picture: &str, clock: bool) -> Option<String> {
             let width = 1 + std::iter::from_fn(|| chars.next_if_eq(&ch)).count();
             let (field, width) = match (clock, ch) {
                 (false, 'y') => ('y', if width == 2 { 2 } else { 4 }),
-                (false, 'M' | 'L') => ('M', width.min(4)),
+                (false, 'M' | 'L') => (ch, width.min(4)),
                 (false, 'd') => ('d', width.min(2)),
                 (false, 'E') => ('d', if width < 4 { 3 } else { 4 }),
                 (true, 'h' | 'K') => ('h', width.min(2)),
@@ -102,7 +102,7 @@ fn profile_picture(picture: &str, clock: bool) -> Option<String> {
 
 fn date_order(picture: &str) -> DateOrder {
     let mut order = DateOrder::MonthDayYear;
-    let _ = super::format_profile_picture(picture, "dMy", |_, field, _| {
+    let _ = super::format_profile_picture(picture, "dMLy", |_, field, _| {
         order = match field {
             'd' => DateOrder::DayMonthYear,
             'y' => DateOrder::YearMonthDay,
@@ -392,6 +392,39 @@ End Sub
                 .invoke_with_host("Main", &[], &mut LocaleHost(id))
                 .unwrap();
             assert_eq!(result.immediate_output, expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn preserves_standalone_month_fields_in_regional_date_pictures() {
+        let date = chrono::NaiveDate::from_ymd_opt(2024, 2, 9).unwrap();
+        let serial = crate::date::parse("2/9/2024").unwrap();
+        for (id, contextual, standalone) in
+            [("ru-RU", "февраля", "февраль"), ("pl-PL", "lutego", "luty")]
+        {
+            let locale = id.parse().unwrap();
+            let mut regional = super::super::Regional::from_locale(Some(&locale));
+            assert_eq!(
+                regional.format_profile_date(date, "d MMMM yyyy").unwrap(),
+                format!("9 {contextual} 2024"),
+                "{id}"
+            );
+            assert_eq!(
+                regional.format_profile_date(date, "LLLL yyyy").unwrap(),
+                format!("{standalone} 2024"),
+                "{id}"
+            );
+            let name = &regional.overrides.as_ref().unwrap().alternative_months[1][1];
+            assert!(!name.is_empty());
+            assert_eq!(
+                regional.format_profile_date(date, "LLL").as_ref(),
+                Some(name)
+            );
+            let picture = super::profile_picture("d 'day of' LLLL yyyy", false).unwrap();
+            regional.overrides.as_mut().unwrap().date_patterns[0] = picture.into();
+            let text = regional.format_date(date, false).unwrap();
+            assert_eq!(text, format!("9 day of {standalone} 2024"));
+            assert_eq!(crate::date::parse_localized(&text, &regional), Ok(serial));
         }
     }
 
