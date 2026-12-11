@@ -345,6 +345,14 @@ pub trait Host {
         self.leave_event(event);
     }
 
+    /// Complete a loaded UserForm callback and apply the host action it allowed.
+    fn finish_project_form_event(
+        &mut self, event: &HostEvent, succeeded: bool,
+    ) -> Result<(), HostError> {
+        self.finish_event(event, succeeded);
+        Ok(())
+    }
+
     /// Whether the host exports a function at this library or standard-module qualifier.
     fn has_library_function(&self, _qualifier: &str, _module: Option<&str>, _name: &str) -> bool {
         false

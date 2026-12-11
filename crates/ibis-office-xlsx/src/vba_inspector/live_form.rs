@@ -4372,8 +4372,31 @@ End Sub
         let form = modules.iter_mut().find(|module| module.kind == super::super::ModuleKind::Form).unwrap();
         form.draft = Some(r#"
 Private hadClose As Boolean
+Private hadExit As Boolean
+Private exitArgument As Object
 Private Sub MaskedEntry_Enter()
     Range("C1").Value2 = Range("C1").Value2 + 1
+    Range("D1").Value2 = Range("D1").Value2 & "Text Enter;"
+    If Not exitArgument Is Nothing Then
+        On Error Resume Next
+        Dim canceled As Boolean
+        canceled = exitArgument.Value
+        Range("E1").Value2 = Err.Number
+    End If
+End Sub
+Private Sub MaskedEntry_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    Range("D1").Value2 = Range("D1").Value2 & "Text Exit;"
+    Set exitArgument = Cancel
+    If Not hadExit Then
+        hadExit = True
+        Cancel = True
+    End If
+End Sub
+Private Sub ListBox1_Enter()
+    Range("D1").Value2 = Range("D1").Value2 & "List Enter;"
+End Sub
+Private Sub ListBox1_Exit(ByVal Cancel As MSForms.ReturnBoolean)
+    Range("D1").Value2 = Range("D1").Value2 & "List Exit;"
 End Sub
 Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
     If Me.Caption = "First" And Not hadClose Then
@@ -4436,7 +4459,7 @@ End Sub
             window.draw(cx).clear(cx);
         }).unwrap();
         app.run_until_parked();
-        for target in [1, 1, 0, 1] {
+        for (step, target) in [1, 1, 0, 0, 1].into_iter().enumerate() {
             app.update_window(*handle, |_, window, cx| {
                 let editor = home.entity(cx).unwrap();
                 let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
@@ -4444,11 +4467,23 @@ End Sub
                 target.focus(window, cx);
             }).unwrap();
             app.run_until_parked();
+            if step == 2 {
+                app.update_window(*handle, |_, window, cx| {
+                    let editor = home.entity(cx).unwrap();
+                    let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+                    let text = panel.modeless_forms[first].control_focus_at(1, cx).unwrap();
+                    assert!(text.is_focused(window));
+                }).unwrap();
+            }
         }
         app.update(|cx| {
             let editor = home.entity(cx).unwrap();
             let (_, sheet) = editor.read(cx).current_sheet().unwrap();
             assert_eq!(sheet.cell(0, 2).unwrap().value, ibis_doc_model::CellValue::Number(2.));
+            assert_eq!(sheet.cell(0, 3).unwrap().value, ibis_doc_model::CellValue::Text(
+                "Text Enter;Text Exit;Text Exit;List Enter;List Exit;Text Enter;".into()
+            ));
+            assert_eq!(sheet.cell(0, 4).unwrap().value, ibis_doc_model::CellValue::Number(91.));
         });
         for (id, handle, caption) in forms {
             if caption == "First" {

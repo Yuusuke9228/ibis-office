@@ -156,7 +156,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             "userform" | "control" | "controls" | "frame" | "label" | "image" | "commandbutton"
             | "textbox" | "checkbox" | "optionbutton" | "togglebutton" | "listbox" | "combobox"
             | "spinbutton" | "scrollbar" | "tabstrip" | "tabs" | "tab" | "multipage" | "pages"
-            | "page" | "returninteger" | "returnsingle",
+            | "page" | "returnboolean" | "returninteger" | "returnsingle",
         ) => Some(name),
         _ => None,
     }

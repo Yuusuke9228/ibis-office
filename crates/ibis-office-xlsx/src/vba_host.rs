@@ -905,7 +905,7 @@ impl RuntimeForm {
     pub(crate) fn begin_key_event(&mut self, code: i16) -> Result<Value, HostError> {
         let identity = NEXT_RETURN_INTEGER
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                (id < form_viewport::RETURN_SINGLE_START).then_some(id + 1)
+                (id < program_forms::RETURN_BOOLEAN_START).then_some(id + 1)
             })
             .map_err(|_| HostError::new(28, "VBA form event argument budget exceeded"))?;
         let handle = ObjectHandle(identity);
@@ -1031,7 +1031,7 @@ impl RuntimeForm {
 }
 
 fn is_return_integer(object: ObjectHandle) -> bool {
-    (RETURN_INTEGER_BASE..2 * RETURN_INTEGER_BASE).contains(&object.0)
+    (RETURN_INTEGER_BASE..program_forms::RETURN_BOOLEAN_START).contains(&object.0)
         && !form_viewport::is_return_single(object)
 }
 
@@ -8590,6 +8590,13 @@ impl Host for WorksheetHost<'_> {
         }
     }
 
+    fn finish_project_form_event(
+        &mut self, event: &HostEvent, succeeded: bool,
+    ) -> Result<(), HostError> {
+        self.finish_event(event, succeeded);
+        self.finish_program_form_focus(event, succeeded)
+    }
+
     fn leave_event(&mut self, event: &HostEvent) {
         if form_controls::detached_event_index(event).is_some() {
             self.removed_control_events.pop();
@@ -8679,6 +8686,9 @@ impl Host for WorksheetHost<'_> {
         }
         if is_return_integer(object) {
             return Some("ReturnInteger");
+        }
+        if program_forms::is_return_boolean(object) {
+            return Some("ReturnBoolean");
         }
         if form_viewport::is_return_single(object) {
             return Some("ReturnSingle");
@@ -9847,6 +9857,9 @@ impl Host for WorksheetHost<'_> {
         }
         if form_viewport::is_return_single(object) && name == "value" && arguments.is_empty() {
             return self.return_single(object).map(|value| Some(Value::Single(*value)));
+        if program_forms::is_return_boolean(object) && name == "value" && arguments.is_empty() {
+            return self.ranges.program_forms.return_boolean(object).map(|value| Some(Value::Boolean(*value)));
+        }
         }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             return self
@@ -11019,6 +11032,9 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.opened_workbooks.class(object).is_some() {
             return self.ranges.opened_workbooks.default_member(object, arguments);
         }
+        if program_forms::is_return_boolean(object) && arguments.is_empty() {
+            return self.member(object, "value", arguments);
+        }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
                 .default_member(object, arguments);
@@ -11127,6 +11143,9 @@ impl Host for WorksheetHost<'_> {
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
                 .set_default_member(object, arguments, value);
+        if program_forms::is_return_boolean(object) && arguments.is_empty() {
+            return self.set_member(object, "value", arguments, value);
+        }
         }
         #[cfg(windows)]
         if self.ranges.automation.contains(object) {
@@ -11261,6 +11280,12 @@ impl Host for WorksheetHost<'_> {
         }
         if is_return_integer(object) && name == "value" && arguments.is_empty() {
             let (_, code) = self
+        if program_forms::is_return_boolean(object) && name == "value" && arguments.is_empty() {
+            let state = self.ranges.program_forms.return_boolean(object)?;
+            *state = boolean_control_value(value)?
+                .ok_or_else(|| HostError::new(94, "Invalid use of Null"))?;
+            return Ok(());
+        }
                 .form
                 .as_mut()
                 .and_then(|form| form.return_integer.as_mut())

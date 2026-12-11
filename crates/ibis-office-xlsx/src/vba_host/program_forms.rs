@@ -3,11 +3,13 @@
 use std::{
     collections::BTreeMap,
     ops::{Deref, DerefMut},
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::{AtomicU64, Ordering}},
 };
 
 use ibis_doc_model::{Presentation, SlideId};
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
+
+use crate::vba_inspector::live_form::{ControlAction, ModalFormAction, apply_control_action};
 
 use super::{
     CONTROL_HANDLE_MASK, CONTROLS_HANDLE_MASK, ControlKind, FORM_OBJECT, RuntimeControl,
@@ -18,6 +20,31 @@ use super::{
 const HANDLE_BASE: u64 = (1 << 58) | (1 << 47);
 const MAX_HANDLES: usize = 1 << 20;
 const FORM_EVENT_ROUTE: u64 = u64::MAX;
+pub(super) const RETURN_BOOLEAN_START: u64 = (1 << 51) + (1 << 49);
+const RETURN_BOOLEAN_END: u64 = super::form_viewport::RETURN_SINGLE_START;
+static NEXT_RETURN_BOOLEAN: AtomicU64 = AtomicU64::new(RETURN_BOOLEAN_START);
+
+pub(super) fn is_return_boolean(handle: ObjectHandle) -> bool {
+    (RETURN_BOOLEAN_START..RETURN_BOOLEAN_END).contains(&handle.0)
+}
+
+struct FocusAction {
+    index: usize,
+    action: ControlAction,
+}
+
+struct PendingExit {
+    handle: ObjectHandle,
+    previous: usize,
+    target: usize,
+    action: Option<FocusAction>,
+    canceled: bool,
+}
+
+struct PendingEnter {
+    procedure: String,
+    action: FocusAction,
+}
 
 pub(super) type Designs = BTreeMap<String, Arc<RuntimeForm>>;
 
@@ -59,6 +86,8 @@ pub(super) struct Registry {
     lifetimes: BTreeMap<u64, Weak<()>>,
     handles: Vec<Target>,
     by_target: BTreeMap<(u64, u64), ObjectHandle>,
+    exiting: BTreeMap<u64, PendingExit>,
+    entering: BTreeMap<u64, PendingEnter>,
 }
 
 impl Registry {
@@ -91,12 +120,16 @@ impl Registry {
 
     pub(super) fn unload(&mut self, instance: u64) {
         self.instances.remove(&instance);
+        self.exiting.remove(&instance);
+        self.entering.remove(&instance);
         self.lifetimes.remove(&instance);
         self.by_target.retain(|&(owner, _), _| owner != instance);
     }
 
     pub(super) fn clear_instances(&mut self) {
         self.instances.clear();
+        self.exiting.clear();
+        self.entering.clear();
         self.lifetimes.clear();
         self.by_target.clear();
         // Previously exposed handles cannot be reassigned to another object.
@@ -104,6 +137,8 @@ impl Registry {
 
     fn retain_loaded(&mut self) {
         self.lifetimes.retain(|_, token| token.strong_count() != 0);
+        self.exiting.retain(|id, _| self.lifetimes.contains_key(id));
+        self.entering.retain(|id, _| self.lifetimes.contains_key(id));
         self.instances
             .retain(|identity, _| self.lifetimes.contains_key(identity));
         self.by_target
@@ -166,6 +201,12 @@ impl Registry {
         self.handles.push(target);
         self.by_target.insert((instance, local.0), handle);
         Ok(Some(Value::Object(handle)))
+    }
+
+    pub(super) fn return_boolean(&mut self, handle: ObjectHandle) -> Result<&mut bool, HostError> {
+        self.exiting.values_mut().find(|exit| exit.handle == handle)
+            .map(|exit| &mut exit.canceled)
+            .ok_or_else(|| HostError::new(91, "The form event argument is no longer available"))
     }
 
     pub(super) fn visible(&self, instance: u64) -> bool {
@@ -258,12 +299,9 @@ impl WorksheetHost<'_> {
     pub(super) fn apply_program_form_action(
         &mut self,
         instance: u64,
-        action: crate::vba_inspector::live_form::ModalFormAction,
+        action: ModalFormAction,
     ) -> Result<(), HostError> {
-        use crate::vba_inspector::live_form::{
-            ControlAction, ModalFormAction, apply_control_action,
-        };
-        let (index, mut action, focus) = match action {
+        let (index, mut action) = match action {
             ModalFormAction::Close => {
                 self.pending_events.push(HostEvent {
                     procedure: String::new(),
@@ -294,22 +332,16 @@ impl WorksheetHost<'_> {
             ModalFormAction::ScrollViewport { .. } | ModalFormAction::PositionViewport { .. } => {
                 return self.with_program_form(instance, |host| host.apply_viewport_action(action));
             }
-            ModalFormAction::Focus(index) => {
-                return self.with_program_form(instance, |host| {
-                    host.enter_program_form_control(index);
-                    Ok(())
-                });
+            ModalFormAction::Focus(target) => return self.change_program_form_focus(instance, target, None),
+            ModalFormAction::FocusedControl { index, action, focus: Some(target) } => {
+                return self.change_program_form_focus(instance, target, Some(FocusAction { index, action }));
             }
-            ModalFormAction::Control(index, action) => (index, action, None),
-            ModalFormAction::FocusedControl { index, action, focus } => (index, action, focus),
+            ModalFormAction::Control(index, action)
+            | ModalFormAction::FocusedControl { index, action, focus: None } => (index, action),
         };
         self.with_program_form(instance, |host| {
-            if let Some(index) = focus {
-                host.enter_program_form_control(index);
-            }
             let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
             form.refresh_control_sources(host.staged.presentation());
-            form.observe_control_focus(focus);
             if !form.control_enabled(index) {
                 return Ok(());
             }
@@ -378,15 +410,82 @@ impl WorksheetHost<'_> {
         })
     }
 
-    fn enter_program_form_control(&mut self, index: usize) {
-        if let Some(procedure) = self.form.as_deref_mut().and_then(|form| form.enter_control(index)) {
+    fn change_program_form_focus(
+        &mut self, instance: u64, target: usize, action: Option<FocusAction>,
+    ) -> Result<(), HostError> {
+        let registry = &mut self.ranges.program_forms;
+        let form = registry.instances.get(&instance).ok_or_else(unavailable)?;
+        if !form.control_enabled(target) || !form.controls[target].kind.can_take_focus() {
+            return Ok(());
+        }
+
+        if let Some(previous) = form.focus.entered.filter(|&previous| previous != target) {
+            let id = NEXT_RETURN_BOOLEAN.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+                (id < RETURN_BOOLEAN_END).then_some(id + 1)
+            }).map_err(|_| HostError::new(7, "Too many UserForm event arguments"))?;
+            let handle = ObjectHandle(id);
+            self.pending_events.push(HostEvent {
+                procedure: format!("{}_Exit", form.controls[previous].name),
+                arguments: vec![Value::Object(handle)],
+                route: Some(FORM_EVENT_ROUTE),
+                context: Some(instance),
+            });
+            registry.exiting.insert(instance, PendingExit {
+                handle, previous, target, action, canceled: false,
+            });
+            Ok(())
+        } else {
+            self.enter_program_form_control(instance, target, action)
+        }
+    }
+
+    fn enter_program_form_control(
+        &mut self, instance: u64, target: usize, action: Option<FocusAction>,
+    ) -> Result<(), HostError> {
+        let registry = &mut self.ranges.program_forms;
+        let form = registry.instances.get_mut(&instance).ok_or_else(unavailable)?;
+        if let Some(procedure) = form.enter_control(target) {
+            if let Some(action) = action {
+                registry.entering.insert(instance, PendingEnter { procedure: procedure.clone(), action });
+            }
             self.pending_events.push(HostEvent {
                 procedure,
                 arguments: Vec::new(),
-                route: None,
-                context: None,
+                route: Some(FORM_EVENT_ROUTE),
+                context: Some(instance),
             });
+        } else if let Some(FocusAction { index, action }) = action {
+            self.apply_program_form_action(instance, ModalFormAction::Control(index, action))?;
         }
+        Ok(())
+    }
+
+    pub(super) fn finish_program_form_focus(
+        &mut self, event: &HostEvent, succeeded: bool,
+    ) -> Result<(), HostError> {
+        let Some(instance) = Registry::event_instance(event) else { return Ok(()); };
+        let registry = &mut self.ranges.program_forms;
+        if let [Value::Object(handle)] = event.arguments.as_slice()
+            && registry.exiting.get(&instance).is_some_and(|exit| exit.handle == *handle)
+            && let Some(exit) = registry.exiting.remove(&instance)
+        {
+            if exit.canceled || !succeeded {
+                if let Some(form) = registry.instances.get_mut(&instance) {
+                    form.request_control_focus(exit.previous);
+                }
+            } else if registry.instances.contains_key(&instance) {
+                self.enter_program_form_control(instance, exit.target, exit.action)?;
+            }
+        } else if event.arguments.is_empty()
+            && registry.entering.get(&instance).is_some_and(|enter| enter.procedure == event.procedure)
+            && let Some(enter) = registry.entering.remove(&instance)
+            && succeeded
+        {
+            self.apply_program_form_action(
+                instance, ModalFormAction::Control(enter.action.index, enter.action.action),
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn with_program_form<T>(

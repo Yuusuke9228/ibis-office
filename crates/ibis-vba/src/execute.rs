@@ -11321,8 +11321,9 @@ impl Run<'_> {
                     } else {
                         Ok(())
                     };
-                    self.host.finish_event(&event, result.is_ok());
+                    let finish = self.host.finish_project_form_event(&event, result.is_ok());
                     result?;
+                    finish.map_err(|error| self.host_error(error))?;
                     continue;
                 }
                 if let Some((source, name)) = self.host.event_connection_point(&event) {
