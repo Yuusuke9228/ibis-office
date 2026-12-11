@@ -127,6 +127,23 @@ fn quality_dpi(value: &Value) -> Result<Option<u32>, HostError> {
     }
 }
 
+fn picture_points(data: &[u8], width: u32, height: u32) -> (f64, f64) {
+    ibis_doc_model::raster_size_points(data)
+        .unwrap_or((0.75 * f64::from(width), 0.75 * f64::from(height)))
+}
+
+fn graphic_pixels(format: MediaFormat, data: &[u8]) -> Option<(u32, u32)> {
+    if format != MediaFormat::Tiff {
+        return crate::shell::shape_items::validated_picture_size(format, data);
+    }
+    let image = image::ImageReader::with_format(
+        std::io::Cursor::new(data), image::ImageFormat::Tiff,
+    );
+    let dimensions = image.into_dimensions().ok()?;
+    let (width, height) = dimensions;
+    (width > 0 && height > 0).then_some(dimensions)
+}
+
 fn required_number(value: &Value) -> Result<f64, HostError> {
     let number = match value {
         Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
@@ -388,13 +405,13 @@ impl WorksheetHost<'_> {
         Some((worksheet, position))
     }
 
-    fn original_graphic_points(&self, graphic: &SheetHeaderFooterPicture, horizontal: bool) -> Result<f64, HostError> {
+    fn original_graphic_points(&self, graphic: &SheetHeaderFooterPicture) -> Result<(f64, f64), HostError> {
         let media = self.staged.presentation().media(graphic.media)
             .ok_or_else(|| HostError::new(91, "The graphic's media is unavailable"))?;
-        let (width, height) = crate::shell::shape_items::validated_picture_size(media.format, &media.data)
+        let (width, height) = graphic_pixels(media.format, &media.data)
             .filter(|&(width, height)| width > 0 && height > 0)
             .ok_or_else(|| HostError::new(481, "The graphic's dimensions are unavailable"))?;
-        Ok(0.75 * f64::from(if horizontal { width } else { height }))
+        Ok(picture_points(&media.data, width, height))
     }
 
     pub(super) fn header_footer_picture_member(
@@ -436,7 +453,9 @@ impl WorksheetHost<'_> {
                     "croptop" => (false, graphic.crop.top),
                     _ => (false, graphic.crop.bottom),
                 };
-                Value::Single((self.original_graphic_points(graphic, horizontal)? * f64::from(fraction) / 100_000.) as f32)
+                let (width, height) = self.original_graphic_points(graphic)?;
+                let original = if horizontal { width } else { height };
+                Value::Single((original * f64::from(fraction) / 100_000.) as f32)
             }
             "colortype" => Value::Long(match graphic.map(|graphic| graphic.color).unwrap_or_default() {
                 HeaderFooterPictureColor::Automatic => 1,
@@ -501,11 +520,21 @@ impl WorksheetHost<'_> {
                         ));
                     }
                     let (width, height) =
-                        crate::shell::shape_items::validated_picture_size(format, &bytes)
+                        graphic_pixels(format, &bytes)
                             .filter(|&(width, height)| {
                                 u64::from(width) * u64::from(height) <= 16 * 1024 * 1024
                             })
                             .ok_or_else(|| HostError::new(481, "Invalid header/footer image"))?;
+                    if format == MediaFormat::Tiff {
+                        let mut reader = image::ImageReader::with_format(
+                            std::io::Cursor::new(&bytes), image::ImageFormat::Tiff,
+                        );
+                        let mut limits = image::Limits::default();
+                        limits.max_alloc = Some(256 * 1024 * 1024);
+                        reader.limits(limits);
+                        reader.decode().map_err(|_| HostError::new(481, "Invalid header/footer image"))?;
+                    }
+                    let (width, height) = picture_points(&bytes, width, height);
                     let id = self.document.ids().new_media_id();
                     commands.push(Command::InsertMedia(Media {
                         id,
@@ -514,8 +543,8 @@ impl WorksheetHost<'_> {
                     }));
                     *graphic = Some(SheetHeaderFooterPicture {
                         media: id,
-                        width: i64::from(width) * EMU_PER_POINT * 3 / 4,
-                        height: i64::from(height) * EMU_PER_POINT * 3 / 4,
+                        width: (width * EMU_PER_POINT as f64).round().max(1.) as i64,
+                        height: (height * EMU_PER_POINT as f64).round().max(1.) as i64,
                         lock_aspect_ratio: false,
                         color: HeaderFooterPictureColor::Automatic,
                         crop: Default::default(),
@@ -527,7 +556,8 @@ impl WorksheetHost<'_> {
                 let graphic = graphic.as_mut()
                     .ok_or_else(|| HostError::new(1004, "The header/footer picture is empty"))?;
                 let horizontal = matches!(name, "cropleft" | "cropright");
-                let original = self.original_graphic_points(graphic, horizontal)?;
+                let (width, height) = self.original_graphic_points(graphic)?;
+                let original = if horizontal { width } else { height };
                 let crop = (required_number(&value)? / original * 100_000.).round();
                 if !(-1_000_000. ..1_000_000.).contains(&crop) {
                     return Err(HostError::new(1004, "Graphic crop is outside the supported image extent"));
@@ -561,38 +591,19 @@ impl WorksheetHost<'_> {
                     let size = margin(&value, i64::from(i32::MAX))?;
                     let change_width = name == "width";
                     if graphic.lock_aspect_ratio {
-                        let media =
-                            self.staged
-                                .presentation()
-                                .media(graphic.media)
-                                .ok_or_else(|| {
-                                    HostError::new(91, "The graphic's media is unavailable")
-                                })?;
-                        let (width, height) = crate::shell::shape_items::validated_picture_size(
-                            media.format,
-                            &media.data,
-                        )
-                        .filter(|&(width, height)| width != 0 && height != 0)
-                        .ok_or_else(|| {
-                            HostError::new(481, "The graphic's proportions are unavailable")
-                        })?;
-                        let (before, after) = if change_width {
-                            (width, height)
-                        } else {
-                            (height, width)
-                        };
-                        let other =
-                            (size * i64::from(after) + i64::from(before / 2)) / i64::from(before);
-                        if other > i64::from(i32::MAX) {
+                        let (width, height) = self.original_graphic_points(graphic)?;
+                        let factor = if change_width { height / width } else { width / height };
+                        let other = (size as f64 * factor).round();
+                        if other > f64::from(i32::MAX) {
                             return Err(HostError::new(
                                 1004,
                                 "The scaled graphic exceeds the print dimension limit",
                             ));
                         }
                         if change_width {
-                            graphic.height = other;
+                            graphic.height = other as i64;
                         } else {
-                            graphic.width = other;
+                            graphic.width = other as i64;
                         }
                     }
                     if change_width {
@@ -1238,6 +1249,109 @@ End Sub
         let sheet =
             ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), id).unwrap();
         assert!(sheet.print.header_footer.pictures[0].is_none());
+    }
+
+    #[test]
+    fn vba_header_footer_picture_honors_embedded_density_for_size_and_crop() {
+        let directory = tempfile::tempdir().unwrap();
+        let filename = directory.path().join("Book.xlsx");
+        let original = blank_file(Kind::Workbook).unwrap();
+        std::fs::write(&filename, &original).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            20, 10, image::Rgba([129, 42, 21, 255]),
+        )).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut png = png.into_inner();
+        let mut payload = b"pHYs".to_vec();
+        payload.extend(10_000_u32.to_be_bytes());
+        payload.extend(5_000_u32.to_be_bytes());
+        payload.push(1);
+        let mut checksum = u32::MAX;
+        for byte in &payload {
+            checksum ^= u32::from(*byte);
+            for _ in 0..8 {
+                let mask = 0_u32.wrapping_sub(checksum & 1);
+                checksum = (checksum >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        let mut physical = 9_u32.to_be_bytes().to_vec();
+        physical.extend(payload);
+        physical.extend((!checksum).to_be_bytes());
+        png.splice(33..33, physical);
+        std::fs::write(directory.path().join("density.png"), &png).unwrap();
+
+        let opened = open(original).unwrap();
+        let mut document = Document::new(opened.presentation);
+        document.set_file(Some(filename.to_str().unwrap().to_owned()));
+        let id = document.presentation().slides[0].id;
+        let code = r#"
+Sub Insert()
+    With ActiveSheet.PageSetup.LeftHeaderPicture
+        .FileName = "density.png"
+        Debug.Print Round(.Width, 3), Round(.Height, 3)
+        .CropLeft = .Width / 10
+        .LockAspectRatio = msoTrue
+        .Width = .Width * 2
+    End With
+End Sub
+
+Sub Read()
+    With ActiveSheet.PageSetup.LeftHeaderPicture
+        Debug.Print Round(.Width, 3), Round(.Height, 3), Round(.CropLeft, 3)
+    End With
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, id, code, "Insert", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["5.669\t5.669"]);
+        let bytes = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = open(bytes).unwrap();
+        let id = reopened.presentation.slides[0].id;
+        let picture = sheet_of_slide(&reopened.presentation.slides[0]).unwrap()
+            .print.header_footer.pictures[0].as_ref().unwrap();
+        assert_eq!(picture.width, 144_000);
+        assert_eq!(picture.height, 144_000);
+        // A VML crop uses 65,536 fractional units, while the model uses 100,000.
+        assert!(picture.crop.left.abs_diff(10_000) <= 1);
+        assert_eq!(reopened.presentation.media(picture.media).unwrap().data.as_ref(), png);
+        let mut document = Document::new(reopened.presentation);
+        let result = run_workbook_macro(&mut document, id, code, "Read", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["11.339\t11.339\t0.567"]);
+    }
+
+    #[test]
+    fn vba_header_footer_picture_loads_and_preserves_tiff_media() {
+        let directory = tempfile::tempdir().unwrap();
+        let filename = directory.path().join("Book.xlsx");
+        let original = blank_file(Kind::Workbook).unwrap();
+        std::fs::write(&filename, &original).unwrap();
+        let mut tiff = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            20, 10, image::Rgba([129, 42, 21, 255]),
+        )).write_to(&mut tiff, image::ImageFormat::Tiff).unwrap();
+        let tiff = tiff.into_inner();
+        std::fs::write(directory.path().join("logo.tif"), &tiff).unwrap();
+
+        let opened = open(original).unwrap();
+        let mut document = Document::new(opened.presentation);
+        document.set_file(Some(filename.to_str().unwrap().to_owned()));
+        let id = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, id, r#"
+Sub Insert()
+    With ActiveSheet.PageSetup
+        .LeftHeaderPicture.FileName = "logo.tif"
+        .LeftHeader = "&G"
+        Debug.Print .LeftHeaderPicture.Width > 0, .LeftHeaderPicture.Height > 0
+    End With
+End Sub
+"#, "Insert", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue"]);
+        let saved = opened.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let photo = sheet_of_slide(&reopened.presentation.slides[0]).unwrap()
+            .print.header_footer.pictures[0].as_ref().unwrap();
+        let media = reopened.presentation.media(photo.media).unwrap();
+        assert_eq!(media.format, ibis_doc_model::MediaFormat::Tiff);
+        assert_eq!(media.data.as_ref(), tiff);
     }
 
     #[test]

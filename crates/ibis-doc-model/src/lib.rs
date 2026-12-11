@@ -36,6 +36,8 @@ pub mod forecast_sheet;
 pub mod goal_seek;
 pub mod merge;
 pub mod model;
+mod raster_size;
+pub use raster_size::raster_size_points;
 pub mod pivot;
 pub mod query;
 pub mod shape_geometry;
