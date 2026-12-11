@@ -612,6 +612,68 @@ const EXCEL_ENUMS: Enumerations = &[
 ];
 
 const FORMS_ENUMS: Enumerations = &[
+    ("fmBackStyle", &[("fmBackStyleTransparent", 0), ("fmBackStyleOpaque", 1)]),
+    ("fmBorderStyle", &[("fmBorderStyleNone", 0), ("fmBorderStyleSingle", 1)]),
+    ("fmSpecialEffect", &[
+        ("fmSpecialEffectFlat", 0), ("fmSpecialEffectRaised", 1),
+        ("fmSpecialEffectSunken", 2), ("fmSpecialEffectEtched", 3),
+        ("fmSpecialEffectBump", 6),
+    ]),
+    ("fmOrientation", &[
+        ("fmOrientationAuto", -1), ("fmOrientationVertical", 0),
+        ("fmOrientationHorizontal", 1),
+    ]),
+    ("fmStyle", &[("fmStyleDropDownCombo", 0), ("fmStyleDropDownList", 2)]),
+    ("fmShowDropButtonWhen", &[
+        ("fmShowDropButtonWhenNever", 0), ("fmShowDropButtonWhenFocus", 1),
+        ("fmShowDropButtonWhenAlways", 2),
+    ]),
+    ("fmDropButtonStyle", &[
+        ("fmDropButtonStylePlain", 0), ("fmDropButtonStyleArrow", 1),
+        ("fmDropButtonStyleEllipsis", 2), ("fmDropButtonStyleReduce", 3),
+    ]),
+    ("fmDragBehavior", &[("fmDragBehaviorDisabled", 0), ("fmDragBehaviorEnabled", 1)]),
+    ("fmDragState", &[("fmDragStateEnter", 0), ("fmDragStateLeave", 1), ("fmDragStateOver", 2)]),
+    ("fmDropEffect", &[
+        ("fmDropEffectNone", 0), ("fmDropEffectCopy", 1), ("fmDropEffectMove", 2),
+        ("fmDropEffectCopyOrMove", 3),
+    ]),
+    ("fmButton", &[("fmButtonLeft", 1), ("fmButtonRight", 2), ("fmButtonMiddle", 4)]),
+    ("fmShiftState", &[("fmShiftMask", 1), ("fmCtrlMask", 2), ("fmAltMask", 4)]),
+    ("fmMousePointer", &[
+        ("fmMousePointerDefault", 0), ("fmMousePointerArrow", 1),
+        ("fmMousePointerCross", 2), ("fmMousePointerIBeam", 3),
+        ("fmMousePointerSizeNESW", 6), ("fmMousePointerSizeNS", 7),
+        ("fmMousePointerSizeNWSE", 8), ("fmMousePointerSizeWE", 9),
+        ("fmMousePointerUpArrow", 10), ("fmMousePointerHourglass", 11),
+        ("fmMousePointerNoDrop", 12), ("fmMousePointerAppStarting", 13),
+        ("fmMousePointerHelp", 14), ("fmMousePointerSizeAll", 15),
+        ("fmMousePointerCustom", 99),
+    ]),
+    ("fmIMEMode", &[
+        ("fmIMEModeNoControl", 0), ("fmIMEModeOn", 1), ("fmIMEModeOff", 2),
+        ("fmIMEModeDisable", 3), ("fmIMEModeHiragana", 4), ("fmIMEModeKatakana", 5),
+        ("fmIMEModeKatakanaHalf", 6), ("fmIMEModeAlphaFull", 7), ("fmIMEModeAlpha", 8),
+        ("fmIMEModeHangulFull", 9), ("fmIMEModeHangul", 10),
+    ]),
+    ("fmPicturePosition", &[
+        ("fmPicturePositionLeftTop", 0), ("fmPicturePositionLeftCenter", 1),
+        ("fmPicturePositionLeftBottom", 2), ("fmPicturePositionRightTop", 3),
+        ("fmPicturePositionRightCenter", 4), ("fmPicturePositionRightBottom", 5),
+        ("fmPicturePositionAboveLeft", 6), ("fmPicturePositionAboveCenter", 7),
+        ("fmPicturePositionAboveRight", 8), ("fmPicturePositionBelowLeft", 9),
+        ("fmPicturePositionBelowCenter", 10), ("fmPicturePositionBelowRight", 11),
+        ("fmPicturePositionCenter", 12),
+    ]),
+    ("fmTransitionEffect", &[
+        ("fmTransitionEffectNone", 0), ("fmTransitionEffectCoverUp", 1),
+        ("fmTransitionEffectCoverRightUp", 2), ("fmTransitionEffectCoverRight", 3),
+        ("fmTransitionEffectCoverRightDown", 4), ("fmTransitionEffectCoverDown", 5),
+        ("fmTransitionEffectCoverLeftDown", 6), ("fmTransitionEffectCoverLeft", 7),
+        ("fmTransitionEffectCoverLeftUp", 8), ("fmTransitionEffectPushUp", 9),
+        ("fmTransitionEffectPushRight", 10), ("fmTransitionEffectPushDown", 11),
+        ("fmTransitionEffectPushLeft", 12),
+    ]),
     ("fmScrollAction", &[
         ("fmScrollActionNoChange", 0), ("fmScrollActionLineUp", 1),
         ("fmScrollActionLineDown", 2), ("fmScrollActionPageUp", 3),
@@ -2088,7 +2150,7 @@ End Sub"#;
     #[cfg(windows)]
     #[test]
     #[ignore = "requires the registered Microsoft Forms 2.0 library from Office"]
-    fn vba_registered_msforms_control_reference_browses_members_and_nonportable_enums() {
+    fn vba_registered_msforms_control_reference_browses_members_and_enums() {
         use crate::vba_inspector::writer::{append_blank_form, create_workbook_project};
 
         let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
@@ -2102,10 +2164,9 @@ End Sub"#;
             .unwrap();
         assert!(property.message.contains("Property Get Font"), "{}", property.message);
 
-        let catalog = super::startup_reference_enums(&project);
-        let border_style = catalog
-            .iter()
-            .find(|kind| kind.library == "MSForms" && kind.name.eq_ignore_ascii_case("fmBorderStyle"))
+        let border_style = super::inspect_registered_types(&project, Some(forms_index), "MSForms.fmBorderStyle")
+            .unwrap()
+            .catalog_type
             .expect("MSForms.fmBorderStyle from registered metadata");
         assert_eq!(border_style.priority, forms_index);
         assert!(border_style.members.iter().any(|member| {
@@ -2164,6 +2225,67 @@ End Sub"#;
         let sheet = book.presentation().slides[0].id;
         let result = runner.invoke(&mut book, sheet, "Main", &[]).unwrap();
         assert_eq!(result.immediate_output, ["3\t1"]);
+    }
+
+    #[test]
+    fn vba_forms_reference_binds_control_and_event_enums_in_a_saved_macro() {
+        use ibis_doc_model::{CellValue, Document};
+        use ibis_formats::{Kind, blank_file, open};
+
+        use super::super::writer::{append_blank_form, create_workbook_project, edit_references};
+
+        const SOURCE: &str = r#"
+Option Explicit
+
+Public Sub Auto_Open()
+    Const Border As Long = FormsLib.fmBorderStyle.fmBorderStyleSingle
+    Dim Direction As FormsLib.fmOrientation
+    Dim InputMode As fmIMEMode
+    Direction = fmOrientationAuto
+    InputMode = FormsLib.fmIMEModeHiragana
+    Range("A1").Value2 = Border
+    Range("B1").Value2 = Direction
+    Range("C1").Value2 = InputMode
+    Range("D1").Value2 = DropAction(fmShiftMask Or FormsLib.fmCtrlMask)
+    Range("E1").Value2 = FormsLib.fmPicturePositionBelowCenter
+End Sub
+
+Private Function DropAction(ByVal Modifier As FormsLib.fmShiftState) As FormsLib.fmDropEffect
+    If (Modifier And fmCtrlMask) <> 0 Then
+        DropAction = FormsLib.fmDropEffect.fmDropEffectCopyOrMove
+    Else
+        DropAction = fmDropEffectNone
+    End If
+End Function
+"#;
+
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = workbook.source.save_with_new_workbook_vba_project(
+            &workbook.presentation,
+            |book, sheets| {
+                let project = create_workbook_project(SOURCE, book, sheets)
+                    .and_then(|project| {
+                        assert!(!super::startup_reference_enums(&project).iter().any(|kind| {
+                            kind.name.eq_ignore_ascii_case("fmOrientation")
+                        }));
+                        edit_references(project, &super::Edit::AddRegistered {
+                            name: "FormsLib".into(),
+                            libid: r"*\G{0D452EE1-E08F-101A-852E-02608C4D0BB4}#2.0#0#C:\WorkbookProvided\FM20.DLL#Forms".into(),
+                        })
+                    })
+                    .and_then(append_blank_form);
+                project.map_err(ibis_formats::Error::new)
+            },
+        ).unwrap();
+        let workbook = open(bytes).unwrap();
+        let mut events = super::super::saved_workbook_events(&workbook.source).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, sheet).unwrap();
+        let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        for (col, value) in [1.0, -1.0, 4.0, 3.0, 10.0].into_iter().enumerate() {
+            assert_eq!(sheet.cell(0, col as u32).unwrap().value, CellValue::Number(value));
+        }
     }
 
     #[test]
