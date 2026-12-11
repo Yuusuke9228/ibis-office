@@ -9,7 +9,9 @@ use std::{
 use ibis_doc_model::{Presentation, SlideId};
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
-use crate::vba_inspector::live_form::{ControlAction, ModalFormAction, apply_control_action, form_tab_target};
+use crate::vba_inspector::live_form::{
+    ControlAction, ModalFormAction, ModalTextKey, apply_control_action, form_tab_target, normalized_lines,
+};
 
 use super::{
     CONTROL_HANDLE_MASK, CONTROLS_HANDLE_MASK, ControlKind, FORM_OBJECT, FormFocusSelection, RuntimeControl,
@@ -169,6 +171,7 @@ pub(super) struct Target {
 enum KeyInputResult {
     Report(Arc<AtomicI16>),
     Tab { origin: Option<usize>, backwards: bool },
+    Text(ModalTextKey),
 }
 
 #[derive(Default)]
@@ -334,30 +337,14 @@ impl Registry {
         })
     }
 
-    fn finish_key_argument(&mut self, event: &HostEvent, succeeded: bool) -> Option<(u64, usize)> {
-        if let Some(id) = Self::event_instance(event)
-            && let Some(Value::Object(object)) = event.arguments.first()
-        {
-            let result = self.key_input_results.remove(&object.0);
-            let form = self.instances.get_mut(&id)
-                .filter(|form| form.return_integer.is_some_and(|(handle, _)| handle == *object))
-                .map(Box::as_mut);
-            if let Some(form) = form && let Some(code) = form.finish_key_event() && succeeded {
-                match result {
-                    Some(KeyInputResult::Report(result)) => result.store(code, Ordering::Relaxed),
-                    Some(KeyInputResult::Tab { origin, backwards }) if code != 0 => {
-                        if form.focus.active.filter(|&index| form.control_enabled(index)).is_none_or(|active| Some(active) == origin)
-                            && let Some(target) = form_tab_target(form, origin, backwards)
-                            && Some(target) != origin
-                        {
-                            return Some((id, target));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        None
+    fn finish_key_argument(&mut self, event: &HostEvent, succeeded: bool) -> Option<(u64, i16, KeyInputResult)> {
+        let id = Self::event_instance(event)?;
+        let Some(Value::Object(object)) = event.arguments.first() else { return None };
+        let result = self.key_input_results.remove(&object.0);
+        let form = self.instances.get_mut(&id)
+            .filter(|form| form.return_integer.is_some_and(|(handle, _)| handle == *object))?;
+        let code = form.finish_key_event()?;
+        succeeded.then_some((id, code, result?))
     }
 
     pub(super) fn object_type(&self, target: Target) -> Option<&'static str> {
@@ -504,6 +491,9 @@ impl WorksheetHost<'_> {
                     .or_else(|| focused.filter(|&index| form.control_enabled(index)));
                 let result = KeyInputResult::Tab { origin, backwards: shift & 1 != 0 };
                 return self.queue_form_key_input(instance, origin, 9, Some(shift), result);
+            }
+            ModalFormAction::TextKey(key) => {
+                return self.queue_form_key_input(instance, Some(key.index), key.code, None, KeyInputResult::Text(key));
             }
             ModalFormAction::FocusedControl { index, action, focus: Some(target) } => {
                 return self.change_program_form_focus(instance, target, Some(FocusAction { index, action }), None);
@@ -711,8 +701,53 @@ impl WorksheetHost<'_> {
     pub(super) fn finish_program_form_key(
         &mut self, event: &HostEvent, succeeded: bool,
     ) -> Result<(), HostError> {
-        if let Some((instance, target)) = self.ranges.program_forms.finish_key_argument(event, succeeded) {
-            self.change_program_form_focus(instance, target, None, Some(FormFocusSelection::Tab))?;
+        let Some((instance, code, result)) = self.ranges.program_forms.finish_key_argument(event, succeeded)
+        else { return Ok(()) };
+        match result {
+            KeyInputResult::Report(result) => result.store(code, Ordering::Relaxed),
+            KeyInputResult::Tab { origin, backwards } if code != 0 => {
+                let form = &self.ranges.program_forms.instances[&instance];
+                if form.focus.active.filter(|&index| form.control_enabled(index)).is_none_or(|active| Some(active) == origin)
+                    && let Some(target) = form_tab_target(form, origin, backwards)
+                    && Some(target) != origin
+                {
+                    self.change_program_form_focus(instance, target, None, Some(FormFocusSelection::Tab))?;
+                }
+            }
+            KeyInputResult::Text(key) if code != 0 => self.insert_program_form_key(instance, key, code)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn insert_program_form_key(&mut self, instance: u64, key: ModalTextKey, code: i16) -> Result<(), HostError> {
+        let form = &self.ranges.program_forms.instances[&instance];
+        if !form.control_enabled(key.index) || form.focus.active.is_some_and(|index| index != key.index) {
+            return Ok(());
+        }
+        let control = &form.controls[key.index];
+        if control.kind != ControlKind::TextBox || control.editing.locked {
+            return Ok(());
+        }
+        let multiline = control.editing.multiline;
+        let Some(current) = control.input_text() else { return Ok(()) };
+        let mut current = if multiline { normalized_lines(&current) } else { current.into_owned() };
+        // A handler that changes the field deliberately invalidates the original edit.
+        if current != key.previous || current.get(key.selection.clone()).is_none() {
+            return Ok(());
+        }
+        let code = if (32..=126).contains(&code) { code } else { key.code };
+        let Some(character) = u8::try_from(code).ok().filter(|value| (32..=126).contains(value))
+            .map(char::from)
+        else { return Ok(()) };
+        let caret = key.selection.start + character.len_utf8();
+        current.replace_range(key.selection, character.encode_utf8(&mut [0; 4]));
+        if multiline {
+            current = current.replace('\n', "\r\n");
+        }
+        self.apply_program_form_action(instance, ModalFormAction::Control(key.index, ControlAction::Text(current)))?;
+        if let Some(form) = self.ranges.program_forms.instances.get_mut(&instance) {
+            form.request_control_caret(key.index, caret);
         }
         Ok(())
     }

@@ -1389,6 +1389,73 @@ End Sub
     }
 
     #[test]
+    fn vba_debugger_modal_key_press_cancels_remaps_and_preserves_selected_text() {
+        use super::super::{
+            inspect_project, writer, form::{ControlEdit, NewControl},
+            live_form::{ModalFormAction, ModalTextKey},
+        };
+        use crate::vba_host::FormFocusSelection;
+
+        let bytes = writer::create_workbook_project(
+            "Sub Main()\nUserForm1.Show\nDebug.Print \"after\"\nEnd Sub", "ThisWorkbook", &[],
+        ).and_then(writer::append_blank_form)
+            .and_then(|project| writer::edit_form_controls(project, "UserForm1", &ControlEdit::Append(NewControl::TextBox)))
+            .unwrap();
+        let mut modules = inspect_project(bytes).unwrap();
+        let form = modules.iter_mut().find(|module| module.kind == ModuleKind::Form).unwrap();
+        form.draft = Some(r#"
+Private ready As Boolean
+Private Sub UserForm_Activate()
+    Me.TextBox1.Value = "東京AB"
+    Me.TextBox1.SetFocus
+    ready = True
+End Sub
+Private Sub TextBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    Debug.Print "key", KeyAscii.Value
+    If KeyAscii.Value = 120 Then KeyAscii.Value = 0
+    If KeyAscii.Value = 97 Then KeyAscii.Value = 90
+    If KeyAscii.Value = 115 Then Me.TextBox1.Value = "VBA"
+End Sub
+Private Sub TextBox1_Change()
+    If ready Then Debug.Print "change", Me.TextBox1.Value
+End Sub
+"#.into());
+        let current = modules.iter().position(|module| module.kind == ModuleKind::Standard).unwrap();
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let (_run, updates) = debugger::start_project(
+            document, sheet, None, "Main".into(), debugger::DebugSettings::default(),
+            debugger::Launch::Continue, super::project_loader(&modules, current, Vec::new(), Default::default()),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let prompt = || match next() {
+            DebugMessage::UserForm { form, response, .. } => (form, response),
+            other => panic!("expected modal UserForm, got {other:?}"),
+        };
+        let (mut form, mut response) = prompt();
+        assert_eq!(form.take_requested_focus(), Some(0));
+        for (code, selection, expected, caret) in [
+            (120, 6..7, "東京AB", None),
+            (97, 6..7, "東京ZB", Some(7)),
+            (113, 7..7, "東京ZqB", Some(8)),
+            (33, 1..2, "東京ZqB", None),
+            (115, 8..9, "VBA", None),
+        ] {
+            response.send(ModalFormAction::TextKey(ModalTextKey {
+                index: 0, code, previous: form.controls[0].value.clone(), selection,
+            })).unwrap();
+            (form, response) = prompt();
+            assert_eq!(form.controls[0].value, expected);
+            assert_eq!(form.take_requested_focus_with_selection(), caret.map(|offset| (0, Some(FormFocusSelection::Caret(offset)))));
+        }
+        response.send(ModalFormAction::Close).unwrap();
+        let message = next();
+        assert!(matches!(&message, DebugMessage::Finished(Ok(output))
+            if output == "key\t120\nkey\t97\nchange\t東京ZB\nkey\t113\nchange\t東京ZqB\nkey\t33\nkey\t115\nchange\tVBA\nafter"),
+            "{message:?}");
+    }
+
+    #[test]
     fn vba_inspector_debugger_run_to_cursor_matches_only_the_selected_module() {
         let module = |name: &str, source: &str| Module {
             code_page: 1252,

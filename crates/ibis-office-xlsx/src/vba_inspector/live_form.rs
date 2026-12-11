@@ -81,7 +81,7 @@ impl FormInput {
 
     fn selection_input(&self, kind: ControlKind, editing: &TextEditing, mode: FormFocusSelection) -> Option<AnyInputState> {
         (matches!(kind, ControlKind::TextBox | ControlKind::ComboBox { editable: true })
-            && (mode == FormFocusSelection::End || !editing.recall_selection))
+            && (mode != FormFocusSelection::Tab || !editing.recall_selection))
             .then(|| self.active(editing.multiline))
     }
 }
@@ -95,18 +95,22 @@ fn form_selection_input(
 
 fn apply_form_input_selection(input: Option<AnyInputState>, mode: FormFocusSelection, cx: &mut App) {
     let Some(input) = input else { return };
-    let range = |length| match mode {
-        FormFocusSelection::Tab => 0..length,
-        FormFocusSelection::End => length..length,
+    let range = |text: &str| match mode {
+        FormFocusSelection::Tab => 0..text.len(),
+        FormFocusSelection::End => text.len()..text.len(),
+        FormFocusSelection::Caret(offset) => {
+            let caret = text.floor_char_boundary(offset.min(text.len()));
+            caret..caret
+        }
     };
     if let Some(state) = input.as_input() {
-        state.update(cx, |state, cx| state.set_selected_range(range(state.value().as_str().len()), cx));
+        state.update(cx, |state, cx| state.set_selected_range(range(state.value().as_str()), cx));
     } else if let Some(state) = input.as_textarea() {
-        state.update(cx, |state, cx| state.set_selected_range(range(state.value().as_str().len()), cx));
+        state.update(cx, |state, cx| state.set_selected_range(range(state.value().as_str()), cx));
     }
 }
 
-fn normalized_lines(text: &str) -> String {
+pub(crate) fn normalized_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
@@ -163,6 +167,7 @@ pub(crate) enum ModalFormAction {
     KeyUp { control: Option<usize>, code: i16, shift: i16, after_tab_navigation: bool },
     KeyInput { control: Option<usize>, code: i16, shift: Option<i16>, result: Arc<AtomicI16> },
     TabKey { focused: Option<usize>, shift: i16 },
+    TextKey(ModalTextKey),
     Control(usize, ControlAction),
     Focus(usize),
     FocusedControl {
@@ -175,6 +180,13 @@ pub(crate) enum ModalFormAction {
         arguments: PointerArguments,
         moving: bool,
     },
+}
+
+pub(crate) struct ModalTextKey {
+    pub(crate) index: usize,
+    pub(crate) code: i16,
+    pub(crate) previous: String,
+    pub(crate) selection: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1280,9 +1292,33 @@ impl ModalFormPrompt {
         self.sync_widgets(window, cx);
         self.waiting_for_worker = false;
         self.response = response;
-        if let Some(action) = self.pending.pop_front() {
+        while let Some(mut action) = self.pending.pop_front() {
+            if let ModalFormAction::TextKey(key) = &mut action {
+                let Some(current) = self.text_key(key.code, window, cx) else { continue };
+                *key = current;
+            }
             self.respond(action);
+            break;
         }
+    }
+
+    fn text_key(&self, code: i16, window: &mut Window, cx: &mut App) -> Option<ModalTextKey> {
+        use gpui_kit::EntityInputHandler as _;
+
+        let index = self.focused_control(window, cx)?;
+        let control = &self.model.controls[index];
+        if control.kind != ControlKind::TextBox || !self.model.control_enabled(index) || control.editing.locked {
+            return None;
+        }
+        let input = self.inputs.get(index)?.as_ref()?.active(control.editing.multiline);
+        let (previous, selection) = if let Some(state) = input.as_textarea() {
+            state.update(cx, |state, cx| state.marked_text_range(window, cx).is_none()
+                .then(|| (state.value().to_string(), state.selected_range())))?
+        } else {
+            input.as_input()?.update(cx, |state, cx| state.marked_text_range(window, cx).is_none()
+                .then(|| (state.value().to_string(), state.selected_range())))?
+        };
+        Some(ModalTextKey { index, code, previous, selection })
     }
 
     fn update_row_sources(&mut self, workbook: &ibis_doc_model::Presentation) -> bool {
@@ -2679,6 +2715,7 @@ impl SlideEditor {
         self.modeless_form_cancels_key_down(key, window, cx)
             || self.program_form_command_key(key, window, cx)
             || self.modeless_form_key_press(key, window, cx)
+            || self.modal_form_key_press(key, window, cx)
     }
 
     fn program_form_command_key(
@@ -2903,6 +2940,23 @@ impl SlideEditor {
         let action = ModalFormAction::KeyInput { control, code, shift, result: Arc::clone(&result) };
         self.modeless_vba_form_action(instance, action, window, cx);
         result.load(Ordering::Relaxed)
+    }
+
+    fn modal_form_key_press(
+        &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
+            return false;
+        }
+        let Some(code) = forms_character(key).filter(|code| (32..=126).contains(code)) else { return false };
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return false };
+        if panel.native_modeless_form(window).is_some() {
+            return false;
+        }
+        let Some(form) = &mut panel.debug_form else { return false };
+        let Some(key) = form.text_key(code, window, cx) else { return false };
+        form.respond(ModalFormAction::TextKey(key));
+        true
     }
 
     fn focus_next_modeless_form(
@@ -4705,6 +4759,26 @@ mod tests {
                 assert!(editor.program_form_command_key(&tab, window, cx));
                 assert!(targets[1].is_focused(window));
                 assert!(matches!(request.try_recv(), Ok(ModalFormAction::TabKey { focused: Some(1), shift: 1 })));
+
+                let (response, initial) = std::sync::mpsc::channel();
+                let form = editor.wb_mut().panels.vba_inspector.as_mut().unwrap().debug_form.as_mut().unwrap();
+                form.response = Some(response);
+                targets[0].focus(window, cx);
+                editors[0].update(cx, |state, cx| state.set_selected_range(1..1, cx));
+                let key = |letter: &str| Keystroke { key: letter.into(), key_char: Some(letter.into()), modifiers: Modifiers::default() };
+                assert!(editor.program_form_key_down(&key("a"), window, cx));
+                assert!(editor.program_form_key_down(&key("b"), window, cx));
+                let ModalFormAction::TextKey(first) = initial.try_recv().unwrap() else { panic!("expected first printable key") };
+                assert_eq!((first.code, first.previous.as_str(), first.selection), (97, "A\tB", 1..1));
+                assert!(initial.try_recv().is_err());
+                let (response, next) = std::sync::mpsc::channel();
+                let form = editor.wb_mut().panels.vba_inspector.as_mut().unwrap().debug_form.as_mut().unwrap();
+                let mut model = form.model.clone();
+                model.controls[0].value = "AZ\tB".into();
+                model.request_control_caret(0, 2);
+                form.refresh(model, Some(response), window, cx);
+                let ModalFormAction::TextKey(second) = next.try_recv().unwrap() else { panic!("expected queued printable key") };
+                assert_eq!((second.code, second.previous.as_str(), second.selection), (98, "AZ\tB", 2..2));
             }).unwrap();
         });
     }

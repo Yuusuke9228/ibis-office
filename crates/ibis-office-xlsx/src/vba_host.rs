@@ -780,6 +780,7 @@ pub(crate) struct FormControlFocus {
 pub(crate) enum FormFocusSelection {
     Tab,
     End,
+    Caret(usize),
 }
 
 impl RuntimeForm {
@@ -846,6 +847,12 @@ impl RuntimeForm {
         self.focus.requested = Some(target);
         self.focus.requested_selection = None;
         true
+    }
+
+    pub(crate) fn request_control_caret(&mut self, index: usize, offset: usize) {
+        if self.focus.requested.is_none_or(|pending| pending == index) && self.request_control_focus(index) {
+            self.focus.requested_selection = Some(FormFocusSelection::Caret(offset));
+        }
     }
 
     pub(crate) fn observe_control_focus(&mut self, index: Option<usize>) {
