@@ -85,15 +85,15 @@ pub(crate) fn text(doc: &mut XmlDocument, parent: NodeId, style: &ChartText, c: 
     write_text(doc, parent, None, style, c, a);
 }
 
-pub(crate) fn axis_text(
+pub(crate) fn update_text(
     doc: &mut XmlDocument,
-    axis: NodeId,
+    parent: NodeId,
     old: &ChartText,
     style: &ChartText,
     c: &str,
     a: &str,
 ) {
-    write_text(doc, axis, Some(old), style, c, a);
+    write_text(doc, parent, Some(old), style, c, a);
 }
 
 fn write_text(

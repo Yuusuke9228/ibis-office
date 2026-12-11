@@ -21,6 +21,8 @@ mod areas;
 mod axes;
 #[path = "charts/chart_type.rs"]
 mod chart_type;
+#[path = "charts/fonts.rs"]
+mod fonts;
 #[path = "charts/groups.rs"]
 mod groups;
 #[path = "charts/points.rs"]
@@ -317,6 +319,9 @@ impl WorksheetHost<'_> {
         }
         if self.chart_group_identity(object).is_some() {
             return Some("ChartGroup");
+        }
+        if self.chart_font(object).is_some() {
+            return Some("Font");
         }
         Some(match self.chart_identity(object)?.1 {
             Kind::Embedded => "ChartObject",
@@ -826,6 +831,9 @@ impl WorksheetHost<'_> {
         if let Some(group) = self.chart_group_identity(object) {
             return self.chart_group_member(group, name, args);
         }
+        if let Some((slot, part)) = self.chart_font(object) {
+            return self.chart_font_member(slot, part, name, args);
+        }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if matches!(kind, Kind::Chart) {
             if matches!(name, "pie3dgroup" | "surfacegroup") {
@@ -961,6 +969,16 @@ impl WorksheetHost<'_> {
             (Kind::Chart, "legend") => {
                 chart.legend.as_ref().ok_or_else(missing_chart)?;
                 Value::Object(ObjectHandle(object.0 + 2))
+            }
+            (Kind::Title | Kind::Legend, "font") => {
+                let slot = (object.0 - OBJECT_BASE) / 4;
+                let part = if matches!(kind, Kind::Title) {
+                    fonts::TextPart::Title
+                } else {
+                    fonts::TextPart::Legend
+                };
+                part.style(chart)?;
+                part.font(slot)
             }
             (Kind::Legend, "position") => Value::Long(legend_position(
                 chart.legend.as_ref().ok_or_else(missing_chart)?,
@@ -1124,6 +1142,9 @@ impl WorksheetHost<'_> {
         }
         if let Some(group) = self.chart_group_identity(object) {
             return self.set_chart_group_member(group, name, args, value);
+        }
+        if let Some((slot, part)) = self.chart_font(object) {
+            return self.set_chart_font_member(slot, part, name, args, value);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if !args.is_empty() {
@@ -3840,6 +3861,58 @@ End Sub
             result.immediate_output,
             ["True\tTrue", "True\tTrue", "True", "37\t42", "449"]
         );
+    }
+
+    #[test]
+    fn vba_chart_title_and_legend_fonts_round_trip() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub SetFonts()
+    Dim c As Chart, textFont As Font
+    Set c = ActiveSheet.ChartObjects(1).Chart
+    c.HasLegend = True
+    c.HasTitle = True
+    c.ChartTitle.Text = "Revenue"
+    Set textFont = c.[Legend].Font
+    Debug.Print textFont Is c.Legend.Font, textFont.Parent Is c.Legend
+    textFont.Name = "Arial"
+    textFont.Color = RGB(12, 34, 56)
+    textFont.Size = 13.5
+    textFont.Bold = True
+    c.ChartTitle.Font.Name = "Verdana"
+    c.ChartTitle.Font.Size = 24
+    On Error Resume Next
+    c.ChartTitle.Font.Size = 0
+    Debug.Print Err.Number
+End Sub
+
+Sub ReadFonts()
+    With ActiveSheet.ChartObjects(1).Chart
+        Debug.Print .Legend.Font.Name, .Legend.Font.Size, .Legend.Font.Bold, .Legend.Font.Color
+        Debug.Print .ChartTitle.Text, .ChartTitle.Font.Name, .ChartTitle.Font.Size
+    End With
+End Sub
+
+Sub ResizeTitle()
+    ActiveSheet.ChartObjects(1).Chart.ChartTitle.Font.Size = 25
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "SetFonts", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue", "1004"]);
+        let bytes = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(bytes).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "ReadFonts", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["Arial\t13.5\tTrue\t3678732", "Revenue\tVerdana\t24"]);
+        run_workbook_macro(&mut workbook, sheet, source, "ResizeTitle", &[]).unwrap();
+        let bytes = reopened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let mut workbook = Document::new(open(bytes).unwrap().presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "ReadFonts", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["Arial\t13.5\tTrue\t3678732", "Revenue\tVerdana\t25"]);
     }
 
     #[test]

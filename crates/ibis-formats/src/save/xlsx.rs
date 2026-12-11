@@ -4698,8 +4698,12 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                         x
                     }
                 };
-                write_chart_title_text(doc, title, &t.text, &a, &c);
-                super::chart_format::text(doc,title,&t.style,&c,&a);
+                if let Some(previous) = old.title.as_ref().filter(|previous| previous.text == t.text) {
+                    super::chart_format::update_text(doc, title, &previous.style, &t.style, &c, &a);
+                } else {
+                    write_chart_title_text(doc, title, &t.text, &a, &c);
+                    super::chart_format::text(doc, title, &t.style, &c, &a);
+                }
             }
         }
     }
@@ -4722,7 +4726,11 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                         x
                     }
                 };
-                super::chart_format::text(doc,legend,&l.text,&c,&a);
+                if let Some(previous) = &old.legend {
+                    super::chart_format::update_text(doc, legend, &previous.text, &l.text, &c, &a);
+                } else {
+                    super::chart_format::text(doc, legend, &l.text, &c, &a);
+                }
                 let code = match l.source_position {
                     Some(ibis_doc_model::LegendPosition::Bottom) => "b",
                     Some(ibis_doc_model::LegendPosition::Left) => "l",
@@ -4811,7 +4819,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
             }
         }
         if o.text != n.text {
-            super::chart_format::axis_text(doc, axis, &o.text, &n.text, &c, &a);
+            super::chart_format::update_text(doc, axis, &o.text, &n.text, &c, &a);
         }
         if o.line!=n.line {super::chart_format::area(doc,axis,None,Some(n.line.as_ref()),&c,&a,&["txPr","crossAx","crosses","crossesAt","extLst"])?;}
         if o.date != n.date {

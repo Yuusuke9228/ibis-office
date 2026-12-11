@@ -932,6 +932,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Application", Application),
                     member("Parent", Chart),
+                    member("Font", Font),
                     property("Creator", "Long"),
                     property("Caption", "String"),
                     property("Text", "String"),
@@ -943,6 +944,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Application", Application),
                     member("Parent", Chart),
+                    member("Font", Font),
                     property("Creator", "Long"),
                     property("Position", "XlLegendPosition"),
                 ]
