@@ -23,7 +23,7 @@ use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ibis_doc_model::{CellRange, SlideId};
-use ibis_vba::DebugAction;
+use ibis_vba::{DebugAction, TokenKind, line_label_prefix, tokenize};
 
 use crate::ext::*;
 use crate::shell::chrome::{
@@ -297,14 +297,7 @@ pub(crate) fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecora
         return None;
     }
     let line = text.slice_line(row).to_string();
-    let statement = line.trim_start();
-    let first_word = statement
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .next();
-    if statement.is_empty()
-        || statement.starts_with('\'')
-        || first_word.is_some_and(|word| word.eq_ignore_ascii_case("rem"))
-    {
+    if !line_has_executable_statement(&line) {
         return None;
     }
     let range = text.line_start_offset(row)..text.line_end_offset(row);
@@ -313,6 +306,39 @@ pub(crate) fn breakpoint_decoration(text: &Rope, line: u32) -> Option<TextDecora
         ..Default::default()
     };
     Some(TextDecoration::new(range, style))
+}
+
+fn line_has_executable_statement(line: &str) -> bool {
+    let Ok(tokens) = tokenize(line) else {
+        // Preserve a marker while the user is in the middle of editing its statement.
+        return true;
+    };
+    let label = line_label_prefix(&tokens);
+    // A numbered line can start with Rem without a separating colon.
+    if matches!(tokens.get(label).map(|token| &token.kind),
+        Some(TokenKind::Word(word)) if word.eq_ignore_ascii_case("Rem"))
+    {
+        return false;
+    }
+    tokens[label..]
+        .split(|token| token.kind == TokenKind::Punctuation(':'))
+        .any(|statement| match statement.first().map(|token| &token.kind) {
+            Some(TokenKind::Word(head)) => {
+                let declarations = [
+                    "Attribute", "Option", "Implements", "Public", "Private", "Friend",
+                    "Global", "Static", "Dim", "Const", "Declare", "Enum", "Type", "Sub",
+                    "Function", "Property", "DefBool", "DefByte", "DefInt", "DefLng", "DefLngLng",
+                    "DefLngPtr", "DefCur", "DefSng", "DefDbl", "DefDate", "DefDec", "DefStr",
+                    "DefObj", "DefVar",
+                ];
+                !declarations.iter().any(|word| head.eq_ignore_ascii_case(word))
+                    && !matches!(statement.get(1).map(|token| &token.kind),
+                        Some(TokenKind::Word(tail)) if head.eq_ignore_ascii_case("End")
+                            && (tail.eq_ignore_ascii_case("Enum") || tail.eq_ignore_ascii_case("Type")))
+            }
+            Some(TokenKind::Punctuation('#') | TokenKind::EndLine | TokenKind::EndFile) | None => false,
+            Some(_) => true,
+        })
 }
 
 pub(crate) fn set_next_at_caret(editor: &EditorState) -> DebugAction {
@@ -1952,6 +1978,38 @@ mod tests {
             assert!(breakpoint_decoration(&text, line).is_none());
         }
         assert!(breakpoint_decoration(&text, 4).is_some());
+    }
+
+    #[test]
+    fn vba_debug_targets_skip_declarations_and_labels_but_keep_executable_segments() {
+        let text = Rope::from(concat!(
+            "Option Explicit\n",
+            "Private Declare PtrSafe Sub Test Lib \"fixture\" ()\n",
+            "Private Static Sub Run()\n",
+            "Dim count As Long: Const Minimum = 1\n",
+            "sourceOnly: ' skipped\n",
+            "120 Rem skip numbered comment: Debug.Print 1\n",
+            "#If Win64 Then\n",
+            "Dim i As Long: Debug.Print \"colon: in a string\"\n",
+            "130 Debug.Print 1\n",
+            "nextStatement: ReDim data(1)\n",
+            "Debug.Print OptionValue\n",
+            "End Sub",
+        ));
+        for line in 1..=7 {
+            assert!(breakpoint_decoration(&text, line).is_none(), "line {line}");
+        }
+        for line in 8..=12 {
+            assert!(breakpoint_decoration(&text, line).is_some(), "line {line}");
+        }
+        let formerly_executable = text.line_start_offset(3)..text.line_end_offset(3);
+        let executable = text.line_start_offset(7)..text.line_end_offset(7);
+        assert_eq!(
+            breakpoint_lines(&text, [formerly_executable, executable])
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [8],
+        );
     }
 
     #[test]
