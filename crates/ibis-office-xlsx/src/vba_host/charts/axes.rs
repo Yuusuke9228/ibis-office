@@ -31,6 +31,9 @@ const XL_CROSSES_AUTOMATIC: i32 = -4105;
 const XL_CROSSES_CUSTOM: i32 = -4114;
 const XL_CROSSES_MAXIMUM: i32 = 2;
 const XL_CROSSES_MINIMUM: i32 = 4;
+const XL_SCALE_LINEAR: i32 = -4132;
+const XL_SCALE_LOGARITHMIC: i32 = -4133;
+const DEFAULT_LOG_BASE: Number = Number(10.);
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,8 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         "xlaxiscrossescustom" => XL_CROSSES_CUSTOM,
         "xlaxiscrossesmaximum" | "xlmaximum" => XL_CROSSES_MAXIMUM,
         "xlaxiscrossesminimum" | "xlminimum" => XL_CROSSES_MINIMUM,
+        "xlscalelinear" => XL_SCALE_LINEAR,
+        "xlscalelogarithmic" => XL_SCALE_LOGARITHMIC,
         _ => return None,
     })
 }
@@ -113,6 +118,15 @@ fn axes(chart: &Chart) -> impl Iterator<Item = (usize, i32, i32)> + '_ {
 
 fn axis_error() -> HostError {
     HostError::new(1004, "The requested chart axis is unavailable")
+}
+
+fn require_value_scale(chart: &Chart, axis: &Axis) -> Result<(), HostError> {
+    if axis.kind != AxisKind::Value || chart.ex.is_some()
+        || chart.groups.iter().any(|group| matches!(group.kind, ChartType::Radar { .. }))
+    {
+        return Err(axis_error());
+    }
+    Ok(())
 }
 
 fn crossing_axis(chart: &Chart, index: usize, kind: i32, custom_position: bool) -> Result<usize, HostError> {
@@ -369,6 +383,14 @@ impl WorksheetHost<'_> {
                     })
                 }
             }
+            "scaletype" | "logbase" => {
+                require_value_scale(chart, axis)?;
+                if name == "logbase" {
+                    Value::Double(axis.log_base.unwrap_or(DEFAULT_LOG_BASE).0)
+                } else {
+                    Value::Long(if axis.log_base.is_some() { XL_SCALE_LOGARITHMIC } else { XL_SCALE_LINEAR })
+                }
+            }
             "reverseplotorder" => Value::Boolean(axis.reversed),
             "hasmajorgridlines" => Value::Boolean(axis.gridlines.is_some()),
             "hasminorgridlines" => Value::Boolean(axis.minor_gridlines.is_some()),
@@ -533,6 +555,29 @@ impl WorksheetHost<'_> {
                 };
                 updated.axes[other].crosses = crosses;
                 updated.axes[other].crosses_at = crosses_at;
+            }
+            (AxisPart::Axis, "scaletype" | "logbase") => {
+                require_value_scale(chart, axis)?;
+                let scale = if name == "logbase" {
+                    let base = value.worksheet_number()
+                        .ok_or_else(|| HostError::new(13, "LogBase requires a number"))?;
+                    if axis.log_base.is_none() || !(2. ..=1000.).contains(&base) {
+                        return Err(HostError::new(1004, "LogBase requires an active log scale and a base from 2 to 1000"));
+                    }
+                    Some(Number(base))
+                } else {
+                    match range_geometry_argument(Some(&value))? {
+                        Some(n) if n == i64::from(XL_SCALE_LINEAR) => None,
+                        Some(n) if n == i64::from(XL_SCALE_LOGARITHMIC) => {
+                            Some(axis.log_base.unwrap_or(DEFAULT_LOG_BASE))
+                        }
+                        _ => return Err(axis_error()),
+                    }
+                };
+                if scale.is_some() && axis.min.into_iter().chain(axis.max).any(|limit| limit.0 <= 0.) {
+                    return Err(HostError::new(1004, "A logarithmic axis requires positive scale bounds"));
+                }
+                axis.log_base = scale;
             }
             (AxisPart::Axis, "reverseplotorder") => {
                 axis.reversed = address_flag(Some(&value), false)?

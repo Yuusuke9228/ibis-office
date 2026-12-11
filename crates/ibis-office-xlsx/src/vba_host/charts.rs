@@ -3770,6 +3770,53 @@ End Sub
     }
 
     #[test]
+    fn vba_axis_scale_type_and_log_base_update_chart_rendering_model_and_round_trip() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let macro_source = r#"
+Sub Configure()
+    Dim a As Axis, scale As Excel.XlScaleType
+    Set a = ActiveSheet.ChartObjects(1).Chart.Axes(xlValue)
+    scale = Excel.XlScaleType.xlScaleLogarithmic
+    Debug.Print a.ScaleType
+    a.ScaleType = scale
+    Debug.Print a.LogBase
+    a.LogBase = 2.5
+    On Error Resume Next
+    a.LogBase = 1
+    Debug.Print Err.Number
+    On Error GoTo 0
+    ReadBack
+End Sub
+
+Sub ResetScale()
+    ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).ScaleType = xlScaleLinear
+    ReadBack
+End Sub
+
+Sub ReadBack()
+    Dim a As Axis
+    Set a = ActiveSheet.ChartObjects(1).Chart.Axes(xlValue)
+    Debug.Print a.ScaleType, a.LogBase
+End Sub
+"#;
+        let expected = "-4133	2.5";
+        let result = run_workbook_macro(&mut workbook, sheet, macro_source, "Configure", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["-4132", "10", "1004", expected]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        assert!(workbook.undo());
+        let result = run_workbook_macro(&mut workbook, sheet, macro_source, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["-4132	10"]);
+        let mut reopened = Document::new(open(saved).unwrap().presentation);
+        let sheet = reopened.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut reopened, sheet, macro_source, "ReadBack", &[]).unwrap();
+        assert_eq!(result.immediate_output, [expected]);
+        let result = run_workbook_macro(&mut reopened, sheet, macro_source, "ResetScale", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["-4132	10"]);
+    }
+
+    #[test]
     fn vba_axis_crossing_updates_the_intersecting_axis_and_round_trips() {
         let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
         let mut workbook = Document::new(opened.presentation);

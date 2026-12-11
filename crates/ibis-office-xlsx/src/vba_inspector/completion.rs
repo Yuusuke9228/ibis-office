@@ -1067,6 +1067,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("ReversePlotOrder", "Boolean"),
                     property("Crosses", "Long"),
                     property("CrossesAt", "Double"),
+                    property("ScaleType", "XlScaleType"),
+                    property("LogBase", "Double"),
                     property("HasMajorGridlines", "Boolean"),
                     property("HasMinorGridlines", "Boolean"),
                     property("HasTitle", "Boolean"),
@@ -1307,6 +1309,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Clear", "Sub"),
                     property("ClearContents", "Sub"),
                     property("CopyFromRecordset", "Long"),
+                    property("ListNames", "() As Variant"),
                     property("ClearComments", "Sub"),
                     property("ClearNotes", "Sub"),
                     property("ClearHyperlinks", "Sub"),
@@ -2867,6 +2870,41 @@ fn declaration_name<'a, 'src>(
     None
 }
 
+fn parameter_tokens<'a, 'src>(tokens: &'a [&'a Token<'src>]) -> &'a [&'a Token<'src>] {
+    let Some(open) = tokens.iter().position(|token| token.kind == TokenKind::Punctuation('(')) else {
+        return &[];
+    };
+    let parameters = &tokens[open + 1..];
+    let mut depth = 0usize;
+    for (index, token) in parameters.iter().enumerate() {
+        match token.kind {
+            TokenKind::Punctuation('(') => depth += 1,
+            TokenKind::Punctuation(')') if depth == 0 => return &parameters[..index],
+            TokenKind::Punctuation(')') => depth -= 1,
+            _ => {}
+        }
+    }
+    parameters
+}
+
+fn variable_declarators<'a, 'src>(
+    tokens: &'a [&'a Token<'src>],
+) -> impl Iterator<Item = &'a [&'a Token<'src>]> {
+    let mut depth = 0usize;
+    tokens.split(move |token| match token.kind {
+        TokenKind::Punctuation('(') => {
+            depth += 1;
+            false
+        }
+        TokenKind::Punctuation(')') => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        TokenKind::Punctuation(',') => depth == 0,
+        _ => false,
+    })
+}
+
 fn continues_on_next_line(line: &str) -> bool {
     line.trim_end().ends_with('_')
         && line.ends_with(super::VBA_LINE_BREAKS)
@@ -3050,33 +3088,34 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
             } else {
                 &mut result.globals
             };
-            let mut depth = 0usize;
-            for (index, token) in tokens.iter().enumerate().skip(1) {
-                match token.kind {
-                    TokenKind::Punctuation('(') => depth += 1,
-                    TokenKind::Punctuation(')') => depth = depth.saturating_sub(1),
-                    _ if is_word(token, "As") && (!is_procedure || depth == 1) => {
-                        let Some((name, array)) = declaration_name(&tokens[..index]) else {
-                            continue;
-                        };
-                        let kind = kind_after_as(tokens, index).map(|kind| {
-                            if array { ReceiverType::Array(Box::new(kind)) } else { kind }
-                        });
-                        if let Some(mut symbol) = Symbol::from_token(name, start, kind) {
-                            symbol.public = public_field;
-                            target.insert(symbol.name.to_lowercase(), symbol);
+            let variables = if is_procedure {
+                parameter_tokens(tokens)
+            } else {
+                &tokens[head + usize::from(dim || constant)..]
+            };
+            for variable in variable_declarators(variables) {
+                let Some(&name) = variable.iter().find(|token| {
+                    !["WithEvents", "ByRef", "ByVal", "ParamArray", "Optional"]
+                        .iter().any(|modifier| is_word(token, modifier))
+                }) else { continue };
+                let kind = variable.iter().position(|token| is_word(token, "As"))
+                    .and_then(|index| {
+                        let (declared_name, array) = declaration_name(&variable[..index])?;
+                        if declared_name.range != name.range {
+                            return None;
                         }
+                        kind_after_as(variable, index).map(|kind| {
+                            if array { ReceiverType::Array(Box::new(kind)) } else { kind }
+                        })
+                    });
+                if let Some(mut symbol) = Symbol::from_token(name, start, kind) {
+                    symbol.public = public_field;
+                    if symbol.kind.is_some() {
+                        target.insert(symbol.name.to_lowercase(), symbol);
+                    } else {
+                        target.entry(symbol.name.to_lowercase()).or_insert(symbol);
                     }
-                    _ => {}
                 }
-            }
-            if !is_procedure
-                && let Some(mut symbol) = tokens
-                    .get(head + usize::from(dim || constant))
-                    .and_then(|token| Symbol::from_token(token, start, None))
-            {
-                symbol.public = public_field;
-                target.entry(symbol.name.to_lowercase()).or_insert(symbol);
             }
         }
     }
@@ -5369,6 +5408,20 @@ End Sub
     }
 
     #[test]
+    fn completes_axis_scale_and_list_names_signatures() {
+        for (source, name, detail) in [
+            ("ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).ScaleT", "ScaleType", "XlScaleType"),
+            ("ActiveSheet.ChartObjects(1).Chart.Axes(xlValue).LogB", "LogBase", "Double"),
+            ("Range(\"A1\").ListNa", "ListNames", "() As Variant"),
+        ] {
+            let (_, items) = candidates(source, source.len(), &ModuleContext::default()).unwrap();
+            assert_eq!(items.len(), 1, "{source}");
+            assert_eq!(items[0].0, name);
+            assert_eq!(items[0].1, detail);
+        }
+    }
+
+    #[test]
     fn completes_excel_array_functions_with_typed_receivers() {
         assert_eq!(labels("v = Application.X"), ["Xirr", "XLookup", "XMatch", "Xnpv"]);
         assert_eq!(
@@ -6528,6 +6581,45 @@ Call Helpers.Build()", "Helpers").unwrap();
         ).unwrap();
         assert_eq!(link.target_uri.as_str(), "vba://current-module");
         assert_eq!(link.target_range.start.line, 5);
+    }
+
+    #[test]
+    fn bare_variant_declarations_and_parameters_shadow_project_bindings() {
+        use super::{EditorCompletions, ModuleKind, definition_link};
+        let project = [
+            definition_test_module("Current", ModuleKind::Standard, "", None),
+            definition_test_module(
+                "Shared",
+                ModuleKind::Standard,
+                "Public first As Long, counters As Range, loose\nPrivate Const one = 1, two = 2",
+                None,
+            ),
+        ];
+        let provider = EditorCompletions::default();
+        provider.set_project(&project, 0);
+        let context = provider.context.borrow();
+        let source = "Sub Check(ByVal input, row As Range, Optional loose)\nDim first, Range, cells(2, 3) As Range, tail\nDebug.Print input, loose, tail, cells(1, 1).Addr, counters.Addr, Range.Addr, row.Addr, two\nEnd Sub";
+        let rope = ropey::Rope::from_str(source);
+        for (name, line) in [("input", 0), ("loose", 0), ("tail", 1), ("Range", 1)] {
+            let link = definition_link(&rope, source.rfind(name).unwrap() + 1, &context).unwrap();
+            assert_eq!(link.target_uri.as_str(), "vba://current-module");
+            assert_eq!(link.target_range.start.line, line);
+        }
+        for receiver in ["cells(1, 1)", "counters", "row"] {
+            let expression = format!("{receiver}.Addr");
+            let caret = source.rfind(&expression).unwrap() + expression.len();
+            let (_, items) = candidates(source, caret, &context).unwrap();
+            assert!(items.iter().any(|(name, _, _)| name == "Address"), "{receiver}");
+        }
+        let caret = source.rfind("Range.Addr").unwrap() + "Range.Addr".len();
+        assert!(candidates(source, caret, &context).is_none());
+        assert!(definition_link(&rope, source.rfind("two").unwrap() + 1, &context).is_none());
+
+        let source = "Sub Check()\nDebug.Print loose\nEnd Sub";
+        let link = definition_link(
+            &ropey::Rope::from_str(source), source.find("loose").unwrap(), &context,
+        ).unwrap();
+        assert_eq!(link.target_uri.as_str(), "vba://project-module/1");
     }
 
     #[test]
