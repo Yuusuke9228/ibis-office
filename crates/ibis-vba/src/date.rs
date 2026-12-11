@@ -418,9 +418,18 @@ fn parse_with_order(
     if let Some(time) = parse_time(text, japanese, regional) {
         return date_serial(epoch(), time);
     }
-    for (index, separator) in text.match_indices(|ch: char| ch.is_whitespace() || ch == 'T') {
-        if let Some(time) = parse_time(&text[index + separator.len()..], japanese, regional)
-            && let Some(date) = parse_date(text[..index].trim_end(), order, regional, &today)?
+    let korean = regional.is_some_and(Regional::uses_korean_date_syntax);
+    for (index, delimiter) in text.char_indices() {
+        let time_start = index + delimiter.len_utf8();
+        let date_end = match delimiter {
+            '日' if japanese => time_start,
+            '일' if korean => time_start,
+            'T' => index,
+            whitespace if whitespace.is_whitespace() => index,
+            _ => continue,
+        };
+        if let Some(time) = parse_time(&text[time_start..], japanese, regional)
+            && let Some(date) = parse_date(text[..date_end].trim_end(), order, regional, &today)?
         {
             return date_serial(date, time);
         }
@@ -1102,6 +1111,18 @@ End Sub
         );
         assert_eq!(regional.currency_digits(), 0);
         assert_eq!(regional.format_worksheet_currency("1234"), "₩1,234");
+    }
+
+    #[test]
+    fn separates_east_asian_dates_and_times_after_the_day_suffix() {
+        let date_time = super::parse("2/29/2024 5:20:06 PM").unwrap();
+        for (locale, text) in [
+            ("ja-JP", "2024年2月29日午後5時20分06秒"),
+            ("ko-KR", "2024년2월29일오후 5:20:06"),
+        ] {
+            let regional = Regional::from_locale(Some(&locale.parse().unwrap()));
+            assert_eq!(parse_localized(text, &regional), Ok(date_time), "{locale}");
+        }
     }
 
     #[test]
