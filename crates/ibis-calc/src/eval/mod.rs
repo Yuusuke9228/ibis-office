@@ -65,6 +65,10 @@ pub trait Book {
             if n.is_ascii() && name.is_ascii() { n.eq_ignore_ascii_case(name) } else { n.to_lowercase() == name.to_lowercase() }
         })
     }
+    fn sheet_index_in(&self, origin: usize, name: &str) -> Option<usize> {
+        let _ = origin;
+        self.sheet_index(name)
+    }
     /// The index a sheet of an external workbook (its name as in a formula's
     /// `[Book.xlsx]Sheet1!`) has in this book, where its cached cells are read
     /// from; past `sheet_count`. `None`: not known.
@@ -77,6 +81,19 @@ pub trait Book {
         let f = self.external_sheet(book, first)?;
         let l = self.external_sheet(book, last)?;
         Some((f.min(l), f.max(l)))
+    }
+    /// Resolve an external sheet reference with its optional directory qualifier.
+    fn external_reference(&self, source: &SheetRef) -> Option<(usize, usize)> {
+        let book = source.book.as_deref()?;
+        match source.last.as_deref() {
+            Some(last) if !last.eq_ignore_ascii_case(&source.first) => {
+                self.external_sheets(book, &source.first, last)
+            }
+            _ => {
+                let index = self.external_sheet(book, &source.first)?;
+                Some((index, index))
+            }
+        }
     }
     /// The format of a cell and the width of its column, for `CELL`; `None` where the book does not know.
     fn cell_info(&self, _sheet: usize, _row: u32, _column: u32) -> Option<CellInfo> {
@@ -97,6 +114,10 @@ pub trait Book {
     /// The table of that name (case-insensitive), for structured references.
     fn table(&self, _name: &str) -> Option<TableInfo> {
         None
+    }
+    fn table_in(&self, origin: usize, name: &str) -> Option<TableInfo> {
+        let _ = origin;
+        self.table(name)
     }
     /// The table a cell lies in, for a structured reference without a
     /// table's name (`[@Column]`).
@@ -1003,23 +1024,11 @@ impl<'a> Ctx<'a> {
     fn resolve_sheet(&self, sheet: Option<&SheetRef>) -> Result<(usize, usize), CellError> {
         match sheet {
             None => Ok((self.sheet, self.sheet)),
-            Some(s) if s.book.is_some() => {
-                let book = s.book.as_deref().unwrap_or("");
-                let (first, last) = match &s.last {
-                    Some(l) if !l.eq_ignore_ascii_case(&s.first) => {
-                        self.book.external_sheets(book, &s.first, l).ok_or(CellError::Ref)?
-                    }
-                    _ => {
-                        let idx = self.book.external_sheet(book, &s.first).ok_or(CellError::Ref)?;
-                        (idx, idx)
-                    }
-                };
-                Ok((first, last))
-            }
+            Some(s) if s.book.is_some() => self.book.external_reference(s).ok_or(CellError::Ref),
             Some(s) => {
-                let first = self.book.sheet_index(&s.first).ok_or(CellError::Ref)?;
+                let first = self.book.sheet_index_in(self.sheet, &s.first).ok_or(CellError::Ref)?;
                 let last = match &s.last {
-                    Some(l) => self.book.sheet_index(l).ok_or(CellError::Ref)?,
+                    Some(l) => self.book.sheet_index_in(self.sheet, l).ok_or(CellError::Ref)?,
                     None => first,
                 };
                 Ok((first.min(last), first.max(last)))
@@ -1042,7 +1051,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn resolve_structured(&self, table: &str, spec: &str) -> Value {
-        let info = if table.is_empty() { self.book.table_at(self.sheet, self.row, self.column) } else { self.book.table(table) };
+        let info = if table.is_empty() { self.book.table_at(self.sheet, self.row, self.column) } else { self.book.table_in(self.sheet, table) };
         let Some(info) = info else {
             return Value::Error(if table.is_empty() { CellError::Ref } else { CellError::Name });
         };
@@ -1058,14 +1067,11 @@ impl<'a> Ctx<'a> {
         {
             return v.clone();
         }
-        let scope = match sheet {
-            Some(s) => match self.book.sheet_index(&s.first) {
-                Some(i) => Some(i),
-                None => return Value::Error(CellError::Ref),
-            },
-            None => Some(self.sheet),
+        let scope = match self.resolve_sheet(sheet) {
+            Ok((first, last)) if first == last => first,
+            _ => return Value::Error(CellError::Ref),
         };
-        let Some(formula) = self.book.defined_name(name, scope) else {
+        let Some(formula) = self.book.defined_name(name, Some(scope)) else {
             // A function's name alone is that function, to give to BYROW, GROUPBY and the like.
             let bare = name.trim_start_matches("_xleta.").to_uppercase();
             if sheet.is_none() && crate::functions::lookup(&bare).is_some() {
@@ -1080,8 +1086,13 @@ impl<'a> Ctx<'a> {
             return Value::Error(CellError::Name);
         };
         self.depth += 1;
+        let previous_sheet = self.sheet;
+        if sheet.is_some_and(|qualifier| qualifier.book.is_some()) {
+            self.sheet = scope;
+        }
         // A name's relative references are relative to A1.
         let v = self.eval(&expr);
+        self.sheet = previous_sheet;
         self.depth -= 1;
         v
     }

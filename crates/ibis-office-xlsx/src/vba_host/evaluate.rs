@@ -2,7 +2,7 @@
 
 use ibis_calc::{
     eval::{Ctx, Stored, Value as CalcValue},
-    formula::{Expr, SheetRef, parse},
+    formula::{Expr, parse},
 };
 use ibis_doc_model::{CellError, CellValue, SlideId, sheet_calc::BookView};
 use ibis_vba::{HostError, Value};
@@ -59,22 +59,6 @@ pub(super) fn evaluate_scalar(value: CalcValue) -> Result<Option<Value>, HostErr
     }
 }
 
-fn external_reference(expr: &Expr) -> Option<(&SheetRef, Expr)> {
-    let qualifier = match expr {
-        Expr::Ref(area) => area.sheet.as_ref()?,
-        Expr::Name { sheet, .. } => sheet.as_ref()?,
-        _ => return None,
-    };
-    qualifier.book.as_ref()?;
-    let mut local = expr.clone();
-    match &mut local {
-        Expr::Ref(area) => area.sheet = None,
-        Expr::Name { sheet, .. } => *sheet = None,
-        _ => unreachable!(),
-    }
-    Some((qualifier, local))
-}
-
 impl WorksheetHost<'_> {
     pub(super) fn evaluate(
         &mut self,
@@ -84,15 +68,8 @@ impl WorksheetHost<'_> {
         let Some(expr) = evaluate_expression(arguments)? else {
             return evaluate_error(CellError::Value);
         };
-        if let Some((qualifier, local)) = external_reference(&expr)
-            && let Some(value) = self
-                .ranges
-                .opened_workbooks
-                .evaluate_external(qualifier, &local)?
-        {
-            return Ok(Some(value));
-        }
-        let book = BookView::new(self.staged.presentation());
+        let mut book = BookView::new(self.staged.presentation());
+        self.ranges.opened_workbooks.attach_open_workbooks(&mut book);
         let sheet = book
             .index_of_slide(worksheet)
             .ok_or_else(|| HostError::new(1004, "Evaluate worksheet is unavailable"))?;
@@ -120,9 +97,6 @@ impl WorksheetHost<'_> {
                 {
                     return evaluate_error(CellError::Ref);
                 }
-                let Some(worksheet) = book.slide_of(first.sheet) else {
-                    return evaluate_error(CellError::Ref);
-                };
                 let ranges = areas
                     .iter()
                     .map(|area| {
@@ -134,7 +108,14 @@ impl WorksheetHost<'_> {
                         )
                     })
                     .collect();
-                self.register_range(worksheet, ranges, RangeView::Cells)
+                if let Some((name, sheet)) = book.open_workbook_sheet(first.sheet) {
+                    let name = name.to_owned();
+                    return self.ranges.opened_workbooks.evaluated_range(&name, sheet, ranges);
+                }
+                let Some(worksheet) = book.worksheet_id(first.sheet) else {
+                    return evaluate_error(CellError::Ref);
+                };
+                self.register_range(worksheet, ranges.into(), RangeView::Cells)
             }
             value => evaluate_scalar(value),
         }
@@ -204,6 +185,13 @@ Sub Probe()
     Set area = Application.Evaluate("'[Linked Data.xlsx]Sales Totals'!A1:A2")
     Set named = ['[Linked Data.xlsx]Sales Totals'!ResultValue]
     Debug.Print area.Parent.Parent Is other, area.Address, named.Value2
+    Range("A1").Value2 = 7
+    Debug.Print [SUM('[Linked Data.xlsx]Sales Totals'!A1:A2,A1)]
+    ThisWorkbook.Names.Add Name:="ResultValue", RefersTo:="=100"
+    Debug.Print [SUM('[Linked Data.xlsx]Sales Totals'!ResultValue,A1)]
+    Set area = [INDEX('[Linked Data.xlsx]Sales Totals'!A1:A2,2)]
+    Debug.Print area.Parent.Parent Is other, area.Address, area.Value2
+    Debug.Print IsError([SUM('/wrong/[Linked Data.xlsx]Sales Totals'!A1:A2)])
     Debug.Print other.Worksheets("Sales Totals").Evaluate("SUM(A1:A2)")
     Set area = other.Worksheets("Sales Totals").Evaluate("A2:B2")
     Debug.Print area.Address, area.Parent.Name
@@ -215,7 +203,10 @@ End Sub
         let run = run_workbook_macro(&mut main, sheet, evaluate, "Probe", &[]).unwrap();
         assert_eq!(
             run.immediate_output,
-            ["True	$A$1:$A$2	3", "10", "$A$2:$B$2	Sales Totals", "1004",]
+            [
+                "True\t$A$1:$A$2\t3", "17", "10", "True\t$A$2\t5", "True",
+                "10", "$A$2:$B$2\tSales Totals", "1004",
+            ]
         );
         assert_eq!(std::fs::read(imported_path).unwrap(), bytes);
     }

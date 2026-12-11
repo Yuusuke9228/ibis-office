@@ -102,28 +102,20 @@ impl OpenWorkbooks {
             .find_map(|(handle, book)| (book.name.to_lowercase() == name).then_some(*handle))
     }
 
-    pub(super) fn evaluate_external(
-        &mut self,
-        qualifier: &ibis_calc::formula::SheetRef,
-        expr: &ibis_calc::formula::Expr,
-    ) -> Result<Option<Value>, HostError> {
-        let Some(book) = qualifier.book.as_deref().and_then(|name| self.named(name)) else {
-            return Ok(None);
-        };
-        let opened = self.book(book)?;
-        if qualifier.last.is_some()
-            || qualifier.path.as_ref().is_some_and(|path| {
-                std::path::Path::new(path).join(&opened.name) != opened.path
-            })
-        {
-            return super::evaluate::evaluate_error(ibis_doc_model::CellError::Ref);
+    pub(super) fn attach_open_workbooks<'a>(&'a self, book: &mut ibis_doc_model::sheet_calc::BookView<'a>) {
+        for (_, opened) in &self.books {
+            book.attach_open_workbook(&opened.name, &opened.path, &opened.model);
         }
-        let Some(sheet) = opened.model.workbook.as_ref().and_then(|workbook| {
-            workbook.sheet_index(&qualifier.first)
-        }) else {
-            return super::evaluate::evaluate_error(ibis_doc_model::CellError::Ref);
-        };
-        self.evaluate_in_workbook(book, sheet, expr)
+    }
+
+    pub(super) fn evaluated_range(
+        &mut self,
+        workbook: &str,
+        worksheet: usize,
+        ranges: Vec<CellRange>,
+    ) -> Result<Option<Value>, HostError> {
+        let book = self.named(workbook).ok_or_else(closed)?;
+        self.register(book, cell_range(worksheet, ranges.into())).map(Some)
     }
 
     fn evaluate_in_workbook(

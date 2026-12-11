@@ -4,9 +4,9 @@
 //! A workbook's model as the calculation engine sees it (`ibis_calc`'s
 //! [`Book`]), and recalculating after cells change.
 
-use std::cell::OnceCell;
+use std::{cell::OnceCell, path::Path};
 
-use ibis_calc::eval::Book;
+use ibis_calc::{eval::Book, formula::SheetRef};
 use ibis_calc::recalc::{CellId, DependencyIndex, Recalculated};
 
 use crate::model::{Presentation, ShapeKind, SlideId};
@@ -33,6 +33,16 @@ struct BookSheet<'a> {
     extent: OnceCell<(u32, u32)>,
     /// A sheet of an external workbook: its cached cells.
     external: Option<(&'a str, &'a crate::sheet::ExternalSheet)>,
+    /// A worksheet in an already-open workbook.
+    opened: Option<OpenedWorksheet<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct OpenedWorksheet<'a> {
+    name: &'a str,
+    path: &'a Path,
+    index: usize,
+    names: &'a [DefinedName],
 }
 
 /// The worksheet shape of a slide.
@@ -81,14 +91,14 @@ impl<'a> BookView<'a> {
                         Some(id) => presentation.slide(id).and_then(sheet_of_slide).map(|a| &**a),
                         None => s.hidden.as_deref(),
                     };
-                    sheets.push(BookSheet { name: s.name.clone(), slide: s.slide, sheet, extent: OnceCell::new(), external: None });
+                    sheets.push(BookSheet { name: s.name.clone(), slide: s.slide, sheet, extent: OnceCell::new(), external: None, opened: None });
                 }
             }
             None => {
                 for (i, slide) in presentation.slides.iter().enumerate() {
                     if let Some(sheet) = sheet_of_slide(slide) {
                         let name = slide.name.clone().unwrap_or_else(|| format!("Sheet{}", i + 1));
-                        sheets.push(BookSheet { name, slide: Some(slide.id), sheet: Some(sheet), extent: OnceCell::new(), external: None });
+                        sheets.push(BookSheet { name, slide: Some(slide.id), sheet: Some(sheet), extent: OnceCell::new(), external: None, opened: None });
                     }
                 }
             }
@@ -99,7 +109,7 @@ impl<'a> BookView<'a> {
         if let Some(wb) = presentation.workbook.as_deref() {
             for book in &wb.external_books {
                 for sheet in &book.sheets {
-                    sheets.push(BookSheet { name: sheet.name.clone(), slide: None, sheet: None, extent: OnceCell::new(), external: Some((book.name.as_str(), sheet)) });
+                    sheets.push(BookSheet { name: sheet.name.clone(), slide: None, sheet: None, extent: OnceCell::new(), external: Some((book.name.as_str(), sheet)), opened: None });
                 }
             }
         }
@@ -112,9 +122,34 @@ impl<'a> BookView<'a> {
         Self { sheets, real_sheets, names, date1904, compatibility_version, iterate, max_iterations, max_change, calc_index }
     }
 
+    /// Add cells from an already-open workbook to external reference lookup.
+    /// Sheet IDs remain local to the workbook that owns them.
+    pub fn attach_open_workbook(&mut self, name: &'a str, path: &'a Path, model: &'a Presentation) {
+        let Some(workbook) = &model.workbook else { return };
+        for (index, tab) in workbook.sheets.iter().enumerate() {
+            let sheet = match tab.slide {
+                Some(id) => model.slide(id).and_then(sheet_of_slide).map(|sheet| &**sheet),
+                None => tab.hidden.as_deref(),
+            };
+            self.sheets.push(BookSheet {
+                name: tab.name.clone(),
+                slide: None,
+                sheet,
+                extent: OnceCell::new(),
+                external: None,
+                opened: Some(OpenedWorksheet { name, path, index, names: &workbook.names }),
+            });
+        }
+    }
+
+    pub fn open_workbook_sheet(&self, index: usize) -> Option<(&'a str, usize)> {
+        let sheet = self.sheets.get(index)?.opened?;
+        Some((sheet.name, sheet.index))
+    }
+
     /// The index of the sheet on `slide`.
     pub fn index_of_slide(&self, slide: SlideId) -> Option<usize> {
-        self.sheets.iter().position(|s| s.slide.or_else(|| s.sheet?.detached_slide) == Some(slide))
+        self.sheets[..self.real_sheets].iter().position(|s| s.slide.or_else(|| s.sheet?.detached_slide) == Some(slide))
     }
 
     pub fn slide_of(&self, index: usize) -> Option<SlideId> {
@@ -122,7 +157,7 @@ impl<'a> BookView<'a> {
     }
 
     pub fn worksheet_id(&self, index: usize) -> Option<SlideId> {
-        let entry = self.sheets.get(index)?;
+        let entry = self.sheets[..self.real_sheets].get(index)?;
         entry.slide.or_else(|| entry.sheet?.detached_slide)
     }
 
@@ -277,10 +312,69 @@ impl Book for BookView<'_> {
         Some((min, max))
     }
 
+    fn sheet_index_in(&self, origin: usize, name: &str) -> Option<usize> {
+        let Some(workbook) = self.sheets.get(origin).and_then(|sheet| sheet.opened) else {
+            return self.sheet_index(name);
+        };
+        self.sheets.iter().position(|sheet| {
+            sheet.opened.is_some_and(|candidate| candidate.path == workbook.path)
+                && (sheet.name.eq_ignore_ascii_case(name)
+                    || sheet.name.to_lowercase() == name.to_lowercase())
+        })
+    }
+
+    fn external_reference(&self, source: &SheetRef) -> Option<(usize, usize)> {
+        let name = source.book.as_deref()?;
+        let same_name = |sheet: OpenedWorksheet<'_>| {
+            sheet.name.eq_ignore_ascii_case(name) || sheet.name.to_lowercase() == name.to_lowercase()
+        };
+        let available = |sheet: OpenedWorksheet<'_>| {
+            same_name(sheet)
+                && source.path.as_deref().is_none_or(|directory| {
+                    Path::new(directory).join(sheet.name) == sheet.path
+                })
+        };
+        if self.sheets.iter().any(|sheet| sheet.opened.is_some_and(same_name)) {
+            let find = |name: &str| {
+                self.sheets.iter().position(|sheet| {
+                    sheet.opened.is_some_and(available)
+                        && sheet.sheet.is_some()
+                        && (sheet.name.eq_ignore_ascii_case(name)
+                            || sheet.name.to_lowercase() == name.to_lowercase())
+                })
+            };
+            let first = find(&source.first)?;
+            let last = source.last.as_deref().map_or(Some(first), find)?;
+            return Some((first.min(last), first.max(last)));
+        }
+        match source.last.as_deref() {
+            Some(last) if !last.eq_ignore_ascii_case(&source.first) => {
+                self.external_sheets(name, &source.first, last)
+            }
+            _ => {
+                let index = self.external_sheet(name, &source.first)?;
+                Some((index, index))
+            }
+        }
+    }
+
     fn table(&self, name: &str) -> Option<ibis_calc::eval::TableInfo> {
-        self.sheets.iter().enumerate().find_map(|(i, s)| {
+        self.sheets[..self.real_sheets].iter().enumerate().find_map(|(i, s)| {
             let t = s.sheet?.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))?;
             Some(self.table_info(i, t))
+        })
+    }
+
+    fn table_in(&self, origin: usize, name: &str) -> Option<ibis_calc::eval::TableInfo> {
+        let Some(workbook) = self.sheets.get(origin).and_then(|sheet| sheet.opened) else {
+            return self.table(name);
+        };
+        self.sheets.iter().enumerate().find_map(|(i, sheet)| {
+            if sheet.opened.is_none_or(|candidate| candidate.path != workbook.path) {
+                return None;
+            }
+            let table = sheet.sheet?.tables.iter().find(|table| table.name.eq_ignore_ascii_case(name))?;
+            Some(self.table_info(i, table))
         })
     }
 
@@ -371,13 +465,20 @@ impl Book for BookView<'_> {
     }
 
     fn defined_name(&self, name: &str, sheet: Option<usize>) -> Option<String> {
+        let (names, local_sheet) = match sheet {
+            Some(index) if index >= self.real_sheets => {
+                let opened = self.sheets.get(index)?.opened?;
+                (opened.names, Some(opened.index))
+            }
+            _ => (self.names, sheet),
+        };
         let matches = |d: &&DefinedName| d.name.eq_ignore_ascii_case(name);
-        if let Some(s) = sheet
-            && let Some(d) = self.names.iter().filter(matches).find(|d| d.sheet == Some(s))
+        if let Some(index) = local_sheet
+            && let Some(d) = names.iter().filter(matches).find(|d| d.sheet == Some(index))
         {
             return Some(d.formula.clone());
         }
-        self.names.iter().filter(matches).find(|d| d.sheet.is_none()).map(|d| d.formula.clone())
+        names.iter().filter(matches).find(|d| d.sheet.is_none()).map(|d| d.formula.clone())
     }
 
     fn date1904(&self) -> bool {
