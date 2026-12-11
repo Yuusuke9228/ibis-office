@@ -227,11 +227,36 @@ impl WorksheetHost<'_> {
             ));
         };
         let clip = self.capture_clip(worksheet, *area)?;
+        self.copy_clip(clip, destination)
+    }
+
+    pub(super) fn copy_open_workbook_range(
+        &mut self,
+        object: ibis_vba::ObjectHandle,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 1 {
+            return Err(HostError::new(450, "Range.Copy takes one Destination"));
+        }
+        let (worksheet, sheet, range) = self.ranges.opened_workbooks.copy_source(object)?;
+        let mut clip = Self::capture_sheet_clip(worksheet, sheet, range)?;
+        clip.clip.foreign = true;
+        self.copy_clip(clip, arguments.first())
+    }
+
+    fn copy_clip(
+        &mut self,
+        clip: CopiedRange,
+        destination: Option<&Value>,
+    ) -> Result<Option<Value>, HostError> {
         match destination {
             None | Some(Value::Missing) => {
                 self.clipboard = Some(RangeClipboard::Copy(Rc::new(clip)))
             }
             Some(Value::Object(handle)) => {
+                if self.ranges.opened_workbooks.class(*handle).is_some() {
+                    return Err(self.ranges.opened_workbooks.read_only(*handle));
+                }
                 let target = self.range(*handle)?;
                 if target.view == RangeView::Areas {
                     return Err(HostError::new(
@@ -379,6 +404,9 @@ impl WorksheetHost<'_> {
         areas: &[CellRange],
         clip: &Clip,
     ) -> Result<(), HostError> {
+        if clip.foreign {
+            return Err(HostError::new(1004, "Paste Link requires a source in the current workbook"));
+        }
         let source = clip.range;
         let count = range_count(source);
         let budget: u64 = areas.iter().map(|&area| range_count(area).max(count)).sum();
@@ -417,10 +445,17 @@ impl WorksheetHost<'_> {
     }
 
     fn capture_clip(&self, worksheet: SlideId, range: CellRange) -> Result<CopiedRange, HostError> {
+        Self::capture_sheet_clip(worksheet, self.sheet(worksheet)?, range)
+    }
+
+    fn capture_sheet_clip(
+        worksheet: SlideId,
+        sheet: &ibis_doc_model::Sheet,
+        range: CellRange,
+    ) -> Result<CopiedRange, HostError> {
         if range_count(range) > MAX_CELL_WRITES as u64 {
             return Err(HostError::new(28, "VBA copied range limit exceeded"));
         }
-        let sheet = self.sheet(worksheet)?;
         let relative = |area: CellRange| CellRange {
             first_row: area.first_row - range.first_row,
             last_row: area.last_row - range.first_row,
@@ -540,6 +575,9 @@ impl WorksheetHost<'_> {
         options: PasteSpecialOptions,
         merge_formats: bool,
     ) -> Result<(), HostError> {
+        if copied.clip.foreign && merge_formats && !copied.conditional.is_empty() {
+            return Err(HostError::new(1004, "Cross-workbook conditional format merging is unavailable"));
+        }
         let max = (MAX_CELL_WRITES - self.writes) as u64;
         let source_count = range_count(copied.clip.range);
         let budget: u64 = areas
@@ -623,6 +661,27 @@ impl WorksheetHost<'_> {
         available_text: usize,
     ) -> Result<(CellPastePlan, usize), HostError> {
         let clip = &copied.clip;
+        if clip.foreign {
+            let depends_on_workbook = |formula: &String| {
+                !ibis_calc::formula::parse(formula.trim_start_matches('='))
+                    .is_ok_and(|expr| portable_cell_formula(&expr))
+            };
+            if matches!(
+                options.paste_type,
+                PasteType::All | PasteType::AllExceptBorders | PasteType::Formulas | PasteType::FormulasAndNumberFormats
+            ) && clip.cells.iter().filter_map(|source| source.cell.formula.as_ref())
+                .any(depends_on_workbook)
+            {
+                return Err(HostError::new(1004, "Use PasteSpecial Values for a formula with workbook-specific references"));
+            }
+            if matches!(
+                options.paste_type, PasteType::All | PasteType::AllExceptBorders | PasteType::Validation
+            ) && clip.validations.iter().flat_map(|(_, rule)| [&rule.formula1, &rule.formula2])
+                .flatten().any(depends_on_workbook)
+            {
+                return Err(HostError::new(1004, "Cannot paste validation with workbook-specific references"));
+            }
+        }
         let source_text: usize = clip
             .cells
             .iter()
@@ -663,6 +722,27 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
         Ok((plan, text_bytes))
+    }
+}
+
+fn portable_cell_formula(expr: &ibis_calc::formula::Expr) -> bool {
+    use ibis_calc::formula::Expr;
+
+    match expr {
+        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => true,
+        Expr::Ref(area) => area.sheet.is_none(),
+        Expr::Name { .. } | Expr::Structured { .. } | Expr::Invoke { .. } => false,
+        Expr::Array(rows) => rows.iter().flatten().all(portable_cell_formula),
+        Expr::Call { name, args } => {
+            ibis_calc::functions::table::function_info(name).is_some()
+                && args.iter().all(portable_cell_formula)
+        }
+        Expr::Union(areas) => areas.iter().all(portable_cell_formula),
+        Expr::Neg(inner) | Expr::Plus(inner) | Expr::Percent(inner)
+        | Expr::Implicit(inner) | Expr::Spill(inner) => portable_cell_formula(inner),
+        Expr::Binary(_, left, right) | Expr::Range(left, right) | Expr::Intersect(left, right) => {
+            portable_cell_formula(left) && portable_cell_formula(right)
+        }
     }
 }
 

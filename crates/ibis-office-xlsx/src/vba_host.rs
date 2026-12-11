@@ -9885,7 +9885,10 @@ impl Host for WorksheetHost<'_> {
                 None => form_fonts::FormFont::default().member(name, arguments),
             };
         }
-        if self.ranges.opened_workbooks.class(object).is_some() {
+        if let Some(class) = self.ranges.opened_workbooks.class(object) {
+            if class == "Range" && name == "copy" {
+                return self.copy_open_workbook_range(object, arguments);
+            }
             let settings = open_workbooks::ReadSettings {
                 formula: (formula_local::canonical_member(name).is_some()
                     || matches!(name, "referstolocal" | "referstor1c1local" | "addresslocal"))

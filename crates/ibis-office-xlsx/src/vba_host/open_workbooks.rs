@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ibis_doc_model::{CellRange, Presentation, SlideId};
+use ibis_doc_model::{CellRange, Presentation, Sheet, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::defined_names::{
@@ -300,6 +300,21 @@ impl OpenWorkbooks {
 
     pub(super) fn class(&self, handle: ObjectHandle) -> Option<&'static str> {
         self.object(handle).map(|(_, kind)| kind.class())
+    }
+
+    pub(super) fn copy_source(&self, handle: ObjectHandle) -> Result<(SlideId, &Sheet, CellRange), HostError> {
+        let (book, kind) = self.object(handle).ok_or_else(closed)?;
+        let ObjectKind::Range(index, areas, _) = kind else {
+            return Err(HostError::new(13, "Range.Copy requires a Range"));
+        };
+        let [area] = areas.as_ref() else {
+            return Err(HostError::new(1004, "Range.Copy requires contiguous source cells"));
+        };
+        let book = self.book(*book)?;
+        let worksheet = book.model.workbook.as_ref().and_then(|workbook| {
+            workbook.sheets.get(*index)?.worksheet_id()
+        }).ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
+        Ok((worksheet, sheet(book, *index)?, *area))
     }
 
     pub(super) fn read_only(&self, handle: ObjectHandle) -> HostError {
@@ -1054,6 +1069,56 @@ End Sub
 "#, "ReadFormats", &[],
         ).unwrap();
         assert_eq!(result.immediate_output, ["True", "52\tTrue\tTrue", "1004\t1", "53\tTrue"]);
+    }
+
+    #[test]
+    fn vba_open_workbooks_copy_to_a_local_range_or_clipboard_without_changing_the_source() {
+        let folder = tempfile::tempdir().unwrap();
+        let input = folder.path().join("Source.xlsx");
+        let opened = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let mut source = Document::new(opened.presentation);
+        let sheet = source.presentation().slides[0].id;
+        let seed = r#"
+Sub Seed()
+    Range("A1").Value2 = 6
+    Range("A1").Font.Bold = True
+    Range("B1").Formula = "=A1*3"
+    Range("C1").Formula = "=Sheet1!A1+1"
+End Sub
+"#;
+        super::super::run_workbook_macro(&mut source, sheet, seed, "Seed", &[]).unwrap();
+        let bytes = opened.source.save(source.presentation(), Default::default()).unwrap();
+        std::fs::write(&input, &bytes).unwrap();
+
+        let mut workbook = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        workbook.set_file(Some(folder.path().join("Local.xlsm").to_string_lossy().into_owned()));
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub CopyIn()
+    Dim external As Workbook, origin As Worksheet
+    Set external = Workbooks.Open(Filename:="Source.xlsx", ReadOnly:=True)
+    Set origin = external.Worksheets(1)
+    origin.Range("A1:B1").Copy Destination:=Range("D2")
+    Debug.Print Range("D2").Value2, Range("E2").Formula, Range("E2").Value2, Range("D2").Font.Bold
+    origin.Range("A1:C1").Copy
+    Debug.Print Application.CutCopyMode = xlCopy
+    Range("G2:I2").PasteSpecial Paste:=xlPasteValues
+    Debug.Print Range("G2").Value2, Range("H2").Value2, Range("I2").Value2, Range("I2").HasFormula
+    On Error Resume Next
+    origin.Range("A1:C1").Copy Destination:=Range("L2")
+    Debug.Print Err.Number, IsEmpty(Range("L2").Value2)
+    Err.Clear
+    Range("D2").Copy Destination:=origin.Range("A1")
+    Debug.Print Err.Number, origin.Range("A1").Value2
+End Sub
+"#;
+        let output = super::super::run_workbook_macro(&mut workbook, sheet, code, "CopyIn", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6"],
+        );
+        assert!(workbook.undo());
+        assert_eq!(std::fs::read(input).unwrap(), bytes);
     }
 
     #[test]
