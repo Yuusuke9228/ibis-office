@@ -109,6 +109,11 @@ fn normalized_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+fn form_text_wants_tab(editing: &TextEditing, key: &Keystroke) -> bool {
+    editing.multiline && editing.tab_key_behavior && key.key == "tab"
+        && !key.modifiers.shift && !key.modifiers.alt
+}
+
 fn replace_form_input(input: &AnyInputState, character: char, window: &mut Window, cx: &mut App) {
     use gpui_kit::EntityInputHandler as _;
     let mut buffer = [0; 4];
@@ -2190,9 +2195,7 @@ impl SlideEditor {
                 if key.key == "enter" && control.editing.enter_key_behavior {
                     return false;
                 }
-                if key.key == "tab"
-                    && !key.modifiers.shift
-                    && control.editing.tab_key_behavior
+                if form_text_wants_tab(&control.editing, key)
                     && let Some(input) = focused_input.as_ref()
                 {
                     let editable = !control.editing.locked && form.model.control_enabled(index);
@@ -2654,12 +2657,17 @@ impl SlideEditor {
                 };
                 if marked { return false; }
             }
-            if control.editing.multiline && match key.key.as_str() {
-                "enter" => control.editing.enter_key_behavior,
-                "tab" => control.editing.tab_key_behavior && !key.modifiers.shift,
-                _ => false,
-            } {
+            if control.editing.multiline && key.key == "enter" && control.editing.enter_key_behavior {
                 return false;
+            }
+            if form_text_wants_tab(&control.editing, key)
+                && let Some(input) = form.inputs.get(index).and_then(Option::as_ref)
+            {
+                if !control.editing.locked && form.model.control_enabled(index) {
+                    let input = input.active(true);
+                    replace_form_input(&input, '\t', window, cx);
+                }
+                return true;
             }
         }
         if key.modifiers.alt {
@@ -4426,6 +4434,79 @@ mod tests {
                 let mode = FormFocusSelection::End;
                 apply_form_input_selection(form.selection_input(kind, &editing, mode), mode, cx);
                 assert_eq!(multiline.read(cx).selected_range(), text.len()..text.len());
+            }).unwrap();
+        });
+    }
+
+    #[test]
+    fn vba_program_form_tab_key_behavior_inserts_only_into_editable_multiline_fields() {
+        use super::{ControlKind, Keystroke, ModalFormPrompt, Modifiers, RuntimeForm, TextEditing};
+        use crate::ext::*;
+        use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
+        use crate::vba_host::RuntimeControl;
+        use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
+        use ibis_formats::Kind;
+
+        static DRIVER: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &DRIVER)];
+        app_hooks::register(app_hooks::AppHooks { app_init: gpui_kit::component::init, drivers: &DRIVERS });
+        let mut app = HeadlessAppContext::new(std::sync::Arc::new(NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let home = app.open_window(size(px(900.), px(600.)), |window, cx| {
+            cx.new(|cx| SlideEditor::new(ibis_formats::blank(Kind::Workbook), window, cx))
+        }).unwrap();
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                editor.open_vba_inspector(window, cx);
+                let controls = [false, true].into_iter().enumerate().map(|(index, locked)| RuntimeControl {
+                    state: crate::vba_host::FormControlState::DesignTime,
+                    editing: TextEditing { multiline: true, tab_key_behavior: true, locked, ..Default::default() },
+                    tab_index: index as i16,
+                    tab_stop: true,
+                    parent: None,
+                    name: format!("Field{index}"),
+                    kind: ControlKind::TextBox,
+                    caption: String::new(),
+                    value: "AB".into(),
+                    triple_state: false,
+                    group: String::new(),
+                    tag: String::new(),
+                    tooltip: String::new(),
+                    list: None,
+                    picture: None,
+                    tabs: None,
+                    width: 80.,
+                    height: 26.,
+                    left: 0.,
+                    top: index as f64 * 28.,
+                    visible: true,
+                    enabled: true,
+                }).collect();
+                let model = RuntimeForm {
+                    font: None, tag: String::new(), name: "Probe".into(), caption: "Probe".into(),
+                    width: 100., height: 80., controls, close_requested: false,
+                    visibility: Default::default(), abrupt_end: false, return_integer: None,
+                    focus: Default::default(),
+                };
+                let form = ModalFormPrompt::new(1, model, None, window, cx);
+                let editors = [0, 1].map(|index| form.inputs[index].as_ref().unwrap().multiline.clone().unwrap());
+                let targets = [0, 1].map(|index| form.control_focus_at(index, cx).unwrap());
+                editor.wb_mut().panels.vba_inspector.as_mut().unwrap().debug_form = Some(form);
+                for input in &editors {
+                    input.update(cx, |state, cx| state.set_selected_range(1..1, cx));
+                }
+                let mut tab = Keystroke { key: "tab".into(), key_char: None, modifiers: Modifiers::default() };
+                targets[0].focus(window, cx);
+                assert!(editor.program_form_command_key(&tab, window, cx));
+                assert_eq!(editors[0].read(cx).value().as_str(), "A\tB");
+                assert!(targets[0].is_focused(window));
+                targets[1].focus(window, cx);
+                assert!(editor.program_form_command_key(&tab, window, cx));
+                assert_eq!(editors[1].read(cx).value().as_str(), "AB");
+                assert!(targets[1].is_focused(window));
+                tab.modifiers.shift = true;
+                assert!(editor.program_form_command_key(&tab, window, cx));
+                assert!(targets[0].is_focused(window));
             }).unwrap();
         });
     }
