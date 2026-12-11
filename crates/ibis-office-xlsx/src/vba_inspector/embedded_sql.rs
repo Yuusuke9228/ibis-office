@@ -691,7 +691,15 @@ pub(crate) fn raw_completion_edits(
             let head = context[..start].trim_end();
             let (scope, enclosing) = active_query(full_sql, start);
             let namespace = table_schema_prefix(head.get(scope.start..).unwrap_or(head), dialect);
-            let columns = if let Some(schema) = &namespace {
+            let windows = named_windows_at(full_sql, start, dialect);
+            let kind = if namespace.is_some() || windows.is_some() {
+                SuggestionKind::Query
+            } else {
+                SuggestionKind::Column
+            };
+            let columns = if let Some((windows, _)) = windows {
+                windows
+            } else if let Some(schema) = &namespace {
                 schema_tables(tables, schema, "").map(str::to_owned).collect()
             } else if let Some(columns) = destination_columns(head, tables) {
                 columns
@@ -702,7 +710,6 @@ pub(crate) fn raw_completion_edits(
             } else {
                 Vec::new()
             };
-            let kind = if namespace.is_some() { SuggestionKind::Query } else { SuggestionKind::Column };
             let source_start = caret - (context.len() - start);
             let field = batch_sql.get(source_start..editable.end)?;
             let end = delimited_end(field, open, close).map_or(range.end, |len| source_start + len);
@@ -751,6 +758,24 @@ pub(crate) fn raw_completion_edits(
             .filter(|name| starts_with_name(name, prefix))
             .map(|name| (identifier(&name, dialect), SuggestionKind::Column))
             .collect();
+        return Some((range, items));
+    }
+    if previous.is_some_and(|word| word.eq_ignore_ascii_case("OVER"))
+        && let Some((windows, inline)) = named_windows_at(full_sql, context.len() - prefix.len(), dialect)
+    {
+        let mut items: Candidates = windows
+            .into_iter()
+            .filter(|name| starts_with_name(name, prefix))
+            .map(|name| (identifier(&name, dialect), SuggestionKind::Query))
+            .collect();
+        if inline {
+            items.extend(
+                ["PARTITION BY", "ORDER BY", "ROWS", "RANGE", "GROUPS"]
+                    .into_iter()
+                    .filter(|clause| begins(clause, prefix) && (*clause != "GROUPS" || dialect != Dialect::MySql))
+                    .map(|clause| (clause.into(), SuggestionKind::Keyword)),
+            );
+        }
         return Some((range, items));
     }
     let mut items = Vec::new();
@@ -1503,6 +1528,52 @@ fn query_arm(sql: &str, scope: Range<usize>, caret: usize) -> Range<usize> {
         }
     }
     arm
+}
+
+fn named_windows_at(sql: &str, caret: usize, dialect: Dialect) -> Option<(Vec<String>, bool)> {
+    if !matches!(dialect, Dialect::Generic | Dialect::PostgreSql | Dialect::MySql | Dialect::Sqlite) {
+        return None;
+    }
+    let mut prefix = query_tokens(&sql[..caret]);
+    let copying = prefix.last() == Some(&"(");
+    if copying {
+        prefix.pop();
+    }
+    if !matches!(prefix.as_slice(), [.., ")", over] if over.eq_ignore_ascii_case("OVER")) {
+        return None;
+    }
+    let (scope, _) = active_query(sql, caret);
+    let arm = &sql[query_arm(sql, scope, caret)];
+    let mut depth = 0usize;
+    let start = sql_tokens(arm).find_map(|(range, token)| match token {
+        "(" => {
+            depth += 1;
+            None
+        }
+        ")" => {
+            depth = depth.saturating_sub(1);
+            None
+        }
+        token if depth == 0 && token.eq_ignore_ascii_case("WINDOW") => Some(range.end),
+        _ => None,
+    });
+    let definitions = start.map_or_else(Vec::new, |start| query_tokens(&arm[start..]));
+    let mut remaining = definitions.as_slice();
+    let mut names = BTreeSet::new();
+    while let [name, keyword, tail @ ..] = remaining {
+        if !is_source_name(name) || !keyword.eq_ignore_ascii_case("AS") {
+            break;
+        }
+        let Some((body, rest)) = parenthesized(tail) else { break };
+        if !copying || dialect == Dialect::MySql || !top_level_tokens(body.iter().copied()).any(|token| {
+            matches_any(token, &["ROWS", "RANGE", "GROUPS"])
+        }) {
+            names.insert(identifier_text(name).into_owned());
+        }
+        let Some(rest) = rest.strip_prefix(&[","]) else { break };
+        remaining = rest;
+    }
+    Some((names.into_iter().collect(), copying))
 }
 
 /// Find the SELECT or WITH body containing the caret while retaining the
@@ -3145,6 +3216,44 @@ q = "SELECT @M""#;
                 .1
                 .contains(&("recent".into(), SuggestionKind::Query))
         );
+    }
+
+    #[test]
+    fn named_window_completion_stays_within_its_select_arm() {
+        let complete_sql = |connection: &str, sql: &str| {
+            let source = format!("cn.Open \"{connection}\"\nq = \"{sql}\"");
+            let caret = source.find('|').unwrap();
+            let source = source.replacen('|', "", 1);
+            let (edit, candidates) = completion_edits(&source, caret, &TableSchema::new()).unwrap();
+            (source[edit].to_owned(), candidates)
+        };
+        let postgres = "Driver={PostgreSQL Unicode}";
+        let sqlite = "Driver={SQLite3 ODBC Driver}";
+        let mysql = "Driver={MySQL ODBC 8.4 Unicode Driver}";
+        for connection in [postgres, sqlite, mysql] {
+            let (edit, items) = complete_sql(connection,
+                "SELECT sum(x) OVER weekly|_stale FROM t WINDOW weekly_sales AS (ORDER BY x)");
+            assert_eq!(edit, "weekly_stale");
+            assert_eq!(items, [("weekly_sales".into(), SuggestionKind::Query)]);
+        }
+        let (_, items) = complete_sql(postgres,
+            "SELECT (SELECT sum(x) OVER win_| FROM inner_t WINDOW win_inner AS (ORDER BY x)) FROM t WINDOW win_outer AS ()");
+        assert_eq!(items, [("win_inner".into(), SuggestionKind::Query)]);
+        let (_, items) = complete_sql(postgres,
+            "SELECT sum(x) OVER win_| FROM t WINDOW win_left AS () UNION ALL SELECT sum(x) OVER win_right FROM t WINDOW win_right AS ()");
+        assert_eq!(items, [("win_left".into(), SuggestionKind::Query)]);
+        let (_, items) = complete_sql(sqlite,
+            "SELECT sum(x) OVER (win_|) FROM t WINDOW win_frame AS (ORDER BY x ROWS UNBOUNDED PRECEDING), win_plain AS (ORDER BY x)");
+        assert_eq!(items, [("win_plain".into(), SuggestionKind::Query)]);
+        let (_, items) = complete_sql(postgres, "SELECT sum(x) OVER (PAR|) FROM t WINDOW win AS ()");
+        assert_eq!(items, [("PARTITION BY".into(), SuggestionKind::Keyword)]);
+        let (edit, items) = complete_sql(mysql,
+            "SELECT sum(x) OVER `sales| typo` FROM t WINDOW `sales window` AS (ORDER BY x)");
+        assert_eq!(edit, "`sales typo`");
+        assert_eq!(items, [("`sales window`".into(), SuggestionKind::Query)]);
+        let (_, items) = complete_sql("Provider=Microsoft.ACE.OLEDB.16.0",
+            "SELECT sum(x) OVER win_| FROM t WINDOW win_local AS (ORDER BY x)");
+        assert!(items.is_empty());
     }
 
     #[test]
