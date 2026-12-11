@@ -22,6 +22,7 @@ pub(crate) enum DateOrder {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Language {
     Arabic,
+    Chinese(ChineseLocale),
     Dutch,
     English,
     French,
@@ -34,6 +35,13 @@ enum Language {
     Spanish,
     Swedish,
     Turkish,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChineseLocale {
+    traditional: bool,
+    short_date: &'static str,
+    twelve_hour_clock: bool,
 }
 
 pub(crate) struct Regional {
@@ -435,6 +443,9 @@ impl Regional {
         day: u32,
         windows_formats: bool,
     ) -> String {
+        if self.is_chinese() && self.hijri.is_none() {
+            return format!("{year}年{month}月{day}日");
+        }
         if self.language == Language::Korean && self.overrides.is_none() && self.hijri.is_none() {
             return format!("{year}. {month}. {day}.");
         }
@@ -493,6 +504,11 @@ impl Regional {
                 return Ok(format!("{} {weekday}", date.format("%Y年%-m月%-d日")));
             }
             (Language::Japanese, _, false) => "%Y/%m/%d",
+            (Language::Chinese(_), _, true) => {
+                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                return Ok(format!("{} {weekday}", date.format("%Y年%-m月%-d日")));
+            }
+            (Language::Chinese(chinese), _, false) => chinese.short_date,
             (Language::Korean, _, true) => "%Y년 %-m월 %-d일",
             (Language::Korean, _, false) => "%y. %-m. %-d.",
             (Language::German, _, true) => {
@@ -666,6 +682,22 @@ impl Regional {
         }
         match (self.language, abbreviated) {
             (Language::Japanese, _) => format!("{month}月"),
+            (Language::Chinese(chinese), false) if !chinese.traditional => [
+                "一月",
+                "二月",
+                "三月",
+                "四月",
+                "五月",
+                "六月",
+                "七月",
+                "八月",
+                "九月",
+                "十月",
+                "十一月",
+                "十二月",
+            ][index]
+                .into(),
+            (Language::Chinese(_), _) => format!("{month}月"),
             (Language::Korean, _) => format!("{month}월"),
             (Language::Dutch, true) => ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"][index].into(),
             (Language::Dutch, false) => [
@@ -703,7 +735,8 @@ impl Regional {
         if self.overrides.is_none()
             && !matches!(
                 self.language,
-                Language::Dutch
+                Language::Chinese(_)
+                    | Language::Dutch
                     | Language::French
                     | Language::German
                     | Language::Italian
@@ -796,6 +829,17 @@ impl Regional {
         match (self.language, abbreviated) {
             (Language::Japanese, true) => JAPANESE[index].into(),
             (Language::Japanese, false) => format!("{}曜日", JAPANESE[index]),
+            (Language::Chinese(chinese), _) => {
+                let prefix = match (chinese.traditional, abbreviated) {
+                    (_, false) => "星期",
+                    (true, true) => "週",
+                    (false, true) => "周",
+                };
+                format!(
+                    "{prefix}{}",
+                    ["日", "一", "二", "三", "四", "五", "六"][index]
+                )
+            }
             (Language::Korean, true) => ["일", "월", "화", "수", "목", "금", "토"][index].into(),
             (Language::Dutch, true) => ["zo", "ma", "di", "wo", "do", "vr", "za"][index].into(),
             (Language::Dutch, false) => [
@@ -856,9 +900,19 @@ impl Regional {
                 format!("{time_text} {marker}")
             };
         }
-        if self.language == Language::Korean && long {
+        if long && (self.chinese_twelve_hour_clock() || self.language == Language::Korean) {
             let (afternoon, hour) = time.hour12();
-            return format!("{} {hour}:{:02}:{:02}", self.clock_designator(afternoon), time.minute(), time.second());
+            let marker = self.clock_designator(afternoon);
+            let gap = if self.language == Language::Korean {
+                " "
+            } else {
+                ""
+            };
+            return format!(
+                "{marker}{gap}{hour}:{:02}:{:02}",
+                time.minute(),
+                time.second()
+            );
         }
         let pattern = match (self.date_order, long) {
             (_, false) => "%H:%M",
@@ -901,6 +955,8 @@ impl Regional {
             .unwrap_or(match (self.language, afternoon) {
                 (Language::Japanese, false) => "午前",
                 (Language::Japanese, true) => "午後",
+                (Language::Chinese(_), false) => "上午",
+                (Language::Chinese(_), true) => "下午",
                 (Language::Dutch, false) => "a.m.",
                 (Language::Dutch, true) => "p.m.",
                 (Language::Korean, false) => "오전",
@@ -913,6 +969,9 @@ impl Regional {
         let width = if self.language == Language::Japanese { 2 } else { 1 };
         let separator = self.time_separator();
         let minute = time.minute();
+        if self.is_chinese() && self.overrides.is_none() {
+            return format!("{marker}{hour}{separator}{minute:02}");
+        }
         if self.language == Language::Korean && self.overrides.is_none() {
             return format!("{marker} {hour}{separator}{minute:02}");
         }
@@ -932,6 +991,8 @@ impl Regional {
             if afternoon { "ÖS" } else { "ÖÖ" }
         } else if self.language == Language::Korean {
             if afternoon { "오후" } else { "오전" }
+        } else if self.is_chinese() {
+            if afternoon { "下午" } else { "上午" }
         } else if matches!(self.date_order, DateOrder::MonthDayYear) {
             if afternoon { "PM" } else { "AM" }
         } else {
@@ -941,6 +1002,18 @@ impl Regional {
 
     pub(crate) fn uses_korean_date_syntax(&self) -> bool {
         self.language == Language::Korean && self.hijri.is_none()
+    }
+
+    pub(crate) fn uses_japanese_era_pictures(&self) -> bool {
+        self.language == Language::Japanese && self.hijri.is_none()
+    }
+
+    pub(crate) fn is_chinese(&self) -> bool {
+        matches!(self.language, Language::Chinese(_))
+    }
+
+    fn chinese_twelve_hour_clock(&self) -> bool {
+        matches!(self.language, Language::Chinese(chinese) if chinese.twelve_hour_clock)
     }
 
     pub(crate) fn date_connective(&self, text: &str) -> bool {
@@ -1029,8 +1102,19 @@ impl Regional {
             32 => Value::Long(match self.date_order {
                 DateOrder::MonthDayYear => 0, DateOrder::DayMonthYear => 1, DateOrder::YearMonthDay => 2,
             }),
-            33 => Value::Boolean(self.overrides.as_ref().and_then(|settings| settings.clock.as_ref())
-                .map_or(!matches!(self.language, Language::English | Language::Japanese | Language::Korean), |clock| clock.twenty_four_hour)),
+            33 => Value::Boolean(
+                self.overrides
+                    .as_ref()
+                    .and_then(|settings| settings.clock.as_ref())
+                    .map_or(
+                        !self.chinese_twelve_hour_clock()
+                            && !matches!(
+                                self.language,
+                                Language::English | Language::Japanese | Language::Korean
+                            ),
+                        |clock| clock.twenty_four_hour,
+                    ),
+            ),
             36 | 37 => {
                 let money = self.format_worksheet_currency("1");
                 let (left, right) = money.split_once('1')?;
@@ -1046,8 +1130,16 @@ impl Regional {
                 Value::Boolean(rendered.contains(match index { 41 => "01", 42 => "02", _ => "2004" }))
             }
             44 => Value::Boolean(matches!(self.date_order, DateOrder::MonthDayYear)),
-            45 => Value::Boolean(self.overrides.as_ref().and_then(|settings| settings.clock.as_ref())
-                .map_or(!matches!(self.language, Language::English | Language::Korean), |clock| clock.leading_zero)),
+            45 => Value::Boolean(
+                self.overrides
+                    .as_ref()
+                    .and_then(|settings| settings.clock.as_ref())
+                    .map_or(
+                        !self.chinese_twelve_hour_clock()
+                            && !matches!(self.language, Language::English | Language::Korean),
+                        |clock| clock.leading_zero,
+                    ),
+            ),
             _ => return None,
         })
     }
@@ -1196,7 +1288,7 @@ impl Regional {
         {
             return rules;
         }
-        if self.language == Language::PortugueseBrazil {
+        if self.is_chinese() || self.language == Language::PortugueseBrazil {
             return (0, 1);
         }
         if self.language == Language::Turkish {
@@ -1231,6 +1323,9 @@ impl Regional {
         let region = locale
             .and_then(|locale| locale.id.region.as_ref())
             .map(|r| r.as_str());
+        let script = locale
+            .and_then(|locale| locale.id.script.as_ref())
+            .map(|s| s.as_str());
         match (language, region) {
             (Some("ja"), _) => Self {
                 language: Language::Japanese,
@@ -1289,6 +1384,60 @@ impl Regional {
                     _,
                     &'static [&'static str],
                 ) = match (language, region) {
+                    (Some("zh"), _) => {
+                        let traditional = script
+                            .map_or(matches!(region, Some("TW" | "HK" | "MO")), |script| {
+                                script.eq_ignore_ascii_case("Hant")
+                            });
+                        let (date_order, short_date, currency_symbols): (
+                            _,
+                            _,
+                            &'static [&'static str],
+                        ) = match region {
+                            Some("HK") => (
+                                DateOrder::DayMonthYear,
+                                if traditional {
+                                    "%-d/%-m/%Y"
+                                } else {
+                                    "%-d/%-m/%y"
+                                },
+                                &["HK$", "HKD"],
+                            ),
+                            Some("MO") => (
+                                DateOrder::DayMonthYear,
+                                if traditional {
+                                    "%-d/%-m/%Y"
+                                } else {
+                                    "%-d/%-m/%y"
+                                },
+                                &["MOP$", "MOP"],
+                            ),
+                            Some("SG") => (DateOrder::DayMonthYear, "%d/%m/%y", &["$", "SGD"]),
+                            Some("MY") if !traditional => {
+                                (DateOrder::DayMonthYear, "%-d/%m/%y", &["RM", "MYR"])
+                            }
+                            Some("MY") => (DateOrder::YearMonthDay, "%Y/%-m/%-d", &["MYR", "RM"]),
+                            Some("TW") | None if traditional || region.is_some() => {
+                                (DateOrder::YearMonthDay, "%Y/%-m/%-d", &["$", "NT$", "TWD"])
+                            }
+                            _ => (DateOrder::YearMonthDay, "%Y/%-m/%-d", &["¥", "￥", "CNY"]),
+                        };
+                        let chinese = ChineseLocale {
+                            traditional,
+                            short_date,
+                            twelve_hour_clock: matches!(
+                                region,
+                                Some("TW" | "HK" | "MO" | "SG" | "MY")
+                            ) || region.is_none() && traditional,
+                        };
+                        (
+                            Language::Chinese(chinese),
+                            date_order,
+                            '.',
+                            ',',
+                            currency_symbols,
+                        )
+                    }
                     (Some("de"), Some("CH" | "LI")) => (
                         Language::German,
                         DateOrder::DayMonthYear,
@@ -1678,6 +1827,81 @@ mod tests {
             Value::Currency(-12_345_000),
         );
         assert_eq!(regional.week_defaults(), (1, 4));
+    }
+
+    #[test]
+    fn chinese_fallback_uses_regional_months_weekdays_and_clocks() {
+        let date = NaiveDate::from_ymd_opt(2024, 2, 9).unwrap();
+        for (id, short, weekday, month, clock, currency) in [
+            ("zh-CN", "2024/2/9", "周五", "二月", "16:05:06", "¥"),
+            ("zh-TW", "2024/2/9", "週五", "2月", "下午4:05:06", "$"),
+            ("zh-Hant", "2024/2/9", "週五", "2月", "下午4:05:06", "$"),
+            ("zh-HK", "9/2/2024", "週五", "2月", "下午4:05:06", "HK$"),
+            (
+                "zh-Hans-MO",
+                "9/2/24",
+                "周五",
+                "二月",
+                "下午4:05:06",
+                "MOP$",
+            ),
+            ("zh-SG", "09/02/24", "周五", "二月", "下午4:05:06", "$"),
+            ("zh-MY", "9/02/24", "周五", "二月", "下午4:05:06", "RM"),
+        ] {
+            let locale = id.parse().unwrap();
+            let mut regional = Regional::from_locale(Some(&locale));
+            regional.overrides = None;
+            assert_eq!(regional.format_date(date, false).unwrap(), short, "{id}");
+            assert_eq!(
+                regional.format_date(date, true).unwrap(),
+                "2024年2月9日 星期五",
+                "{id}"
+            );
+            let serial =
+                crate::date::parse_localized("2024年2月9日 下午4:05:06", &regional).unwrap();
+            let short_serial = crate::date::parse_localized(short, &regional).unwrap();
+            let year_marked = crate::date::parse_localized("24年2月9日", &regional).unwrap();
+            assert_eq!(short_serial, serial.trunc(), "{id}");
+            assert_eq!(year_marked, serial.trunc(), "{id}");
+            assert_eq!(
+                crate::date::format_medium_date(serial, &regional, false),
+                Ok("2024年2月9日".into()),
+                "{id}"
+            );
+            assert_eq!(
+                crate::date::format_datetime(serial, 3, &regional).unwrap(),
+                clock,
+                "{id}"
+            );
+            assert_eq!(
+                crate::date::format_medium_time(serial, &regional),
+                "下午4:05",
+                "{id}"
+            );
+            assert_eq!(
+                crate::date::DatePicture::parse("ddd mmmm h:nn AMPM")
+                    .unwrap()
+                    .format(serial, &regional, 0, 1)
+                    .unwrap(),
+                format!("{weekday} {month} 4:05 下午"),
+                "{id}",
+            );
+            let text = regional.format_worksheet_currency("1234.50");
+            assert_eq!(text, format!("{currency}1,234.50"), "{id}");
+            assert_eq!(
+                regional
+                    .prepare_conversion(Value::Text(text), &Type::Currency)
+                    .unwrap()
+                    .convert(&Type::Currency)
+                    .unwrap(),
+                Value::Currency(12_345_000),
+                "{id}"
+            );
+            assert!(
+                crate::date::parse_localized("2024年2月30日", &regional).is_err(),
+                "{id}"
+            );
+        }
     }
 
     #[test]

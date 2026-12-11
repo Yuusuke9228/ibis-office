@@ -336,9 +336,11 @@ pub(crate) fn parse_localized_with_date(
         let text = text.replace(['년', '월'], "/").replace('일', " ");
         return parse_with_order(&text, order, Some(regional), today);
     }
-    if matches!(order, DateOrder::YearMonthDay) && text.contains(['年', '月', '日']) {
+    if (matches!(order, DateOrder::YearMonthDay) || regional.is_chinese())
+        && text.contains(['年', '月', '日'])
+    {
         let text = text.replace(['年', '月'], "/").replace('日', " ");
-        return parse_with_order(&text, order, Some(regional), today);
+        return parse_with_order(&text, DateOrder::YearMonthDay, Some(regional), today);
     }
     parse_with_order(&text, order, Some(regional), today)
 }
@@ -740,6 +742,30 @@ pub(crate) fn format_medium_time(serial: f64, regional: &Regional) -> String {
     regional.format_medium_time(time_of_day(serial))
 }
 
+fn format_japanese_era(date: NaiveDate, pattern: &str) -> Result<String, Fault> {
+    // The Japanese era calendar in Windows begins at Meiji 1 on 1868-01-01.
+    let eras = [
+        ((2019, 5, 1), "R", "令", "令和"),
+        ((1989, 1, 8), "H", "平", "平成"),
+        ((1926, 12, 25), "S", "昭", "昭和"),
+        ((1912, 7, 30), "T", "大", "大正"),
+        ((1868, 1, 1), "M", "明", "明治"),
+    ];
+    let (start, initial, abbreviated, name) = eras
+        .into_iter()
+        .find(|(start, ..)| *start <= (date.year(), date.month(), date.day()))
+        .ok_or((5, "Date precedes the Japanese era calendar"))?;
+    let year = date.year() - start.0 + 1;
+    Ok(match pattern {
+        "g" => initial.into(),
+        "gg" => abbreviated.into(),
+        "ggg" => name.into(),
+        "e" => year.to_string(),
+        "ee" => format!("{year:02}"),
+        _ => unreachable!("validated Japanese era picture"),
+    })
+}
+
 pub(crate) struct DatePicture(Vec<DatePictureItem>);
 
 enum DatePictureItem {
@@ -760,9 +786,9 @@ impl DatePicture {
 
     pub(crate) fn parse_units(mut picture: &[u16]) -> Option<Self> {
         const TOKENS: &[&str] = &[
-            "dddddd", "ddddd", "ttttt", "am/pm", "ampm", "yyyy", "mmmm", "dddd", "mmm", "ddd",
-            "a/p", "yy", "ww", "dd", "mm", "hh", "nn", "ss", "c", "d", "w", "m", "q", "y", "h",
-            "n", "s",
+            "dddddd", "ddddd", "ttttt", "am/pm", "ampm", "yyyy", "mmmm", "dddd", "aaaa", "oooo",
+            "mmm", "ddd", "aaa", "ggg", "a/p", "yy", "ww", "dd", "mm", "hh", "nn", "ss", "gg",
+            "ee", "c", "d", "w", "m", "q", "y", "h", "n", "s", "g", "e",
         ];
         let mut items = Vec::new();
         while let Some(&unit) = picture.first() {
@@ -878,7 +904,9 @@ impl DatePicture {
                 "c" => format_datetime(serial, 0, regional)?,
                 "d" => day.to_string(),
                 "dd" => format!("{day:02}"),
-                "ddd" | "dddd" => regional.picture_weekday(date, pattern == "ddd"),
+                "ddd" | "dddd" | "aaa" | "aaaa" => {
+                    regional.picture_weekday(date, pattern.len() == 3)
+                }
                 "ddddd" | "dddddd" => regional.format_date(date, pattern == "dddddd")?,
                 "w" | "ww" | "q" | "y" => {
                     calendar_part(pattern, serial, first_day, min_days, regional.hijri)?.to_string()
@@ -889,7 +917,13 @@ impl DatePicture {
                 "mm" if after_hour => format!("{:02}", time.minute()),
                 "m" => month.to_string(),
                 "mm" => format!("{month:02}"),
-                "mmm" | "mmmm" => regional.month_name(month, pattern == "mmm"),
+                "mmm" | "mmmm" | "oooo" => regional.month_name(month, pattern == "mmm"),
+                "g" | "gg" | "ggg" | "e" | "ee" if regional.uses_japanese_era_pictures() => {
+                    format_japanese_era(date, pattern)?
+                }
+                "g" | "gg" | "ggg" | "e" | "ee" => {
+                    return Err((5, "Japanese era picture requires the Japanese Gregorian locale"));
+                }
                 "h" => hour.to_string(),
                 "hh" => format!("{hour:02}"),
                 "n" => time.minute().to_string(),
