@@ -312,6 +312,10 @@ impl ControlKind {
         matches!(self, Self::TextBox | Self::RefEdit)
     }
 
+    pub(crate) fn supports_text_key_press(self) -> bool {
+        matches!(self, Self::TextBox | Self::ComboBox { editable: true })
+    }
+
     pub(crate) fn accepts_control_source(self) -> bool {
         matches!(self, Self::TextBox | Self::CheckBox | Self::ToggleButton)
     }
@@ -780,7 +784,7 @@ pub(crate) struct FormControlFocus {
 pub(crate) enum FormFocusSelection {
     Tab,
     End,
-    Caret(usize),
+    EditRange { start: usize, end: usize },
 }
 
 impl RuntimeForm {
@@ -849,9 +853,9 @@ impl RuntimeForm {
         true
     }
 
-    pub(crate) fn request_control_caret(&mut self, index: usize, offset: usize) {
+    pub(crate) fn request_control_edit_range(&mut self, index: usize, range: std::ops::Range<usize>) {
         if self.focus.requested.is_none_or(|pending| pending == index) && self.request_control_focus(index) {
-            self.focus.requested_selection = Some(FormFocusSelection::Caret(offset));
+            self.focus.requested_selection = Some(FormFocusSelection::EditRange { start: range.start, end: range.end });
         }
     }
 

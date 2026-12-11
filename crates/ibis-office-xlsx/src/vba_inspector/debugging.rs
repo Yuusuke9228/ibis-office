@@ -1400,6 +1400,7 @@ End Sub
             "Sub Main()\nUserForm1.Show\nDebug.Print \"after\"\nEnd Sub", "ThisWorkbook", &[],
         ).and_then(writer::append_blank_form)
             .and_then(|project| writer::edit_form_controls(project, "UserForm1", &ControlEdit::Append(NewControl::TextBox)))
+            .and_then(|project| writer::edit_form_controls(project, "UserForm1", &ControlEdit::Append(NewControl::ComboBox)))
             .unwrap();
         let mut modules = inspect_project(bytes).unwrap();
         let form = modules.iter_mut().find(|module| module.kind == ModuleKind::Form).unwrap();
@@ -1407,6 +1408,8 @@ End Sub
 Private ready As Boolean
 Private Sub UserForm_Activate()
     Me.TextBox1.Value = "東京AB"
+    Me.ComboBox1.AddItem "Alpha"
+    Me.ComboBox1.MatchEntry = 1
     Me.TextBox1.SetFocus
     ready = True
 End Sub
@@ -1418,6 +1421,14 @@ Private Sub TextBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
 End Sub
 Private Sub TextBox1_Change()
     If ready Then Debug.Print "change", Me.TextBox1.Value
+End Sub
+Private Sub ComboBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    Debug.Print "combo key", KeyAscii.Value
+    If KeyAscii.Value = 120 Then KeyAscii.Value = 0
+    If KeyAscii.Value = 97 Then KeyAscii.Value = 65
+End Sub
+Private Sub ComboBox1_Change()
+    Debug.Print "combo change", Me.ComboBox1.Text, Me.ComboBox1.ListIndex
 End Sub
 "#.into());
         let current = modules.iter().position(|module| module.kind == ModuleKind::Standard).unwrap();
@@ -1446,12 +1457,29 @@ End Sub
             })).unwrap();
             (form, response) = prompt();
             assert_eq!(form.controls[0].value, expected);
-            assert_eq!(form.take_requested_focus_with_selection(), caret.map(|offset| (0, Some(FormFocusSelection::Caret(offset)))));
+            assert_eq!(form.take_requested_focus_with_selection(), caret.map(|offset| {
+                (0, Some(FormFocusSelection::EditRange { start: offset, end: offset }))
+            }));
+        }
+        response.send(ModalFormAction::Focus(1)).unwrap();
+        (form, response) = prompt();
+        assert_eq!(form.active_control(None), Some(1));
+        for (code, expected, selection) in [
+            (120, "", None),
+            (97, "Alpha", Some((1, Some(FormFocusSelection::EditRange { start: 1, end: 5 })))),
+        ] {
+            response.send(ModalFormAction::TextKey(ModalTextKey {
+                index: 1, code, previous: String::new(), selection: 0..0,
+            })).unwrap();
+            (form, response) = prompt();
+            assert_eq!(form.controls[1].input_text().as_deref(), Some(expected));
+            assert_eq!(form.take_requested_focus_with_selection(), selection);
         }
         response.send(ModalFormAction::Close).unwrap();
         let message = next();
         assert!(matches!(&message, DebugMessage::Finished(Ok(output))
-            if output == "key\t120\nkey\t97\nchange\t東京ZB\nkey\t113\nchange\t東京ZqB\nkey\t33\nkey\t115\nchange\tVBA\nafter"),
+            if output == concat!("key\t120\nkey\t97\nchange\t東京ZB\nkey\t113\nchange\t東京ZqB\nkey\t33\nkey\t115\nchange\tVBA\n",
+                "combo key\t120\ncombo key\t97\ncombo change\tAlpha\t0\nafter")),
             "{message:?}");
     }
 

@@ -726,7 +726,7 @@ impl WorksheetHost<'_> {
             return Ok(());
         }
         let control = &form.controls[key.index];
-        if control.kind != ControlKind::TextBox || control.editing.locked {
+        if !control.kind.supports_text_key_press() || control.editing.locked {
             return Ok(());
         }
         let multiline = control.editing.multiline;
@@ -747,7 +747,8 @@ impl WorksheetHost<'_> {
         }
         self.apply_program_form_action(instance, ModalFormAction::Control(key.index, ControlAction::Text(current)))?;
         if let Some(form) = self.ranges.program_forms.instances.get_mut(&instance) {
-            form.request_control_caret(key.index, caret);
+            let selection = form.controls[key.index].list.as_ref().and_then(|list| list.completion_selection());
+            form.request_control_edit_range(key.index, selection.unwrap_or(caret..caret));
         }
         Ok(())
     }

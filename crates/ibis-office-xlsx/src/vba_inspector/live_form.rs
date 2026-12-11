@@ -80,7 +80,7 @@ impl FormInput {
     }
 
     fn selection_input(&self, kind: ControlKind, editing: &TextEditing, mode: FormFocusSelection) -> Option<AnyInputState> {
-        (matches!(kind, ControlKind::TextBox | ControlKind::ComboBox { editable: true })
+        (kind.supports_text_key_press()
             && (mode != FormFocusSelection::Tab || !editing.recall_selection))
             .then(|| self.active(editing.multiline))
     }
@@ -98,10 +98,8 @@ fn apply_form_input_selection(input: Option<AnyInputState>, mode: FormFocusSelec
     let range = |text: &str| match mode {
         FormFocusSelection::Tab => 0..text.len(),
         FormFocusSelection::End => text.len()..text.len(),
-        FormFocusSelection::Caret(offset) => {
-            let caret = text.floor_char_boundary(offset.min(text.len()));
-            caret..caret
-        }
+        FormFocusSelection::EditRange { start, end } => text.floor_char_boundary(start.min(text.len()))
+            ..text.floor_char_boundary(end.min(text.len())),
     };
     if let Some(state) = input.as_input() {
         state.update(cx, |state, cx| state.set_selected_range(range(state.value().as_str()), cx));
@@ -1307,7 +1305,7 @@ impl ModalFormPrompt {
 
         let index = self.focused_control(window, cx)?;
         let control = &self.model.controls[index];
-        if control.kind != ControlKind::TextBox || !self.model.control_enabled(index) || control.editing.locked {
+        if !control.kind.supports_text_key_press() || !self.model.control_enabled(index) || control.editing.locked {
             return None;
         }
         let input = self.inputs.get(index)?.as_ref()?.active(control.editing.multiline);
@@ -2897,7 +2895,7 @@ impl SlideEditor {
         let instance = form.instance;
         let Some(index) = form.focused_control(window, cx) else { return false };
         let control = &form.model.controls[index];
-        if control.kind != ControlKind::TextBox || !form.model.control_enabled(index) || control.editing.locked {
+        if !control.kind.supports_text_key_press() || !form.model.control_enabled(index) || control.editing.locked {
             return false;
         }
         let Some(input) = form.inputs.get(index).and_then(Option::as_ref) else { return false };
@@ -2920,9 +2918,10 @@ impl SlideEditor {
             .and_then(|panel| panel.modeless_forms.get(&instance))
             .filter(|form| form.focused_control(window, cx) == Some(index) && form.model.control_enabled(index))
             .and_then(|form| {
-                let editing = &form.model.controls[index].editing;
+                let control = &form.model.controls[index];
                 let input = form.inputs.get(index)?.as_ref()?;
-                (!editing.locked).then(|| input.active(editing.multiline))
+                (control.kind.supports_text_key_press() && !control.editing.locked)
+                    .then(|| input.active(control.editing.multiline))
             });
         let Some(input) = target else { return true };
         if returned == code || !(32..=126).contains(&returned) {
@@ -4775,7 +4774,7 @@ mod tests {
                 let form = editor.wb_mut().panels.vba_inspector.as_mut().unwrap().debug_form.as_mut().unwrap();
                 let mut model = form.model.clone();
                 model.controls[0].value = "AZ\tB".into();
-                model.request_control_caret(0, 2);
+                model.request_control_edit_range(0, 2..2);
                 form.refresh(model, Some(response), window, cx);
                 let ModalFormAction::TextKey(second) = next.try_recv().unwrap() else { panic!("expected queued printable key") };
                 assert_eq!((second.code, second.previous.as_str(), second.selection), (98, "AZ\tB", 2..2));
@@ -4823,6 +4822,9 @@ Sub Main()
     Dim dismiss As Object
     Set dismiss = first.Controls.Add("Forms.CommandButton.1", "DismissButton")
     dismiss.Cancel = True
+    Dim inputCombo As Object
+    Set inputCombo = first.Controls.Add("Forms.ComboBox.1", "InputCombo")
+    inputCombo.Text = "AB"
     Debug.Print input.PasswordChar, input.Text
     first.Show vbModeless
     Set second = New UserForm1
@@ -4879,6 +4881,11 @@ Private Sub MaskedEntry_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Sh
         Range("M1").Value2 = Range("M1").Value2 & KeyCode.Value & ":" & Shift & ";"
         If Shift = 0 Then KeyCode.Value = 0
     End If
+End Sub
+Private Sub InputCombo_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    Range("N1").Value2 = Range("N1").Value2 & KeyAscii.Value & ";"
+    If KeyAscii.Value = 120 Then KeyAscii.Value = 0
+    If KeyAscii.Value = 97 Then KeyAscii.Value = 89
 End Sub
 Private Sub MaskedEntry_Enter()
     Range("C1").Value2 = Range("C1").Value2 + 1
@@ -5209,6 +5216,41 @@ End Sub
                 assert_eq!(sheet.cell(0, 12).unwrap().value, CellValue::Text("66:0;9:0;9:1;".into()));
             });
         }).unwrap();
+        let combo_index = app.update_window(*handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let editor = home.entity(cx).unwrap();
+            let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+            let form = &panel.modeless_forms[first];
+            let index = form.model.controls.iter().position(|control| control.name == "InputCombo").unwrap();
+            form.control_focus_at(index, cx).unwrap().focus(window, cx);
+            index
+        }).unwrap();
+        app.run_until_parked();
+        app.update_window(*handle, |_, window, cx| {
+            let editor = home.entity(cx).unwrap();
+            editor.update(cx, |editor, cx| {
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                let input = panel.modeless_forms[first].inputs[combo_index].as_ref().unwrap().single.clone();
+                let key = |letter: &str| super::Keystroke {
+                    key: letter.into(), key_char: Some(letter.into()), modifiers: Modifiers::default(),
+                };
+                input.update(cx, |state, cx| state.set_selected_range(1..2, cx));
+                assert!(editor.program_form_key_down(&key("x"), window, cx));
+                assert_eq!(input.read(cx).value().as_str(), "AB");
+                assert_eq!(input.read(cx).selected_range(), 1..2);
+                assert!(editor.program_form_key_down(&key("a"), window, cx));
+                assert_eq!(input.read(cx).value().as_str(), "AY");
+            });
+        }).unwrap();
+        app.run_until_parked();
+        app.update(|cx| {
+            let editor = home.entity(cx).unwrap();
+            let editor = editor.read(cx);
+            let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+            assert_eq!(panel.modeless_forms[first].model.controls[combo_index].input_text().as_deref(), Some("AY"));
+            let (_, sheet) = editor.current_sheet().unwrap();
+            assert_eq!(sheet.cell(0, 13).unwrap().value, CellValue::Text("120;97;".into()));
+        });
         for (id, handle, caption) in forms {
             if caption == "First" {
                 app.update_window(handle, |_, window, cx| {
