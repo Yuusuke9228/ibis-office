@@ -9095,9 +9095,10 @@ impl Host for WorksheetHost<'_> {
                         | "mergecells"
                         | "shrinktofit"
                         | "indentlevel"
+                        | "insertindent"
+                        | "listnames"
                         | "orientation"
                         | "text"
-                        | "insertindent"
                         | "hasformula"
                         | "hasarray"
                         | "formulaarray"
@@ -10309,12 +10310,16 @@ impl Host for WorksheetHost<'_> {
         if name == "autofilter" && range.view != RangeView::Areas {
             return self.filter_range(&range, arguments);
         }
-        if name == "consolidate" && range.view != RangeView::Areas {
-            return self.consolidate_range(&range, arguments);
+        if name == "listnames" && range.view != RangeView::Areas {
+            self.list_range_names(&range, arguments)?;
+            return Ok(Some(Value::Empty));
+        }
         if name == "insertindent" && range.view != RangeView::Areas {
             self.insert_range_indent(&range, arguments)?;
             return Ok(Some(Value::Empty));
         }
+        if name == "consolidate" && range.view != RangeView::Areas {
+            return self.consolidate_range(&range, arguments);
         }
         if name == "advancedfilter" && range.view != RangeView::Areas {
             return self.advanced_filter(&range, arguments);

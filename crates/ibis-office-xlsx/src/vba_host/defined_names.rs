@@ -3,7 +3,7 @@
 use ibis_calc::formula::{
     Expr, SheetRef, formula_from_r1c1, formula_to_r1c1, parse, r1c1_reference_to_a1, sheet_prefix,
 };
-use ibis_doc_model::{DefinedName, SheetCommand, SlideId, Workbook, sheet::valid_defined_name};
+use ibis_doc_model::{CellInput, CellValue, DefinedName, SheetCommand, SlideId, Workbook, sheet::valid_defined_name};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
@@ -303,6 +303,34 @@ impl WorksheetHost<'_> {
                     .ok_or_else(unknown_name)
             })
             .transpose()
+    }
+
+    pub(super) fn list_range_names(
+        &mut self,
+        range: &RangeObject,
+        args: &[Value],
+    ) -> Result<(), HostError> {
+        if !args.is_empty() {
+            return Err(HostError::new(450, "Range.ListNames takes no arguments"));
+        }
+        let book = self.name_book()?;
+        let scope = self.name_scope_index(Some(range.worksheet))?;
+        let entries = names_indices(book, None)?.into_iter().map(|index| &book.names[index])
+            .filter(|entry| !entry.hidden && (entry.sheet.is_none() || entry.sheet == scope))
+            .map(|entry| [qualified_name(book, entry), format!("={}", entry.formula)])
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let first = range.areas.first().ok_or_else(unknown_name)?;
+        let (row, column) = (first.first_row, first.first_column);
+        let last_row = super::bounded_coordinate(i64::from(row) + entries.len() as i64 - 1, super::MAX_ROW)?;
+        let last_column = super::bounded_coordinate(i64::from(column) + 1, super::MAX_COLUMN)?;
+        let target = corners(row, column, last_row, last_column);
+        self.write_range(range.worksheet, &[target], |_, r, c, _| {
+            let text = &entries[(r - row) as usize][(c - column) as usize];
+            Ok((CellInput::Value(CellValue::Text(text.as_str().into())), None))
+        })
     }
 
     pub(super) fn names(
@@ -643,7 +671,7 @@ impl WorksheetHost<'_> {
 
 #[cfg(test)]
 mod tests {
-    use ibis_doc_model::Document;
+    use ibis_doc_model::{CellValue, Document};
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro, run_workbook_macro};
@@ -859,6 +887,39 @@ End Sub
         let active = document.presentation().slides[0].id;
         let result = run_workbook_macro(&mut document, active, source, "CheckHiddenNames", &[]).unwrap();
         assert_eq!(result.immediate_output, expected);
+    }
+
+    #[test]
+    fn vba_range_list_names_copies_visible_names_and_literal_definitions() {
+        let mut document = Document::new(ibis_formats::blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub List()
+    Dim other As Worksheet
+    Set other = Worksheets.Add(After:=Worksheets(1))
+    ThisWorkbook.Names.Add Name:="Alpha", RefersTo:="=42"
+    ThisWorkbook.Names.Add Name:="Secret", RefersTo:="=3", Visible:=False
+    other.Names.Add Name:="ForeignLocal", RefersTo:="=7"
+    Worksheets(1).Names.Add Name:="OwnLocal", RefersTo:="=99"
+    Worksheets(1).Range("D3,E10").ListNames
+    On Error Resume Next
+    Worksheets(1).Range("XFD1").ListNames
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "List", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1004"]);
+        let sheet_model = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        for (row, column, expected) in [(2, 3, "Alpha"), (2, 4, "=42"), (3, 3, "Sheet1!OwnLocal"), (3, 4, "=99")] {
+            let cell = sheet_model.cell(row, column).unwrap();
+            assert_eq!(cell.value, CellValue::Text(expected.into()));
+            assert!(cell.formula.is_none());
+        }
+        assert!(sheet_model.cell(4, 3).is_none());
+        assert!(sheet_model.cell(9, 4).is_none());
+        assert!(document.undo());
+        assert!(ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap()
+            .cell(2, 3).is_none());
     }
 
     #[test]
