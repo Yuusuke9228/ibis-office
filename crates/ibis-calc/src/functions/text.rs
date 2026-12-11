@@ -99,16 +99,7 @@ pub(super) fn get(name: &str) -> Option<Func> {
                 limit(out)
             })
         },
-        "CONCAT" => |c, a| {
-            let mut out = String::new();
-            for (v, _) in collect_values(c, a, false) {
-                match to_text(&v) {
-                    Ok(t) => out.push_str(&t),
-                    Err(e) => return err(e),
-                }
-            }
-            limit(out)
-        },
+        "CONCAT" => |c, a| join_values(collect_values(c, a, false), &[], false),
         "TEXTJOIN" => textjoin,
         "CHAR" => |c, a| {
             numeric(c, a, |n| {
@@ -738,22 +729,39 @@ fn textjoin(c: &mut Ctx, a: &[Expr]) -> Value {
             Err(e) => return err(e),
         },
     };
-    let mut parts = Vec::new();
-    for (v, _) in collect_values(c, &a[2..], !ignore_empty) {
-        match to_text(&v) {
-            Ok(t) if ignore_empty && t.is_empty() => {}
-            Ok(t) => parts.push(t),
-            Err(e) => return err(e),
-        }
-    }
+    join_values(collect_values(c, &a[2..], !ignore_empty), &delimiters, ignore_empty)
+}
+
+fn join_values(values: Vec<(Value, bool)>, delimiters: &[String], ignore_empty: bool) -> Value {
     let mut out = String::new();
-    for (i, p) in parts.iter().enumerate() {
-        if i > 0 && !delimiters.is_empty() {
-            out.push_str(&delimiters[(i - 1) % delimiters.len()]);
+    let mut remaining = Some(MAX_TEXT);
+    let mut delimiters = std::iter::once("").chain(delimiters.iter().map(String::as_str).cycle());
+    for (value, _) in values {
+        let text = match value {
+            Value::Text(text) => text,
+            value => match to_text(&value) {
+                Ok(text) => text,
+                Err(e) => return err(e),
+            },
+        };
+        // Input errors still take precedence over an oversized result.
+        let Some(budget) = remaining else { continue };
+        if ignore_empty && text.is_empty() {
+            continue;
         }
-        out.push_str(p);
+        let delimiter = delimiters.next().unwrap_or("");
+        let units = delimiter
+            .encode_utf16()
+            .chain(text.encode_utf16())
+            .take(budget + 1)
+            .count();
+        remaining = budget.checked_sub(units);
+        if remaining.is_some() {
+            out.push_str(delimiter);
+            out.push_str(&text);
+        }
     }
-    limit(out)
+    remaining.map_or_else(|| err(CellError::Value), |_| Value::Text(out))
 }
 
 /// CHAR in Windows-1252 and Shift_JIS (Latin-1 and single-byte Katakana).
@@ -1664,6 +1672,49 @@ mod tests {
         let mut ctx = Ctx::new(&book, &cells, 0, 0, 0);
         let func = get(name).expect("function not found");
         func(&mut ctx, &args)
+    }
+
+    #[test]
+    fn bounded_join_counts_utf16_units_and_preserves_input_errors() {
+        let boundary = format!("{}x", "😀".repeat(MAX_TEXT / 2));
+        for name in ["CONCAT", "TEXTJOIN"] {
+            let join = |parts: Vec<Expr>| {
+                let mut args = if name == "TEXTJOIN" {
+                    vec![Expr::Text(String::new()), Expr::Bool(true)]
+                } else {
+                    Vec::new()
+                };
+                args.extend(parts);
+                eval_func(name, args)
+            };
+            assert_eq!(join(vec![Expr::Text(boundary.clone())]), Value::Text(boundary.clone()));
+            let oversized = || vec![Expr::Text(boundary.clone()), Expr::Text("y".into())];
+            assert_eq!(join(oversized()), Value::Error(CellError::Value));
+            let mut parts = oversized();
+            parts.extend([Expr::Error(CellError::NA), Expr::Error(CellError::Div0)]);
+            assert_eq!(join(parts), Value::Error(CellError::NA));
+        }
+    }
+
+    #[test]
+    fn bounded_join_cycles_delimiters_after_applying_empty_policy() {
+        let delimiters = Expr::Array(vec![vec![Expr::Text("|".into()), Expr::Text("/".into())]]);
+        let parts = Expr::Array(vec![vec![
+            Expr::Text("A".into()), Expr::Text(String::new()), Expr::Text("B".into()),
+            Expr::Text("C".into()),
+        ]]);
+        for (ignore_empty, expected) in [(true, "A|B/C"), (false, "A|/B|C")] {
+            assert_eq!(
+                eval_func("TEXTJOIN", vec![delimiters.clone(), Expr::Bool(ignore_empty), parts.clone()]),
+                Value::Text(expected.into()),
+            );
+        }
+        let delimiter = Expr::Text("😀".repeat(MAX_TEXT / 2 + 1));
+        let join = |second| eval_func("TEXTJOIN", vec![
+            delimiter.clone(), Expr::Bool(true), Expr::Text("A".into()), Expr::Text(second),
+        ]);
+        assert_eq!(join(String::new()), Value::Text("A".into()));
+        assert_eq!(join("B".into()), Value::Error(CellError::Value));
     }
 
     #[test]
