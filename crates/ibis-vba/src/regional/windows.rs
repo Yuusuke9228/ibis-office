@@ -16,6 +16,7 @@ use windows::{
         LOCALE_SDATE, LOCALE_SDAYNAME1, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE,
         LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING, LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP,
         LOCALE_SSHORTDATE, LOCALE_STHOUSAND, LOCALE_STIME, LOCALE_STIMEFORMAT,
+        LOCALE_RETURN_GENITIVE_NAMES,
     },
     core::PCWSTR,
 };
@@ -126,6 +127,11 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
     })();
     let months = [LOCALE_SMONTHNAME1, LOCALE_SABBREVMONTHNAME1]
         .map(|base| std::array::from_fn(|month| text(base + month as u32).unwrap_or_default()));
+    let alternative_months = [LOCALE_SMONTHNAME1, LOCALE_SABBREVMONTHNAME1].map(|base| {
+        std::array::from_fn(|month| {
+            text((base + month as u32) | LOCALE_RETURN_GENITIVE_NAMES).unwrap_or_default()
+        })
+    });
     let weekdays = [LOCALE_SDAYNAME1, LOCALE_SABBREVDAYNAME1].map(|base| {
         // Windows counts from Monday. The VBA runtime indexes Sunday first.
         std::array::from_fn(|day| text(base + (day as u32 + 6) % 7).unwrap_or_default())
@@ -177,6 +183,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
             _ => None,
         },
         months,
+        alternative_months,
         weekdays,
         week_rules,
     })
@@ -286,5 +293,14 @@ mod tests {
         assert_eq!(conventions.weekdays[0][0], "domingo");
         assert_eq!(conventions.weekdays[0][1], "lunes");
         assert_eq!(conventions.week_rules, Some((1, 4)));
+    }
+
+    #[test]
+    fn reads_ukrainian_standalone_and_genitive_months_from_windows() {
+        let locale = "uk-UA".parse().unwrap();
+        let regional = super::super::Regional::from_locale(Some(&locale));
+        assert_eq!(regional.localized_month("СІЧЕНЬ"), Some(1));
+        assert_eq!(regional.localized_month("січня"), Some(1));
+        assert_eq!(regional.localized_month("січенько"), None);
     }
 }

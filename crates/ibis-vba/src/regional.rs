@@ -79,6 +79,7 @@ struct LocaleConventions {
     time_separator: String,
     clock: Option<ClockConventions>,
     months: [[String; 12]; 2],
+    alternative_months: [[String; 12]; 2],
     weekdays: [[String; 7]; 2],
     week_rules: Option<(u32, u32)>,
 }
@@ -812,11 +813,20 @@ impl Regional {
             }
         };
         let text = lowercase(text);
+        if text.is_empty() {
+            return None;
+        }
         (1..=12)
             .find(|&month| {
                 [false, true]
                     .into_iter()
                     .any(|abbreviated| lowercase(&self.month_name(month, abbreviated)) == text)
+                    || self.overrides.as_ref().is_some_and(|settings| {
+                        settings
+                            .alternative_months
+                            .iter()
+                            .any(|months| lowercase(&months[(month - 1) as usize]) == text)
+                    })
             })
             .map(|month| month as i32)
     }
@@ -2222,6 +2232,7 @@ mod tests {
                 designators: ["a.m.".into(), "p.m.".into()],
             }),
             months: [const { [const { String::new() }; 12] }; 2],
+            alternative_months: Default::default(),
             weekdays: [const { [const { String::new() }; 7] }; 2],
             week_rules: Some((6, 4)),
         });

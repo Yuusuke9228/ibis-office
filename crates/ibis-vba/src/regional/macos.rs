@@ -248,6 +248,14 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
     let month_symbols = |key| symbols(date_property(&short, key)?);
     let weekday_symbols = |key| symbols(date_property(&short, key)?);
     let [full_months, short_months] = months;
+    // Stand-alone month names can have a different grammatical case.
+    let alternative_months = unsafe {
+        [
+            kCFDateFormatterStandaloneMonthSymbols,
+            kCFDateFormatterShortStandaloneMonthSymbols,
+        ]
+    }
+    .map(|key| month_symbols(key).unwrap_or_default());
     let [full_weekdays, short_weekdays] = weekdays;
     let week_rules =
         date_property(&short, unsafe { kCFDateFormatterCalendar }).and_then(|calendar| {
@@ -295,6 +303,7 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         time_separator: time_separator.to_string(),
         clock: Some(clock),
         months: [month_symbols(full_months)?, month_symbols(short_months)?],
+        alternative_months,
         weekdays: [
             weekday_symbols(full_weekdays)?,
             weekday_symbols(short_weekdays)?,
@@ -305,17 +314,17 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Host, parse_module};
+    use crate::{Host, Value, parse_module};
+
+    struct LocaleHost(&'static str);
+    impl Host for LocaleHost {
+        fn comparison_locale(&self) -> Option<&str> {
+            Some(self.0)
+        }
+    }
 
     #[test]
     fn reads_native_vba_date_clock_and_currency_conventions_for_remaining_macos_locales() {
-        struct LocaleHost(&'static str);
-        impl Host for LocaleHost {
-            fn comparison_locale(&self) -> Option<&str> {
-                Some(self.0)
-            }
-        }
-
         let program = parse_module(
             r#"
 Sub Main()
@@ -378,6 +387,36 @@ End Sub
                 .invoke_with_host("Main", &[], &mut LocaleHost(id))
                 .unwrap();
             assert_eq!(result.immediate_output, expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn vba_dates_accept_contextual_and_standalone_month_names() {
+        let program = parse_module(
+            r#"
+Sub Main(ByVal contextual As String, ByVal standalone As String, ByVal weekday As String)
+    Dim dayValue As Date
+    dayValue = #2/9/2024#
+    Debug.Print DateValue("9 " & contextual & " 2024") = dayValue
+    Debug.Print CDate("9 " & standalone & " 2024") = dayValue
+    On Error Resume Next
+    dayValue = CDate(weekday & ", 9 " & contextual & " 2024")
+    Debug.Print Err.Number
+End Sub
+"#,
+        )
+        .unwrap();
+        for (locale, contextual, standalone, weekday) in [
+            ("ru-RU", "февраля", "ФЕВРАЛЬ", "пятница"),
+            ("pl-PL", "lutego", "LUTY", "piątek"),
+        ] {
+            let arguments = [contextual, standalone, weekday].map(|text| Value::Text(text.into()));
+            let result = program
+                .load()
+                .unwrap()
+                .invoke_with_host("Main", &arguments, &mut LocaleHost(locale))
+                .unwrap();
+            assert_eq!(result.immediate_output, ["True", "True", "13"], "{locale}");
         }
     }
 }
