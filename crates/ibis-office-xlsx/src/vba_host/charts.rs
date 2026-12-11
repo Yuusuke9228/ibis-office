@@ -21,6 +21,8 @@ mod areas;
 mod axes;
 #[path = "charts/chart_type.rs"]
 mod chart_type;
+#[path = "charts/data_table.rs"]
+mod data_table;
 #[path = "charts/fonts.rs"]
 mod fonts;
 #[path = "charts/groups.rs"]
@@ -319,6 +321,9 @@ impl WorksheetHost<'_> {
         }
         if self.chart_group_identity(object).is_some() {
             return Some("ChartGroup");
+        }
+        if self.chart_data_table(object).is_some() {
+            return Some("DataTable");
         }
         if self.chart_font(object).is_some() {
             return Some("Font");
@@ -831,6 +836,9 @@ impl WorksheetHost<'_> {
         if let Some(group) = self.chart_group_identity(object) {
             return self.chart_group_member(group, name, args);
         }
+        if let Some(slot) = self.chart_data_table(object) {
+            return self.chart_data_table_member(slot, name, args);
+        }
         if let Some((slot, part)) = self.chart_font(object) {
             return self.chart_font_member(slot, part, name, args);
         }
@@ -945,6 +953,11 @@ impl WorksheetHost<'_> {
             (Kind::Chart, "charttype") => Value::Long(chart_type::code(chart)?),
             (Kind::Chart, "hastitle") => Value::Boolean(chart.title.is_some()),
             (Kind::Chart, "haslegend") => Value::Boolean(chart.legend.is_some()),
+            (Kind::Chart, "hasdatatable") => Value::Boolean(chart.data_table.is_some()),
+            (Kind::Chart, "datatable") => {
+                chart.data_table.ok_or_else(data_table::missing_data_table)?;
+                data_table::object((object.0 - OBJECT_BASE) / 4)
+            }
             (Kind::Chart, "chartarea") => {
                 areas::AreaPart::ChartArea.object((object.0 - OBJECT_BASE) / 4)
             }
@@ -1146,12 +1159,20 @@ impl WorksheetHost<'_> {
         if let Some(group) = self.chart_group_identity(object) {
             return self.set_chart_group_member(group, name, args, value);
         }
+        if let Some(slot) = self.chart_data_table(object) {
+            return self.set_chart_data_table_member(slot, name, args, value);
+        }
         if let Some((slot, part)) = self.chart_font(object) {
             return self.set_chart_font_member(slot, part, name, args, value);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if matches!(kind, Kind::Chart) && name == "hasaxis" {
             return self.set_chart_has_axis((object.0 - OBJECT_BASE) / 4, args, value);
+        }
+        if matches!(kind, Kind::Chart) && name == "hasdatatable" {
+            data_table::check_args(args)?;
+            let shown = address_flag(Some(&value), true)?;
+            return self.set_chart_data_table_shown((object.0 - OBJECT_BASE) / 4, shown);
         }
         if !args.is_empty() {
             return Err(HostError::new(450, "Chart properties take no arguments"));
@@ -3963,6 +3984,64 @@ End Sub
         let chart = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
         let ShapeKind::Chart(chart) = &chart.kind else { panic!("expected worksheet chart") };
         assert_eq!(chart.axes.iter().filter(|axis| !axis.deleted).count(), 2);
+    }
+
+    #[test]
+    fn vba_chart_data_table_edits_flags_and_round_trips() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub AddTable()
+    Dim c As Excel.Chart, table As Excel.DataTable
+    Set c = ActiveSheet.ChartObjects(1).Chart
+    Debug.Print c.HasDataTable
+    On Error Resume Next
+    Set table = c.DataTable
+    Debug.Print Err.Number
+    On Error GoTo 0
+
+    c.HasDataTable = True
+    Set table = c.DataTable
+    Debug.Print TypeName(table), table.Parent Is c, table.Application Is Application
+    table.HasBorderHorizontal = False
+    table.HasBorderVertical = False
+    table.HasBorderOutline = False
+    table.ShowLegendKey = True
+    c.HasDataTable = True
+End Sub
+
+Sub ReadTable()
+    With ActiveSheet.ChartObjects(1).Chart
+        Debug.Print .HasDataTable
+        With .DataTable
+            Debug.Print .HasBorderHorizontal, .HasBorderVertical, .HasBorderOutline, .ShowLegendKey
+        End With
+    End With
+End Sub
+
+Sub RemoveTable()
+    With ActiveSheet.ChartObjects(1).Chart
+        .DataTable.Delete
+        Debug.Print .HasDataTable
+    End With
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "AddTable", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False", "1004", "DataTable\tTrue\tTrue"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "ReadTable", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True", "False\tFalse\tFalse\tTrue"]);
+        let result = run_workbook_macro(&mut workbook, sheet, source, "RemoveTable", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False"]);
+        let saved = reopened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let chart = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
+        let ShapeKind::Chart(chart) = &chart.kind else { panic!("expected worksheet chart") };
+        assert!(chart.data_table.is_none());
     }
 
     #[test]

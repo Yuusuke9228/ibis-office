@@ -71,6 +71,7 @@ enum Kind {
     ChartObject,
     Chart,
     ChartTitle,
+    DataTable,
     Legend,
     SeriesCollection,
     ChartGroups,
@@ -926,12 +927,24 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("HasAxis", "(Index1, [Index2]) As Variant"),
                     property("HasTitle", "Boolean"),
                     property("HasLegend", "Boolean"),
+                    property("HasDataTable", "Boolean"),
+                    member("DataTable", DataTable),
                     property("PlotVisibleOnly", "Boolean"),
                     property("DisplayBlanksAs", "XlDisplayBlanksAs"),
                     property("SetSourceData", "(Source As Range, [PlotBy As XlRowCol])"),
                 ]
             }
         }
+        DataTable => const { &[
+            member("Application", Application),
+            member("Parent", Chart),
+            property("Creator", "Long"),
+            property("HasBorderHorizontal", "Boolean"),
+            property("HasBorderVertical", "Boolean"),
+            property("HasBorderOutline", "Boolean"),
+            property("ShowLegendKey", "Boolean"),
+            property("Delete", "Sub"),
+        ] },
         ChartTitle => {
             const {
                 &[
@@ -2377,6 +2390,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "chartobject" => Kind::ChartObject,
         "chart" => Kind::Chart,
         "charttitle" => Kind::ChartTitle,
+        "datatable" => Kind::DataTable,
         "legend" => Kind::Legend,
         "seriescollection" => Kind::SeriesCollection,
         "chartgroups" => Kind::ChartGroups,

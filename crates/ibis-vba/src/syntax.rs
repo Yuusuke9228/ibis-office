@@ -141,7 +141,7 @@ pub(crate) fn host_type(name: &str) -> Option<&str> {
             | "validation" | "comment"
             | "comments" | "worksheetfunction" | "pagesetup" | "outline" | "cellformat" | "headerfooter" | "graphic"
             | "commentthreaded" | "commentsthreaded" | "author"
-            | "chartobjects" | "chartobject" | "chart" | "charttitle" | "legend" | "series" | "points" | "point" | "chartformat" | "datalabels" | "datalabel"
+            | "chartobjects" | "chartobject" | "chart" | "charttitle" | "datatable" | "legend" | "series" | "points" | "point" | "chartformat" | "datalabels" | "datalabel"
             | "seriescollection" | "chartgroup" | "chartgroups" | "axes" | "axis" | "axistitle" | "gridlines" | "ticklabels"
             | "chartarea" | "plotarea" | "autofilter" | "filters" | "filter" | "hyperlink"
             | "sort" | "sortfields" | "sortfield"
