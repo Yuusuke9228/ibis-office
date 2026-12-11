@@ -11154,7 +11154,8 @@ impl Run<'_> {
             depth,
             frame_id: self.debug_frame,
         };
-        let compare_text = self.current_module().compare_text;
+        let module_code = Rc::clone(self.current_module());
+        let compare_text = module_code.compare_text;
         let Some(debugger) = self.host.debugger() else {
             return if forced {
                 Err(self.abort_debugger())
@@ -11182,6 +11183,7 @@ impl Run<'_> {
                 scope,
                 owner,
                 fields.is_some(),
+                &module_code,
                 &self.regional,
                 compare_text.then_some(&self.collator),
             )

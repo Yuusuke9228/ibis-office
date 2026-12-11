@@ -1158,6 +1158,51 @@ mod tests {
     }
 
     #[test]
+    fn vba_debugger_inspects_nested_class_fields_without_running_getters() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let module = |name: &str, kind, source: &str| Module {
+            code_page: 1252,
+            compiler_constants: Arc::default(),
+            name: name.into(),
+            kind,
+            source: source.into(),
+            draft: None,
+            read_only: false,
+            design: None,
+            form_objects: None,
+        };
+        let modules = [
+            module("Entry", ModuleKind::Standard, "Sub Main()\nDim box As New HolderBox\nSet box.Detail = New DetailBox\nbox.Detail.Count = 12\nDebug.Print box.Calls\nEnd Sub"),
+            module("HolderBox", ModuleKind::Class, "Public Detail As DetailBox\nPublic Calls As Long\nPrivate secret As Long\nPublic Property Get Trap() As Long\nCalls = Calls + 1\nTrap = Calls\nEnd Property"),
+            module("DetailBox", ModuleKind::Class, "Public Count As Long"),
+        ];
+        let (mut run, updates) = debugger::start_project(
+            document, sheet, None, "Main".into(),
+            debugger::DebugSettings::default(), debugger::Launch::RunToLine(Some("entry".into()), 5),
+            project_loader(&modules, 0, Vec::new(), Default::default()),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(10)).unwrap();
+        let DebugMessage::Paused { range, module, call_stack, .. } = next() else {
+            panic!("expected the original paused procedure");
+        };
+        assert_eq!(range.line, 5);
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        assert!(run.evaluate("? box.Detail.Count& + 5".into()));
+        let message = next();
+        assert!(matches!(&message, DebugMessage::Expression { result: Ok(value), .. }
+            if value == "17"), "{message:?}");
+        for denied in ["box.Trap", "box.secret", "box.Detail.Count%", "box.Detail"] {
+            assert!(run.evaluate(denied.into()));
+            let message = next();
+            assert!(matches!(message, DebugMessage::Expression { result: Err(_), .. }), "{denied}: {message:?}");
+        }
+        assert!(run.control(DebugAction::Continue));
+        let message = next();
+        assert!(matches!(&message, DebugMessage::Finished(Ok(output)) if output == "0"), "{message:?}");
+    }
+
+    #[test]
     fn vba_debugger_reports_the_interpreter_limit_for_recursive_modal_forms() {
         use super::super::{inspect_project, writer};
 

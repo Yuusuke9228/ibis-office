@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- The debugger can inspect nested public class-instance fields in Immediate and watches without evaluating property getters. A Rust workbook regression paused inside a class-backed expression and checked the stored value, private-field visibility and suppressed getter side effects (target/vba-gates-14/ParallelGatesBatch5.log). Native and live-event debugging comparison remain open.
+
 - The Format optional-picture probe now asserts its saved cell results. The Japanese date-picture probe generates a disposable XLSM and compares six exact results against an Excel-saved copy when one is supplied. Both local workbook paths passed (target/vba-gates-14/VbaJapaneseAndOptionalPictures.log). The generated target/vba-gates-14/JapaneseDatePictures.xlsm is ready for the Windows comparison batch. Supply its Excel-saved copy as IBIS_VBA_JAPANESE_PICTURES_EXCEL_RESULT and run the vba_japanese_date_pictures_native_probe test.
 
 - Range.ListNames writes visible workbook names and names scoped to the destination worksheet into two columns starting at the first selected cell. The workbook regression covers hidden and foreign-scope names, literal definition text, overflow at the last column, and grouped Undo (target/vba-gates-14/ParallelGatesBatch5.log). Native ordering, local name display, return value and no-name cases remain open for comparison. See [Range.ListNames](https://learn.microsoft.com/en-us/office/vba/api/excel.range.listnames).

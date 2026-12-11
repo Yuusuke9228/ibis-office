@@ -6,7 +6,7 @@ use crate::{
     array::SUBSCRIPT,
     collation::TextCollator,
     regional::Regional,
-    syntax::{Binary, Expression, Type, standalone_expression},
+    syntax::{Binary, Expression, ModuleCode, Type, standalone_expression},
     tokenize,
     value::{Fault, builtin_constant, literal},
 };
@@ -18,6 +18,7 @@ pub(super) struct DebugExpressionContext<'a> {
     scope: &'a Slots,
     owner: &'a Slots,
     owner_is_class: bool,
+    module: &'a ModuleCode,
     regional: &'a Regional,
     text: Option<&'a TextCollator>,
 }
@@ -27,6 +28,7 @@ impl<'a> DebugExpressionContext<'a> {
         scope: &'a Slots,
         owner: &'a Slots,
         owner_is_class: bool,
+        module: &'a ModuleCode,
         regional: &'a Regional,
         text: Option<&'a TextCollator>,
     ) -> Self {
@@ -34,6 +36,7 @@ impl<'a> DebugExpressionContext<'a> {
             scope,
             owner,
             owner_is_class,
+            module,
             regional,
             text,
         }
@@ -79,23 +82,8 @@ impl<'a> DebugExpressionContext<'a> {
             {
                 (self.array_bound(arguments, name == "ubound")?, false)
             }
-            Expression::Member {
-                object,
-                name,
-                arguments,
-            } if self.owner_is_class
-                && arguments.is_empty()
-                && matches!(object.as_ref(), Expression::Name(receiver) if receiver == "me") =>
-            {
-                let (base, suffix) = Type::identifier_suffix(name);
-                let field = self
-                    .owner
-                    .get(base)
-                    .ok_or("Debugger expressions cannot invoke a class property getter")?;
-                read_binding(field, base, suffix)?
-            }
             Expression::Member { object, name, arguments } if arguments.is_empty() => {
-                self.record_field(object, name)?
+                self.stored_member(object, name)?
             }
             Expression::Group(inner) => return self.scalar(inner),
             Expression::Unary(operator, inner) => {
@@ -134,48 +122,51 @@ impl<'a> DebugExpressionContext<'a> {
         Ok((value, variant))
     }
 
-    fn record_field(&self, object: &Expression, name: &str) -> Result<(Value, bool), String> {
-        let owner = self.record_value(object)?;
+    fn stored_member(&self, object: &Expression, name: &str) -> Result<(Value, bool), String> {
         let (base, suffix) = Type::identifier_suffix(name);
-        let (index, (_, kind)) = owner.layout.fields.iter().enumerate()
-            .find(|(_, (field, _))| field == base)
-            .ok_or_else(|| format!("Debugger cannot find record field {name}"))?;
-        if suffix.is_some_and(|suffix| !kind.matches_identifier_suffix(&suffix)) {
-            return Err(format!("Type-declaration character does not match {name}"));
+        if self.owner_is_class && matches!(object, Expression::Name(owner) if owner == "me") {
+            return read_binding(
+                self.owner.get(base).ok_or("Debugger expressions cannot invoke a class property getter")?,
+                base, suffix,
+            );
         }
-        if matches!(kind, Type::Array(_, _)) {
-            return Err("Debugger cannot inspect an entire array field".into());
+        match self.stored_receiver(object)? {
+            Value::Record(owner) => {
+                let (index, (_, kind)) = owner.layout.fields.iter().enumerate()
+                    .find(|(_, (field, _))| field == base)
+                    .ok_or_else(|| format!("Debugger cannot find record field {name}"))?;
+                if suffix.is_some_and(|suffix| !kind.matches_identifier_suffix(&suffix)) {
+                    return Err(format!("Type-declaration character does not match {name}"));
+                }
+                if matches!(kind, Type::Array(_, _)) {
+                    return Err("Debugger cannot inspect an entire array field".into());
+                }
+                Ok((owner.read(index), *kind == Type::Variant))
+            }
+            Value::Instance(instance) if instance.1.is_none() => {
+                let module = instance.0.module.code.as_ref();
+                if !module.declarations.iter().any(|field| {
+                    field.name == base && (field.public || std::ptr::eq(self.module, module))
+                }) {
+                    return Err(format!("Debugger cannot inspect {name} as a visible class field"));
+                }
+                let fields = instance.0.fields.borrow();
+                let field = fields.get(base).ok_or_else(|| format!("Debugger cannot find class field {name}"))?;
+                read_binding(field, base, suffix)
+            }
+            _ => Err("Debugger member access requires a stored record or a direct class instance".into()),
         }
-        Ok((owner.read(index), *kind == Type::Variant))
     }
 
-    fn record_value(&self, expression: &Expression) -> Result<crate::value::VbaRecord, String> {
-        let field_record = |binding: &Binding| {
-            binding.slot.borrow().inspect_stored(|value| {
-                if let Value::Record(record) = value {
-                    Some(record.clone())
-                } else {
-                    None
-                }
-            }).flatten().ok_or_else(|| "Debugger member access requires a stored record".to_owned())
-        };
-        let value = match expression {
-            Expression::Name(name) => {
-                return field_record(self.binding(name).ok_or("Debugger cannot find the record variable")?);
-            }
+    fn stored_receiver(&self, expression: &Expression) -> Result<Value, String> {
+        match expression {
+            Expression::Name(name) => self.name(name).map(|(value, _)| value),
             Expression::Member { object, name, arguments } if arguments.is_empty() => {
-                if self.owner_is_class && matches!(object.as_ref(), Expression::Name(owner) if owner == "me") {
-                    return field_record(self.owner.get(name).ok_or("Debugger cannot inspect a property getter")?);
-                }
-                self.record_field(object, name)?.0
+                self.stored_member(object, name).map(|(value, _)| value)
             }
-            Expression::Call(name, arguments) => self.array_element(name, arguments)?.0,
-            Expression::Group(inner) => return self.record_value(inner),
-            _ => return Err("Debugger member access requires a stored record".into()),
-        };
-        match value {
-            Value::Record(record) => Ok(record),
-            _ => Err("Debugger member access requires a stored record".into()),
+            Expression::Call(name, arguments) => self.array_element(name, arguments).map(|(value, _)| value),
+            Expression::Group(inner) => self.stored_receiver(inner),
+            _ => Err("Debugger member access requires a stored record or a direct class instance".into()),
         }
     }
 
@@ -208,7 +199,7 @@ impl<'a> DebugExpressionContext<'a> {
         let variant = declared == Type::Variant || array.element == Type::Variant;
         let value = array
             .inspect_element(&indexes, |value| match value {
-                Value::Array(_) | Value::Object(_) | Value::Instance(_) | Value::Nothing => None,
+                Value::Array(_) | Value::Object(_) | Value::Nothing => None,
                 _ if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES => None,
                 _ => Some(value.clone()),
             })
@@ -336,9 +327,10 @@ fn read_binding(
     let value = binding
         .slot
         .borrow()
-        .inspect_watchable(|value| {
-            (!value.is_string() || value.string_byte_len() <= MAX_VALUE_BYTES)
-                .then(|| value.clone())
+        .inspect_stored(|value| match value {
+            Value::Array(_) | Value::Object(_) | Value::Nothing => None,
+            _ if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES => None,
+            _ => Some(value.clone()),
         })
         .flatten()
         .ok_or_else(|| format!("Debugger cannot inspect {name} as a bounded scalar"))?;
