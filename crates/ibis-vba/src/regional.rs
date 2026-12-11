@@ -2739,6 +2739,27 @@ mod tests {
         assert!(parsed_date("2023-29-02").is_err());
         assert!(parsed_date("2024-01-13").is_err());
 
+        settings.overrides.as_mut().unwrap().date_patterns =
+            ["yyyy'年 'dd'日 'MM'月'", "dddd, d MMMM yyyy"].map(|s| s.to_owned().into());
+        let leap_day = chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let custom = settings.format_date(leap_day, false).unwrap();
+        assert_eq!(custom, "2024年 29日 02月");
+        assert_eq!(
+            crate::date::parse_localized(&custom, &settings),
+            Ok(serial.floor())
+        );
+        let clock = settings.format_time(time, true);
+        assert_eq!(
+            crate::date::parse_localized(&format!("{custom} {clock}"), &settings),
+            Ok(serial)
+        );
+        assert!(crate::date::parse_localized("2023年 29日 02月", &settings).is_err());
+
+        settings.overrides.as_mut().unwrap().date_patterns =
+            ["y.MM.dd", "dddd, d MMMM yyyy"].map(|s| s.to_owned().into());
+        assert!(crate::date::parse_localized("4.13.02", &settings).is_err());
+        assert!(crate::date::parse_localized("4.13.02 16:05", &settings).is_err());
+
         settings.overrides.as_mut().unwrap().number.grouping = DigitGrouping::parse("3;2").unwrap();
         let picture = crate::format_picture::NumericPicture::parse("#,##0.00").unwrap();
         assert_eq!(
