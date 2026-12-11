@@ -3498,6 +3498,9 @@ impl Run<'_> {
         let mut outputs_only = Vec::new();
         let mut field_receivers = Vec::new();
         for (index, expression) in plan.source {
+            if matches!(expression, Expression::Omitted) {
+                continue;
+            }
             let Some((_, kind, output_only)) =
                 parameters.iter().find(|(position, _, _)| *position == index)
             else {

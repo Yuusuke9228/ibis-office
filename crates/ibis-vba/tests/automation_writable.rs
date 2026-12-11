@@ -21,8 +21,17 @@ impl Host for Outputs {
             "objects" | "badobject" => vec![(0, 9, false), (1, 13, true)],
             "nativeints" => vec![(0, 22, false), (1, 22, true)],
             "wideints" => vec![(0, 16, false), (1, 21, true)],
+            "optionalout" => vec![(0, 3, true)],
             _ => vec![],
         })
+    }
+
+    fn member_parameter_names(
+        &self,
+        _: ObjectHandle,
+        name: &str,
+    ) -> Result<Option<Vec<String>>, HostError> {
+        Ok((name == "optionalout").then(|| vec!["Affected".into(), "Options".into()]))
     }
 
     fn member_with_references(
@@ -43,6 +52,17 @@ impl Host for Outputs {
             assert_eq!(arguments[1], Value::Long(10));
             assert_eq!(inputs, [&Value::Long(7)]);
             return Ok((Value::Empty, vec![Value::Long(9)]));
+        }
+        if name == "optionalout" {
+            assert_eq!(arguments[1], Value::Long(9));
+            if arguments[0] == Value::Missing {
+                assert_eq!(references, [None, None]);
+                assert!(inputs.is_empty());
+                return Ok((Value::Text("omitted".into()), Vec::new()));
+            }
+            assert_eq!(references, [Some(0), None]);
+            assert_eq!(inputs, [&Value::Long(0)]);
+            return Ok((Value::Text("supplied".into()), vec![Value::Long(23)]));
         }
         assert_eq!(references, [Some(0), Some(1)]);
         match name {
@@ -76,6 +96,20 @@ impl Host for Outputs {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn omitted_automation_output_arguments_have_no_reference_slot() {
+    let module = parse_module(r#"
+Sub Run()
+    Dim affected As Long
+    Debug.Print Probe.OptionalOut(,9&)
+    Debug.Print Probe.OptionalOut(Options:=9&)
+    Debug.Print Probe.OptionalOut(Options:=9&, Affected:=affected), affected
+End Sub
+"#).unwrap();
+    let result = module.load().unwrap().invoke_with_host("Run", &[], &mut Outputs).unwrap();
+    assert_eq!(result.immediate_output, ["omitted", "omitted", "supplied\t23"]);
 }
 
 #[test]

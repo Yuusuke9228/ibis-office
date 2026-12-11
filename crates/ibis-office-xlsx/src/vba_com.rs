@@ -1822,6 +1822,24 @@ mod tests {
             let arguments = unsafe { std::slice::from_raw_parts(parameters.rgvarg, 2) };
             let first = unsafe { &*arguments[1].Anonymous.Anonymous };
             let second = unsafe { &*arguments[0].Anonymous.Anonymous };
+            if member == 12 {
+                if second.vt != VT_I4 || unsafe { second.Anonymous.lVal } != 9 {
+                    return Err(DISP_E_TYPEMISMATCH.into());
+                }
+                if first.vt == VT_ERROR && unsafe { first.Anonymous.scode } == DISP_E_PARAMNOTFOUND.0 {
+                    return Ok(());
+                }
+                if first.vt != VARENUM(VT_I4.0 | VT_BYREF.0) {
+                    return Err(DISP_E_TYPEMISMATCH.into());
+                }
+                let output = unsafe { first.Anonymous.byref.cast::<i32>().as_mut() }
+                    .ok_or(E_INVALIDARG)?;
+                if *output != 0 {
+                    return Err(E_INVALIDARG.into());
+                }
+                *output = 23;
+                return Ok(());
+            }
             if member == 11 {
                 if first.vt != VARENUM(VT_I1.0 | VT_BYREF.0)
                     || second.vt != VARENUM(VT_UI8.0 | VT_BYREF.0)
@@ -2207,6 +2225,58 @@ End Sub
         }
         assert_eq!(*values[0], Value::Long(5));
         assert_eq!(*values[1], Value::Text("old value".into()));
+    }
+
+    #[test]
+    fn vba_omitted_automation_output_arguments_send_dispparamnotfound() {
+        struct Probe(IDispatch);
+
+        impl ibis_vba::Host for Probe {
+            fn global(&mut self, name: &str, _: &[Value]) -> Result<Option<Value>, HostError> {
+                Ok((name == "probe").then_some(Value::Object(ObjectHandle(1))))
+            }
+
+            fn member_parameter_names(
+                &self, _: ObjectHandle, _: &str,
+            ) -> Result<Option<Vec<String>>, HostError> {
+                Ok(Some(vec!["Affected".into(), "Options".into()]))
+            }
+
+            fn writable_parameters(
+                &self, _: ObjectHandle, _: &str, count: usize,
+            ) -> Result<Vec<(usize, i16, bool)>, HostError> {
+                assert_eq!(count, 2);
+                Ok(vec![(0, VT_I4.0 as i16, true)])
+            }
+
+            fn member_with_references(
+                &mut self,
+                _: ObjectHandle,
+                _: &str,
+                arguments: &[Value],
+                references: &[Option<usize>],
+                values: &[&Value],
+            ) -> Result<(Value, Vec<Value>), HostError> {
+                let output = [(VT_I4.0 as i16, true)];
+                invoke_references(
+                    &self.0, 12, DISPATCH_METHOD, arguments, references,
+                    values, &output[..values.len()], None,
+                )
+            }
+        }
+
+        let module = ibis_vba::parse_module(r#"
+Sub Run()
+    Dim affected As Long
+    Call Probe.OptionalOut(,9&)
+    Call Probe.OptionalOut(Options:=9&)
+    Call Probe.OptionalOut(Options:=9&, Affected:=affected)
+    Debug.Print affected
+End Sub
+"#).unwrap();
+        let result = module.load().unwrap()
+            .invoke_with_host("Run", &[], &mut Probe(ArrayEditor.into())).unwrap();
+        assert_eq!(result.immediate_output, ["23"]);
     }
 
     #[test]
