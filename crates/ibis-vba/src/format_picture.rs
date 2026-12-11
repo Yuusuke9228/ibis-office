@@ -1064,6 +1064,43 @@ End Sub
     }
 
     #[test]
+    fn fixed_numeric_pictures_preserve_floating_digits_beyond_decimal_scale() {
+        struct English;
+        impl crate::Host for English {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("en-US")
+            }
+        }
+        let output = crate::parse_module(
+            r#"
+Sub Main()
+    Debug.Print Format$(1E-30#, "0." & String$(32, "0"))
+    Debug.Print Format$(-1E-30#, "0." & String$(32, "0"))
+    Debug.Print Format$(1E-31!, "0." & String$(32, "0"))
+    Debug.Print FormatNumber(1.23456789E-27#, 36, vbTrue, vbFalse, vbFalse)
+    Debug.Print Format$(1E-30#, "0." & String$(28, "0"))
+End Sub
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut English)
+        .unwrap()
+        .immediate_output;
+        assert_eq!(
+            output,
+            [
+                format!("0.{}100", "0".repeat(29)),
+                format!("-0.{}100", "0".repeat(29)),
+                format!("0.{}10", "0".repeat(30)),
+                format!("0.{}1234567890", "0".repeat(26)),
+                format!("0.{}", "0".repeat(28)),
+            ]
+        );
+    }
+
+    #[test]
     fn scaled_fixed_pictures_preserve_finite_magnitudes_and_named_decimal_percent() {
         struct English;
         impl crate::Host for English {

@@ -1484,3 +1484,5 @@ The pre-existing unstaged change to `crates/ibis-vba/src/lib.rs` is outside the 
 - Worksheet.Evaluate can combine references to two read-only open workbooks and return a Range owned by the referenced workbook. Seven Evaluate and open-workbook tests passed (VbaOpenWorkbookCrossEvaluate.log). This fixture's source packages stayed byte-identical. Native comparison remains open.
 
 - The coordinated macOS XLSX regression run with the configured native fixtures and ignored tests enabled reported 1,086 passed, zero failures and zero marked ignored (ParallelGatesAdoEvaluateFormFinal.log). Probes gated by other environment variables did not perform fresh native comparisons.
+
+- Wide fixed-point masks and FormatNumber retain the significant digits of Single and Double inputs below the Decimal scale limit. Narrower pictures still round to zero. Fourteen targeted runtime tests passed (VbaWideFixedPictures.log). Native Excel tests for values beyond 28 fractional digits remain open.

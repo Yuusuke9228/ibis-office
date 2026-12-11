@@ -1407,8 +1407,19 @@ impl Value {
     }
 
     pub(crate) fn format_scaled_fixed(&self, digits: u32, exponent: i32) -> Result<String, Fault> {
-        if let Ok(number) = self.as_decimal()
-            && exponent.unsigned_abs() <= 28
+        let needs_wider_scale = digits > Decimal::MAX_SCALE
+            && matches!(
+                self,
+                Self::Single(_)
+                    | Self::Double(_)
+                    | Self::Date(_)
+                    | Self::Text(_)
+                    | Self::Utf16(_)
+                    | Self::ByteString(_)
+            );
+        if !needs_wider_scale
+            && let Ok(number) = self.as_decimal()
+            && exponent.unsigned_abs() <= Decimal::MAX_SCALE
             && let Some(number) = {
                 let scale = Decimal::from(10u128.pow(exponent.unsigned_abs()));
                 if exponent < 0 {
@@ -1420,7 +1431,7 @@ impl Value {
             && (!number.is_zero() || exponent == 0 || self.number()? == 0.0)
         {
             let rounded = number.round_dp_with_strategy(
-                digits.min(28),
+                digits.min(Decimal::MAX_SCALE),
                 rust_decimal::RoundingStrategy::MidpointAwayFromZero,
             );
             let precision = digits as usize;
@@ -1431,9 +1442,9 @@ impl Value {
             return Err(OVERFLOW);
         }
         let precision = digits as usize;
-        if exponent != 0 {
-            // Keep the scale out of a floating-point temporary: the scale alone can
-            // overflow or underflow even when the final magnitude is representable.
+        if exponent != 0 || needs_wider_scale {
+            // Shift the source digits directly when a floating scale may overflow
+            // or when the picture needs more places than Decimal can preserve.
             let exact = crate::format_picture::exact_number_text(self);
             let binary = exact.is_none();
             let text = exact.unwrap_or_else(|| match self {
