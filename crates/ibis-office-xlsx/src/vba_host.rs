@@ -2529,6 +2529,12 @@ struct RangeObject {
     areas_parent: Option<ObjectHandle>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeSheet {
+    Current(SlideId),
+    OpenWorkbook { book: ObjectHandle, index: usize },
+}
+
 pub(crate) trait DebugDialogs {
     fn input_box(
         &mut self,
@@ -5391,7 +5397,7 @@ impl WorksheetHost<'_> {
         &self,
         arguments: &[Value],
         method: &str,
-    ) -> Result<(SlideId, Vec<RangeObject>), HostError> {
+    ) -> Result<(RangeSheet, Vec<Arc<[CellRange]>>), HostError> {
         if arguments.len() > RANGE_COMBINATION_PARAMETERS.len() {
             return Err(HostError::new(
                 450,
@@ -5409,32 +5415,48 @@ impl WorksheetHost<'_> {
             .filter(|value| **value != Value::Missing)
             .map(|value| match value {
                 Value::Object(handle) => {
+                    if let Some(external) = self.ranges.opened_workbooks.range_operand(*handle)? {
+                        return Ok(external);
+                    }
                     let range = self.range(*handle)?;
                     if range.view == RangeView::Areas {
                         return Err(HostError::new(13, format!("{method} requires Ranges")));
                     }
-                    Ok(range)
+                    self.sheet(range.worksheet)?;
+                    Ok((RangeSheet::Current(range.worksheet), range.areas))
                 }
                 Value::Nothing => Err(HostError::new(91, "Object variable not set")),
                 _ => Err(HostError::new(13, format!("{method} requires Ranges"))),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let sheet = ranges[0].worksheet;
-        self.sheet(sheet)?;
-        if ranges.iter().any(|range| range.worksheet != sheet) {
+        let sheet = ranges[0].0;
+        if ranges.iter().any(|(other, _)| *other != sheet) {
             return Err(HostError::new(
                 1004,
                 format!("{method} requires Ranges from one worksheet"),
             ));
         }
-        Ok((sheet, ranges))
+        Ok((sheet, ranges.into_iter().map(|(_, areas)| areas).collect()))
+    }
+
+    fn register_combined_range(
+        &mut self,
+        sheet: RangeSheet,
+        areas: Vec<CellRange>,
+    ) -> Result<Option<Value>, HostError> {
+        match sheet {
+            RangeSheet::Current(sheet) => self.register_range(sheet, areas.into(), RangeView::Cells),
+            RangeSheet::OpenWorkbook { book, index } => {
+                self.ranges.opened_workbooks.combined_range(book, index, areas.into()).map(Some)
+            }
+        }
     }
 
     fn union(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         let (sheet, ranges) = self.range_operands(arguments, "Union")?;
         let areas =
-            self.combine_range_union(ranges.iter().flat_map(|range| range.areas.iter().copied()))?;
-        self.register_range(sheet, areas.into(), RangeView::Cells)
+            self.combine_range_union(ranges.iter().flat_map(|areas| areas.iter().copied()))?;
+        self.register_combined_range(sheet, areas)
     }
 
     fn combine_range_union(
@@ -5475,15 +5497,15 @@ impl WorksheetHost<'_> {
 
     fn intersect(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         let (sheet, ranges) = self.range_operands(arguments, "Intersect")?;
-        let mut matched = ranges[0].areas.to_vec();
+        let mut matched = ranges[0].to_vec();
         for range in &ranges[1..] {
-            let overlap = self.intersect_areas(&matched, &range.areas)?;
+            let overlap = self.intersect_areas(&matched, range)?;
             if overlap.is_empty() {
                 return Ok(Some(Value::Nothing));
             }
             matched = overlap;
         }
-        self.register_range(sheet, matched.into(), RangeView::Cells)
+        self.register_combined_range(sheet, matched)
     }
 
     fn intersect_areas(&mut self, left: &[CellRange], right: &[CellRange]) -> Result<Vec<CellRange>, HostError> {

@@ -125,7 +125,7 @@ impl OpenWorkbooks {
         ranges: Vec<CellRange>,
     ) -> Result<Option<Value>, HostError> {
         let book = self.named(workbook).ok_or_else(closed)?;
-        self.register(book, cell_range(worksheet, ranges.into())).map(Some)
+        self.combined_range(book, worksheet, ranges.into()).map(Some)
     }
 
     fn evaluate_in_workbook(
@@ -333,6 +333,28 @@ impl OpenWorkbooks {
             sheet_name: &tab.name,
             model: Arc::clone(&book.model),
         })
+    }
+
+    pub(super) fn range_operand(
+        &self,
+        handle: ObjectHandle,
+    ) -> Result<Option<(super::RangeSheet, Arc<[CellRange]>)>, HostError> {
+        let Some((book, kind)) = self.object(handle) else { return Ok(None) };
+        let ObjectKind::Range(index, areas, _) = kind else { return Ok(None) };
+        sheet(self.book(*book)?, *index)?;
+        Ok(Some((
+            super::RangeSheet::OpenWorkbook { book: *book, index: *index },
+            Arc::clone(areas),
+        )))
+    }
+
+    pub(super) fn combined_range(
+        &mut self,
+        book: ObjectHandle,
+        index: usize,
+        areas: Arc<[CellRange]>,
+    ) -> Result<Value, HostError> {
+        self.register(book, cell_range(index, areas))
     }
 
     pub(super) fn range_dimension(
@@ -1188,6 +1210,16 @@ Sub CopyIn()
         Debug.Print .Left > 0, .Top > 0, .Height = .RowHeight, .ColumnWidth > 0
         Debug.Print .UseStandardHeight, .UseStandardWidth
     End With
+    Dim selected As Range
+    Set selected = Application.Union(Arg1:=origin.Range("A1"), Arg2:=origin.Range("B1"), Arg4:=origin.Range("D1"))
+    Debug.Print selected.Parent Is origin, selected.Address, selected.Areas.Count
+    Set selected = Intersect(selected, origin.Range("B1:C1"))
+    Debug.Print selected.Address, selected.Value2
+    Debug.Print Intersect(selected, origin.Range("D1")) Is Nothing
+    On Error Resume Next
+    Set selected = Union(origin.Range("A1"), Range("A1"))
+    Debug.Print Err.Number
+    On Error GoTo 0
     origin.Range("A1:B1").Copy Destination:=Range("D2")
     Debug.Print Range("D2").Value2, Range("E2").Formula, Range("E2").Value2, Range("D2").Font.Bold
     origin.Range("A1:C1").Copy
@@ -1225,7 +1257,7 @@ End Sub
         let output = super::super::run_workbook_macro(&mut workbook, sheet, code, "CopyIn", &[]).unwrap();
         assert_eq!(
             output.immediate_output,
-            ["True\tTrue", "True\tTrue\t0", "True\tTrue", "True\tTrue\tTrue\tTrue", "True\tTrue", "6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6", "42\tTrue", "53\t53\t=25*2", "1004\tTrue", "103", "6\t18\tTrue"],
+            ["True\tTrue", "True\tTrue\t0", "True\tTrue", "True\tTrue\tTrue\tTrue", "True\tTrue", "True\t$A$1:$B$1,$D$1\t2", "$B$1\t18", "True", "1004", "6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6", "42\tTrue", "53\t53\t=25*2", "1004\tTrue", "103", "6\t18\tTrue"],
         );
         let saved = local.source.save(workbook.presentation(), Default::default()).unwrap();
         let reopened = ibis_formats::open(saved).unwrap().presentation;
