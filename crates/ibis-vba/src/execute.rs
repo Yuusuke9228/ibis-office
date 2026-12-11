@@ -9927,6 +9927,7 @@ impl Run<'_> {
                         self.host_object_supports_type(object, class)
                     }
                     (Value::Object(_), Type::Object) => true,
+                    (Value::Record(record), Type::Record(expected)) => record.layout == *expected,
                     _ => false,
                 };
                 Value::Boolean(matches)

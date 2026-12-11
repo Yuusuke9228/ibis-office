@@ -3489,11 +3489,11 @@ impl<'a> Parser<'a> {
                 type_range.end = self.tokens[self.offset - 1].range.end;
                 match &kind {
                     Type::Class(name) => self.expression_classes.push((name.clone(), type_range)),
-                    Type::Object => {}
+                    Type::Object | Type::Record(_) => {}
                     _ => {
                         return Err(SourceError {
                             range: type_range,
-                            message: "TypeOf Is requires an object type".into(),
+                            message: "TypeOf Is requires an object or user-defined type".into(),
                         });
                     }
                 }
@@ -3977,7 +3977,9 @@ fn check_type_of_operand(
     range: SourceRange,
 ) -> Result<(), SourceError> {
     if constant
-        || kind.is_some_and(|kind| !matches!(kind, Type::Object | Type::Class(_) | Type::Variant))
+        || kind.is_some_and(|kind| {
+            !matches!(kind, Type::Object | Type::Class(_) | Type::Record(_) | Type::Variant)
+        })
     {
         return Err(SourceError {
             range,

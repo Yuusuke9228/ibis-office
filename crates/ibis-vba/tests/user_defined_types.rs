@@ -122,6 +122,44 @@ End Sub
 }
 
 #[test]
+fn type_of_compares_record_identity_through_arrays_and_with_members() {
+    let module = parse_module(
+        r#"
+Private Type Reading
+    Amount As Long
+End Type
+
+Private Type OtherReading
+    Amount As Long
+End Type
+
+Private Type Envelope
+    Item As Reading
+    Items(1 To 2) As Reading
+End Type
+
+Sub Main()
+    Dim value As Reading
+    Dim wrapped As Envelope
+    Dim reference As Object
+    Set reference = New Collection
+    Debug.Print TypeOf value Is Reading, TypeOf value Is OtherReading
+    Debug.Print TypeOf value Is Object, TypeOf reference Is Reading
+    With wrapped
+        Debug.Print TypeOf .Item Is Reading, TypeOf .Items(2) Is Reading
+    End With
+End Sub
+"#,
+    )
+    .unwrap();
+    let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+    assert_eq!(
+        result.immediate_output,
+        ["True\tFalse", "False\tFalse", "True\tTrue"]
+    );
+}
+
+#[test]
 fn linked_record_aliases_use_the_exported_layout_and_reject_private_types() {
     let types = r#"
 Public Type Reading
@@ -135,6 +173,10 @@ End Type
 Public Sub Adjust(ByRef current As Reading)
     current.Amount = current.Amount + 1
 End Sub
+
+Public Function MakeReading() As Reading
+    MakeReading.Amount = 31
+End Function
 "#;
     let source = r#"
 Sub RunAll()
@@ -142,6 +184,8 @@ Sub RunAll()
     current.Amount = 7
     Types.Adjust current
     Debug.Print current.Amount
+    Debug.Print TypeOf current Is Reading, TypeOf current Is Types.Reading
+    Debug.Print TypeOf Types.MakeReading() Is Types.Reading
 End Sub
 "#;
     let catalog = ProjectConstants::from_modules(
@@ -172,7 +216,7 @@ End Sub
         .unwrap()
         .invoke_with_project("RunAll", &[], &mut helpers, &mut EmptyHost)
         .unwrap();
-    assert_eq!(result.immediate_output, ["8"]);
+    assert_eq!(result.immediate_output, ["8", "True\tTrue", "True"]);
     let invalid = parse_module_with_bindings(
         "Sub Reject()\nDim value As Types.InternalData\nEnd Sub",
         &[],
@@ -181,4 +225,11 @@ End Sub
     )
     .unwrap();
     assert!(invalid.validate_declarations(&[]).is_err());
+    let invalid_test = parse_module_with_bindings(
+        "Sub Reject()\nDim current As Reading\nDebug.Print TypeOf current Is Types.InternalData\nEnd Sub",
+        &[],
+        &[],
+        &catalog.in_module("Runner"),
+    ).unwrap();
+    assert!(invalid_test.validate_declarations(&[]).is_err());
 }
