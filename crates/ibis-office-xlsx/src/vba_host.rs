@@ -8944,16 +8944,12 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn library_enum_constant(&self, library: &str, enumeration: &str, name: &str) -> Option<Value> {
+        let member = format!("{enumeration}.{name}");
         self.reference_constants
-            .get(&format!("{library}.{enumeration}.{name}"))
+            .get(&format!("{library}.{member}"))
             .copied()
-            .or_else(|| {
-                if library == "excel" {
-                    return crate::vba_inspector::portable_excel_enum_member(enumeration, name);
-                }
-                None
-            })
             .map(Value::Long)
+            .or_else(|| qualified_library_constant(library, &member))
     }
 
     fn has_library_function(&self, qualifier: &str, module: Option<&str>, name: &str) -> bool {

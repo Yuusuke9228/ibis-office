@@ -61,56 +61,35 @@ const PRESETS: &[(&str, i32, &str, &str)] = &[
     ),
 ];
 
-const DASHES: &[(&str, LineDash, Option<LineCap>)] = &[
-    ("msolinesolid", LineDash::Solid, None),
-    ("msolinesquaredot", LineDash::SysDot, Some(LineCap::Square)),
-    ("msolinerounddot", LineDash::SysDot, Some(LineCap::Round)),
-    ("msolinedash", LineDash::Dash, None),
-    ("msolinedashdot", LineDash::DashDot, None),
-    ("msolinedashdotdot", LineDash::LgDashDotDot, None),
-    ("msolinelongdash", LineDash::LgDash, None),
-    ("msolinelongdashdot", LineDash::LgDashDot, None),
+// Positive MsoLineDashStyle values are numbered consecutively from 1.
+const DASHES: &[(LineDash, Option<LineCap>)] = &[
+    (LineDash::Solid, None),
+    (LineDash::SysDot, Some(LineCap::Square)),
+    (LineDash::SysDot, Some(LineCap::Round)),
+    (LineDash::Dash, None),
+    (LineDash::DashDot, None),
+    (LineDash::LgDashDotDot, None),
+    (LineDash::LgDash, None),
+    (LineDash::LgDashDot, None),
 ];
 
 pub(super) fn constant(name: &str) -> Option<i32> {
+    if !name.starts_with("mso") {
+        return None;
+    }
     match name {
-        "msotrue" => Some(-1),
-        "msofalse" => Some(0),
-        "msoctrue" => Some(1),
-        "msopictureautomatic" => Some(1),
-        "msopicturegrayscale" => Some(2),
-        "msopictureblackandwhite" => Some(3),
-        "msopicturewatermark" => Some(4),
-        "msopicturemixed" => Some(-2),
-        "msotristatemixed" => Some(-2),
-        "msotristatetoggle" => Some(-3),
-        "msoautoshape" => Some(1),
-        "msochart" => Some(3),
-        "msofreeform" => Some(5),
-        "msoformcontrol" => Some(8),
-        "msoline" => Some(9),
-        "msopicture" => Some(13),
-        "msotextbox" => Some(17),
         "msotextorientationhorizontal" => Some(1),
         "msotextorientationverticalfareast" => Some(4),
-        "msoslicer" => Some(25),
         "msofliphorizontal" => Some(0),
         "msoflipvertical" => Some(1),
         "msobringtofront" => Some(0),
         "msosendtoback" => Some(1),
         "msobringforward" => Some(2),
         "msosendbackward" => Some(3),
-        "msofillmixed" | "msolinedashstylemixed" => Some(-2),
-        "msofillsolid" => Some(1),
         _ => PRESETS
             .iter()
             .find_map(|&(symbol, number, ..)| (symbol == name).then_some(number))
-            .or_else(|| {
-                DASHES
-                    .iter()
-                    .position(|&(symbol, _, _)| symbol == name)
-                    .map(|index| index as i32 + 1)
-            }),
+            .or_else(|| crate::vba_inspector::portable_office_enum_constant(name)),
     }
 }
 
@@ -814,7 +793,7 @@ impl WorksheetHost<'_> {
                 let dash = drawing_stroke(shape)?.map_or(1, |stroke| {
                     DASHES
                         .iter()
-                        .position(|&(_, pattern, cap)| {
+                        .position(|&(pattern, cap)| {
                             pattern == stroke.dash && cap.is_none_or(|cap| cap == stroke.cap)
                         })
                         .map_or(-2, |index| index as i32 + 1)
@@ -902,7 +881,7 @@ impl WorksheetHost<'_> {
                         let index = required_long(&value)?
                             .checked_sub(1)
                             .and_then(|index| usize::try_from(index).ok());
-                        let Some(&(_, dash, cap)) = index.and_then(|index| DASHES.get(index))
+                        let Some(&(dash, cap)) = index.and_then(|index| DASHES.get(index))
                         else {
                             return Err(HostError::new(1004, "Invalid line dash style"));
                         };

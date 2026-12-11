@@ -363,6 +363,17 @@ pub(crate) fn portable_excel_enum_member(enumeration: &str, member: &str) -> Opt
         .map(|(_, value)| *value)
 }
 
+pub(crate) fn portable_office_enum_constant(name: &str) -> Option<i32> {
+    let (enumeration, member) = name
+        .split_once('.')
+        .map_or((None, name), |(enumeration, member)| (Some(enumeration), member));
+    OFFICE_ENUMS
+        .iter()
+        .filter(|(name, _)| enumeration.is_none_or(|enumeration| name.eq_ignore_ascii_case(enumeration)))
+        .flat_map(|(_, members)| *members)
+        .find_map(|(name, value)| name.eq_ignore_ascii_case(member).then_some(*value))
+}
+
 const EXCEL_ENUMS: Enumerations = &[
     ("XlApplicationInternational", crate::vba_host::international::SETTINGS),
     ("XlSheetVisibility", &[("xlSheetHidden", 0), ("xlSheetVeryHidden", 2), ("xlSheetVisible", -1)]),
@@ -709,6 +720,44 @@ const FORMS_ENUMS: Enumerations = &[
 ];
 
 const OFFICE_ENUMS: Enumerations = &[
+    ("MsoShapeType", &[
+        ("msoShapeTypeMixed", -2), ("msoAutoShape", 1), ("msoCallout", 2),
+        ("msoChart", 3), ("msoComment", 4), ("msoFreeform", 5), ("msoGroup", 6),
+        ("msoEmbeddedOLEObject", 7), ("msoFormControl", 8), ("msoLine", 9),
+        ("msoLinkedOLEObject", 10), ("msoLinkedPicture", 11),
+        ("msoOLEControlObject", 12), ("msoPicture", 13), ("msoPlaceholder", 14),
+        ("msoTextEffect", 15), ("msoMedia", 16), ("msoTextBox", 17),
+        ("msoScriptAnchor", 18), ("msoTable", 19), ("msoCanvas", 20),
+        ("msoDiagram", 21), ("msoInk", 22), ("msoInkComment", 23),
+        ("msoIgxGraphic", 24), ("msoSlicer", 25), ("msoWebVideo", 26),
+        ("msoContentApp", 27), ("msoGraphic", 28), ("msoLinkedGraphic", 29),
+        ("mso3DModel", 30), ("msoLinked3DModel", 31),
+    ]),
+    ("MsoFillType", &[
+        ("msoFillMixed", -2), ("msoFillSolid", 1), ("msoFillPatterned", 2),
+        ("msoFillGradient", 3), ("msoFillTextured", 4), ("msoFillBackground", 5),
+        ("msoFillPicture", 6),
+    ]),
+    ("MsoColorType", &[
+        ("msoColorTypeMixed", -2), ("msoColorTypeRGB", 1), ("msoColorTypeScheme", 2),
+        ("msoColorTypeCMYK", 3), ("msoColorTypeCMS", 4), ("msoColorTypeInk", 5),
+    ]),
+    ("MsoThemeColorIndex", &[
+        ("msoThemeColorMixed", -2), ("msoNotThemeColor", 0),
+        ("msoThemeColorDark1", 1), ("msoThemeColorLight1", 2),
+        ("msoThemeColorDark2", 3), ("msoThemeColorLight2", 4),
+        ("msoThemeColorAccent1", 5), ("msoThemeColorAccent2", 6),
+        ("msoThemeColorAccent3", 7), ("msoThemeColorAccent4", 8),
+        ("msoThemeColorAccent5", 9), ("msoThemeColorAccent6", 10),
+        ("msoThemeColorHyperlink", 11), ("msoThemeColorFollowedHyperlink", 12),
+        ("msoThemeColorText1", 13), ("msoThemeColorBackground1", 14),
+        ("msoThemeColorText2", 15), ("msoThemeColorBackground2", 16),
+    ]),
+    ("MsoLineDashStyle", &[
+        ("msoLineDashStyleMixed", -2), ("msoLineSolid", 1), ("msoLineSquareDot", 2),
+        ("msoLineRoundDot", 3), ("msoLineDash", 4), ("msoLineDashDot", 5),
+        ("msoLineDashDotDot", 6), ("msoLineLongDash", 7), ("msoLineLongDashDot", 8),
+    ]),
     (
         "MsoTriState",
         &[
@@ -2286,6 +2335,77 @@ End Function
         for (col, value) in [1.0, -1.0, 4.0, 3.0, 10.0].into_iter().enumerate() {
             assert_eq!(sheet.cell(0, col as u32).unwrap().value, CellValue::Number(value));
         }
+    }
+
+    #[test]
+    fn vba_office_drawing_enums_drive_shape_formatting_with_a_saved_reference() {
+        use ibis_doc_model::{CellValue, Document};
+        use ibis_formats::{Kind, blank_file, open};
+
+        use super::super::writer::create_workbook_project;
+
+        const SOURCE: &str = r#"
+Option Explicit
+
+Public Sub Auto_Open()
+    Const LineStyle As Long = Office.MsoLineDashStyle.msoLineDash
+    Dim Figure As Shape
+    Dim ShapeType As Office.MsoShapeType
+    Dim FillType As MsoFillType
+    Dim Theme As Office.MsoThemeColorIndex
+    Dim ModelColor As Office.MsoColorType
+    Set Figure = ActiveSheet.Shapes.AddShape(msoShapeRectangle, 0, 0, 100, 50)
+    Figure.Line.DashStyle = LineStyle
+    Figure.Fill.Solid
+    ShapeType = Figure.Type
+    FillType = Figure.Fill.Type
+    Theme = Office.MsoThemeColorIndex.msoThemeColorBackground2
+    ModelColor = msoColorTypeScheme
+    Range("A1").Value2 = ShapeType
+    Range("B1").Value2 = FillType
+    Range("C1").Value2 = Figure.Line.DashStyle
+    Range("D1").Value2 = Theme
+    Range("E1").Value2 = ModelColor
+    Range("F1").Value2 = Office.msoLinked3DModel
+End Sub
+"#;
+
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = workbook.source.save_with_new_workbook_vba_project(
+            &workbook.presentation,
+            |book, sheets| {
+                create_workbook_project(SOURCE, book, sheets)
+                    .map_err(ibis_formats::Error::new)
+            },
+        ).unwrap();
+        let workbook = open(bytes).unwrap();
+        let mut events = super::super::saved_workbook_events(&workbook.source).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, sheet).unwrap();
+        let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        for (col, value) in [1.0, 1.0, 4.0, 16.0, 2.0, 31.0].into_iter().enumerate() {
+            assert_eq!(sheet.cell(0, col as u32).unwrap().value, CellValue::Number(value));
+        }
+    }
+
+    #[test]
+    fn vba_office_drawing_enums_resolve_qualified_constants_in_a_standalone_macro() {
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+
+Sub Main()
+    Const Dashed As Long = Office.MsoLineDashStyle.msoLineDashDot
+    Dim FigureKind As Office.MsoShapeType
+    FigureKind = Office.MsoShapeType.msoLinkedPicture
+    Debug.Print Dashed, FigureKind, Office.msoFillGradient, msoThemeColorMixed
+End Sub
+"#;
+        let result = crate::vba_host::run_workbook_macro(&mut document, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["5\t11\t3\t-2"]);
+        assert_eq!(super::portable_office_enum_constant("MsoFillType.msoLineDash"), None);
     }
 
     #[test]

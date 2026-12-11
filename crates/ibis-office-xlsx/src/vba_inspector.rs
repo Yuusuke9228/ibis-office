@@ -17,7 +17,7 @@ mod page_transition;
 mod picture_picker;
 mod project_search;
 mod references;
-pub(crate) use references::portable_excel_enum_member;
+pub(crate) use references::{portable_excel_enum_member, portable_office_enum_constant};
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod scenarios;
 mod site_text;
