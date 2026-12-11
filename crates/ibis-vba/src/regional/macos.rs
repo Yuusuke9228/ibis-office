@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use core_foundation::{
+    array::CFArray,
+    base::{CFType, TCFType},
+    number::CFNumber,
+    string::CFString,
+};
+use core_foundation_sys::{
+    base::CFTypeRef,
+    calendar::{CFCalendarGetFirstWeekday, CFCalendarGetMinimumDaysInFirstWeek},
+    date_formatter::*,
+    locale::{CFLocaleCreate, CFLocaleRef},
+    number_formatter::*,
+    string::CFStringRef,
+};
+use icu_locale_core::Locale;
+use std::ptr;
+
+use super::{ClockConventions, DateOrder, LocaleConventions, Separators};
+
+fn owned(value: CFTypeRef) -> Option<CFType> {
+    // CF Create and Copy return an owned reference, or null on failure.
+    (!value.is_null()).then(|| unsafe { CFType::wrap_under_create_rule(value) })
+}
+
+fn string(value: CFType) -> Option<String> {
+    Some(value.downcast_into::<CFString>()?.to_string())
+}
+
+fn symbols<const N: usize>(value: CFType) -> Option<[String; N]> {
+    let array = value.downcast_into::<CFArray>()?;
+    if array.len() != N as isize {
+        return None;
+    }
+    array
+        .iter()
+        .map(|value| {
+            // CFDateFormatter symbol arrays retain their elements for the array's lifetime.
+            if value.is_null() {
+                return None;
+            }
+            string(unsafe { CFType::wrap_under_get_rule(*value) })
+        })
+        .collect::<Option<Vec<_>>>()?
+        .try_into()
+        .ok()
+}
+
+fn date_formatter(
+    locale: CFLocaleRef,
+    date: CFDateFormatterStyle,
+    time: CFDateFormatterStyle,
+) -> Option<CFType> {
+    // The caller retains the locale for the duration of formatter creation.
+    owned(unsafe { CFDateFormatterCreate(ptr::null(), locale, date, time) }.cast())
+}
+
+fn picture(formatter: &CFType) -> Option<String> {
+    // The formatter owns the borrowed picture.
+    let value = unsafe { CFDateFormatterGetFormat(formatter.as_CFTypeRef().cast_mut().cast()) };
+    (!value.is_null()).then(|| unsafe { CFString::wrap_under_get_rule(value) }.to_string())
+}
+
+fn date_property(formatter: &CFType, key: CFStringRef) -> Option<CFType> {
+    owned(unsafe { CFDateFormatterCopyProperty(formatter.as_CFTypeRef().cast_mut().cast(), key) })
+}
+
+// Translate Foundation's Unicode date fields into the profile fields used by the runtime.
+fn profile_picture(picture: &str, clock: bool) -> Option<String> {
+    let mut result = String::new();
+    let mut quoted = false;
+    let mut chars = picture.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            result.push(ch);
+            if chars.next_if_eq(&ch).is_some() {
+                result.push(ch);
+            } else {
+                quoted = !quoted;
+            }
+        } else if quoted || !ch.is_ascii_alphabetic() {
+            result.push(ch);
+        } else {
+            let width = 1 + std::iter::from_fn(|| chars.next_if_eq(&ch)).count();
+            let (field, width) = match (clock, ch) {
+                (false, 'y') => ('y', if width == 2 { 2 } else { 4 }),
+                (false, 'M' | 'L') => ('M', width.min(4)),
+                (false, 'd') => ('d', width.min(2)),
+                (false, 'E') => ('d', if width < 4 { 3 } else { 4 }),
+                (true, 'h' | 'K') => ('h', width.min(2)),
+                (true, 'H' | 'k') => ('H', width.min(2)),
+                (true, 'm' | 's') => (ch, width.min(2)),
+                (true, 'a' | 'b' | 'B') => ('t', 2),
+                _ => return None,
+            };
+            result.extend(std::iter::repeat_n(field, width));
+        }
+    }
+    (!quoted).then_some(result)
+}
+
+fn date_order(picture: &str) -> DateOrder {
+    let mut order = DateOrder::MonthDayYear;
+    let _ = super::format_profile_picture(picture, "dMy", |_, field, _| {
+        order = match field {
+            'd' => DateOrder::DayMonthYear,
+            'y' => DateOrder::YearMonthDay,
+            _ => DateOrder::MonthDayYear,
+        };
+        None
+    });
+    order
+}
+
+fn separator(picture: &str, characters: &[char], fallback: char) -> char {
+    picture
+        .chars()
+        .find(|ch| characters.contains(ch))
+        .unwrap_or(fallback)
+}
+
+struct NumberFormatter(CFType);
+
+impl NumberFormatter {
+    fn new(locale: CFLocaleRef, style: CFNumberFormatterStyle) -> Option<Self> {
+        owned(unsafe { CFNumberFormatterCreate(ptr::null(), locale, style) }.cast()).map(Self)
+    }
+
+    fn property(&self, key: CFStringRef) -> Option<CFType> {
+        owned(unsafe {
+            CFNumberFormatterCopyProperty(self.0.as_CFTypeRef().cast_mut().cast(), key)
+        })
+    }
+
+    fn text(&self, key: CFStringRef) -> Option<String> {
+        string(self.property(key)?)
+    }
+
+    fn number(&self, key: CFStringRef) -> Option<usize> {
+        self.property(key)?
+            .downcast_into::<CFNumber>()?
+            .to_i64()?
+            .try_into()
+            .ok()
+    }
+
+    fn separators(&self, currency: bool) -> Option<Separators> {
+        // The process-global keys are immutable Core Foundation string constants.
+        let (decimal_key, group_key, first_key, secondary_key) = unsafe {
+            let (decimal, group) = if currency {
+                (
+                    kCFNumberFormatterCurrencyDecimalSeparator,
+                    kCFNumberFormatterCurrencyGroupingSeparator,
+                )
+            } else {
+                (
+                    kCFNumberFormatterDecimalSeparator,
+                    kCFNumberFormatterGroupingSeparator,
+                )
+            };
+            (
+                decimal,
+                group,
+                kCFNumberFormatterGroupingSize,
+                kCFNumberFormatterSecondaryGroupingSize,
+            )
+        };
+        let decimal = self.text(decimal_key)?.chars().next()?;
+        let group = self.text(group_key).and_then(|text| text.chars().next());
+        let first_group = self.number(first_key).filter(|&size| size > 0).unwrap_or(3);
+        let repeated_group = self
+            .number(secondary_key)
+            .filter(|&size| size > 0)
+            .unwrap_or(first_group);
+        Some(Separators {
+            decimal,
+            group,
+            first_group,
+            repeated_group,
+        })
+    }
+}
+
+pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
+    // VBA starts in Gregorian mode, even in regions with another default calendar.
+    let name = CFString::new(&format!("{}@calendar=gregorian", locale.id));
+    let locale = owned(unsafe { CFLocaleCreate(ptr::null(), name.as_concrete_TypeRef()) }.cast())?;
+    let handle = locale.as_CFTypeRef().cast();
+    let short = date_formatter(handle, kCFDateFormatterShortStyle, kCFDateFormatterNoStyle)?;
+    let medium = date_formatter(handle, kCFDateFormatterMediumStyle, kCFDateFormatterNoStyle)?;
+    let full = date_formatter(handle, kCFDateFormatterFullStyle, kCFDateFormatterNoStyle)?;
+    let time = date_formatter(handle, kCFDateFormatterNoStyle, kCFDateFormatterMediumStyle)?;
+    let short_picture = profile_picture(&picture(&short)?, false)?;
+    let medium_date_pattern = profile_picture(&picture(&medium)?, false);
+    let long_picture = profile_picture(&picture(&full)?, false)?;
+    let time_picture = profile_picture(&picture(&time)?, true)?;
+    let date_order = date_order(&short_picture);
+    let date_separator = separator(&short_picture, &['/', '.', '-'], '/');
+    let time_separator = separator(&time_picture, &[':', '.'], ':');
+
+    let decimal = NumberFormatter::new(handle, kCFNumberFormatterDecimalStyle)?;
+    let currency = NumberFormatter::new(handle, kCFNumberFormatterCurrencyStyle)?;
+    let number = decimal.separators(false)?;
+    let money = currency.separators(true).unwrap_or(number);
+    // The global keys below are immutable CFString constants with process lifetime.
+    let (
+        months,
+        weekdays,
+        designators,
+        currency_symbol,
+        currency_digits,
+        suffix,
+        prefix,
+        negative_sign,
+    ) = unsafe {
+        (
+            [
+                kCFDateFormatterMonthSymbols,
+                kCFDateFormatterShortMonthSymbols,
+            ],
+            [
+                kCFDateFormatterWeekdaySymbols,
+                kCFDateFormatterShortWeekdaySymbols,
+            ],
+            [kCFDateFormatterAMSymbol, kCFDateFormatterPMSymbol],
+            currency.text(kCFNumberFormatterCurrencySymbol)?,
+            currency
+                .number(kCFNumberFormatterMinFractionDigits)
+                .unwrap_or(2)
+                .min(28) as u32,
+            currency
+                .text(kCFNumberFormatterPositiveSuffix)
+                .unwrap_or_default(),
+            currency
+                .text(kCFNumberFormatterPositivePrefix)
+                .unwrap_or_default(),
+            decimal
+                .text(kCFNumberFormatterMinusSign)
+                .unwrap_or_else(|| "-".into()),
+        )
+    };
+    let currency_suffix = suffix.contains(&currency_symbol);
+    let currency_space = if currency_suffix {
+        suffix.chars().next().filter(|ch| ch.is_whitespace())
+    } else {
+        prefix.chars().next_back().filter(|ch| ch.is_whitespace())
+    };
+    let month_symbols = |key| symbols(date_property(&short, key)?);
+    let weekday_symbols = |key| symbols(date_property(&short, key)?);
+    let [full_months, short_months] = months;
+    let [full_weekdays, short_weekdays] = weekdays;
+    let week_rules =
+        date_property(&short, unsafe { kCFDateFormatterCalendar }).and_then(|calendar| {
+            // These Core Foundation functions take a CFCalendarRef. The sys crate
+            // declares CFCalendarIdentifier for both opaque pointer parameters.
+            let reference = calendar.as_CFTypeRef().cast();
+            let (weekday, days) = unsafe {
+                (
+                    CFCalendarGetFirstWeekday(reference),
+                    CFCalendarGetMinimumDaysInFirstWeek(reference),
+                )
+            };
+            (1..=7)
+                .contains(&weekday)
+                .then_some((weekday as u32 - 1, days as u32))
+        });
+    let clock = ClockConventions {
+        twenty_four_hour: time_picture.contains('H'),
+        leading_zero: time_picture.contains("HH") || time_picture.contains("hh"),
+        marker_first: time_picture.starts_with("tt"),
+        picture: time_picture,
+        designators: designators.map(|key| {
+            date_property(&time, key)
+                .and_then(string)
+                .unwrap_or_default()
+        }),
+    };
+    Some(LocaleConventions {
+        number,
+        number_digits: 2,
+        number_leading_zero: true,
+        number_negative: None,
+        currency_negative: None,
+        negative_sign,
+        money,
+        currency_symbol,
+        currency_digits,
+        currency_suffix,
+        currency_space,
+        date_order,
+        date_patterns: [short_picture, long_picture],
+        medium_date_pattern,
+        two_digit_year_max: None,
+        date_separator,
+        time_separator,
+        clock: Some(clock),
+        months: [month_symbols(full_months)?, month_symbols(short_months)?],
+        weekdays: [
+            weekday_symbols(full_weekdays)?,
+            weekday_symbols(short_weekdays)?,
+        ],
+        week_rules,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Host, parse_module};
+
+    #[test]
+    fn reads_native_vba_date_clock_and_currency_conventions_for_remaining_macos_locales() {
+        struct LocaleHost(&'static str);
+        impl Host for LocaleHost {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some(self.0)
+            }
+        }
+
+        let program = parse_module(
+            r#"
+Sub Main()
+    Dim value As Date
+    Dim money As String
+    value = #2/9/2024 4:05:06 PM#
+    Debug.Print Format$(value, "Short Date")
+    Debug.Print Format$(value, "Medium Date")
+    Debug.Print Format$(value, "Long Date")
+    Debug.Print Format$(value, "Long Time")
+    money = Format$(1234567.5, "Currency")
+    Debug.Print money
+    Debug.Print CCur(money) = 1234567.5@
+    Debug.Print Weekday(value, vbUseSystem)
+End Sub
+"#,
+        )
+        .unwrap();
+        for (id, expected) in [
+            (
+                "ru-RU",
+                [
+                    "09.02.2024",
+                    "9 февр. 2024\u{202f}г.",
+                    "пятница, 9 февраля 2024\u{202f}г.",
+                    "16:05:06",
+                    "1\u{a0}234\u{a0}567,50\u{a0}₽",
+                    "True",
+                    "5",
+                ],
+            ),
+            (
+                "pl-PL",
+                [
+                    "9.02.2024",
+                    "9 lut 2024",
+                    "piątek, 9 lutego 2024",
+                    "16:05:06",
+                    "1\u{a0}234\u{a0}567,50\u{a0}zł",
+                    "True",
+                    "5",
+                ],
+            ),
+            (
+                "en-IN",
+                [
+                    "09/02/24",
+                    "9 Feb 2024",
+                    "Friday, 9 February 2024",
+                    "4:05:06\u{202f}PM",
+                    "₹12,34,567.50",
+                    "True",
+                    "6",
+                ],
+            ),
+        ] {
+            let result = program
+                .load()
+                .unwrap()
+                .invoke_with_host("Main", &[], &mut LocaleHost(id))
+                .unwrap();
+            assert_eq!(result.immediate_output, expected, "{id}");
+        }
+    }
+}

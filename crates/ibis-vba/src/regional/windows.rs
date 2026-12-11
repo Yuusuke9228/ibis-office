@@ -153,7 +153,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         currency_negative: text(LOCALE_INEGCURR).and_then(|pattern| pattern.parse().ok()),
         negative_sign: text(LOCALE_SNEGATIVESIGN).filter(|sign| !sign.is_empty()).unwrap_or_else(|| "-".into()),
         currency_suffix: currency_arrangement & 1 != 0,
-        currency_space: currency_arrangement & 2 != 0,
+        currency_space: (currency_arrangement & 2 != 0).then_some(' '),
         date_order,
         date_patterns: [LOCALE_SSHORTDATE, LOCALE_SLONGDATE]
             .map(|kind| text(kind).unwrap_or_default()),

@@ -8,6 +8,8 @@ use icu_locale_core::Locale;
 use crate::syntax::{Binary, Type, Unary};
 use crate::value::{Fault, MISMATCH, OVERFLOW, Value};
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(windows)]
 mod windows;
 
@@ -65,9 +67,11 @@ struct LocaleConventions {
     currency_symbol: String,
     currency_digits: u32,
     currency_suffix: bool,
-    currency_space: bool,
+    currency_space: Option<char>,
     date_order: DateOrder,
     date_patterns: [String; 2],
+    #[cfg(target_os = "macos")]
+    medium_date_pattern: Option<String>,
     #[cfg(windows)]
     era_calendar: Option<windows::EraCalendar>,
     two_digit_year_max: Option<i32>,
@@ -443,6 +447,17 @@ impl Regional {
         day: u32,
         windows_formats: bool,
     ) -> String {
+        #[cfg(target_os = "macos")]
+        if self.hijri.is_none()
+            && let Some(picture) = self
+                .overrides
+                .as_ref()
+                .and_then(|settings| settings.medium_date_pattern.as_deref())
+            && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
+            && let Some(formatted) = self.format_profile_date(date, picture)
+        {
+            return formatted;
+        }
         if self.is_chinese() && self.hijri.is_none() {
             return format!("{year}年{month}月{day}日");
         }
@@ -1233,7 +1248,7 @@ impl Regional {
                 (
                     Some(settings.currency_symbol.as_str()),
                     settings.currency_suffix,
-                    settings.currency_space.then_some(' '),
+                    settings.currency_space,
                 )
             },
         );
@@ -1375,7 +1390,7 @@ impl Regional {
             _ => {
                 #[cfg(windows)]
                 let overrides = windows::conventions(locale);
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "macos")))]
                 let overrides: Option<LocaleConventions> = None;
                 let (language, date_order, decimal, group, currency_symbols): (
                     _,
@@ -1513,6 +1528,13 @@ impl Regional {
                     ),
                     _ => (Language::English, DateOrder::MonthDayYear, '.', ',', &["$"]),
                 };
+                #[cfg(target_os = "macos")]
+                let overrides = locale
+                    .filter(|_| language == Language::English)
+                    .filter(|locale| {
+                        locale.id.language.as_str() != "en" || !matches!(region, None | Some("US"))
+                    })
+                    .and_then(macos::conventions);
                 Self {
                     language,
                     date_order: overrides
@@ -2111,7 +2133,9 @@ mod tests {
             currency_negative: Some(12),
             negative_sign: "−".into(),
             currency_suffix: true,
-            currency_space: true,
+            currency_space: Some(' '),
+            #[cfg(target_os = "macos")]
+            medium_date_pattern: None,
             date_order: DateOrder::DayMonthYear,
             date_patterns: Default::default(),
             #[cfg(windows)]

@@ -4180,6 +4180,8 @@ version = "0.8.0"
 dependencies = [
  "chrono",
  "codepage",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
  "encoding_rs",
  "fancy-regex",
  "icu_collator",
