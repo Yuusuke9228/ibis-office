@@ -33,6 +33,10 @@ const FUNCTIONS: &[(ConsolidateFunction, i32)] = &[
     (ConsolidateFunction::Varp, -4165),
 ];
 
+pub(super) fn function_from_code(code: i64) -> Option<ConsolidateFunction> {
+    FUNCTIONS.iter().find(|(_, value)| i64::from(*value) == code).map(|(function, _)| *function)
+}
+
 fn function_code(function: ConsolidateFunction) -> i32 {
     FUNCTIONS
         .iter()
@@ -143,11 +147,7 @@ impl WorksheetHost<'_> {
         };
         let function = match range_geometry_argument(arguments.get(1))? {
             None => ConsolidateFunction::Sum,
-            Some(code) => FUNCTIONS
-                .iter()
-                .find(|(_, value)| i64::from(*value) == code)
-                .map(|(function, _)| *function)
-                .ok_or_else(invalid)?,
+            Some(code) => function_from_code(code).ok_or_else(invalid)?,
         };
         let top_labels = address_flag(arguments.get(2), false)?;
         let left_labels = address_flag(arguments.get(3), false)?;

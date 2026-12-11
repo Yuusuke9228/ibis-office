@@ -5894,18 +5894,38 @@ fn apply_clear_sparklines(presentation: &mut Presentation, slide: SlideId, range
     Ok(inverse)
 }
 
-fn is_subtotal_row(sheet: &Sheet, row: u32, first_col: u32, last_col: u32) -> bool {
-    for c in first_col..=last_col {
-        if let Some(cell) = sheet.cell(row, c) {
-            if let Some(f) = &cell.formula {
-                let trimmed = f.trim().trim_start_matches('=');
-                if trimmed.starts_with("SUBTOTAL(") || trimmed.starts_with("AGGREGATE(") {
-                    return true;
-                }
-            }
+/// Summary rows in an outlined list. A SUBTOTAL used as an ordinary
+/// worksheet calculation does not identify a removable summary row on its own.
+pub fn subtotal_summary_rows(sheet: &Sheet, range: CellRange) -> Vec<u32> {
+    use ibis_calc::formula::{Expr, parse};
+    let level = |row| sheet.outline_rows.get(&row).copied().unwrap_or_default();
+    ((range.first_row + 1)..=range.last_row).filter(|&row| {
+        let before = row > range.first_row + 1 && level(row - 1) > level(row);
+        let after = row < range.last_row && level(row + 1) > level(row);
+        if !before && !after {
+            return false;
         }
-    }
-    false
+        (range.first_column..=range.last_column).any(|column| {
+            let Some(formula) = sheet.cell(row, column).and_then(|cell| cell.formula.as_deref()) else {
+                return false;
+            };
+            let Some(prefix) = formula.trim().trim_start_matches('=').split_once('(').map(|(name, _)| name) else {
+                return false;
+            };
+            if !prefix.eq_ignore_ascii_case("SUBTOTAL") {
+                return false;
+            }
+            let Ok(Expr::Call { name, args }) = parse(formula.trim().trim_start_matches('=')) else {
+                return false;
+            };
+            name == "SUBTOTAL" && args.get(1).is_some_and(|arg| {
+                matches!(arg, Expr::Ref(reference) if reference.sheet.is_none()
+                    && reference.start.column == column && reference.end.column == column
+                    && ((before && reference.end.row + 1 == row)
+                        || (after && reference.start.row == row + 1)))
+            })
+        })
+    }).collect()
 }
 
 fn apply_remove_subtotal(presentation: &mut Presentation, slide: SlideId, range: CellRange) -> Result<Command, EditError> {
@@ -5913,13 +5933,7 @@ fn apply_remove_subtotal(presentation: &mut Presentation, slide: SlideId, range:
     let sheet_idx = workbook_index(presentation, slide)?;
     let sheet = sheet_mut(presentation, slide)?;
 
-    let max_r = (range.last_row + 2).min(sheet.rows.len() as u32);
-    let mut subtotal_rows = Vec::new();
-    for r in (range.first_row + 1)..max_r {
-        if is_subtotal_row(sheet, r, range.first_column, range.last_column) {
-            subtotal_rows.push(r);
-        }
-    }
+    let mut subtotal_rows = subtotal_summary_rows(sheet, range);
     if subtotal_rows.is_empty() {
         return Ok(inverse);
     }
@@ -5933,7 +5947,7 @@ fn apply_remove_subtotal(presentation: &mut Presentation, slide: SlideId, range:
     }
 
     let sheet = sheet_mut(presentation, slide)?;
-    let end_clear = (range.last_row + 2).saturating_sub(removed_count);
+    let end_clear = range.last_row.saturating_sub(removed_count);
     for r in range.first_row..=end_clear {
         sheet.outline_rows.remove(&r);
     }
@@ -5956,13 +5970,7 @@ fn apply_subtotal(presentation: &mut Presentation, slide: SlideId, params: Subto
     // 1. If replace_existing: remove previous subtotals first
     if params.replace_existing {
         let sheet = sheet_mut(presentation, slide)?;
-        let max_r = (range.last_row + 2).min(sheet.rows.len() as u32);
-        let mut subtotal_rows = Vec::new();
-        for r in (range.first_row + 1)..max_r {
-            if is_subtotal_row(sheet, r, range.first_column, range.last_column) {
-                subtotal_rows.push(r);
-            }
-        }
+        let mut subtotal_rows = subtotal_summary_rows(sheet, range);
         if !subtotal_rows.is_empty() {
             let removed_count = subtotal_rows.len() as u32;
             subtotal_rows.sort_unstable_by(|a, b| b.cmp(a));
@@ -5980,6 +5988,7 @@ fn apply_subtotal(presentation: &mut Presentation, slide: SlideId, params: Subto
     }
 
     let sheet = sheet_mut(presentation, slide)?;
+    sheet.outline_summary_below = params.summary_below;
     let first_data_row = range.first_row + 1;
     let last_data_row = range.last_row;
     if last_data_row < first_data_row {

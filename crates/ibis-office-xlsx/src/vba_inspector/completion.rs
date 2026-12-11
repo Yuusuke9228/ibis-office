@@ -1269,6 +1269,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("FillLeft", "() As Variant"),
                     property("FillRight", "() As Variant"),
                     member("Precedents", Range),
+                    property("Subtotal", "(GroupBy, Function, TotalList, [Replace], [PageBreaks], [SummaryBelowData])"),
+                    property("RemoveSubtotal", "Sub"),
                     member("DirectPrecedents", Range),
                     member("Dependents", Range),
                     member("DirectDependents", Range),

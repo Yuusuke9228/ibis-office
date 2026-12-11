@@ -87,6 +87,8 @@ mod external_copy;
 pub(crate) mod range_clipboard;
 #[path = "vba_host/range_delete.rs"]
 pub(crate) mod range_delete;
+#[path = "vba_host/range_subtotal.rs"]
+mod range_subtotal;
 #[path = "vba_host/range_consolidate.rs"]
 mod range_consolidate;
 #[path = "vba_host/range_dependencies.rs"]
@@ -9801,6 +9803,7 @@ impl Host for WorksheetHost<'_> {
             ("pastespecial", Some("Range")) => &["paste", "operation", "skipblanks", "transpose"],
             ("autofill", Some("Range")) => &["destination", "type"],
             ("consolidate", Some("Range")) => range_consolidate::PARAMETERS,
+            ("subtotal", Some("Range")) => range_subtotal::PARAMETERS,
             ("autofilter", Some("Range")) => auto_filter::PARAMETERS,
             ("advancedfilter", Some("Range")) => auto_filter::ADVANCED_PARAMETERS,
             ("removeduplicates", Some("Range")) => range_remove_duplicates::PARAMETERS,
@@ -10512,6 +10515,9 @@ impl Host for WorksheetHost<'_> {
         if name == "insertindent" && range.view != RangeView::Areas {
             self.insert_range_indent(&range, arguments)?;
             return Ok(Some(Value::Empty));
+        }
+        if matches!(name, "subtotal" | "removesubtotal") && range.view != RangeView::Areas {
+            return self.range_subtotal(range.worksheet, &range.areas, name == "removesubtotal", arguments).map(Some);
         }
         if name == "consolidate" && range.view != RangeView::Areas {
             return self.consolidate_range(&range, arguments);
