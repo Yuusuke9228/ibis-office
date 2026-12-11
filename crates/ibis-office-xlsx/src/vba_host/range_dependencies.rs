@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use ibis_doc_model::CellRange;
+use ibis_doc_model::{CellRange, sheet_calc::BookView};
 use ibis_vba::{HostError, Value};
+
+use crate::trace::ReferenceContext;
 
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_RANGE_COMBINATION_CHECKS, MAX_ROW, RangeObject, RangeView,
@@ -32,6 +34,7 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(1004, "Workbook unavailable"))?;
         let sheet_index = self.workbook_sheet_index(range.worksheet)?;
         let sheet_name = &book.sheets[sheet_index].name;
+        let view = BookView::new(self.staged.presentation());
         let sheet_names: Vec<_> = book.sheets.iter().map(|sheet| sheet.name.clone()).collect();
         let candidates = if precedents && !transitive {
             let first = range.areas.iter().map(|area| area.first_row).min().unwrap();
@@ -71,9 +74,12 @@ impl WorksheetHost<'_> {
             let mut references = Vec::new();
             crate::trace::collect_references_with_budget(
                 &expression,
-                &book.names,
+                &ReferenceContext {
+                    names: &book.names,
+                    sheet_names: &sheet_names,
+                    table_cell: Some((&view, cell.first_row, cell.first_column)),
+                },
                 Some(sheet_index),
-                &sheet_names,
                 0,
                 &mut references,
                 &mut trace_budget,
@@ -156,6 +162,60 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_range_dependencies_follow_tables_data_headers_and_current_row() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"
+Option Explicit
+Sub Run()
+    Dim sales As ListObject, other As Worksheet, remote As ListObject
+    Range("A1:C1").Value2 = Array("Qty", "Price", "Amount")
+    Range("A2:A4").Value2 = 4
+    Range("B2:B4").Value2 = 7
+    Set sales = ActiveSheet.ListObjects.Add(xlSrcRange, Range("A1:C4"), , xlYes)
+    sales.Name = "Sales"
+    Set other = Worksheets.Add(After:=ActiveSheet)
+    other.Range("A1:A2").Value2 = 2
+    other.Range("A1").Value2 = "Qty"
+    Set remote = other.ListObjects.Add(xlSrcRange, other.Range("A1:A2"), , xlYes)
+    remote.Name = "RemoteSales"
+    Worksheets(1).Activate
+    Range("C3").Formula = "=[@Qty]*[@Price]"
+    Range("E1").Formula = "=SUM(Sales[Qty],RemoteSales[Qty])"
+    Range("E2").Formula = "=COUNTA(Sales[[#Headers],[Price]])"
+    Names.Add "TableQty", "=Sales[Qty]"
+    Range("F3").Formula = "=SUM(TableQty)"
+    Debug.Print Range("C3").DirectPrecedents.Address
+    Debug.Print Range("E1").DirectPrecedents.Address
+    Debug.Print Range("E2").DirectPrecedents.Address
+    Debug.Print Range("F3").DirectPrecedents.Address
+    Debug.Print Range("A3").DirectDependents.Address
+    Debug.Print Range("A4").DirectDependents.Address
+    Debug.Print Range("B1").DirectDependents.Address
+End Sub
+"#,
+            "Run",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            result.immediate_output,
+            [
+                "$A$3:$B$3",
+                "$A$2:$A$4",
+                "$B$1",
+                "$A$2:$A$4",
+                "$E$1,$C$3,$F$3",
+                "$E$1,$F$3",
+                "$E$2",
+            ]
+        );
+    }
 
     #[test]
     fn vba_direct_dependencies_return_only_local_ranges_on_the_active_sheet() {

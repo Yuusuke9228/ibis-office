@@ -9,7 +9,7 @@
 
 use gpui_kit::*;
 use crate::shell::palette::rgb;
-use ibis_calc::formula::{Expr, parse};
+use ibis_calc::{eval::{Book, structured}, formula::{Expr, parse}};
 use crate::render::shape_view::polygon;
 use crate::shell::editor::SlideEditor;
 use crate::ext::*;
@@ -62,14 +62,20 @@ pub(crate) fn collect_references_with_names(
     out: &mut Vec<Reference>,
 ) {
     let mut remaining = usize::MAX;
-    collect_references_with_budget(expr, names, current_sheet_idx, sheet_names, depth, out, &mut remaining);
+    let context = ReferenceContext { names, sheet_names, table_cell: None };
+    collect_references_with_budget(expr, &context, current_sheet_idx, depth, out, &mut remaining);
+}
+
+pub(crate) struct ReferenceContext<'a> {
+    pub names: &'a [ibis_doc_model::DefinedName],
+    pub sheet_names: &'a [String],
+    pub table_cell: Option<(&'a dyn Book, u32, u32)>,
 }
 
 pub(crate) fn collect_references_with_budget(
     expr: &Expr,
-    names: &[ibis_doc_model::DefinedName],
+    context: &ReferenceContext<'_>,
     current_sheet_idx: Option<usize>,
-    sheet_names: &[String],
     depth: u8,
     out: &mut Vec<Reference>,
     remaining: &mut usize,
@@ -98,15 +104,15 @@ pub(crate) fn collect_references_with_budget(
                 return;
             }
             let target_sheet_idx = match name_sheet {
-                Some(sref) => sheet_names.iter().position(|sn| sn.eq_ignore_ascii_case(&sref.first)),
+                Some(sref) => context.sheet_names.iter().position(|sn| sn.eq_ignore_ascii_case(&sref.first)),
                 None => current_sheet_idx,
             };
-            let resolved = names
+            let resolved = context.names
                 .iter()
                 .find(|dn| dn.sheet.is_some() && dn.sheet == target_sheet_idx && dn.name.eq_ignore_ascii_case(name))
                 .or_else(|| {
                     if name_sheet.is_none() {
-                        names.iter().find(|dn| dn.sheet.is_none() && dn.name.eq_ignore_ascii_case(name))
+                        context.names.iter().find(|dn| dn.sheet.is_none() && dn.name.eq_ignore_ascii_case(name))
                     } else {
                         None
                     }
@@ -116,9 +122,9 @@ pub(crate) fn collect_references_with_budget(
                 if let Ok(sub_expr) = parse(f) {
                     let scope = dn.sheet.or(target_sheet_idx);
                     let start = out.len();
-                    collect_references_with_budget(&sub_expr, names, scope, sheet_names, depth + 1, out, remaining);
+                    collect_references_with_budget(&sub_expr, context, scope, depth + 1, out, remaining);
                     if let Some(sheet) = scope.filter(|scope| Some(*scope) != current_sheet_idx)
-                        .and_then(|index| sheet_names.get(index))
+                        .and_then(|index| context.sheet_names.get(index))
                     {
                         for reference in &mut out[start..] {
                             reference.sheet.get_or_insert_with(|| sheet.clone());
@@ -129,35 +135,55 @@ pub(crate) fn collect_references_with_budget(
         }
         Expr::Call { args, .. } => {
             for arg in args {
-                collect_references_with_budget(arg, names, current_sheet_idx, sheet_names, depth, out, remaining);
+                collect_references_with_budget(arg, context, current_sheet_idx, depth, out, remaining);
             }
         }
         Expr::Invoke { callee, args } => {
-            collect_references_with_budget(callee, names, current_sheet_idx, sheet_names, depth, out, remaining);
+            collect_references_with_budget(callee, context, current_sheet_idx, depth, out, remaining);
             for arg in args {
-                collect_references_with_budget(arg, names, current_sheet_idx, sheet_names, depth, out, remaining);
+                collect_references_with_budget(arg, context, current_sheet_idx, depth, out, remaining);
             }
         }
         Expr::Array(rows) => {
             for row in rows {
                 for cell in row {
-                    collect_references_with_budget(cell, names, current_sheet_idx, sheet_names, depth, out, remaining);
+                    collect_references_with_budget(cell, context, current_sheet_idx, depth, out, remaining);
                 }
             }
         }
         Expr::Binary(_, a, b) | Expr::Range(a, b) | Expr::Intersect(a, b) => {
-            collect_references_with_budget(a, names, current_sheet_idx, sheet_names, depth, out, remaining);
-            collect_references_with_budget(b, names, current_sheet_idx, sheet_names, depth, out, remaining);
+            collect_references_with_budget(a, context, current_sheet_idx, depth, out, remaining);
+            collect_references_with_budget(b, context, current_sheet_idx, depth, out, remaining);
         }
         Expr::Neg(x) | Expr::Plus(x) | Expr::Percent(x) | Expr::Implicit(x) | Expr::Spill(x) => {
-            collect_references_with_budget(x, names, current_sheet_idx, sheet_names, depth, out, remaining);
+            collect_references_with_budget(x, context, current_sheet_idx, depth, out, remaining);
         }
         Expr::Union(items) => {
             for item in items {
-                collect_references_with_budget(item, names, current_sheet_idx, sheet_names, depth, out, remaining);
+                collect_references_with_budget(item, context, current_sheet_idx, depth, out, remaining);
             }
         }
-        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing | Expr::Structured { .. } => {}
+        Expr::Structured { table, spec } => {
+            let Some((book, row, column)) = context.table_cell else { return };
+            let info = if table.is_empty() {
+                current_sheet_idx.and_then(|index| book.table_at(index, row, column))
+            } else {
+                book.table(table)
+            };
+            if let Some(info) = info
+                && let Ok((min_row, min_col, max_row, max_col)) = structured::area(&info, spec, row)
+            {
+                out.push(Reference {
+                    sheet: Some(book.sheet_name(info.sheet).to_owned()),
+                    workbook_or_sheet_span: false,
+                    min_col,
+                    min_row,
+                    max_col,
+                    max_row,
+                });
+            }
+        }
+        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {}
     }
 }
 
