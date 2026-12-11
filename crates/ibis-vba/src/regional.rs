@@ -147,8 +147,51 @@ fn format_profile_picture(
 struct Separators {
     decimal: char,
     group: Option<char>,
-    first_group: usize,
-    repeated_group: usize,
+    grouping: DigitGrouping,
+}
+
+#[derive(Clone, Copy)]
+struct DigitGrouping {
+    // Windows reports at most nine characters, enough for five explicit sizes.
+    widths: [usize; 5],
+    repeating: Option<usize>,
+}
+
+impl DigitGrouping {
+    fn repeat_after_first(first: usize, following: usize) -> Self {
+        Self {
+            widths: [first, 0, 0, 0, 0],
+            repeating: Some(following),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn parse(pattern: &str) -> Option<Self> {
+        if pattern.len() > 9 {
+            return None;
+        }
+        let mut widths = [0; 5];
+        let mut count = 0_usize;
+        let mut repeating = None;
+        let mut groups = pattern.split(';').peekable();
+        while let Some(group) = groups.next() {
+            let width = group.parse::<usize>().ok()?;
+            if width == 0 {
+                if groups.peek().is_some() {
+                    return None;
+                }
+                repeating = count.checked_sub(1).map(|last| widths[last]);
+            } else {
+                *widths.get_mut(count)? = width;
+                count += 1;
+            }
+        }
+        Some(Self { widths, repeating })
+    }
+
+    fn explicit(&self) -> impl Iterator<Item = usize> + '_ {
+        self.widths.iter().copied().take_while(|&width| width != 0)
+    }
 }
 
 fn write_number_magnitude(
@@ -175,40 +218,37 @@ fn write_number_magnitude(
 
 impl Separators {
     fn boundary(&self, remaining: usize) -> bool {
-        self.first_group > 0
-            && (remaining == self.first_group
-                || remaining > self.first_group
-                    && self.repeated_group > 0
-                    && (remaining - self.first_group).is_multiple_of(self.repeated_group))
+        let mut boundary = 0;
+        for width in self.grouping.explicit() {
+            boundary += width;
+            if remaining <= boundary {
+                return remaining == boundary;
+            }
+        }
+        self.grouping
+            .repeating
+            .is_some_and(|width| (remaining - boundary).is_multiple_of(width))
     }
 
     fn valid_groups(&self, whole: &str, is_group: impl Fn(char) -> bool) -> bool {
         let mut groups = whole.rsplit(is_group).peekable();
-        let expected = |group: &str, len: usize| {
-            group.len() == len && group.bytes().all(|byte| byte.is_ascii_digit())
-        };
-        if !groups
-            .next()
-            .is_some_and(|group| expected(group, self.first_group))
-        {
-            return false;
-        }
+        let mut widths = self
+            .grouping
+            .explicit()
+            .chain(self.grouping.repeating.into_iter().cycle());
         while let Some(group) = groups.next() {
-            if groups.peek().is_none() {
-                let limit = if self.repeated_group == 0 {
-                    self.first_group
-                } else {
-                    self.repeated_group
-                };
-                return !group.is_empty()
-                    && group.len() <= limit
-                    && group.bytes().all(|byte| byte.is_ascii_digit());
+            if group.is_empty() || !group.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
             }
-            if !expected(group, self.repeated_group) || group.is_empty() {
+            let width = widths.next();
+            if groups.peek().is_none() {
+                return width.is_none_or(|width| group.len() <= width);
+            }
+            if width != Some(group.len()) {
                 return false;
             }
         }
-        true
+        false
     }
 }
 
@@ -1067,8 +1107,7 @@ impl Regional {
             Separators {
                 decimal: self.decimal,
                 group: Some(self.group),
-                first_group: 3,
-                repeated_group: 3,
+                grouping: DigitGrouping::repeat_after_first(3, 3),
             },
             |settings| {
                 if currency {
@@ -1702,7 +1741,8 @@ mod tests {
     use crate::{syntax::Type, value::Value};
 
     use super::{
-        ClockConventions, DateOrder, LocaleConventions, NumberStyle, Regional, Separators,
+        ClockConventions, DateOrder, DigitGrouping, LocaleConventions, NumberStyle, Regional,
+        Separators, write_number_magnitude,
     };
 
     #[test]
@@ -2107,6 +2147,36 @@ mod tests {
     }
 
     #[test]
+    fn preserves_finite_and_repeating_windows_digit_grouping_patterns() {
+        for (profile, expected) in [
+            ("0", "3000000000000"),
+            ("3", "3000000000,000"),
+            ("3;0", "3,000,000,000,000"),
+            ("3;2", "30000000,00,000"),
+            ("3;2;0", "30,00,00,00,00,000"),
+            ("3;2;1", "3000000,0,00,000"),
+            ("3;2;1;0", "3,0,0,0,0,0,0,0,00,000"),
+        ] {
+            let grouping = DigitGrouping::parse(profile).unwrap();
+            let separators = Separators {
+                decimal: '.',
+                group: Some(','),
+                grouping,
+            };
+            let mut output = String::new();
+            write_number_magnitude(&mut output, "3000000000000", "50", separators, true, true);
+            assert_eq!(output, format!("{expected}.50"), "{profile}");
+            if profile != "0" {
+                assert!(separators.valid_groups(expected, |ch| ch == ','), "{profile}");
+            }
+            assert!(!separators.valid_groups("12,34,56", |ch| ch == ','), "{profile}");
+        }
+        assert!(DigitGrouping::parse("3;0;2").is_none());
+        assert!(DigitGrouping::parse("3;;2").is_none());
+        assert!(DigitGrouping::parse("3;2;2;2;2;2").is_none());
+    }
+
+    #[test]
     fn honors_separate_number_and_currency_groups() {
         use crate::{
             Value,
@@ -2119,14 +2189,12 @@ mod tests {
             number: Separators {
                 decimal: '.',
                 group: Some(','),
-                first_group: 3,
-                repeated_group: 2,
+                grouping: DigitGrouping::repeat_after_first(3, 2),
             },
             money: Separators {
                 decimal: ',',
                 group: Some(' '),
-                first_group: 3,
-                repeated_group: 3,
+                grouping: DigitGrouping::repeat_after_first(3, 3),
             },
             currency_symbol: "¤".into(),
             currency_digits: 2,
@@ -2341,5 +2409,16 @@ mod tests {
                 .unwrap(),
             "7 o'clock ene. 24"
         );
+        settings.overrides.as_mut().unwrap().number.grouping = DigitGrouping::parse("3;2").unwrap();
+        let picture = crate::format_picture::NumericPicture::parse("#,##0.00").unwrap();
+        assert_eq!(
+            picture.format(&Value::Double(12_345_678.5), &settings).unwrap(),
+            Some("123,45,678.50".into())
+        );
+        assert_eq!(
+            settings.normalize_number("123,45,678.50", false).unwrap(),
+            "12345678.50"
+        );
+        assert!(settings.normalize_number("1,23,45,678.50", false).is_err());
     }
 }

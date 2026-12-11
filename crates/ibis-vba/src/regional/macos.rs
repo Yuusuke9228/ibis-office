@@ -17,7 +17,7 @@ use core_foundation_sys::{
 use icu_locale_core::Locale;
 use std::ptr;
 
-use super::{ClockConventions, DateOrder, LocaleConventions, Separators};
+use super::{ClockConventions, DateOrder, DigitGrouping, LocaleConventions, Separators};
 
 fn owned(value: CFTypeRef) -> Option<CFType> {
     // CF Create and Copy return an owned reference, or null on failure.
@@ -176,8 +176,7 @@ impl NumberFormatter {
         Some(Separators {
             decimal,
             group,
-            first_group,
-            repeated_group,
+            grouping: DigitGrouping::repeat_after_first(first_group, repeated_group),
         })
     }
 }

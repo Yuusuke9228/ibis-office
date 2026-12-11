@@ -20,7 +20,7 @@ use windows::{
     core::PCWSTR,
 };
 
-use super::{ClockConventions, DateOrder, LocaleConventions, Separators};
+use super::{ClockConventions, DateOrder, DigitGrouping, LocaleConventions, Separators};
 
 pub(super) fn hijri_adjustment() -> i8 {
     use windows::{
@@ -231,27 +231,11 @@ fn locale_text(name: PCWSTR, kind: u32) -> Option<String> {
 }
 
 fn separators(decimal: String, group: String, grouping: String) -> Option<Separators> {
-    let groups = grouping
-        .split(';')
-        .map(str::parse::<usize>)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    let (first_group, repeated_group) = match groups.as_slice() {
-        [0] | [] => (0, 0),
-        [first] => (*first, 0),
-        [first, 0] => (*first, *first),
-        [first, second, 0] => (*first, *second),
-        _ => return None,
-    };
+    let grouping = DigitGrouping::parse(&grouping)?;
     Some(Separators {
         decimal: single_char(&decimal)?,
-        group: if first_group == 0 {
-            None
-        } else {
-            single_char(&group)
-        },
-        first_group,
-        repeated_group,
+        group: single_char(&group).filter(|_| grouping.widths[0] != 0),
+        grouping,
     })
 }
 

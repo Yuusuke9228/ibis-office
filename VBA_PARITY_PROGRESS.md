@@ -374,6 +374,8 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+- Windows regional numeric grouping now supports finite sequences and repeated final groups, including 3;2 and 3;2;1;0. The same grouping rules drive formatted output and number parsing. The 28 regional and Format regressions passed (target/vba-gates-14/VbaCompleteDigitGrouping.log). Native Windows Excel comparison remains open. See [LOCALE_SGROUPING](https://learn.microsoft.com/en-us/windows/win32/intl/locale-sgrouping).
+
 - MSForms ReturnInteger and ReturnSingle now route default Value access through the worksheet host, including scalar conversion and assignment without an explicit .Value. The keyboard and saved-frame scroll regressions passed (target/vba-gates-14/ParallelGatesFormDefaultMembers.log and ParallelGatesScrollDefaultMembers.log). The macOS desktop application built successfully (ParallelGatesDesktopBuildRetry.log). Windows Excel event interaction remains open.
 
 - Editable unbound ComboBoxes now validate user text on focus transfer through BeforeUpdate and AfterUpdate. Cancel restores the previous list selection and displayed value without rolling back changes to the list data. A headless desktop regression checks restoration, autocomplete, accepted input and event order. The fixture-configured XLSX run reported 1,073 passed, zero failures and zero ignored (target/vba-gates-14/ParallelGatesBatch12Full.log). Probes gated internally on other unavailable Excel files still need their inputs and the native comparison batch.
