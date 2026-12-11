@@ -2414,13 +2414,7 @@ fn projection_names(
             continue;
         }
 
-        let name = match expression {
-            [name] => Some(*name),
-            [qualifier, ".", name] if is_source_name(qualifier) => Some(*name),
-            [.., keyword, name] if keyword.eq_ignore_ascii_case("AS") => Some(*name),
-            _ => None,
-        };
-        if let Some(name) = name.filter(|name| is_source_name(name)) {
+        if let Some(name) = projected_source_name(expression) {
             if columns.len() == MAX_PROJECTED_COLUMNS {
                 return Vec::new();
             }
@@ -2428,6 +2422,36 @@ fn projection_names(
         }
     }
     columns
+}
+
+fn projected_source_name<'sql>(expression: &[&'sql str]) -> Option<&'sql str> {
+    let (&name, before) = expression.split_last()?;
+    if !is_source_name(name) {
+        return None;
+    }
+    if identifier_path(expression) || matches!(before, [body @ .., keyword] if !body.is_empty() && keyword.eq_ignore_ascii_case("AS")) {
+        return Some(name);
+    }
+    // A bare alias has to follow a complete expression. A trailing operator,
+    // qualification dot or type/collation modifier does not introduce a name.
+    let complete = matches!(before, [first, .., last] if first.eq_ignore_ascii_case("CASE") && last.eq_ignore_ascii_case("END"))
+        || before.split(|token| matches!(*token, "+" | "-" | "*" | "/" | "%" | "^"))
+            .all(|part| {
+                identifier_path(part)
+                    || matches!(part, [literal] if literal.starts_with('\'') || literal.parse::<f64>().is_ok()
+                        || matches_any(literal, &["NULL", "TRUE", "FALSE"]))
+                    || matches!(part, [whole, ".", fraction] if whole.parse::<u64>().is_ok() && fraction.parse::<u64>().is_ok())
+                    || matches!(part, [.., "(", ")"])
+            });
+    complete.then_some(name)
+}
+
+fn identifier_path(tokens: &[&str]) -> bool {
+    tokens.split_last().is_some_and(|(&last, qualifiers)| {
+        is_source_name(last)
+            && qualifiers.len().is_multiple_of(2)
+            && qualifiers.chunks_exact(2).all(|pair| is_source_name(pair[0]) && pair[1] == ".")
+    })
 }
 
 fn cte_schema(tokens: &[&str], tables: &TableSchema, result: &mut TableSchema) {
@@ -3658,6 +3682,32 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
                 .1
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn completes_implicit_output_names_from_derived_sql_and_view_definitions() {
+        let source = concat!(
+            "q = \"WITH totals AS (SELECT SUM(Orders.amount) OVER () subtotal, Orders.price * Orders.quantity gross_total, ",
+            "CASE WHEN Orders.quantity>0 THEN 1 ELSE 0 END is_available, ",
+            "sales.Orders.order_id, 1.25 margin, Orders.sku [Product Key] FROM sales.Orders) ",
+            "SELECT d.sub, d.gr, d.is_a, d.order_, d.mar, d.Pro FROM (SELECT c.* FROM totals c) d\"",
+        );
+        for (prefix, expected) in [
+            ("d.sub", "subtotal"), ("d.gr", "gross_total"), ("d.is_a", "is_available"),
+            ("d.order_", "order_id"), ("d.mar", "margin"), ("d.Pro", "[Product Key]"),
+        ] {
+            let caret = source.find(prefix).unwrap() + prefix.len();
+            assert_eq!(complete(source, caret).unwrap().1, [(expected.into(), SuggestionKind::Column)]);
+        }
+
+        let source = "q = \"SELECT d. FROM (SELECT a + b, name COLLATE custom_collation, CAST(x AS INT), s.orders.order_id FROM s.orders) d\"";
+        let caret = source.find("d.").unwrap() + 2;
+        assert_eq!(complete(source, caret).unwrap().1, [("order_id".into(), SuggestionKind::Column)]);
+
+        let views = super::imported_table_schema(
+            "CREATE VIEW sales.metrics AS SELECT MAX(price) peak_price, a + b added, name COLLATE custom_collation FROM sales.Orders GROUP BY a, b, name;",
+        );
+        assert_eq!(views["sales.metrics"].1, ["peak_price", "added"]);
     }
 
     #[test]
