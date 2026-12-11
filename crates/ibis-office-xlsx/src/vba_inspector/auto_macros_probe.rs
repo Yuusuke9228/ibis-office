@@ -4128,6 +4128,60 @@ End Sub
     }
 
     #[test]
+    fn vba_chart_api_native_probe() {
+        use std::path::Path;
+
+        let source = include_str!("../../../ibis-vba/tests/fixtures/workbook_chart_api_parity.bas")
+            .split_once('\n').unwrap().1;
+        let startup = format!("{source}\nPublic Sub Auto_Open()\n    ProbeWorkbookChartApi\n");
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("WorkbookChartApiParity.xlsm");
+        let save = |path: &Path, save_statement: &str| {
+            save_new_project_copy(
+                &blank.source,
+                &blank.presentation,
+                &format!("{startup}{save_statement}End Sub\n"),
+                path,
+            ).unwrap();
+        };
+        save(&path, "");
+        if let Some(path) = std::env::var_os("IBIS_VBA_CHART_API_PROBE_PATH") {
+            save(Path::new(&path), "    ThisWorkbook.Save\n");
+        }
+
+        let workbook = open(std::fs::read(path).unwrap()).unwrap();
+        let mut events = crate::vba_inspector::saved_workbook_events(&workbook.source).unwrap();
+        events.runtime.set_workbook_source(Some(std::sync::Arc::new(workbook.source)));
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        events.run_open(&mut document, worksheet).unwrap();
+        let read = |document: &Document| {
+            let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            std::array::from_fn::<_, 12, _>(|row| sheet.cell(row as u32, 7).unwrap().value.clone())
+        };
+        let rust = read(&document);
+        assert_eq!(rust, [
+            CellValue::Text("Complete".into()),
+            CellValue::Bool(true),
+            CellValue::Bool(true),
+            CellValue::Bool(true),
+            CellValue::Text("Arial".into()),
+            CellValue::Number(13.),
+            CellValue::Bool(true),
+            CellValue::Bool(false),
+            CellValue::Bool(true),
+            CellValue::Bool(true),
+            CellValue::Text("Parity check".into()),
+            CellValue::Bool(false),
+        ]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_CHART_API_EXCEL_RESULT") {
+            let workbook = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(&Document::new(workbook.presentation)), rust);
+        }
+    }
+
+    #[test]
     fn vba_japanese_date_pictures_native_probe() {
         let source =
             include_str!("../../../ibis-vba/tests/fixtures/japanese_date_picture_parity.bas");
