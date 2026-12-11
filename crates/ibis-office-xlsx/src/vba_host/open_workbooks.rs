@@ -128,7 +128,8 @@ impl OpenWorkbooks {
         use ibis_doc_model::{CellError, sheet_calc::BookView};
 
         let opened = self.book(book)?;
-        let model = BookView::new(&opened.model);
+        let mut model = BookView::new(&opened.model);
+        self.attach_open_workbooks(&mut model);
         let mut context = Ctx::new(&model, &Stored, worksheet, 0, 0);
         let result = context.eval(expr);
         if context.unsupported || context.image.is_some() {
@@ -140,7 +141,6 @@ impl OpenWorkbooks {
             };
             if areas.len() > MAX_RANGE_AREAS
                 || areas.iter().any(|area| area.sheet != first.sheet || area.last_sheet != first.sheet)
-                || sheet(opened, first.sheet).is_err()
             {
                 return super::evaluate::evaluate_error(CellError::Ref);
             }
@@ -148,6 +148,13 @@ impl OpenWorkbooks {
             let areas = areas.iter().map(|area| {
                 corners(area.first_row, area.first_column, area.last_row, area.last_column)
             }).collect::<Vec<_>>();
+            if let Some((workbook, worksheet)) = model.open_workbook_sheet(sheet_index) {
+                let workbook = workbook.to_owned();
+                return self.evaluated_range(&workbook, worksheet, areas);
+            }
+            if sheet(opened, sheet_index).is_err() {
+                return super::evaluate::evaluate_error(CellError::Ref);
+            }
             self.register(book, cell_range(sheet_index, areas.into())).map(Some)
         } else {
             super::evaluate::evaluate_scalar(result)

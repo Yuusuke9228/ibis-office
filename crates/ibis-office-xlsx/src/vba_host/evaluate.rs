@@ -171,6 +171,7 @@ End Sub
             .save(imported.presentation(), Default::default())
             .unwrap();
         std::fs::write(&imported_path, &bytes).unwrap();
+        std::fs::write(temporary.path().join("Auxiliary.xlsx"), &bytes).unwrap();
 
         let mut main = Document::new(blank(Kind::Workbook));
         main.set_file(Some(
@@ -180,7 +181,7 @@ End Sub
         let evaluate = r#"
 Option Explicit
 Sub Probe()
-    Dim other As Workbook, area As Range, named As Range
+    Dim other As Workbook, auxiliary As Workbook, area As Range, named As Range
     Set other = Workbooks.Open(Filename:="Linked Data.xlsx", ReadOnly:=True, UpdateLinks:=0)
     Set area = Application.Evaluate("'[Linked Data.xlsx]Sales Totals'!A1:A2")
     Set named = ['[Linked Data.xlsx]Sales Totals'!ResultValue]
@@ -193,6 +194,10 @@ Sub Probe()
     Debug.Print area.Parent.Parent Is other, area.Address, area.Value2
     Debug.Print IsError([SUM('/wrong/[Linked Data.xlsx]Sales Totals'!A1:A2)])
     Debug.Print other.Worksheets("Sales Totals").Evaluate("SUM(A1:A2)")
+    Set auxiliary = Workbooks.Open(Filename:="Auxiliary.xlsx", ReadOnly:=True)
+    Set area = other.Worksheets("Sales Totals").Evaluate("'[Auxiliary.xlsx]Sales Totals'!A1")
+    Debug.Print area.Parent.Parent Is auxiliary, area.Value2
+    Debug.Print other.Worksheets("Sales Totals").Evaluate("SUM('[Auxiliary.xlsx]Sales Totals'!ResultValue,A1)")
     Set area = other.Worksheets("Sales Totals").Evaluate("A2:B2")
     Debug.Print area.Address, area.Parent.Name
     On Error Resume Next
@@ -205,7 +210,7 @@ End Sub
             run.immediate_output,
             [
                 "True\t$A$1:$A$2\t3", "17", "10", "True\t$A$2\t5", "True",
-                "10", "$A$2:$B$2\tSales Totals", "1004",
+                "10", "True\t5", "8", "$A$2:$B$2\tSales Totals", "1004",
             ]
         );
         assert_eq!(std::fs::read(imported_path).unwrap(), bytes);
