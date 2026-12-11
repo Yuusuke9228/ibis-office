@@ -496,6 +496,14 @@ const EXCEL_ENUMS: Enumerations = &[
         ],
     ),
     ("XlAxisGroup", &[("xlPrimary", 1), ("xlSecondary", 2)]),
+    ("XlMarkerStyle", &[
+        ("xlMarkerStyleAutomatic", -4105), ("xlMarkerStyleCircle", 8),
+        ("xlMarkerStyleDash", -4115), ("xlMarkerStyleDiamond", 2),
+        ("xlMarkerStyleDot", -4118), ("xlMarkerStyleNone", -4142),
+        ("xlMarkerStylePicture", -4147), ("xlMarkerStylePlus", 9),
+        ("xlMarkerStyleSquare", 1), ("xlMarkerStyleStar", 5),
+        ("xlMarkerStyleTriangle", 3), ("xlMarkerStyleX", -4168),
+    ]),
     ("XlSummaryRow", &[("xlSummaryAbove", 0), ("xlSummaryBelow", 1), ("xlAbove", 0), ("xlBelow", 1)]),
     ("XlSummaryColumn", &[("xlSummaryOnLeft", -4131), ("xlSummaryOnRight", -4152), ("xlLeft", -4131), ("xlRight", -4152)]),
     (

@@ -27,6 +27,8 @@ mod data_table;
 mod fonts;
 #[path = "charts/groups.rs"]
 mod groups;
+#[path = "charts/markers.rs"]
+mod markers;
 #[path = "charts/points.rs"]
 pub(super) mod points;
 #[path = "charts/labels.rs"]
@@ -138,7 +140,7 @@ impl Drop for PendingChart {
 }
 
 pub(super) fn constant(name: &str) -> Option<i32> {
-    if let Some(value) = axes::constant(name) {
+    if let Some(value) = axes::constant(name).or_else(|| markers::constant(name)) {
         return Some(value);
     }
     match name {
@@ -540,6 +542,7 @@ impl WorksheetHost<'_> {
             "creator" => Value::Long(XL_CREATOR_CODE),
             "name" => Value::Text(series.name.clone()),
             "plotorder" => Value::Long(order as i32 + 1),
+            "markerstyle" | "markersize" => markers::property(kind, series, name)?,
             "formula" | "formulalocal" | "formular1c1" | "formular1c1local" => {
                 let r1c1 = name.contains("r1c1");
                 let separators = name.ends_with("local").then(|| super::formula_local::Separators::for_host(self));
@@ -1438,6 +1441,10 @@ impl WorksheetHost<'_> {
             .nth(index)
             .ok_or_else(missing_chart)?;
         let relink = match (name, value) {
+            ("markerstyle" | "markersize", value) => {
+                markers::set(kind, series, name, &value)?;
+                false
+            }
             ("formula" | "formulalocal" | "formular1c1" | "formular1c1local", Value::Text(formula)) => {
                 let r1c1 = name.contains("r1c1");
                 let (formula, local) = if name.ends_with("local") {
@@ -4111,6 +4118,69 @@ End Sub
         let chart = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
         let ShapeKind::Chart(chart) = &chart.kind else { panic!("expected worksheet chart") };
         assert!(chart.data_table.is_none());
+    }
+
+    #[test]
+    fn vba_chart_series_marker_styles_and_sizes_round_trip() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Line)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let macro_source = r#"
+Sub SetMarkers()
+    Dim dates As Series, style As Excel.XlMarkerStyle
+    Set dates = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    style = Excel.XlMarkerStyle.xlMarkerStyleStar
+    dates.MarkerStyle = style
+    dates.MarkerSize = 72
+    Debug.Print dates.MarkerStyle, dates.MarkerSize
+    On Error Resume Next
+    dates.MarkerSize = 73
+    Debug.Print Err.Number, dates.MarkerSize
+    Err.Clear
+    dates.MarkerStyle = xlMarkerStylePicture
+    Debug.Print Err.Number, dates.MarkerStyle
+    Err.Clear
+    dates.MarkerStyle = 999
+    Debug.Print Err.Number, dates.MarkerStyle
+End Sub
+
+Sub ReadMarkers()
+    With ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+        Debug.Print .MarkerStyle, .MarkerSize
+    End With
+End Sub
+
+Sub HideMarkers()
+    With ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+        .MarkerStyle = xlMarkerStyleNone
+        .MarkerSize = 2
+    End With
+End Sub
+
+Sub AutoMarkers()
+    ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1).MarkerStyle = xlMarkerStyleAutomatic
+End Sub
+"#;
+        let run = |book: &mut Document, name| {
+            run_workbook_macro(book, sheet, macro_source, name, &[]).unwrap().immediate_output
+        };
+        let reopen = |book: &Document, source: &ibis_formats::Source| {
+            let saved = source.save(book.presentation(), Default::default()).unwrap();
+            let opened = open(saved).unwrap();
+            (Document::new(opened.presentation), opened.source)
+        };
+        assert_eq!(
+            run(&mut workbook, "SetMarkers"),
+            ["5\t72", "1004\t72", "1004\t5", "1004\t5"]
+        );
+        let (mut workbook, source) = reopen(&workbook, &opened.source);
+        assert_eq!(run(&mut workbook, "ReadMarkers"), ["5\t72"]);
+        run(&mut workbook, "HideMarkers");
+        let (mut workbook, source) = reopen(&workbook, &source);
+        assert_eq!(run(&mut workbook, "ReadMarkers"), ["-4142\t2"]);
+        run(&mut workbook, "AutoMarkers");
+        let (mut workbook, _) = reopen(&workbook, &source);
+        assert_eq!(run(&mut workbook, "ReadMarkers"), ["-4105\t2"]);
     }
 
     #[test]

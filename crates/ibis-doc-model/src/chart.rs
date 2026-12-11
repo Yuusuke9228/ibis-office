@@ -245,6 +245,47 @@ pub enum MarkerSourceSymbol {
     Auto, Circle, Dash, Diamond, Dot, None, Picture, Plus, Square, Star, Triangle, Cross,
 }
 
+impl MarkerSourceSymbol {
+    pub fn as_ooxml_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Circle => "circle",
+            Self::Dash => "dash",
+            Self::Diamond => "diamond",
+            Self::Dot => "dot",
+            Self::None => "none",
+            Self::Picture => "picture",
+            Self::Plus => "plus",
+            Self::Square => "square",
+            Self::Star => "star",
+            Self::Triangle => "triangle",
+            Self::Cross => "x",
+        }
+    }
+
+    pub fn rendering_symbol(self) -> MarkerSymbol {
+        match self {
+            Self::None => MarkerSymbol::None,
+            Self::Square => MarkerSymbol::Square,
+            Self::Diamond => MarkerSymbol::Diamond,
+            Self::Triangle => MarkerSymbol::Triangle,
+            _ => MarkerSymbol::Circle,
+        }
+    }
+}
+
+impl From<MarkerSymbol> for MarkerSourceSymbol {
+    fn from(symbol: MarkerSymbol) -> Self {
+        match symbol {
+            MarkerSymbol::None => Self::None,
+            MarkerSymbol::Circle => Self::Circle,
+            MarkerSymbol::Square => Self::Square,
+            MarkerSymbol::Diamond => Self::Diamond,
+            MarkerSymbol::Triangle => Self::Triangle,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkerSource {
     /// None retains absent/val-less/unknown source symbol in opaque XML.

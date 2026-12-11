@@ -593,7 +593,7 @@ fn series_sp_pr(doc: &mut XmlDocument, ser: NodeId, c: &str) -> NodeId {
 }
 
 pub(crate) fn write_series_marker(doc: &mut XmlDocument, ser: NodeId, marker: Option<&ibis_doc_model::chart::Marker>, c: &str, a: &str) -> Result<(), Error> {
-    use ibis_doc_model::chart::MarkerSymbol;
+    use ibis_doc_model::chart::{MarkerSourceSymbol, MarkerSymbol};
     // ECMA-376 dml-chart.xsd: marker belongs to Line/Scatter/Radar series (Stock uses LineSer).
     if marker.is_some() && !doc.parent(ser).is_some_and(|p|matches!(doc.local_name(p),"lineChart"|"line3DChart"|"scatterChart"|"radarChart"|"stockChart")) {
         return Err(unsupported("この種類のグラフのマーカー"));
@@ -610,7 +610,7 @@ pub(crate) fn write_series_marker(doc: &mut XmlDocument, ser: NodeId, marker: Op
                 Some(x) => x,
                 None => {
                     let x = detached(doc, &format!("{c}marker"));
-                    let at = doc.elements(ser).find(|&x| ["dPt", "dLbls", "trendline", "errBars", "cat", "val", "smooth", "extLst"].contains(&doc.local_name(x)));
+                    let at = doc.elements(ser).find(|&x| ["dPt", "dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "smooth", "extLst"].contains(&doc.local_name(x)));
                     match at {
                         Some(p) => doc.insert_before(p, x),
                         None => {
@@ -621,31 +621,39 @@ pub(crate) fn write_series_marker(doc: &mut XmlDocument, ser: NodeId, marker: Op
                     x
                 }
             };
-            let sym_str = match m.symbol {
-                MarkerSymbol::None => "none",
-                MarkerSymbol::Circle => "circle",
-                MarkerSymbol::Square => "square",
-                MarkerSymbol::Diamond => "diamond",
-                MarkerSymbol::Triangle => "triangle",
+            let source_symbol = match &m.source {
+                Some(source) => source.symbol,
+                None => Some(MarkerSourceSymbol::from(m.symbol)),
             };
-            match doc.child(node, "symbol") {
-                Some(s) => doc.set_attr(s, "val", sym_str),
-                None => {
-                    let s = detached(doc, &format!("{c}symbol"));
-                    doc.set_attr(s, "val", sym_str);
-                    doc.insert(node, 0, s);
+            if let Some(symbol) = source_symbol {
+                match doc.child(node, "symbol") {
+                    Some(s) => doc.set_attr(s, "val", symbol.as_ooxml_str()),
+                    None => {
+                        let s = detached(doc, &format!("{c}symbol"));
+                        doc.set_attr(s, "val", symbol.as_ooxml_str());
+                        doc.insert(node, 0, s);
+                    }
                 }
             }
-            if m.symbol != MarkerSymbol::None {
+            if m.symbol != MarkerSymbol::None
+                || m.source.as_ref().and_then(|source| source.size).is_some()
+            {
                 match doc.child(node, "size") {
                     Some(s) => doc.set_attr(s, "val", &m.size.to_string()),
                     None => {
                         let s = detached(doc, &format!("{c}size"));
                         doc.set_attr(s, "val", &m.size.to_string());
-                        let at = doc.children(node).len();
-                        doc.insert(node, at, s);
+                        let after = doc.elements(node).find(|&child| matches!(doc.local_name(child), "spPr" | "extLst"));
+                        if let Some(after) = after {
+                            doc.insert_before(after, s);
+                        } else {
+                            let at = doc.children(node).len();
+                            doc.insert(node, at, s);
+                        }
                     }
                 }
+            }
+            if m.symbol != MarkerSymbol::None {
                 if let ibis_doc_model::Fill::Solid(color) = &m.fill {
                     let sp_pr = match doc.child(node, "spPr") {
                         Some(p) => p,

@@ -224,6 +224,7 @@ fn library_enum(name: &str) -> bool {
                 | "xldisplayblanksas"
                 | "xlaxistype"
                 | "xlaxisgroup"
+                | "xlmarkerstyle"
                 | "xlfileformat"
                 | "xlaxiscrosses"
                 | "xlscaletype"

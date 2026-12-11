@@ -1428,6 +1428,9 @@ impl SlideEditor {
                         series.marker = None;
                     } else if let Some(m) = series.marker.as_mut() {
                         m.symbol = symbol;
+                        if let Some(source) = &mut m.source {
+                            source.symbol = Some(symbol.into());
+                        }
                         if m.size == 0 {
                             m.size = 5;
                         }

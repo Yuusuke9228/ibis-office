@@ -1008,6 +1008,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Creator", "Long"),
                     property("Name", "String"),
                     property("PlotOrder", "Long"),
+                    property("MarkerStyle", "XlMarkerStyle"),
+                    property("MarkerSize", "Long"),
                     property("Formula", "String"),
                     property("FormulaLocal", "String"),
                     property("FormulaR1C1", "String"),
