@@ -893,6 +893,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     member("Application", Application),
                     property("ChartType", "XlChartType"),
+                    property("Evaluate", "(Name As Variant) As Variant"),
                     member("Parent", ChartObject),
                     member("ChartTitle", ChartTitle),
                     member("ChartArea", ChartArea),

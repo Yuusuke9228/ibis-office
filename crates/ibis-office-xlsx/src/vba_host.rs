@@ -9617,7 +9617,7 @@ impl Host for WorksheetHost<'_> {
             | ("pages", Some("MultiPage")) => &["collectionindex"],
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
-            | ("evaluate", Some("Worksheet" | "Application"))
+            | ("evaluate", Some("Worksheet" | "Application" | "Chart"))
             | ("intersect" | "union" | "goto" | "previousselections", Some("Application"))
             | ("inchestopoints" | "centimeterstopoints", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))

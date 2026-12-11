@@ -849,6 +849,32 @@ impl WorksheetHost<'_> {
             let slot = (object.0 - OBJECT_BASE) / 4;
             return self.series_collection(SeriesScope { chart: slot, group: None }, args);
         }
+        if matches!(kind, Kind::Chart) && name == "evaluate" {
+            if let [Value::Text(source)] = args {
+                let name = source.trim().to_ascii_lowercase();
+                let property = match name.as_str() {
+                    "legend" => Some("legend"),
+                    "chart title" => Some("charttitle"),
+                    "chart area" => Some("chartarea"),
+                    "plot area" => Some("plotarea"),
+                    _ => None,
+                };
+                if let Some(property) = property {
+                    return self.chart_member(object, property, &[]);
+                }
+                if let Some(index) = name
+                    .strip_prefix("series ")
+                    .and_then(|index| index.trim().parse::<i32>().ok())
+                {
+                    let chart = (object.0 - OBJECT_BASE) / 4;
+                    return self.series_collection(
+                        SeriesScope { chart, group: None },
+                        &[Value::Long(index)],
+                    );
+                }
+            }
+            return self.evaluate(sheet, args);
+        }
         if matches!(kind, Kind::Chart) && name == "setsourcedata" {
             return self.set_chart_source_data(sheet, id, args).map(Some);
         }
@@ -3786,6 +3812,34 @@ End Sub
                 [expected]
             );
         }
+    }
+
+    #[test]
+    fn vba_chart_evaluate_resolves_chart_objects_and_owning_sheet_cells() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub EvaluateChart()
+    Dim c As Chart
+    Set c = ActiveSheet.ChartObjects(1).Chart
+    c.HasLegend = True
+    c.HasTitle = True
+    Debug.Print c.Evaluate(Name:="Legend") Is c.Legend, c.[Plot Area] Is c.PlotArea
+    Debug.Print c.Evaluate("Chart Area") Is c.ChartArea, c.[Chart Title] Is c.ChartTitle
+    Debug.Print c.[Series 1] Is c.SeriesCollection(1)
+    Range("A10").Value = 37
+    Debug.Print c.[A10].Value, c.Evaluate("SUM(A10,5)")
+    On Error Resume Next
+    Debug.Print c.Evaluate()
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "EvaluateChart", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["True\tTrue", "True\tTrue", "True", "37\t42", "449"]
+        );
     }
 
     #[test]
