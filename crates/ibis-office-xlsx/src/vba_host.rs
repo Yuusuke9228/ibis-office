@@ -8706,7 +8706,7 @@ impl Host for WorksheetHost<'_> {
         &mut self, event: &HostEvent, succeeded: bool,
     ) -> Result<(), HostError> {
         self.finish_event(event, succeeded);
-        self.ranges.program_forms.finish_key_argument(event);
+        self.ranges.program_forms.finish_key_argument(event, succeeded);
         self.finish_program_form_focus(event, succeeded)
     }
 

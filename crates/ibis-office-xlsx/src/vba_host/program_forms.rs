@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     ops::{Deref, DerefMut},
-    sync::{Arc, Weak, atomic::{AtomicU64, Ordering}},
+    sync::{Arc, Weak, atomic::{AtomicI16, AtomicU64, Ordering}},
 };
 
 use ibis_doc_model::{Presentation, SlideId};
@@ -174,6 +174,7 @@ pub(super) struct Registry {
     by_target: BTreeMap<(u64, u64), ObjectHandle>,
     updating_focus: BTreeMap<u64, PendingFocus>,
     entering: BTreeMap<u64, PendingEnter>,
+    key_press_results: BTreeMap<u64, Arc<AtomicI16>>,
 }
 
 impl Registry {
@@ -216,6 +217,7 @@ impl Registry {
         self.instances.clear();
         self.updating_focus.clear();
         self.entering.clear();
+        self.key_press_results.clear();
         self.lifetimes.clear();
         self.by_target.clear();
         // Previously exposed handles cannot be reassigned to another object.
@@ -326,13 +328,19 @@ impl Registry {
         })
     }
 
-    pub(super) fn finish_key_argument(&mut self, event: &HostEvent) {
+    pub(super) fn finish_key_argument(&mut self, event: &HostEvent, succeeded: bool) {
         if let Some(id) = Self::event_instance(event)
             && let Some(Value::Object(object)) = event.arguments.first()
-            && let Some(form) = self.instances.get_mut(&id)
-            && form.return_integer.is_some_and(|(handle, _)| handle == *object)
         {
-            form.finish_key_event();
+            let code = self.instances.get_mut(&id)
+                .filter(|form| form.return_integer.is_some_and(|(handle, _)| handle == *object))
+                .and_then(|form| form.finish_key_event());
+            if let Some(result) = self.key_press_results.remove(&object.0)
+                && succeeded
+                && let Some(code) = code
+            {
+                result.store(code, Ordering::Relaxed);
+            }
         }
     }
 
@@ -460,6 +468,26 @@ impl WorksheetHost<'_> {
                     host.pending_events.push(HostEvent {
                         procedure,
                         arguments: vec![key, Value::Integer(shift)],
+                        route: None,
+                        context: None,
+                    });
+                    Ok(())
+                });
+            }
+            ModalFormAction::KeyPress { index, code, result } => {
+                return self.with_program_form(instance, |host| {
+                    let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
+                    if !form.control_enabled(index) || form.controls[index].editing.locked {
+                        return Ok(());
+                    }
+                    let procedure = format!("{}_KeyPress", form.controls[index].name);
+                    let key = form.begin_key_event(code)?;
+                    if let Value::Object(handle) = key {
+                        host.ranges.program_forms.key_press_results.insert(handle.0, result);
+                    }
+                    host.pending_events.push(HostEvent {
+                        procedure,
+                        arguments: vec![key],
                         route: None,
                         context: None,
                     });
