@@ -81,6 +81,8 @@ pub(crate) use page_setup::PAPER_SIZE_ENUM;
 mod protection;
 #[path = "vba_host/range_autofill.rs"]
 mod range_autofill;
+#[path = "vba_host/external_copy.rs"]
+mod external_copy;
 #[path = "vba_host/range_clipboard.rs"]
 pub(crate) mod range_clipboard;
 #[path = "vba_host/range_delete.rs"]

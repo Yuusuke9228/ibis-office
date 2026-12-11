@@ -61,12 +61,13 @@ pub(super) struct CopySource<'a> {
     pub(super) book_name: &'a str,
     pub(super) path: &'a Path,
     pub(super) sheet_name: &'a str,
+    pub(super) model: Arc<Presentation>,
 }
 
 struct OpenBook {
     path: PathBuf,
     name: String,
-    model: Presentation,
+    model: Arc<Presentation>,
     file_format: Result<i32, HostError>,
     code_name: Result<Option<String>, HostError>,
     worksheet_codes: Result<std::collections::BTreeMap<SlideId, String>, HostError>,
@@ -301,7 +302,7 @@ impl OpenWorkbooks {
                 worksheet_codes: opened.source.worksheet_vba_code_names()
                     .map(|names| names.into_iter().collect())
                     .map_err(|error| HostError::new(1004, error.to_string())),
-                model: opened.presentation,
+                model: Arc::new(opened.presentation),
             },
         ));
         Ok(Value::Object(object))
@@ -330,6 +331,7 @@ impl OpenWorkbooks {
             book_name: &book.name,
             path: &book.path,
             sheet_name: &tab.name,
+            model: Arc::clone(&book.model),
         })
     }
 
@@ -1099,7 +1101,13 @@ Sub Seed()
     Range("A1").Value2 = 6
     Range("A1").Font.Bold = True
     Range("B1").Formula = "=A1*3"
-    Range("C1").Formula = "=Sheet1!A1+1"
+    ThisWorkbook.Names.Add Name:="SourceLimit", RefersTo:="=Sheet1!$A$1"
+    Range("C1").Formula = "=SourceLimit+1"
+    Dim lookup As Worksheet
+    Set lookup = Worksheets.Add(After:=Worksheets(1))
+    lookup.Name = "Lookup"
+    lookup.Range("A1").Value2 = 40
+    Worksheets(1).Range("D1").Formula = "=Lookup!$A$1+2"
 End Sub
 "#;
         super::super::run_workbook_macro(&mut source, sheet, seed, "Seed", &[]).unwrap();
@@ -1128,6 +1136,8 @@ Sub CopyIn()
     Range("D2").Copy Destination:=origin.Range("A1")
     Debug.Print Err.Number, origin.Range("A1").Value2
     On Error GoTo 0
+    origin.Range("D1").Copy Destination:=Range("D3")
+    Debug.Print Range("D3").Value2, InStr(Range("D3").Formula, "Source.xlsx") > 0
     origin.Range("A1:B1").Copy
     external.Close
     Range("D5").Select
@@ -1138,7 +1148,7 @@ End Sub
         let output = super::super::run_workbook_macro(&mut workbook, sheet, code, "CopyIn", &[]).unwrap();
         assert_eq!(
             output.immediate_output,
-            ["6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6", "6\t18\tTrue"],
+            ["6\t=D2*3\t18\tTrue", "True", "6\t18\t7\tFalse", "1004\tTrue", "1004\t6", "42\tTrue", "6\t18\tTrue"],
         );
         let saved = local.source.save(workbook.presentation(), Default::default()).unwrap();
         let reopened = ibis_formats::open(saved).unwrap().presentation;
@@ -1149,6 +1159,10 @@ End Sub
         let linked = worksheet.cell(4, 4).unwrap();
         assert_eq!(linked.value, ibis_doc_model::CellValue::Number(18.));
         assert!(linked.formula.as_ref().unwrap().contains("Source.xlsx"));
+        let formula_copy = worksheet.cell(2, 3).unwrap();
+        assert_eq!(formula_copy.value, ibis_doc_model::CellValue::Number(42.));
+        assert!(formula_copy.formula.as_ref().unwrap().contains("Lookup"));
+        assert_eq!(link.sheets.len(), 2);
         assert!(workbook.undo());
         assert!(workbook.presentation().workbook.as_ref().unwrap().external_books.is_empty());
         assert_eq!(std::fs::read(input).unwrap(), bytes);

@@ -14,6 +14,7 @@ use crate::clipboard::{
 };
 use crate::fill::FillDirection;
 
+use super::external_copy::{ExternalRanges, LinkedSource, transferable_formula};
 use super::{
     MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, MAX_COLUMN, MAX_RANGE_COMBINATION_CHECKS, MAX_ROW,
     RangeObject, RangeView, WorksheetHost, address_flag, corners, ensure_writable, range_cells,
@@ -35,12 +36,6 @@ pub(super) struct CopiedRange {
     hyperlinks: Vec<Hyperlink>,
     conditional: Vec<ConditionalFormat>,
     linked_source: Option<LinkedSource>,
-}
-
-struct LinkedSource {
-    book: String,
-    path: std::path::PathBuf,
-    sheet: String,
 }
 
 impl RangeClipboard {
@@ -252,6 +247,7 @@ impl WorksheetHost<'_> {
             book: source.book_name.to_owned(),
             path: source.path.to_owned(),
             sheet: source.sheet_name.to_owned(),
+            model: source.model,
         });
         self.copy_clip(clip, arguments.first())
     }
@@ -477,43 +473,14 @@ impl WorksheetHost<'_> {
         source: &LinkedSource,
         clip: &Clip,
     ) -> Result<Option<Command>, HostError> {
-        use ibis_doc_model::{ExternalBook, ExternalSheet};
-        use std::path::Path;
-
-        let workbook = self.staged.presentation().workbook.as_ref()
-            .ok_or_else(|| HostError::new(1004, "Workbook is unavailable"))?;
+        let areas = ExternalRanges::for_cell_range(&source.sheet, clip.range);
         let cells = clip.cells.iter()
             .map(|cell| ((cell.orig_row, cell.orig_column), cell.cell.value.clone()))
+            .filter(|(_, value)| !value.is_empty())
             .collect();
-        let cached_sheet = ExternalSheet { name: source.sheet.clone(), cells };
-        let mut links = workbook.external_books.iter().enumerate();
-        if let Some((index, existing)) = links.find(|(_, existing)| {
-            !existing.broken && existing.name.eq_ignore_ascii_case(&source.book)
-        }) {
-            let folder = self.book_path.as_deref().and_then(|path| Path::new(path).parent());
-            let path = ibis_formats::link_path(&existing.path, folder);
-            if path.as_deref() != Some(source.path.as_path()) {
-                return Err(HostError::new(1004, "Another linked workbook has the same name"));
-            }
-            let mut sheets = existing.sheets.clone();
-            if let Some(sheet) = sheets.iter_mut().find(|sheet| sheet.name.eq_ignore_ascii_case(&source.sheet)) {
-                sheet.cells.retain(|&(row, column), _| !clip.range.contains_cell(row, column));
-                sheet.cells.extend(cached_sheet.cells);
-            } else {
-                sheets.push(cached_sheet);
-            }
-            return Ok((sheets != existing.sheets).then(|| {
-                Command::Sheet(SheetCommand::RefreshExternalBook { index, sheets })
-            }));
-        }
-        Ok(Some(Command::Sheet(SheetCommand::AddExternalBook {
-            book: ExternalBook {
-                name: source.book.clone(),
-                path: source.path.to_string_lossy().into_owned(),
-                sheets: vec![cached_sheet],
-                broken: false,
-            },
-        })))
+        self.plan_external_cache(source, &areas, vec![ibis_doc_model::ExternalSheet {
+            name: source.sheet.clone(), cells,
+        }])
     }
 
     fn capture_clip(&self, worksheet: SlideId, range: CellRange) -> Result<CopiedRange, HostError> {
@@ -734,22 +701,22 @@ impl WorksheetHost<'_> {
     ) -> Result<(CellPastePlan, usize), HostError> {
         let clip = &copied.clip;
         if clip.foreign {
-            let depends_on_workbook = |formula: &String| {
+            let depends_on_workbook = |formula: &String, qualify_sheets: bool| {
                 !ibis_calc::formula::parse(formula.trim_start_matches('='))
-                    .is_ok_and(|expr| portable_cell_formula(&expr))
+                    .is_ok_and(|expr| transferable_formula(&expr, qualify_sheets))
             };
             if matches!(
                 options.paste_type,
                 PasteType::All | PasteType::AllExceptBorders | PasteType::Formulas | PasteType::FormulasAndNumberFormats
             ) && clip.cells.iter().filter_map(|source| source.cell.formula.as_ref())
-                .any(depends_on_workbook)
+                .any(|formula| depends_on_workbook(formula, true))
             {
                 return Err(HostError::new(1004, "Use PasteSpecial Values for a formula with workbook-specific references"));
             }
             if matches!(
                 options.paste_type, PasteType::All | PasteType::AllExceptBorders | PasteType::Validation
             ) && clip.validations.iter().flat_map(|(_, rule)| [&rule.formula1, &rule.formula2])
-                .flatten().any(depends_on_workbook)
+                .flatten().any(|formula| depends_on_workbook(formula, false))
             {
                 return Err(HostError::new(1004, "Cannot paste validation with workbook-specific references"));
             }
@@ -776,6 +743,14 @@ impl WorksheetHost<'_> {
             return Ok((plan, 0));
         }
         validate_paste_targets(sheet, &plan.areas, plan.carries_contents)?;
+        let mut dependencies = ExternalRanges::default();
+        if let Some(external) = &copied.linked_source {
+            for cell in &mut plan.cells {
+                if let ibis_doc_model::CellInput::Formula(formula) = &mut cell.input {
+                    *formula = dependencies.rewrite_formula(formula, external);
+                }
+            }
+        }
         let mut text_bytes = plan
             .cells
             .iter()
@@ -793,28 +768,13 @@ impl WorksheetHost<'_> {
         if text_bytes > available_text {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
+        if let Some(external) = &copied.linked_source
+            && !dependencies.is_empty()
+            && let Some(link) = self.plan_external_cache(external, &dependencies, dependencies.cache(external)?)?
+        {
+            plan.prepend_external_link(link);
+        }
         Ok((plan, text_bytes))
-    }
-}
-
-fn portable_cell_formula(expr: &ibis_calc::formula::Expr) -> bool {
-    use ibis_calc::formula::Expr;
-
-    match expr {
-        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => true,
-        Expr::Ref(area) => area.sheet.is_none(),
-        Expr::Name { .. } | Expr::Structured { .. } | Expr::Invoke { .. } => false,
-        Expr::Array(rows) => rows.iter().flatten().all(portable_cell_formula),
-        Expr::Call { name, args } => {
-            ibis_calc::functions::table::function_info(name).is_some()
-                && args.iter().all(portable_cell_formula)
-        }
-        Expr::Union(areas) => areas.iter().all(portable_cell_formula),
-        Expr::Neg(inner) | Expr::Plus(inner) | Expr::Percent(inner)
-        | Expr::Implicit(inner) | Expr::Spill(inner) => portable_cell_formula(inner),
-        Expr::Binary(_, left, right) | Expr::Range(left, right) | Expr::Intersect(left, right) => {
-            portable_cell_formula(left) && portable_cell_formula(right)
-        }
     }
 }
 
