@@ -6,7 +6,9 @@ use ibis_doc_model::{
 };
 use ibis_vba::{HostError, ObjectHandle, Value};
 
-use crate::chart_edit::{category_axis, secondary_value_axis, series_axis, value_axis};
+use crate::chart_edit::{
+    category_axis_slot, secondary_value_axis_slot, series_axis_slot, value_axis_slot,
+};
 
 use super::super::range_format::{color_long, font_size, from_color_long};
 use super::super::{APPLICATION_OBJECT, XL_CREATOR_CODE, address_flag, range_geometry_argument};
@@ -89,15 +91,14 @@ pub(super) fn constant(name: &str) -> Option<i32> {
     })
 }
 
-fn axes(chart: &Chart) -> impl Iterator<Item = (usize, i32, i32)> + '_ {
-    let primary_category = category_axis(chart);
-    let primary_value = value_axis(chart);
-    let secondary_value = secondary_value_axis(chart);
+fn axis_slots(chart: &Chart) -> impl Iterator<Item = (usize, i32, i32)> + '_ {
+    let primary_category = category_axis_slot(chart, true);
+    let primary_value = value_axis_slot(chart, true);
+    let secondary_value = secondary_value_axis_slot(chart, true);
     let secondary_category = secondary_value.and_then(|value_index| {
         let value = &chart.axes[value_index];
         chart.axes.iter().enumerate().find_map(|(index, axis)| {
-            (!axis.deleted
-                && Some(index) != primary_category
+            (Some(index) != primary_category
                 && Some(index) != primary_value
                 && index != value_index
                 && (axis.cross_axis_id == Some(value.id) || value.cross_axis_id == Some(axis.id))
@@ -108,12 +109,34 @@ fn axes(chart: &Chart) -> impl Iterator<Item = (usize, i32, i32)> + '_ {
     [
         (primary_category, XL_CATEGORY, XL_PRIMARY),
         (primary_value, XL_VALUE, XL_PRIMARY),
-        (series_axis(chart), XL_SERIES_AXIS, XL_PRIMARY),
+        (series_axis_slot(chart, true), XL_SERIES_AXIS, XL_PRIMARY),
         (secondary_category, XL_CATEGORY, XL_SECONDARY),
         (secondary_value, XL_VALUE, XL_SECONDARY),
     ]
     .into_iter()
     .filter_map(|(index, kind, group)| Some((index?, kind, group)))
+}
+
+fn axes(chart: &Chart) -> impl Iterator<Item = (usize, i32, i32)> + '_ {
+    axis_slots(chart).filter(|&(index, _, _)| !chart.axes[index].deleted)
+}
+
+fn axis_slot(chart: &Chart, arguments: &[Value]) -> Result<Option<usize>, HostError> {
+    if arguments.len() > 2 {
+        return Err(HostError::new(450, "HasAxis takes up to two arguments"));
+    }
+    let Some(kind) = range_geometry_argument(arguments.first())? else {
+        return Err(HostError::new(449, "HasAxis requires Index1"));
+    };
+    let group = range_geometry_argument(arguments.get(1))?.unwrap_or(i64::from(XL_PRIMARY));
+    if !(1..=3).contains(&kind) || !(1..=2).contains(&group) {
+        return Err(axis_error());
+    }
+    Ok(axis_slots(chart)
+        .find(|&(_, actual_kind, actual_group)| {
+            i64::from(actual_kind) == kind && i64::from(actual_group) == group
+        })
+        .map(|(index, _, _)| index))
 }
 
 fn axis_error() -> HostError {
@@ -168,6 +191,47 @@ fn axis_object(slot: u64, index: usize, part: AxisPart) -> Result<Value, HostErr
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn chart_has_axis(&self, slot: u64, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let visible = axis_slot(chart, arguments)?.is_some_and(|index| !chart.axes[index].deleted);
+        Ok(Some(Value::Boolean(visible)))
+    }
+
+    pub(super) fn set_chart_has_axis(
+        &mut self,
+        slot: u64,
+        arguments: &[Value],
+        value: Value,
+    ) -> Result<(), HostError> {
+        let enabled = address_flag(Some(&value), false)?;
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        match axis_slot(chart, arguments)? {
+            Some(index) => self.set_chart_axis_visibility(slot, index, enabled),
+            None if !enabled => Ok(()),
+            None => Err(axis_error()),
+        }
+    }
+
+    fn set_chart_axis_visibility(&mut self, slot: u64, index: usize, visible: bool) -> Result<(), HostError> {
+        let (sheet, id) = self.ranges.charts[slot as usize];
+        self.require_drawing_edit(sheet)?;
+        let chart = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        if chart.ex.is_some() {
+            return Err(HostError::new(445, "Axis visibility is unavailable for this chart type"));
+        }
+        let deleted = !visible;
+        if chart.axes[index].deleted == deleted {
+            return Ok(());
+        }
+        let mut updated = chart.clone();
+        updated.axes[index].deleted = deleted;
+        self.write_drawing_command(Command::SetShapeKind {
+            slide: sheet,
+            shape: id,
+            kind: Box::new(ShapeKind::Chart(Box::new(updated))),
+        })
+    }
+
     pub(in crate::vba_host) fn axis_collection(&self, object: ObjectHandle) -> Option<u64> {
         let slot = object.0.checked_sub(COLLECTION_BASE)?;
         self.ranges
@@ -251,6 +315,10 @@ impl WorksheetHost<'_> {
         let axis = &chart.axes[index];
         if !args.is_empty() {
             return Err(HostError::new(450, "Axis properties take no arguments"));
+        }
+        if part == AxisPart::Axis && name == "delete" {
+            self.set_chart_axis_visibility(slot, index, false)?;
+            return Ok(Some(Value::Empty));
         }
         if part == AxisPart::Title {
             let heading = axis.title.as_ref().ok_or_else(axis_error)?;

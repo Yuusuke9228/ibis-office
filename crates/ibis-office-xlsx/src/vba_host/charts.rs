@@ -850,6 +850,9 @@ impl WorksheetHost<'_> {
         if matches!(kind, Kind::Chart) && name == "axes" {
             return self.chart_axes((object.0 - OBJECT_BASE) / 4, args);
         }
+        if matches!(kind, Kind::Chart) && name == "hasaxis" {
+            return self.chart_has_axis((object.0 - OBJECT_BASE) / 4, args);
+        }
         if matches!(kind, Kind::Embedded) && name == "delete" {
             return self.delete_embedded_charts(sheet, Some(id), args).map(Some);
         }
@@ -1147,6 +1150,9 @@ impl WorksheetHost<'_> {
             return self.set_chart_font_member(slot, part, name, args, value);
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
+        if matches!(kind, Kind::Chart) && name == "hasaxis" {
+            return self.set_chart_has_axis((object.0 - OBJECT_BASE) / 4, args, value);
+        }
         if !args.is_empty() {
             return Err(HostError::new(450, "Chart properties take no arguments"));
         }
@@ -3913,6 +3919,50 @@ End Sub
         let sheet = workbook.presentation().slides[0].id;
         let result = run_workbook_macro(&mut workbook, sheet, source, "ReadFonts", &[]).unwrap();
         assert_eq!(result.immediate_output, ["Arial\t13.5\tTrue\t3678732", "Revenue\tVerdana\t25"]);
+    }
+
+    #[test]
+    fn vba_chart_has_axis_removes_and_restores_classified_axes_across_xlsx_saves() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub HideAxes()
+    Dim c As Chart
+    Set c = ActiveSheet.ChartObjects(1).Chart
+    Debug.Print c.HasAxis(xlCategory), c.HasAxis(Index2:=xlPrimary, Index1:=xlValue)
+    c.HasAxis(xlCategory, xlPrimary) = False
+    Debug.Print c.HasAxis(xlCategory), c.HasAxis(xlValue), c.Axes.Count
+    c.Axes(xlValue).Delete
+    Debug.Print c.Axes.Count
+    On Error Resume Next
+    Debug.Print c.Axes(xlValue).Type
+    Debug.Print Err.Number
+End Sub
+
+Sub RestoreAxes()
+    With ActiveSheet.ChartObjects(1).Chart
+        Debug.Print .HasAxis(xlCategory), .HasAxis(xlValue), .Axes.Count
+        .HasAxis(xlValue, xlPrimary) = True
+        Debug.Print .HasAxis(xlCategory), .HasAxis(xlValue), .Axes.Count
+        .HasAxis(xlCategory) = True
+        Debug.Print .HasAxis(xlCategory), .HasAxis(xlValue), .Axes.Count
+    End With
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "HideAxes", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue", "False\tTrue\t1", "0", "1004"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let opened = open(saved).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "RestoreAxes", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["False\tFalse\t0", "False\tTrue\t1", "True\tTrue\t2"]);
+        let saved = opened.source.save(workbook.presentation(), Default::default()).unwrap();
+        let reopened = open(saved).unwrap();
+        let chart = super::chart_shapes(&reopened.presentation.slides[0]).next().unwrap();
+        let ShapeKind::Chart(chart) = &chart.kind else { panic!("expected worksheet chart") };
+        assert_eq!(chart.axes.iter().filter(|axis| !axis.deleted).count(), 2);
     }
 
     #[test]

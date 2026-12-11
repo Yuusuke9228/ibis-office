@@ -9703,6 +9703,7 @@ impl Host for WorksheetHost<'_> {
             ("add", Some("ChartObjects")) => &["left", "top", "width", "height"],
             ("setsourcedata", Some("Chart")) => &["source", "plotby"],
             ("axes", Some("Chart")) | ("item", Some("Axes")) => &["type", "axisgroup"],
+            ("hasaxis", Some("Chart")) => &["index1", "index2"],
             ("move" | "copy", Some("Worksheet")) => &["before", "after"],
             ("paste", Some("Worksheet")) => &["destination", "link"],
             ("add", Some("Names")) => &[

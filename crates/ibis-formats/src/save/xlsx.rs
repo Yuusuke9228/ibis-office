@@ -4465,6 +4465,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
         e.format = n.format.clone();
         e.format_source_linked = n.format_source_linked;
         e.log_base = n.log_base;
+        e.deleted = n.deleted;
         e.gridlines = n.gridlines.clone();
         e.minor_gridlines = n.minor_gridlines.clone();
         e.title = n.title.clone();
@@ -4793,7 +4794,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
     if old.plot_border!=new.plot_border {super::chart_format::area(doc,plot,None,Some(new.plot_border.as_ref()),&c,&a,&["txPr","extLst"])?;}
     for (o, n) in old.axes.iter().zip(&new.axes) {
         if (o.min, o.max, o.major_unit, o.minor_unit, o.display_unit, o.log_base, &o.gridlines, &o.minor_gridlines, &o.title, o.reversed, o.crosses, o.crosses_at) == (n.min, n.max, n.major_unit, n.minor_unit, n.display_unit, n.log_base, &n.gridlines, &n.minor_gridlines, &n.title, n.reversed, n.crosses, n.crosses_at)
-            && o.date == n.date && o.text==n.text && o.line==n.line
+            && o.date == n.date && o.text==n.text && o.line==n.line && o.deleted == n.deleted
             && o.format == n.format && o.format_source_linked == n.format_source_linked
         {
             continue;
@@ -4802,6 +4803,16 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
             matches!(doc.local_name(x), "valAx" | "catAx" | "dateAx" | "serAx") && doc.child(x, "axId").and_then(|i| doc.attr(i, "val")).and_then(|v| v.parse::<u32>().ok()) == n.source_id
         });
         let Some(axis) = axis else { return Err(unsupported("このグラフの軸")) };
+        if o.deleted != n.deleted {
+            let value = if n.deleted { "1" } else { "0" };
+            if let Some(delete) = doc.child(axis, "delete") {
+                doc.set_attr(delete, "val", value);
+            } else {
+                let delete = valued(doc, "delete", value);
+                place(doc, axis, delete, &["axPos"]);
+            }
+        }
+
         if o.format != n.format || o.format_source_linked != n.format_source_linked {
             let format = match doc.child(axis, "numFmt") {
                 Some(node) => node,
