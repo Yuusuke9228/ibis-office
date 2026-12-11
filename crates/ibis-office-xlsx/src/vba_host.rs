@@ -1037,6 +1037,11 @@ fn is_return_integer(object: ObjectHandle) -> bool {
         && !form_viewport::is_return_single(object)
 }
 
+fn is_form_event_value(object: ObjectHandle) -> bool {
+    is_return_integer(object) || program_forms::is_return_boolean(object)
+        || form_viewport::is_return_single(object)
+}
+
 impl RuntimeControl {
     pub(crate) fn page(parent: usize, tab: &FormTab, width: f64, height: f64) -> Self {
         Self {
@@ -11063,7 +11068,7 @@ impl Host for WorksheetHost<'_> {
         object: ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if program_forms::is_return_boolean(object) && arguments.is_empty() {
+        if is_form_event_value(object) && arguments.is_empty() {
             return self.member(object, "value", arguments);
         }
         if matches!(self.ranges.file_system_objects.folder_object_type(object), Some("Files" | "Folders")) {
@@ -11174,7 +11179,7 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
-        if program_forms::is_return_boolean(object) && arguments.is_empty() {
+        if is_form_event_value(object) && arguments.is_empty() {
             return self.set_member(object, "value", arguments, value);
         }
         if self.ranges.opened_workbooks.class(object).is_some() {
@@ -12068,13 +12073,13 @@ Sub ScrollContainers()
 End Sub
 Private Sub Frame1_Scroll(ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
     If ActionX = fmScrollActionPropertyChange Then Exit Sub
-    Debug.Print ActionX, RequestDx, ActualDx.Value
-    ActualDx.Value = 0
+    Debug.Print ActionX, RequestDx, CSng(ActualDx)
+    ActualDx = 0
 End Sub
 Private Sub MultiPage1_Scroll(ByVal Index As Long, ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
     If ActionY = fmScrollActionPropertyChange Then Exit Sub
-    Debug.Print Index, ActionY, ActualDy.Value
-    ActualDy.Value = -5
+    Debug.Print Index, ActionY, CSng(ActualDy)
+    ActualDy = -5
 End Sub
 Sub FocusControls()
     Input1.SetFocus

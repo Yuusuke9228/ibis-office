@@ -4845,7 +4845,7 @@ Private previous As MSForms.ReturnInteger
 
 Private Sub EditBox_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As MSForms.fmShiftState)
     Range("A1") = Range("A1").Value * 10 + 1
-    Range("B1") = KeyCode.Value
+    Range("B1") = CInt(KeyCode)
     Range("C1") = Shift
     If KeyCode = vbKeyDelete Then KeyCode = 0
     If KeyCode = VBA.vbKeyF2 Then
@@ -4862,7 +4862,7 @@ End Sub
 
 Private Sub EditBox_KeyPress(ByVal KeyANSI As MSForms.ReturnInteger)
     Range("A1") = Range("A1").Value * 10 + 2
-    If KeyANSI = vbKeyA Then KeyANSI.Value = vbKeyZ
+    If KeyANSI = vbKeyA Then KeyANSI = vbKeyZ
     If KeyANSI = vbKeyBack Then KeyANSI = 0
 End Sub
 
