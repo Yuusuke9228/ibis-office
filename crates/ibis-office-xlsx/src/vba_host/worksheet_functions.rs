@@ -1449,6 +1449,39 @@ End Sub
     }
 
     #[test]
+    fn vba_worksheet_textjoin_and_concat_preserve_range_order_and_error_modes() {
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub ProbeTextJoin()
+    Dim wf As WorksheetFunction
+    Set wf = Application.WorksheetFunction
+    Range("A1").Value2 = "甲"
+    Range("A3").Value2 = "乙"
+    Dim data As Variant
+    data = Array("丙", 40)
+    Debug.Print wf.TextJoin(Arg3:=Range("A1:A3"), Arg1:="|", Arg2:=True, Arg4:=data)
+    Debug.Print Application.TextJoin(":", False, Range("A1:A3"))
+    Debug.Print wf.Concat(Arg1:=Range("A1:A3"), Arg2:=data), VarType(wf.Concat("plain"))
+    Debug.Print wf.TextJoin(Array("+", "-"), True, Array("one", "two", "three", "four"))
+    Debug.Print IsError(Application.Concat(String$(20000, "a"), String$(20000, "b")))
+    On Error Resume Next
+    Debug.Print wf.TextJoin("|", True, CVErr(2042))
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print wf.TextJoin("|", False)
+    Debug.Print Err.Number
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "ProbeTextJoin", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["甲|乙|丙|40", "甲::乙", "甲乙丙40\t8", "one+two-three+four", "True", "1004", "449"],
+        );
+    }
+
+    #[test]
     fn vba_worksheet_text_functions_bind_arguments_and_report_calculation_errors() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;

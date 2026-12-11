@@ -410,6 +410,8 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("EnableEvents", "Boolean"),
                     property("DisplayAlerts", "Boolean"),
                     property("StatusBar", "Variant"),
+                    property("TextJoin", "(Arg1, Arg2, Arg3, [Arg4], ...) As Variant"),
+                    property("Concat", "(Arg1, [Arg2], ...) As Variant"),
                     property("CutCopyMode", "XlCutCopyMode"),
                     property("Goto", "([Reference], [Scroll])"),
                     property("PreviousSelections", "([Index]) As Variant"),
