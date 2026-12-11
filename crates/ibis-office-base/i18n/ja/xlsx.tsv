@@ -3291,6 +3291,11 @@ xlsx.vba-form-keep-focus-in-copy	コピーではクリック時にフォーカ�
 xlsx.vba-debug-change-on-copy	コピーでChangeイベントをデバッグ
 xlsx.vba-debug-change-and-apply	Changeを再現してブックに反映
 xlsx.vba-debug-no-change-handler	選択したシートにChangeイベントハンドラーがありません。
+xlsx.vba-live-change-trace-next	次の実編集のChangeを記録
+xlsx.vba-live-change-trace-cancel	Changeの記録を取り消す
+xlsx.vba-live-change-trace-armed	次にシートを編集したとき、実際に動くChangeハンドラーを記録します。
+xlsx.vba-live-change-trace-cancelled	Changeの記録を取り消しました。
+xlsx.vba-live-change-trace	実編集時のChangeトレース
 xlsx.vba-debug-selection-on-copy	コピーでSelectionChangeイベントをデバッグ
 xlsx.vba-debug-no-selection-handler	選択したシートにSelectionChangeイベントハンドラーがありません。
 xlsx.vba-debug-selection-target	SelectionChangeを再現する前に、対象のシートでセルを選択してください。

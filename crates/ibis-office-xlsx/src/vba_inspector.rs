@@ -206,6 +206,7 @@ pub(crate) struct VbaInspector {
     project_search: Option<project_search::Panel>,
     output: Entity<TextareaState>,
     trace_display: bool,
+    live_change_trace: Option<AnyWindowHandle>,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
     debug_input: Option<crate::vba_editor::debug_input::Prompt>,
     debug_message: Option<crate::vba_editor::debug_input::MessagePrompt>,
@@ -462,6 +463,7 @@ impl SlideEditor {
             project_search: None,
             output,
             trace_display: false,
+            live_change_trace: None,
             debug_run: None,
             debug_input: None,
             debug_message: None,
@@ -1169,7 +1171,8 @@ impl SlideEditor {
     fn toggle_workbook_vba_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.wb_mut().panels.vba_events.take().is_some() {
             self.status = Some(text("_shell.workbook-macro-events-off"));
-            if let Some(panel) = self.wb().panels.vba_inspector.as_ref() {
+            if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
+                panel.live_change_trace = None;
                 panel.output.update(cx, |output, cx| {
                     output.set_value(text("_shell.workbook-macro-events-off"), window, cx)
                 });
@@ -1501,15 +1504,39 @@ impl SlideEditor {
             return;
         };
         events.runtime.set_selection(self.vba_current_selection());
+        let observer = if targets.iter().any(|(worksheet, target)| !target.is_empty() && events.has_change_handler_on(*worksheet)) {
+            self.wb_mut().panels.vba_inspector.as_mut()
+                .filter(|panel| panel.debug_run.is_none())
+                .and_then(|panel| panel.live_change_trace.take().map(|window| (window, panel.output.clone())))
+        } else {
+            None
+        };
+        let mut trace = observer.as_ref().map(|_| debugging::LiveChangeTrace::default());
+        let mut failure = None;
         for (worksheet, target) in targets {
-            if let Err(error) = events.change(&mut self.document, worksheet, target) {
-                self.status = Some(error.into());
+            let result = if let Some(trace) = trace.as_mut().filter(|_| events.has_change_handler_on(worksheet)) {
+                trace.record_target(&self.document, worksheet, &target);
+                events.change_with_debugger(&mut self.document, worksheet, target, Some(trace))
+            } else {
+                events.change(&mut self.document, worksheet, target)
+            };
+            if let Err(error) = result {
+                self.status = Some(error.clone().into());
+                failure = Some(error);
                 break;
             }
         }
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
+        if let Some((trace, (window, output))) = trace.zip(observer) {
+            let message = trace.into_output(failure.as_deref());
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    output.update(cx, |output, cx| output.set_value(message, window, cx));
+                });
+            });
+        }
     }
 
     pub(crate) fn vba_calculation_events_active(&self) -> bool {
@@ -2379,6 +2406,18 @@ impl SlideEditor {
                                     .disabled(self.is_read_only() || panel.debug_run.is_some() || panel.live.is_some())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.debug_inspected_selection_on_copy(window, cx);
+                                    })),
+                            )
+                            .child(
+                                crate::shell::chrome::action_button("vba-trace-live-change")
+                                    .label(text(if panel.live_change_trace.is_some() {
+                                        "xlsx.vba-live-change-trace-cancel"
+                                    } else {
+                                        "xlsx.vba-live-change-trace-next"
+                                    }))
+                                    .disabled(self.is_read_only() || !self.vba_sheet_events_active() || panel.debug_run.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_live_change_trace(window, cx);
                                     })),
                             )
                         })
@@ -4386,14 +4425,25 @@ impl WorkbookEvents {
         worksheet: ibis_doc_model::SlideId,
         target: Vec<ibis_doc_model::CellRange>,
     ) -> Result<(), String> {
-        self.dispatch(
+        self.change_with_debugger(document, worksheet, target, None)
+    }
+
+    fn change_with_debugger(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        worksheet: ibis_doc_model::SlideId,
+        target: Vec<ibis_doc_model::CellRange>,
+        debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
+    ) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        self.runtime.dispatch_inner(
             document,
             worksheet,
-            "Worksheet_Change",
-            "Workbook_SheetChange",
-            target,
-            true,
-        )
+            WorkbookExecution::Event { procedures: ("Worksheet_Change", "Workbook_SheetChange"), target, amend: true },
+            &mut self.sheets, self.workbook.as_mut(), &mut self.enabled, debugger, None,
+        ).map(|_| ()).map_err(|error| error.to_string())
     }
 
     fn workbook_callback(
@@ -4560,6 +4610,13 @@ impl WorkbookEvents {
     fn has_change_handler(&self) -> bool {
         self.enabled
             && (self.sheets.values().any(|sheet| sheet.has_procedure("Worksheet_Change"))
+                || self.workbook.as_ref().is_some_and(|book| book.has_procedure("Workbook_SheetChange"))
+                || self.has_application_events())
+    }
+
+    fn has_change_handler_on(&self, worksheet: ibis_doc_model::SlideId) -> bool {
+        self.enabled
+            && (self.sheets.get(&worksheet).is_some_and(|sheet| sheet.has_procedure("Worksheet_Change"))
                 || self.workbook.as_ref().is_some_and(|book| book.has_procedure("Workbook_SheetChange"))
                 || self.has_application_events())
     }

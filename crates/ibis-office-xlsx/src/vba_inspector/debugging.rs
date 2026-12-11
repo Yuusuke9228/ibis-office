@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::sync::{Arc, mpsc::TryRecvError};
+use std::{cell::Cell, fmt::Write as _, rc::Rc};
 
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{EditorState, RopeExt as _, TextDecorationCollection};
 use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::*;
-use ibis_doc_model::{Command, Document, Presentation};
-use ibis_vba::{AutomationClass, DebugAction, MessageBoxResult, SourceRange};
+use ibis_doc_model::{CellRange, Command, Document, Presentation, SlideId};
+use ibis_vba::{AutomationClass, DebugAction, DebugLocation, DebugStop, Debugger, ExecutionTrace, MessageBoxResult, SourceRange, TraceEvent, TraceKind};
 
 use super::form_canvas::VbaFormCanvasExtSuper as _;
 use super::project_search::{self, VbaProjectSearchExtCrate as _};
@@ -35,6 +36,79 @@ struct DebugEdits {
     commands: Vec<Command>,
     result: Presentation,
     selection: Option<crate::vba_host::WorkbookSelection>,
+}
+
+#[derive(Default)]
+pub(super) struct LiveChangeTrace {
+    targets: Vec<String>,
+    trace: ExecutionTrace,
+    truncated: Cell<bool>,
+}
+
+impl LiveChangeTrace {
+    pub(super) fn record_target(&mut self, document: &Document, worksheet: SlideId, target: &[CellRange]) {
+        if self.targets.len() >= 32 {
+            self.truncated.set(true);
+            return;
+        }
+        let name = ibis_doc_model::sheet_calc::worksheet_tabs(document.presentation())
+            .find_map(|(id, name)| (id == Some(worksheet)).then_some(name))
+            .unwrap_or("");
+        let cell = |row: u32, column: u32| format!("{}{}",
+            crate::sheet_ui::column_letters(column.min(crate::sheet_ui::MAX_COLUMNS - 1)),
+            row.min(crate::sheet_ui::MAX_ROWS - 1) + 1,
+        );
+        let ranges: Vec<_> = target.iter().take(8).map(|area| {
+            let first = cell(area.first_row, area.first_column);
+            if area.first_row == area.last_row && area.first_column == area.last_column {
+                first
+            } else {
+                format!("{first}:{}", cell(area.last_row, area.last_column))
+            }
+        }).collect();
+        self.targets.push(format!("{name}!{}", ranges.join(",")));
+        if target.len() > ranges.len() {
+            self.truncated.set(true);
+        }
+    }
+
+    pub(super) fn into_output(mut self, error: Option<&str>) -> String {
+        self.trace.truncated |= self.truncated.get();
+        let mut output = text("xlsx.vba-live-change-trace").to_string();
+        for target in self.targets {
+            let _ = write!(output, "\n{target}");
+        }
+        output.push('\n');
+        output.push_str(&super::format_execution_trace(&self.trace));
+        if let Some(error) = error {
+            let _ = write!(output, "\n{error}");
+        }
+        output
+    }
+}
+
+impl Debugger for LiveChangeTrace {
+    fn has_breakpoint(&self, _: DebugLocation<'_>) -> bool {
+        let has_capacity = self.trace.events.len() < 128;
+        if !has_capacity {
+            self.truncated.set(true);
+        }
+        has_capacity
+    }
+
+    fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+        let location = stop.location;
+        self.trace.events.push(TraceEvent {
+            procedure: Rc::from(location.procedure),
+            module: location.module.map(Rc::from),
+            depth: location.depth,
+            location: Some(location.range),
+            kind: TraceKind::Statement,
+            locals_truncated: stop.locals_truncated || stop.locals.len() > 12,
+            locals: stop.locals.into_iter().take(12).collect(),
+        });
+        DebugAction::Continue
+    }
 }
 
 fn apply_debug_edits(
@@ -215,6 +289,25 @@ fn debug_event(
 
 #[ibis_office_macros::editor_ext(VbaInspectorDebugExt)]
 impl SlideEditor {
+    pub(crate) fn toggle_live_change_trace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() || !self.vba_sheet_events_active() {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        if panel.debug_run.is_some() {
+            return;
+        }
+        let message = if panel.live_change_trace.take().is_some() {
+            "xlsx.vba-live-change-trace-cancelled"
+        } else {
+            panel.live_change_trace = Some(window.window_handle());
+            "xlsx.vba-live-change-trace-armed"
+        };
+        panel.trace_display = true;
+        panel.output.update(cx, |output, cx| output.set_value(text(message), window, cx));
+        cx.notify();
+    }
+
     fn start_inspected_debugger(
         &mut self,
         launch: debugger::Launch,
@@ -1023,6 +1116,96 @@ mod tests {
         project_loader,
     };
     use std::time::Duration;
+
+    #[test]
+    fn vba_live_change_trace_observes_real_cell_entry_once_and_preserves_undo() {
+        use super::VbaInspectorDebugExtCrate as _;
+        use crate::cell_edit::EditMode;
+        use crate::ext::*;
+        use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
+        use gpui_kit::{AppContext as _, Context, HeadlessAppContext, NoopTextSystem, px, size};
+        use ibis_doc_model::CellValue;
+        use ibis_formats::Kind;
+
+        static DRIVER: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &DRIVER)];
+        app_hooks::register(app_hooks::AppHooks { app_init: gpui_kit::component::init, drivers: &DRIVERS });
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let home = app.open_window(size(px(900.), px(600.)), |window, cx| {
+            cx.new(|cx| SlideEditor::new(ibis_formats::blank(Kind::Workbook), window, cx))
+        }).unwrap();
+        let module = |name: &str, source: &str| Module {
+            code_page: 1252, compiler_constants: Arc::default(), name: name.into(), kind: ModuleKind::Document,
+            source: source.into(), draft: None, read_only: false, design: None, form_objects: None,
+        };
+        let modules = [module("Sheet1", r#"
+Private calls As Long
+Private Sub Worksheet_Change(ByVal Target As Range)
+    Dim count As Long
+    calls = calls + 1
+    count = calls
+    Application.EnableEvents = False
+    Range("E1").Value2 = count
+    Application.EnableEvents = True
+    Debug.Print "sheet:" & Target.Address & ":" & count
+End Sub
+"#), module("ThisWorkbook", r#"
+Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
+    Debug.Print "book:" & Target.Address & ":" & Sh.Range("E1").Value2
+End Sub
+"#)];
+        let edit = |editor: &mut SlideEditor, column, row, value, cx: &mut Context<SlideEditor>| {
+            editor.set_cell(column, row);
+            editor.begin_cell_edit(EditMode::Edit, false, cx);
+            editor.replace_cell_text(0, 0, value, cx);
+            editor.commit_cell_edit(cx);
+        };
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                editor.open_vba_inspector(window, cx);
+                let sheet = editor.current_slide;
+                let events = super::super::build_workbook_events(
+                    &modules, &[(sheet, "Sheet1".into())], Some(1), &[], Default::default(),
+                ).unwrap();
+                editor.wb_mut().panels.vba_events = Some(events);
+                edit(editor, 0, 0, "10", cx);
+                editor.toggle_live_change_trace(window, cx);
+                editor.wb_mut().panels.vba_events.as_mut().unwrap().enabled = false;
+                edit(editor, 1, 1, "20", cx);
+                assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().live_change_trace.is_some());
+                editor.wb_mut().panels.vba_events.as_mut().unwrap().enabled = true;
+                let undo_before = editor.document.undo_len();
+                edit(editor, 2, 2, "30", cx);
+                assert_eq!(editor.document.undo_len(), undo_before + 1);
+                let (_, sheet) = editor.current_sheet().unwrap();
+                assert_eq!(sheet.cell(2, 2).unwrap().value, CellValue::Number(30.));
+                assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Number(2.));
+                assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().live_change_trace.is_none());
+                let events = editor.wb().panels.vba_events.as_ref().unwrap();
+                assert_eq!(events.runtime.event_output(), "sheet:$A$1:1\nbook:$A$1:1\nsheet:$C$3:2\nbook:$C$3:2");
+            }).unwrap();
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            home.update(cx, |editor, _, cx| {
+                let output = editor.wb().panels.vba_inspector.as_ref().unwrap().output.clone();
+                let recorded = output.read(cx).value().to_string();
+                assert!(recorded.contains("!C3"), "{recorded}");
+                assert!(recorded.contains("count = 2"), "{recorded}");
+                let lower = recorded.to_ascii_lowercase();
+                assert!(lower.find("worksheet_change").unwrap() < lower.find("workbook_sheetchange").unwrap());
+                assert!(!recorded.contains("!B2"));
+                edit(editor, 3, 3, "40", cx);
+                assert_eq!(output.read(cx).value().as_str(), recorded);
+                assert_eq!(editor.current_sheet().unwrap().1.cell(0, 4).unwrap().value, CellValue::Number(3.));
+                editor.document.undo();
+                let (_, sheet) = editor.current_sheet().unwrap();
+                assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Number(2.));
+                assert!(sheet.cell(3, 3).is_none_or(|cell| cell.value == CellValue::Empty));
+            }).unwrap();
+        });
+    }
 
     #[test]
     fn vba_debug_edits_replay_once_and_reject_a_changed_workbook() {
