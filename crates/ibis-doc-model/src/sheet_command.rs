@@ -2352,29 +2352,36 @@ fn recalculate_after_edit(
     undo: &mut Undo,
 ) -> Result<(), EditError> {
     let d1904 = date1904(presentation);
-    let (results, slides) = {
-        let view = crate::sheet_calc::BookView::new(presentation);
+    let (results, pending, slides) = {
+        let view = BookView::new(presentation);
         let Some(index) = view.index_of_slide(slide) else { return Ok(()) };
         let cells: Vec<_> = changed.iter().map(|&(r, c)| (index, r, c)).collect();
-        let results = view.recalculate(&cells);
-        let count = results.iter().map(|r| r.cell.0 + 1).max().unwrap_or(0);
+        let (results, pending) = if mode == CalcMode::Manual {
+            view.recalculate_edited_formulas(&cells)
+        } else {
+            (view.recalculate(&cells), Vec::new())
+        };
+        let count = results.iter().map(|r| r.cell.0 + 1).chain(pending.iter().map(|cell| cell.0 + 1)).max().unwrap_or(0);
         let slides: Vec<Option<SlideId>> = (0..count).map(|i| view.worksheet_id(i)).collect();
-        (results, slides)
+        (results, pending, slides)
     };
+    for cells in pending.chunk_by(|left, right| left.0 == right.0) {
+        let Some(Some(target)) = slides.get(cells[0].0).copied() else { continue };
+        let sheet = sheet_metadata_mut(presentation, target)?;
+        for &(_, row, column) in cells {
+            if !sheet.formula_calculation_is_pending(row, column)
+                && sheet.cell(row, column).is_some_and(|cell| cell.formula.is_some())
+            {
+                undo.remember_pending_calculation(target, sheet);
+                sheet.set_formula_calculation_pending(row, column, true);
+            }
+        }
+    }
     let mut follow: Vec<(usize, u32, u32)> = Vec::new();
     for r in results {
         let (sheet_index, row, column) = r.cell;
         let Some(Some(target)) = slides.get(sheet_index).copied() else { continue };
-        let edited = target == slide && changed.contains(&(row, column));
-        // In manual calculation mode, do not update dependent formula cells.
-        if mode == CalcMode::Manual && !edited {
-            let sheet = sheet_metadata_mut(presentation, target)?;
-            if !sheet.formula_calculation_is_pending(row, column) && sheet.cell(row, column).is_some_and(|cell| cell.formula.is_some()) {
-                undo.remember_pending_calculation(target, sheet);
-                sheet.set_formula_calculation_pending(row, column, true);
-            }
-            continue;
-        }
+        let edited = mode == CalcMode::Manual || target == slide && changed.contains(&(row, column));
         // The picture IMAGE asks for (kept apart from the value, which stays as it was).
         if crate::sheet_calc::worksheet_by_id(presentation, target).is_some_and(|s| s.web_images.get(&(row, column)) != r.image.as_ref()) {
             let sheet = sheet_mut(presentation, target)?;

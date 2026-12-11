@@ -703,7 +703,7 @@ impl DependencyIndex {
     /// Calculate again what depends on `changed` cells using the precomputed index.
     pub fn recalculate(&self, book: &dyn Book, changed: &[CellId]) -> Vec<Recalculated> {
         let dirty = self.find_dirty(changed);
-        self.recalculate_set(book, dirty)
+        self.recalculate_set(book, dirty, None)
     }
 
     /// Calculate exactly `cells` (each after the cells it refers to), not what
@@ -711,27 +711,65 @@ impl DependencyIndex {
     /// of the book being as the file has it.
     pub fn calculate_only(&self, book: &dyn Book, cells: &[CellId]) -> Vec<Recalculated> {
         let dirty: HashSet<CellId> = cells.iter().copied().filter(|c| self.parsed.contains_key(c)).collect();
-        self.recalculate_set(book, dirty)
+        self.recalculate_set(book, dirty, None)
     }
 
-    fn recalculate_set(&self, book: &dyn Book, dirty: HashSet<CellId>) -> Vec<Recalculated> {
+    /// For a manual edit, calculate the edited formulas and return the other
+    /// affected cells as pending without publishing new values for them.
+    pub fn recalculate_edited_formulas(
+        &self,
+        book: &dyn Book,
+        changed: &[CellId],
+    ) -> (Vec<Recalculated>, Vec<CellId>) {
+        let dirty = self.find_dirty(changed);
+        let mut edited: Vec<_> = changed.iter().copied().filter(|cell| dirty.contains(cell)).collect();
+        edited.sort_unstable();
+        edited.dedup();
+        let mut pending: Vec<_> = dirty.iter().copied()
+            .filter(|cell| edited.binary_search(cell).is_err())
+            .collect();
+        pending.sort_unstable();
+        let results = if edited.is_empty() {
+            Vec::new()
+        } else {
+            self.recalculate_set(book, dirty, Some(edited))
+        };
+        (results, pending)
+    }
+
+    fn recalculate_set(
+        &self,
+        book: &dyn Book,
+        dirty: HashSet<CellId>,
+        edited: Option<Vec<CellId>>,
+    ) -> Vec<Recalculated> {
         if dirty.is_empty() {
             return Vec::new();
         }
 
-        let recalc = Recalc::new(dirty.clone(), self.parsed.clone(), self.ast_cache.clone());
+        // A dirty spill can change cells outside the static dependency graph.
+        // Retain full calculation order for spills and iterative dynamic
+        // references so edited formulas see the same unpublished values.
+        let restricted = edited.is_some() && !dirty.iter().any(|&(sheet, row, column)| {
+            book.dynamic(sheet, row, column) || book.legacy_array(sheet, row, column)
+                || book.iterate() && self.deps.get(&(sheet, row, column)).is_some_and(|deps| deps.volatile)
+        });
+        let ordered: std::collections::BTreeSet<CellId> = dirty.iter().copied().collect();
+        let mut worklist = if restricted {
+            edited.as_ref().unwrap().clone()
+        } else {
+            ordered.iter().copied().collect()
+        };
+        let recalc = Recalc::new(dirty, self.parsed.clone(), self.ast_cache.clone());
 
-        let mut dirty_cells: Vec<CellId> = dirty.iter().copied().collect();
-        dirty_cells.sort();
-
-        // Construct adjacency graph among dirty cells only
-        // (Each area looks up the dirty cells inside it in an ordered index, rather
-        // than testing every dirty cell: a workbook of tens of thousands of formulas
-        // took quadratic time.)
-        let ordered: std::collections::BTreeSet<CellId> = dirty_cells.iter().copied().collect();
-        let mut adj: HashMap<CellId, Vec<CellId>> = HashMap::with_capacity(dirty_cells.len());
-        for &cell in &dirty_cells {
-            let mut neighbors: Vec<CellId> = Vec::new();
+        // An edited formula may read dirty precedents. Include only the
+        // necessary graph in the ordinary manual case, retaining SCC handling.
+        let mut adj: HashMap<CellId, Vec<CellId>> = HashMap::with_capacity(worklist.len());
+        while let Some(cell) = worklist.pop() {
+            if adj.contains_key(&cell) {
+                continue;
+            }
+            let mut neighbors = Vec::new();
             if let Some(d) = self.deps.get(&cell) {
                 for &(s0, s1, r0, c0, r1, c1) in &d.areas {
                     for sheet in s0..=s1.min(sheet_count_hint(&ordered)) {
@@ -742,11 +780,16 @@ impl DependencyIndex {
                         }
                     }
                 }
-                neighbors.sort();
+                neighbors.sort_unstable();
                 neighbors.dedup();
+            }
+            if restricted {
+                worklist.extend(neighbors.iter().copied());
             }
             adj.insert(cell, neighbors);
         }
+        let mut dirty_cells: Vec<_> = adj.keys().copied().collect();
+        dirty_cells.sort_unstable();
 
         let sccs = find_sccs(&dirty_cells, &adj);
 
@@ -807,9 +850,7 @@ impl DependencyIndex {
             }
         }
 
-        let mut cells: Vec<CellId> = recalc.dirty.iter().copied().collect();
-        cells.sort();
-        cells
+        edited.unwrap_or(dirty_cells)
             .into_iter()
             .map(|cell| recalc.evaluated_cell(book, cell))
             .collect()

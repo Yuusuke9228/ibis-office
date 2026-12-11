@@ -256,3 +256,53 @@ fn pending_formulas_follow_regular_manual_edits_and_structural_moves() {
         CellValue::Number(60.0)
     );
 }
+
+#[test]
+fn mixed_manual_edits_use_dirty_precedents_without_publishing_their_caches() {
+    let (mut doc, sheet) = workbook_with_stale_formula_caches();
+    doc.execute(vec![Command::Sheet(SheetCommand::SetCalculationMode {
+        mode: CalcMode::Manual,
+    })])
+    .unwrap();
+    doc.execute(vec![Command::Sheet(SheetCommand::SetCells {
+        sheet,
+        edits: vec![
+            CellEdit {
+                row: 0,
+                column: 0,
+                input: CellInput::Value(CellValue::Number(5.0)),
+            },
+            CellEdit {
+                row: 0,
+                column: 2,
+                input: CellInput::Formula("B1*100".into()),
+            },
+        ],
+    })])
+    .unwrap();
+
+    assert_eq!(
+        cell(&doc, sheet, 0, 1).unwrap().value,
+        CellValue::Number(2.0)
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 2).unwrap().value,
+        CellValue::Number(600.0)
+    );
+    assert_eq!(
+        cell(&doc, sheet, 0, 3).unwrap().value,
+        CellValue::Number(2.0)
+    );
+    assert_eq!(
+        sheet_of(doc.presentation(), sheet)
+            .pending_formula_calculations
+            .as_ref(),
+        &[(0, 1), (0, 3)].into()
+    );
+    assert!(doc.undo());
+    assert_eq!(
+        cell(&doc, sheet, 0, 2).unwrap().value,
+        CellValue::Number(20.0)
+    );
+    assert!(!sheet_of(doc.presentation(), sheet).has_pending_calculation());
+}

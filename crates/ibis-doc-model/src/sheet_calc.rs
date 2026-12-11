@@ -7,7 +7,7 @@
 use std::cell::OnceCell;
 
 use ibis_calc::eval::Book;
-use ibis_calc::recalc::{CellId, Recalculated};
+use ibis_calc::recalc::{CellId, DependencyIndex, Recalculated};
 
 use crate::model::{Presentation, ShapeKind, SlideId};
 use crate::sheet::{CellValue, DefinedName, Sheet};
@@ -199,31 +199,31 @@ impl<'a> BookView<'a> {
         out
     }
 
-    /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
-    pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
+    fn with_dependency_index<T>(&self, action: impl FnOnce(&DependencyIndex) -> T) -> T {
         if let Some(calc_index) = &self.calc_index {
             let mut guard = calc_index.0.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(calc_index.build(self, &self.formula_cells()));
-            }
-            guard.as_ref().unwrap().calculate_only(self, cells)
+            let index = guard.get_or_insert_with(|| calc_index.build(self, &self.formula_cells()));
+            action(index)
         } else {
-            ibis_calc::recalc::DependencyIndex::build(self, &self.formula_cells()).calculate_only(self, cells)
+            action(&DependencyIndex::build(self, &self.formula_cells()))
         }
+    }
+
+    /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
+    pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
+        self.with_dependency_index(|index| index.calculate_only(self, cells))
     }
 
     /// Calculate again what depends on `changed` (cells of this book).
     pub fn recalculate(&self, changed: &[CellId]) -> Vec<Recalculated> {
-        if let Some(calc_index) = &self.calc_index {
-            let mut guard = calc_index.0.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(calc_index.build(self, &self.formula_cells()));
-            }
-            guard.as_ref().unwrap().recalculate(self, changed)
-        } else {
-            ibis_calc::recalc::recalculate(self, changed, &self.formula_cells())
-        }
+        self.with_dependency_index(|index| index.recalculate(self, changed))
     }
+
+    /// Evaluate only the edited formulas' results and identify deferred cells.
+    pub(crate) fn recalculate_edited_formulas(&self, changed: &[CellId]) -> (Vec<Recalculated>, Vec<CellId>) {
+        self.with_dependency_index(|index| index.recalculate_edited_formulas(self, changed))
+    }
+
 }
 
 impl BookView<'_> {
