@@ -1406,6 +1406,7 @@ End Sub
         let form = modules.iter_mut().find(|module| module.kind == ModuleKind::Form).unwrap();
         form.draft = Some(r#"
 Private ready As Boolean
+Private backspaces As Integer
 Private Sub UserForm_Activate()
     Me.TextBox1.Value = "東京AB"
     Me.ComboBox1.AddItem "Alpha"
@@ -1418,6 +1419,13 @@ Private Sub TextBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
     If KeyAscii.Value = 120 Then KeyAscii.Value = 0
     If KeyAscii.Value = 97 Then KeyAscii.Value = 90
     If KeyAscii.Value = 115 Then Me.TextBox1.Value = "VBA"
+    If KeyAscii.Value = 8 Then
+        backspaces = backspaces + 1
+        If backspaces = 1 Then KeyAscii.Value = 0
+        If backspaces = 2 Then KeyAscii.Value = 90
+    End If
+    If KeyAscii.Value = 98 Then KeyAscii.Value = 8
+    If KeyAscii.Value = 109 Then Me.TextBox1.Value = "A葛󠄀😀"
 End Sub
 Private Sub TextBox1_Change()
     If ready Then Debug.Print "change", Me.TextBox1.Value
@@ -1451,6 +1459,13 @@ End Sub
             (113, 7..7, "東京ZqB", Some(8)),
             (33, 1..2, "東京ZqB", None),
             (115, 8..9, "VBA", None),
+            (8, 3..3, "VBA", None),
+            (8, 1..2, "VZA", Some(2)),
+            (98, 1..2, "VA", Some(1)),
+            (109, 2..2, "A葛󠄀😀", None),
+            (8, 12..12, "A葛󠄀", Some(8)),
+            (8, 8..8, "A", Some(1)),
+            (8, 0..0, "A", None),
         ] {
             response.send(ModalFormAction::TextKey(ModalTextKey {
                 index: 0, code, previous: form.controls[0].value.clone(), selection,
@@ -1479,6 +1494,8 @@ End Sub
         let message = next();
         assert!(matches!(&message, DebugMessage::Finished(Ok(output))
             if output == concat!("key\t120\nkey\t97\nchange\t東京ZB\nkey\t113\nchange\t東京ZqB\nkey\t33\nkey\t115\nchange\tVBA\n",
+                "key\t8\nkey\t8\nchange\tVZA\nkey\t98\nchange\tVA\nkey\t109\nchange\tA葛󠄀😀\n",
+                "key\t8\nchange\tA葛󠄀\nkey\t8\nchange\tA\nkey\t8\n",
                 "combo key\t120\ncombo key\t97\ncombo change\tAlpha\t0\nafter")),
             "{message:?}");
     }

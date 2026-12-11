@@ -11,7 +11,7 @@ use std::time::Duration;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{
-    AnyInputState, Escape as InputEscape, Input, InputEvent, InputState, Textarea, TextareaState,
+    AnyInputState, Backspace, Escape as InputEscape, Input, InputEvent, InputState, Textarea, TextareaState,
 };
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -333,6 +333,10 @@ fn forms_character(key: &Keystroke) -> Option<i16> {
         return None;
     };
     byte.is_ascii().then_some(i16::from(*byte))
+}
+
+pub(crate) fn form_text_key_code(code: i16) -> bool {
+    matches!(code, 8 | 32..=126)
 }
 
 fn accelerator_key(key: &Keystroke) -> Option<char> {
@@ -2886,7 +2890,7 @@ impl SlideEditor {
         if key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
             return false;
         }
-        let Some(code) = forms_character(key).filter(|code| (32..=126).contains(code)) else {
+        let Some(code) = forms_character(key).filter(|&code| form_text_key_code(code)) else {
             return false;
         };
         let Some(form) = self.wb().panels.vba_inspector.as_ref()
@@ -2924,10 +2928,14 @@ impl SlideEditor {
                     .then(|| input.active(control.editing.multiline))
             });
         let Some(input) = target else { return true };
-        if returned == code || !(32..=126).contains(&returned) {
+        if returned == code || !form_text_key_code(returned) {
             return false;
         }
-        replace_form_input(&input, char::from(returned as u8), window, cx);
+        if returned == 8 {
+            window.dispatch_action(Box::new(Backspace), cx);
+        } else {
+            replace_form_input(&input, char::from(returned as u8), window, cx);
+        }
         true
     }
 
@@ -2947,7 +2955,7 @@ impl SlideEditor {
         if key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
             return false;
         }
-        let Some(code) = forms_character(key).filter(|code| (32..=126).contains(code)) else { return false };
+        let Some(code) = forms_character(key).filter(|&code| form_text_key_code(code)) else { return false };
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return false };
         if panel.native_modeless_form(window).is_some() {
             return false;
@@ -4847,6 +4855,7 @@ Private hadClose As Boolean
 Private hadExit As Boolean
 Private exitArgument As Object
 Private keyArgument As Object
+Private comboBackspaces As Integer
 Private Sub AcceptButton_Click()
     Range("G1").Value2 = Range("G1").Value2 & "Click;"
     If Not keyArgument Is Nothing Then
@@ -4886,6 +4895,12 @@ Private Sub InputCombo_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
     Range("N1").Value2 = Range("N1").Value2 & KeyAscii.Value & ";"
     If KeyAscii.Value = 120 Then KeyAscii.Value = 0
     If KeyAscii.Value = 97 Then KeyAscii.Value = 89
+    If KeyAscii.Value = 8 Then
+        comboBackspaces = comboBackspaces + 1
+        If comboBackspaces = 1 Then KeyAscii.Value = 0
+        If comboBackspaces = 2 Then KeyAscii.Value = 90
+    End If
+    If KeyAscii.Value = 98 Then KeyAscii.Value = 8
 End Sub
 Private Sub MaskedEntry_Enter()
     Range("C1").Value2 = Range("C1").Value2 + 1
@@ -5243,13 +5258,37 @@ End Sub
             });
         }).unwrap();
         app.run_until_parked();
+        app.update_window(*handle, |_, window, cx| {
+            let editor = home.entity(cx).unwrap();
+            editor.update(cx, |editor, cx| {
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                let input = panel.modeless_forms[first].inputs[combo_index].as_ref().unwrap().single.clone();
+                let key = super::Keystroke { key: "backspace".into(), key_char: None, modifiers: Modifiers::default() };
+                input.update(cx, |state, cx| state.set_selected_range(1..2, cx));
+                assert!(editor.program_form_key_down(&key, window, cx));
+                assert_eq!(input.read(cx).value().as_str(), "AY");
+                assert_eq!(input.read(cx).selected_range(), 1..2);
+                assert!(editor.program_form_key_down(&key, window, cx));
+                assert_eq!(input.read(cx).value().as_str(), "AZ");
+            });
+        }).unwrap();
+        app.run_until_parked();
+        app.update_window(*handle, |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let editor = home.entity(cx).unwrap();
+            editor.update(cx, |editor, cx| {
+                let key = super::Keystroke { key: "b".into(), key_char: Some("b".into()), modifiers: Modifiers::default() };
+                assert!(editor.program_form_key_down(&key, window, cx));
+            });
+        }).unwrap();
+        app.run_until_parked();
         app.update(|cx| {
             let editor = home.entity(cx).unwrap();
             let editor = editor.read(cx);
             let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
-            assert_eq!(panel.modeless_forms[first].model.controls[combo_index].input_text().as_deref(), Some("AY"));
+            assert_eq!(panel.modeless_forms[first].model.controls[combo_index].input_text().as_deref(), Some("A"));
             let (_, sheet) = editor.current_sheet().unwrap();
-            assert_eq!(sheet.cell(0, 13).unwrap().value, CellValue::Text("120;97;".into()));
+            assert_eq!(sheet.cell(0, 13).unwrap().value, CellValue::Text("120;97;8;8;98;".into()));
         });
         for (id, handle, caption) in forms {
             if caption == "First" {

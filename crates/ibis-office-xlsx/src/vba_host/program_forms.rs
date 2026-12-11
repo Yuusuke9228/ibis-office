@@ -10,7 +10,7 @@ use ibis_doc_model::{Presentation, SlideId};
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use crate::vba_inspector::live_form::{
-    ControlAction, ModalFormAction, ModalTextKey, apply_control_action, form_tab_target, normalized_lines,
+    ControlAction, ModalFormAction, ModalTextKey, apply_control_action, form_tab_target, form_text_key_code, normalized_lines,
 };
 
 use super::{
@@ -714,13 +714,13 @@ impl WorksheetHost<'_> {
                     self.change_program_form_focus(instance, target, None, Some(FormFocusSelection::Tab))?;
                 }
             }
-            KeyInputResult::Text(key) if code != 0 => self.insert_program_form_key(instance, key, code)?,
+            KeyInputResult::Text(key) if code != 0 => self.edit_program_form_key(instance, key, code)?,
             _ => {}
         }
         Ok(())
     }
 
-    fn insert_program_form_key(&mut self, instance: u64, key: ModalTextKey, code: i16) -> Result<(), HostError> {
+    fn edit_program_form_key(&mut self, instance: u64, key: ModalTextKey, code: i16) -> Result<(), HostError> {
         let form = &self.ranges.program_forms.instances[&instance];
         if !form.control_enabled(key.index) || form.focus.active.is_some_and(|index| index != key.index) {
             return Ok(());
@@ -736,12 +736,24 @@ impl WorksheetHost<'_> {
         if current != key.previous || current.get(key.selection.clone()).is_none() {
             return Ok(());
         }
-        let code = if (32..=126).contains(&code) { code } else { key.code };
-        let Some(character) = u8::try_from(code).ok().filter(|value| (32..=126).contains(value))
-            .map(char::from)
-        else { return Ok(()) };
-        let caret = key.selection.start + character.len_utf8();
-        current.replace_range(key.selection, character.encode_utf8(&mut [0; 4]));
+        let code = if form_text_key_code(code) { code } else { key.code };
+        let mut selection = key.selection;
+        let mut buffer = [0; 4];
+        let replacement = match code {
+            8 => {
+                if selection.is_empty() {
+                    selection.start = backspace_boundary(&current[..selection.end]);
+                }
+                if selection.is_empty() {
+                    return Ok(());
+                }
+                ""
+            }
+            32..=126 => char::from(code as u8).encode_utf8(&mut buffer),
+            _ => return Ok(()),
+        };
+        let caret = selection.start + replacement.len();
+        current.replace_range(selection, replacement);
         if multiline {
             current = current.replace('\n', "\r\n");
         }
@@ -824,4 +836,18 @@ impl WorksheetHost<'_> {
 
 fn unavailable() -> HostError {
     HostError::new(91, "The UserForm instance is no longer loaded")
+}
+
+fn backspace_boundary(prefix: &str) -> usize {
+    let mut characters = prefix.char_indices().rev();
+    let Some((mut start, mut current)) = characters.next() else { return 0 };
+    for (offset, previous) in characters {
+        if !ibis_office_render::rich_text::joins_previous(Some(previous), current)
+            && (previous, current) != ('\r', '\n')
+        {
+            break;
+        }
+        (start, current) = (offset, previous);
+    }
+    start
 }
