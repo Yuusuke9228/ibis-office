@@ -4124,7 +4124,11 @@ fn project_diagnostic_report(
     let standards = catalog(ModuleKind::Standard);
     for (index, result) in parsed.iter().enumerate() {
         let validation = result.as_ref().map_err(Clone::clone)
-            .and_then(|module| module.validate_project_operands(|name| classes.get(name).copied(), |name| standards.get(name).copied()));
+            .and_then(|module| module.validate_project_operands_with_members(
+                |name| classes.get(name).copied(),
+                |name| standards.get(name).copied(),
+                standards.values().copied(),
+            ));
         if let Err(error) = validation {
             report.locations.push((index, error.range));
             report.messages.push(format!("{} · {error}", modules[index].name));
@@ -7027,6 +7031,17 @@ End Sub
         let report = diagnostics(&modules);
         assert!(report.locations.is_empty());
         assert!(report.messages.is_empty());
+
+        modules[0].draft = Some("Sub Main()\nIf TypeOf Answer() Is Object Then Stop\nEnd Sub".into());
+        modules[1].draft = Some("Option Private Module\nPublic Function Answer() As Long\nEnd Function".into());
+        let report = diagnostics(&modules);
+        let [(owner, range)] = report.locations.as_slice() else {
+            panic!("Expected the linked TypeOf diagnostic: {:?}", report.messages);
+        };
+        assert_eq!(*owner, 0);
+        assert_eq!(&modules[0].draft.as_deref().unwrap()[range.start..range.end], "Answer()");
+        modules[1].draft = Some("Option Private Module\nPublic Function Answer() As Object\nEnd Function".into());
+        assert!(diagnostics(&modules).locations.is_empty());
     }
 
     #[test]

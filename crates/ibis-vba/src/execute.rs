@@ -1056,7 +1056,7 @@ impl Module {
         {
             check_class_types(module, &has_class).map_err(type_error)?;
             module
-                .check_linked_type_of(resolve_class, |_| None)
+                .check_linked_type_of(resolve_class, |_| None, std::iter::empty())
                 .map_err(type_error)?;
             module.check_linked_interfaces(resolve_class, true).map_err(type_error)?;
             module.check_linked_events(resolve_class).map_err(type_error)?;
@@ -1355,12 +1355,13 @@ impl Session {
     ) -> Result<Evaluation, RuntimeError> {
         if !project.is_empty() {
             let standards = |name: &str| project.get(name).map(|&index| sessions[index].module.code.as_ref());
+            let project_modules = project.values().map(|&index| sessions[index].module.code.as_ref());
             for session in &sessions {
                 let classes = |name: &str| session.classes.get(name).map(|c| c.module.code.as_ref());
                 for module in std::iter::once(&session.module)
                     .chain(session.classes.values().map(|class| &class.module))
                 {
-                    module.code.check_linked_type_of(classes, standards)
+                    module.code.check_linked_type_of(classes, standards, project_modules.clone())
                         .map_err(|e| RuntimeError::new(35, Some(e.range), e.message))?;
                 }
             }

@@ -587,15 +587,26 @@ impl Module {
         self
     }
 
-    /// Check project-qualified object tests against the linked declarations visible to the editor.
+    /// Check project-qualified object tests against linked declarations visible to the editor.
     pub fn validate_project_operands<'a>(
         &self,
         classes: impl Fn(&str) -> Option<&'a Module>,
         standards: impl Fn(&str) -> Option<&'a Module>,
     ) -> Result<(), SourceError> {
+        self.validate_project_operands_with_members(classes, standards, std::iter::empty())
+    }
+
+    /// Check qualified and unqualified object tests within the same project.
+    pub fn validate_project_operands_with_members<'a>(
+        &self,
+        classes: impl Fn(&str) -> Option<&'a Module>,
+        standards: impl Fn(&str) -> Option<&'a Module>,
+        project_modules: impl Iterator<Item = &'a Module> + Clone,
+    ) -> Result<(), SourceError> {
         self.code.check_linked_type_of(
             |name| classes(name).map(|m| m.code.as_ref()),
             |name| standards(name).map(|m| m.code.as_ref()),
+            project_modules.map(|module| module.code.as_ref()),
         )?;
         self.code.check_linked_interfaces(|name| classes(name).map(|m| m.code.as_ref()), false)?;
         self.code.check_linked_events(|name| classes(name).map(|m| m.code.as_ref()))
@@ -639,14 +650,74 @@ impl ModuleCode {
         &self,
         resolve_class: impl Fn(&str) -> Option<&'a Self>,
         resolve_standard: impl Fn(&str) -> Option<&'a Self>,
+        project_modules: impl Iterator<Item = &'a Self> + Clone,
     ) -> Result<(), SourceError> {
         let class_owner =
             |name: &str| resolve_class(name).map(|module| TypeOfOwner::Module(module, true));
         for (receiver, operand) in &self.external_type_of_operands {
             let owner = match receiver {
                 TypeOfReceiver::Class(name) => class_owner(name),
-                TypeOfReceiver::Standard(name) => {
-                    resolve_standard(name).map(|module| TypeOfOwner::Module(module, true))
+                TypeOfReceiver::Project => {
+                    let root = operand.receiver.as_deref().unwrap_or(&operand.name);
+                    let (name, _) = Type::identifier_suffix(root);
+                    if let Some(module) = resolve_standard(name) {
+                        if operand.receiver.is_none() || operand.receiver_indexed {
+                            continue;
+                        }
+                        Some(TypeOfOwner::Module(module, true))
+                    } else {
+                        let indexed = if operand.receiver.is_some() {
+                            operand.receiver_indexed
+                        } else {
+                            operand.indexed
+                        };
+                        // Option Private Module affects access from other projects.
+                        // It does not hide public declarations from these modules.
+                        let mut found = project_modules
+                            .clone()
+                            .filter(|module| !std::ptr::eq(self, *module))
+                            .filter_map(|module| {
+                                let (kind, is_constant) =
+                                    declared_type_of_member(module, name, indexed, true);
+                                let is_enum_member = !indexed
+                                    && module.public_enums.iter().any(|enumeration| {
+                                        module
+                                            .enums
+                                            .get(enumeration)
+                                            .is_some_and(|members| members.contains_key(name))
+                                    });
+                                let is_readable_procedure =
+                                    module.procedures.iter().any(|procedure| {
+                                        !procedure.private
+                                            && procedure.name == name
+                                            && matches!(
+                                                procedure.property,
+                                                None | Some(PropertyKind::Get)
+                                            )
+                                    });
+                                (kind.is_some() || is_enum_member || is_readable_procedure)
+                                    .then_some((kind, is_constant || is_enum_member))
+                            });
+                        let first = found.next();
+                        if found.next().is_some() {
+                            return Err(SourceError {
+                                range: operand.range,
+                                message: format!("Ambiguous VBA project member: {name}"),
+                            });
+                        }
+                        let Some((kind, constant)) = first else {
+                            continue;
+                        };
+                        if operand.receiver.is_none() {
+                            check_type_of_operand(kind, constant, operand.range)?;
+                            continue;
+                        }
+                        match kind {
+                            Some(Type::Class(class)) => class_owner(class),
+                            Some(Type::Record(record)) => Some(TypeOfOwner::Record(record)),
+                            _ => None,
+                        }
+                    }
                 }
             };
             if let Some(owner) = owner
@@ -927,7 +998,7 @@ impl ParserLoop {
 #[derive(Debug)]
 enum TypeOfReceiver {
     Class(String),
-    Standard(String),
+    Project,
 }
 
 type TypeOfPath = Vec<(String, bool)>;
@@ -3899,12 +3970,15 @@ fn validate_procedure_bindings(
     for mut operand in operands.type_of {
         let (name, suffix) = Type::identifier_suffix(&operand.name);
         let (kind, constant) = if let Some(receiver) = operand.receiver.as_deref() {
+            let (receiver, suffix) = Type::identifier_suffix(receiver);
             let current_module = module.name.as_deref();
             let module_matches =
                 |name: &str| current_module.is_some_and(|module| module.eq_ignore_ascii_case(name));
             let root_kind = bindings.get(receiver)
                 .map(|(kind, _)| type_of_indexed_variable(kind, operand.receiver_indexed))
-                .or_else(|| type_of_procedure_result(module, receiver, operand.receiver_indexed, false));
+                .or_else(|| {
+                    type_of_procedure_result(module, receiver, operand.receiver_indexed, false)
+                });
             let owner = match root_kind {
                 _ if receiver == "me" => TypeOfOwner::Module(module, false),
                 Some(Type::Class(class)) if module_matches(class) => {
@@ -3915,9 +3989,14 @@ fn validate_procedure_bindings(
                     continue;
                 }
                 Some(Type::Record(record)) => TypeOfOwner::Record(record),
+                None if suffix.is_some() => continue,
                 None if module_matches(receiver) => TypeOfOwner::Module(module, false),
-                None if !operand.receiver_indexed => {
-                    external_operands.push((TypeOfReceiver::Standard(receiver.into()), operand));
+                None if !module
+                    .procedures
+                    .iter()
+                    .any(|procedure| procedure.name == receiver) =>
+                {
+                    external_operands.push((TypeOfReceiver::Project, operand));
                     continue;
                 }
                 _ => continue,
@@ -3947,6 +4026,16 @@ fn validate_procedure_bindings(
             let kind = suffix
                 .as_ref()
                 .or_else(|| type_of_procedure_result(module, name, operand.indexed, false));
+            if !constant
+                && kind.is_none()
+                && !module
+                    .procedures
+                    .iter()
+                    .any(|procedure| procedure.name == name)
+            {
+                external_operands.push((TypeOfReceiver::Project, operand));
+                continue;
+            }
             (kind, constant)
         };
         check_type_of_operand(kind, constant, operand.range)?;
@@ -4257,6 +4346,87 @@ End Sub
             &source[range.start..range.end],
             "Helpers.Root.Children(1).Count"
         );
+    }
+
+    #[test]
+    fn type_of_links_unqualified_module_fields_calls_and_chains_before_execution() {
+        let declarations = "Option Private Module\nPublic Scalar As Long\nPublic Function Measure(index As Long) As Integer\nEnd Function\nPublic Function Entry(index As Long) As EntryClass\nEnd Function";
+        let classes = [("EntryClass", parse_module("Public Count As Long").unwrap())];
+        for expression in ["Scalar", "Measure(1)", "Entry(1).Count"] {
+            let source = format!(
+                "Sub Run()\nDebug.Print 1 / 0\nEnd Sub\nSub Check()\nIf TypeOf {expression} Is Object Then Stop\nEnd Sub"
+            );
+            let mut entry = parse_module(&source)
+                .unwrap()
+                .load_with_classes(&classes)
+                .unwrap();
+            let helper = parse_module(declarations)
+                .unwrap()
+                .load_with_classes(&classes)
+                .unwrap();
+            assert!(!helper.has_public_callable("Measure"));
+            let mut modules = std::collections::BTreeMap::from([("helpers".into(), helper)]);
+            let error = entry
+                .invoke_with_project("Run", &[], &mut modules, &mut crate::host::NoHost)
+                .unwrap_err();
+            let range = error.range.unwrap();
+            assert_eq!(error.message, super::TYPE_OF_OPERAND);
+            assert_eq!(&source[range.start..range.end], expression);
+        }
+    }
+
+    #[test]
+    fn type_of_reports_ambiguous_project_members_and_preserves_local_shadowing() {
+        let source = "Sub Run()\nDebug.Print 99\nEnd Sub\nSub Check()\nIf TypeOf DuplicateValue Is Collection Then Stop\nEnd Sub";
+        let first = parse_module("Option Private Module\nPublic DuplicateValue As Object")
+            .unwrap()
+            .load()
+            .unwrap();
+        let second = parse_module("Public Function DuplicateValue() As Collection\nEnd Function")
+            .unwrap()
+            .load()
+            .unwrap();
+        let mut project =
+            std::collections::BTreeMap::from([("one".into(), first), ("two".into(), second)]);
+        let mut entry = parse_module(source).unwrap().load().unwrap();
+        let error = entry
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap_err();
+        let range = error.range.unwrap();
+        assert_eq!(
+            error.message,
+            "Ambiguous VBA project member: duplicatevalue"
+        );
+        assert_eq!(&source[range.start..range.end], "DuplicateValue");
+
+        let shadow = source.replace("Sub Check()", "Sub Check(DuplicateValue As Collection)");
+        let mut entry = parse_module(&shadow).unwrap().load().unwrap();
+        let result = entry
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["99"]);
+    }
+
+    #[test]
+    fn type_of_uses_visible_project_objects_over_private_procedures() {
+        let caller = "Sub Run()\nSet Content = New Collection\nDebug.Print TypeOf Content Is Collection, TypeOf Item() Is Collection\nEnd Sub";
+        let helpers = "Option Private Module\nPublic Content As Object\nPublic Function Item() As Collection\nSet Item = New Collection\nEnd Function";
+        let hidden = "Private Function Item() As Long\nEnd Function";
+        let mut entry = parse_module(caller).unwrap().load().unwrap();
+        let mut project = std::collections::BTreeMap::from([
+            (
+                "helpers".into(),
+                parse_module(helpers).unwrap().load().unwrap(),
+            ),
+            (
+                "hidden".into(),
+                parse_module(hidden).unwrap().load().unwrap(),
+            ),
+        ]);
+        let result = entry
+            .invoke_with_project("Run", &[], &mut project, &mut crate::host::NoHost)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["True\tTrue"]);
     }
 
     #[test]
