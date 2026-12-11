@@ -435,6 +435,7 @@ impl SlideEditor {
                                 truncated,
                                 rejected_line,
                                 call_stack,
+                                caller_locals,
                                 watch,
                             } => {
                                 panel.debug_form.take();
@@ -443,6 +444,16 @@ impl SlideEditor {
                                     expression.clear_result();
                                 }
                                 run.remember_watch_options(&watch, &locals);
+                                let output = watch.annotate(debugger::pause_output(
+                                    range,
+                                    module.as_deref(),
+                                    &procedure,
+                                    &locals,
+                                    truncated,
+                                    rejected_line,
+                                    &call_stack,
+                                ));
+                                run.remember_frame_previews(caller_locals, &output);
                                 panel.debug_marks.location =
                                     run.paused_module.clone().map(|module| (module, range));
                                 let hover = std::rc::Rc::clone(&run.hover);
@@ -466,15 +477,7 @@ impl SlideEditor {
                                 } else {
                                     hover.borrow_mut().clear();
                                 }
-                                watch.annotate(debugger::pause_output(
-                                    range,
-                                    module.as_deref(),
-                                    &procedure,
-                                    locals,
-                                    truncated,
-                                    rejected_line,
-                                    &call_stack,
-                                ))
+                                output
                             }
                             DebugMessage::UserForm { instance, form, response } => {
                                 if let Some(prompt) = &mut panel.debug_form && prompt.instance == instance {
@@ -608,13 +611,10 @@ impl SlideEditor {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
         };
-        let Some((Some(module), range)) = panel
-            .debug_run
-            .as_ref()
-            .and_then(|run| run.location(navigation))
-        else {
+        let Some(run) = panel.debug_run.as_ref() else {
             return;
         };
+        let Some((Some(module), range)) = run.location(navigation) else { return };
         let Some(index) = panel
             .modules
             .iter()
@@ -622,8 +622,12 @@ impl SlideEditor {
         else {
             return;
         };
+        let output = run.frame_preview(navigation);
         if panel.selected != index {
             panel.select_module(index, window, cx);
+        }
+        if let Some(output) = output {
+            panel.output.update(cx, |field, cx| field.set_value(output, window, cx));
         }
         panel.code.update(cx, |editor, cx| {
             let position = editor.text().offset_to_position(range.start);

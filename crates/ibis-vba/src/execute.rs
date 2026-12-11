@@ -441,6 +441,7 @@ pub struct DebugStop<'a> {
     pub rejected_line: Option<u32>,
     /// The entry procedure is first and the stopped procedure is last.
     pub call_stack: &'a [DebugCallFrame],
+    frame_slots: &'a [DebugFrameSlots],
     expressions: DebugExpressionContext<'a>,
 }
 
@@ -448,6 +449,12 @@ impl DebugStop<'_> {
     /// Inspect a scalar expression using the current frame without running VBA code.
     pub fn evaluate_expression(&self, source: &str) -> Result<String, String> {
         self.expressions.evaluate(source)
+    }
+
+    /// Inspect caller locals in nearest-caller order while the interpreter is paused.
+    /// Each entry includes whether locals were omitted at the preview limit.
+    pub fn caller_locals(&self) -> impl Iterator<Item = (Vec<TraceLocal>, bool)> + '_ {
+        self.frame_slots.iter().rev().skip(1).map(DebugFrameSlots::preview)
     }
 
     /// Capture the current scalar value for a conditional stop on its next change.
@@ -522,6 +529,34 @@ struct ActiveLocalWatch {
     name: String,
     slot: Weak<RefCell<Variable>>,
     previous: Value,
+}
+
+#[derive(Default)]
+struct DebugFrameSlots {
+    count: usize,
+    slots: Vec<(String, Weak<RefCell<Variable>>)>,
+}
+
+impl DebugFrameSlots {
+    fn refresh(&mut self, scope: &Slots) {
+        let locals = scope.iter().take(MAX_TRACE_LOCALS);
+        if self.count != scope.len()
+            || locals.clone().zip(&self.slots).any(|((name, binding), (previous, slot))| {
+                name != previous || Rc::as_ptr(&binding.slot) != slot.as_ptr()
+            })
+        {
+            self.count = scope.len();
+            self.slots = locals.map(|(name, binding)| (name.clone(), Rc::downgrade(&binding.slot))).collect();
+        }
+    }
+
+    fn preview(&self) -> (Vec<TraceLocal>, bool) {
+        let locals = self.slots.iter().filter_map(|(name, slot)| {
+            let slot = slot.upgrade()?;
+            Some(snapshot_local(name, &slot))
+        }).collect();
+        (locals, self.count > MAX_TRACE_LOCALS)
+    }
 }
 
 impl ActiveLocalWatch {
@@ -605,16 +640,18 @@ fn snapshot_locals(scope: &Slots) -> Vec<TraceLocal> {
     scope
         .iter()
         .take(MAX_TRACE_LOCALS)
-        .map(|(name, variable)| {
-            let variable = variable.slot.borrow();
-            TraceLocal {
-                name: name.chars().take(MAX_TRACE_TEXT).collect(),
-                value: trace_local_value(&variable),
-                watchable: name.chars().nth(MAX_TRACE_TEXT).is_none()
-                    && variable.inspect_watchable(|_| ()).is_some(),
-            }
-        })
+        .map(|(name, variable)| snapshot_local(name, &variable.slot))
         .collect()
+}
+
+fn snapshot_local(name: &str, slot: &RefCell<Variable>) -> TraceLocal {
+    let variable = slot.borrow();
+    TraceLocal {
+        name: name.chars().take(MAX_TRACE_TEXT).collect(),
+        value: trace_local_value(&variable),
+        watchable: name.chars().nth(MAX_TRACE_TEXT).is_none()
+            && variable.inspect_watchable(|_| ()).is_some(),
+    }
 }
 
 fn trace_local_value(variable: &Variable) -> String {
@@ -1362,6 +1399,7 @@ impl Session {
             debugging,
             debug_step,
             debug_stack: Vec::new(),
+            debug_frame_slots: Vec::new(),
             debug_frame: 0,
             next_debug_frame: 0,
             debug_watch: None,
@@ -2308,6 +2346,7 @@ struct Run<'a> {
     debugging: bool,
     debug_step: DebugStep,
     debug_stack: Vec<DebugCallFrame>,
+    debug_frame_slots: Vec<DebugFrameSlots>,
     debug_frame: u64,
     next_debug_frame: u64,
     debug_watch: Option<ActiveLocalWatch>,
@@ -5214,6 +5253,7 @@ impl Run<'_> {
                     .map(str::to_owned),
                 call_site: caller,
             });
+            self.debug_frame_slots.push(DebugFrameSlots::default());
         }
         if self.recorder.is_some() {
             let module = self
@@ -5240,6 +5280,7 @@ impl Run<'_> {
         let result = self.call_procedure(procedure, arguments, &mut release);
         if self.debugging {
             self.debug_stack.pop();
+            self.debug_frame_slots.pop();
             if let Some(debugger) = self.host.debugger() {
                 debugger.frame_exited(self.debug_frame);
             }
@@ -11156,6 +11197,9 @@ impl Run<'_> {
         };
         let module_code = Rc::clone(self.current_module());
         let compare_text = module_code.compare_text;
+        if let Some(frame) = self.debug_frame_slots.last_mut() {
+            frame.refresh(scope);
+        }
         let Some(debugger) = self.host.debugger() else {
             return if forced {
                 Err(self.abort_debugger())
@@ -11208,6 +11252,7 @@ impl Run<'_> {
                 locals_truncated: scope.len() > MAX_TRACE_LOCALS,
                 rejected_line,
                 call_stack: &self.debug_stack,
+                frame_slots: &self.debug_frame_slots,
                 expressions: expressions(),
             });
             let selection = debugger.watched_local();

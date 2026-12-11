@@ -915,6 +915,7 @@ impl SlideEditor {
                                 truncated,
                                 rejected_line,
                                 call_stack,
+                                caller_locals,
                                 watch,
                             } => {
                                 run.remember_stop(module.as_deref(), range, &call_stack);
@@ -932,15 +933,17 @@ impl SlideEditor {
                                     let position = editor.text().offset_to_position(range.start);
                                     editor.set_cursor_position(position, window, cx);
                                 });
-                                watch.annotate(debugger::pause_output(
+                                let output = watch.annotate(debugger::pause_output(
                                     range,
                                     module.as_deref(),
                                     &procedure,
-                                    locals,
+                                    &locals,
                                     truncated,
                                     rejected_line,
                                     &call_stack,
-                                ))
+                                ));
+                                run.remember_frame_previews(caller_locals, &output);
+                                output
                             }
                             DebugMessage::UserForm { response, .. } => {
                                 let _ = response.send(crate::vba_inspector::live_form::ModalFormAction::Unavailable);
@@ -1155,13 +1158,13 @@ impl SlideEditor {
         else {
             return;
         };
-        let Some((_, range)) = panel
-            .debug_run
-            .as_ref()
-            .and_then(|run| run.location(navigation))
-        else {
+        let Some(run) = panel.debug_run.as_ref() else {
             return;
         };
+        let Some((_, range)) = run.location(navigation) else { return };
+        if let Some(output) = run.frame_preview(navigation) {
+            panel.output.update(cx, |field, cx| field.set_value(output, window, cx));
+        }
         panel.source.update(cx, |editor, cx| {
             let position = editor.text().offset_to_position(range.start);
             editor.set_cursor_position(position, window, cx);

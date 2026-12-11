@@ -3265,6 +3265,7 @@ xlsx.vba-debug-out	Step Out
 xlsx.vba-debug-stop	Stop
 xlsx.vba-debug-break	Break
 xlsx.vba-debug-callers	Callers
+xlsx.vba-debug-suspended-caller	Suspended caller locals
 xlsx.vba-debug-call-stack	Call Stack
 xlsx.vba-debug-watch-local	Break on Local Change
 xlsx.vba-debug-watching	Watching {name}

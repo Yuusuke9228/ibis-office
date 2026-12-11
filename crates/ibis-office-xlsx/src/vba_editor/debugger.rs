@@ -23,6 +23,8 @@ use crate::shell::i18n::{format, text};
 use crate::vba_inspector::completion::PausedHover;
 use crate::vba_host::{DebugDialogs, WorkbookMacro, WorkbookSelection};
 
+type CallerLocals = Vec<(Vec<TraceLocal>, bool)>;
+
 #[derive(Debug)]
 pub(crate) enum DebugMessage {
     UserForm {
@@ -38,6 +40,7 @@ pub(crate) enum DebugMessage {
         truncated: bool,
         rejected_line: Option<u32>,
         call_stack: Vec<DebugCallFrame>,
+        caller_locals: CallerLocals,
         watch: WatchStop,
     },
     InputBox {
@@ -197,7 +200,7 @@ pub(crate) fn pause_output(
     range: SourceRange,
     module: Option<&str>,
     procedure: &str,
-    locals: Vec<TraceLocal>,
+    locals: &[TraceLocal],
     truncated: bool,
     rejected_line: Option<u32>,
     call_stack: &[DebugCallFrame],
@@ -387,6 +390,7 @@ impl Debugger for WorkerDebugger {
                 truncated: stop.locals_truncated,
                 rejected_line: stop.rejected_line,
                 call_stack: stop.call_stack.to_vec(),
+                caller_locals: stop.caller_locals().collect(),
                 watch: WatchStop {
                     frame_id: stop.location.frame_id,
                     changed: stop.local_changed.map(|watched| watched.name.to_owned()),
@@ -514,6 +518,8 @@ pub(crate) struct DebugRun {
     pub paused_module: Option<String>,
     paused_range: Option<SourceRange>,
     stack: Vec<DebugCallFrame>,
+    caller_locals: CallerLocals,
+    paused_output: String,
     stop: Arc<AtomicBool>,
     break_requested: Arc<AtomicBool>,
     watched: Option<(u64, String)>,
@@ -629,6 +635,26 @@ impl DebugRun {
                 Some((frame.module.as_deref(), range))
             }
         }
+    }
+
+    pub(crate) fn remember_frame_previews(&mut self, callers: CallerLocals, paused_output: &str) {
+        self.caller_locals = callers;
+        self.paused_output.clear();
+        self.paused_output.push_str(paused_output);
+    }
+
+    pub(crate) fn frame_preview(&self, navigation: Navigation) -> Option<String> {
+        let (module, range) = self.location(navigation)?;
+        let depth = match navigation {
+            Navigation::Execution | Navigation::Frame(0) => return Some(self.paused_output.clone()),
+            Navigation::Caller => 1,
+            Navigation::Frame(depth) => depth,
+        };
+        let frame = self.stack.get(self.stack.len().checked_sub(depth + 1)?)?;
+        let (locals, truncated) = self.caller_locals.get(depth - 1)?;
+        let header = text("xlsx.vba-debug-suspended-caller");
+        let preview = pause_output(range, module, &frame.procedure, locals, *truncated, None, &[]);
+        Some(format!("{header}\n{preview}"))
     }
 
     pub(crate) fn stack_menu(&self) -> impl Iterator<Item = (String, Navigation)> + '_ {
@@ -827,6 +853,8 @@ pub(crate) fn start_run(
             paused_module: None,
             paused_range: None,
             stack: Vec::new(),
+            caller_locals: Vec::new(),
+            paused_output: String::new(),
             stop,
             break_requested,
             watched: None,
@@ -924,6 +952,8 @@ mod tests {
             paused_module: None,
             paused_range: None,
             stack: Vec::new(),
+            caller_locals: Vec::new(),
+            paused_output: String::new(),
             stop: Arc::new(AtomicBool::new(false)),
             break_requested: Arc::new(AtomicBool::new(false)),
             watched: None,
@@ -1008,6 +1038,36 @@ mod tests {
         assert_eq!(run.location(Navigation::Execution).unwrap().1.line, 4);
         assert!(run.control(DebugAction::Continue));
         assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "12"));
+    }
+
+    #[test]
+    fn vba_debugger_previews_suspended_caller_locals_after_a_byref_write() {
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = "Sub Main()\nDim count As Long\ncount = 4\ntransient = \"ready\"\nUpdate count\nEnd Sub\nPrivate Sub Update(ByRef value As Long)\nvalue = value + 3\nDebug.Print value\nEnd Sub";
+        let (mut run, updates) = start(
+            document, sheet, None, source.into(), "Main".into(),
+            DebugSettings::default(), Launch::RunToLine(None, 9),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let DebugMessage::Paused { range, module, locals, call_stack, caller_locals, .. } = next() else {
+            panic!("expected Update to pause after changing Main's local");
+        };
+        assert_eq!(range.line, 9);
+        assert!(locals.iter().any(|local| local.name == "value" && local.value == "7"));
+        let [(caller, false)] = caller_locals.as_slice() else {
+            panic!("expected exactly one suspended caller: {caller_locals:?}");
+        };
+        assert!(caller.iter().any(|local| local.name == "count" && local.value == "7"));
+        assert!(caller.iter().any(|local| local.name == "transient"));
+        run.remember_stop(module.as_deref(), range, &call_stack);
+        run.remember_frame_previews(caller_locals, "paused in Update");
+        let preview = run.frame_preview(Navigation::Caller).unwrap();
+        assert!(preview.contains("main 5:1") && preview.contains("count = 7"), "{preview}");
+        assert_eq!(run.frame_preview(Navigation::Execution).as_deref(), Some("paused in Update"));
+        assert!(run.control(DebugAction::Continue));
+        assert!(run.frame_preview(Navigation::Caller).is_none());
+        assert!(matches!(next(), DebugMessage::Finished(Ok(output)) if output == "7"));
     }
 
     #[test]
