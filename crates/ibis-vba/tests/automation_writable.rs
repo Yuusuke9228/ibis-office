@@ -15,6 +15,8 @@ impl Host for Outputs {
         _: usize,
     ) -> Result<Vec<(usize, i16, bool)>, HostError> {
         Ok(match name {
+            "rewrite" => vec![(0, 8192 | 19, false)],
+            "conflict" => vec![(0, 8192 | 19, false), (1, 8192 | 23, false)],
             "u32s" | "invalidu32s" => vec![(0, 8192 | 19, true)],
             "alias" => vec![(0, 3, false), (1, 3, true)],
             "outputs" | "failure" | "invalid" => vec![(0, 3, false), (1, 12, true)],
@@ -43,6 +45,21 @@ impl Host for Outputs {
         references: &[Option<usize>],
         inputs: &[&Value],
     ) -> Result<(Value, Vec<Value>), HostError> {
+        if name == "rewrite" {
+            assert_eq!(references, [Some(0)]);
+            let Value::Array(array) = inputs[0] else {
+                panic!("expected widened array");
+            };
+            assert_eq!(array.bounds(), &[(-2, -2)]);
+            assert_eq!(array.value_at(&[-2]), Some(Value::LongLong(4_294_967_295)));
+            let replacement = ibis_vba::VbaArray::from_typed_automation_values(
+                20,
+                vec![(4, 5)],
+                vec![Value::LongLong(0), Value::LongLong(2_147_483_648)],
+            )
+            .unwrap();
+            return Ok((Value::Empty, vec![Value::Array(Box::new(replacement))]));
+        }
         if name == "u32s" || name == "invalidu32s" {
             let (kind, item) = if name == "u32s" {
                 (20, Value::LongLong(4_294_967_295))
@@ -291,4 +308,32 @@ End Sub
 "#).unwrap();
     let result = module.load().unwrap().invoke_with_host("Run", &[], &mut Outputs).unwrap();
     assert_eq!(result.immediate_output, ["8212\t-2\t4294967295", "13\t4294967295", "13"]);
+}
+
+#[test]
+fn widened_inout_arrays_reject_conflicting_wire_aliases_and_accept_replacement() {
+    let module = parse_module(
+        r#"
+Sub Run()
+    Dim results As Variant
+    Probe.U32s results
+    On Error Resume Next
+    Probe.Conflict results, results
+    Debug.Print Err.Number, results(-2)
+    On Error GoTo 0
+    Probe.Rewrite results
+    Debug.Print VarType(results), LBound(results), UBound(results), results(5)
+End Sub
+"#,
+    )
+    .unwrap();
+    let result = module
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut Outputs)
+        .unwrap();
+    assert_eq!(
+        result.immediate_output,
+        ["13\t4294967295", "8212\t4\t5\t2147483648"]
+    );
 }
