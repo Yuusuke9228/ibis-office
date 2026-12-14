@@ -954,6 +954,9 @@ impl DatePicture {
             time.hour()
         };
         let japanese_windows_picture = windows_formats && regional.uses_japanese_era_pictures();
+        let numeric_day = self.0.iter().any(|item| {
+            matches!(item, DatePictureItem::Token { pattern: "d" | "dd", .. })
+        });
         let mut after_hour = false;
         let mut text = Vec::new();
         for item in &self.0 {
@@ -1003,7 +1006,8 @@ impl DatePicture {
                     date.format(if pattern == "mmm" { "%b" } else { "%B" })
                         .to_string()
                 }
-                "mmm" | "mmmm" | "oooo" => regional.month_name(month, pattern == "mmm"),
+                "mmm" | "mmmm" => regional.picture_month(month, pattern == "mmm", numeric_day),
+                "oooo" => regional.month_name(month, false),
                 "g" | "gg" | "ggg" | "e" | "ee" if regional.uses_japanese_era_pictures() => {
                     format_japanese_era(date, pattern)?
                 }

@@ -891,20 +891,13 @@ impl Regional {
             Some(adjustment) => crate::hijri::parts(date, adjustment)?,
             None => (date.year(), date.month(), date.day()),
         };
-        let genitive_months = self.overrides.as_ref().and_then(|settings| {
-            if self.hijri.is_some()
-                || !settings.alternative_months_are_genitive
-                || !picture.contains("MMM")
-            {
-                return None;
-            }
-            let mut has_numeric_day = false;
+        let mut numeric_day = false;
+        if picture.contains("MMM") {
             visit_profile_picture(picture, "d", |part| {
-                has_numeric_day |= matches!(part, ProfilePicturePart::Field('d', 1 | 2));
+                numeric_day |= matches!(part, ProfilePicturePart::Field('d', 1 | 2));
                 Some(())
             })?;
-            has_numeric_day.then_some(&settings.alternative_months)
-        });
+        }
         format_profile_picture(picture, PROFILE_DATE_FIELDS, |text, token, width| {
             match (token, width) {
                 ('d', 1 | 2) => write!(text, "{:0width$}", day).ok()?,
@@ -912,16 +905,7 @@ impl Regional {
                     &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
                 ),
                 ('M' | 'L', 1 | 2) => write!(text, "{:0width$}", month).ok()?,
-                ('M', 3 | 4) => {
-                    let abbreviated = width == 3;
-                    let name = genitive_months
-                        .map(|names| &names[usize::from(abbreviated)][(month - 1) as usize])
-                        .filter(|name| !name.is_empty());
-                    match name {
-                        Some(name) => text.push_str(name),
-                        None => text.push_str(&self.month_name(month, abbreviated)),
-                    }
-                }
+                ('M', 3 | 4) => text.push_str(&self.picture_month(month, width == 3, numeric_day)),
                 ('L', 3 | 4) => {
                     let abbreviated = width == 3;
                     let name = self
@@ -975,6 +959,19 @@ impl Regional {
     }
 
     // The caller validates Gregorian month numbers and Sunday-based indexes.
+    pub(crate) fn picture_month(&self, month: u32, abbreviated: bool, numeric_day: bool) -> String {
+        if numeric_day && self.hijri.is_none()
+            && let Some(settings) = self.overrides.as_ref()
+            && settings.alternative_months_are_genitive
+        {
+            let name = &settings.alternative_months[usize::from(abbreviated)][(month - 1) as usize];
+            if !name.is_empty() {
+                return name.clone();
+            }
+        }
+        self.month_name(month, abbreviated)
+    }
+
     pub(crate) fn month_name(&self, month: u32, abbreviated: bool) -> String {
         if self.hijri.is_some() {
             let names = match self.language {
@@ -3082,6 +3079,16 @@ mod tests {
             settings.format_profile_date(date, "d LLL yyyy").unwrap(),
             "7 ene. 2024"
         );
+        for (picture, expected) in [
+            ("d mmmm yyyy", "7 січня 2024"),
+            ("mmm dd", "січ. 07"),
+            (r#""d" mmmm"#, "d enero"),
+            ("mmm yyyy", "ene. 2024"),
+        ] {
+            let result = crate::date::DatePicture::parse(picture).unwrap()
+                .format(crate::date::parse("2024-01-07").unwrap(), &settings, 1, 1).unwrap();
+            assert_eq!(result, expected, "{picture}");
+        }
         settings.overrides.as_mut().unwrap().alternative_months[1][0].clear();
         settings.overrides.as_mut().unwrap().date_patterns =
             ["yy' year 'MMMM''dd", "dddd, d MMMM yyyy"].map(|s| s.to_owned().into());
