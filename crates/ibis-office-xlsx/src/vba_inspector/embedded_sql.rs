@@ -803,7 +803,10 @@ pub(crate) fn raw_completion_edits(
                 .collect();
             return Some((range, items));
         }
-        let active_arm = query_arm(full_sql, scope.clone(), caret);
+        let scope_head = head.get(scope.start..).unwrap_or("");
+        let returning = matches!(dialect, Dialect::Generic | Dialect::PostgreSql | Dialect::Sqlite)
+            && dml_returning_clause(&query_tokens(scope_head)).is_some();
+        let active_arm = if returning { scope.clone() } else { query_arm(full_sql, scope.clone(), caret) };
         let local_head = head.get(active_arm.start..).unwrap_or("");
         let mut local = TableSchema::new();
         for &(parent, child) in &enclosing {
@@ -843,6 +846,7 @@ pub(crate) fn raw_completion_edits(
         }
         for candidate in schema_names(
             &full_sql[active_arm],
+            local_head,
             previous,
             prefix,
             tables,
@@ -852,6 +856,9 @@ pub(crate) fn raw_completion_edits(
             if !items.contains(&candidate) {
                 items.push(candidate);
             }
+        }
+        if returning {
+            return Some((range, items));
         }
     }
     let clause: Option<&[&str]> = match previous.map(str::to_ascii_uppercase).as_deref() {
@@ -1688,6 +1695,7 @@ fn active_query(sql: &str, caret: usize) -> (std::ops::Range<usize>, Vec<(usize,
 
 fn schema_names(
     sql: &str,
+    head: &str,
     previous: Option<&str>,
     prefix: &str,
     tables: &TableSchema,
@@ -1713,7 +1721,12 @@ fn schema_names(
             .map(|(name, _)| (identifier(name, dialect), SuggestionKind::Query))
             .collect();
     }
-    let candidates: std::collections::BTreeSet<_> = query_sources(&query, tables, local, 0)
+    let sources = if dml_returning_clause(&query_tokens(head)).is_some() {
+        returning_sources(&query, tables, local, dialect, 0)
+    } else {
+        None
+    };
+    let candidates: std::collections::BTreeSet<_> = sources.unwrap_or_else(|| query_sources(&query, tables, local, 0))
         .into_iter()
         .flat_map(|(_, columns)| {
             columns
@@ -1918,7 +1931,9 @@ fn qualified_columns(
             .next()
             .map_or_else(Vec::new, |(_, columns)| columns.into_owned());
     }
-    let selection = query_arm(sql, scope, caret);
+    let scope_head = sql.get(scope.start..caret).unwrap_or("");
+    let returning = dml_returning_clause(&query_tokens(scope_head)).is_some();
+    let selection = if returning { scope } else { query_arm(sql, scope, caret) };
     let arm = query_tokens(&sql[selection.clone()]);
     if dialect == Dialect::SqlServer
         && let Some(columns) = sql_server_output_columns(
@@ -1930,6 +1945,12 @@ fn qualified_columns(
         )
     {
         return columns;
+    }
+    if returning && let Some(sources) = returning_sources(&arm, tables, &local, dialect, 0)
+    {
+        return sources.into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&qualifier))
+            .map(|(_, columns)| columns.into_owned()).or(columns).unwrap_or_default();
     }
     lookup(&arm, &local).or(columns).unwrap_or_default()
 }
@@ -1958,6 +1979,52 @@ fn in_upsert_update(head: &str) -> bool {
     }) && !action
         .iter()
         .any(|word| word.eq_ignore_ascii_case("RETURNING"))
+}
+
+fn dml_returning_clause<'sql>(tokens: &[&'sql str]) -> Option<(&'sql str, usize)> {
+    let kind = main_statement(top_level_tokens(tokens.iter().copied()))?;
+    if !matches_any(kind, &["INSERT", "UPDATE", "DELETE"]) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let returning = tokens.iter().position(|&token| match token {
+        "(" => { depth += 1; false }
+        ")" => { depth = depth.saturating_sub(1); false }
+        _ => depth == 0 && token.eq_ignore_ascii_case("RETURNING"),
+    })?;
+    Some((kind, returning))
+}
+
+fn returning_sources<'sql, 'schema>(
+    query: &[&'sql str], tables: &'schema TableSchema, local: &'schema TableSchema, dialect: Dialect,
+    depth: usize,
+) -> Option<Vec<(Cow<'sql, str>, Cow<'schema, [String]>)>> {
+    if !matches!(dialect, Dialect::Generic | Dialect::PostgreSql | Dialect::Sqlite) {
+        return None;
+    }
+    let (kind, returning) = dml_returning_clause(query)?;
+    let head = &query[..returning];
+    let mut sources = query_sources(head, tables, local, depth);
+    if dialect == Dialect::Sqlite || kind.eq_ignore_ascii_case("INSERT") {
+        sources.truncate(1);
+    }
+    if dialect == Dialect::Sqlite && let Some((name, _)) = sources.first_mut() {
+        let outer: Vec<_> = top_level_tokens(head.iter().copied()).collect();
+        let start = outer.iter().position(|word| word.eq_ignore_ascii_case(kind))?;
+        let mut target = &outer[start + 1..];
+        if let [or, _, tail @ ..] = target && or.eq_ignore_ascii_case("OR") {
+            target = tail;
+        }
+        if let [marker, tail @ ..] = target && matches_any(marker, &["INTO", "FROM"]) {
+            target = tail;
+        }
+        if let Some((_, tail)) = schema_relation_name(target) {
+            // SQLite resolves RETURNING through the table's name, including
+            // when UPDATE's other clauses refer to the same table by its alias.
+            *name = identifier_text(target[target.len() - tail.len() - 1]);
+        }
+    }
+    Some(sources)
 }
 
 fn sql_server_output_columns(
@@ -2167,6 +2234,8 @@ fn query_sources<'q, 't>(
     let mut from_clause = false;
     let mut merge = merge_query(query);
     let mut merge_using = false;
+    let mut delete_using = main_statement(top_level_tokens(query.iter().copied()))
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("DELETE"));
     while let Some((token, tail)) = rest.split_first() {
         if *token == "(" {
             let Some((_, next)) = parenthesized(rest) else {
@@ -2189,6 +2258,7 @@ fn query_sources<'q, 't>(
                 "UNION",
                 "EXCEPT",
                 "INTERSECT",
+                "RETURNING",
             ],
         ) {
             from_clause = false;
@@ -2211,10 +2281,17 @@ fn query_sources<'q, 't>(
             }
         } else if merge_using && token.eq_ignore_ascii_case("USING") {
             merge_using = false;
+        } else if delete_using && token.eq_ignore_ascii_case("USING") {
+            delete_using = false;
         } else if !(matches_any(token, &["FROM", "JOIN", "APPLY", "UPDATE", "INTO"])
             || from_clause && *token == ",")
         {
             continue;
+        }
+        if token.eq_ignore_ascii_case("UPDATE")
+            && let [or, _, next @ ..] = rest && or.eq_ignore_ascii_case("OR")
+        {
+            rest = next;
         }
         if rest.first().is_some_and(|word| matches_any(word, &["LATERAL", "ONLY"])) {
             rest = &rest[1..];
@@ -2339,6 +2416,12 @@ fn projection_names(
     local: &TableSchema,
     depth: usize,
 ) -> Vec<String> {
+    if let Some((_, returning)) = dml_returning_clause(tokens) {
+        let projection: Vec<_> = top_level_tokens(tokens[returning + 1..].iter().copied()).collect();
+        return projected_columns(&projection, true, || {
+            returning_sources(tokens, tables, local, Dialect::PostgreSql, depth).unwrap_or_default()
+        });
+    }
     if !tokens
         .first()
         .is_some_and(|token| matches_any(token, &["SELECT", "WITH", "ALL", "DISTINCT"]))
@@ -2349,7 +2432,6 @@ fn projection_names(
     if !outer.any(|token| token.eq_ignore_ascii_case("SELECT")) {
         return Vec::new();
     }
-    let mut columns = Vec::new();
     let mut projection_tokens = outer.peekable();
     let distinct = projection_tokens.next_if(|token| matches_any(token, &["DISTINCT", "ALL"]));
     if distinct.is_some_and(|word| word.eq_ignore_ascii_case("DISTINCT"))
@@ -2390,7 +2472,17 @@ fn projection_names(
             )
         })
         .collect();
+    projected_columns(&projection, false, || query_sources(tokens, tables, local, depth))
+}
+
+fn projected_columns<'sql, 'schema>(
+    projection: &[&str],
+    wildcard_target_only: bool,
+    resolve_sources: impl FnOnce() -> Vec<(Cow<'sql, str>, Cow<'schema, [String]>)>,
+) -> Vec<String> {
+    let mut columns = Vec::new();
     let mut sources = None;
+    let mut resolve_sources = Some(resolve_sources);
     for expression in projection.split(|token| *token == ",") {
         let wildcard = match expression {
             ["*"] => Some(None),
@@ -2398,9 +2490,9 @@ fn projection_names(
             _ => None,
         };
         if let Some(alias) = wildcard {
-            for (name, names) in
-                sources.get_or_insert_with(|| query_sources(tokens, tables, local, depth))
-            {
+            let sources = sources.get_or_insert_with(|| resolve_sources.take().unwrap()());
+            let count = if wildcard_target_only && alias.is_none() { 1 } else { sources.len() };
+            for (name, names) in sources.iter().take(count) {
                 if alias
                     .as_ref()
                     .is_none_or(|alias| alias.to_lowercase() == name.to_lowercase())
@@ -3392,6 +3484,49 @@ q = "SELECT @M""#;
         let unrelated = "q = \"WITH recent([Order Date], sku) AS (SELECT d, id FROM Orders) SELECT o.Or FROM other o\"";
         let cursor = unrelated.find("o.Or").unwrap() + "o.Or".len();
         assert!(complete(unrelated, cursor).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn completes_returning_columns_in_each_dialect() {
+        let tables = TableSchema::from([
+            ("orders".into(), ("Orders".into(), vec!["order_id".into()])),
+            ("archive".into(), ("Archive".into(), vec!["source_id".into()])),
+        ]);
+        let complete = |driver: &str, sql: &str| {
+            let source = format!("cn.Open \"Driver={{{driver}}}\"\nq = \"{sql}\"");
+            let caret = source.find('|').unwrap();
+            let source = source.replace('|', "");
+            completion_edits(&source, caret, &tables).unwrap().1
+        };
+        let postgres = "PostgreSQL Unicode";
+        let sqlite = "SQLite3 ODBC Driver";
+        let order = [("order_id".into(), SuggestionKind::Column)];
+        let source = [("source_id".into(), SuggestionKind::Column)];
+        assert_eq!(
+            complete(postgres, "INSERT INTO Orders SELECT source_id FROM Archive RETURNING ord|"),
+            order
+        );
+        assert!(
+            complete(postgres, "INSERT INTO Orders SELECT source_id FROM Archive RETURNING Archive.sour|").is_empty()
+        );
+        assert_eq!(
+            complete(postgres, "DELETE FROM Orders o USING Archive a WHERE o.order_id = a.source_id RETURNING a.sour|"),
+            source
+        );
+        assert_eq!(
+            complete(sqlite, "UPDATE OR IGNORE Orders AS o SET order_id=1 FROM Archive a RETURNING Orders.ord|"),
+            order
+        );
+        assert!(
+            complete(sqlite, "UPDATE Orders o SET order_id=1 FROM Archive a RETURNING a.sour|").is_empty()
+        );
+        assert_eq!(
+            complete(postgres, "WITH moved AS (DELETE FROM Orders o USING Archive a WHERE o.order_id = a.source_id RETURNING *, a.source_id AS imported) SELECT moved.imp| FROM moved"),
+            [("imported".into(), SuggestionKind::Column)]
+        );
+        assert!(
+            complete(postgres, "WITH moved AS (DELETE FROM Orders o USING Archive a WHERE o.order_id = a.source_id RETURNING *) SELECT moved.sour| FROM moved").is_empty()
+        );
     }
 
     #[test]
