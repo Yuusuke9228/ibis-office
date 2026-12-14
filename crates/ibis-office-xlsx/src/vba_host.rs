@@ -4516,26 +4516,31 @@ impl WorksheetHost<'_> {
         )
     }
 
-    fn execute_recalculating(&mut self, calculation: SheetCommand) -> Result<(), HostError> {
+    fn remember_spill_areas(&mut self) -> Result<(), HostError> {
         // The native pass can collapse a VBA spill to its anchor before
         // the project scheduler discovers readers of its former children.
         self.preceding_spills.clear();
+        let document = self.staged.presentation();
+        for (sheet, _) in ibis_doc_model::sheet_calc::worksheet_tabs(document) {
+            let Some(sheet) = sheet else { continue };
+            let Some(data) = ibis_doc_model::sheet_calc::worksheet_by_id(document, sheet) else { continue };
+            for (&anchor, &area) in data.spills.iter() {
+                if active_spill(data, anchor, area) {
+                    if self.preceding_spills.len() >= MAX_CELL_WRITES {
+                        return Err(HostError::new(7, "Spill dependency limit exceeded"));
+                    }
+                    self.preceding_spills.insert((sheet, anchor.0, anchor.1), area);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_recalculating(&mut self, calculation: SheetCommand) -> Result<(), HostError> {
         if matches!(calculation, SheetCommand::CalculateNow | SheetCommand::CalculateFullRebuild
             | SheetCommand::CalculateSheet { .. } | SheetCommand::CalculateRange { .. })
         {
-            let document = self.staged.presentation();
-            for (sheet, _) in ibis_doc_model::sheet_calc::worksheet_tabs(document) {
-                let Some(sheet) = sheet else { continue };
-                let Some(data) = ibis_doc_model::sheet_calc::worksheet_by_id(document, sheet) else { continue };
-                for (&anchor, &area) in data.spills.iter() {
-                    if active_spill(data, anchor, area) {
-                        if self.preceding_spills.len() >= MAX_CELL_WRITES {
-                            return Err(HostError::new(7, "Spill dependency limit exceeded"));
-                        }
-                        self.preceding_spills.insert((sheet, anchor.0, anchor.1), area);
-                    }
-                }
-            }
+            self.remember_spill_areas()?;
         }
         // Native recalculation does not know project functions and can
         // replace their numeric cache with #NAME? before VBA gets the pass.
@@ -7193,6 +7198,9 @@ impl WorksheetHost<'_> {
         }
         commands.extend(additional);
         let changes_first = changes_before_calculation(&commands);
+        if !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == CalcMode::Manual) {
+            self.remember_spill_areas()?;
+        }
         let mut execute = || self.staged.execute(commands.clone());
         let (result, calculated) = if event_targets.is_some()
             && (self.application_events || self.workbook_calculate || !self.calculate_routes.is_empty())

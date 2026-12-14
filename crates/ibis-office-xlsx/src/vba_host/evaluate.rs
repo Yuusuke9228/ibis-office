@@ -273,7 +273,32 @@ impl WorksheetHost<'_> {
             let changed = edits.into_iter().filter_map(|(sheet, row, col)| {
                 Some((view.index_of_slide(sheet)?, row, col))
             }).collect::<Vec<_>>();
-            let affected = view.dirty_formula_cells(&changed);
+            // A project formula may read only a child of another array.
+            // Follow those dependencies transitively, once per dirty anchor.
+            let mut affected = view.dirty_formula_cells(&changed);
+            let mut pending = affected.iter().copied().collect::<Vec<_>>();
+            let mut budget = super::MAX_CELL_WRITES;
+            while !pending.is_empty() {
+                let mut extra = Vec::new();
+                for (tab, row, col) in pending.drain(..) {
+                    let Some(sheet) = view.worksheet_id(tab) else { continue };
+                    let Some(data) = ibis_doc_model::sheet_calc::worksheet_by_id(document, sheet) else { continue };
+                    let Some(area) = preceding.get(&(sheet, row, col))
+                        .or_else(|| data.legacy_array_regions.get(&(row, col)))
+                        .or_else(|| data.spills.get(&(row,col)).filter(|&&area| super::active_spill(data, (row,col), area)))
+                    else { continue };
+                    if super::range_count(*area) <= 1 { continue; }
+                    for (r, c) in super::range_cells(&[*area]) {
+                        if (r, c) == (row, col) { continue; }
+                        budget = budget.checked_sub(1).ok_or_else(|| HostError::new(7, "Project array dependency limit exceeded"))?;
+                        extra.push((tab, r, c));
+                    }
+                }
+                if extra.is_empty() { break; }
+                for cell in view.dirty_formula_cells(&extra) {
+                    if affected.insert(cell) { pending.push(cell); }
+                }
+            }
             if affected.is_empty() { return Ok(Vec::new()) }
             Some(affected.into_iter().filter_map(|(index, row, col)| {
                 Some((view.worksheet_id(index)?, row, col))
@@ -1344,6 +1369,34 @@ End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(run.immediate_output, ["15	20", "17	24"]);
+    }
+
+    #[test]
+    fn vba_project_auto_calculation_follows_chained_spill_children_and_native_bridges() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function Pair(ByVal n As Long) As Variant
+    Pair = Array(n, n + 1)
+End Function
+Function ReadChild(ByVal n As Long) As Long
+    ReadChild = n + 10
+End Function
+Sub Probe()
+    Range("A1").Value2 = 1
+    Range("H1").Formula2 = "=Pair(A1)"
+    Range("D1").Formula2 = "=Pair(I1)"
+    Range("F1").Formula = "=E1*2"
+    Range("B1").Formula = "=ReadChild(E1)"
+    Range("C1").Formula = "=ReadChild(F1)"
+    Range("A1").Value2 = 4
+    Debug.Print Range("B1").Value2, Range("C1").Value2
+    Range("A1").Value2 = 6
+    Debug.Print Range("B1").Value2, Range("C1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["16\t22", "18\t26"]);
     }
 
     #[test]
