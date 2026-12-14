@@ -18,7 +18,7 @@ use windows::{
                 DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUTREF, DISPPARAMS,
                 ELEMDESC, EXCEPINFO, FADF_AUTO, FADF_EMBEDDED, FADF_FIXEDSIZE, FADF_STATIC,
                 FUNCDESC, IDispatch, ITypeInfo, INVOKEKIND, SAFEARRAY,
-                SAFEARRAYBOUND, TKIND_DISPATCH, TKIND_INTERFACE, TYPEDESC,
+                SAFEARRAYBOUND, TKIND_ALIAS, TKIND_ENUM, TKIND_DISPATCH, TKIND_INTERFACE, TYPEDESC,
             },
             Ole::{
                 DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMDESCEX,
@@ -31,7 +31,7 @@ use windows::{
                 VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_ARRAY, VT_BOOL,
                 VT_BSTR, VT_BYREF, VT_CY, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_EMPTY, VT_ERROR,
                 VT_I1, VT_I2, VT_I4, VT_I8, VT_INT, VT_NULL, VT_PTR, VT_R4, VT_R8, VT_SAFEARRAY,
-                VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_UNKNOWN, VT_VARIANT, VariantCopy,
+                VT_UI1, VT_UI2, VT_UI4, VT_UI8, VT_UINT, VT_UNKNOWN, VT_USERDEFINED, VT_VARIANT, VariantCopy,
                 VariantCopyInd,
             },
         },
@@ -471,7 +471,7 @@ impl Objects {
             .filter(|&count| count <= names.len())
             .ok_or_else(|| HostError::new(440, "Invalid COM parameter metadata"))?;
         let names = &names[1..count];
-        let names = inspect_dispatch_member(&info, member, flags, |function| {
+        let names = inspect_dispatch_member(&info, member, flags, |_, function| {
             // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
             unsafe { visible_parameter_names(function, names) }.map(Some)
         })?
@@ -505,9 +505,9 @@ impl Objects {
             return Ok(Vec::new());
         };
         let member = resolve_member(dispatch, name)?;
-        inspect_object_member(dispatch, member, flags, |function| {
+        inspect_object_member(dispatch, member, flags, |owner, function| {
             // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
-            unsafe { supplied_writable_parameters(function, count) }
+            unsafe { supplied_writable_parameters(Some(owner), function, count) }
         })
         .map(Option::unwrap_or_default)
     }
@@ -539,10 +539,10 @@ impl Objects {
             .ok_or_else(|| HostError::new(438, "COM member is unavailable"))?;
         self.validate_call(object, name, arguments)?;
         let member = resolve_member(dispatch, name)?;
-        let (parameters, fixed, defaults) = inspect_object_member(dispatch, member, flags, |function| {
-            let parameters = unsafe { supplied_writable_parameters(function, arguments.len()) }?;
+        let (parameters, fixed, defaults) = inspect_object_member(dispatch, member, flags, |owner, function| {
+            let parameters = unsafe { supplied_writable_parameters(Some(owner), function, arguments.len()) }?;
             let fixed = unsafe { variadic_prefix(function) }?;
-            let defaults = unsafe { optional_defaults(function, arguments) }?.unwrap_or_default();
+            let defaults = unsafe { optional_defaults(Some(owner), function, arguments) }?.unwrap_or_default();
             Ok(Some((parameters.unwrap_or_default(), fixed, defaults)))
         })?.unwrap_or_default();
         let mut slots = vec![None; arrays.len()];
@@ -598,9 +598,9 @@ impl Objects {
         let member = resolve_member(dictionary, name)?;
         let mut defaults = Vec::new();
         let fixed = self.cached_variadic_prefix(object, member, flags, || {
-            let metadata = inspect_object_member(dictionary, member, flags, |function| {
+            let metadata = inspect_object_member(dictionary, member, flags, |owner, function| {
                 let prefix = unsafe { variadic_prefix(function) }?;
-                let defaults = unsafe { optional_defaults(function, arguments) }?;
+                let defaults = unsafe { optional_defaults(Some(owner), function, arguments) }?;
                 Ok(Some((prefix, defaults)))
             })?;
             Ok(match metadata {
@@ -738,6 +738,33 @@ fn dictionary_member_flags(name: &str) -> Option<DISPATCH_FLAGS> {
     })
 }
 
+// HREFTYPE is relative to the declaring interface, which may be a base
+// of the reported IDispatch. Only follow value aliases while TYPEATTR is
+// borrowed. A user-defined class must not silently become a writable pointer.
+fn automation_value_kind(owner: Option<&ITypeInfo>, ty: &TYPEDESC, depth: usize) -> Result<VARENUM, HostError> {
+    if ty.vt != VT_USERDEFINED {
+        return Ok(ty.vt);
+    }
+    if depth >= 8 {
+        return Err(HostError::new(28, "COM type alias nesting limit exceeded"));
+    }
+    let owner = owner.ok_or_else(|| HostError::new(440, "Missing COM parameter type owner"))?;
+    let target = unsafe { owner.GetRefTypeInfo(ty.Anonymous.hreftype) }
+        .map_err(|error| HostError::new(440, error.to_string()))?;
+    let attributes = unsafe { target.GetTypeAttr() }
+        .map_err(|error| HostError::new(440, error.to_string()))?;
+    let Some(data) = (unsafe { attributes.as_ref() }) else {
+        return Err(HostError::new(440, "Missing COM parameter type attributes"));
+    };
+    let result = match data.typekind {
+        TKIND_ENUM => Ok(VT_I4),
+        TKIND_ALIAS => automation_value_kind(Some(&target), &data.tdescAlias, depth + 1),
+        _ => Err(HostError::new(13, "Expected a COM value type")),
+    };
+    unsafe { target.ReleaseTypeAttr(attributes) };
+    result
+}
+
 fn safe_array_element(array: &TYPEDESC) -> Option<VARENUM> {
     if array.vt != VT_SAFEARRAY {
         return None;
@@ -750,7 +777,7 @@ fn inspect_object_member<T>(
     object: &IDispatch,
     member: i32,
     flags: DISPATCH_FLAGS,
-    inspect: impl FnMut(&FUNCDESC) -> Result<Option<T>, HostError>,
+    inspect: impl FnMut(&ITypeInfo, &FUNCDESC) -> Result<Option<T>, HostError>,
 ) -> Result<Option<T>, HostError> {
     let Ok(info) = (unsafe { object.GetTypeInfo(0, 0) }) else {
         return Ok(None);
@@ -762,7 +789,7 @@ fn inspect_dispatch_member<T>(
     info: &ITypeInfo,
     member: i32,
     flags: DISPATCH_FLAGS,
-    mut inspect: impl FnMut(&FUNCDESC) -> Result<Option<T>, HostError>,
+    mut inspect: impl FnMut(&ITypeInfo, &FUNCDESC) -> Result<Option<T>, HostError>,
 ) -> Result<Option<T>, HostError> {
     let mut info = info.clone();
     for _ in 0..8 {
@@ -813,7 +840,7 @@ fn inspect_own_dispatch_member<T>(
     functions: u16,
     member: i32,
     flags: DISPATCH_FLAGS,
-    inspect: &mut impl FnMut(&FUNCDESC) -> Result<Option<T>, HostError>,
+    inspect: &mut impl FnMut(&ITypeInfo, &FUNCDESC) -> Result<Option<T>, HostError>,
 ) -> Result<(bool, Option<T>), HostError> {
     let mut declared_here = false;
     for index in 0..u32::from(functions.min(4096)) {
@@ -824,7 +851,7 @@ fn inspect_own_dispatch_member<T>(
         };
         let result = if function.memid == member && function.invkind == INVOKEKIND(i32::from(flags.0)) {
             declared_here = true;
-            inspect(function)
+            inspect(info, function)
         } else {
             Ok(None)
         };
@@ -866,6 +893,7 @@ struct ArgumentDefault {
 /// Copy omitted defaults while their containing ITypeInfo descriptor is alive.
 /// An empty returned list still means the signature has declared defaults.
 unsafe fn optional_defaults(
+    owner: Option<&ITypeInfo>,
     function: &FUNCDESC,
     arguments: &[Value],
 ) -> Result<Option<Vec<ArgumentDefault>>, HostError> {
@@ -897,9 +925,9 @@ unsafe fn optional_defaults(
             return Err(HostError::new(14, "COM default strings exceed the execution limit"));
         }
         let pointer_kind = if parameter.tdesc.vt == VT_PTR {
-            unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
-                .ok_or_else(|| HostError::new(440, "Missing COM default reference type"))?
-                .vt
+            let pointee = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
+                .ok_or_else(|| HostError::new(440, "Missing COM default reference type"))?;
+            automation_value_kind(owner, pointee, 0)?
         } else {
             VT_EMPTY
         };
@@ -999,6 +1027,7 @@ unsafe fn visible_parameter_names(
 /// Read writable Automation descriptors for arguments present at the call site.
 /// The caller must keep the complete COM descriptor alive for this call.
 unsafe fn supplied_writable_parameters(
+    owner: Option<&ITypeInfo>,
     function: &FUNCDESC,
     supplied: usize,
 ) -> Result<Option<Vec<(usize, i16, bool)>>, HostError> {
@@ -1033,10 +1062,16 @@ unsafe fn supplied_writable_parameters(
         }
         let ty = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
             .ok_or_else(|| HostError::new(440, "Missing COM output type"))?;
-        let kind = if let Some(element) = safe_array_element(ty) {
-            VT_ARRAY.0 | element.0
+        let resolved = automation_value_kind(owner, ty, 0)?;
+        let kind = if ty.vt == VT_SAFEARRAY {
+            let element = unsafe { ty.Anonymous.lptdesc.as_ref() }
+                .ok_or_else(|| HostError::new(440, "Missing COM array element type"))?;
+            let kind = automation_value_kind(owner, element, 0)?;
+            automation_element_size(kind)
+                .ok_or_else(|| HostError::new(13, "Unsupported writable COM array element"))?;
+            VT_ARRAY.0 | kind.0
         } else if matches!(
-            ty.vt,
+            resolved,
             VT_I1
                 | VT_I2
                 | VT_UI2
@@ -1059,7 +1094,7 @@ unsafe fn supplied_writable_parameters(
                 | VT_UNKNOWN
                 | VT_VARIANT
         ) {
-            ty.vt.0
+            resolved.0
         } else {
             return Err(HostError::new(
                 13,
@@ -1975,6 +2010,16 @@ mod tests {
     };
 
     #[test]
+    fn vba_automation_metadata_rejects_unowned_and_recursive_user_types() {
+        let mut descriptor = TYPEDESC::default();
+        descriptor.vt = VT_UI4;
+        assert_eq!(automation_value_kind(None, &descriptor, 0).unwrap(), VT_UI4);
+        descriptor.vt = VT_USERDEFINED;
+        assert_eq!(automation_value_kind(None, &descriptor, 0).unwrap_err().number, 440);
+        assert_eq!(automation_value_kind(None, &descriptor, 8).unwrap_err().number, 28);
+    }
+
+    #[test]
     fn array_parameter_metadata_preserves_out_arguments_with_optional_tail() {
         use windows::Win32::System::{
             Com::{ELEMDESC, ELEMDESC_0, TYPEDESC_0},
@@ -2027,18 +2072,18 @@ mod tests {
         };
         for count in [1, 2] {
             assert_eq!(
-                unsafe { supplied_writable_parameters(&function, count) }.unwrap(),
+                unsafe { supplied_writable_parameters(None, &function, count) }.unwrap(),
                 Some(vec![(0, (VT_ARRAY.0 | VT_I4.0) as i16, true)])
             );
         }
         for count in [0, 3] {
             assert_eq!(
-                unsafe { supplied_writable_parameters(&function, count) }.unwrap(),
+                unsafe { supplied_writable_parameters(None, &function, count) }.unwrap(),
                 None
             );
         }
         function.lprgelemdescParam = std::ptr::null_mut();
-        assert!(unsafe { supplied_writable_parameters(&function, 1) }.is_err());
+        assert!(unsafe { supplied_writable_parameters(None, &function, 1) }.is_err());
     }
 
     #[test]
@@ -2086,11 +2131,11 @@ mod tests {
         }
         assert!(unsafe { visible_parameter_names(&f, &full_names[..3]) }.is_err());
         assert_eq!(
-            unsafe { supplied_writable_parameters(&f, 2) }.unwrap(),
+            unsafe { supplied_writable_parameters(None, &f, 2) }.unwrap(),
             Some(vec![(0, 3, true), (1, 3, false)])
         );
         assert!(
-            unsafe { supplied_writable_parameters(&f, 4) }
+            unsafe { supplied_writable_parameters(None, &f, 4) }
                 .unwrap()
                 .is_none()
         );
@@ -2134,10 +2179,10 @@ mod tests {
         let names = ["id", "out", "packingArray", "returnValue"].map(BSTR::from);
         assert_eq!(unsafe { visible_parameter_names(&function, &names) }.unwrap(), ["id", "out"]);
         assert_eq!(unsafe { variadic_prefix(&function) }.unwrap(), Some(2));
-        assert!(unsafe { supplied_writable_parameters(&function, 1) }.unwrap().is_none());
+        assert!(unsafe { supplied_writable_parameters(None, &function, 1) }.unwrap().is_none());
         for count in [2, 3, 6] {
             assert_eq!(
-                unsafe { supplied_writable_parameters(&function, count) }.unwrap(),
+                unsafe { supplied_writable_parameters(None, &function, count) }.unwrap(),
                 Some(vec![(1, VT_I4.0 as i16, true)]),
             );
         }
@@ -2273,13 +2318,13 @@ mod tests {
         };
         let dispatch: IDispatch = ArrayEditor.into();
         let omitted = [Value::Long(31)];
-        let defaults = unsafe { optional_defaults(&function, &omitted) }.unwrap().unwrap();
+        let defaults = unsafe { optional_defaults(None, &function, &omitted) }.unwrap().unwrap();
         assert_eq!(defaults.iter().map(|entry| entry.position).collect::<Vec<_>>(), [1, 3]);
         invoke_id_with_defaults(&dispatch, 17, DISPATCH_METHOD, omitted.iter().rev(), None, defaults)
             .unwrap();
 
         let provided = [Value::Long(31), Value::Text("provided".into()), Value::Error(2042)];
-        let defaults = unsafe { optional_defaults(&function, &provided) }.unwrap().unwrap();
+        let defaults = unsafe { optional_defaults(None, &function, &provided) }.unwrap().unwrap();
         assert_eq!(defaults.iter().map(|entry| entry.position).collect::<Vec<_>>(), [3]);
         let (_, updated) = dispatch_references(
             &dispatch, 18, DISPATCH_METHOD, &provided, &[None; 3], &[], &[], None, defaults,
@@ -2653,7 +2698,7 @@ mod tests {
         let functions = unsafe { (*attributes).cFuncs };
         unsafe { interface.ReleaseTypeAttr(attributes) };
         let member = resolve_member(dispatch, "nodeName").unwrap();
-        let mut inspect = |function: &FUNCDESC| Ok(Some(function.invkind));
+        let mut inspect = |_: &ITypeInfo, function: &FUNCDESC| Ok(Some(function.invkind));
         assert_eq!(
             inspect_own_dispatch_member(
                 &interface, functions, member, DISPATCH_PROPERTYGET, &mut inspect,
