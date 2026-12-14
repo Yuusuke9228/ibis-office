@@ -249,14 +249,20 @@ fn inspect_members(
             attributes_ref.cImplTypes,
             attributes_ref.typekind,
             (attributes_ref.typekind == TKIND_ALIAS)
-                .then(|| describe_type(info, &attributes_ref.tdescAlias, 0)),
+                .then(|| {
+                    let descriptor = &attributes_ref.tdescAlias;
+                    (describe_type(info, descriptor, 0), referenced_type(info, descriptor))
+                }),
         );
         info.ReleaseTypeAttr(attributes);
         fields
     };
     let mut entries = Vec::new();
-    if let Some(alias) = alias {
+    if let Some((alias, target)) = alias {
         entries.push(format!("Alias As {alias}"));
+        if let Some(target) = target {
+            entries.extend(inspect_members(&target, depth + 1, members)?);
+        }
     }
     if kind == TKIND_COCLASS {
         let mut default_interface = None;
@@ -439,7 +445,9 @@ unsafe fn function_result(info: &ITypeInfo, function: &FUNCDESC) -> Option<Catal
     object_result(info, &function.elemdescFunc.tdesc)
 }
 
-fn object_result(info: &ITypeInfo, mut descriptor: &TYPEDESC) -> Option<CatalogReturn> {
+// Copy the interface while its descriptor is still borrowed. Never retain
+// pointers into TYPEATTR, FUNCDESC or VARDESC after releasing the owner.
+fn referenced_type(info: &ITypeInfo, mut descriptor: &TYPEDESC) -> Option<ITypeInfo> {
     for _ in 0..8 {
         if descriptor.vt != VT_PTR {
             break;
@@ -449,16 +457,32 @@ fn object_result(info: &ITypeInfo, mut descriptor: &TYPEDESC) -> Option<CatalogR
     if descriptor.vt != VT_USERDEFINED {
         return None;
     }
-    let target = unsafe { info.GetRefTypeInfo(descriptor.Anonymous.hreftype) }.ok()?;
+    unsafe { info.GetRefTypeInfo(descriptor.Anonymous.hreftype) }.ok()
+}
+
+fn object_result(info: &ITypeInfo, descriptor: &TYPEDESC) -> Option<CatalogReturn> {
+    resolve_object(referenced_type(info, descriptor)?, 0)
+}
+
+fn resolve_object(target: ITypeInfo, depth: usize) -> Option<CatalogReturn> {
+    if depth >= 8 {
+        return None;
+    }
     let attributes = unsafe { target.GetTypeAttr() }.ok()?;
     if attributes.is_null() {
         return None;
     }
-    let kind = unsafe {
+    let (kind, alias) = unsafe {
         let kind = (*attributes).typekind;
+        let alias = (kind == TKIND_ALIAS)
+            .then(|| referenced_type(&target, &(*attributes).tdescAlias))
+            .flatten();
         target.ReleaseTypeAttr(attributes);
-        kind
+        (kind, alias)
     };
+    if kind == TKIND_ALIAS {
+        return resolve_object(alias?, depth + 1);
+    }
     if !matches!(kind, TKIND_COCLASS | TKIND_DISPATCH | TKIND_INTERFACE) {
         return None;
     }
@@ -939,6 +963,9 @@ mod tests {
         let interface = unsafe { dispatch.GetRefTypeInfo(handle) }.unwrap();
         let mut members = Vec::new();
         let description = super::inspect_members(&interface, 0, &mut members).unwrap();
+        assert!(super::resolve_object(interface.clone(), 8).is_none());
+        let resolved = super::resolve_object(interface.clone(), 0).unwrap();
+        assert_eq!(resolved.name, super::type_name(&interface, -1).unwrap());
         assert!(description.iter().any(|entry| entry == "Inherits IXMLDOMNode"));
         assert!(members.iter().any(|member| member.name.eq_ignore_ascii_case("getAttribute")));
         assert!(members.iter().any(|member| member.name.eq_ignore_ascii_case("nodeName")));
