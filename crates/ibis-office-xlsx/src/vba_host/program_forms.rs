@@ -170,7 +170,7 @@ pub(super) struct Target {
 
 enum KeyInputResult {
     Report(Arc<AtomicI16>),
-    ListDown(usize, ControlAction),
+    SelectionDown(usize, ControlAction),
     ListPress(usize, ControlAction),
     Tab { origin: Option<usize>, backwards: bool },
     Text(ModalTextKey),
@@ -487,9 +487,9 @@ impl WorksheetHost<'_> {
             ModalFormAction::KeyInput { control, code, shift, result } => {
                 return self.queue_form_key_input(instance, control, code, shift, KeyInputResult::Report(result));
             }
-            ModalFormAction::ListKey { index, code, shift, action } => {
+            ModalFormAction::SelectionKey { index, code, shift, action } => {
                 return self.queue_form_key_input(
-                    instance, Some(index), code, Some(shift), KeyInputResult::ListDown(index, action),
+                    instance, Some(index), code, Some(shift), KeyInputResult::SelectionDown(index, action),
                 );
             }
             ModalFormAction::TabKey { focused, shift } => {
@@ -712,7 +712,7 @@ impl WorksheetHost<'_> {
         else { return Ok(()) };
         match result {
             KeyInputResult::Report(result) => result.store(code, Ordering::Relaxed),
-            KeyInputResult::ListDown(index, action) if code != 0 => {
+            KeyInputResult::SelectionDown(index, action) if code != 0 => {
                 let form = &self.ranges.program_forms.instances[&instance];
                 if form.focus.active.is_some_and(|active| active != index) {
                     return Ok(());

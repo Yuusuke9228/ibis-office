@@ -1861,7 +1861,7 @@ End Sub
         };
         for shift in [1, 0] {
             let (_, response) = prompt();
-            response.send(ModalFormAction::ListKey {
+            response.send(ModalFormAction::SelectionKey {
                 index: 0, code: 40, shift,
                 action: ControlAction::MoveListFocus {
                     forward: true, boundary: false, gesture: ListSelectionGesture::Select,
@@ -1869,11 +1869,11 @@ End Sub
             }).unwrap();
         }
         let (_, response) = prompt();
-        response.send(ModalFormAction::ListKey {
+        response.send(ModalFormAction::SelectionKey {
             index: 0, code: 66, shift: 0, action: ControlAction::SearchList('b'),
         }).unwrap();
         let (_, response) = prompt();
-        response.send(ModalFormAction::ListKey {
+        response.send(ModalFormAction::SelectionKey {
             index: 0, code: 32, shift: 0, action: ControlAction::SelectFocusedListRow(ListSelectionGesture::Toggle),
         }).unwrap();
         let (_, response) = prompt();

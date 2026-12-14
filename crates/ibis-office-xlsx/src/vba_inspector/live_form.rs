@@ -145,6 +145,7 @@ pub(crate) enum ControlAction {
         boundary: bool,
         gesture: ListSelectionGesture,
     },
+    NavigateTabs { forward: bool, boundary: bool },
     SelectTab {
         row: usize,
         focus: bool,
@@ -179,6 +180,25 @@ impl ControlAction {
 
     // Resolve shortcuts before either the ControlSource or local edit path runs.
     pub(crate) fn resolve_shortcut(&mut self, model: &mut RuntimeForm, index: usize) -> bool {
+        if let Self::NavigateTabs { forward, boundary } = *self {
+            // KeyDown may have changed the active page or disabled a tab.
+            let Some(tabs) = model.controls.get(index).and_then(|control| control.tabs.as_ref())
+            else { return false };
+            if tabs.style == 2 {
+                return false;
+            }
+            let mut available = tabs.items.iter().enumerate().filter_map(|(row, tab)| {
+                (tab.enabled && tab.visible).then_some(row)
+            });
+            let target = match (boundary, forward) {
+                (true, false) => available.next(),
+                (true, true) => available.next_back(),
+                (false, true) => available.find(|&row| row as i32 > tabs.selected),
+                (false, false) => available.rfind(|&row| (row as i32) < tabs.selected),
+            };
+            let Some(row) = target else { return false };
+            *self = Self::SelectTab { row, focus: false };
+        }
         if let Self::Accelerator { click } = self {
             if !model.request_control_focus(index) || !*click {
                 return false;
@@ -197,7 +217,7 @@ pub(crate) enum ModalFormAction {
     PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
     KeyUp { control: Option<usize>, code: i16, shift: i16, after_tab_navigation: bool },
     KeyInput { control: Option<usize>, code: i16, shift: Option<i16>, result: Arc<AtomicI16> },
-    ListKey { index: usize, code: i16, shift: i16, action: ControlAction },
+    SelectionKey { index: usize, code: i16, shift: i16, action: ControlAction },
     TabKey { focused: Option<usize>, shift: i16 },
     TextKey(ModalTextKey),
     Control(usize, ControlAction),
@@ -1754,8 +1774,8 @@ pub(crate) fn apply_control_action(
                 let click = changed && control.list.as_ref().is_some_and(|list| !list.is_multi_select());
                 (if changed { vec![index] } else { Vec::new() }, click.then_some("Click"))
             }
-            ControlAction::SelectFocusedListRow(_) => {
-                unreachable!("focused list row action was resolved")
+            ControlAction::SelectFocusedListRow(_) | ControlAction::NavigateTabs { .. } => {
+                unreachable!("selection shortcut was resolved")
             }
             ControlAction::SelectTab { row, .. } => {
                 let Some(tabs) = &mut control.tabs else {
@@ -2750,7 +2770,7 @@ impl SlideEditor {
     ) -> bool {
         self.modeless_form_cancels_key_down(key, window, cx)
             || self.program_form_command_key(key, window, cx)
-            || self.program_list_key(key, window, cx)
+            || self.program_selection_key(key, window, cx)
             || self.modeless_form_key_press(key, window, cx)
             || self.modal_form_key_press(key, window, cx)
     }
@@ -2984,7 +3004,7 @@ impl SlideEditor {
         result.load(Ordering::Relaxed)
     }
 
-    fn program_list_key(
+    fn program_selection_key(
         &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return false };
@@ -2995,12 +3015,11 @@ impl SlideEditor {
         if matches!(control.kind, ControlKind::ComboBox { editable: true }) {
             return false;
         }
-        let Some(list) = &control.list else { return false };
-        let Some(action) = list_selection_key(key, list.is_multi_select(), list.matches_typing())
+        let Some(action) = selection_keys(control).and_then(|keys| keys.action(key))
         else { return false };
         if is_modal {
             let Some(code) = forms_key_code(&key.key) else { return false };
-            form.respond(ModalFormAction::ListKey {
+            form.respond(ModalFormAction::SelectionKey {
                 index, code, shift: forms_shift_state(key.modifiers), action,
             });
             return true;
@@ -3430,6 +3449,44 @@ fn list_option_icon(selected: bool, multi: bool) -> &'static str {
         (false, false) => "radio_button_unchecked",
         (true, true) => "check_box",
         (false, true) => "check_box_outline_blank",
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SelectionKeys {
+    Tabs,
+    List { multi: bool, search: bool },
+}
+
+fn selection_keys(control: &crate::vba_host::RuntimeControl) -> Option<SelectionKeys> {
+    if let Some(tabs) = &control.tabs {
+        return (tabs.style != 2).then_some(SelectionKeys::Tabs);
+    }
+    if matches!(control.kind, ControlKind::ComboBox { editable: true }) {
+        return None;
+    }
+    control.list.as_ref().map(|list| SelectionKeys::List {
+        multi: list.is_multi_select(),
+        search: list.matches_typing(),
+    })
+}
+
+impl SelectionKeys {
+    fn action(self, key: &Keystroke) -> Option<ControlAction> {
+        if let Self::List { multi, search } = self {
+            return list_selection_key(key, multi, search);
+        }
+        if key.modifiers.alt || key.modifiers.platform || key.modifiers.shift {
+            return None;
+        }
+        let (forward, boundary) = match (key.modifiers.control, key.key.as_str()) {
+            (false, "left" | "up") | (true, "pageup") => (false, false),
+            (false, "right" | "down") | (true, "pagedown") => (true, false),
+            (false, "home") => (false, true),
+            (false, "end") => (true, true),
+            _ => return None,
+        };
+        Some(ControlAction::NavigateTabs { forward, boundary })
     }
 }
 
@@ -4350,14 +4407,12 @@ fn render_controls(
                     |element, focus| element.track_focus(focus),
                 )
                 .when_some(
-                    control.list.as_ref()
-                        .filter(|_| !matches!(control.kind, ControlKind::ComboBox { editable: true }))
-                        .map(|list| (list.is_multi_select(), list.matches_typing())),
-                    |element, (multi, search)| {
+                    selection_keys(control),
+                    |element, keys| {
                         element
                             .capture_key_down(cx.listener(
                                 move |editor, event: &KeyDownEvent, window, cx| {
-                                    let Some(action) = list_selection_key(&event.keystroke, multi, search) else {
+                                    let Some(action) = keys.action(&event.keystroke) else {
                                         return;
                                     };
                                     let returned = editor.inspected_vba_form_key(
@@ -4380,7 +4435,7 @@ fn render_controls(
                             ))
                             .on_key_up(cx.listener(
                                 move |editor, event: &KeyUpEvent, window, cx| {
-                                    if list_selection_key(&event.keystroke, multi, search).is_some() {
+                                    if keys.action(&event.keystroke).is_some() {
                                         editor.inspected_vba_form_key(
                                             index,
                                             &event.keystroke,
@@ -7326,6 +7381,24 @@ End Sub
         assert_eq!(super::tab_accelerator_target(&form.model, &blocked), None);
         let (strip, row) = super::tab_accelerator_target(&form.model, &shortcut("s")).unwrap();
         assert_eq!((strip, row), (0, 1));
+        let keys = super::selection_keys(&form.model.controls[strip]).unwrap();
+        let navigate = |name: &str, control: bool| {
+            let mut key = shortcut(name);
+            key.modifiers.alt = false;
+            key.modifiers.control = control;
+            keys.action(&key)
+        };
+        assert!(navigate("pagedown", false).is_none());
+        assert!(navigate("right", true).is_none());
+        let mut blocked = navigate("right", false).unwrap();
+        form.model.controls[strip].tabs.as_mut().unwrap().items[1].visible = false;
+        assert!(!blocked.resolve_shortcut(&mut form.model, strip));
+        form.model.controls[strip].tabs.as_mut().unwrap().items[1].visible = true;
+        for name in ["right", "end", "pagedown"] {
+            let mut action = navigate(name, name == "pagedown").unwrap();
+            assert!(action.resolve_shortcut(&mut form.model, strip));
+            assert!(matches!(action, ControlAction::SelectTab { row: 1, .. }));
+        }
         form.control_action(
             &mut document,
             strip,
@@ -7333,6 +7406,11 @@ End Sub
             &mut None,
         )
         .unwrap();
+        for name in ["left", "home", "pageup"] {
+            let mut action = navigate(name, name == "pageup").unwrap();
+            assert!(action.resolve_shortcut(&mut form.model, strip));
+            assert!(matches!(action, ControlAction::SelectTab { row: 0, .. }));
+        }
         for row in [1, 2] {
             form.control_action(
                 &mut document,
