@@ -571,6 +571,8 @@ fn modal_calls(
     let (body, bindings) = super::completion::procedure_receivers(source, offset)?;
     let tokens = ibis_vba::tokenize(&source[body]).ok()?;
     let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
+    let shadowed = bindings.contains_key("userforms");
+    let created = |expr| if shadowed { None } else { super::completion::added_form(expr) };
     let mut modal = false;
     let mut scopes = Vec::new();
     let mut constructed = std::collections::BTreeMap::new();
@@ -578,7 +580,7 @@ fn modal_calls(
     for (pos, kind) in kinds.iter().enumerate() {
         if matches!(kind, EndLine | EndFile | Punctuation(':')) {
             let statement = &kinds[start..pos];
-            super::completion::track_new_receiver(&mut constructed, statement, |key| {
+            super::completion::track_new_receiver(&mut constructed, statement, shadowed, |key| {
                 if let Some(binding) = bindings.get(key) {
                     return binding.clone();
                 }
@@ -603,7 +605,7 @@ fn modal_calls(
                     // An unresolved inner With masks its enclosing receiver.
                     scopes.push(match expr {
                         [Word(name)] => Some(*name),
-                        _ => None,
+                        _ => created(expr),
                     });
                 }
                 _ => {}
@@ -619,6 +621,8 @@ fn modal_calls(
             [Word(call), Punctuation('.')] if call.eq_ignore_ascii_case("call") => {
                 scopes.last().copied().flatten()
             }
+            [Word(call), expr @ .., Punctuation('.')] if call.eq_ignore_ascii_case("call") && created(expr).is_some() => created(expr),
+            [expr @ .., Punctuation('.')] if created(expr).is_some() => created(expr),
             [prefix @ .., Word(receiver), Punctuation('.')]
                 if !matches!(prefix.last(), Some(Punctuation('.' | '!'))) => Some(*receiver),
             _ => None,
@@ -2336,6 +2340,12 @@ End Sub
                 ("Call UserForm1.Show()", default),
                 ("userform1.show vbModal", true),
                 ("Call UserForm1.Show(1)", true),
+                ("Dim dlg As Object\nSet dlg = UserForms.Add(\"UserForm1\")\ndlg.Show", default),
+                ("With UserForms.Add(\"UserForm1\")\n.Show vbModal\nEnd With", true),
+                ("UserForms.Add(\"UserForm1\").Show vbModal", true),
+                ("Call UserForms.Add(\"UserForm1\").Show(vbModal)", true),
+                ("Dim UserForms As Object\nUserForms.Add(\"UserForm1\").Show vbModal", false),
+                ("UserForms.Add(dynamicName).Show vbModal", false),
                 ("Dim dlg As Object\nSet dlg = UserForm1\ndlg.Show", default),
                 ("Dim UserForm1 As Object, dlg As Object\nSet dlg = UserForm1\ndlg.Show vbModal", false),
                 ("Dim src As New UserForm1, dlg As Object\nSet dlg = src\ndlg.Show vbModal", true),

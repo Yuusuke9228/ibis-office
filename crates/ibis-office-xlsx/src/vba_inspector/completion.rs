@@ -3465,11 +3465,20 @@ fn assigned_object_kind(
     rest.is_empty().then_some(kind)
 }
 
+pub(super) fn added_form<'a>(tokens: &'a [TokenKind<'_>]) -> Option<&'a str> {
+    use TokenKind::{Punctuation, Text, Word};
+    match tokens {
+        [Word(collection), Punctuation('.'), Word(add), Punctuation('('), Text(name), Punctuation(')')]
+            if collection.eq_ignore_ascii_case("UserForms") && add.eq_ignore_ascii_case("Add") => Some(name),
+        _ => None,
+    }
+}
+
 // Only propagate straight-line assignments. Neither editor completion nor
 // the modal runner should guess which side of a branch was taken.
 pub(super) fn track_new_receiver(
     inferred: &mut BTreeMap<String, String>, statement: &[TokenKind<'_>],
-    declared: impl Fn(&str) -> Option<String>,
+    user_forms_shadowed: bool, declared: impl Fn(&str) -> Option<String>,
 ) {
     use TokenKind::{Operator, Punctuation, Word};
     let Some(Word(first)) = statement.first() else { return };
@@ -3491,6 +3500,7 @@ pub(super) fn track_new_receiver(
             declared(&key).filter(|ty| ty != "object" && ty != "variant")
                 .or_else(|| inferred.get(&key).cloned())
         }
+        _ if !user_forms_shadowed => added_form(rhs).map(str::to_lowercase),
         _ => None,
     };
     let key = variable.to_lowercase();
@@ -3531,7 +3541,9 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
                     constructed.clear();
                 } else if is_word(first, "Set") || !constructed.is_empty() {
                     let statement: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
-                    track_new_receiver(&mut constructed, &statement, |key| {
+                    let shadowed = locals.contains_key("userforms")
+                        || result.globals.contains_key("userforms") || result.procedures.contains_key("userforms");
+                    track_new_receiver(&mut constructed, &statement, shadowed, |key| {
                         let Some(symbol) = locals.get(key).or_else(|| result.globals.get(key)) else {
                             // The default form instance is implicit only when unshadowed.
                             return project.iter().find(|module| module.kind == ModuleKind::Form
@@ -6701,6 +6713,10 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
         provider.set_project(&modules, current, None);
         let suggest = |source: &str| super::candidates(source, source.len(), &provider.context.borrow())
             .map_or_else(Vec::new, |(_, items)| items.into_iter().map(|(label, _, _)| label).collect::<Vec<_>>());
+        let factory = "Dim f As Object\nSet f = UserForms.Add(\"UserForm1\")\nf.TextBox1.Tex";
+        assert_eq!(suggest(&format!("Sub Main()\n{factory}")), ["Text", "TextAlign", "TextLength"]);
+        assert!(suggest(&format!("Sub Main()\nDim UserForms As Object\n{factory}")).is_empty());
+        assert!(suggest(&format!("Sub Main()\n{}", factory.replace("\"UserForm1\"", "formName"))).is_empty());
         let alias = "Dim f As Object\nSet f = UserForm1\nf.DataCell.Val";
         assert_eq!(suggest(&format!("Sub Main()\n{alias}")), ["Validation", "Value", "Value2"]);
         assert!(suggest(&format!("Sub Main()\nDim UserForm1 As Object\n{alias}")).is_empty());
