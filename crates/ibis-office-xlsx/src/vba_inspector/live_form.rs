@@ -332,17 +332,29 @@ fn forms_key_code(key: &str) -> Option<i16> {
     {
         return Some(i16::from(byte.to_ascii_uppercase()));
     }
-    if let Some(function) = key
-        .strip_prefix('f')
-        .and_then(|key| key.parse::<i16>().ok())
-        && (1..=24).contains(&function)
+    if let Some(digits) = key.strip_prefix("numpad")
+        && let [digit @ b'0'..=b'9'] = digits.as_bytes()
+    {
+        return Some(96 + i16::from(digit - b'0'));
+    }
+    if let Some(digits) = key.strip_prefix('f')
+        && !digits.starts_with('0')
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(function @ 1..=24) = digits.parse::<i16>()
     {
         return Some(111 + function);
     }
     Some(match key {
+        "cancel" => 3,
         "backspace" => 8,
         "tab" => 9,
-        "enter" => 13,
+        "clear" => 12,
+        "enter" | "numpadenter" => 13,
+        "shift" => 16,
+        "control" => 17,
+        "alt" => 18,
+        "pause" => 19,
+        "capslock" => 20,
         "escape" => 27,
         "space" | " " => 32,
         "pageup" => 33,
@@ -353,8 +365,21 @@ fn forms_key_code(key: &str) -> Option<i16> {
         "up" => 38,
         "right" => 39,
         "down" => 40,
+        "select" => 41,
+        "print" => 42,
+        "execute" => 43,
+        "printscreen" => 44,
         "insert" => 45,
         "delete" => 46,
+        "help" => 47,
+        "numpadmultiply" => 106,
+        "numpadadd" => 107,
+        "numpadseparator" => 108,
+        "numpadsubtract" => 109,
+        "numpaddecimal" => 110,
+        "numpaddivide" => 111,
+        "numlock" => 144,
+        "scrolllock" => 145,
         ";" => 186,
         "=" => 187,
         "," => 188,
@@ -4837,6 +4862,29 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vba_form_key_down_codes_match_vba_keyboard_constants() {
+        let mappings = [
+            ("shift", "Shift"), ("alt", "Menu"), ("control", "Control"),
+            ("pause", "Pause"), ("capslock", "Capital"), ("printscreen", "Snapshot"),
+            ("help", "Help"), ("numpad0", "Numpad0"), ("numpad9", "Numpad9"),
+            ("numpadadd", "Add"), ("numpadenter", "Return"), ("numlock", "Numlock"),
+            ("numpaddecimal", "Decimal"), ("numpaddivide", "Divide"), ("f16", "F16"),
+        ];
+        let mut code = String::from("Sub Main()\n");
+        for (_, name) in mappings {
+            code.push_str(&format!("Debug.Print vbKey{name}\n"));
+        }
+        code.push_str("End Sub");
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let run = crate::vba_host::run_workbook_macro(&mut document, sheet, &code, "Main", &[]).unwrap();
+        assert_eq!(run.immediate_output, mappings.map(|(key, _)| super::forms_key_code(key).unwrap().to_string()));
+        for invalid in ["f01", "f+1", "f25", "numpad10", "numpad"] {
+            assert_eq!(super::forms_key_code(invalid), None);
+        }
+    }
+
     #[test]
     fn enter_field_behavior_selects_or_recalls_text_in_form_widgets() {
         use super::{ControlKind, FormInput, FormFocusSelection, TextEditing, apply_form_input_selection};
