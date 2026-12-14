@@ -883,6 +883,7 @@ fn members(kind: Kind) -> &'static [Member] {
         Workbooks => {
             const {
                 &[
+                    method("Add", Workbook, "([Template]) As Workbook"),
                     method("Open", Workbook, "(FileName, [UpdateLinks], [ReadOnly]) As Workbook"),
                     method("Item", Workbook, "(Index) As Workbook"),
                     property("Count", "Long"),

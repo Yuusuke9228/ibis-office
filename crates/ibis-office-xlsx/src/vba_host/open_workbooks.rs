@@ -55,6 +55,7 @@ pub(super) const CLOSE_PARAMETERS: &[&str] = &["savechanges", "filename", "route
 pub(super) struct OpenWorkbooks {
     pub(super) active: Option<ObjectHandle>,
     books: Vec<(ObjectHandle, OpenBook)>,
+    next_book: usize,
     handles: Vec<(ObjectHandle, ObjectKind)>,
 }
 
@@ -69,6 +70,10 @@ pub(super) struct CopySource<'a> {
 }
 
 struct OpenBook {
+    identity: Arc<()>,
+    // Only Workbooks.Add creates an editable, unsaved in-memory document.
+    temporary: bool,
+    modified: bool,
     active_tab: Option<usize>,
     selections: std::collections::BTreeMap<usize, super::WorkbookSelection>,
     path: PathBuf,
@@ -331,6 +336,9 @@ impl OpenWorkbooks {
         self.books.push((
             object,
             OpenBook {
+                identity: Arc::new(()),
+                temporary: false,
+                modified: false,
                 active_tab: None,
                 selections: Default::default(),
                 path,
@@ -345,6 +353,36 @@ impl OpenWorkbooks {
             },
         ));
         Ok(Value::Object(object))
+    }
+
+    pub(super) fn add(&mut self, current: &str, args: &[Value]) -> Result<Option<Value>, HostError> {
+        if args.len() > 1 { return Err(HostError::new(450, "Add takes at most one template")); }
+        if !matches!(range_geometry_argument(args.first())?, None | Some(-4167)) {
+            return Err(HostError::new(1004, "Only a worksheet template is supported"));
+        }
+        if self.books.len() >= MAX_BOOKS {
+            return Err(HostError::new(28, "Too many VBA workbooks are open"));
+        }
+        let object = self.next_handle()?;
+        let name = loop {
+            self.next_book += 1;
+            let candidate = format!("Book{}", self.next_book);
+            if !candidate.eq_ignore_ascii_case(current) && self.named(&candidate).is_none() {
+                break candidate;
+            }
+        };
+        let bytes = ibis_formats::blank_file(ibis_formats::Kind::Workbook)
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        let opened = ibis_formats::open(bytes).map_err(|error| HostError::new(1004, error.to_string()))?;
+        self.handles.push((object, ObjectKind::Workbook));
+        self.books.push((object, OpenBook {
+            identity: Arc::new(()),
+            temporary: true, modified: false, active_tab: None, selections: Default::default(),
+            path: PathBuf::from(&name), name, file_format: Ok(51), code_name: Ok(None),
+            worksheet_codes: Ok(Default::default()), model: Arc::new(opened.presentation),
+        }));
+        self.active = Some(object);
+        Ok(Some(Value::Object(object)))
     }
 
     pub(super) fn class(&self, handle: ObjectHandle) -> Option<&'static str> {
@@ -445,9 +483,9 @@ impl OpenWorkbooks {
             })
     }
 
-    pub(super) fn range_owner(&self, handle: ObjectHandle) -> Option<std::sync::Weak<Presentation>> {
+    pub(super) fn range_owner(&self, handle: ObjectHandle) -> Option<std::sync::Weak<()>> {
         let (book, ObjectKind::Range(..)) = self.object(handle)? else { return None };
-        Some(Arc::downgrade(&self.book(*book).ok()?.model))
+        Some(Arc::downgrade(&self.book(*book).ok()?.identity))
     }
 
     pub(super) fn goto_name(
@@ -574,6 +612,9 @@ impl OpenWorkbooks {
                     if args.len() > CLOSE_PARAMETERS.len() {
                         return Err(HostError::new(450, "Too many Workbook.Close arguments"));
                     }
+                    if state.modified && matches!(args.first(), None | Some(Value::Missing)) {
+                        return Err(HostError::new(1004, "Closing an edited workbook requires an explicit SaveChanges choice"));
+                    }
                     if address_flag(args.first(), false)?
                         || args.get(1).is_some_and(|value| *value != Value::Missing)
                         || address_flag(args.get(2), false)?
@@ -599,7 +640,8 @@ impl OpenWorkbooks {
                 ("fileformat", []) => Value::Long(state.file_format.clone()?),
                 ("codename", []) => Value::Text(state.code_name.clone()?.unwrap_or_else(|| "ThisWorkbook".into())),
                 ("isaddin", []) => Value::Boolean(model.is_add_in),
-                ("readonly" | "saved", []) => Value::Boolean(true),
+                ("readonly", []) => Value::Boolean(!state.temporary),
+                ("saved", []) => Value::Boolean(!state.modified),
                 ("protectstructure" | "protectwindows", _) => {
                     return super::protection::workbook_property(model.protection.as_ref(), name, args);
                 }
@@ -1672,6 +1714,79 @@ fn worksheet_index(
     Ok(index)
 }
 
+impl super::WorksheetHost<'_> {
+    pub(super) fn set_added_range(&mut self, object: ObjectHandle, name: &str, args: &[Value], value: Value) -> Result<(), HostError> {
+        use super::{CellEdit, CellInput, Command, SheetCommand};
+        let books = &self.ranges.opened_workbooks;
+        let (book, kind) = books.object(object).cloned().ok_or_else(closed)?;
+        let state = books.book(book)?;
+        if !state.temporary { return Err(books.read_only(object)); }
+        // A default assignment to ws.Cells(r, c) arrives as an indexed
+        // property write on the sheet. Resolve it using the same geometry
+        // as a read and write only to the resulting Range.
+        let indexed = match (&kind, name) {
+            (ObjectKind::Worksheet(_), "cells" | "range") => Some(name),
+            (ObjectKind::Range(..), "cells" | "item") => Some(name),
+            _ => None,
+        };
+        if let Some(member) = indexed {
+            let Some(Value::Object(target)) = self.ranges.opened_workbooks.member(
+                object, member, args, ReadSettings::default(),
+            )? else { return Err(HostError::new(1004, "Invalid range assignment")); };
+            return self.set_added_range(target, "value", &[], value);
+        }
+        let ObjectKind::Range(index, areas, _) = kind else {
+            return Err(HostError::new(438, "Expected a writable range"));
+        };
+        if !matches!(name, "value" | "value2" | "formula" | "formular1c1") {
+            return Err(HostError::new(438, "Unsupported range property on an added workbook"));
+        }
+        if !args.is_empty() { return Err(HostError::new(450, "Unexpected range property arguments")); }
+        let id = state.model.workbook.as_ref().and_then(|w| w.sheets.get(index))
+            .and_then(|tab| tab.worksheet_id()).ok_or_else(closed)?;
+        let count = areas.iter().map(|&a| range_count(a)).sum::<u64>();
+        if count > (super::MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        let numbers = self.ranges.number_separators.input(self);
+        let mut bytes = self.text_bytes;
+        let mut edits = Vec::with_capacity(count as usize);
+        for &area in areas.iter() {
+            for (row, column) in super::range_cells(&[area]) {
+                let item = if let Value::Array(array) = &value {
+                    let x = (column - area.first_column) as i32;
+                    let y = (row - area.first_row) as i32;
+                    match *array.bounds() {
+                        [(a, _)] => a.checked_add(x).and_then(|c| array.value_at(&[c])),
+                        [(a, _), (b, _)] => a.checked_add(y).zip(b.checked_add(x))
+                            .and_then(|(r, c)| array.value_at(&[r, c])),
+                        _ => return Err(HostError::new(1004, "Expected a one- or two-dimensional array")),
+                    }.unwrap_or(Value::Error(2042))
+                } else { value.clone() };
+                let input = match item {
+                    Value::Text(text) if matches!(name, "value" | "value2") =>
+                        super::parse_range_value_text(&text, false, 1004, numbers)?.0,
+                    item => super::cell_input(item, name, false, (row, column))?,
+                };
+                if let CellInput::Value(ibis_doc_model::CellValue::Text(text)) | CellInput::Formula(text) = &input {
+                    bytes = bytes.saturating_add(text.len());
+                    if bytes > super::MAX_CELL_TEXT_BYTES { return Err(HostError::new(14, "VBA cell text budget exceeded")); }
+                }
+                edits.push(CellEdit { row, column, input });
+            }
+        }
+        let mut document = ibis_doc_model::Document::new((*state.model).clone());
+        document.execute(vec![Command::Sheet(SheetCommand::SetCells { sheet: id, edits })])
+            .map_err(|error| HostError::new(1004, error.to_string()))?;
+        let (_, state) = self.ranges.opened_workbooks.books.iter_mut().find(|(id, _)| *id == book).ok_or_else(closed)?;
+        state.model = Arc::new(document.presentation().clone());
+        state.modified = true;
+        self.writes += count as usize;
+        self.text_bytes = bytes;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1681,6 +1796,58 @@ mod tests {
 
     use super::super::run_workbook_macro;
     use super::*;
+
+    #[test]
+    fn vba_workbooks_add_isolates_writes_and_rejects_closed_ranges() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, cellsOut As Range
+    Range("A1").Value2 = 99
+    Set book = Workbooks.Add()
+    Debug.Print book.ReadOnly, book.Saved, Workbooks.Count, Len(book.Path)
+    Set cellsOut = book.Worksheets(1).Range("A1:B1")
+    cellsOut.Value2 = Array(12, 30)
+    book.Worksheets(1).Range("C1").Formula = "=A1+B1"
+    Debug.Print Range("C1").Value2, book.Saved, ThisWorkbook.Worksheets(1).Range("A1").Value2
+    book.Close False
+    Debug.Print Workbooks.Count, Range("A1").Value2
+    On Error Resume Next
+    cellsOut.Value2 = 8
+    Debug.Print Err.Number <> 0
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["False\tTrue\t2\t0", "42\tFalse\t99", "1\t99", "True"]);
+    }
+
+    #[test]
+    fn vba_workbooks_add_template_and_explicit_discard_keep_instances_separate() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim first As Workbook, second As Workbook
+    Set first = Workbooks.Add(Template:=xlWBATWorksheet)
+    Set second = Workbooks.Add
+    first.Worksheets(1).Cells(1, 1) = 11
+    second.Worksheets(1).Cells(1, 1) = 22
+    Debug.Print first.Name <> second.Name, Workbooks.Count, Range("A1").Value2
+    On Error Resume Next
+    first.Close
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    first.Close SaveChanges:=False
+    Debug.Print Err.Number, Workbooks.Count, second.Worksheets(1).Range("A1").Value2
+    second.Close False
+    Set first = Workbooks.Add(42)
+    Debug.Print Err.Number, Workbooks.Count
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["True\t3\t22", "1004\t3", "0\t2\t22", "1004\t1"]);
+    }
 
     #[test]
     fn vba_workbook_file_format_uses_the_package_type_instead_of_the_file_name() {

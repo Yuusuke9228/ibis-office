@@ -2627,7 +2627,7 @@ enum SelectionOrigin {
     Local(RangeObject),
     // A later session may reuse a numeric handle. Never resolve it to a
     // different snapshot, even if that book has the same name.
-    External(ObjectHandle, std::sync::Weak<ibis_doc_model::Presentation>),
+    External(ObjectHandle, std::sync::Weak<()>),
 }
 
 impl SelectionHistory {
@@ -8662,7 +8662,7 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         return Some(Value::Long(i32::from(*code)));
     }
     Some(match name {
-        "xlworksheet" => Value::Long(-4167),
+        "xlworksheet" | "xlwbatworksheet" => Value::Long(-4167),
         "xlexcellinks" | "xllinktypeexcellinks" => Value::Long(workbook_links::EXCEL_LINKS),
         "xlsheetvisible" => Value::Long(-1),
         "xlsheethidden" => Value::Long(0),
@@ -10317,6 +10317,7 @@ impl Host for WorksheetHost<'_> {
             ("modifyappliestorange", Some("FormatCondition" | "Top10" | "UniqueValues" | "AboveAverage" | "ColorScale" | "Databar")) => &["range"],
             ("ontime", Some("Application")) => &["earliesttime", "procedure", "latesttime", "schedule"],
             ("workbooks", Some("Application")) | ("item", Some("Workbooks")) => &["index"],
+            ("add", Some("Workbooks")) => &["template"],
             ("open", Some("Workbooks")) => open_workbooks::OPEN_PARAMETERS,
             ("close", Some("Workbook")) if self.ranges.opened_workbooks.class(object).is_some() => {
                 open_workbooks::CLOSE_PARAMETERS
@@ -10836,6 +10837,10 @@ impl Host for WorksheetHost<'_> {
             return match (name, arguments) {
                 ("item", []) => Err(HostError::new(449, "Workbooks.Item requires Index")),
                 ("item", _) => self.workbooks(arguments),
+                ("add", _) if self.ranges.isolated_addin || self.caller.is_some() || self.calculating_project.is_some() => {
+                    Err(HostError::new(1004, "Workbooks.Add is unavailable in this execution context"))
+                }
+                ("add", _) => self.ranges.opened_workbooks.add(&self.book_name, arguments),
                 ("open", _) if self.ranges.isolated_addin || self.caller.is_some() => {
                     Err(HostError::new(1004, "Workbooks.Open is unavailable from an isolated add-in"))
                 }
@@ -11856,7 +11861,7 @@ impl Host for WorksheetHost<'_> {
             return self.set_member(object, "value", arguments, value);
         }
         if self.ranges.opened_workbooks.class(object).is_some() {
-            return Err(self.ranges.opened_workbooks.read_only(object));
+            return self.set_added_range(object, if arguments.is_empty() { "value" } else { "item" }, arguments, value);
         }
         if addins::is_caller_object(object) {
             return self.caller.as_mut().ok_or_else(addins::caller_closed)?
@@ -11948,7 +11953,7 @@ impl Host for WorksheetHost<'_> {
             return Ok(());
         }
         if self.ranges.opened_workbooks.class(object).is_some() {
-            return Err(self.ranges.opened_workbooks.read_only(object));
+            return self.set_added_range(object, name, arguments, value);
         }
         if let Some(sort) = self.ranges.sorts.find(object) {
             return self.set_sort_member(sort, name, arguments, value);
