@@ -5589,6 +5589,15 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
     })
 }
 
+fn catalog_description(catalog: &CatalogType) -> String {
+    let mut detail = format!("{}.{}", catalog.library, catalog.name);
+    for member in &catalog.members {
+        detail.push('\n');
+        detail.push_str(if member.detail.is_empty() { &member.name } else { &member.detail });
+    }
+    detail
+}
+
 fn reference_definition(source: &str, offset: usize, context: &ModuleContext) -> Option<String> {
     let lookup = definition_use(source, offset)?;
     let symbols = project_symbols(source, offset, &context.project);
@@ -5605,12 +5614,7 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
             return None;
         }
         if let Some(catalog) = reference_type(context, &name) {
-            let mut detail = format!("{}.{}", catalog.library, catalog.name);
-            for member in &catalog.members {
-                detail.push('\n');
-                detail.push_str(if member.detail.is_empty() { &member.name } else { &member.detail });
-            }
-            return Some(detail);
+            return Some(catalog_description(catalog));
         }
         let ReceiverType::Host(kind) = bind_receiver_type(ReceiverType::Class(name), context, &symbols) else {
             return None;
@@ -5622,7 +5626,40 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
             detail
         }));
     }
-    let receiver = lookup.receiver?;
+    let Some(receiver) = lookup.receiver else {
+        let name = &lookup.name;
+        if symbols.declaration(name).is_some()
+            || symbols.procedures.contains_key(name)
+            || project_module(context, name).is_some()
+            || context.project.iter().any(|module| module.kind == ModuleKind::Standard
+                && module.public.contains_key(name))
+            || source_enum(name, context, &symbols).is_some()
+            || source_enum_constant(name, context, &symbols).is_some()
+        {
+            return None;
+        }
+        if lookup.module_qualifier {
+            if let Some(catalog) = reference_type(context, name).filter(|catalog| catalog.enumeration) {
+                return Some(catalog_description(catalog));
+            }
+            // A library qualifier opens its inspected types in project order.
+            // Do not activate COM or combine two versions of the library.
+            let mut entries = context.references.iter()
+                .filter(|catalog| catalog.library.eq_ignore_ascii_case(name));
+            let first = entries.next()?;
+            let mut description = format!("{}\n{}", first.library, first.name);
+            for catalog in entries.filter(|item| item.library_id == first.library_id && item.priority == first.priority) {
+                description.push('\n');
+                description.push_str(&catalog.name);
+            }
+            return Some(description);
+        }
+        // Use the same first-match rule as reference_binding_snapshot.
+        return context.references.iter()
+            .find(|catalog| catalog.enumeration && catalog.members.iter()
+                .any(|member| member.enum_value.is_some() && member.name.eq_ignore_ascii_case(name)))
+            .and_then(|catalog| catalog.member_detail(name));
+    };
     if let Some(catalogs) = enum_scope(&receiver, &symbols, context) {
         return catalogs
             .into_iter()
@@ -7223,6 +7260,17 @@ End Sub
         };
         provider.add_reference_type(enum_type("Second", 4, 7));
         provider.add_reference_type(enum_type("First", 1, 1));
+        let navigate = |source: &str, word: &str| {
+            super::reference_definition(source, source.rfind(word).unwrap() + 1, &provider.context.borrow())
+        };
+        assert_eq!(navigate("Debug.Print TextCompare", "TextCompare").as_deref(),
+            Some("First.CompareMethod.TextCompare\nConst As Long = 1"));
+        assert_eq!(navigate("Debug.Print Second.TextCompare", "Second").as_deref(),
+            Some("Second\nCompareMethod"));
+        assert_eq!(navigate("Debug.Print CompareMethod.TextCompare", "CompareMethod").as_deref(),
+            Some("First.CompareMethod\nConst As Long = 1"));
+        assert!(navigate("Sub Test()\nDim TextCompare As Long\nDebug.Print TextCompare", "TextCompare").is_none());
+        assert!(navigate("Sub Test()\nDim Second As Object\nDebug.Print Second.TextCompare", "Second").is_none());
         let complete = |source: &str| {
             items_at(
                 &ropey::Rope::from_str(source),
