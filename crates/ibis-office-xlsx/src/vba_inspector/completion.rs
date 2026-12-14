@@ -1210,6 +1210,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Application", Application),
+                    property("ApplyDataLabels", "([Type], [LegendKey], [AutoText], [HasLeaderLines], [ShowSeriesName], [ShowCategoryName], [ShowValue], [ShowPercentage], [ShowBubbleSize], [Separator])"),
                     property("ChartType", "XlChartType"),
                     property("Evaluate", "(Name As Variant) As Variant"),
                     member("Parent", ChartObject),

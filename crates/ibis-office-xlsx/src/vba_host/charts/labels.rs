@@ -429,13 +429,13 @@ impl WorksheetHost<'_> {
     pub(super) fn apply_series_labels(
         &mut self,
         slot: u64,
-        index: usize,
+        index: Option<usize>,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if args.len() > APPLY_PARAMETERS.len() {
             return Err(HostError::new(450, "Too many ApplyDataLabels arguments"));
         }
-        for position in [1, 2, 3] {
+        for position in [1, 2] {
             if args
                 .get(position)
                 .is_some_and(|value| *value != Value::Missing)
@@ -447,7 +447,7 @@ impl WorksheetHost<'_> {
             }
         }
         let ty = super::super::range_geometry_argument(args.first())?.unwrap_or(i64::from(VALUE));
-        self.update_labels(slot, index, |kind, labels| {
+        let apply = |kind, labels: &mut Option<DataLabels>| {
             if ty == i64::from(NONE) {
                 *labels = None;
                 return Ok(());
@@ -468,6 +468,14 @@ impl WorksheetHost<'_> {
                         ));
                     }
                 };
+            if let Some(value) = args.get(3).filter(|arg| **arg != Value::Missing) {
+                let enabled = address_flag(Some(value), false)?;
+                if matches!(kind, ChartType::Pie { .. }) {
+                    labels.show_leader_lines = Some(enabled);
+                } else if enabled {
+                    return Err(pie_leader_lines_error());
+                }
+            }
             labels.show_value = flag(6, show_value)?;
             labels.show_category = flag(5, show_category)?;
             labels.show_series_name = flag(4, false)?;
@@ -477,7 +485,31 @@ impl WorksheetHost<'_> {
                 labels.separator = Some(label_text(value.clone())?);
             }
             Ok(())
-        })?;
+        };
+        if let Some(index) = index {
+            self.update_labels(slot, index, apply)?;
+        } else {
+            // Validate every group on the copy before writing a single undoable edit.
+            let (slide, shape) = *self.ranges.charts.get(slot as usize).ok_or_else(missing_chart)?;
+            self.require_drawing_edit(slide)?;
+            let original = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+            let mut chart = original.clone();
+            let mut found = false;
+            for group in &mut chart.groups {
+                for series in &mut group.series {
+                    found = true;
+                    apply(group.kind, &mut series.labels)?;
+                }
+            }
+            if !found {
+                return Err(HostError::new(1004, "The chart has no series to label"));
+            }
+            if &chart != original {
+                self.write_drawing_command(Command::SetShapeKind {
+                    slide, shape, kind: Box::new(ShapeKind::Chart(Box::new(chart))),
+                })?;
+            }
+        }
         Ok(Some(Value::Empty))
     }
 

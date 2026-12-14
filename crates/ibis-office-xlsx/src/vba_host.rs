@@ -9952,7 +9952,7 @@ impl Host for WorksheetHost<'_> {
             ("runautomacros", Some("Workbook")) => &["which"],
             #[cfg(not(target_family = "wasm"))]
             ("exportasfixedformat", Some("Workbook" | "Worksheet" | "Range")) => fixed_format::PARAMETERS,
-            ("applydatalabels", Some("Series")) => charts::labels::APPLY_PARAMETERS,
+            ("applydatalabels", Some("Series" | "Chart")) => charts::labels::APPLY_PARAMETERS,
             ("datalabels", Some("Series")) | ("item", Some("DataLabels")) => &["index"],
             ("savecopyas", Some("Workbook")) => &["filename"],
             ("linksources", Some("Workbook")) => &["type"],

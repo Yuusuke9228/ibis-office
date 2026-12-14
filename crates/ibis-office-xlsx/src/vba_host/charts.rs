@@ -815,7 +815,7 @@ impl WorksheetHost<'_> {
                 return self.series_labels(slot, index, args);
             }
             if name == "applydatalabels" {
-                return self.apply_series_labels(slot, index, args);
+                return self.apply_series_labels(slot, Some(index), args);
             }
             return self.series_member(slot, index, name, args);
         }
@@ -848,6 +848,9 @@ impl WorksheetHost<'_> {
         }
         let ((sheet, id), kind) = self.chart_identity(object).ok_or_else(missing_chart)?;
         if matches!(kind, Kind::Chart) {
+            if name == "applydatalabels" {
+                return self.apply_series_labels((object.0 - OBJECT_BASE) / 4, None, args);
+            }
             if matches!(name, "pie3dgroup" | "surfacegroup") {
                 return self.chart_three_dimensional_group((object.0 - OBJECT_BASE) / 4, name, args);
             }
@@ -3154,6 +3157,51 @@ Sub InspectLayout()
 End Sub
 "#, "InspectLayout", &[]).unwrap();
         assert_eq!(result.immediate_output, ["True"]);
+    }
+
+    #[test]
+    fn vba_apply_data_labels_handles_chart_scope_leader_lines_and_undo() {
+        let code = r#"
+Sub Configure()
+    Dim ch As Chart, item As Series
+    Set ch = ActiveSheet.ChartObjects(1).Chart
+    Set item = ch.SeriesCollection(1)
+    ch.ApplyDataLabels ShowCategoryName:=True, HasLeaderLines:=True
+    Debug.Print item.HasLeaderLines, item.DataLabels.ShowCategoryName
+End Sub
+Sub Disable()
+    Dim item As Series
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    item.ApplyDataLabels HasLeaderLines:=False
+    Debug.Print item.HasLeaderLines
+End Sub
+Sub Check()
+    Debug.Print ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1).HasLeaderLines
+End Sub
+Sub Invalid()
+    Dim ch As Chart
+    Set ch = ActiveSheet.ChartObjects(1).Chart
+    On Error Resume Next
+    ch.ApplyDataLabels HasLeaderLines:=True
+    Debug.Print Err.Number, ch.SeriesCollection(1).HasDataLabels
+End Sub
+"#;
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::Pie)).unwrap();
+        let mut book = Document::new(opened.presentation);
+        let sheet = book.presentation().slides[0].id;
+        let run = |book: &mut Document, name| run_workbook_macro(book, sheet, code, name, &[]).unwrap().immediate_output;
+        assert_eq!(run(&mut book, "Configure"), ["True\tTrue"]);
+        assert_eq!(run(&mut book, "Disable"), ["False"]);
+        assert!(book.undo());
+        assert_eq!(run(&mut book, "Check"), ["True"]);
+        let saved = opened.source.save(book.presentation(), Default::default()).unwrap();
+        let mut book = Document::new(open(saved).unwrap().presentation);
+        let sheet = book.presentation().slides[0].id;
+        assert_eq!(run_workbook_macro(&mut book, sheet, code, "Check", &[]).unwrap().immediate_output, ["True"]);
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut book = Document::new(opened.presentation);
+        let sheet = book.presentation().slides[0].id;
+        assert_eq!(run_workbook_macro(&mut book, sheet, code, "Invalid", &[]).unwrap().immediate_output, ["1004\tFalse"]);
     }
 
     #[test]
