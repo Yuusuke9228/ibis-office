@@ -2,7 +2,7 @@
 
 use ibis_calc::{
     eval::{Ctx, Stored, Value as CalcValue},
-    formula::{Expr, parse},
+    formula::{BinaryOp, Expr, parse},
 };
 use ibis_doc_model::{CellError, CellValue, SlideId, sheet_calc::BookView};
 use ibis_vba::{HostError, Value};
@@ -71,6 +71,26 @@ fn stable_selector(expr: &Expr) -> bool {
     }
 }
 
+// Only functions with eager value arguments may consume already computed
+// VBA results. In particular, never walk both arms of IF or CHOOSE here.
+fn eager_function(name: &str, count: usize) -> Option<&'static str> {
+    if !matches!(name, "SUM" | "AVERAGE" | "MIN" | "MAX" | "PRODUCT" | "ABS" | "INT"
+        | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "MOD" | "POWER" | "SQRT"
+        | "LEN" | "LEFT" | "RIGHT" | "MID" | "LOWER" | "UPPER" | "TRIM"
+        | "CONCATENATE" | "ISERROR" | "ISNUMBER" | "ISTEXT") {
+        return None;
+    }
+    let info = ibis_calc::functions::table::function_info(name)?;
+    (usize::from(info.min_args)..=usize::from(info.max_args)).contains(&count).then_some(info.name)
+}
+
+const BINARY: &[(BinaryOp, &str)] = &[
+    (BinaryOp::Add, "+"), (BinaryOp::Sub, "-"), (BinaryOp::Mul, "*"),
+    (BinaryOp::Div, "/"), (BinaryOp::Pow, "^"), (BinaryOp::Concat, "&"),
+    (BinaryOp::Eq, "="), (BinaryOp::Ne, "<>"), (BinaryOp::Gt, ">"),
+    (BinaryOp::Ge, ">="), (BinaryOp::Lt, "<"), (BinaryOp::Le, "<="),
+];
+
 impl WorksheetHost<'_> {
     pub(super) fn evaluate(
         &mut self,
@@ -91,12 +111,13 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
         resolve: &mut dyn FnMut(&str) -> Option<usize>,
         emit: &mut dyn FnMut(usize, Vec<Option<Value>>),
+        operation: &mut dyn FnMut(&'static str, Vec<Option<Value>>),
     ) -> Result<(), HostError> {
         if !matches!(arguments, [Value::Text(source)] if source.contains('(')) {
             return Ok(());
         }
         if let Some(expr) = evaluate_expression(arguments)? {
-            self.plan_project_call(worksheet, &expr, resolve, emit)?;
+            self.plan_project_call(worksheet, &expr, resolve, emit, operation)?;
         }
         Ok(())
     }
@@ -107,13 +128,49 @@ impl WorksheetHost<'_> {
         expr: &Expr,
         resolve: &mut dyn FnMut(&str) -> Option<usize>,
         emit: &mut dyn FnMut(usize, Vec<Option<Value>>),
+        operation: &mut dyn FnMut(&'static str, Vec<Option<Value>>),
     ) -> Result<bool, HostError> {
+        let call_operands;
+        let (operator, operands): (_, &[&Expr]) = match expr {
+            Expr::Call { name, args } => match eager_function(name, args.len()) {
+                Some(operator) => {
+                    call_operands = args.iter().collect::<Vec<_>>();
+                    (operator, &call_operands)
+                }
+                None => ("", &[]),
+            },
+            Expr::Binary(op, left, right) => {
+                let Some((_, name)) = BINARY.iter().find(|(key, _)| key == op) else { return Ok(false) };
+                (*name, &[left, right])
+            }
+            Expr::Neg(value) => ("neg", &[value]),
+            Expr::Plus(value) => ("pos", &[value]),
+            Expr::Percent(value) => ("percent", &[value]),
+            _ => ("", &[]),
+        };
+        if !operands.is_empty() {
+            let mut values = Vec::with_capacity(operands.len());
+            for operand in operands {
+                let nested = self.plan_project_call(worksheet, operand, resolve, emit, operation)?;
+                values.push((!nested).then_some(*operand));
+            }
+            if values.iter().all(Option::is_some) {
+                return Ok(false);
+            }
+            let arguments = values.into_iter().map(|item| match item {
+                None => Ok(None),
+                Some(Expr::Missing) => Ok(Some(Value::Missing)),
+                Some(expr) => self.evaluate_parsed(worksheet, expr)?.map(Some)
+                    .ok_or_else(|| HostError::new(1004, "Cannot resolve worksheet operand")),
+            }).collect::<Result<Vec<_>, _>>()?;
+            operation(operator, arguments);
+            return Ok(true);
+        }
         let Expr::Call { name, args } = expr else { return Ok(false) };
         // Ask the engine to select a branch by ordinal, without evaluating
         // either VBA branch or reimplementing Excel's condition coercion.
         if ((name == "IF" && matches!(args.len(), 2 | 3))
             || (name == "CHOOSE" && (2..=255).contains(&args.len())))
-            && args[1..].iter().any(|arg| matches!(arg, Expr::Call { .. }))
             && stable_selector(&args[0])
         {
             let selector = Expr::Call {
@@ -126,7 +183,7 @@ impl WorksheetHost<'_> {
                 && index >= 1.0
                 && let Some(chosen) = args.get(index as usize)
             {
-                return self.plan_project_call(worksheet, chosen, resolve, emit);
+                return self.plan_project_call(worksheet, chosen, resolve, emit, operation);
             }
             return Ok(false);
         }
@@ -145,7 +202,7 @@ impl WorksheetHost<'_> {
         for arg in args {
             values.push(if matches!(arg, Expr::Missing) {
                 Some(Value::Missing)
-            } else if self.plan_project_call(worksheet, arg, resolve, emit)? {
+            } else if self.plan_project_call(worksheet, arg, resolve, emit, operation)? {
                 None
             } else {
                 Some(self.evaluate_parsed(worksheet, arg)?.ok_or_else(|| {
@@ -155,6 +212,33 @@ impl WorksheetHost<'_> {
         }
         emit(slot, values);
         Ok(true)
+    }
+
+    pub(super) fn project_formula_operation(
+        &mut self,
+        worksheet: SlideId,
+        operator: &str,
+        values: &[Value],
+    ) -> Result<Value, HostError> {
+        let mut remaining = MAX_RANGE_INSPECT_CELLS as usize;
+        let mut operand = |value| self.function_argument(value, &mut remaining, super::worksheet_functions::scalar_argument)
+            .map(Box::new);
+        let invalid = || HostError::new(1004, "Invalid worksheet expression operation");
+        let expr = match (operator, values) {
+            ("neg", [value]) => Expr::Neg(operand(value)?),
+            ("pos", [value]) => Expr::Plus(operand(value)?),
+            ("percent", [value]) => Expr::Percent(operand(value)?),
+            (name, args) if eager_function(name, args.len()).is_some() => Expr::Call {
+                name: name.into(),
+                args: args.iter().map(|arg| operand(arg).map(|expr| *expr)).collect::<Result<_, _>>()?,
+            },
+            (_, [left, right]) => {
+                let &(op, _) = BINARY.iter().find(|(_, name)| *name == operator).ok_or_else(invalid)?;
+                Expr::Binary(op, operand(left)?, operand(right)?)
+            }
+            _ => return Err(invalid()),
+        };
+        self.evaluate_parsed(worksheet, &expr)?.ok_or_else(invalid)
     }
 
     fn evaluate_parsed(&mut self, worksheet: SlideId, expr: &Expr) -> Result<Option<Value>, HostError> {
@@ -289,6 +373,54 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_evaluate_combines_project_results_with_worksheet_operators_and_cell_errors() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private history As String
+Function Tick(ByVal n As Long) As Long
+    history = history & CStr(n)
+    Tick = n
+End Function
+Sub Probe()
+    Range("B1").Value2 = 4
+    Debug.Print Evaluate("Tick(1)+Tick(2)*Tick(3)"), history
+    Debug.Print Evaluate("Tick(B1+Tick(1))^2"), history
+    Debug.Print Evaluate("Tick(2)&""x""&Tick(3)"), history
+    Debug.Print Evaluate("-Tick(2)+B1"), Evaluate("Tick(3)>=B1")
+    Debug.Print IsError(Evaluate("Tick(1)/0")), Evaluate("Tick(4)%*100")
+    Debug.Print Evaluate("IF(FALSE,Tick(7)+Tick(8),Tick(9)*2)"), history
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "7\t123", "25\t12315", "2x3\t1231523", "2\tFalse", "True\t4", "18\t123152323149",
+        ]);
+    }
+
+    #[test]
+    fn vba_evaluate_eager_functions_share_range_and_project_arguments() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private count As Long
+Function Seen(ByVal n As Long) As Long
+    count = count + 1
+    Seen = n
+End Function
+Sub Probe()
+    Range("A1:A2").Value2 = 5
+    Debug.Print Evaluate("SUM(A1:A2,Seen(3),ABS(Seen(-2)))"), count
+    Debug.Print Evaluate("ROUND(AVERAGE(Seen(1),A1:A2),0)"), count
+    Debug.Print Evaluate("LEFT(""abc"",Seen(2))"), count
+    Debug.Print Evaluate("IF(FALSE,SUM(Seen(7),Seen(8)),MAX(Seen(9),A1:A2))"), count
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["15\t2", "4\t3", "ab\t4", "9\t5"]);
     }
 
     #[test]

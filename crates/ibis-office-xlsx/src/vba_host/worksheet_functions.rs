@@ -721,7 +721,7 @@ impl WorksheetHost<'_> {
         cell_result(ctx.cell_result(result), "INDEX", throw_cell_errors)
     }
 
-    fn function_argument(
+    pub(super) fn function_argument(
         &self,
         value: &Value,
         remaining: &mut usize,
@@ -857,7 +857,7 @@ fn transpose_scalar_argument(value: &Value) -> Expr {
     }
 }
 
-fn scalar_argument(value: &Value) -> Expr {
+pub(super) fn scalar_argument(value: &Value) -> Expr {
     match value {
         Value::Empty | Value::Missing => Expr::Missing,
         Value::Boolean(value) => Expr::Bool(*value),

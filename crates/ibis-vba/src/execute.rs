@@ -4995,20 +4995,35 @@ impl Run<'_> {
             targets.push(target);
             Some(targets.len() - 1)
         };
-        let mut calls = Vec::new();
-        self.host.evaluated_function_calls(receiver, arguments, &mut resolve, &mut |slot, values| {
-            calls.push((slot, values));
-        }).map_err(|error| self.host_error(error))?;
+        enum Step {
+            Call(usize),
+            Operation(&'static str),
+        }
+        let calls = std::cell::RefCell::new(Vec::new());
+        self.host.plan_evaluated_expression(
+            receiver, arguments, &mut resolve,
+            &mut |slot, values| calls.borrow_mut().push((Step::Call(slot), values)),
+            &mut |op, values| calls.borrow_mut().push((Step::Operation(op), values)),
+        ).map_err(|error| self.host_error(error))?;
         let mut results = Vec::new();
-        for (slot, mut values) in calls {
-            let &(index, entry) = targets.get(slot)
-                .ok_or_else(|| self.fail(1004, "Invalid worksheet function binding"))?;
+        for (step, mut values) in calls.into_inner() {
             for value in values.iter_mut().rev() {
                 if value.is_none() {
                     *value = Some(results.pop().ok_or_else(|| self.fail(1004, "Missing nested function result"))?);
                 }
             }
-            let result = self.invoke_evaluated_function(index, entry, values.into_iter().flatten())?;
+            let result = match step {
+                Step::Call(slot) => {
+                    let &(index, entry) = targets.get(slot)
+                        .ok_or_else(|| self.fail(1004, "Invalid worksheet function binding"))?;
+                    self.invoke_evaluated_function(index, entry, values.into_iter().flatten())?
+                }
+                Step::Operation(op) => {
+                    let operands = values.into_iter().flatten().collect::<Vec<_>>();
+                    self.host.evaluate_operation(receiver, op, &operands)
+                        .map_err(|error| self.host_error(error))?
+                }
+            };
             results.push(result);
         }
         if results.len() > 1 {

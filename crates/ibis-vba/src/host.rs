@@ -308,6 +308,28 @@ pub trait Host {
         Ok(())
     }
 
+    /// An expression can interleave project calls and host operations. Both
+    /// callbacks emit in postorder, with None consuming an earlier result.
+    fn plan_evaluated_expression(
+        &mut self,
+        receiver: Option<ObjectHandle>,
+        arguments: &[Value],
+        resolve: &mut dyn FnMut(&str) -> Option<usize>,
+        call: &mut dyn FnMut(usize, Vec<Option<Value>>),
+        _operation: &mut dyn FnMut(&'static str, Vec<Option<Value>>),
+    ) -> Result<(), HostError> {
+        self.evaluated_function_calls(receiver, arguments, resolve, call)
+    }
+
+    fn evaluate_operation(
+        &mut self,
+        _receiver: Option<ObjectHandle>,
+        _operator: &str,
+        _arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        Err(HostError::new(438, "Unknown worksheet expression operation"))
+    }
+
     /// Receiver for an unqualified Excel Run call.
     fn application_run_receiver(&self) -> Option<ObjectHandle> {
         None

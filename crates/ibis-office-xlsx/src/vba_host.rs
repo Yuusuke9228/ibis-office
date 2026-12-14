@@ -8675,12 +8675,13 @@ impl Host for WorksheetHost<'_> {
         std::mem::take(&mut self.pending_events)
     }
 
-    fn evaluated_function_calls(
+    fn plan_evaluated_expression(
         &mut self,
         receiver: Option<ObjectHandle>,
         arguments: &[Value],
         resolve: &mut dyn FnMut(&str) -> Option<usize>,
         emit: &mut dyn FnMut(usize, Vec<Option<Value>>),
+        operation: &mut dyn FnMut(&'static str, Vec<Option<Value>>),
     ) -> Result<(), HostError> {
         let sheet = match receiver {
             None => self.worksheet,
@@ -8690,7 +8691,22 @@ impl Host for WorksheetHost<'_> {
                 sheet
             }
         };
-        self.project_formula_calls(sheet, arguments, resolve, emit)
+        self.project_formula_calls(sheet, arguments, resolve, emit, operation)
+    }
+
+    fn evaluate_operation(
+        &mut self,
+        receiver: Option<ObjectHandle>,
+        operator: &str,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        let sheet = match receiver {
+            None => self.worksheet,
+            Some(APPLICATION_OBJECT) => self.active_worksheet,
+            Some(object) => self.bound_worksheet(object)
+                .ok_or_else(|| HostError::new(1004, "Evaluate worksheet is unavailable"))?,
+        };
+        self.project_formula_operation(sheet, operator, arguments)
     }
 
     fn application_run_receiver(&self) -> Option<ObjectHandle> {
