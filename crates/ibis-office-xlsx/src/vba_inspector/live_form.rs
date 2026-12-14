@@ -146,6 +146,7 @@ pub(crate) enum ControlAction {
         gesture: ListSelectionGesture,
     },
     NavigateTabs { forward: bool, boundary: bool },
+    ScrollBoundary { end: bool },
     SelectTab {
         row: usize,
         focus: bool,
@@ -1703,7 +1704,9 @@ pub(crate) fn apply_control_action(
     }
     let control = &mut model.controls[index];
     if control.editing.locked && matches!(action,
-        ControlAction::Text(_) | ControlAction::SelectListRow(..) | ControlAction::SelectFocusedListRow(_) | ControlAction::SearchList(_))
+        ControlAction::Text(_) | ControlAction::SelectListRow(..) | ControlAction::SelectFocusedListRow(_)
+        | ControlAction::SearchList(_) | ControlAction::MoveListFocus { .. } | ControlAction::Step { .. }
+        | ControlAction::Scroll(_) | ControlAction::ScrollBoundary { .. })
     {
         return Ok(None);
     }
@@ -1793,6 +1796,15 @@ pub(crate) fn apply_control_action(
                 model.visibility.select_tab(index, tabs, row as i32);
                 click_index = Some(ibis_vba::Value::Long(row as i32));
                 (vec![index], Some("Click"))
+            }
+            ControlAction::ScrollBoundary { end } => {
+                let ControlKind::Numeric(settings) = control.kind else { return Ok(None) };
+                let next = if end { settings.max } else { settings.min };
+                if settings.large_change.is_none() || next == control.numeric_value() {
+                    return Ok(None);
+                }
+                control.value = next.to_string();
+                (vec![index], None)
             }
             ControlAction::Scroll(fraction) => {
                 let ControlKind::Numeric(settings) = control.kind else {
@@ -3454,11 +3466,15 @@ fn list_option_icon(selected: bool, multi: bool) -> &'static str {
 
 #[derive(Clone, Copy)]
 enum SelectionKeys {
+    Numeric { scrollbar: bool },
     Tabs,
     List { multi: bool, search: bool },
 }
 
 fn selection_keys(control: &crate::vba_host::RuntimeControl) -> Option<SelectionKeys> {
+    if let ControlKind::Numeric(settings) = control.kind {
+        return Some(SelectionKeys::Numeric { scrollbar: settings.large_change.is_some() });
+    }
     if let Some(tabs) = &control.tabs {
         return (tabs.style != 2).then_some(SelectionKeys::Tabs);
     }
@@ -3478,6 +3494,25 @@ impl SelectionKeys {
         }
         if key.modifiers.alt || key.modifiers.platform || key.modifiers.shift {
             return None;
+        }
+        if let Self::Numeric { scrollbar } = self {
+            if key.modifiers.control {
+                return None;
+            }
+            let forward = match key.key.as_str() {
+                "right" => true,
+                "left" => false,
+                "up" => !scrollbar,
+                "down" => scrollbar,
+                "pageup" | "pagedown" if scrollbar => {
+                    return Some(ControlAction::Step { forward: key.key == "pagedown", page: true });
+                }
+                "home" | "end" if scrollbar => {
+                    return Some(ControlAction::ScrollBoundary { end: key.key == "end" });
+                }
+                _ => return None,
+            };
+            return Some(ControlAction::Step { forward, page: false });
         }
         let (forward, boundary) = match (key.modifiers.control, key.key.as_str()) {
             (false, "left" | "up") | (true, "pageup") => (false, false),
@@ -6263,6 +6298,29 @@ End Sub
                 CellValue::Number(value)
             );
         }
+        let spin_keys = super::selection_keys(&form.model.controls[0]).unwrap();
+        let scroll_keys = super::selection_keys(&form.model.controls[1]).unwrap();
+        let key = |name| gpui_kit::Keystroke::parse(name).unwrap();
+        assert!(spin_keys.action(&key("home")).is_none());
+        assert!(scroll_keys.action(&key("ctrl-down")).is_none());
+        for (index, keys, name, expected) in [
+            (0, spin_keys, "down", 0),
+            (0, spin_keys, "up", 3),
+            (1, scroll_keys, "home", 10),
+            (1, scroll_keys, "down", 7),
+            (1, scroll_keys, "pagedown", 1),
+            (1, scroll_keys, "end", -10),
+            (1, scroll_keys, "pageup", -4),
+        ] {
+            let action = keys.action(&key(name)).unwrap();
+            form.control_action(&mut document, index, action, &mut None).unwrap();
+            assert_eq!(form.model.controls[index].numeric_value(), expected, "{name}");
+        }
+        form.model.controls[1].editing.locked = true;
+        let action = scroll_keys.action(&key("home")).unwrap();
+        form.control_action(&mut document, 1, action, &mut None).unwrap();
+        assert_eq!(form.model.controls[1].numeric_value(), -4);
+        form.model.controls[1].editing.locked = false;
         form.event(&mut document, "AddNumericControls", &mut None)
             .unwrap();
         let spin = form.tab_target(None, false).unwrap();
