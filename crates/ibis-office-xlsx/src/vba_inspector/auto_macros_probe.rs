@@ -165,6 +165,45 @@ mod tests {
         rust
     }
 
+    // Execute only the checked-in source. Excel result books supply cells, never code.
+    fn compare_saved_profiles<const N: usize>(
+        source: &str,
+        procedure: &str,
+        prefix: &str,
+    ) -> [[CellValue; N]; 2] {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Profile.xlsm");
+        save_new_project_copy(
+            &blank.source,
+            &blank.presentation,
+            &format!("{source}\nPublic Sub Auto_Open()\n    {procedure}\nEnd Sub\n"),
+            &path,
+        ).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        ["WIN", "MAC"].map(|profile| {
+            let book = open(bytes.clone()).unwrap();
+            let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+            events.runtime.set_regional_test_profile("ja-JP", profile == "WIN");
+            let mut doc = Document::new(book.presentation);
+            let id = doc.presentation().slides[0].id;
+            events.run_open(&mut doc, id).unwrap();
+            let read = |sheet: &ibis_doc_model::Sheet| {
+                std::array::from_fn::<_, N, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone())
+            };
+            let actual = read(sheet_of_slide(&doc.presentation().slides[0]).unwrap());
+            let variable = format!("{prefix}_{profile}_RESULT");
+            if let Some(native) = std::env::var_os(&variable) {
+                let saved = open(std::fs::read(native).unwrap()).unwrap();
+                let expected = read(sheet_of_slide(&saved.presentation.slides[0]).unwrap());
+                for (index, (left, right)) in expected.iter().zip(&actual).enumerate() {
+                    assert_eq!(left, right, "{variable} A{}", index + 1);
+                }
+            }
+            actual
+        })
+    }
+
     #[test]
     fn vba_project_constants_select_the_same_branch_in_native_excel() {
         use super::super::{
@@ -3582,9 +3621,7 @@ End Sub"#;
 
     #[test]
     fn vba_text_mask_case_native_probe() {
-        let values = compare_native_probe(
-            "IBIS_VBA_TEXT_CASE",
-            r#"Sub ProbeMaskCase()
+        let source = r#"Sub ProbeMaskCase()
     Dim sample As Variant, mask As Variant, n As Long, j As Long, text As String, units As String
     For Each sample In Array("aBcD", ChrW(&HDF) & "i", ChrW(&H130), ChrW(&H39F) & ChrW(&H3A3), ChrW(&HD800) & "a", ChrW(&HFB03))
         For Each mask In Array(">", "<", "><", "<>", ">@<@@", "<@>@@", ">!@", ">""xyz""@")
@@ -3597,7 +3634,11 @@ End Sub"#;
             Cells(n, 1).Value2 = "u" & units
         Next
     Next
-End Sub"#,
+End Sub"#;
+        let [windows, mac] = compare_saved_profiles::<48>(source, "ProbeMaskCase", "IBIS_VBA_TEXT_CASE");
+        assert_eq!(windows[8], CellValue::Text("u:223:73".into()));
+        assert_eq!(mac[8], CellValue::Text("u:83:83".into()));
+        let values = compare_native_probe("IBIS_VBA_TEXT_CASE", source,
             "ProbeMaskCase", None,
             |sheet| std::array::from_fn::<_, 48, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
         );
@@ -3804,37 +3845,13 @@ End Sub"#;
             |sheet| std::array::from_fn::<_, 9, _>(|i| sheet.cell(i as u32, 0)
                 .map_or(CellValue::Empty, |cell| cell.value.clone())));
         assert_eq!(result[8], CellValue::Number(0.));
-        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("HijriDates.xlsm");
-        save_new_project_copy(
-            &blank.source,
-            &blank.presentation,
-            &format!("{source}\nPublic Sub Auto_Open()\n    CheckDates\nEnd Sub\n"),
-            &path,
-        ).unwrap();
-        for (windows, variable, medium, long) in [
-            (true, "IBIS_VBA_HIJRI_NAMED_WIN_RESULT", "[45-07-09]", "[1445年7月9日]"),
-            (false, "IBIS_VBA_HIJRI_NAMED_MAC_RESULT", "[09-رجب-45]", "[1445年7月9日 金曜日]"),
-        ] {
-            let book = open(std::fs::read(&path).unwrap()).unwrap();
-            let mut events = super::super::saved_workbook_events(&book.source).unwrap();
-            events.runtime.set_regional_test_profile("ja-JP", windows);
-            let mut doc = Document::new(book.presentation);
-            let id = doc.presentation().slides[0].id;
-            events.run_open(&mut doc, id).unwrap();
-            let read = |sheet: &ibis_doc_model::Sheet| {
-                std::array::from_fn::<_, 9, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone())
-            };
-            let actual = read(sheet_of_slide(&doc.presentation().slides[0]).unwrap());
-            assert_eq!(actual[2], CellValue::Text(medium.into()));
-            assert_eq!(actual[3], CellValue::Text(long.into()));
-            assert_eq!(actual[8], CellValue::Number(0.));
-            if let Some(native) = std::env::var_os(variable) {
-                let saved = open(std::fs::read(native).unwrap()).unwrap();
-                assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), actual, "{variable}");
-            }
-        }
+        let [windows, mac] = compare_saved_profiles::<9>(source, "CheckDates", "IBIS_VBA_HIJRI_NAMED");
+        assert_eq!(windows[2], CellValue::Text("[45-07-09]".into()));
+        assert_eq!(windows[3], CellValue::Text("[1445年7月9日]".into()));
+        assert_eq!(mac[2], CellValue::Text("[09-رجب-45]".into()));
+        assert_eq!(mac[3], CellValue::Text("[1445年7月9日 金曜日]".into()));
+        assert_eq!(windows[8], CellValue::Number(0.));
+        assert_eq!(mac[8], CellValue::Number(0.));
     }
 
     #[test]
@@ -4042,9 +4059,11 @@ End Sub"#;
         }
 
         let program = ibis_vba::parse_module(r#"Sub Months()
-    Dim m As Long
+    Dim m As Long, d As Date
     For m = 1 To 12
-        Debug.Print "[" & Format$(DateSerial(2024, m, 9), "Medium Date") & "]"
+        d = DateSerial(2024, m, 9)
+        Debug.Print "[" & Format$(d, "Medium Date") & "]"
+        Debug.Print "[" & Format$(d, "Long Date") & "]"
     Next
 End Sub"#).unwrap();
         for (locale, names) in [
@@ -4056,13 +4075,19 @@ End Sub"#).unwrap();
             let actual = program.load().unwrap().invoke_with_host("Months", &[], &mut MacLocale(locale))
                 .unwrap().immediate_output;
             let expected: Vec<_> = names.split_whitespace().map(|month| format!("[09-{month}-24]")).collect();
-            assert_eq!(actual, expected, "{locale}");
+            assert_eq!(actual.len(), 24, "{locale}");
+            assert_eq!(actual.iter().step_by(2).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>(), "{locale}");
             if let Some(folder) = std::env::var_os("IBIS_VBA_MAC_MONTHS_DIR") {
                 let file = Path::new(&folder).join(format!("Months{}.xlsm", locale.replace('-', "_")));
                 let native = open(std::fs::read(file).unwrap()).unwrap();
                 let sheet = sheet_of_slide(&native.presentation.slides[0]).unwrap();
                 for (i, value) in actual.iter().enumerate() {
-                    assert_eq!(sheet.cell(i as u32, 0).unwrap().value, CellValue::Text(value.clone()), "{locale}");
+                    let (row, column) = (i as u32 / 2, i as u32 % 2);
+                    assert_eq!(
+                        sheet.cell(row, column).unwrap().value,
+                        CellValue::Text(value.clone()),
+                        "{locale} row {} column {}", row + 1, column + 1,
+                    );
                 }
             }
         }
