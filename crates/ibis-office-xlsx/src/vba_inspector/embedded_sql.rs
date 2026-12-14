@@ -1092,20 +1092,92 @@ fn batch_table_schema<'a>(
         .collect();
     let mut table_variables = std::collections::BTreeSet::new();
     let mut table_types = TableSchema::new();
+    let mut synonyms = std::collections::BTreeMap::new();
     for entry in tokens.split_inclusive(|token| matches!(*token, ";" | BATCH_END)) {
         let (statement, clears_variables) = match entry.split_last() {
             Some((&BATCH_END, statement)) => (statement, true),
             Some((&";", statement)) => (statement, false),
             _ => (entry, false),
         };
-        update_schema_statement(statement, dialect, &mut tables, &mut table_variables, &mut table_types);
+        if !update_synonym(statement, dialect, &mut synonyms) {
+            update_schema_statement(statement, dialect, &mut tables, &mut table_variables, &mut table_types);
+        }
         if clears_variables {
             for table in std::mem::take(&mut table_variables) {
                 tables.to_mut().remove(&table);
             }
         }
     }
+    // Resolve the final catalog rather than copying the columns when
+    // CREATE SYNONYM runs. Targets can be altered, dropped or declared later.
+    let mut remaining = 65_536usize;
+    let mut resolved = TableSchema::new();
+    for (key, (name, target)) in &synonyms {
+        if tables.contains_key(key) {
+            continue;
+        }
+        let mut target = target;
+        for _ in 0..32 {
+            if let Some((_, columns)) = tables.get(target) {
+                let cost = columns.iter().map(|c| 1 + c.len()).sum::<usize>();
+                if cost <= remaining {
+                    remaining -= cost;
+                    resolved.insert(key.clone(), (name.clone(), columns.clone()));
+                }
+                break;
+            }
+            if dialect == Dialect::SqlServer {
+                break;
+            }
+            let Some((_, next)) = synonyms.get(target) else { break };
+            target = next;
+        }
+    }
+    if !resolved.is_empty() {
+        tables.to_mut().extend(resolved);
+    }
     tables
+}
+
+fn update_synonym(
+    statement: &[&str], dialect: Dialect,
+    aliases: &mut std::collections::BTreeMap<String, (String, String)>,
+) -> bool {
+    if !matches!(dialect, Dialect::SqlServer | Dialect::Oracle | Dialect::Generic) {
+        return false;
+    }
+    let [verb, rest @ ..] = statement else { return false };
+    let create = verb.eq_ignore_ascii_case("CREATE");
+    if !create && !verb.eq_ignore_ascii_case("DROP") {
+        return false;
+    }
+    let (replace, rest) = match rest {
+        [or, replace, tail @ ..] if create && dialect != Dialect::SqlServer
+            && or.eq_ignore_ascii_case("OR") && replace.eq_ignore_ascii_case("REPLACE") => (true, tail),
+        _ => (false, rest),
+    };
+    let [kind, rest @ ..] = rest else { return false };
+    if !kind.eq_ignore_ascii_case("SYNONYM") {
+        return false;
+    }
+    let rest = match rest {
+        [guard, exists, tail @ ..] if !create && guard.eq_ignore_ascii_case("IF")
+            && exists.eq_ignore_ascii_case("EXISTS") => tail,
+        _ => rest,
+    };
+    let Some((name, tail)) = schema_relation_name(rest) else { return true };
+    let key = name.to_lowercase();
+    if !create && tail.is_empty() {
+        aliases.remove(&key);
+    } else if create && (replace || !aliases.contains_key(&key))
+        && let [keyword, target @ ..] = tail
+        && keyword.eq_ignore_ascii_case("FOR")
+        && let Some((target, [])) = schema_relation_name(target)
+        && !target.starts_with(['@', '#'])
+    {
+        aliases.insert(key, (name, target.to_lowercase()));
+    }
+    true
 }
 
 fn update_schema_statement(
@@ -4111,6 +4183,28 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
         assert_eq!(suggestions(temp, server).1, [("prior".into(), SuggestionKind::Column)]);
         let quoted = format!("{declaration} SELECT 'GO'; SELECT s.| FROM @summary s");
         assert!(suggestions(&quoted, server).1.iter().any(|(name, _)| name == "sku"));
+    }
+
+    #[test]
+    fn embedded_sql_synonyms_follow_schema_edits_and_reject_missing_or_cyclic_sources() {
+        use super::{Dialect::*, TableSchema, batch_table_schema};
+        let base = TableSchema::new();
+        let sql = "CREATE SYNONYM current_items FOR dbo.items;
+            CREATE TABLE dbo.items (sku INT);
+            ALTER TABLE dbo.items ADD quantity INT;";
+        let schema = batch_table_schema(sql, &base, SqlServer);
+        assert_eq!(schema["current_items"].1, ["sku", "quantity"]);
+        assert!(!batch_table_schema(sql, &base, PostgreSql).contains_key("current_items"));
+        for extra in ["DROP TABLE dbo.items;", "DROP SYNONYM IF EXISTS current_items;"] {
+            assert!(!batch_table_schema(&format!("{sql}{extra}"), &base, SqlServer).contains_key("current_items"));
+        }
+        let chain = format!("{sql} CREATE SYNONYM lookup FOR current_items;");
+        assert!(!batch_table_schema(&chain, &base, SqlServer).contains_key("lookup"));
+        assert_eq!(batch_table_schema(&chain, &base, Oracle)["lookup"].1, ["sku", "quantity"]);
+        let cycle = format!("{chain} CREATE OR REPLACE SYNONYM current_items FOR lookup;");
+        assert!(!batch_table_schema(&cycle, &base, Oracle).contains_key("lookup"));
+        let imported = super::imported_table_schema(sql);
+        assert_eq!(imported["current_items"].1, ["sku", "quantity"]);
     }
 
     #[test]
