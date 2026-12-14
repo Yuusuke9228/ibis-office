@@ -391,24 +391,22 @@ impl ListBox {
         changed
     }
 
-    pub(crate) fn move_row_focus(&mut self, forward: bool, gesture: ListSelectionGesture) -> bool {
-        let Some(selection) = &self.multi_selection else {
-            return false;
-        };
+    pub(crate) fn move_row_focus(&mut self, forward: bool, boundary: bool, gesture: ListSelectionGesture) -> bool {
         let Some(last) = self.items.len().checked_sub(1) else {
             return false;
         };
         let row = match self.selected {
+            _ if boundary => if forward { last } else { 0 },
             Some(row) if forward => (row + 1).min(last),
             Some(row) => row.saturating_sub(1),
             None if forward => 0,
             None => last,
         };
-        let gesture = if selection.extended {
-            gesture
-        } else {
-            ListSelectionGesture::Focus
+        let gesture = match &self.multi_selection {
+            Some(selection) if !selection.extended => ListSelectionGesture::Focus,
+            _ => gesture,
         };
+        self.search = None;
         self.choose_row(row, gesture)
     }
 
@@ -1273,6 +1271,27 @@ mod tests {
     }
 
     #[test]
+    fn vba_list_keyboard_navigation_respects_selection_mode_and_edges() {
+        use ListSelectionGesture::{Extend, Focus, Select};
+        let mut list = ListBox::default();
+        assert!(!list.move_row_focus(true, true, Select));
+        list.load_source_rows("", ["a", "b", "c"].into_iter().map(str::to_owned)).unwrap();
+        assert!(list.move_row_focus(true, false, Select));
+        assert_eq!(list.selected, Some(0));
+        assert!(!list.move_row_focus(false, false, Select));
+        assert!(list.move_row_focus(true, true, Select));
+        assert_eq!(list.selected, Some(2));
+        assert!(list.move_row_focus(false, true, Select));
+        let mut extended = list.with_multi_selection(2);
+        extended.choose_row(1, Select);
+        assert!(extended.move_row_focus(true, true, Extend));
+        assert!(!extended.move_row_focus(false, true, Focus));
+        assert_eq!(extended.selected, Some(0));
+        assert!(!extended.row_is_selected(0));
+        assert!(extended.row_is_selected(1) && extended.row_is_selected(2));
+    }
+
+    #[test]
     fn extends_selection_from_the_anchor_and_tracks_inserted_rows() {
         use ListSelectionGesture::{Extend, Focus, Select, Toggle};
 
@@ -1287,9 +1306,9 @@ mod tests {
         assert!(list.choose_row(1, Select));
         assert!(list.choose_row(4, Extend));
         assert_eq!(rows(&list), [1, 2, 3, 4]);
-        assert!(list.move_row_focus(false, Extend));
+        assert!(list.move_row_focus(false, false, Extend));
         assert_eq!(rows(&list), [1, 2, 3]);
-        assert!(!list.move_row_focus(true, Focus));
+        assert!(!list.move_row_focus(true, false, Focus));
         assert_eq!(list.selected, Some(4));
         assert_eq!(rows(&list), [1, 2, 3]);
         assert!(list.choose_row(0, Toggle));

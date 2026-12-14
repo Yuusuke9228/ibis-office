@@ -142,6 +142,7 @@ pub(crate) enum ControlAction {
     SelectFocusedListRow(ListSelectionGesture),
     MoveListFocus {
         forward: bool,
+        boundary: bool,
         gesture: ListSelectionGesture,
     },
     SelectTab {
@@ -1713,12 +1714,13 @@ pub(crate) fn apply_control_action(
                 let (changed, confirmed) = list.search_key(character, std::time::Instant::now());
                 (if changed { vec![index] } else { Vec::new() }, confirmed.then_some("Click"))
             }
-            ControlAction::MoveListFocus { forward, gesture } => {
+            ControlAction::MoveListFocus { forward, boundary, gesture } => {
                 let changed = control
                     .list
                     .as_mut()
-                    .is_some_and(|list| list.move_row_focus(forward, gesture));
-                (if changed { vec![index] } else { Vec::new() }, None)
+                    .is_some_and(|list| list.move_row_focus(forward, boundary, gesture));
+                let click = changed && control.list.as_ref().is_some_and(|list| !list.is_multi_select());
+                (if changed { vec![index] } else { Vec::new() }, click.then_some("Click"))
             }
             ControlAction::SelectFocusedListRow(_) => {
                 unreachable!("focused list row action was resolved")
@@ -3361,8 +3363,9 @@ fn list_selection_key(key: &Keystroke, multi: bool, search: bool) -> Option<Cont
     let gesture = list_selection_modifiers(key.modifiers);
     Some(match key.key.as_str() {
         "space" | " " if multi => ControlAction::SelectFocusedListRow(gesture),
-        "up" | "down" => ControlAction::MoveListFocus {
-            forward: key.key == "down",
+        "up" | "down" | "home" | "end" => ControlAction::MoveListFocus {
+            forward: matches!(key.key.as_str(), "down" | "end"),
+            boundary: matches!(key.key.as_str(), "home" | "end"),
             gesture: if matches!(gesture, ListSelectionGesture::Toggle) {
                 ListSelectionGesture::Focus
             } else {
@@ -6586,6 +6589,7 @@ End Sub
             0,
             ControlAction::MoveListFocus {
                 forward: true,
+                boundary: false,
                 gesture: ListSelectionGesture::Select,
             },
             &mut None,
@@ -6629,6 +6633,7 @@ End Sub
             0,
             ControlAction::MoveListFocus {
                 forward: true,
+                boundary: false,
                 gesture: shift,
             },
             &mut None,
