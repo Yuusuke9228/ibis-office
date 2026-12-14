@@ -206,7 +206,7 @@ pub(crate) struct VbaInspector {
     project_search: Option<project_search::Panel>,
     output: Entity<TextareaState>,
     trace_display: bool,
-    live_event_trace: Option<(debugging::LiveEvent, AnyWindowHandle)>,
+    live_event_trace: Option<(debugging::LiveEvent, AnyWindowHandle, Option<debugging::LivePause>)>,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
     debug_input: Option<crate::vba_editor::debug_input::Prompt>,
     debug_message: Option<crate::vba_editor::debug_input::MessagePrompt>,
@@ -2539,7 +2539,7 @@ impl SlideEditor {
                                         let owner = cx.entity().downgrade();
                                         move |menu, window, cx| {
                                             use debugging::LiveEvent;
-                                            let items: Vec<_> = [
+                                            let mut items: Vec<_> = [
                                                 ("xlsx.vba-live-change-trace-next", Some(LiveEvent::Change)),
                                                 ("xlsx.vba-live-selection-next", Some(LiveEvent::SelectionChange)),
                                                 ("xlsx.vba-live-calculate-next", Some(LiveEvent::Calculate)),
@@ -2560,6 +2560,24 @@ impl SlideEditor {
                                                         this.set_live_event_trace(event, window, cx);
                                                     }).into()
                                             }).collect();
+                                            if cfg!(any(windows, target_os = "macos")) {
+                                                for (key, event) in [
+                                                    ("xlsx.vba-live-break-change", LiveEvent::Change),
+                                                    ("xlsx.vba-live-break-selection", LiveEvent::SelectionChange),
+                                                    ("xlsx.vba-live-break-calculate", LiveEvent::Calculate),
+                                                ] {
+                                                    items.push(crate::shell::chrome::MenuItem::tr(key)
+                                                        .on(move |this, window, cx| {
+                                                            this.set_live_event_trace(Some(event), window, cx);
+                                                            if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
+                                                                && let Some((armed, _, pause)) = &mut panel.live_event_trace
+                                                                && *armed == event
+                                                            {
+                                                                *pause = Some(debugging::pause_live_event);
+                                                            }
+                                                        }).into());
+                                                }
+                                            }
                                             crate::shell::chrome::fill_menu(menu.min_w(px(230.)), &items, &owner, window, cx)
                                         }
                                     }),

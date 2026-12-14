@@ -3300,6 +3300,11 @@ xlsx.vba-live-activate-next	次のActivateを記録
 xlsx.vba-live-deactivate-next	次のDeactivateを記録
 xlsx.vba-live-double-next	次のダブルクリックを記録
 xlsx.vba-live-right-next	次の右クリックを記録
+xlsx.vba-live-break-change	変更イベントで中断
+xlsx.vba-live-break-selection	選択変更イベントで中断
+xlsx.vba-live-break-calculate	再計算イベントで中断
+xlsx.vba-live-break-step	ステップ イン
+xlsx.vba-live-break-keys	はい ＝ 続行　いいえ ＝ ステップ イン　キャンセル ＝ 停止
 xlsx.vba-live-event-next	実行時のイベントを記録
 xlsx.vba-live-event-pending	イベント待機中
 xlsx.vba-live-event-cancel	記録を取り消す

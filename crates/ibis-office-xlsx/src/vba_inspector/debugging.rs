@@ -100,6 +100,55 @@ impl LiveEvent {
     }
 }
 
+pub(super) type LivePause = fn(&str) -> DebugAction;
+
+// A synchronous workbook callback cannot wait on its own GPUI event queue.
+// No document or session handle crosses into the native prompt.
+#[cfg(target_os = "macos")]
+pub(super) fn pause_live_event(message: &str) -> DebugAction {
+    use core_foundation::{base::TCFType, string::CFString};
+    use core_foundation_sys::user_notification::*;
+    use std::ptr::null;
+    let title = CFString::new("ibisOffice VBA");
+    let body = CFString::new(message);
+    let resume = CFString::new(&text("xlsx.vba-debug-continue"));
+    let step = CFString::new(&text("xlsx.vba-live-break-step"));
+    let stop = CFString::new(&text("xlsx.vba-debug-stop"));
+    let mut response = kCFUserNotificationCancelResponse;
+    // The strings and writable response slot live through the blocking call.
+    let status = unsafe {
+        CFUserNotificationDisplayAlert(0.0, kCFUserNotificationPlainAlertLevel,
+            null(), null(), null(), title.as_concrete_TypeRef(), body.as_concrete_TypeRef(),
+            resume.as_concrete_TypeRef(), step.as_concrete_TypeRef(), stop.as_concrete_TypeRef(),
+            &mut response)
+    };
+    if status != 0 { return DebugAction::Stop; }
+    if response == kCFUserNotificationDefaultResponse { DebugAction::Continue }
+    else if response == kCFUserNotificationAlternateResponse { DebugAction::StepInto }
+    else { DebugAction::Stop }
+}
+
+#[cfg(windows)]
+pub(super) fn pause_live_event(message: &str) -> DebugAction {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_YESNOCANCEL, MB_SETFOREGROUND, IDYES, IDNO};
+    use windows::core::{HSTRING, w};
+    let body = format!("{message}\n\n{}", text("xlsx.vba-live-break-keys"));
+    // Keep the Windows message loop separate from the borrowed editor.
+    std::thread::Builder::new().spawn(move || {
+        let body = HSTRING::from(body);
+        match unsafe { MessageBoxW(None, &body, w!("ibisOffice VBA"), MB_YESNOCANCEL | MB_SETFOREGROUND) } {
+            IDYES => DebugAction::Continue,
+            IDNO => DebugAction::StepInto,
+            _ => DebugAction::Stop,
+        }
+    }).ok().and_then(|thread| thread.join().ok()).unwrap_or(DebugAction::Stop)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(super) fn pause_live_event(_: &str) -> DebugAction {
+    DebugAction::Stop
+}
+
 pub(super) struct Observation {
     trace: LiveEventTrace,
     window: AnyWindowHandle,
@@ -113,8 +162,15 @@ impl Observation {
         if panel.debug_run.is_some() || panel.live_event_trace?.0 != event {
             return None;
         }
-        let (_, window) = panel.live_event_trace.take()?;
-        Some(Self { trace: LiveEventTrace::new(&panel.breakpoints), output: panel.output.clone(), window, event })
+        let (_, window, pause) = panel.live_event_trace.take()?;
+        let mut trace = LiveEventTrace::new(&panel.breakpoints);
+        trace.pause = pause;
+        if pause.is_some() {
+            trace.sources = panel.modules.iter().map(|module| {
+                (module.name.to_lowercase(), module_source(module).to_owned())
+            }).collect();
+        }
+        Some(Self { trace, output: panel.output.clone(), window, event })
     }
 
     pub(super) fn monitor(&mut self) -> crate::vba_host::ExecutionMonitor<'_> {
@@ -151,6 +207,8 @@ impl Observation {
 
 #[derive(Default)]
 pub(super) struct LiveEventTrace {
+    pause: Option<LivePause>,
+    sources: std::collections::BTreeMap<String, String>,
     targets: Vec<String>,
     settings: debugger::TraceSettings,
     condition: Option<String>,
@@ -211,6 +269,9 @@ impl LiveEventTrace {
 
 impl Debugger for LiveEventTrace {
     fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
+        if self.pause.is_some() {
+            return self.trace.events.is_empty() || self.settings.marked(location);
+        }
         if self.trace.events.len() < 128 {
             return true;
         }
@@ -225,7 +286,7 @@ impl Debugger for LiveEventTrace {
         location: DebugLocation<'_>,
         evaluate: &mut dyn FnMut(&ibis_vba::DebugCondition) -> Result<ibis_vba::Value, String>,
     ) -> Option<Result<(), String>> {
-        if self.trace.events.len() >= 160 {
+        if self.pause.is_none() && self.trace.events.len() >= 160 {
             return None;
         }
         let (source, result) = self.settings.evaluate(location, evaluate)?;
@@ -238,10 +299,6 @@ impl Debugger for LiveEventTrace {
     }
 
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
-        if self.trace.events.len() >= 160 {
-            self.truncated.set(true);
-            return DebugAction::Continue;
-        }
         let location = stop.location;
         let hit = self.condition.take();
         let mut watches = self.settings.watches_at(location, hit.as_deref());
@@ -292,6 +349,23 @@ impl Debugger for LiveEventTrace {
             }
         }
         locals.extend(stop.locals.into_iter().take(12));
+        let action = self.pause.map_or(DebugAction::Continue, |pause| {
+            let module = location.module.unwrap_or("");
+            let mut prompt = format!("{}.{}  [{}]", module, location.procedure, location.range.line);
+            if let Some(line) = self.sources.get(&module.to_lowercase())
+                .and_then(|source| source.lines().nth(location.range.line.saturating_sub(1) as usize))
+            {
+                let _ = write!(prompt, "\n{}", line.trim().chars().take(220).collect::<String>());
+            }
+            for local in locals.iter().take(12) {
+                let _ = write!(prompt, "\n{} = {}", local.name, local.value.chars().take(96).collect::<String>());
+            }
+            pause(&prompt.replace('\0', "␀"))
+        });
+        if self.trace.events.len() >= 160 {
+            self.truncated.set(true);
+            return action;
+        }
         self.trace.events.push(TraceEvent {
             procedure: Rc::from(location.procedure),
             module: location.module.map(Rc::from),
@@ -301,7 +375,7 @@ impl Debugger for LiveEventTrace {
             locals_truncated,
             locals,
         });
-        DebugAction::Continue
+        action
     }
 }
 
@@ -689,7 +763,7 @@ impl SlideEditor {
         if panel.debug_run.is_some() {
             return;
         }
-        panel.live_event_trace = event.map(|kind| (kind, window.window_handle()));
+        panel.live_event_trace = event.map(|kind| (kind, window.window_handle(), None));
         let message = match event {
             None => "xlsx.vba-live-event-cancelled",
             Some(LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::BeforeDelete | LiveEvent::Click(_) | LiveEvent::Workbook(_)) => "xlsx.vba-live-event-pending",
@@ -1829,7 +1903,7 @@ End Sub
         });
         app.run_until_parked();
         app.update(|cx| {
-            home.update(cx, |editor, _, cx| {
+            home.update(cx, |editor, window, cx| {
                 let output = editor.wb().panels.vba_inspector.as_ref().unwrap().output.clone();
                 let recorded = output.read(cx).value().to_string();
                 assert!(recorded.contains("!C3"), "{recorded}");
@@ -1851,6 +1925,27 @@ End Sub
                 let (_, sheet) = editor.current_sheet().unwrap();
                 assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Number(2.));
                 assert!(sheet.cell(3, 3).is_none_or(|cell| cell.value == CellValue::Empty));
+                thread_local! {
+                    static STOPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                editor.set_live_event_trace(Some(super::LiveEvent::Change), window, cx);
+                let panel = editor.wb_mut().panels.vba_inspector.as_mut().unwrap();
+                panel.live_event_trace.as_mut().unwrap().2 = Some(|message| {
+                    STOPS.with_borrow_mut(|stops| {
+                        stops.push(message.to_owned());
+                        if stops.len() == 1 { ibis_vba::DebugAction::StepInto } else { ibis_vba::DebugAction::Continue }
+                    })
+                });
+                let before = editor.document.undo_len();
+                edit(editor, 4, 4, "50", cx);
+                let stops = STOPS.with_borrow_mut(std::mem::take);
+                assert!(stops.len() >= 3, "{stops:?}");
+                assert_ne!(stops[0].lines().next(), stops[1].lines().next());
+                assert!(stops.iter().any(|msg| msg.to_lowercase().contains("worksheet_change") && msg.contains("[7]")), "{stops:?}");
+                assert!(stops.iter().any(|msg| msg.to_lowercase().contains("workbook_sheetchange") && msg.contains("i = 180")), "{stops:?}");
+                assert_eq!(editor.document.undo_len(), before + 1);
+                assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().live_event_trace.is_none());
+
             }).unwrap();
         });
     }
