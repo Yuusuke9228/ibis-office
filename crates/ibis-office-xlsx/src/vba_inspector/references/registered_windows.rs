@@ -529,6 +529,8 @@ fn enum_long(raw: &VARIANT) -> Option<i32> {
             VT_INT => field.intVal,
             VT_UI4 => i32::try_from(field.ulVal).ok()?,
             VT_UINT => i32::try_from(field.uintVal).ok()?,
+            VT_I8 => i32::try_from(field.llVal).ok()?,
+            VT_UI8 => i32::try_from(field.ullVal).ok()?,
             _ => return None,
         })
     }
@@ -713,6 +715,20 @@ fn format_fixed_array(element: &str, bounds: &[SAFEARRAYBOUND]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vba_enum_long_accepts_only_representable_wide_integer_constants() {
+        use super::{VARIANT, enum_long};
+        for value in [i64::MIN, i64::from(i32::MIN) - 1, i64::from(i32::MIN), -1, 0,
+            i64::from(i32::MAX), i64::from(i32::MAX) + 1, i64::MAX]
+        {
+            assert_eq!(enum_long(&VARIANT::from(value)), i32::try_from(value).ok());
+        }
+        for value in [0u64, i32::MAX as u64, i32::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(enum_long(&VARIANT::from(value)), i32::try_from(value).ok());
+        }
+        assert_eq!(enum_long(&VARIANT::from(1.0f64)), None);
+    }
+
     #[test]
     fn displays_tail_bounds_from_fixed_array_metadata() {
         use super::{fixed_array_descriptor, format_fixed_array};
