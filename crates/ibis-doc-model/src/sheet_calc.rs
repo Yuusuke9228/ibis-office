@@ -250,6 +250,23 @@ impl<'a> BookView<'a> {
         self.with_dependency_index(|index| index.find_dirty(changed))
     }
 
+    /// Find the first recalculation frontier for a large rectangular edit
+    /// without expanding whole rows or columns into individual addresses.
+    pub fn formula_roots_in_edit(&self, sheet: usize, area: crate::CellRange) -> Vec<CellId> {
+        self.with_dependency_index(|index| {
+            index.parsed.keys().copied().filter(|&(tab, row, col)| {
+                (tab == sheet && area.contains_cell(row, col))
+                    || index.deps.get(&(tab, row, col)).is_some_and(|deps| {
+                        deps.volatile || deps.areas.iter().any(|&(first, last, top, left, bottom, right)| {
+                            (first..=last).contains(&sheet)
+                                && top <= area.last_row && bottom >= area.first_row
+                                && left <= area.last_column && right >= area.first_column
+                        })
+                    })
+            }).collect()
+        })
+    }
+
     /// Pass numbers for external functions, in the caller's original order.
     pub fn external_formula_passes(&self, cells: &[CellId], include_dependents: bool) -> Option<Vec<usize>> {
         self.with_dependency_index(|index| index.external_passes(cells, include_dependents))

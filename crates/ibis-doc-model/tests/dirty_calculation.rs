@@ -385,3 +385,20 @@ fn external_passes_follow_precedents_across_native_formulas_and_detect_cycles() 
     let view = ibis_doc_model::sheet_calc::BookView::new(doc.presentation());
     assert_eq!(view.external_formula_passes(&cells, true), None);
 }
+
+#[test]
+fn rectangular_formula_roots_cover_large_edits_without_enumerating_blank_cells() {
+    let (doc, _) = workbook_with_stale_formula_caches();
+    let view = ibis_doc_model::sheet_calc::BookView::new(doc.presentation());
+    let mut column = ibis_doc_model::CellRange {
+        first_row: 0, last_row: 1_048_575, first_column: 0, last_column: 0,
+    };
+    let roots = view.formula_roots_in_edit(0, column);
+    assert!(roots.contains(&(0, 0, 1)));
+    assert!(!roots.contains(&(0, 0, 2)));
+    assert!(view.dirty_formula_cells(&roots).contains(&(0, 0, 2)));
+    column.first_row = 1;
+    assert!(!view.formula_roots_in_edit(0, column).contains(&(0, 0, 1)));
+    column.first_row = 0;
+    assert!(!view.formula_roots_in_edit(1, column).contains(&(0, 0, 1)));
+}
