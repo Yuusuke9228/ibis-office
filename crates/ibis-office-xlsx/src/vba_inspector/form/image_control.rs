@@ -254,7 +254,64 @@ fn placeable_size(bytes: &[u8], units_per_inch: u32) -> Option<(u32, u32)> {
     ))
 }
 
+// OleLoadPictureEx requests icon dimensions in pixels. IPicture returns HIMETRIC.
+fn icon_frame(data: &[u8], [width, height, flags]: [i64; 3]) -> Result<(Vec<u8>, (u32, u32)), u16> {
+    let axis = |size| match size {
+        0 => Ok(32u32),
+        16 | 32 | 48 => Ok(size as u32),
+        _ => Err(5u16),
+    };
+    let size = (axis(width)?, axis(height)?);
+    let depth: u16 = match flags {
+        0 => 32,
+        1 => 1,
+        2 => 4,
+        4 => 8,
+        _ => return Err(5u16),
+    };
+    if !data.starts_with(&[0, 0, 1, 0]) || data.len() < 6 {
+        return Err(481);
+    }
+    let end = 6 + usize::from(u16::from_le_bytes([data[4], data[5]])) * 16;
+    let entries = data.get(6..end).ok_or(481u16)?;
+    let span = |byte: u8| if byte == 0 { 256 } else { u32::from(byte) };
+    let entry = entries
+        .chunks_exact(16)
+        .min_by_key(|item| {
+            let distance = span(item[0]).abs_diff(size.0) + span(item[1]).abs_diff(size.1);
+            let bits = u16::from_le_bytes([item[6], item[7]]);
+            (distance, depth.abs_diff(bits))
+        })
+        .ok_or(481u16)?;
+    let length = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+    let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+    if offset < end || length == 0 {
+        return Err(481);
+    }
+    let bytes = data
+        .get(offset..offset.checked_add(length).ok_or(481u16)?)
+        .ok_or(481u16)?;
+    let mut frame = vec![0, 0, 1, 0, 1, 0];
+    frame.extend_from_slice(&entry[..12]);
+    frame.extend_from_slice(&22u32.to_le_bytes());
+    frame.extend_from_slice(bytes);
+    Ok((frame, size))
+}
+
 impl FormPicture {
+    pub(crate) fn decode_icon(
+        &mut self,
+        data: &[u8],
+        remaining_pixels: u64,
+        dpi: (u32, u32),
+        options: [i64; 3],
+    ) -> Result<(), u16> {
+        let (frame, target) = icon_frame(data, options)?;
+        let (raster, size) =
+            decode_sized_picture(&frame, remaining_pixels, Some(target)).map_err(|_| 481u16)?;
+        self.set_raster(&frame, dpi, raster, size).map_err(|_| 481u16)
+    }
+
     pub(crate) fn decode_data(
         &mut self,
         data: &[u8],
@@ -262,6 +319,16 @@ impl FormPicture {
         dpi: (u32, u32),
     ) -> Result<(), String> {
         let (raster, size) = decode_picture(data, remaining_pixels)?;
+        self.set_raster(data, dpi, raster, size)
+    }
+
+    fn set_raster(
+        &mut self,
+        data: &[u8],
+        dpi: (u32, u32),
+        raster: Arc<RenderImage>,
+        size: (u32, u32),
+    ) -> Result<(), String> {
         let kind = if is_wmf(data) {
             2
         } else if image::guess_format(data).ok() == Some(image::ImageFormat::Ico) {
@@ -293,6 +360,14 @@ impl FormPicture {
 fn decode_picture(
     bytes: &[u8],
     remaining_pixels: u64,
+) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
+    decode_sized_picture(bytes, remaining_pixels, None)
+}
+
+fn decode_sized_picture(
+    bytes: &[u8],
+    remaining_pixels: u64,
+    target: Option<(u32, u32)>,
 ) -> Result<(Arc<RenderImage>, (u32, u32)), String> {
     if bytes.len() > 8 * 1024 * 1024 {
         return Err("UserForm picture exceeds the preview size limit".into());
@@ -355,6 +430,18 @@ fn decode_picture(
     if size.0 == 0 || size.1 == 0 || u64::from(size.0) * u64::from(size.1) > remaining_pixels {
         return Err("Invalid or oversized UserForm picture".into());
     }
+    if let Some((width, height)) = target.filter(|&requested| requested != size) {
+        if u64::from(width) * u64::from(height) > remaining_pixels {
+            return Err("Oversized UserForm icon".into());
+        }
+        pixels = image::imageops::resize(
+            &pixels,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        );
+    }
+    let size = pixels.dimensions();
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -745,6 +832,63 @@ End Sub"#,
                     CellValue::Number(f64::from(dimension))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn vba_loadpicture_selects_icon_frames_before_scaling_and_rejects_bad_offsets() {
+        use ibis_doc_model::{CellValue, sheet_calc::sheet_of_slide};
+        let mut icon = vec![0, 0, 1, 0, 2, 0];
+        let mut data = Vec::new();
+        for side in [16u8, 48] {
+            let mut bytes = Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(side.into(), side.into(), image::Rgba([side, 0, 0, 255]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            icon.extend_from_slice(&[side, side, 0, 0, 1, 0, 32, 0]);
+            icon.extend_from_slice(&(bytes.get_ref().len() as u32).to_le_bytes());
+            icon.extend_from_slice(&(38 + data.len() as u32).to_le_bytes());
+            data.extend(bytes.into_inner());
+        }
+        icon.extend(data);
+        assert_eq!(icon_frame(&icon, [16, 16, 0]).unwrap().0[6], 16);
+        assert_eq!(icon_frame(&icon, [48, 48, 4]).unwrap().0[6], 48);
+        assert_eq!(icon_frame(&icon, [17, 16, 0]).unwrap_err(), 5);
+        assert_eq!(icon_frame(&icon, [16, 16, 3]).unwrap_err(), 5);
+        assert_eq!(icon_frame(&icon[..37], [16, 16, 0]).unwrap_err(), 481);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("frames.ico"), &icon).unwrap();
+        icon[18..22].copy_from_slice(&6u32.to_le_bytes());
+        assert_eq!(icon_frame(&icon, [16, 16, 0]).unwrap_err(), 481);
+        icon[18..22].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(icon_frame(&icon, [16, 16, 0]).unwrap_err(), 481);
+        let mut doc =
+            ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        doc.set_file(Some(dir.path().join("icons.xlsm").to_str().unwrap().into()));
+        let sheet = doc.presentation().slides[0].id;
+        let source = r#"Sub InspectIcon()
+    Dim p As Object, file As String
+    file = ThisWorkbook.Path & Application.PathSeparator & "frames.ico"
+    Set p = LoadPicture(file, HeightDesired:=16, WidthDesired:=16)
+    Range("A1").Value2 = p.Type
+    Range("A2").Value2 = p.Width
+    Set p = stdole.LoadPicture(file, 32, 48, 0)
+    Range("A3").Value2 = p.Width
+    Range("A4").Value2 = p.Height
+End Sub"#;
+        crate::vba_host::run_workbook_macro(&mut doc, sheet, source, "InspectIcon", &[]).unwrap();
+        let result = sheet_of_slide(&doc.presentation().slides[0]).unwrap();
+        let (x, y) = crate::vba_host::picture_screen_dpi();
+        for (row, value) in [
+            (0, 3),
+            (1, (16 * 2540 + x / 2) / x),
+            (2, (32 * 2540 + x / 2) / x),
+            (3, (48 * 2540 + y / 2) / y),
+        ] {
+            assert_eq!(
+                result.cell(row, 0).unwrap().value,
+                CellValue::Number(f64::from(value))
+            );
         }
     }
 

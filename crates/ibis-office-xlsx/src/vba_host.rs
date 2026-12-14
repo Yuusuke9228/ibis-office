@@ -2671,9 +2671,9 @@ impl WorksheetHost<'_> {
         if arguments.len() > 4 {
             return Err(HostError::new(450, "Wrong number of arguments"));
         }
-        let mut custom_options = false;
-        for value in arguments.iter().skip(1) {
-            custom_options |= range_geometry_argument(Some(value))?.unwrap_or(0) != 0;
+        let mut options = [0; 3];
+        for (option, value) in options.iter_mut().zip(arguments.iter().skip(1)) {
+            *option = range_geometry_argument(Some(value))?.unwrap_or(0);
         }
         let path = match arguments.first() {
             None | Some(Value::Empty | Value::Missing) => "",
@@ -2695,17 +2695,27 @@ impl WorksheetHost<'_> {
             .take(u64::from(LIMIT) + 1)
             .read_to_end(&mut data)
             .map_err(|_| HostError::new(75, "Path/File access error"))?;
-        if custom_options && image::guess_format(&data).ok() != Some(image::ImageFormat::Bmp) {
-            return Err(HostError::new(445, "Picture options for this format are not supported"));
+        if data.len() > LIMIT as usize {
+            return Err(HostError::new(481, "Invalid picture"));
         }
         let mut picture = FormPicture::default();
-        picture
-            .decode_data(
-                &data,
-                16 * 1024 * 1024 - self.ranges.picture_pixels,
-                picture_screen_dpi(),
-            )
-            .map_err(|_| HostError::new(481, "Invalid picture"))?;
+        let budget = 16 * 1024 * 1024 - self.ranges.picture_pixels;
+        let dpi = picture_screen_dpi();
+        match image::guess_format(&data).ok() {
+            Some(image::ImageFormat::Ico) if options != [0; 3] => {
+                picture.decode_icon(&data, budget, dpi, options)
+                    .map_err(|number| HostError::new(number, if number == 5 {
+                        "Invalid procedure call or argument"
+                    } else {
+                        "Invalid picture"
+                    }))?;
+            }
+            format if options == [0; 3] || format == Some(image::ImageFormat::Bmp) => {
+                picture.decode_data(&data, budget, dpi)
+                    .map_err(|_| HostError::new(481, "Invalid picture"))?;
+            }
+            _ => return Err(HostError::new(445, "Picture options for this format are not supported")),
+        }
         self.ranges.register_picture(&picture).map(Some)
     }
 
