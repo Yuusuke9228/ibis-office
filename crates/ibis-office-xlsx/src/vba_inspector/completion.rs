@@ -5941,9 +5941,21 @@ fn callback_literal(source: &str, offset: usize) -> Option<(Range<usize>, String
     if tokens[from..end].iter().any(|t| matches!(t.kind, Word(_)))
         && let Some(body) = procedure_body_at(source, offset)
     {
-        let kinds = tokenize(&source[body]).ok()?.into_iter().map(|t| t.kind).collect::<Vec<_>>();
-        for statement in kinds.split(|kind| matches!(kind, TokenKind::EndLine | TokenKind::EndFile | Punctuation(':'))) {
-            constants.record(statement);
+        let body_start = body.start;
+        let input = tokenize(&source[body]).ok()?;
+        let separators = |token: &ibis_vba::Token<'_>| matches!(
+            token.kind, TokenKind::EndLine | TokenKind::EndFile | Punctuation(':')
+        );
+        for statement in input.split(separators) {
+            let kinds: Vec<_> = statement.iter().map(|t| t.kind.clone()).collect();
+            constants.record(&kinds);
+        }
+        let call = start + tokens[run].range.start;
+        for statement in input.split_inclusive(separators) {
+            let Some((last, rest)) = statement.split_last() else { continue };
+            if body_start + last.range.start >= call { break; }
+            let kinds: Vec<_> = rest.iter().map(|t| t.kind.clone()).collect();
+            constants.advance(&kinds);
         }
     }
     let parts = tokens[from..end].iter().map(|t| t.kind.clone()).collect::<Vec<_>>();
@@ -7951,6 +7963,12 @@ End Function
         ] {
             assert!(link_at(call, "Build").is_none(), "{call}");
         }
+        let typed = "Dim prefix As String\nprefix = \"Helpers.\"";
+        let callback = "Application.OnTime Now, prefix & \"Build\"";
+        let link = link_at(&format!("{typed}\n{callback}\nprefix = \"Other.\""), "Build").unwrap();
+        assert_eq!(link.target_uri.as_str(), "vba://project-module/1");
+        assert!(link_at(&format!("{typed}\nReassign prefix\n{callback}"), "Build").is_none());
+        assert!(link_at(&format!("{typed}\nIf flag Then prefix = \"Other.\"\n{callback}"), "Build").is_none());
         let folded = link_at("Const owner = \"Help\" & \"ers.\"\nCall Application.Run(owner & (\"Bu\" & \"ild\"), 1)", "ild").unwrap();
         assert_eq!(folded.target_uri.as_str(), "vba://project-module/1");
         assert!(link_at("Application.Run \"Helpers.Build\", \"Helpers.Build\"", "Build").is_none());
