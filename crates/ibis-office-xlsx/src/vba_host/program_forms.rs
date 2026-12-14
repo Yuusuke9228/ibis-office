@@ -552,6 +552,12 @@ impl WorksheetHost<'_> {
             ModalFormAction::Control(index, action)
             | ModalFormAction::FocusedControl { index, action, focus: None } => (index, action),
         };
+        if let ControlAction::NavigateOption { forward } = action {
+            let form = self.ranges.program_forms.instances.get(&instance).ok_or_else(unavailable)?;
+            let Some(target) = ControlAction::option_target(form, index, forward) else { return Ok(()) };
+            let click = FocusAction { index: target, action: ControlAction::Click };
+            return self.change_program_form_focus(instance, target, Some(click), None);
+        }
         self.with_program_form(instance, |host| {
             let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
             form.refresh_control_sources(host.staged.presentation());

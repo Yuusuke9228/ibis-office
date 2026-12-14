@@ -146,6 +146,7 @@ pub(crate) enum ControlAction {
         gesture: ListSelectionGesture,
     },
     NavigateTabs { forward: bool, boundary: bool },
+    NavigateOption { forward: bool },
     ScrollBoundary { end: bool },
     SelectTab {
         row: usize,
@@ -160,6 +161,29 @@ pub(crate) enum ControlAction {
 }
 
 impl ControlAction {
+    // Resolve after KeyDown so a handler can disable, move or remove
+    // an option. TabStop controls entry into a group, not arrow navigation.
+    pub(crate) fn option_target(model: &RuntimeForm, index: usize, forward: bool) -> Option<usize> {
+        let origin = model.controls.get(index)?;
+        if origin.kind != ControlKind::OptionButton || !model.control_enabled(index) {
+            return None;
+        }
+        let order = |i: usize| {
+            let tab = model.controls[i].tab_index;
+            (tab < 0, tab, i)
+        };
+        let here = order(index);
+        model.controls.iter().enumerate().filter(|(i, control)| {
+            *i != index && control.kind == ControlKind::OptionButton
+                && control.parent == origin.parent && control.group.eq_ignore_ascii_case(&origin.group)
+                && model.control_enabled(*i)
+        }).map(|(i, _)| i).min_by_key(|&i| {
+            let at = order(i);
+            if forward { (at < here, Some(at), None) }
+            else { (at > here, None, Some(std::cmp::Reverse(at))) }
+        })
+    }
+
     pub(crate) fn list_character(&self) -> Option<char> {
         match self {
             Self::SearchList(character) => Some(*character),
@@ -1092,6 +1116,11 @@ impl LiveForm {
         if index >= self.model.controls.len() || !self.model.control_enabled(index) {
             return Ok(false);
         }
+        let index = if let ControlAction::NavigateOption { forward } = action {
+            let Some(target) = ControlAction::option_target(&self.model, index, forward) else { return Ok(false) };
+            action = ControlAction::Accelerator { click: true };
+            target
+        } else { index };
         if !action.resolve_shortcut(&mut self.model, index) {
             return Ok(false);
         }
@@ -1851,7 +1880,7 @@ pub(crate) fn apply_control_action(
                 let click = changed && control.list.as_ref().is_some_and(|list| !list.is_multi_select());
                 (if changed { vec![index] } else { Vec::new() }, click.then_some("Click"))
             }
-            ControlAction::SelectFocusedListRow(_) | ControlAction::NavigateTabs { .. } => {
+            ControlAction::SelectFocusedListRow(_) | ControlAction::NavigateTabs { .. } | ControlAction::NavigateOption { .. } => {
                 unreachable!("selection shortcut was resolved")
             }
             ControlAction::SelectTab { row, .. } => {
@@ -3555,12 +3584,16 @@ fn list_option_icon(selected: bool, multi: bool) -> &'static str {
 
 #[derive(Clone, Copy)]
 enum SelectionKeys {
+    OptionButton,
     Numeric { scrollbar: bool },
     Tabs,
     List { multi: bool, search: bool },
 }
 
 fn selection_keys(control: &crate::vba_host::RuntimeControl) -> Option<SelectionKeys> {
+    if control.kind == ControlKind::OptionButton {
+        return Some(SelectionKeys::OptionButton);
+    }
     if let ControlKind::Numeric(settings) = control.kind {
         return Some(SelectionKeys::Numeric { scrollbar: settings.large_change.is_some() });
     }
@@ -3583,6 +3616,15 @@ impl SelectionKeys {
         }
         if key.modifiers.alt || key.modifiers.platform || key.modifiers.shift {
             return None;
+        }
+        if let Self::OptionButton = self {
+            if key.modifiers.control { return None; }
+            let forward = match key.key.as_str() {
+                "left" | "up" => false,
+                "right" | "down" => true,
+                _ => return None,
+            };
+            return Some(ControlAction::NavigateOption { forward });
         }
         if let Self::Numeric { scrollbar } = self {
             if key.modifiers.control {
@@ -7214,6 +7256,20 @@ End Sub
             control_focus: Vec::new(),
             command_release: None,
         };
+        let mut options = form.model.clone();
+        options.controls[4].group = "GROUP".into();
+        options.controls[2].group = "group".into();
+        options.controls[3].group = "Group".into();
+        for (index, tab) in [(2, 1), (3, 3), (4, 2)] { options.controls[index].tab_index = tab; }
+        assert_eq!(ControlAction::option_target(&options, 2, true), Some(4));
+        assert_eq!(ControlAction::option_target(&options, 2, false), Some(3));
+        options.controls[4].enabled = false;
+        assert_eq!(ControlAction::option_target(&options, 2, true), Some(3));
+        options.controls[3].parent = Some(1);
+        assert_eq!(ControlAction::option_target(&options, 2, true), None);
+        options.controls[3].parent = None;
+        options.controls[3].visible = false;
+        assert_eq!(ControlAction::option_target(&options, 2, false), None);
         form.event(&mut document, "LockChoices", &mut None).unwrap();
         for index in [0, 1, 3] {
             let before = form.model.controls[index].selected();
@@ -7258,6 +7314,16 @@ End Sub
         assert_eq!(sheet.cell(1, 2).unwrap().value, CellValue::Bool(true));
         assert!(sheet.cell(1, 3).is_none_or(|cell| cell.value.is_empty()));
         assert!(!form.workbook_events_enabled);
+        let option_keys = super::selection_keys(&form.model.controls[3]).unwrap();
+        let key = |name| gpui_kit::Keystroke::parse(name).unwrap();
+        assert!(option_keys.action(&key("ctrl-left")).is_none());
+        for (origin, direction, target) in [(3, "left", 2), (2, "down", 3), (3, "right", 2), (2, "up", 3)] {
+            let action = option_keys.action(&key(direction)).unwrap();
+            form.control_action(&mut document, origin, action, &mut None).unwrap();
+            assert_eq!(form.model.controls[target].selected(), Some(true));
+            assert_eq!(form.model.controls[origin].selected(), Some(false));
+            assert_eq!(form.model.controls[4].selected(), Some(true));
+        }
         form.event(&mut document, "SetTripleState", &mut None)
             .unwrap();
         assert!(form.model.controls[0].triple_state && form.model.controls[1].triple_state);
