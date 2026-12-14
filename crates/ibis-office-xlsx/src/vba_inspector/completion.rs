@@ -2944,16 +2944,23 @@ impl EditorCompletions {
         *self.reference_bindings.borrow_mut() = reference_binding_snapshot(&context);
     }
 
+    #[cfg(test)]
     pub(super) fn add_reference_type(&self, catalog: CatalogType) {
+        self.add_reference_types(std::iter::once(catalog));
+    }
+
+    pub(super) fn add_reference_types(&self, catalogs: impl IntoIterator<Item = CatalogType>) {
         let mut context = self.context.borrow_mut();
         let mut types = context.references.to_vec();
-        if let Some(previous) = types.iter_mut().find(|previous| {
-            previous.priority == catalog.priority
-                && previous.name.eq_ignore_ascii_case(&catalog.name)
-        }) {
-            *previous = catalog;
-        } else {
-            types.push(catalog);
+        for catalog in catalogs {
+            if let Some(previous) = types.iter_mut().find(|previous| {
+                previous.priority == catalog.priority
+                    && previous.name.eq_ignore_ascii_case(&catalog.name)
+            }) {
+                *previous = catalog;
+            } else {
+                types.push(catalog);
+            }
         }
         types.sort_by_key(|catalog| catalog.priority);
         context.references = types.into();

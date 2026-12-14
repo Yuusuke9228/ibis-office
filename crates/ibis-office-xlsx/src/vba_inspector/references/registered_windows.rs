@@ -69,18 +69,30 @@ pub(super) fn inspect_matching(
                 result.push_str(&format!("\n\n{name}\n"));
                 let mut members = Vec::new();
                 result.push_str(&inspect_members(&info, 0, &mut members)?.join("\n"));
-                return Ok(Some(BrowserResult {
-                    message: result,
-                    catalog_type: Some(CatalogType {
-                        library: library_name,
-                        library_id: id,
-                        name,
-                        priority,
-                        enumeration: kind == TKIND_ENUM,
-                        object_type: matches!(kind, TKIND_COCLASS | TKIND_DISPATCH | TKIND_INTERFACE),
-                        members,
-                    }),
-                }));
+                let root = CatalogType {
+                    library: library_name, library_id: id, name, priority,
+                    enumeration: kind == TKIND_ENUM,
+                    object_type: matches!(kind, TKIND_COCLASS | TKIND_DISPATCH | TKIND_INTERFACE),
+                    members,
+                };
+                let mut indexes = std::collections::BTreeMap::new();
+                if root.members.iter().any(|m| m.result.as_ref().is_some_and(|r| r.library_id == id)) {
+                    for index in 0..count.min(4096) {
+                        indexes.entry(documentation_name(index as i32)?.to_ascii_lowercase()).or_insert(index);
+                    }
+                }
+                let related = super::related_types(&root, |name| {
+                    let Some(&index) = indexes.get(&name.to_ascii_lowercase()) else { return Ok(None) };
+                    let kind = unsafe { library.GetTypeInfoType(index) }.map_err(|e| e.to_string())?;
+                    if !matches!(kind, TKIND_COCLASS | TKIND_DISPATCH | TKIND_INTERFACE) {
+                        return Ok(None);
+                    }
+                    let target = unsafe { library.GetTypeInfo(index) }.map_err(|e| e.to_string())?;
+                    let mut members = Vec::new();
+                    inspect_members(&target, 0, &mut members)?;
+                    Ok(Some(members))
+                })?;
+                return Ok(Some(BrowserResult { message: result, catalog_type: Some(root), related }));
             }
         }
         if count > 4096 {
@@ -91,6 +103,7 @@ pub(super) fn inspect_matching(
     Ok(Some(BrowserResult {
         message: result,
         catalog_type: None,
+        related: Vec::new(),
     }))
 }
 
@@ -889,17 +902,18 @@ mod tests {
             minor: 0,
             lcid: 0,
         };
-        let result = super::inspect_matching(library, None, "FileSystemObject", 0)
+        let browser = super::inspect_matching(library, None, "FileSystemObject", 0)
             .unwrap()
-            .unwrap()
-            .catalog_type
             .unwrap();
+        let result = browser.catalog_type.unwrap();
         let file = result
             .members
             .iter()
             .find(|member| member.name == "GetFile")
             .and_then(|member| member.result.as_ref())
             .expect("GetFile must return a typed File object");
+        assert!(browser.related.iter().any(|target| target.name.eq_ignore_ascii_case(&file.name)
+            && target.members.iter().any(|member| member.name.eq_ignore_ascii_case("Path"))));
         assert_eq!(file.library_id, result.library_id);
         assert!(matches!(file.name.as_str(), "File" | "IFile"));
     }

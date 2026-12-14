@@ -90,6 +90,42 @@ pub(super) struct CatalogReturn {
 pub(super) struct BrowserResult {
     pub message: String,
     pub catalog_type: Option<CatalogType>,
+    pub related: Vec<CatalogType>,
+}
+
+// Resolve chains only inside the already selected library. A returned type
+// from another library needs its own reference and priority.
+#[cfg(any(windows, test))]
+fn related_types(
+    root: &CatalogType,
+    mut lookup: impl FnMut(&str) -> Result<Option<Vec<CatalogMember>>, String>,
+) -> Result<Vec<CatalogType>, String> {
+    use std::collections::{BTreeSet, VecDeque};
+    let mut seen = BTreeSet::from([root.name.to_ascii_lowercase()]);
+    let mut queue = VecDeque::new();
+    let mut related = Vec::new();
+    let mut remaining = 8192usize;
+    let enqueue = |members: &[CatalogMember], seen: &mut BTreeSet<String>, queue: &mut VecDeque<String>| {
+        for target in members.iter().filter_map(|member| member.result.as_ref()) {
+            if target.library_id == root.library_id && seen.len() <= 128
+                && seen.insert(target.name.to_ascii_lowercase())
+            {
+                queue.push_back(target.name.clone());
+            }
+        }
+    };
+    enqueue(&root.members, &mut seen, &mut queue);
+    while let Some(name) = queue.pop_front() {
+        let Some(members) = lookup(&name)? else { continue };
+        let Some(left) = remaining.checked_sub(members.len()) else { break };
+        remaining = left;
+        enqueue(&members, &mut seen, &mut queue);
+        related.push(CatalogType {
+            name, library: root.library.clone(), library_id: root.library_id,
+            priority: root.priority, enumeration: false, object_type: true, members,
+        });
+    }
+    Ok(related)
 }
 
 impl BrowserResult {
@@ -186,7 +222,7 @@ fn browse_portable_enums(
     });
     if name.is_empty() {
         let names = entries.map(|entry| format!("{}.{}", entry.library, entry.name)).collect::<Vec<_>>();
-        return Ok(BrowserResult { message: names.join("\n"), catalog_type: None });
+        return Ok(BrowserResult { related: Vec::new(), message: names.join("\n"), catalog_type: None });
     }
     let entry = entries
         .filter(|entry| reference_names_match(name, &entry.name))
@@ -197,7 +233,7 @@ fn browse_portable_enums(
         message.push('\n');
         message.push_str(&item.detail);
     }
-    let mut result = BrowserResult { message, catalog_type: Some(entry.clone()) };
+    let mut result = BrowserResult { related: Vec::new(), message, catalog_type: Some(entry.clone()) };
     if let Some(member) = member {
         result.focus_member(member)?;
     }
@@ -257,12 +293,10 @@ fn inspect_registered_catalog(
     priority: usize,
 ) -> Result<Option<BrowserResult>, String> {
     let mut result = registered_windows::inspect_matching(library, expected, item, priority)?;
-    if let Some(catalog) = result
-        .as_mut()
-        .and_then(|result| result.catalog_type.as_mut())
-        && let Some(alias) = alias
-    {
-        catalog.library = alias.into();
+    if let (Some(browser), Some(alias)) = (&mut result, alias) {
+        for target in browser.catalog_type.iter_mut().chain(&mut browser.related) {
+            target.library = alias.into();
+        }
     }
     Ok(result)
 }
@@ -1695,6 +1729,29 @@ mod tests {
     use super::ReferenceDirectory;
 
     #[test]
+    fn vba_reference_return_graph_honors_identity_priority_and_cycles() {
+        use super::{CatalogLibraryId, CatalogMember, CatalogReturn, CatalogType, related_types};
+        let id = CatalogLibraryId { guid: 7, major: 2, minor: 1, lcid: 0 };
+        let edge = |name: &str, library_id| CatalogMember {
+            name: name.to_owned(), detail: String::new(), kind: lsp_types::CompletionItemKind::METHOD,
+            result: Some(CatalogReturn { name: name.into(), library_id }), enum_value: None,
+        };
+        let root = CatalogType {
+            library: "Alias".into(), library_id: id, name: "Entry".into(), priority: 3,
+            enumeration: false, object_type: true,
+            members: vec![edge("List", id), edge("LIST", id), edge("Foreign", CatalogLibraryId { minor: 2, ..id })],
+        };
+        let result = related_types(&root, |name| Ok(Some(match name {
+            "List" => vec![edge("Item", id)],
+            "Item" => vec![edge("entry", id)],
+            other => panic!("unexpected lookup {other}"),
+        }))).unwrap();
+        assert_eq!(result.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["List", "Item"]);
+        assert!(result.iter().all(|item| item.priority == 3 && item.library == "Alias" && item.library_id == id));
+        assert!(related_types(&root, |_| Err("invalid descriptor".into())).is_err());
+    }
+
+    #[test]
     fn new_workbook_uses_the_default_excel_reference_order() {
         use super::super::{MAX_PROJECT_BYTES, writer};
         let identities = |project: &[u8]| {
@@ -1906,6 +1963,7 @@ End Sub"#;
             assert!(browser_query(input, false).is_err());
         }
         let mut browser = BrowserResult {
+            related: Vec::new(),
             message: "Type detail".into(),
             catalog_type: Some(CatalogType {
                 library: "Scripts".into(),

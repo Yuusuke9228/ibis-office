@@ -2265,7 +2265,7 @@ impl SlideEditor {
                         if let Some(catalog) = result.catalog_type
                             && let Some(completion) = completion.upgrade()
                         {
-                            completion.add_reference_type(catalog);
+                            completion.add_reference_types(std::iter::once(catalog).chain(result.related));
                         }
                         result.message
                     }
