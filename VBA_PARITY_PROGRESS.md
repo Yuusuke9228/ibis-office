@@ -9,11 +9,11 @@ They read results saved by Excel, and do not launch Excel.
 
 | Implementation area | Latest evidence | Outstanding acceptance work |
 | --- | --- | --- |
-| [Format](#phase-1--language-runtime) | Native percentage affixes, Japanese date and numeric captures | Additional picture grammar, medium date profiles and Hijri comparison |
-| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, reference removal | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Explicit nested Evaluate and read-only external tables | Passive UDF recalculation, additional cross-book operations |
-| [Forms](#phase-4--forms-projects-and-editor) | Instance-owned numeric repeat, control replacement and icon selection | Modal execution from ordinary Run, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Live event trace and sheet-specific table completion | Live suspension and stepping, symbol coverage, native interaction |
+| [Format](#phase-1--language-runtime) | Native percentage affixes, compact clock parsing and four macOS hour cycles | Additional picture grammar, medium date profiles and Hijri comparison |
+| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, MSXML attribute nodes | General type-library resolution, COM lifetimes and native dispatch |
+| [Workbook](#phase-3--workbook-host-and-automation) | Explicit nested Evaluate with operators and conditional fallbacks, external tables | Passive UDF recalculation, additional cross-book operations |
+| [Forms](#phase-4--forms-projects-and-editor) | Designer keyboard navigation, instance-owned repeat and icon selection | Modal execution from ordinary Run, native focus and picture behavior |
+| [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay and SQL schema changes | Live suspension and stepping, symbol coverage, native interaction |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
@@ -503,6 +503,12 @@ providers within one procedure retain generic completions.
 - `95f40a23` adds an isolated run that starts with fresh module state. Select a standard procedure in an enabled project, choose **Run in fresh session and apply edits**, and interact with modal forms. The macro's cell edits are applied together after successful completion, provided the workbook, path and project generation still match. The ordinary Run command retains its separate state and modeless behavior. This is not modal support on the ordinary synchronous path.
 
 - The first project guard build missed a constructor. The corrected `target/parity-generation*` run passed both saved profiles (1,161 each, no ignored tests), the default filtered and full library suites (954 and 1,113, each with 48 opt-ins ignored), the Windows ARM64 test-target check and macOS app build. The new tests verify three edits across modal Show/Click/Hide undo together and that recompiled projects cannot receive stale edits even when they share object handles.
+
+### Clock profiles, workbook callbacks and embedded SQL
+
+- `19163c23` bounds compact clock parsing to eight width combinations. `78f1cbbd` preserves the [Unicode hour cycles](https://unicode.org/reports/tr35/tr35-dates.html#Date_Field_Symbol_Table) of Core Foundation profiles. Native Rust tests exercise midnight, noon, invalid hours and adjacent fields. `target/parity-hours-test.log` has 408 passes with no failures or skips. Strict VBA Clippy passed.
+- `cf65fac8` adds isolated Workbook_Open, Activate and Deactivate handler replay without invoking automatic startup macros. `11c715a7` recognizes static connection literal concatenation, Excel ODBC and Oracle aliases. The CRLF continuation regression failed before preserving line breaks in the gap parser. `387f49fe` follows table SET SCHEMA while preserving conflicting names.
+- `target/parity-dialect-{vba-xlsx,xlsx,arm,app}.log` reports 958 filtered-suite and 1,117 full-suite passes (48 opt-ins ignored per command), Windows ARM64 test-target check and macOS app build. The subsequent `target/parity-schema_move.log` includes the schema move test and both saved profiles with 1,166 passes each, no failures or skips.
 
 ### Sheet lifecycle, expression fallbacks, designer navigation and MSXML
 
