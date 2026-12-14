@@ -11,6 +11,8 @@ type Variables = BTreeMap<String, (Type, bool, bool, RestoreValue)>;
 type Identities = BTreeMap<*const super::ClassInstance, usize>;
 
 enum Container {
+    Err,
+    UserForms,
     Collection(Vec<(Option<RestoreValue>, RestoreValue)>),
     Dictionary(i32, Vec<(RestoreValue, RestoreValue)>),
 }
@@ -196,6 +198,8 @@ impl Session {
                     || containers
                         && (instance.collection.is_some()
                             || instance.dictionary.is_some()
+                            || instance.err_object
+                            || instance.user_forms_collection
                             || instance.regexp.is_some()))
             {
                 instances.push(ClassObject(instance, None));
@@ -257,6 +261,10 @@ impl Session {
                     ));
                 }
                 Some(Container::Dictionary(dict.comparison, saved))
+            } else if instance.err_object {
+                Some(Container::Err)
+            } else if instance.user_forms_collection {
+                Some(Container::UserForms)
             } else {
                 None
             };
@@ -324,8 +332,8 @@ impl Session {
                         dictionary: matches!(container, Some(Container::Dictionary(..)))
                             .then(RefCell::default),
                         regexp: regexp.map(|snapshot| snapshot.restore(&data)),
-                        user_forms_collection: false,
-                        err_object: false,
+                        user_forms_collection: matches!(container, Some(Container::UserForms)),
+                        err_object: matches!(container, Some(Container::Err)),
                         form_state: lifetime.as_ref().map(|_| State::Loaded.into()),
                         form_load_order: order.into(),
                         form_host_lifetime: RefCell::new(lifetime),
@@ -351,6 +359,10 @@ impl Session {
             session.finalizers = finalizers.into_iter().map(|i| objects[i].clone()).collect();
             for (form, (fields, properties, container)) in objects.iter().zip(contents) {
                 match container {
+                    Some(Container::Err) => session.err_object = Some(form.clone()),
+                    Some(Container::UserForms) => {
+                        session.user_forms_collection = Some(form.clone())
+                    }
                     Some(Container::Collection(items)) => {
                         *form.0.collection.as_ref().unwrap().borrow_mut() = items
                             .into_iter()
@@ -657,6 +669,33 @@ End Sub
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn dialog_aliases_use_the_receiving_sessions_error_and_form_objects() {
+        let source = r#"
+Private lastError As Object, formsList As Object
+Sub Init()
+    Set lastError = Err
+    Set formsList = UserForms
+End Sub
+Sub Inspect()
+    On Error Resume Next
+    Err.Raise 42
+    Debug.Print lastError.Number
+    Err.Clear
+    Debug.Print lastError Is Err, formsList Is UserForms, formsList.Count
+End Sub
+"#;
+        let mut original = parse_module(source).unwrap().load().unwrap();
+        original.invoke("Init", &[]).unwrap();
+        let saved = original.suspended_dialog_variables().unwrap();
+        let mut worker = parse_module(source).unwrap().load().unwrap();
+        saved(&mut worker);
+        assert_eq!(
+            worker.invoke("Inspect", &[]).unwrap().immediate_output,
+            ["42", "True\tTrue\t0"]
+        );
     }
 
     #[test]
