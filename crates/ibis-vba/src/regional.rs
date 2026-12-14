@@ -764,7 +764,7 @@ impl Regional {
         if windows_formats && self.language == Language::Japanese {
             return format!("{year:02}-{month:02}-{day:02}");
         }
-        let month = self.month_name(month, true);
+        let month = self.picture_month(month, true, true);
         let month = if !windows_formats && self.hijri.is_none() {
             month.trim_end_matches('.')
         } else {
@@ -3088,6 +3088,14 @@ mod tests {
             let result = crate::date::DatePicture::parse(picture).unwrap()
                 .format(crate::date::parse("2024-01-07").unwrap(), &settings, 1, 1).unwrap();
             assert_eq!(result, expected, "{picture}");
+        }
+        for (windows, expected) in [(true, "07-січ.-24"), (false, "07-січ-24")] {
+            let medium = settings.format_medium_date_parts(2024, 1, 7, windows);
+            assert_eq!(medium, expected);
+            assert_eq!(
+                crate::date::parse_localized(&medium, &settings).and_then(crate::date::calendar_day),
+                Ok(date),
+            );
         }
         settings.overrides.as_mut().unwrap().alternative_months[1][0].clear();
         settings.overrides.as_mut().unwrap().date_patterns =
