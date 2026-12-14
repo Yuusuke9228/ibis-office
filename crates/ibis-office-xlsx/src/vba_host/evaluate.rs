@@ -136,7 +136,16 @@ fn contains_project_call(formula: &str, names: &std::collections::BTreeSet<Strin
     false
 }
 
+type FormulaRequests = Vec<(super::ObjectHandle, String)>;
+
+#[derive(Default)]
+struct Pass {
+    requests: FormulaRequests,
+    cells: Vec<(SlideId, u32, u32)>,
+}
+
 pub(super) struct Calculation {
+    remaining: std::collections::VecDeque<Pass>,
     refresh_dependents: bool,
     cells: Vec<(SlideId, u32, u32)>,
 }
@@ -217,23 +226,51 @@ impl WorksheetHost<'_> {
         if !cells.is_empty() {
             let refresh_dependents = receiver == super::APPLICATION_OBJECT || dirty.is_some()
                 || !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == super::CalcMode::Manual);
-            self.calculating_project = Some(Calculation { cells, refresh_dependents });
+            let view = BookView::new(self.staged.presentation());
+            let coords = cells.iter().map(|&(sheet, row, col)| {
+                view.index_of_slide(sheet).map(|index| (index, row, col))
+                    .ok_or_else(|| HostError::new(1004, "Missing project calculation worksheet"))
+            }).collect::<Result<Vec<_>, _>>()?;
+            let levels = view.external_formula_passes(&coords, refresh_dependents)
+                .ok_or_else(|| HostError::new(1004, "Circular project calculation requires iteration"))?;
+            let mut groups = std::collections::BTreeMap::<usize, Pass>::new();
+            for ((cell, request), level) in cells.into_iter().zip(tasks).zip(levels) {
+                let group = groups.entry(level).or_default();
+                group.cells.push(cell);
+                group.requests.push(request);
+            }
+            let mut remaining: std::collections::VecDeque<_> = groups.into_values().collect();
+            let first = remaining.pop_front().expect("nonempty project calculation");
+            self.calculating_project = Some(Calculation { cells: first.cells, remaining, refresh_dependents });
+            tasks = first.requests;
         }
         Ok(tasks)
     }
 
-    pub(super) fn commit_calculated_cells(&mut self, results: Vec<Option<Value>>) -> Result<(), HostError> {
+    pub(super) fn commit_calculated_cells(&mut self, results: Vec<Option<Value>>) -> Result<FormulaRequests, HostError> {
+        let Some(mut calculation) = self.calculating_project.take() else {
+            return Err(HostError::new(1004, "No project calculation in progress"));
+        };
+        if results.is_empty() { return Ok(Vec::new()) }
+        if results.len() != calculation.cells.len() {
+            return Err(HostError::new(1004, "Incomplete project calculation"));
+        }
+        self.apply_calculation_pass(calculation.cells, calculation.refresh_dependents, results)?;
+        if let Some(next) = calculation.remaining.pop_front() {
+            calculation.cells = next.cells;
+            self.calculating_project = Some(calculation);
+            return Ok(next.requests);
+        }
+        Ok(Vec::new())
+    }
+
+    fn apply_calculation_pass(
+        &mut self, cells: Vec<(SlideId, u32, u32)>, refresh_dependents: bool, results: Vec<Option<Value>>,
+    ) -> Result<(), HostError> {
         use ibis_doc_model::{
             CellInput, Command, SheetCommand, sheet::CellKind,
             sheet_command::{CellSlot, SheetPatch, display_text},
         };
-        let Some(Calculation { cells, refresh_dependents }) = self.calculating_project.take() else {
-            return Err(HostError::new(1004, "No project calculation in progress"));
-        };
-        if results.is_empty() { return Ok(()) }
-        if results.len() != cells.len() {
-            return Err(HostError::new(1004, "Incomplete project calculation"));
-        }
         let date1904 = self.staged.presentation().workbook.as_ref().is_some_and(|book| book.date1904);
         let mut patches = Vec::<SheetPatch>::new();
         let mut bytes = self.text_bytes;
@@ -632,6 +669,34 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_calculate_project_cells_chain_uses_updated_inputs_in_reverse_column_order() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private calls As String
+Function Bump(ByVal n As Long) As Long
+    calls = calls & CStr(n)
+    Bump = n + 1
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("D1").Value2 = 1
+    Range("C1").Formula = "=Bump(D1)"
+    Range("B1").Formula = "=C1*2"
+    Range("A1").Formula = "=Bump(B1)"
+    Application.CalculateFull
+    Debug.Print calls, Range("A1").Value2, Range("B1").Value2, Range("C1").Value2
+    Range("B1").Formula = "=Bump(C1)"
+    calls = ""
+    Range("A1:C1").Calculate
+    Debug.Print calls, Range("A1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["14\t5\t4\t2", "123\t4"]);
     }
 
     #[test]

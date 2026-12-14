@@ -8699,7 +8699,7 @@ impl Host for WorksheetHost<'_> {
         self.begin_calculated_cells(receiver, functions)
     }
 
-    fn finish_project_calculation(&mut self, results: Vec<Option<Value>>) -> Result<(), HostError> {
+    fn finish_project_calculation(&mut self, results: Vec<Option<Value>>) -> Result<Vec<(ObjectHandle, String)>, HostError> {
         self.commit_calculated_cells(results)
     }
 

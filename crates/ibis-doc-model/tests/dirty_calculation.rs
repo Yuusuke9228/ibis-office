@@ -361,3 +361,27 @@ fn calculated_inputs_keep_external_values_and_refresh_only_dependents() {
     assert!(doc.redo());
     assert_eq!(cell(&doc, sheet, 0, 2).unwrap().value, CellValue::Number(770.0));
 }
+
+#[test]
+fn external_passes_follow_precedents_across_native_formulas_and_detect_cycles() {
+    let (mut doc, sheet) = workbook_with_stale_formula_caches();
+    let set_last = |doc: &mut Document, formula: &str| {
+        doc.execute(vec![Command::Sheet(SheetCommand::SetCells {
+            sheet,
+            edits: vec![CellEdit {
+                row: 0,
+                column: 3,
+                input: CellInput::Formula(formula.into()),
+            }],
+        })])
+        .unwrap();
+    };
+    set_last(&mut doc, "C1+5");
+    let view = ibis_doc_model::sheet_calc::BookView::new(doc.presentation());
+    let cells = [(0, 0, 3), (0, 0, 1)];
+    assert_eq!(view.external_formula_passes(&cells, true), Some(vec![1, 0]));
+    assert_eq!(view.external_formula_passes(&cells, false), Some(vec![0, 0]));
+    set_last(&mut doc, "D1+1");
+    let view = ibis_doc_model::sheet_calc::BookView::new(doc.presentation());
+    assert_eq!(view.external_formula_passes(&cells, true), None);
+}

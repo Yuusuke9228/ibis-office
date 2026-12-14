@@ -5192,25 +5192,25 @@ impl Run<'_> {
         if names.is_empty() && object.is_some() {
             return Ok(());
         }
-        let cells = self.host.project_calculation(object, &names)
+        let mut cells = self.host.project_calculation(object, &names)
             .map_err(|error| self.host_error(error))?;
-        if cells.is_empty() {
-            return Ok(());
+        while !cells.is_empty() {
+            let results = cells.into_iter().map(|(sheet, formula)| {
+                self.tick()?;
+                self.evaluate_project_function(Some(sheet), &[Value::Text(formula)])?
+                    .map(|value| self.scalar(value)).transpose()
+            }).collect::<Result<Vec<_>, RuntimeError>>();
+            cells = match results {
+                Ok(values) => self.host.finish_project_calculation(values)
+                    .map_err(|error| self.host_error(error))?,
+                Err(error) => {
+                    self.host.finish_project_calculation(Vec::new())
+                        .map_err(|cleanup| self.host_error(cleanup))?;
+                    return Err(error);
+                }
+            };
         }
-        let results = cells.into_iter().map(|(sheet, formula)| {
-            self.tick()?;
-            self.evaluate_project_function(Some(sheet), &[Value::Text(formula)])?
-                .map(|value| self.scalar(value)).transpose()
-        }).collect::<Result<Vec<_>, RuntimeError>>();
-        match results {
-            Ok(values) => self.host.finish_project_calculation(values)
-                .map_err(|error| self.host_error(error)),
-            Err(error) => {
-                self.host.finish_project_calculation(Vec::new())
-                    .map_err(|cleanup| self.host_error(cleanup))?;
-                Err(error)
-            }
-        }
+        Ok(())
     }
 
     fn invoke_named_project_call(&mut self, name: &str, values: &[Value], search_addins: bool) -> Result<Value, RuntimeError> {

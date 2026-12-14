@@ -250,6 +250,11 @@ impl<'a> BookView<'a> {
         self.with_dependency_index(|index| index.find_dirty(changed))
     }
 
+    /// Pass numbers for external functions, in the caller's original order.
+    pub fn external_formula_passes(&self, cells: &[CellId], include_dependents: bool) -> Option<Vec<usize>> {
+        self.with_dependency_index(|index| index.external_passes(cells, include_dependents))
+    }
+
     /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
     pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
         self.with_dependency_index(|index| index.calculate_only(self, cells))

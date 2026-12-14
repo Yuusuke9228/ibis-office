@@ -348,11 +348,12 @@ pub trait Host {
 
     /// One result per candidate, including unresolved formulas. An empty
     /// batch cancels the outstanding calculation after an interpreter fault.
+    /// Return the next group only after its input values are available.
     fn finish_project_calculation(
         &mut self,
         _results: Vec<Option<Value>>,
-    ) -> Result<(), HostError> {
-        Ok(())
+    ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
+        Ok(Vec::new())
     }
 
     /// Receiver for an unqualified Excel Run call.

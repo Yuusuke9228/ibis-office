@@ -737,6 +737,66 @@ impl DependencyIndex {
         (results, pending)
     }
 
+    fn precedents(
+        &self,
+        ordered: &std::collections::BTreeSet<CellId>,
+        mut worklist: Vec<CellId>,
+        restricted: bool,
+    ) -> HashMap<CellId, Vec<CellId>> {
+        let mut adj: HashMap<CellId, Vec<CellId>> = HashMap::with_capacity(worklist.len());
+        while let Some(cell) = worklist.pop() {
+            if adj.contains_key(&cell) {
+                continue;
+            }
+            let mut neighbors = Vec::new();
+            if let Some(d) = self.deps.get(&cell) {
+                for &(s0, s1, r0, c0, r1, c1) in &d.areas {
+                    for sheet in s0..=s1.min(sheet_count_hint(ordered)) {
+                        for &other in ordered.range((sheet, r0, 0)..=(sheet, r1, u32::MAX)) {
+                            if (c0..=c1).contains(&other.2) {
+                                neighbors.push(other);
+                            }
+                        }
+                    }
+                }
+                neighbors.sort_unstable();
+                neighbors.dedup();
+            }
+            if restricted {
+                worklist.extend(neighbors.iter().copied());
+            }
+            adj.insert(cell, neighbors);
+        }
+        adj
+    }
+
+    /// Group externally evaluated formulas so completed results are visible
+    /// to later callers. Ordinary formulas between them do not add a pass.
+    /// An external cycle cannot be resolved by a single evaluation per cell.
+    pub fn external_passes(&self, inputs: &[CellId], include_dependents: bool) -> Option<Vec<usize>> {
+        let external: HashSet<_> = inputs.iter().copied().collect();
+        let mut ordered: std::collections::BTreeSet<_> = external.iter().copied().collect();
+        if include_dependents {
+            ordered.extend(self.find_dirty(inputs));
+        }
+        let adj = self.precedents(&ordered, inputs.to_vec(), true);
+        let mut passes = HashMap::new();
+        for group in find_sccs(inputs, &adj) {
+            let supplied = group.iter().any(|cell| external.contains(cell));
+            if supplied && (group.len() > 1 || adj[&group[0]].contains(&group[0])) {
+                return None;
+            }
+            let level = group.iter()
+                .flat_map(|cell| adj[cell].iter())
+                .filter_map(|dep| passes.get(dep).copied())
+                .max().unwrap_or(0_usize);
+            for cell in group {
+                passes.insert(cell, level + usize::from(supplied));
+            }
+        }
+        inputs.iter().map(|cell| passes.get(cell)?.checked_sub(1)).collect()
+    }
+
     fn recalculate_set(
         &self,
         book: &dyn Book,
@@ -755,7 +815,7 @@ impl DependencyIndex {
                 || book.iterate() && self.deps.get(&(sheet, row, column)).is_some_and(|deps| deps.volatile)
         });
         let ordered: std::collections::BTreeSet<CellId> = dirty.iter().copied().collect();
-        let mut worklist = if restricted {
+        let worklist = if restricted {
             edited.as_ref().unwrap().clone()
         } else {
             ordered.iter().copied().collect()
@@ -764,30 +824,7 @@ impl DependencyIndex {
 
         // An edited formula may read dirty precedents. Include only the
         // necessary graph in the ordinary manual case, retaining SCC handling.
-        let mut adj: HashMap<CellId, Vec<CellId>> = HashMap::with_capacity(worklist.len());
-        while let Some(cell) = worklist.pop() {
-            if adj.contains_key(&cell) {
-                continue;
-            }
-            let mut neighbors = Vec::new();
-            if let Some(d) = self.deps.get(&cell) {
-                for &(s0, s1, r0, c0, r1, c1) in &d.areas {
-                    for sheet in s0..=s1.min(sheet_count_hint(&ordered)) {
-                        for &other in ordered.range((sheet, r0, 0)..=(sheet, r1, u32::MAX)) {
-                            if (c0..=c1).contains(&other.2) {
-                                neighbors.push(other);
-                            }
-                        }
-                    }
-                }
-                neighbors.sort_unstable();
-                neighbors.dedup();
-            }
-            if restricted {
-                worklist.extend(neighbors.iter().copied());
-            }
-            adj.insert(cell, neighbors);
-        }
+        let adj = self.precedents(&ordered, worklist, restricted);
         let mut dirty_cells: Vec<_> = adj.keys().copied().collect();
         dirty_cells.sort_unstable();
 
