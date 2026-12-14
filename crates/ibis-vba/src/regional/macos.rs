@@ -499,6 +499,40 @@ End Sub
     }
 
     #[test]
+    fn custom_month_pictures_follow_the_day_context() {
+        let program = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Format$(#2/9/2024#, "mmmm yyyy")
+    Debug.Print Format$(#2/9/2024#, "d mmmm yyyy")
+    Debug.Print Format$(#2/9/2024#, "mmmm d")
+    Debug.Print Format$(#2/9/2024#, "mmmm ""d""")
+End Sub
+"#,
+        )
+        .unwrap();
+        for (id, contextual, standalone) in
+            [("ru-RU", "февраля", "февраль"), ("pl-PL", "lutego", "luty")]
+        {
+            let result = program
+                .load()
+                .unwrap()
+                .invoke_with_host("Main", &[], &mut LocaleHost(id))
+                .unwrap();
+            assert_eq!(
+                result.immediate_output,
+                [
+                    format!("{standalone} 2024"),
+                    format!("9 {contextual} 2024"),
+                    format!("{contextual} 9"),
+                    format!("{standalone} d"),
+                ],
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
     fn vba_dates_accept_contextual_and_standalone_month_names() {
         let program = parse_module(
             r#"

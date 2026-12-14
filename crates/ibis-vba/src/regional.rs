@@ -917,6 +917,11 @@ impl Regional {
                     &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
                 ),
                 ('M' | 'L', 1 | 2) => write!(text, "{:0width$}", month).ok()?,
+                // ICU distinguishes contextual M and stand-alone L even
+                // when there is no day. Windows uses M for both forms.
+                ('M', 3 | 4) if self.overrides.as_ref().is_some_and(|s| !s.alternative_months_are_genitive) => {
+                    text.push_str(&self.month_name(month, width == 3));
+                }
                 ('M', 3 | 4) => text.push_str(&self.picture_month(month, width == 3, numeric_day)),
                 ('L', 3 | 4) => {
                     let abbreviated = width == 3;
@@ -972,9 +977,11 @@ impl Regional {
 
     // The caller validates Gregorian month numbers and Sunday-based indexes.
     pub(crate) fn picture_month(&self, month: u32, abbreviated: bool, numeric_day: bool) -> String {
-        if numeric_day && self.hijri.is_none()
+        // Custom VBA mmm/mmmm fields select the grammatical case by
+        // context. Which array holds that case depends on the OS.
+        if self.hijri.is_none()
             && let Some(settings) = self.overrides.as_ref()
-            && settings.alternative_months_are_genitive
+            && settings.alternative_months_are_genitive == numeric_day
         {
             let name = &settings.alternative_months[usize::from(abbreviated)][(month - 1) as usize];
             if !name.is_empty() {
