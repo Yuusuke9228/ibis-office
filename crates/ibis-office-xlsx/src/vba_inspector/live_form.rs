@@ -157,6 +157,19 @@ pub(crate) enum ControlAction {
     ReleaseScroll,
 }
 
+impl ControlAction {
+    // Resolve shortcuts before either the ControlSource or local edit path runs.
+    pub(crate) fn resolve_shortcut(&mut self, model: &mut RuntimeForm, index: usize) -> bool {
+        if let Self::Accelerator { click } = self {
+            if !model.request_control_focus(index) || !*click {
+                return false;
+            }
+            *self = Self::Click;
+        }
+        true
+    }
+}
+
 pub(crate) enum ModalFormAction {
     Close,
     Unavailable,
@@ -384,7 +397,8 @@ fn form_accelerator_action(form: &RuntimeForm, key: &Keystroke) -> Option<(usize
     });
     for (index, control) in controls {
         match control.kind {
-            ControlKind::Button(_) => return Some((index, ControlAction::Accelerator { click: true })),
+            ControlKind::Button(_) | ControlKind::CheckBox | ControlKind::OptionButton
+            | ControlKind::ToggleButton => return Some((index, ControlAction::Accelerator { click: true })),
             ControlKind::Label => {
                 if let Some(target) = form_tab_target(form, Some(index), false) {
                     return Some((target, ControlAction::Accelerator { click: false }));
@@ -976,6 +990,9 @@ impl LiveForm {
         events: &mut Option<WorkbookEvents>,
     ) -> Result<bool, String> {
         if index >= self.model.controls.len() || !self.model.control_enabled(index) {
+            return Ok(false);
+        }
+        if !action.resolve_shortcut(&mut self.model, index) {
             return Ok(false);
         }
         let control = &mut self.model.controls[index];
@@ -1642,11 +1659,6 @@ pub(crate) fn apply_control_action(
     combo_edit: &Option<(usize, String)>,
 ) -> Result<Option<FormControlEvents>, ibis_vba::HostError> {
     if index >= model.controls.len() || !model.control_enabled(index) {
-        return Ok(None);
-    }
-    if let ControlAction::Accelerator { click } = action
-        && (!model.request_control_focus(index) || !click)
-    {
         return Ok(None);
     }
     let control = &mut model.controls[index];
@@ -4118,9 +4130,9 @@ fn render_controls(
             }
             ControlKind::CheckBox => Checkbox::new(("vba-form-checkbox", index))
                 .label(control.caption.clone())
-                .when_some(control.editing.font.as_ref(), |checkbox, font| {
-                    checkbox.label_content(font.caption(div().min_w_0(), 4. / 3.).child(control.caption.clone()))
-                })
+                .label_content(div().min_w_0()
+                    .when_some(control.editing.font.as_ref(), |label, font| font.caption(label, 4. / 3.))
+                    .child(accelerated_caption(&control.caption, control.editing.accelerator)))
                 .accessibility_label(control.name.clone())
                 .shown(&control.selected().map_or(Shown::Mixed, Shown::One))
                 .disabled(disabled)
@@ -4130,8 +4142,8 @@ fn render_controls(
                 .into_any_element(),
             ControlKind::OptionButton => Radio::new(("vba-form-option", index))
                 .map(|radio| match control.editing.font.as_ref() {
-                    Some(font) => radio.child(font.caption(div().min_w_0(), 4. / 3.).child(control.caption.clone())),
-                    None => radio.label(control.caption.clone()),
+                    Some(font) => radio.child(font.caption(div().min_w_0(), 4. / 3.).child(accelerated_caption(&control.caption, control.editing.accelerator))),
+                    None => radio.child(accelerated_caption(&control.caption, control.editing.accelerator)),
                 })
                 .accessibility_label(control.name.clone())
                 .checked(control.selected() == Some(true))
@@ -4153,7 +4165,7 @@ fn render_controls(
                     .child(
                         div().overflow_hidden()
                             .when_some(control.editing.font.as_ref(), |label, font| font.caption(label, 4. / 3.))
-                            .child(control.caption.clone()),
+                            .child(accelerated_caption(&control.caption, control.editing.accelerator)),
                     )
                     .when(selected.is_none(), |button| button.bg(rgb(0xd6dce5)))
                     .disabled(disabled)
@@ -6932,7 +6944,7 @@ End Sub
         let mut bytes = vec![0, 4, 4, 0];
         bytes.extend([0; 14]);
         let mut objects = Vec::new();
-        for control in [NewControl::CommandButton, NewControl::Label, NewControl::TextBox] {
+        for control in [NewControl::CommandButton, NewControl::Label, NewControl::TextBox, NewControl::CheckBox] {
             (bytes, objects) = FormDesign::read(bytes).unwrap().append_control(&objects, control).unwrap();
         }
         let model = FormDesign::read(bytes).unwrap().instantiate("Probe", &objects).unwrap();
@@ -6944,6 +6956,9 @@ Private Sub Prepare()
     Dim button As MSForms.CommandButton, caption As MSForms.Label
     Set button = Me.CommandButton1
     Set caption = Me.Label1
+    Range("D1") = False
+    Me.CheckBox1.ControlSource = "D1"
+    Me.CheckBox1.Accelerator = "X"
     button.Accelerator = "Go"
     button.TakeFocusOnClick = False
     caption.Accelerator = "Étage"
@@ -6951,6 +6966,9 @@ Private Sub Prepare()
     caption.TabIndex = 1
     Me.TextBox1.TabIndex = 2
     Range("A1") = button.Accelerator & caption.Accelerator
+End Sub
+Private Sub CheckBox1_Click()
+    Range("C1") = Me.CheckBox1.Value
 End Sub
 Private Sub CommandButton1_Click()
     Range("B1") = Me.ActiveControl.Name
@@ -6988,6 +7006,12 @@ End Sub
         let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
         assert_eq!(sheet.cell(0, 0).unwrap().value, CellValue::Text("GÉ".into()));
         assert_eq!(sheet.cell(0, 1).unwrap().value, CellValue::Text("CommandButton1".into()));
+        let (check, action) = super::form_accelerator_action(&form.model, &key("x")).unwrap();
+        form.control_action(&mut document, check, action, &mut None).unwrap();
+        assert_eq!(form.model.take_requested_focus(), Some(check));
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(0, 2).unwrap().value, CellValue::Bool(true));
+        assert_eq!(sheet.cell(0, 3).unwrap().value, CellValue::Bool(true));
         form.model.controls[button].enabled = false;
         assert!(super::form_accelerator_action(&form.model, &key("g")).is_none());
     }

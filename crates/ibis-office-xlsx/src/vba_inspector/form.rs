@@ -1747,6 +1747,7 @@ impl FormDesign {
         Some(match kind {
             17 => record.fields(&COMMAND_FIELDS).ok()?.1[COMMAND_ACCELERATOR] as u16,
             21 => record.fields(&LABEL_FIELDS).ok()?.1[LABEL_ACCELERATOR] as u16,
+            26..=28 => read_morph_fields(&mut record).ok()?.2[MORPH_ACCELERATOR] as u16,
             _ => return None,
         })
     }
@@ -1760,7 +1761,8 @@ impl FormDesign {
         self.edit_target_object(objects, target, |kind, bytes| match kind {
             17 => write_caption_accelerator(bytes, &COMMAND_FIELDS, COMMAND_ACCELERATOR, key),
             21 => write_caption_accelerator(bytes, &LABEL_FIELDS, LABEL_ACCELERATOR, key),
-            _ => Err("Accelerator requires a Label or CommandButton".into()),
+            26..=28 => write_caption_accelerator(bytes, &MORPH_FIELDS, MORPH_ACCELERATOR, key),
+            _ => Err("Control does not support a caption accelerator".into()),
         })
     }
 
@@ -3340,14 +3342,18 @@ fn write_caption_accelerator(
     key: u16,
 ) -> Result<Vec<u8>, String> {
     let mut record = Reader::new(bytes).record(0x0200)?;
-    let old_mask = record.word(4)?;
-    if old_mask >> fields.len() != 0 {
+    // MorphData has a second mask word, including the GroupName string descriptor.
+    let mut old_mask = u64::from(record.word(4)?);
+    if fields.len() > 32 {
+        old_mask |= u64::from(record.word(4)?) << 32;
+    }
+    if old_mask >> fields.len() != 0 || fields.get(accelerator_field) != Some(&2) {
         return Err(invalid());
     }
-    let accelerator_bit = 1 << accelerator_field;
+    let accelerator_bit = 1_u64 << accelerator_field;
     let mask = if key == 0 { old_mask & !accelerator_bit } else { old_mask | accelerator_bit };
-    let mut edited = bytes[..8].to_vec();
-    edited[4..8].copy_from_slice(&mask.to_le_bytes());
+    let mut edited = bytes[..4 + record.cursor].to_vec();
+    edited[4..].copy_from_slice(&mask.to_le_bytes()[..record.cursor]);
     for (index, &width) in fields.iter().enumerate() {
         if width == 0 {
             continue;
@@ -3387,6 +3393,7 @@ fn write_caption_accelerator(
 }
 const SPIN_FIELDS: [usize; 15] = [4, 4, 4, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 2, 1];
 const SCROLL_FIELDS: [usize; 17] = [4, 4, 4, 0, 1, 4, 4, 4, 0, 4, 4, 4, 4, 4, 2, 4, 2];
+const MORPH_ACCELERATOR: usize = 29;
 const MORPH_FIELDS: [usize; 33] = [
     4, 4, 4, 4, 1, 1, 1, 1, 0, 2, 4, 2, 2, 2, 2, 2, 1, 1, 1, 0, 1, 1, 4, 4, 4, 4, 4, 2, 2, 2, 0, 0,
     4,
@@ -3847,6 +3854,11 @@ fn read_morph_control(
             match_required: matches!(kind, ControlKind::ComboBox { .. })
                 && values[0] & (1 << 12) != 0,
             max_length: i32::try_from(values[3]).map_err(|_| invalid())?,
+            ..TextEditing::default()
+        }
+    } else if kind.toggles() {
+        TextEditing {
+            accelerator: values[MORPH_ACCELERATOR] as u16,
             ..TextEditing::default()
         }
     } else {
@@ -7724,6 +7736,27 @@ End Sub
     }
 
     #[test]
+    fn vba_choice_accelerator_round_trips_with_a_following_text_box() {
+        for kind in [NewControl::CheckBox, NewControl::OptionButton, NewControl::ToggleButton] {
+            let mut blank = vec![0, 4, 4, 0];
+            blank.extend([0; 14]);
+            let (bytes, objects) = FormDesign::read(blank).unwrap().append_control(&[], kind).unwrap();
+            let (bytes, objects) = FormDesign::read(bytes).unwrap()
+                .append_control(&objects, NewControl::TextBox).unwrap();
+            let design = FormDesign::read(bytes).unwrap();
+            let target = super::ControlTarget::Root(design.sites[0].name.clone());
+            let change = design.edit_accelerator(&objects, &target, 0x00c9).unwrap();
+            let edited = FormDesign::read(change.design).unwrap();
+            let model = edited.instantiate("Probe", &change.objects).unwrap();
+            assert_eq!(model.controls[0].editing.accelerator, 0x00c9);
+            assert_eq!(model.controls[1].name, "TextBox1");
+            let removed = edited.edit_accelerator(&change.objects, &target, 0).unwrap();
+            assert_eq!(removed.objects, objects);
+            assert_eq!(removed.design, design.bytes);
+        }
+    }
+
+    #[test]
     fn vba_caption_accelerator_preserves_neighboring_controls_and_round_trips() {
         let mut blank = vec![0, 4, 4, 0];
         blank.extend([0; 14]);
@@ -8616,6 +8649,20 @@ End Sub
         bytes.extend([b'1', 0, 0, 0]);
         bytes.extend(b"Test");
         bytes.extend(b"Grp1");
+        let mut framed = vec![0, 2];
+        framed.extend((bytes.len() as u16).to_le_bytes());
+        framed.extend(&bytes);
+        framed.extend([0x12, 0x34]);
+        let edit = |data: &[u8], key| {
+            super::write_caption_accelerator(data, &super::MORPH_FIELDS, super::MORPH_ACCELERATOR, key)
+                .unwrap()
+        };
+        let edited = edit(&framed, 84);
+        let mut record = Reader::new(&edited).record(0x0200).unwrap();
+        let (choice, settings) = read_morph_control(&mut record, ControlKind::OptionButton).unwrap();
+        assert_eq!(choice.6, "Grp1");
+        assert_eq!(settings.editing.accelerator, 84);
+        assert_eq!(edit(&edited, 0), framed);
         for kind in [
             ControlKind::CheckBox,
             ControlKind::ToggleButton,

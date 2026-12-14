@@ -2256,6 +2256,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Name", "String"),
                     member("Font", StdFont),
                     property("Parent", "Object"),
+                    property("Accelerator", "String"),
                     property("Caption", "String"),
                     property("Value", "Variant"),
                     property("TripleState", "Boolean"),

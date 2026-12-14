@@ -504,7 +504,7 @@ impl WorksheetHost<'_> {
         self.with_program_form(instance, |host| {
             let form = host.form.as_deref_mut().ok_or_else(unavailable)?;
             form.refresh_control_sources(host.staged.presentation());
-            if !form.control_enabled(index) {
+            if !form.control_enabled(index) || !action.resolve_shortcut(form, index) {
                 return Ok(());
             }
             if let Some(list) = &mut form.controls[index].list {

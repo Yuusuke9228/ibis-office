@@ -280,7 +280,7 @@ pub(crate) struct CommandKeys {
 
 impl ControlKind {
     fn has_caption_accelerator(self) -> bool {
-        matches!(self, Self::Label | Self::Button(_))
+        self.toggles() || matches!(self, Self::Label | Self::Button(_))
     }
 
     fn class_name(self) -> &'static str {
