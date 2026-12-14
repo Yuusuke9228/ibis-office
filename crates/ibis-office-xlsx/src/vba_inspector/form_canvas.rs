@@ -8,7 +8,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::RopeExt as _;
 use gpui_kit::*;
 
-use super::{Module, VbaInspector, form::FormDesign};
+use super::{Module, VbaInspector, VbaInspectorExtPrivate, form::FormDesign};
 use crate::ext::*;
 use crate::shell::{editor::SlideEditor, i18n::text};
 
@@ -27,6 +27,7 @@ struct Tile {
     font: Option<crate::vba_host::form_fonts::FormFont>,
     width: f64,
     height: f64,
+    resizable: bool,
 }
 
 impl Designer {
@@ -77,6 +78,8 @@ impl Designer {
                         .unwrap_or(&site.name);
                     Tile {
                         site: index,
+                        resizable: module.form_objects.as_deref()
+                            .is_some_and(|objects| design.control_size(objects, index).is_ok()),
                         caption: caption.to_owned(),
                         text_alignment: control
                             .map_or_else(Default::default, |control| control.editing.text_align),
@@ -94,13 +97,26 @@ struct Drag {
     module: usize,
     site: usize,
     origin: (f64, f64),
+    resize: Option<(f64, f64)>,
     start: Point<Pixels>,
     cursor: Point<Pixels>,
     scale: f64,
 }
 
 impl Drag {
+    fn size_at(self, cursor: Point<Pixels>) -> Option<(f64, f64)> {
+        let (width, height) = self.resize?;
+        let delta = cursor - self.start;
+        Some((
+            (width + f64::from(f32::from(delta.x)) / self.scale).max(1.),
+            (height + f64::from(f32::from(delta.y)) / self.scale).max(1.),
+        ))
+    }
+
     fn position_at(self, cursor: Point<Pixels>) -> (f64, f64) {
+        if self.resize.is_some() {
+            return self.origin;
+        }
         let delta = cursor - self.start;
         (
             self.origin.0 + f64::from(f32::from(delta.x)) / self.scale,
@@ -110,7 +126,7 @@ impl Drag {
 
     fn apply(self, design: &mut FormDesign, cursor: Point<Pixels>) -> Result<bool, String> {
         let delta = cursor - self.start;
-        if delta.x.abs() < px(2.) && delta.y.abs() < px(2.) {
+        if self.resize.is_some() || (delta.x.abs() < px(2.) && delta.y.abs() < px(2.)) {
             return Ok(false);
         }
         if design.position(self.site) != Some(self.origin) {
@@ -303,13 +319,17 @@ pub(super) fn render(
             .drag
             .filter(|drag| drag.site == site)
             .map_or(origin, |drag| drag.position_at(drag.cursor));
+        let (width, height) = panel.form_canvas.drag
+            .filter(|drag| drag.site == site)
+            .and_then(|drag| drag.size_at(drag.cursor))
+            .unwrap_or((tile.width, tile.height));
         let tile_view = div()
             .id(("vba-form-placement-site", site))
             .absolute()
             .left(pixels(left))
             .top(pixels(top))
-            .w(pixels(tile.width).max(px(8.)))
-            .h(pixels(tile.height).max(px(8.)))
+            .w(pixels(width).max(px(8.)))
+            .h(pixels(height).max(px(8.)))
             .border_1()
             .border_color(if selected { primary } else { border })
             .bg(if selected { accent } else { background })
@@ -331,12 +351,27 @@ pub(super) fn render(
                         editor.open_form_default_handler(site, window, cx);
                         cx.stop_propagation();
                     } else {
-                        editor.begin_form_design_drag(site, scale, event.position, window, cx);
+                        editor.begin_form_design_drag(site, scale, false, event.position, window, cx);
                     }
                 }),
             )
         };
-        surface = surface.child(tile_view);
+        surface = surface.child(tile_view.when(selected && !read_only && tile.resizable, |tile| {
+            tile.child(
+                div()
+                    .id(("vba-form-control-resize", site))
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
+                    .size(px(7.))
+                    .bg(primary)
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |editor, event: &MouseDownEvent, window, cx| {
+                        editor.begin_form_design_drag(site, scale, true, event.position, window, cx);
+                        cx.stop_propagation();
+                    })),
+            )
+        }));
     }
     surface
 }
@@ -424,6 +459,7 @@ impl SlideEditor {
         &mut self,
         site: usize,
         scale: f64,
+        resizing: bool,
         cursor: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -447,8 +483,16 @@ impl SlideEditor {
         let Some(origin) = design.position(site) else {
             return;
         };
+        let resize = if resizing {
+            let Some(objects) = module.form_objects.as_deref() else { return };
+            let Ok(size) = design.control_size(objects, site) else { return };
+            Some(size)
+        } else {
+            None
+        };
         panel.select_site(site, window, cx);
         panel.form_canvas.drag = Some(Drag {
+            resize,
             module: panel.selected,
             site,
             origin,
@@ -516,6 +560,26 @@ impl SlideEditor {
         let Some(Ok(design)) = module.design.as_mut() else {
             return;
         };
+        if let Some((width, height)) = drag.size_at(cursor) {
+            let delta = cursor - drag.start;
+            let Some(objects) = module.form_objects.as_deref() else { return };
+            if (delta.x.abs() < px(2.) && delta.y.abs() < px(2.))
+                || design.position(drag.site) != Some(drag.origin)
+                || design.control_size(objects, drag.site).ok() != drag.resize
+            {
+                return;
+            }
+            let edit = super::ProjectCopyEdit::EditFormControls(
+                module.name.clone(),
+                super::form::ControlEdit::Resize {
+                    site: design.sites[drag.site].name.clone(),
+                    width,
+                    height,
+                },
+            );
+            self.save_vba_project_copy(edit, window, cx);
+            return;
+        }
         let message = match drag.apply(design, cursor) {
             Ok(true) => {
                 panel.select_site(drag.site, window, cx);
@@ -657,11 +721,19 @@ mod tests {
             module: 0,
             site: 0,
             origin: (72., 36.),
+            resize: None,
             start,
             cursor: start,
             scale: display_scale(840., 440.),
         };
         assert_eq!(drag.scale, 0.5);
+        let resize = Drag { resize: Some((60., 24.)), ..drag };
+        let end = point(px(68.), px(91.));
+        assert_eq!(resize.size_at(end), Some((96., 6.)));
+        assert_eq!(resize.size_at(point(px(0.), px(0.))), Some((1., 1.)));
+        assert_eq!(resize.position_at(end), drag.origin);
+        assert!(!resize.apply(&mut design, end).unwrap());
+        assert_eq!(design.bytes, bytes);
         assert!(!drag.apply(&mut design, point(px(51.), px(100.))).unwrap());
         assert_eq!(design.bytes, bytes);
         assert!(!design.changed);
