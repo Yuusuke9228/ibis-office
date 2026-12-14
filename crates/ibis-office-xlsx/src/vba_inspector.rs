@@ -1733,7 +1733,7 @@ impl SlideEditor {
         let undo_before = self.document.undo_len();
         let result = if !after.is_empty() && before != after && events.has_selection_handler(self.current_slide)
             && let Some(mut observer) = debugging::Observation::take(
-                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Selection,
+                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::SelectionChange,
             )
         {
             let result = observer.dispatch(&mut events, &mut self.document, self.current_slide, after);
@@ -1767,7 +1767,13 @@ impl SlideEditor {
         };
         events.runtime.set_selection(self.vba_current_selection());
         let undo_before = self.document.undo_len();
-        let result = events.activation(&mut self.document, worksheet, activated);
+        let kind = if activated { debugging::LiveEvent::Activate } else { debugging::LiveEvent::Deactivate };
+        let mut trace = events.has_handlers(worksheet, kind.procedures())
+            .then(|| debugging::Observation::take(self.wb_mut().panels.vba_inspector.as_mut(), kind)).flatten();
+        let result = events.activation(&mut self.document, worksheet, activated, trace.as_mut());
+        if let Some(trace) = trace {
+            trace.publish(result.as_ref().err().map(String::as_str), cx);
+        }
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         if let Err(error) = result {
@@ -1916,8 +1922,14 @@ impl SlideEditor {
         };
         events.runtime.set_selection(self.vba_current_selection());
         let undo_before = self.document.undo_len();
-        let result =
-            events.before_click(&mut self.document, self.current_slide, action, row, column);
+        let mut trace = events.has_handlers(self.current_slide, action.procedures())
+            .then(|| debugging::Observation::take(
+                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Click(action),
+            )).flatten();
+        let result = events.before_click(&mut self.document, self.current_slide, action, row, column, trace.as_mut());
+        if let Some(trace) = trace {
+            trace.publish(result.as_ref().err().map(String::as_str), cx);
+        }
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         if self.document.undo_len() != undo_before {
@@ -2402,15 +2414,15 @@ impl SlideEditor {
                                     .dropdown_menu({
                                         let owner = cx.entity().downgrade();
                                         move |menu, window, cx| {
-                                            use debugging::ReplayEvent;
+                                            use debugging::LiveEvent;
                                             let items: Vec<_> = [
-                                                ("xlsx.vba-debug-change-on-copy", ReplayEvent::Change),
-                                                ("xlsx.vba-debug-selection-on-copy", ReplayEvent::SelectionChange),
-                                                ("xlsx.vba-debug-double-on-copy", ReplayEvent::Click(SheetClickEvent::Double)),
-                                                ("xlsx.vba-debug-right-on-copy", ReplayEvent::Click(SheetClickEvent::Right)),
-                                                ("xlsx.vba-debug-calculate-on-copy", ReplayEvent::Calculate),
-                                                ("xlsx.vba-debug-activate-on-copy", ReplayEvent::Activate),
-                                                ("xlsx.vba-debug-deactivate-on-copy", ReplayEvent::Deactivate),
+                                                ("xlsx.vba-debug-change-on-copy", LiveEvent::Change),
+                                                ("xlsx.vba-debug-selection-on-copy", LiveEvent::SelectionChange),
+                                                ("xlsx.vba-debug-double-on-copy", LiveEvent::Click(SheetClickEvent::Double)),
+                                                ("xlsx.vba-debug-right-on-copy", LiveEvent::Click(SheetClickEvent::Right)),
+                                                ("xlsx.vba-debug-calculate-on-copy", LiveEvent::Calculate),
+                                                ("xlsx.vba-debug-activate-on-copy", LiveEvent::Activate),
+                                                ("xlsx.vba-debug-deactivate-on-copy", LiveEvent::Deactivate),
                                             ].into_iter().map(|(key, event)| {
                                                 crate::shell::chrome::MenuItem::tr(key)
                                                     .on(move |this, window, cx| {
@@ -2444,8 +2456,12 @@ impl SlideEditor {
                                             use debugging::LiveEvent;
                                             let items: Vec<_> = [
                                                 ("xlsx.vba-live-change-trace-next", Some(LiveEvent::Change)),
-                                                ("xlsx.vba-live-selection-next", Some(LiveEvent::Selection)),
+                                                ("xlsx.vba-live-selection-next", Some(LiveEvent::SelectionChange)),
                                                 ("xlsx.vba-live-calculate-next", Some(LiveEvent::Calculate)),
+                                                ("xlsx.vba-live-activate-next", Some(LiveEvent::Activate)),
+                                                ("xlsx.vba-live-deactivate-next", Some(LiveEvent::Deactivate)),
+                                                ("xlsx.vba-live-double-next", Some(LiveEvent::Click(SheetClickEvent::Double))),
+                                                ("xlsx.vba-live-right-next", Some(LiveEvent::Click(SheetClickEvent::Right))),
                                                 ("xlsx.vba-live-event-cancel", None),
                                             ].into_iter().map(|(key, event)| {
                                                 crate::shell::chrome::MenuItem::tr(key)
@@ -4345,7 +4361,7 @@ pub(crate) struct WorkbookEvents {
     workbook: Option<WorkbookMacro>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SheetClickEvent {
     Double,
     Right,
@@ -4480,7 +4496,8 @@ impl WorkbookEvents {
         worksheet: ibis_doc_model::SlideId,
         target: Vec<ibis_doc_model::CellRange>,
     ) -> Result<(), String> {
-        self.dispatch(document, worksheet, "Worksheet_Change", "Workbook_SheetChange", target, true)
+        let (sheet, book) = debugging::LiveEvent::Change.procedures();
+        self.dispatch(document, worksheet, sheet, book, target, true)
     }
 
     fn workbook_callback(
@@ -4574,14 +4591,33 @@ impl WorkbookEvents {
         document: &mut ibis_doc_model::Document,
         worksheet: ibis_doc_model::SlideId,
         activated: bool,
+        mut trace: Option<&mut debugging::Observation>,
     ) -> Result<(), String> {
-        let (sheet_event, workbook_event) = if activated {
-            ("Worksheet_Activate", "Workbook_SheetActivate")
-        } else {
-            ("Worksheet_Deactivate", "Workbook_SheetDeactivate")
-        };
-        self.dispatch(document, worksheet, sheet_event, "", Vec::new(), false)?;
-        self.dispatch(document, worksheet, "", workbook_event, Vec::new(), false)
+        let event = if activated { debugging::LiveEvent::Activate } else { debugging::LiveEvent::Deactivate };
+        let (sheet, book) = event.procedures();
+        if let Some(trace) = trace.as_mut() {
+            trace.record(document, worksheet, &[]);
+        }
+        // The first handler may disable events before the workbook callback.
+        for procedures in [(sheet, ""), ("", book)] {
+            if !self.enabled {
+                break;
+            }
+            self.runtime.dispatch_inner(
+                document, worksheet, WorkbookExecution::Event { procedures, target: Vec::new(), amend: false },
+                &mut self.sheets, self.workbook.as_mut(), &mut self.enabled,
+                trace.as_deref_mut().map(debugging::Observation::monitor),
+            ).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn has_handlers(&self, worksheet: ibis_doc_model::SlideId, procedures: (&str, &str)) -> bool {
+        self.enabled && (
+            self.sheets.get(&worksheet).is_some_and(|sheet| sheet.has_procedure(procedures.0))
+                || self.workbook.as_ref().is_some_and(|book| book.has_procedure(procedures.1))
+                || self.has_application_events()
+        )
     }
 
     fn before_click(
@@ -4591,41 +4627,24 @@ impl WorkbookEvents {
         action: SheetClickEvent,
         row: u32,
         column: u32,
+        mut trace: Option<&mut debugging::Observation>,
     ) -> Result<bool, String> {
         let procedures = action.procedures();
-        if !self.enabled
-            || !self
-                .sheets
-                .get(&worksheet)
-                .is_some_and(|sheet| sheet.has_procedure(procedures.0))
-                && !self
-                    .workbook
-                    .as_ref()
-                    .is_some_and(|book| book.has_procedure(procedures.1))
-                && !self.has_application_events()
-        {
+        if !self.has_handlers(worksheet, procedures) {
             return Ok(false);
         }
         let mut cancel = false;
-        self.runtime
-            .dispatch(
-                document,
-                worksheet,
-                WorkbookExecution::CancellableEvent {
-                    procedures,
-                    target: vec![ibis_doc_model::CellRange {
-                        first_row: row,
-                        last_row: row,
-                        first_column: column,
-                        last_column: column,
-                    }],
-                    cancel: &mut cancel,
-                },
-                &mut self.sheets,
-                self.workbook.as_mut(),
-                &mut self.enabled,
-            )
-            .map_err(|error| error.to_string())?;
+        let target = vec![ibis_doc_model::CellRange {
+            first_row: row, last_row: row, first_column: column, last_column: column,
+        }];
+        if let Some(trace) = trace.as_mut() {
+            trace.record(document, worksheet, &target);
+        }
+        self.runtime.dispatch_inner(
+            document, worksheet, WorkbookExecution::CancellableEvent { procedures, target, cancel: &mut cancel },
+            &mut self.sheets, self.workbook.as_mut(), &mut self.enabled,
+            trace.map(debugging::Observation::monitor),
+        ).map_err(|error| error.to_string())?;
         Ok(cancel)
     }
 
@@ -4643,23 +4662,11 @@ impl WorkbookEvents {
     }
 
     fn has_change_handler_on(&self, worksheet: ibis_doc_model::SlideId) -> bool {
-        self.enabled
-            && (self.sheets.get(&worksheet).is_some_and(|sheet| sheet.has_procedure("Worksheet_Change"))
-                || self.workbook.as_ref().is_some_and(|book| book.has_procedure("Workbook_SheetChange"))
-                || self.has_application_events())
+        self.has_handlers(worksheet, debugging::LiveEvent::Change.procedures())
     }
 
     fn has_calculation_handler(&self, sheet: ibis_doc_model::SlideId) -> bool {
-        self.enabled
-            && (self
-                .sheets
-                .get(&sheet)
-                .is_some_and(|sheet| sheet.has_procedure("Worksheet_Calculate"))
-                || self
-                    .workbook
-                    .as_ref()
-                    .is_some_and(|book| book.has_procedure("Workbook_SheetCalculate"))
-                || self.has_application_events())
+        self.has_handlers(sheet, debugging::LiveEvent::Calculate.procedures())
     }
 
     fn calculation(
@@ -4667,27 +4674,12 @@ impl WorkbookEvents {
         document: &mut ibis_doc_model::Document,
         sheet: ibis_doc_model::SlideId,
     ) -> Result<(), String> {
-        self.dispatch(
-            document,
-            sheet,
-            "Worksheet_Calculate",
-            "Workbook_SheetCalculate",
-            Vec::new(),
-            true,
-        )
+        let (sheet_handler, book_handler) = debugging::LiveEvent::Calculate.procedures();
+        self.dispatch(document, sheet, sheet_handler, book_handler, Vec::new(), true)
     }
 
     fn has_selection_handler(&self, worksheet: ibis_doc_model::SlideId) -> bool {
-        self.enabled
-            && (self
-                .sheets
-                .get(&worksheet)
-                .is_some_and(|sheet| sheet.has_procedure("Worksheet_SelectionChange"))
-                || self
-                    .workbook
-                    .as_ref()
-                    .is_some_and(|book| book.has_procedure("Workbook_SheetSelectionChange"))
-                || self.has_application_events())
+        self.has_handlers(worksheet, debugging::LiveEvent::SelectionChange.procedures())
     }
 
     fn selection(
@@ -4700,14 +4692,8 @@ impl WorkbookEvents {
         if target.is_empty() || before == target || !self.has_selection_handler(worksheet) {
             return Ok(());
         }
-        self.dispatch(
-            document,
-            worksheet,
-            "Worksheet_SelectionChange",
-            "Workbook_SheetSelectionChange",
-            target,
-            false,
-        )
+        let (sheet_handler, book_handler) = debugging::LiveEvent::SelectionChange.procedures();
+        self.dispatch(document, worksheet, sheet_handler, book_handler, target, false)
     }
 
     fn dispatch(
@@ -7609,7 +7595,7 @@ End Sub
         };
         assert!(
             events
-                .before_click(&mut document, worksheet, Double, 0, 0)
+                .before_click(&mut document, worksheet, Double, 0, 0, None)
                 .unwrap()
         );
         assert_eq!(
@@ -7619,7 +7605,7 @@ End Sub
         assert_eq!(document.undo_len(), 1);
         assert!(
             !events
-                .before_click(&mut document, worksheet, Double, 1, 0)
+                .before_click(&mut document, worksheet, Double, 1, 0, None)
                 .unwrap()
         );
         assert_eq!(
@@ -7628,7 +7614,7 @@ End Sub
         );
         assert!(
             events
-                .before_click(&mut document, worksheet, Double, 2, 0)
+                .before_click(&mut document, worksheet, Double, 2, 0, None)
                 .is_err()
         );
         assert_eq!(read(&document, 2), Some(CellValue::Text("$A$2".into())));
@@ -7636,7 +7622,7 @@ End Sub
         events.enabled = false;
         assert!(
             !events
-                .before_click(&mut document, worksheet, Double, 0, 0)
+                .before_click(&mut document, worksheet, Double, 0, 0, None)
                 .unwrap()
         );
         assert_eq!(document.undo_len(), 2);
@@ -7648,7 +7634,7 @@ End Sub
         events.enabled = true;
         assert!(
             events
-                .before_click(&mut document, worksheet, Right, 2, 1)
+                .before_click(&mut document, worksheet, Right, 2, 1, None)
                 .unwrap()
         );
         assert_eq!(
@@ -8301,8 +8287,8 @@ End Sub
             )
             .unwrap(),
         );
-        events.activation(&mut document, worksheet, true).unwrap();
-        events.activation(&mut document, worksheet, false).unwrap();
+        events.activation(&mut document, worksheet, true, None).unwrap();
+        events.activation(&mut document, worksheet, false, None).unwrap();
         assert!(!events.enabled);
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(
@@ -8759,7 +8745,7 @@ End Sub
         assert!(cancel);
         let book_sheet = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
         assert_eq!(book_sheet.cell(0, 0).unwrap().text, "ready");
-        assert!(events.before_click(&mut document, sheet, super::SheetClickEvent::Right, 2, 1).unwrap());
+        assert!(events.before_click(&mut document, sheet, super::SheetClickEvent::Right, 2, 1, None).unwrap());
 
         let output = events.runtime.event_output();
         let mut lines = output.lines();
@@ -8775,7 +8761,7 @@ End Sub
         cancel = false;
         events.workbook_callback(&mut document, sheet, "Workbook_BeforePrint", None, Some(&mut cancel)).unwrap();
         assert!(!cancel);
-        assert!(!events.before_click(&mut document, sheet, super::SheetClickEvent::Right, 2, 1).unwrap());
+        assert!(!events.before_click(&mut document, sheet, super::SheetClickEvent::Right, 2, 1, None).unwrap());
     }
 
     #[test]

@@ -41,15 +41,21 @@ struct DebugEdits {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LiveEvent {
     Change,
-    Selection,
+    SelectionChange,
     Calculate,
+    Activate,
+    Deactivate,
+    Click(super::SheetClickEvent),
 }
 
 impl LiveEvent {
-    fn procedures(self) -> (&'static str, &'static str) {
+    pub(super) fn procedures(self) -> (&'static str, &'static str) {
         match self {
+            Self::Activate => ("Worksheet_Activate", "Workbook_SheetActivate"),
+            Self::Deactivate => ("Worksheet_Deactivate", "Workbook_SheetDeactivate"),
+            Self::Click(action) => action.procedures(),
             Self::Change => ("Worksheet_Change", "Workbook_SheetChange"),
-            Self::Selection => ("Worksheet_SelectionChange", "Workbook_SheetSelectionChange"),
+            Self::SelectionChange => ("Worksheet_SelectionChange", "Workbook_SheetSelectionChange"),
             Self::Calculate => ("Worksheet_Calculate", "Workbook_SheetCalculate"),
         }
     }
@@ -72,6 +78,14 @@ impl Observation {
         Some(Self { trace: LiveEventTrace::new(&panel.breakpoints), output: panel.output.clone(), window, event })
     }
 
+    pub(super) fn monitor(&mut self) -> crate::vba_host::ExecutionMonitor<'_> {
+        crate::vba_host::ExecutionMonitor::Live(&mut self.trace)
+    }
+
+    pub(super) fn record(&mut self, document: &Document, sheet: SlideId, target: &[CellRange]) {
+        self.trace.record_target(document, sheet, target);
+    }
+
     pub(super) fn dispatch(
         &mut self, events: &mut super::WorkbookEvents, document: &mut Document,
         worksheet: SlideId, target: Vec<CellRange>,
@@ -80,9 +94,9 @@ impl Observation {
         events.runtime.dispatch_inner(
             document, worksheet,
             crate::vba_host::WorkbookExecution::Event {
-                procedures: self.event.procedures(), target, amend: self.event != LiveEvent::Selection,
+                procedures: self.event.procedures(), target, amend: matches!(self.event, LiveEvent::Change | LiveEvent::Calculate),
             },
-            &mut events.sheets, events.workbook.as_mut(), &mut events.enabled, Some(crate::vba_host::ExecutionMonitor::Live(&mut self.trace)),
+            &mut events.sheets, events.workbook.as_mut(), &mut events.enabled, Some(self.monitor()),
         ).map(|_| ()).map_err(|error| error.to_string())
     }
 
@@ -138,8 +152,9 @@ impl LiveEventTrace {
     pub(super) fn into_output(mut self, event: LiveEvent, error: Option<&str>) -> String {
         self.trace.truncated |= self.truncated.get();
         let mut output = text(match event {
+            LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::Click(_) => "xlsx.vba-live-event-trace",
             LiveEvent::Change => "xlsx.vba-live-change-trace",
-            LiveEvent::Selection => "xlsx.vba-live-selection-trace",
+            LiveEvent::SelectionChange => "xlsx.vba-live-selection-trace",
             LiveEvent::Calculate => "xlsx.vba-live-calculate-trace",
         }).to_string();
         for target in self.targets {
@@ -332,18 +347,8 @@ fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + '
     move || drafts
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ReplayEvent {
-    Change,
-    SelectionChange,
-    Click(super::SheetClickEvent),
-    Calculate,
-    Activate,
-    Deactivate,
-}
-
 fn debug_event(
-    event: ReplayEvent,
+    event: LiveEvent,
     document: &mut Document,
     events: &mut super::WorkbookEvents,
     target_sheet: ibis_doc_model::SlideId,
@@ -351,27 +356,14 @@ fn debug_event(
     debugger: &mut (dyn ibis_vba::Debugger + 'static),
     dialogs: &mut (dyn crate::vba_host::DebugDialogs + 'static),
 ) -> Result<String, String> {
-    let (sheet_handler, book_handler, missing_handler) = match event {
-        ReplayEvent::Change => (
-            "Worksheet_Change", "Workbook_SheetChange", "xlsx.vba-debug-no-change-handler",
-        ),
-        ReplayEvent::Click(action) => {
-            let (sheet, book) = action.procedures();
-            (sheet, book, "xlsx.vba-debug-no-click-handler")
-        }
-        ReplayEvent::Calculate => (
-            "Worksheet_Calculate", "Workbook_SheetCalculate", "xlsx.vba-debug-no-calculate-handler",
-        ),
-        ReplayEvent::Activate => (
-            "Worksheet_Activate", "Workbook_SheetActivate", "xlsx.vba-debug-no-activate-handler",
-        ),
-        ReplayEvent::Deactivate => (
-            "Worksheet_Deactivate", "Workbook_SheetDeactivate", "xlsx.vba-debug-no-deactivate-handler",
-        ),
-        ReplayEvent::SelectionChange => (
-            "Worksheet_SelectionChange", "Workbook_SheetSelectionChange",
-            "xlsx.vba-debug-no-selection-handler",
-        ),
+    let (sheet_handler, book_handler) = event.procedures();
+    let missing_handler = match event {
+        LiveEvent::Change => "xlsx.vba-debug-no-change-handler",
+        LiveEvent::SelectionChange => "xlsx.vba-debug-no-selection-handler",
+        LiveEvent::Calculate => "xlsx.vba-debug-no-calculate-handler",
+        LiveEvent::Activate => "xlsx.vba-debug-no-activate-handler",
+        LiveEvent::Deactivate => "xlsx.vba-debug-no-deactivate-handler",
+        LiveEvent::Click(_) => "xlsx.vba-debug-no-click-handler",
     };
     if !events.sheets.get(&target_sheet).is_some_and(|runner| runner.has_procedure(sheet_handler))
         && !events.workbook.as_ref().is_some_and(|runner| runner.has_procedure(book_handler))
@@ -382,7 +374,7 @@ fn debug_event(
     let procedures = (sheet_handler, book_handler);
     let mut cancel = false;
     let entry = match event {
-        ReplayEvent::Click(_) => {
+        LiveEvent::Click(_) => {
             let [cell] = regions.as_slice() else {
                 return Err(text("xlsx.vba-debug-click-target").to_string());
             };
@@ -391,10 +383,10 @@ fn debug_event(
             }
             WorkbookExecution::CancellableEvent { procedures, target: regions, cancel: &mut cancel }
         }
-        ReplayEvent::SelectionChange | ReplayEvent::Change => WorkbookExecution::Event {
+        LiveEvent::SelectionChange | LiveEvent::Change => WorkbookExecution::Event {
             procedures, target: regions, amend: false,
         },
-        ReplayEvent::Calculate | ReplayEvent::Activate | ReplayEvent::Deactivate => WorkbookExecution::Event {
+        LiveEvent::Calculate | LiveEvent::Activate | LiveEvent::Deactivate => WorkbookExecution::Event {
             procedures, target: Vec::new(), amend: false,
         },
     };
@@ -418,12 +410,16 @@ impl SlideEditor {
         panel.live_event_trace = event.map(|kind| (kind, window.window_handle()));
         let message = match event {
             None => "xlsx.vba-live-event-cancelled",
+            Some(LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::Click(_)) => "xlsx.vba-live-event-pending",
             Some(LiveEvent::Change) => "xlsx.vba-live-change-trace-armed",
-            Some(LiveEvent::Selection) => "xlsx.vba-live-selection-armed",
+            Some(LiveEvent::SelectionChange) => "xlsx.vba-live-selection-armed",
             Some(LiveEvent::Calculate) => "xlsx.vba-live-calculate-armed",
         };
         panel.trace_display = true;
-        panel.output.update(cx, |output, cx| output.set_value(text(message), window, cx));
+        let status = event.map_or_else(|| text(message).to_string(), |event| {
+            format!("{}\n{} / {}", text(message), event.procedures().0, event.procedures().1)
+        });
+        panel.output.update(cx, |output, cx| output.set_value(status, window, cx));
         cx.notify();
     }
 
@@ -437,17 +433,17 @@ impl SlideEditor {
     }
 
     pub(crate) fn debug_inspected_event_on_copy(
-        &mut self, event: ReplayEvent, window: &mut Window, cx: &mut Context<Self>,
+        &mut self, event: LiveEvent, window: &mut Window, cx: &mut Context<Self>,
     ) {
         self.start_inspected_debugger_entry(debugger::Launch::Step, Some(event), false, window, cx);
     }
 
     pub(crate) fn debug_inspected_change_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(ReplayEvent::Change), true, window, cx);
+        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(LiveEvent::Change), true, window, cx);
     }
 
     fn start_inspected_debugger_entry(
-        &mut self, launch: debugger::Launch, event: Option<ReplayEvent>, apply_edits: bool,
+        &mut self, launch: debugger::Launch, event: Option<LiveEvent>, apply_edits: bool,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if cfg!(target_family = "wasm") || self.is_read_only() {
@@ -493,18 +489,18 @@ impl SlideEditor {
             let regions = match selection.as_ref()
                 .filter(|selection| selection.worksheet == target_sheet && !selection.areas.is_empty())
             {
-                Some(selection) if matches!(event, ReplayEvent::Click(_)) => vec![ibis_doc_model::CellRange {
+                Some(selection) if matches!(event, LiveEvent::Click(_)) => vec![ibis_doc_model::CellRange {
                     first_row: selection.row, last_row: selection.row,
                     first_column: selection.column, last_column: selection.column,
                 }],
                 Some(selection) => selection.areas.clone(),
-                None if matches!(event, ReplayEvent::Click(_)) => {
+                None if matches!(event, LiveEvent::Click(_)) => {
                     panel.output.update(cx, |output, cx| {
                         output.set_value(text("xlsx.vba-debug-click-target"), window, cx);
                     });
                     return;
                 }
-                None if matches!(event, ReplayEvent::SelectionChange) => {
+                None if matches!(event, LiveEvent::SelectionChange) => {
                     panel.output.update(cx, |output, cx| {
                         output.set_value(text("xlsx.vba-debug-selection-target"), window, cx);
                     });
@@ -1266,6 +1262,18 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let modules = [module("Sheet1", r#"
+Private Sub Worksheet_Activate()
+    Debug.Print "sheet on"
+End Sub
+Private Sub Worksheet_Deactivate()
+    Debug.Print "sheet off"
+End Sub
+Private Sub Worksheet_BeforeRightClick(ByVal Target As Range, Cancel As Boolean)
+    Cancel = True
+End Sub
+Private Sub Worksheet_BeforeDoubleClick(ByVal Target As Range, Cancel As Boolean)
+    Cancel = True
+End Sub
 Private Sub Worksheet_SelectionChange(ByVal Target As Range)
     Open "observed.txt" For Output As #1
     Print #1, Target.Address
@@ -1276,6 +1284,18 @@ Private Sub Worksheet_Calculate()
     Debug.Print "calculated"
 End Sub
 "#), module("ThisWorkbook", r#"
+Private Sub Workbook_SheetActivate(ByVal Sh As Object)
+    Debug.Print "book on"
+End Sub
+Private Sub Workbook_SheetDeactivate(ByVal Sh As Object)
+    Debug.Print "book off"
+End Sub
+Private Sub Workbook_SheetBeforeRightClick(ByVal Sh As Object, ByVal Target As Range, Cancel As Boolean)
+    Debug.Print Cancel
+End Sub
+Private Sub Workbook_SheetBeforeDoubleClick(ByVal Sh As Object, ByVal Target As Range, Cancel As Boolean)
+    Cancel = False
+End Sub
 Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
     Debug.Print "selected"
 End Sub
@@ -1291,7 +1311,7 @@ End Sub
                 editor.wb_mut().panels.vba_events = Some(super::super::build_workbook_events(
                     &modules, &[(sheet, "Sheet1".into())], Some(1), &[], Default::default(),
                 ).unwrap());
-                editor.set_live_event_trace(Some(super::LiveEvent::Selection), window, cx);
+                editor.set_live_event_trace(Some(super::LiveEvent::SelectionChange), window, cx);
                 editor.dispatch_vba_calculation(vec![sheet], cx);
                 let before = editor.vba_selection_snapshot();
                 editor.dispatch_vba_selection_change(before.clone(), cx);
@@ -1324,6 +1344,40 @@ End Sub
                 assert_eq!(events.runtime.event_output(), "calculated\nbook\n$C$3\nselected\ncalculated\nbook");
             }).unwrap();
         });
+        use super::LiveEvent;
+        use super::super::SheetClickEvent::{Double, Right};
+        for (event, suffix) in [
+            (LiveEvent::Activate, "activate"),
+            (LiveEvent::Deactivate, "deactivate"),
+            (LiveEvent::Click(Right), "beforerightclick"),
+            (LiveEvent::Click(Double), "beforedoubleclick"),
+        ] {
+            app.update(|cx| {
+                home.update(cx, |editor, window, cx| {
+                    editor.set_live_event_trace(Some(event), window, cx);
+                    if let LiveEvent::Click(action) = event {
+                        let cancelled = editor.dispatch_vba_before_sheet_click(action, 1, 3, cx);
+                        assert_eq!(cancelled, action == Right);
+                    } else {
+                        editor.dispatch_vba_sheet_activation(editor.current_slide, event == LiveEvent::Activate, cx);
+                    }
+                }).unwrap();
+            });
+            app.run_until_parked();
+            app.update(|cx| {
+                home.update(cx, |editor, _, cx| {
+                    let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                    assert!(panel.live_event_trace.is_none());
+                    let output = panel.output.read(cx).value().to_ascii_lowercase();
+                    let sheet = output.find(&format!("worksheet_{suffix}")).unwrap();
+                    let book = output.find(&format!("workbook_sheet{suffix}")).unwrap();
+                    assert!(sheet < book, "{output}");
+                    if matches!(event, LiveEvent::Click(_)) {
+                        assert!(output.contains("!d2"), "{output}");
+                    }
+                }).unwrap();
+            });
+        }
     }
 
     #[test]
@@ -1476,7 +1530,7 @@ End Sub
                 let mut events = super::super::build_workbook_events(
                     &[module], &[(sheet, "Sheet1".into())], None, &[], Default::default(),
                 )?;
-                super::debug_event(super::ReplayEvent::Change,
+                super::debug_event(super::LiveEvent::Change,
                     &mut copy, &mut events, sheet,
                     vec![ibis_doc_model::CellRange { first_row: 1, last_row: 3, first_column: 2, last_column: 2 }],
                     debugger, dialogs,
@@ -1504,7 +1558,7 @@ End Sub
     fn vba_debugger_replays_selection_event_and_breaks_in_both_document_modules() {
 
         assert_sheet_replay(
-            super::ReplayEvent::SelectionChange,
+            super::LiveEvent::SelectionChange,
             "Private Sub Worksheet_SelectionChange(ByVal Target As Range)\nDebug.Print \"sheet:\" & Target.Address\nRange(\"Z1\").Value2 = Target.Areas.Count\nEnd Sub",
             "Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)\nDebug.Print \"book:\" & Sh.Range(\"Z1\").Value2 & \":\" & Target.Address\nEnd Sub",
             "sheet:$C$2:$C$4,$E$6\nbook:2:$C$2:$C$4,$E$6",
@@ -1514,9 +1568,9 @@ End Sub
     #[test]
     fn vba_debugger_replays_targetless_handlers_without_passing_the_selection() {
         for (event, suffix) in [
-            (super::ReplayEvent::Calculate, "Calculate"),
-            (super::ReplayEvent::Activate, "Activate"),
-            (super::ReplayEvent::Deactivate, "Deactivate"),
+            (super::LiveEvent::Calculate, "Calculate"),
+            (super::LiveEvent::Activate, "Activate"),
+            (super::LiveEvent::Deactivate, "Deactivate"),
         ] {
             assert_sheet_replay(
                 event,
@@ -1535,7 +1589,7 @@ End Sub
             (SheetClickEvent::Right, "BeforeRightClick"),
         ] {
             assert_sheet_replay(
-                super::ReplayEvent::Click(action),
+                super::LiveEvent::Click(action),
                 &format!("Private Sub Worksheet_{suffix}(ByVal Target As Range, Cancel As Boolean)\nDebug.Print Target.Address\nCancel = True\nEnd Sub"),
                 &format!("Private Sub Workbook_Sheet{suffix}(ByVal Sh As Object, ByVal Target As Range, Cancel As Boolean)\nDebug.Print Target.Address & CStr(Cancel)\nCancel = False\nEnd Sub"),
                 "$C$2\n$C$2True",
@@ -1546,14 +1600,14 @@ End Sub
     #[test]
     fn vba_debugger_event_copy_still_rejects_file_output() {
         assert_sheet_replay(
-            super::ReplayEvent::Calculate,
+            super::LiveEvent::Calculate,
             "Private Sub Worksheet_Calculate()\nOn Error Resume Next\nOpen \"observed.txt\" For Output As #1\nDebug.Print Err.Number\nEnd Sub",
             "Private Sub Workbook_SheetCalculate(ByVal Sh As Object)\nDebug.Print \"book\"\nEnd Sub",
             "70\nbook",
         );
     }
 
-    fn assert_sheet_replay(event: super::ReplayEvent, sheet_code: &str, book_code: &str, expected: &str) {
+    fn assert_sheet_replay(event: super::LiveEvent, sheet_code: &str, book_code: &str, expected: &str) {
         use ibis_doc_model::CellRange;
         let original = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let mut copy = Document::new(original.presentation().clone());
@@ -1583,7 +1637,7 @@ End Sub
                 let mut events = super::super::build_workbook_events(
                     &modules, &[(sheet, "Sheet1".into())], Some(1), &[], Default::default(),
                 )?;
-                let regions = if matches!(event, super::ReplayEvent::Click(_)) {
+                let regions = if matches!(event, super::LiveEvent::Click(_)) {
                     vec![CellRange { first_row: 1, last_row: 1, first_column: 2, last_column: 2 }]
                 } else {
                     vec![
