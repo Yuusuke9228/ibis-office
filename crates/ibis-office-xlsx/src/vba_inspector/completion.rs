@@ -1257,6 +1257,7 @@ fn members(kind: Kind) -> &'static [Member] {
             property("HasBorderHorizontal", "Boolean"),
             property("HasBorderVertical", "Boolean"),
             property("HasBorderOutline", "Boolean"),
+            property("AutoText", "Boolean"),
             property("ShowLegendKey", "Boolean"),
             property("Delete", "Sub"),
         ] },

@@ -3160,6 +3160,45 @@ End Sub
     }
 
     #[test]
+    fn vba_chart_labels_freeze_custom_and_generated_text_and_restore_automatic_values() {
+        let opened = open(chart_workbook_bytes()).unwrap();
+        let mut book = Document::new(opened.presentation);
+        let sheet = book.presentation().slides[0].id;
+        let code = r#"
+Sub Configure()
+    Dim item As Series
+    Range("A1").Value2 = 5
+    Range("A2").Value2 = 12
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    item.ApplyDataLabels AutoText:=True
+    Debug.Print item.DataLabels.AutoText
+    item.DataLabels(1).Text = "Fixed"
+    Debug.Print item.DataLabels.AutoText, item.DataLabels(2).AutoText
+    item.ApplyDataLabels AutoText:=False
+    Range("A2").Value2 = 20
+    Call ReadBack
+End Sub
+Sub ReadBack()
+    Dim item As Series
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Debug.Print item.DataLabels.AutoText, item.DataLabels(1).Text, item.DataLabels(2).Text
+End Sub
+Sub RestoreLabels()
+    ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1).DataLabels.AutoText = True
+    Call ReadBack
+End Sub
+"#;
+        let output = run_workbook_macro(&mut book, sheet, code, "Configure", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["True", "False\tTrue", "False\tFixed\t12"]);
+        let saved = opened.source.save(book.presentation(), Default::default()).unwrap();
+        let mut book = Document::new(open(saved).unwrap().presentation);
+        let sheet = book.presentation().slides[0].id;
+        for (name, expected) in [("ReadBack", "False\tFixed\t12"), ("RestoreLabels", "True\t5\t20")] {
+            assert_eq!(run_workbook_macro(&mut book, sheet, code, name, &[]).unwrap().immediate_output, [expected]);
+        }
+    }
+
+    #[test]
     fn vba_chart_legend_keys_round_trip_point_overrides_and_series_defaults() {
         let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
         let mut book = Document::new(opened.presentation);

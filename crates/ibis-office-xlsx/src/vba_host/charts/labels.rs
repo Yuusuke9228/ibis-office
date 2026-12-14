@@ -153,6 +153,9 @@ impl WorksheetHost<'_> {
             "showpercentage" => Value::Boolean(labels.show_percent),
             "showcategoryname" => Value::Boolean(labels.show_category),
             "showseriesname" => Value::Boolean(labels.show_series_name),
+            "autotext" => Value::Boolean(labels.points.iter().all(|p| {
+                p.deleted || p.text.is_none() || !series.values.get(p.index).is_some_and(Option::is_some)
+            })),
             "showlegendkey" => Value::Boolean(labels.show_legend_key),
             "showbubblesize" => Value::Boolean(labels.show_bubble_size),
             "separator" => Value::Text(labels.separator.clone().unwrap_or_else(|| ", ".into())),
@@ -360,6 +363,10 @@ impl WorksheetHost<'_> {
                 "DataLabels properties take no arguments",
             ));
         }
+        if member == "autotext" {
+            let enabled = address_flag(Some(&value), false)?;
+            return self.edit_label_series(slot, Some(index), |_, series| set_auto_text(series, enabled));
+        }
         self.update_labels(slot, index, |kind, labels| {
             let labels = labels.as_mut().ok_or_else(unavailable)?;
             let flag = || address_flag(Some(&value), false);
@@ -440,9 +447,8 @@ impl WorksheetHost<'_> {
         if args.len() > APPLY_PARAMETERS.len() {
             return Err(HostError::new(450, "Too many ApplyDataLabels arguments"));
         }
-        if args.get(2).is_some_and(|value| *value != Value::Missing) {
-            return Err(HostError::new(438, "ApplyDataLabels AutoText is unavailable"));
-        }
+        let automatic = args.get(2).filter(|v| **v != Value::Missing)
+            .map(|v| address_flag(Some(v), false)).transpose()?;
         let ty = super::super::range_geometry_argument(args.first())?.unwrap_or(i64::from(VALUE));
         let apply = |kind, labels: &mut Option<DataLabels>| {
             if ty == i64::from(NONE) {
@@ -484,31 +490,45 @@ impl WorksheetHost<'_> {
             }
             Ok(())
         };
-        if let Some(index) = index {
-            self.update_labels(slot, index, apply)?;
-        } else {
-            // Validate every group on the copy before writing a single undoable edit.
-            let (slide, shape) = *self.ranges.charts.get(slot as usize).ok_or_else(missing_chart)?;
-            self.require_drawing_edit(slide)?;
-            let original = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
-            let mut chart = original.clone();
-            let mut found = false;
-            for group in &mut chart.groups {
-                for series in &mut group.series {
-                    found = true;
-                    apply(group.kind, &mut series.labels)?;
-                }
+        self.edit_label_series(slot, index, |kind, series| {
+            apply(kind, &mut series.labels)?;
+            if let Some(enabled) = automatic && series.labels.is_some() {
+                set_auto_text(series, enabled)?;
             }
-            if !found {
-                return Err(HostError::new(1004, "The chart has no series to label"));
-            }
-            if &chart != original {
-                self.write_drawing_command(Command::SetShapeKind {
-                    slide, shape, kind: Box::new(ShapeKind::Chart(Box::new(chart))),
-                })?;
+            Ok(())
+        })?;
+        Ok(Some(Value::Empty))
+    }
+
+    fn edit_label_series(
+        &mut self, slot: u64, index: Option<usize>,
+        edit: impl Fn(ChartType, &mut Series) -> Result<(), HostError>,
+    ) -> Result<(), HostError> {
+        // Validate every group on the copy before writing a single undoable edit.
+        let (slide, shape) = *self.ranges.charts.get(slot as usize).ok_or_else(missing_chart)?;
+        self.require_drawing_edit(slide)?;
+        let original = self.chart_at_slot(slot).ok_or_else(missing_chart)?;
+        let mut chart = original.clone();
+        let mut found = false;
+        let series = chart.groups.iter_mut().flat_map(|group| {
+            let kind = group.kind;
+            group.series.iter_mut().map(move |s| (kind, s))
+        });
+        for (i, (kind, series)) in series.enumerate() {
+            if index.is_none_or(|selected| selected == i) {
+                found = true;
+                edit(kind, series)?;
             }
         }
-        Ok(Some(Value::Empty))
+        if !found {
+            return Err(missing_chart());
+        }
+        if &chart != original {
+            self.write_drawing_command(Command::SetShapeKind {
+                slide, shape, kind: Box::new(ShapeKind::Chart(Box::new(chart))),
+            })?;
+        }
+        Ok(())
     }
 
     fn update_labels(
@@ -544,6 +564,43 @@ impl WorksheetHost<'_> {
             kind: Box::new(ShapeKind::Chart(Box::new(chart))),
         })
     }
+}
+
+fn set_auto_text(series: &mut Series, enabled: bool) -> Result<(), HostError> {
+    let labels = series.labels.as_ref().ok_or_else(unavailable)?;
+    let mut positions: std::collections::BTreeMap<_, _> = labels.points.iter().enumerate()
+        .map(|(slot, point)| (point.index, slot)).collect();
+    let mut changes = Vec::new();
+    let mut bytes = 0usize;
+    for index in label_indexes(series) {
+        let existing = positions.get(&index).map(|&slot| &labels.points[slot]);
+        if existing.is_some_and(|p| p.text.is_some()) != enabled {
+            continue;
+        }
+        if changes.len() >= super::super::MAX_CELL_WRITES {
+            return Err(HostError::new(7, "Data label edit limit exceeded"));
+        }
+        let text = if enabled {
+            None
+        } else {
+            let text = display_label(series, labels, existing, index, label_flags(labels, existing));
+            bytes = bytes.saturating_add(text.len());
+            if bytes > super::super::MAX_CELL_TEXT_BYTES {
+                return Err(HostError::new(14, "Data label text limit exceeded"));
+            }
+            Some(vec![LabelPiece::Text(text)])
+        };
+        changes.push((index, text));
+    }
+    let labels = series.labels.as_mut().ok_or_else(unavailable)?;
+    for (index, text) in changes {
+        if let Some(slot) = positions.remove(&index) {
+            labels.points[slot].text = text;
+        } else {
+            labels.points.push(PointLabel { index, text, ..Default::default() });
+        }
+    }
+    Ok(())
 }
 
 fn label_indexes(series: &Series) -> impl Iterator<Item = usize> + '_ {
