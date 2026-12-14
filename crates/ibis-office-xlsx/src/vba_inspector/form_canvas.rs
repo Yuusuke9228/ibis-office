@@ -178,6 +178,38 @@ fn control_event_offset(source: &str, control: &str) -> Option<usize> {
         })
 }
 
+// A double-click requests the default event. F7 remains navigation-only.
+fn default_handler(source: &str, control: &str, kind: u16) -> Option<(Option<String>, usize)> {
+    let event = match kind {
+        12 | 14 | 17 | 21 | 24 | 26..=28 => "Click",
+        16 | 18 | 23 | 25 | 47 | 57 => "Change",
+        _ => return None,
+    };
+    let name = format!("{control}_{event}");
+    if let Some((_, offset)) = super::completion::procedure_outline(source)
+        .into_iter()
+        .find(|(candidate, _)| candidate.to_lowercase() == name.to_lowercase())
+    {
+        return Some((None, offset));
+    }
+    // Never interpolate an unchecked workbook-provided site name into source.
+    crate::vba_host::validate_control_name(control).ok()?;
+    let newline = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut draft = source.to_owned();
+    if !draft.is_empty() {
+        if !draft.ends_with('\n') {
+            draft.push_str(newline);
+        }
+        draft.push_str(newline);
+    }
+    draft.push_str(&format!("Private Sub {name}(){newline}    "));
+    let cursor = draft.len();
+    draft.push_str(newline);
+    draft.push_str("End Sub");
+    draft.push_str(newline);
+    Some((Some(draft), cursor))
+}
+
 pub(super) fn render(
     panel: &VbaInspector,
     design: &FormDesign,
@@ -295,7 +327,12 @@ pub(super) fn render(
             tile_view.cursor_move().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |editor, event: &MouseDownEvent, window, cx| {
-                    editor.begin_form_design_drag(site, scale, event.position, window, cx);
+                    if event.click_count == 2 {
+                        editor.open_form_default_handler(site, window, cx);
+                        cx.stop_propagation();
+                    } else {
+                        editor.begin_form_design_drag(site, scale, event.position, window, cx);
+                    }
                 }),
             )
         };
@@ -306,6 +343,43 @@ pub(super) fn render(
 
 #[ibis_office_macros::editor_ext(VbaFormCanvasExt)]
 impl SlideEditor {
+    fn open_form_default_handler(&mut self, site: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() {
+            return;
+        }
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        let Some(module) = panel.modules.get(panel.selected) else { return };
+        if module.read_only || panel.debug_run.is_some() {
+            return;
+        }
+        let Some(Ok(design)) = &module.design else { return };
+        let Some(control) = design.sites.get(site) else { return };
+        let handler = default_handler(&panel.code.read(cx).value(), &control.name, control.kind);
+        panel.select_site(site, window, cx);
+        let Some((replacement, offset)) = handler else {
+            self.show_selected_form_code(window, cx);
+            return;
+        };
+        panel.form_canvas.drag = None;
+        panel.form_canvas.in_front = false;
+        panel.workspace.reveal_code(
+            |window, cx| {
+                panel.code.update(cx, |editor, cx| {
+                    if let Some(source) = &replacement {
+                        editor.replace_all(source.clone(), window, cx);
+                    }
+                    let position = editor.text().offset_to_position(offset);
+                    editor.set_cursor_position(position, window, cx);
+                    editor.focus(window, cx);
+                });
+            },
+            window,
+            cx,
+        );
+        panel.store_draft(cx);
+        cx.notify();
+    }
+
     pub(super) fn show_selected_form_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
@@ -468,6 +542,72 @@ mod tests {
         ] {
             assert_eq!(super::is_view_object(&gpui_kit::Keystroke::parse(key).unwrap()), expected, "{key}");
         }
+    }
+
+    #[test]
+    fn vba_designer_open_default_event_keeps_unsaved_code_across_module_navigation() {
+        use super::VbaFormCanvasExtPrivate as _;
+        use super::super::{form::{ControlEdit, NewControl}, inspect_project, writer};
+        use crate::ext::*;
+        use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
+        use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, size};
+        use ibis_formats::Kind;
+        use std::sync::Arc;
+
+        static DRIVER: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &DRIVER)];
+        app_hooks::register(app_hooks::AppHooks { app_init: gpui_kit::component::init, drivers: &DRIVERS });
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let home = app.open_window(size(px(900.), px(600.)), |window, cx| {
+            cx.new(|cx| SlideEditor::new(ibis_formats::blank(Kind::Workbook), window, cx))
+        }).unwrap();
+        let project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form).unwrap();
+        let project = writer::edit_form_controls(
+            project, "UserForm1", &ControlEdit::Append(NewControl::CommandButton),
+        ).unwrap();
+        let modules = inspect_project(project).unwrap();
+        let index = modules.iter().position(|module| module.name == "UserForm1").unwrap();
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                editor.open_vba_inspector(window, cx);
+                let panel = editor.wb_mut().panels.vba_inspector.as_mut().unwrap();
+                panel.modules = modules;
+                panel.selected = 0;
+                assert!(panel.select_module(index, window, cx));
+                panel.code.update(cx, |code, cx| code.set_value("' unsaved", window, cx));
+                editor.open_form_default_handler(0, window, cx);
+                let panel = editor.wb_mut().panels.vba_inspector.as_mut().unwrap();
+                let draft = panel.modules[index].draft.clone().unwrap();
+                assert!(draft.starts_with("' unsaved"));
+                assert!(draft.contains("Private Sub CommandButton1_Click()"));
+                assert!(panel.select_module(0, window, cx));
+                assert!(panel.select_module(index, window, cx));
+                editor.open_form_default_handler(0, window, cx);
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                assert_eq!(panel.code.read(cx).value().as_str(), draft);
+            }).unwrap();
+        });
+    }
+
+    #[test]
+    fn form_designer_default_handler_preserves_drafts_and_reuses_exact_procedures() {
+        let before = "' 日本語\r\nPrivate Sub Input1_Enter()\r\nEnd Sub";
+        let (Some(after), cursor) = super::default_handler(before, "Input1", 23).unwrap() else {
+            panic!("expected Change handler");
+        };
+        assert!(after.starts_with(before));
+        assert!(after[..cursor].ends_with("\r\n\r\nPrivate Sub Input1_Change()\r\n    "));
+        assert_eq!(&after[cursor..], "\r\nEnd Sub\r\n");
+        assert_eq!(super::default_handler(&after, "input1", 23), Some((None, after.find("Input1_Change").unwrap())));
+        for (kind, event) in [(17, "Click"), (24, "Click"), (25, "Change"), (57, "Change")] {
+            let (Some(text), _) = super::default_handler("", "Item1", kind).unwrap() else { panic!() };
+            assert!(text.starts_with(&format!("Private Sub Item1_{event}()\n")));
+            ibis_vba::parse_module(&text).unwrap();
+        }
+        assert!(super::default_handler("", "Bad()\nEnd Sub", 17).is_none());
+        assert!(super::default_handler("", "Custom", 65535).is_none());
     }
 
     #[test]
