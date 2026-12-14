@@ -342,42 +342,25 @@ impl OpenWorkbooks {
         })
     }
 
-    pub(super) fn function_range(
+    pub(super) fn range_query(
         &self,
         handle: ObjectHandle,
-    ) -> Result<Option<super::worksheet_functions::FunctionRange<'_>>, HostError> {
+    ) -> Result<Option<super::range_query::RangeQuery<'_>>, HostError> {
         let Some((book, ObjectKind::Range(index, areas, view))) = self.object(handle) else {
             return Ok(None);
         };
         let opened = self.book(*book)?;
         let sheet = sheet(opened, *index)?;
         let model = opened.model.workbook.as_deref().expect("validated at open");
-        Ok(Some(super::worksheet_functions::FunctionRange {
+        Ok(Some(super::range_query::RangeQuery {
             source: super::RangeSheet::OpenWorkbook { book: *book, index: *index },
             default_style: model.default_style.as_ref(),
             sheet,
-            reference: ibis_calc::formula::SheetRef {
-                first: model.sheets[*index].name.clone(),
-                last: None,
-                book: Some(opened.name.clone()),
-                path: None,
-            },
+            sheet_name: &model.sheets[*index].name,
+            workbook_name: Some(&opened.name),
             areas: Arc::clone(areas),
             view: *view,
         }))
-    }
-
-    pub(super) fn range_operand(
-        &self,
-        handle: ObjectHandle,
-    ) -> Result<Option<(super::RangeSheet, Arc<[CellRange]>)>, HostError> {
-        let Some((book, kind)) = self.object(handle) else { return Ok(None) };
-        let ObjectKind::Range(index, areas, _) = kind else { return Ok(None) };
-        sheet(self.book(*book)?, *index)?;
-        Ok(Some((
-            super::RangeSheet::OpenWorkbook { book: *book, index: *index },
-            Arc::clone(areas),
-        )))
     }
 
     pub(super) fn combined_range(

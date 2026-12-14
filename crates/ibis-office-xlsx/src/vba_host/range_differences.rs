@@ -145,8 +145,8 @@ impl WorksheetHost<'_> {
                 "Differences requires a single comparison cell",
             ));
         };
-        let range = self.function_range(handle)?;
-        let comparison = self.function_range(*comparison)?;
+        let range = self.range_query(handle)?;
+        let comparison = self.range_query(*comparison)?;
         let &[area] = &*comparison.areas else {
             return Err(HostError::new(
                 1004,

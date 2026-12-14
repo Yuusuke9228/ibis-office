@@ -44,6 +44,8 @@ mod form_controls;
 pub(crate) use form_controls::validate_control_name;
 #[path = "vba_host/range_differences.rs"]
 mod range_differences;
+#[path = "vba_host/range_query.rs"]
+mod range_query;
 #[path = "vba_host/range_autofit.rs"]
 mod range_autofit;
 #[path = "vba_host/range_goal_seek.rs"]
@@ -5429,15 +5431,11 @@ impl WorksheetHost<'_> {
             .filter(|value| **value != Value::Missing)
             .map(|value| match value {
                 Value::Object(handle) => {
-                    if let Some(external) = self.ranges.opened_workbooks.range_operand(*handle)? {
-                        return Ok(external);
-                    }
-                    let range = self.range(*handle)?;
+                    let range = self.range_query(*handle)?;
                     if range.view == RangeView::Areas {
                         return Err(HostError::new(13, format!("{method} requires Ranges")));
                     }
-                    self.sheet(range.worksheet)?;
-                    Ok((RangeSheet::Current(range.worksheet), range.areas))
+                    Ok((range.source, range.areas))
                 }
                 Value::Nothing => Err(HostError::new(91, "Object variable not set")),
                 _ => Err(HostError::new(13, format!("{method} requires Ranges"))),
@@ -5788,7 +5786,7 @@ impl WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        let range = self.function_range(handle)?;
+        let range = self.range_query(handle)?;
         let source = range.source;
         let area = range.areas[0];
         let (search, after, reverse) = if name == "find" {
@@ -5873,7 +5871,7 @@ impl WorksheetHost<'_> {
         let (start_area, row, column) = match after {
             None | Some(Value::Missing) => (0, area.first_row, area.first_column),
             Some(Value::Object(handle)) => {
-                let after = self.function_range(*handle)?;
+                let after = self.range_query(*handle)?;
                 let [cell] = after.areas.as_ref() else {
                     return Err(HostError::new(
                         1004,
@@ -6040,7 +6038,7 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let mut checks = self.range_combination_checks;
-        let range = self.function_range(handle)?;
+        let range = self.range_query(handle)?;
         let source = range.source;
         let areas = Self::special_cell_areas(range.sheet, &range.areas, arguments, &mut checks)?;
         self.range_combination_checks = checks;

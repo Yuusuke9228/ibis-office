@@ -2,11 +2,11 @@
 
 use ibis_calc::{
     eval::{Book, Ctx, Stored, Value as CalcValue, evaluate_cell, to_number},
-    formula::{AreaRef, Corner, Expr, SheetRef},
+    formula::{AreaRef, Corner, Expr},
 };
 use ibis_doc_model::{CellError, CellValue, sheet_calc::BookView};
 use ibis_vba::{HostError, Value, VbaArray};
-use std::sync::Arc;
+use super::range_query::RangeQuery;
 
 use super::worksheet_function_catalog as catalog;
 
@@ -158,19 +158,10 @@ fn holiday_argument(function: &str) -> Option<usize> {
     }
 }
 
-pub(super) struct FunctionRange<'a> {
-    pub(super) source: RangeSheet,
-    pub(super) default_style: Option<&'a ibis_doc_model::CellStyle>,
-    pub(super) sheet: &'a ibis_doc_model::Sheet,
-    pub(super) reference: SheetRef,
-    pub(super) areas: Arc<[ibis_doc_model::CellRange]>,
-    pub(super) view: RangeView,
-}
-
-fn holiday_range_cell_count(book: &BookView<'_>, range: &FunctionRange<'_>) -> Result<u64, HostError> {
+fn holiday_range_cell_count(book: &BookView<'_>, range: &RangeQuery<'_>) -> Result<u64, HostError> {
     let sheet = match range.source {
         RangeSheet::Current(id) => book.index_of_slide(id),
-        RangeSheet::OpenWorkbook { .. } => book.external_reference(&range.reference).map(|(first, _)| first),
+        RangeSheet::OpenWorkbook { .. } => book.external_reference(&range.reference()).map(|(first, _)| first),
     }
         .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
     let (used_rows, used_columns) = book.extent(sheet);
@@ -410,7 +401,7 @@ impl WorksheetHost<'_> {
         if function == "PHONETIC" {
             let result = match &arguments[0] {
                 Value::Object(handle) => {
-                    let range = self.function_range(*handle)?;
+                    let range = self.range_query(*handle)?;
                     if let [area] = range.areas.as_ref() {
                         let sheet = range.sheet;
                         let value = sheet.cell(area.first_row, area.first_column).map_or("", |cell| {
@@ -489,7 +480,7 @@ impl WorksheetHost<'_> {
                     || holiday == Some(index))
                     && let Value::Object(handle) = value
                 {
-                    let range = self.function_range(*handle)?;
+                    let range = self.range_query(*handle)?;
                     let cells = if holiday == Some(index) {
                         holiday_range_cell_count(&book, &range)?
                     } else {
@@ -632,7 +623,7 @@ impl WorksheetHost<'_> {
 
     fn matrix_dimensions(&self, value: &Value) -> Result<Option<(u64, u64)>, HostError> {
         let dimensions = match value {
-            Value::Object(handle) => match self.function_range(*handle)?.areas.as_ref() {
+            Value::Object(handle) => match self.range_query(*handle)?.areas.as_ref() {
                 [area] => (
                     u64::from(area.last_row - area.first_row + 1),
                     u64::from(area.last_column - area.first_column + 1),
@@ -668,7 +659,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(449, "Index requires a range or array"));
         };
         let range = match first {
-            Value::Object(handle) => Some(self.function_range(*handle)?.source),
+            Value::Object(handle) => Some(self.range_query(*handle)?.source),
             Value::Array(array) if (1..=2).contains(&array.bounds().len()) && end < 4 => None,
             _ => return Err(HostError::new(13, "Invalid Index range or array")),
         };
@@ -678,7 +669,7 @@ impl WorksheetHost<'_> {
         for position in &arguments[1..] {
             if matches!(position, Value::Array(_))
                 || matches!(position, Value::Object(handle)
-                    if self.function_range(*handle)?.areas.iter().map(|area| super::range_count(*area)).sum::<u64>() != 1)
+                    if self.range_query(*handle)?.areas.iter().map(|area| super::range_count(*area)).sum::<u64>() != 1)
             {
                 return Err(HostError::new(13, "An Index position must be scalar"));
             }
@@ -730,25 +721,6 @@ impl WorksheetHost<'_> {
         cell_result(ctx.cell_result(result), "INDEX", throw_cell_errors)
     }
 
-    pub(super) fn function_range(&self, handle: ibis_vba::ObjectHandle) -> Result<FunctionRange<'_>, HostError> {
-        if let Some(range) = self.ranges.opened_workbooks.function_range(handle)? {
-            return Ok(range);
-        }
-        let range = self.range(handle)?;
-        let name = ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation())
-            .find_map(|(id, name)| (id == Some(range.worksheet)).then_some(name))
-            .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
-        Ok(FunctionRange {
-            source: RangeSheet::Current(range.worksheet),
-            default_style: self.staged.presentation().workbook.as_ref()
-                .and_then(|workbook| workbook.default_style.as_ref()),
-            sheet: self.sheet(range.worksheet)?,
-            reference: SheetRef { first: name.to_owned(), last: None, book: None, path: None },
-            areas: range.areas,
-            view: range.view,
-        })
-    }
-
     fn function_argument(
         &self,
         value: &Value,
@@ -756,7 +728,7 @@ impl WorksheetHost<'_> {
         scalar: impl Fn(&Value) -> Expr,
     ) -> Result<Expr, HostError> {
         if let Value::Object(handle) = value {
-            let range = self.function_range(*handle)?;
+            let range = self.range_query(*handle)?;
             if range.view == RangeView::Areas {
                 return Err(HostError::new(
                     13,
@@ -771,7 +743,7 @@ impl WorksheetHost<'_> {
                     column_fixed: true,
                 };
                 Expr::Ref(AreaRef {
-                    sheet: Some(range.reference.clone()),
+                    sheet: Some(range.reference()),
                     start: corner(area.first_row, area.first_column),
                     end: corner(area.last_row, area.last_column),
                     whole_columns: range.view == RangeView::Columns,
