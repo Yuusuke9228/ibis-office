@@ -5823,15 +5823,20 @@ fn to_lsp(rope: &ropey::Rope, range: &Range<usize>) -> lsp_types::Range {
     )
 }
 
-// String arguments normally have no definition. Application.Run is an
-// exception only when the complete macro name is a single static argument.
-fn run_literal(source: &str, offset: usize) -> Option<(Range<usize>, String, bool)> {
+// Only a statically known macro argument is navigable. Key sequences,
+// menu captions and time expressions may contain the same text.
+fn callback_literal(source: &str, offset: usize) -> Option<(Range<usize>, String, &'static str)> {
     use TokenKind::{Punctuation, Text, Word};
     let (start, line) = logical_line_at(source, offset)?;
     let tokens = tokenize(line).ok()?;
     let index = tokens.iter().position(|token| matches!(token.kind, Text(_))
         && (start + token.range.start..start + token.range.end).contains(&offset))?;
-    let run = tokens[..index].iter().rposition(|t| matches!(&t.kind, Word(w) if w.eq_ignore_ascii_case("run")))?;
+    let (run, method, position) = tokens[..index].iter().enumerate().rev().find_map(|(i, t)| {
+        let Word(word) = t.kind else { return None };
+        ["run", "ontime", "onkey", "onundo", "onrepeat"].into_iter()
+            .find(|key| word.eq_ignore_ascii_case(key))
+            .map(|method| (i, method, usize::from(method != "run")))
+    })?;
     let qualified = match tokens.get(run.wrapping_sub(1)).map(|t| &t.kind) {
         Some(Punctuation('.')) => {
             if run < 2 || !matches!(&tokens[run - 2].kind, Word(w) if w.eq_ignore_ascii_case("application"))
@@ -5844,19 +5849,33 @@ fn run_literal(source: &str, offset: usize) -> Option<(Range<usize>, String, boo
         Some(Punctuation('!')) => return None,
         _ => false,
     };
-    let from = run + 1 + usize::from(matches!(tokens[run + 1].kind, Punctuation('(')));
+    let mut from = run + 1 + usize::from(matches!(tokens[run + 1].kind, Punctuation('(')));
     let mut depth = 0;
+    let mut argument = 0;
     let mut end = from;
     while let Some(token) = tokens.get(end) {
         match token.kind {
             Punctuation('(') => depth += 1,
             Punctuation(')') if depth > 0 => depth -= 1,
-            TokenKind::EndLine | TokenKind::EndFile | Punctuation(',' | ')' | ':') => break,
+            Punctuation(',') if depth == 0 && end < index => {
+                argument += 1;
+                from = end + 1;
+            }
+            Punctuation(',') if depth == 0 => break,
+            TokenKind::EndLine | TokenKind::EndFile | Punctuation(')' | ':') => break,
             _ => {}
         }
         end += 1;
     }
-    if !(from..end).contains(&index) { return None; }
+    if !(from..end).contains(&index) || depth != 0 { return None; }
+    if let Word(key) = tokens[from].kind
+        && matches!(tokens.get(from + 1)?.kind, TokenKind::Operator(":="))
+    {
+        if method == "run" || !key.eq_ignore_ascii_case("procedure") { return None; }
+        from += 2;
+    } else if argument != position {
+        return None;
+    }
     let mut constants = FormConstants::default();
     if tokens[from..end].iter().any(|t| matches!(t.kind, Word(_)))
         && let Some(body) = procedure_body_at(source, offset)
@@ -5872,7 +5891,7 @@ fn run_literal(source: &str, offset: usize) -> Option<(Range<usize>, String, boo
     if name.contains('!') {
         return None;
     }
-    Some((origin, name.to_lowercase(), qualified))
+    Some((origin, name.to_lowercase(), if qualified { "application" } else { method }))
 }
 
 fn definition_link(
@@ -5891,7 +5910,7 @@ fn definition_link(
             target_selection_range: target,
         });
     }
-    let literal = run_literal(&text, offset);
+    let literal = callback_literal(&text, offset);
     let symbols = project_symbols(&text, offset, &context.project);
     let current = |symbol: &Symbol| {
         (
@@ -5905,8 +5924,7 @@ fn definition_link(
             to_lsp(&module.source, &symbol.range),
         )
     };
-    if let Some((origin, name, qualified)) = literal {
-        let receiver = if qualified { "application" } else { "run" };
+    if let Some((origin, name, receiver)) = literal {
         if symbols.declaration(receiver).is_some() || symbols.procedures.contains_key(receiver) {
             return None;
         }
@@ -7849,6 +7867,24 @@ End Function
         assert_eq!(class.target_range.start.line, 1);
         let form = link_at("Dim dialog As EntryForm", "EntryForm").unwrap();
         assert_eq!(form.target_uri.as_str(), "vba://project-module/5");
+        for call in [
+            r#"Application.OnTime TimeSerial(9, 30, 0), "Helpers.Build""#,
+            r#"Call Application.OnTime(Procedure:="Helpers.Build", EarliestTime:=Now)"#,
+            r#"OnKey "^k", "Helpers.Build""#,
+            r#"Application.OnRepeat "Repeat", "Helpers.Build""#,
+            r#"Application.OnUndo "Undo", "Helpers.Build""#,
+        ] {
+            assert_eq!(link_at(call, "Build").unwrap().target_uri.as_str(), "vba://project-module/1");
+        }
+        for call in [
+            r#"Application.OnUndo "Helpers.Build", "Main""#,
+            r#"Application.OnTime Now, "Main", LatestTime:="Helpers.Build""#,
+            r#"other.OnTime Now, "Helpers.Build""#,
+            r#"Application.OnKey "^j", "Helpers.Build" & suffix"#,
+            "Dim OnTime As Variant\nOnTime Now, \"Helpers.Build\"",
+        ] {
+            assert!(link_at(call, "Build").is_none(), "{call}");
+        }
         let folded = link_at("Const owner = \"Help\" & \"ers.\"\nCall Application.Run(owner & (\"Bu\" & \"ild\"), 1)", "ild").unwrap();
         assert_eq!(folded.target_uri.as_str(), "vba://project-module/1");
         assert!(link_at("Application.Run \"Helpers.Build\", \"Helpers.Build\"", "Build").is_none());
