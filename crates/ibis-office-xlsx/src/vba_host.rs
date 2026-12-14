@@ -5784,10 +5784,12 @@ impl WorksheetHost<'_> {
 
     fn find_in_range(
         &mut self,
-        range: &RangeObject,
+        handle: ObjectHandle,
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        let range = self.function_range(handle)?;
+        let source = range.source;
         let area = range.areas[0];
         let (search, after, reverse) = if name == "find" {
             if arguments.len() > FIND_PARAMETERS.len() {
@@ -5871,14 +5873,14 @@ impl WorksheetHost<'_> {
         let (start_area, row, column) = match after {
             None | Some(Value::Missing) => (0, area.first_row, area.first_column),
             Some(Value::Object(handle)) => {
-                let after = self.range(*handle)?;
+                let after = self.function_range(*handle)?;
                 let [cell] = after.areas.as_ref() else {
                     return Err(HostError::new(
                         1004,
                         "After must be a single cell in the search range",
                     ));
                 };
-                if after.worksheet != range.worksheet
+                if after.source != source
                     || after.view != RangeView::Cells
                     || range_count(*cell) != 1
                 {
@@ -5915,20 +5917,14 @@ impl WorksheetHost<'_> {
         let mut work = self.find_work;
         let mut matched = None;
         let mut best_rank = None;
-        let sheet = self.sheet(range.worksheet)?;
+        let sheet = range.sheet;
         let format_only = search.text.is_empty() && search.format.is_some();
         let format_cost = search
             .format
             .as_ref()
             .map_or(0, |format| format.inspection_cost());
         let fallback_style = CellStyle::default();
-        let default_style = self
-            .staged
-            .presentation()
-            .workbook
-            .as_ref()
-            .and_then(|book| book.default_style.as_ref())
-            .unwrap_or(&fallback_style);
+        let default_style = range.default_style.unwrap_or(&fallback_style);
         let default_font = default_style
             .font
             .as_deref()
@@ -6033,7 +6029,7 @@ impl WorksheetHost<'_> {
             self.ranges.last_find = Some(search);
         }
         match matched {
-            Some(cell) => self.register_range(range.worksheet, Arc::from([cell]), RangeView::Cells),
+            Some(cell) => self.register_combined_range(source, vec![cell]),
             None => Ok(Some(Value::Nothing)),
         }
     }
@@ -10034,6 +10030,9 @@ impl Host for WorksheetHost<'_> {
             };
         }
         if let Some(class) = self.ranges.opened_workbooks.class(object) {
+            if class == "Range" && matches!(name, "find" | "findnext" | "findprevious") {
+                return self.find_in_range(object, name, arguments);
+            }
             if class == "Range" && name == "specialcells" {
                 return self.special_cells(object, arguments);
             }
@@ -10525,7 +10524,7 @@ impl Host for WorksheetHost<'_> {
             return self.range_item(&range, arguments);
         }
         if matches!(name, "find" | "findnext" | "findprevious") && range.view != RangeView::Areas {
-            return self.find_in_range(&range, name, arguments);
+            return self.find_in_range(object, name, arguments);
         }
         if name == "specialcells" && range.view != RangeView::Areas {
             return self.special_cells(object, arguments);

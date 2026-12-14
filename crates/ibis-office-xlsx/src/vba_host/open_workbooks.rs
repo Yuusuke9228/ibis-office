@@ -349,6 +349,7 @@ impl OpenWorkbooks {
         let model = opened.model.workbook.as_deref().expect("validated at open");
         Ok(Some(super::worksheet_functions::FunctionRange {
             source: super::RangeSheet::OpenWorkbook { book: *book, index: *index },
+            default_style: model.default_style.as_ref(),
             sheet,
             reference: ibis_calc::formula::SheetRef {
                 first: model.sheets[*index].name.clone(),
@@ -1472,26 +1473,68 @@ End Sub
         assert_eq!(caller.undo_len(), 0);
     }
 
-    #[test]
-    fn vba_open_workbooks_read_saved_protection_without_unlocking_the_source() {
+    fn assert_external_query(seed: &str, query: &str, expected: &[&str]) {
         let dir = tempfile::tempdir().unwrap();
         let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut report = Document::new(source.presentation);
         let sheet = report.presentation().slides[0].id;
-        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
-    ActiveSheet.Protect AllowFiltering:=True, AllowFormattingRows:=True, Scenarios:=False
-    ActiveSheet.EnableSelection = xlUnlockedCells
-    ThisWorkbook.Protect Structure:=True
-End Sub"#, "Seed", &[]).unwrap();
+        let setup = format!("Sub Seed()\n{seed}\nEnd Sub");
+        run_workbook_macro(&mut report, sheet, &setup, "Seed", &[]).unwrap();
         let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
-        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
+        let path = dir.path().join("Data.xlsx");
+        fs::write(&path, &bytes).unwrap();
         let mut local = Document::new(blank(Kind::Workbook));
         local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
         let id = local.presentation().slides[0].id;
-        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
+        let code = format!(r#"Sub Query()
     Dim book As Workbook, data As Worksheet
     Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
     Set data = book.Worksheets(1)
+{query}
+End Sub"#);
+        let output = run_workbook_macro(&mut local, id, &code, "Query", &[]).unwrap();
+        assert_eq!(output.immediate_output, expected);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_find_continuation_keeps_workbook_identity_and_validates_after() {
+        assert_external_query(
+            r#"
+    Range("A1") = "key"
+    Range("A2") = "keyboard"
+    Range("B2") = "KEY"
+"#,
+            r#"
+    Range("A2") = "key"
+    Dim source As Range, hit As Range
+    Set source = data.Range("A1:B2")
+    Set hit = source.Find(What:="key", After:=data.Range("A1"), LookAt:=xlWhole, SearchOrder:=xlByRows)
+    Debug.Print hit.Address, hit.Parent.Parent.Name
+    Set hit = source.FindNext(hit)
+    Debug.Print hit.Address, source.FindPrevious(hit).Address
+    On Error Resume Next
+    Set hit = source.Find("key", Range("A1"))
+    Debug.Print Err.Number
+    Err.Clear
+    Set hit = Range("A1:B2").Find("key", data.Range("A1"))
+    Debug.Print Err.Number
+    On Error GoTo 0
+    book.Close False
+"#,
+            &["$B$2\tData.xlsx", "$A$1\t$B$2", "1004", "1004"],
+        );
+    }
+
+    #[test]
+    fn vba_open_workbooks_read_saved_protection_without_unlocking_the_source() {
+        assert_external_query(
+            r#"
+    ActiveSheet.Protect AllowFiltering:=True, AllowFormattingRows:=True, Scenarios:=False
+    ActiveSheet.EnableSelection = xlUnlockedCells
+    ThisWorkbook.Protect Structure:=True
+"#,
+            r#"
     Debug.Print book.ProtectStructure, book.ProtectWindows
     Debug.Print data.ProtectContents, data.ProtectDrawingObjects, data.ProtectScenarios, data.EnableSelection
     Dim flags As Object
@@ -1506,34 +1549,21 @@ End Sub"#, "Seed", &[]).unwrap();
     On Error Resume Next
     Debug.Print flags.AllowFiltering
     Debug.Print Err.Number
-End Sub"#, "Query", &[]).unwrap();
-        assert_eq!(output.immediate_output, [
-            "True\tFalse", "True\tTrue\tFalse\t1", "True\tTrue\tFalse", "450", "91",
-        ]);
-        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
+"#,
+            &["True\tFalse", "True\tTrue\tFalse\t1", "True\tTrue\tFalse", "450", "91",],
+        );
     }
 
     #[test]
     fn vba_open_workbooks_pass_qualified_external_ranges_to_worksheet_functions() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        let mut report = Document::new(source.presentation);
-        let sheet = report.presentation().slides[0].id;
-        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+        assert_external_query(
+            r#"
     Range("A1") = 5
     Range("A2") = 7
     Range("B1") = 3
     Range("B2") = 2
-End Sub"#, "Seed", &[]).unwrap();
-        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
-        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
-        let mut local = Document::new(blank(Kind::Workbook));
-        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
-        let id = local.presentation().slides[0].id;
-        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
-    Dim book As Workbook, data As Worksheet
-    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
-    Set data = book.Worksheets(1)
+"#,
+            r#"
     Range("A1:A2") = 100
     Debug.Print WorksheetFunction.Sum(data.Range("A1:A2"), Range("A1"))
     Debug.Print Application.Sum(data.Range("B1,A2"))
@@ -1546,33 +1576,20 @@ End Sub"#, "Seed", &[]).unwrap();
     On Error Resume Next
     Debug.Print Application.Sum(hit)
     Debug.Print Err.Number
-End Sub"#, "Query", &[]).unwrap();
-        assert_eq!(output.immediate_output, [
-            "112", "10", "29", "7", "$B$2\t2\tData.xlsx", "91",
-        ]);
-        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
+"#,
+            &["112", "10", "29", "7", "$B$2\t2\tData.xlsx", "91",],
+        );
     }
 
     #[test]
     fn vba_open_workbooks_retain_source_for_special_cells_and_axis_differences() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        let mut report = Document::new(source.presentation);
-        let sheet = report.presentation().slides[0].id;
-        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+        assert_external_query(
+            r#"
     Range("A1:B2") = 4
     Range("B2").Formula = "=A1+1"
     Rows(2).Hidden = True
-End Sub"#, "Seed", &[]).unwrap();
-        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
-        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
-        let mut local = Document::new(blank(Kind::Workbook));
-        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
-        let id = local.presentation().slides[0].id;
-        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
-    Dim book As Workbook, data As Worksheet
-    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
-    Set data = book.Worksheets(1)
+"#,
+            r#"
     Dim source As Range, result As Range
     Set source = data.Range("A1:B2")
     Set result = source.SpecialCells(Type:=xlCellTypeFormulas, Value:=xlNumbers)
@@ -1589,34 +1606,21 @@ End Sub"#, "Seed", &[]).unwrap();
     Debug.Print Err.Number
     On Error GoTo 0
     book.Close False
-End Sub"#, "Query", &[]).unwrap();
-        assert_eq!(output.immediate_output, [
-            "$B$2\t5\tData.xlsx", "$A$1:$B$1", "3", "$B$2", "$B$2", "1004", "1004",
-        ]);
-        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
+"#,
+            &["$B$2\t5\tData.xlsx", "$A$1:$B$1", "3", "$B$2", "$B$2", "1004", "1004",],
+        );
     }
 
     #[test]
     fn vba_open_workbooks_read_outline_levels_and_hidden_axes_from_the_external_sheet() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        let mut report = Document::new(source.presentation);
-        let sheet = report.presentation().slides[0].id;
-        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+        assert_external_query(
+            r#"
     Rows(2).Group
     Rows(2).Hidden = True
     Columns(3).Group
     Columns(3).Hidden = True
-End Sub"#, "Seed", &[]).unwrap();
-        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
-        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
-        let mut local = Document::new(blank(Kind::Workbook));
-        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
-        let id = local.presentation().slides[0].id;
-        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
-    Dim book As Workbook, data As Worksheet
-    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
-    Set data = book.Worksheets(1)
+"#,
+            r#"
     Debug.Print data.Rows(2).Hidden, data.Rows(2).OutlineLevel, data.Rows(1).OutlineLevel
     Debug.Print data.Columns(3).Hidden, data.Columns(3).OutlineLevel, data.Columns(2).Hidden
     Debug.Print IsNull(data.Range("A1:A2").EntireRow.Hidden), IsNull(data.Range("B1:C1").EntireColumn.OutlineLevel)
@@ -1628,32 +1632,19 @@ End Sub"#, "Seed", &[]).unwrap();
     Debug.Print Err.Number
     On Error GoTo 0
     book.Close False
-End Sub"#, "Query", &[]).unwrap();
-        assert_eq!(output.immediate_output, [
-            "True\t2\t1", "True\t2\tFalse", "True\tTrue", "1004", "1004",
-        ]);
-        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
+"#,
+            &["True\t2\t1", "True\t2\tFalse", "True\tTrue", "1004", "1004",],
+        );
     }
 
     #[test]
     fn vba_open_workbooks_read_legacy_arrays_and_merges_from_the_external_sheet() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        let mut report = Document::new(source.presentation);
-        let sheet = report.presentation().slides[0].id;
-        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+        assert_external_query(
+            r#"
     Range("B1:C2").FormulaArray = "=3"
     Range("D2:E3").Merge
-End Sub"#, "Seed", &[]).unwrap();
-        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
-        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
-        let mut local = Document::new(blank(Kind::Workbook));
-        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
-        let id = local.presentation().slides[0].id;
-        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
-    Dim book As Workbook, data As Worksheet
-    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
-    Set data = book.Worksheets(1)
+"#,
+            r#"
     Debug.Print data.Range("C2").CurrentArray.Address, data.Range("C2").FormulaArray
     Debug.Print data.Range("C2").HasArray, IsNull(data.Range("A1:C2").HasArray)
     Debug.Print data.Range("E3").MergeArea.Address, IsNull(data.Range("D2:F3").MergeCells)
@@ -1665,11 +1656,9 @@ End Sub"#, "Seed", &[]).unwrap();
     Debug.Print Err.Number
     On Error GoTo 0
     book.Close False
-End Sub"#, "Query", &[]).unwrap();
-        assert_eq!(output.immediate_output, [
-            "$B$1:$C$2\t=3", "True\tTrue", "$D$2:$E$3\tTrue", "1004", "1004",
-        ]);
-        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
+"#,
+            &["$B$1:$C$2\t=3", "True\tTrue", "$D$2:$E$3\tTrue", "1004", "1004",],
+        );
     }
 
     #[test]

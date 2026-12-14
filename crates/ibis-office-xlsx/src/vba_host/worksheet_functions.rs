@@ -160,6 +160,7 @@ fn holiday_argument(function: &str) -> Option<usize> {
 
 pub(super) struct FunctionRange<'a> {
     pub(super) source: RangeSheet,
+    pub(super) default_style: Option<&'a ibis_doc_model::CellStyle>,
     pub(super) sheet: &'a ibis_doc_model::Sheet,
     pub(super) reference: SheetRef,
     pub(super) areas: Arc<[ibis_doc_model::CellRange]>,
@@ -739,6 +740,8 @@ impl WorksheetHost<'_> {
             .ok_or_else(|| HostError::new(1004, "Worksheet is unavailable"))?;
         Ok(FunctionRange {
             source: RangeSheet::Current(range.worksheet),
+            default_style: self.staged.presentation().workbook.as_ref()
+                .and_then(|workbook| workbook.default_style.as_ref()),
             sheet: self.sheet(range.worksheet)?,
             reference: SheetRef { first: name.to_owned(), last: None, book: None, path: None },
             areas: range.areas,
