@@ -10,6 +10,11 @@ type RestoreValue = Box<dyn FnOnce(&[super::ClassObject], &Session) -> Value + S
 type Variables = BTreeMap<String, (Type, bool, bool, RestoreValue)>;
 type Identities = BTreeMap<*const super::ClassInstance, usize>;
 
+enum Container {
+    Collection(Vec<(Option<RestoreValue>, RestoreValue)>),
+    Dictionary(i32, Vec<(RestoreValue, RestoreValue)>),
+}
+
 fn capture(
     value: &Value,
     depth: usize,
@@ -152,13 +157,17 @@ impl Session {
         if !self.open_forms.is_empty() {
             return None;
         }
-        self.suspended_dialog_variables()
+        self.suspend(false)
     }
 
     /// Transfer a dormant project along with its loaded UserForm instances.
     /// The host must separately retain the matching designer state and verify
     /// the project sources before restoring the instance fields.
     pub fn suspended_dialog_variables(&self) -> Option<impl FnOnce(&mut Self) + Send + use<>> {
+        self.suspend(true)
+    }
+
+    fn suspend(&self, containers: bool) -> Option<impl FnOnce(&mut Self) + Send + use<>> {
         use super::{ClassInstance, ClassObject, user_forms::State};
         use std::{cell::RefCell, rc::Rc};
         if !self.input_files.is_empty()
@@ -182,7 +191,11 @@ impl Session {
         // objects reachable through records, arrays, cycles and Static slots.
         let mut instances = self.open_forms.clone();
         for instance in self.objects.iter().filter_map(std::rc::Weak::upgrade) {
-            if instance.form_state.is_none() && self.classes.contains_key(&instance.class_name) {
+            if instance.form_state.is_none()
+                && (self.classes.contains_key(&instance.class_name)
+                    || containers
+                        && (instance.collection.is_some() || instance.dictionary.is_some()))
+            {
                 instances.push(ClassObject(instance, None));
             }
         }
@@ -220,7 +233,32 @@ impl Session {
                 .iter()
                 .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &ids)?)))
                 .collect::<Option<Vec<_>>>()?;
+            let container = if let Some(items) = &instance.collection {
+                let mut saved = Vec::new();
+                for entry in items.try_borrow().ok()?.iter() {
+                    let key = match &entry.key {
+                        Some(key) => Some(capture(key, 0, &mut budget, &ids)?),
+                        None => None,
+                    };
+                    saved.push((key, capture(&entry.value, 0, &mut budget, &ids)?));
+                }
+                Some(Container::Collection(saved))
+            } else if let Some(dict) = &instance.dictionary {
+                let dict = dict.try_borrow().ok()?;
+                let mut saved = Vec::new();
+                for (key, value) in &dict.entries {
+                    saved.push((
+                        capture(key, 0, &mut budget, &ids)?,
+                        capture(value, 0, &mut budget, &ids)?,
+                    ));
+                }
+                Some(Container::Dictionary(dict.comparison, saved))
+            } else {
+                None
+            };
             snapshots.push((
+                container,
+                instance.type_name.to_string(),
                 name,
                 is_default,
                 instance.form_load_order.get(),
@@ -243,16 +281,24 @@ impl Session {
             // Fields and Static locals can point to Me or a later instance.
             // Allocate all identities on this thread before binding any edges.
             let mut contents = Vec::with_capacity(snapshots.len());
-            for (name, is_default, order, lifetime, fields, properties) in snapshots {
-                let class = &session.classes[&name];
+            for (container, type_name, name, is_default, order, lifetime, fields, properties) in
+                snapshots
+            {
+                let module = if container.is_some() {
+                    super::Run::builtin_instance_module()
+                } else {
+                    session.classes[&name].module.clone()
+                };
                 let object = ClassObject(
                     Rc::new(ClassInstance {
                         class_name: name.clone(),
-                        type_name: class.name.clone(),
-                        module: class.module.clone(),
+                        type_name: Rc::from(type_name),
+                        module,
                         fields: RefCell::new(Slots::default()),
-                        collection: None,
-                        dictionary: None,
+                        collection: matches!(container, Some(Container::Collection(_)))
+                            .then(RefCell::default),
+                        dictionary: matches!(container, Some(Container::Dictionary(..)))
+                            .then(RefCell::default),
                         regexp: None,
                         user_forms_collection: false,
                         err_object: false,
@@ -273,10 +319,30 @@ impl Session {
                     session.open_forms.push(object.clone());
                 }
                 objects.push(object);
-                contents.push((fields, properties));
+                contents.push((fields, properties, container));
             }
             session.finalizers = finalizers.into_iter().map(|i| objects[i].clone()).collect();
-            for (form, (fields, properties)) in objects.iter().zip(contents) {
+            for (form, (fields, properties, container)) in objects.iter().zip(contents) {
+                match container {
+                    Some(Container::Collection(items)) => {
+                        *form.0.collection.as_ref().unwrap().borrow_mut() = items
+                            .into_iter()
+                            .map(|(key, value)| super::CollectionEntry {
+                                key: key.map(|k| k(&objects, session)),
+                                value: value(&objects, session),
+                            })
+                            .collect();
+                    }
+                    Some(Container::Dictionary(mode, entries)) => {
+                        let mut dict = form.0.dictionary.as_ref().unwrap().borrow_mut();
+                        dict.comparison = mode;
+                        dict.entries = entries
+                            .into_iter()
+                            .map(|(k, v)| (k(&objects, session), v(&objects, session)))
+                            .collect();
+                    }
+                    None => {}
+                }
                 *form.0.fields.borrow_mut() = restore(fields, &objects, session);
                 *form.0.statics.borrow_mut() = properties
                     .into_iter()
@@ -487,6 +553,46 @@ End Sub
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn dialog_preserves_collection_dictionary_cycles_keys_and_isolation() {
+        let source = r#"
+Private items As Collection
+Private lookup As Object
+Sub Init()
+    Set items = New Collection
+    Set lookup = CreateObject("Scripting.Dictionary")
+    lookup.CompareMode = vbTextCompare
+    items.Add lookup, "data"
+    items.Add 11
+    Set lookup("Loop") = items
+End Sub
+Sub Inspect()
+    Dim a As Object, b As Object
+    Set a = items("data")
+    Set b = lookup("LOOP")
+    Debug.Print a Is lookup, b Is items, items(2), lookup.Count
+    items.Remove 2
+End Sub
+"#;
+        let mut original = parse_module(source).unwrap().load().unwrap();
+        original.invoke("Init", &[]).unwrap();
+        let saved = original.suspended_dialog_variables().unwrap();
+        std::thread::spawn(move || {
+            let mut worker = parse_module(source).unwrap().load().unwrap();
+            saved(&mut worker);
+            assert_eq!(
+                worker.invoke("Inspect", &[]).unwrap().immediate_output,
+                ["True\tTrue\t11\t1"]
+            );
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            original.invoke("Inspect", &[]).unwrap().immediate_output,
+            ["True\tTrue\t11\t1"]
+        );
     }
 
     #[test]

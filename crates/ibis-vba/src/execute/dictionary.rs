@@ -7,8 +7,8 @@ const MAX_DICTIONARY_ITEMS: usize = 65_536;
 
 #[derive(Default)]
 pub(super) struct Dictionary {
-    entries: Vec<(Value, Value)>,
-    comparison: i32,
+    pub(super) entries: Vec<(Value, Value)>,
+    pub(super) comparison: i32,
 }
 
 impl Dictionary {
