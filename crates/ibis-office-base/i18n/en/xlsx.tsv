@@ -3295,6 +3295,16 @@ xlsx.vba-form-keep-focus-in-copy	Keep current focus on click in copy
 xlsx.vba-debug-change-on-copy	Debug Change event on copy
 xlsx.vba-debug-change-and-apply	Replay Change and apply workbook edits
 xlsx.vba-debug-no-change-handler	The selected sheet has no Change handler.
+xlsx.vba-live-event-next	Trace live event
+xlsx.vba-live-event-pending	Waiting for event
+xlsx.vba-live-event-cancel	Cancel tracing
+xlsx.vba-live-event-cancelled	Live event tracing canceled.
+xlsx.vba-live-selection-next	Trace next SelectionChange
+xlsx.vba-live-calculate-next	Trace next Calculate
+xlsx.vba-live-selection-armed	Waiting for the next selection change with a handler.
+xlsx.vba-live-calculate-armed	Waiting for the next calculation with a handler.
+xlsx.vba-live-selection-trace	Live SelectionChange trace
+xlsx.vba-live-calculate-trace	Live Calculate trace
 xlsx.vba-live-change-trace-next	Trace next live Change
 xlsx.vba-live-change-trace-cancel	Cancel live Change trace
 xlsx.vba-live-change-trace-armed	The next worksheet edit with a Change handler will be traced as it runs.

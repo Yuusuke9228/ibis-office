@@ -206,7 +206,7 @@ pub(crate) struct VbaInspector {
     project_search: Option<project_search::Panel>,
     output: Entity<TextareaState>,
     trace_display: bool,
-    live_change_trace: Option<AnyWindowHandle>,
+    live_event_trace: Option<(debugging::LiveEvent, AnyWindowHandle)>,
     debug_run: Option<crate::vba_editor::debugger::DebugRun>,
     debug_input: Option<crate::vba_editor::debug_input::Prompt>,
     debug_message: Option<crate::vba_editor::debug_input::MessagePrompt>,
@@ -462,7 +462,7 @@ impl SlideEditor {
             project_search: None,
             output,
             trace_display: false,
-            live_change_trace: None,
+            live_event_trace: None,
             debug_run: None,
             debug_input: None,
             debug_message: None,
@@ -1170,7 +1170,7 @@ impl SlideEditor {
         if self.wb_mut().panels.vba_events.take().is_some() {
             self.status = Some(text("_shell.workbook-macro-events-off"));
             if let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() {
-                panel.live_change_trace = None;
+                panel.live_event_trace = None;
                 panel.output.update(cx, |output, cx| {
                     output.set_value(text("_shell.workbook-macro-events-off"), window, cx)
                 });
@@ -1502,19 +1502,15 @@ impl SlideEditor {
             return;
         };
         events.runtime.set_selection(self.vba_current_selection());
-        let observer = if targets.iter().any(|(worksheet, target)| !target.is_empty() && events.has_change_handler_on(*worksheet)) {
-            self.wb_mut().panels.vba_inspector.as_mut()
-                .filter(|panel| panel.debug_run.is_none())
-                .and_then(|panel| panel.live_change_trace.take().map(|window| (window, panel.output.clone(), panel.breakpoints.clone())))
-        } else {
-            None
-        };
-        let mut trace = observer.as_ref().map(|(_, _, settings)| debugging::LiveChangeTrace::new(settings));
+        let mut observer = targets.iter().any(|(worksheet, target)| {
+            !target.is_empty() && events.has_change_handler_on(*worksheet)
+        }).then(|| debugging::Observation::take(
+            self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Change,
+        )).flatten();
         let mut failure = None;
         for (worksheet, target) in targets {
-            let result = if let Some(trace) = trace.as_mut().filter(|_| events.has_change_handler_on(worksheet)) {
-                trace.record_target(&self.document, worksheet, &target);
-                events.change_with_debugger(&mut self.document, worksheet, target, Some(trace))
+            let result = if let Some(trace) = observer.as_mut().filter(|_| events.has_change_handler_on(worksheet)) {
+                trace.dispatch(&mut events, &mut self.document, worksheet, target)
             } else {
                 events.change(&mut self.document, worksheet, target)
             };
@@ -1527,13 +1523,8 @@ impl SlideEditor {
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
-        if let Some((trace, (window, output, _))) = trace.zip(observer) {
-            let message = trace.into_output(failure.as_deref());
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |_, window, cx| {
-                    output.update(cx, |output, cx| output.set_value(message, window, cx));
-                });
-            });
+        if let Some(observer) = observer {
+            observer.publish(failure.as_deref(), cx);
         }
     }
 
@@ -1590,11 +1581,25 @@ impl SlideEditor {
             return;
         };
         events.runtime.set_selection(self.vba_current_selection());
+        let mut observer = sheets.iter().any(|&sheet| events.has_calculation_handler(sheet))
+            .then(|| debugging::Observation::take(
+                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Calculate,
+            )).flatten();
+        let mut failure = None;
         for sheet in sheets {
-            if let Err(error) = events.calculation(&mut self.document, sheet) {
-                self.status = Some(error.into());
+            let result = if let Some(trace) = observer.as_mut().filter(|_| events.has_calculation_handler(sheet)) {
+                trace.dispatch(&mut events, &mut self.document, sheet, Vec::new())
+            } else {
+                events.calculation(&mut self.document, sheet)
+            };
+            if let Err(error) = result {
+                self.status = Some(error.clone().into());
+                failure = Some(error);
                 break;
             }
+        }
+        if let Some(observer) = observer {
+            observer.publish(failure.as_deref(), cx);
         }
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
@@ -1726,7 +1731,17 @@ impl SlideEditor {
         };
         events.runtime.set_selection(self.vba_current_selection());
         let undo_before = self.document.undo_len();
-        let result = events.selection(&mut self.document, self.current_slide, &before, after);
+        let result = if !after.is_empty() && before != after && events.has_selection_handler(self.current_slide)
+            && let Some(mut observer) = debugging::Observation::take(
+                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Selection,
+            )
+        {
+            let result = observer.dispatch(&mut events, &mut self.document, self.current_slide, after);
+            observer.publish(result.as_ref().err().map(String::as_str), cx);
+            result
+        } else {
+            events.selection(&mut self.document, self.current_slide, &before, after)
+        };
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         if let Err(error) = result {
@@ -2417,15 +2432,30 @@ impl SlideEditor {
                             )
                             .child(
                                 crate::shell::chrome::action_button("vba-trace-live-change")
-                                    .label(text(if panel.live_change_trace.is_some() {
-                                        "xlsx.vba-live-change-trace-cancel"
+                                    .label(text(if panel.live_event_trace.is_some() {
+                                        "xlsx.vba-live-event-pending"
                                     } else {
-                                        "xlsx.vba-live-change-trace-next"
+                                        "xlsx.vba-live-event-next"
                                     }))
-                                    .disabled(self.is_read_only() || !self.vba_sheet_events_active() || panel.debug_run.is_some())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_live_change_trace(window, cx);
-                                    })),
+                                    .disabled(self.is_read_only() || self.wb().panels.vba_events.is_none() || panel.debug_run.is_some())
+                                    .dropdown_menu({
+                                        let owner = cx.entity().downgrade();
+                                        move |menu, window, cx| {
+                                            use debugging::LiveEvent;
+                                            let items: Vec<_> = [
+                                                ("xlsx.vba-live-change-trace-next", Some(LiveEvent::Change)),
+                                                ("xlsx.vba-live-selection-next", Some(LiveEvent::Selection)),
+                                                ("xlsx.vba-live-calculate-next", Some(LiveEvent::Calculate)),
+                                                ("xlsx.vba-live-event-cancel", None),
+                                            ].into_iter().map(|(key, event)| {
+                                                crate::shell::chrome::MenuItem::tr(key)
+                                                    .on(move |this, window, cx| {
+                                                        this.set_live_event_trace(event, window, cx);
+                                                    }).into()
+                                            }).collect();
+                                            crate::shell::chrome::fill_menu(menu.min_w(px(230.)), &items, &owner, window, cx)
+                                        }
+                                    }),
                             )
                         })
                         .child(
@@ -4450,25 +4480,7 @@ impl WorkbookEvents {
         worksheet: ibis_doc_model::SlideId,
         target: Vec<ibis_doc_model::CellRange>,
     ) -> Result<(), String> {
-        self.change_with_debugger(document, worksheet, target, None)
-    }
-
-    fn change_with_debugger(
-        &mut self,
-        document: &mut ibis_doc_model::Document,
-        worksheet: ibis_doc_model::SlideId,
-        target: Vec<ibis_doc_model::CellRange>,
-        debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
-    ) -> Result<(), String> {
-        if !self.enabled {
-            return Ok(());
-        }
-        self.runtime.dispatch_inner(
-            document,
-            worksheet,
-            WorkbookExecution::Event { procedures: ("Worksheet_Change", "Workbook_SheetChange"), target, amend: true },
-            &mut self.sheets, self.workbook.as_mut(), &mut self.enabled, debugger, None,
-        ).map(|_| ()).map_err(|error| error.to_string())
+        self.dispatch(document, worksheet, "Worksheet_Change", "Workbook_SheetChange", target, true)
     }
 
     fn workbook_callback(

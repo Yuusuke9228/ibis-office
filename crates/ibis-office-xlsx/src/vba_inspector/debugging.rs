@@ -38,15 +38,73 @@ struct DebugEdits {
     selection: Option<crate::vba_host::WorkbookSelection>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveEvent {
+    Change,
+    Selection,
+    Calculate,
+}
+
+impl LiveEvent {
+    fn procedures(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Change => ("Worksheet_Change", "Workbook_SheetChange"),
+            Self::Selection => ("Worksheet_SelectionChange", "Workbook_SheetSelectionChange"),
+            Self::Calculate => ("Worksheet_Calculate", "Workbook_SheetCalculate"),
+        }
+    }
+}
+
+pub(super) struct Observation {
+    trace: LiveEventTrace,
+    window: AnyWindowHandle,
+    output: Entity<super::TextareaState>,
+    event: LiveEvent,
+}
+
+impl Observation {
+    pub(super) fn take(panel: Option<&mut super::VbaInspector>, event: LiveEvent) -> Option<Self> {
+        let panel = panel?;
+        if panel.debug_run.is_some() || panel.live_event_trace?.0 != event {
+            return None;
+        }
+        let (_, window) = panel.live_event_trace.take()?;
+        Some(Self { trace: LiveEventTrace::new(&panel.breakpoints), output: panel.output.clone(), window, event })
+    }
+
+    pub(super) fn dispatch(
+        &mut self, events: &mut super::WorkbookEvents, document: &mut Document,
+        worksheet: SlideId, target: Vec<CellRange>,
+    ) -> Result<(), String> {
+        self.trace.record_target(document, worksheet, &target);
+        events.runtime.dispatch_inner(
+            document, worksheet,
+            crate::vba_host::WorkbookExecution::Event {
+                procedures: self.event.procedures(), target, amend: self.event != LiveEvent::Selection,
+            },
+            &mut events.sheets, events.workbook.as_mut(), &mut events.enabled, Some(&mut self.trace), None,
+        ).map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn publish(self, error: Option<&str>, cx: &mut Context<SlideEditor>) {
+        let message = self.trace.into_output(self.event, error);
+        cx.defer(move |cx| {
+            let _ = self.window.update(cx, |_, window, cx| {
+                self.output.update(cx, |output, cx| output.set_value(message, window, cx));
+            });
+        });
+    }
+}
+
 #[derive(Default)]
-pub(super) struct LiveChangeTrace {
+pub(super) struct LiveEventTrace {
     targets: Vec<String>,
     watches: std::collections::BTreeSet<(Option<String>, String, String)>,
     trace: ExecutionTrace,
     truncated: Cell<bool>,
 }
 
-impl LiveChangeTrace {
+impl LiveEventTrace {
     pub(super) fn new(settings: &debugger::DebugSettings) -> Self {
         Self { watches: settings.trace_watches(), ..Self::default() }
     }
@@ -71,15 +129,19 @@ impl LiveChangeTrace {
                 format!("{first}:{}", cell(area.last_row, area.last_column))
             }
         }).collect();
-        self.targets.push(format!("{name}!{}", ranges.join(",")));
+        self.targets.push(if ranges.is_empty() { name.to_owned() } else { format!("{name}!{}", ranges.join(",")) });
         if target.len() > ranges.len() {
             self.truncated.set(true);
         }
     }
 
-    pub(super) fn into_output(mut self, error: Option<&str>) -> String {
+    pub(super) fn into_output(mut self, event: LiveEvent, error: Option<&str>) -> String {
         self.trace.truncated |= self.truncated.get();
-        let mut output = text("xlsx.vba-live-change-trace").to_string();
+        let mut output = text(match event {
+            LiveEvent::Change => "xlsx.vba-live-change-trace",
+            LiveEvent::Selection => "xlsx.vba-live-selection-trace",
+            LiveEvent::Calculate => "xlsx.vba-live-calculate-trace",
+        }).to_string();
         for target in self.targets {
             let _ = write!(output, "\n{target}");
         }
@@ -92,7 +154,7 @@ impl LiveChangeTrace {
     }
 }
 
-impl Debugger for LiveChangeTrace {
+impl Debugger for LiveEventTrace {
     fn has_breakpoint(&self, _: DebugLocation<'_>) -> bool {
         let has_capacity = self.trace.events.len() < 128;
         if !has_capacity {
@@ -345,19 +407,20 @@ fn debug_event(
 
 #[ibis_office_macros::editor_ext(VbaInspectorDebugExt)]
 impl SlideEditor {
-    pub(crate) fn toggle_live_change_trace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_read_only() || !self.vba_sheet_events_active() {
+    pub(crate) fn set_live_event_trace(&mut self, event: Option<LiveEvent>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_read_only() || self.wb().panels.vba_events.is_none() {
             return;
         }
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
         if panel.debug_run.is_some() {
             return;
         }
-        let message = if panel.live_change_trace.take().is_some() {
-            "xlsx.vba-live-change-trace-cancelled"
-        } else {
-            panel.live_change_trace = Some(window.window_handle());
-            "xlsx.vba-live-change-trace-armed"
+        panel.live_event_trace = event.map(|kind| (kind, window.window_handle()));
+        let message = match event {
+            None => "xlsx.vba-live-event-cancelled",
+            Some(LiveEvent::Change) => "xlsx.vba-live-change-trace-armed",
+            Some(LiveEvent::Selection) => "xlsx.vba-live-selection-armed",
+            Some(LiveEvent::Calculate) => "xlsx.vba-live-calculate-armed",
         };
         panel.trace_display = true;
         panel.output.update(cx, |output, cx| output.set_value(text(message), window, cx));
@@ -1182,6 +1245,82 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn vba_live_selection_and_calculate_trace_only_the_requested_real_event() {
+        use super::VbaInspectorDebugExtCrate as _;
+        use crate::ext::*;
+        use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
+        use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
+        use ibis_formats::Kind;
+
+        static DRIVER: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &DRIVER)];
+        app_hooks::register(app_hooks::AppHooks { app_init: gpui_kit::component::init, drivers: &DRIVERS });
+        let mut app = HeadlessAppContext::new(Arc::new(NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let home = app.open_window(size(px(900.), px(600.)), |window, cx| {
+            cx.new(|cx| SlideEditor::new(ibis_formats::blank(Kind::Workbook), window, cx))
+        }).unwrap();
+        let module = |name: &str, source: &str| Module {
+            code_page: 1252, compiler_constants: Arc::default(), name: name.into(), kind: ModuleKind::Document,
+            source: source.into(), draft: None, read_only: false, design: None, form_objects: None,
+        };
+        let modules = [module("Sheet1", r#"
+Private Sub Worksheet_SelectionChange(ByVal Target As Range)
+    Debug.Print Target.Address
+End Sub
+Private Sub Worksheet_Calculate()
+    Debug.Print "calculated"
+End Sub
+"#), module("ThisWorkbook", r#"
+Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)
+    Debug.Print "selected"
+End Sub
+Private Sub Workbook_SheetCalculate(ByVal Sh As Object)
+    Debug.Print "book"
+End Sub
+"#)];
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                editor.open_vba_inspector(window, cx);
+                let sheet = editor.current_slide;
+                editor.wb_mut().panels.vba_events = Some(super::super::build_workbook_events(
+                    &modules, &[(sheet, "Sheet1".into())], Some(1), &[], Default::default(),
+                ).unwrap());
+                editor.set_live_event_trace(Some(super::LiveEvent::Selection), window, cx);
+                editor.dispatch_vba_calculation(vec![sheet], cx);
+                let before = editor.vba_selection_snapshot();
+                editor.dispatch_vba_selection_change(before.clone(), cx);
+                assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().live_event_trace.is_some());
+                editor.set_cell(2, 2);
+                editor.dispatch_vba_selection_change(before, cx);
+            }).unwrap();
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                assert!(panel.live_event_trace.is_none());
+                let output = panel.output.read(cx).value().to_ascii_lowercase();
+                assert!(output.contains("!c3") && output.contains("workbook_sheetselectionchange"), "{output}");
+                assert!(!output.contains("worksheet_calculate"));
+                editor.set_live_event_trace(Some(super::LiveEvent::Calculate), window, cx);
+                editor.dispatch_vba_calculation(vec![editor.current_slide], cx);
+            }).unwrap();
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            home.update(cx, |editor, _, cx| {
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                assert!(panel.live_event_trace.is_none());
+                let output = panel.output.read(cx).value().to_ascii_lowercase();
+                assert!(output.find("worksheet_calculate").unwrap() < output.find("workbook_sheetcalculate").unwrap());
+                let events = editor.wb().panels.vba_events.as_ref().unwrap();
+                assert_eq!(events.runtime.event_output(), "calculated\nbook\n$C$3\nselected\ncalculated\nbook");
+            }).unwrap();
+        });
+    }
+
+    #[test]
     fn vba_live_change_trace_observes_real_cell_entry_once_and_preserves_undo() {
         use super::VbaInspectorDebugExtCrate as _;
         use crate::cell_edit::EditMode;
@@ -1237,10 +1376,10 @@ End Sub
                 let settings = &editor.wb().panels.vba_inspector.as_ref().unwrap().breakpoints;
                 settings.add_trace_watch("Sheet1", "Worksheet_Change", "count + 17");
                 settings.add_trace_watch("Sheet2", "Worksheet_Change", "count + 99");
-                editor.toggle_live_change_trace(window, cx);
+                editor.set_live_event_trace(Some(super::LiveEvent::Change), window, cx);
                 editor.wb_mut().panels.vba_events.as_mut().unwrap().enabled = false;
                 edit(editor, 1, 1, "20", cx);
-                assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().live_change_trace.is_some());
+                assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().live_event_trace.is_some());
                 editor.wb_mut().panels.vba_events.as_mut().unwrap().enabled = true;
                 let undo_before = editor.document.undo_len();
                 edit(editor, 2, 2, "30", cx);
@@ -1248,7 +1387,7 @@ End Sub
                 let (_, sheet) = editor.current_sheet().unwrap();
                 assert_eq!(sheet.cell(2, 2).unwrap().value, CellValue::Number(30.));
                 assert_eq!(sheet.cell(0, 4).unwrap().value, CellValue::Number(2.));
-                assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().live_change_trace.is_none());
+                assert!(editor.wb().panels.vba_inspector.as_ref().unwrap().live_event_trace.is_none());
                 let events = editor.wb().panels.vba_events.as_ref().unwrap();
                 assert_eq!(events.runtime.event_output(), "sheet:$A$1:1\nbook:$A$1:1\nsheet:$C$3:2\nbook:$C$3:2");
             }).unwrap();
