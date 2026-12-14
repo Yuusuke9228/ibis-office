@@ -435,7 +435,7 @@ pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &s
         .into_iter()
         .find(|(name, _)| name.eq_ignore_ascii_case(procedure))
     else { return false };
-    let Some(body) = super::completion::procedure_body_at(source, offset) else { return false };
+    let Some((body, bindings)) = super::completion::procedure_receivers(source, offset) else { return false };
     let Ok(tokens) = ibis_vba::tokenize(&source[body]) else { return false };
     let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
     let mut modal = false;
@@ -446,8 +446,14 @@ pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &s
         {
             continue;
         }
+        let name = receiver.to_lowercase();
+        let class = match bindings.get(&name) {
+            Some(Some(class)) => class,
+            Some(None) => continue,
+            None => &name,
+        };
         let Some(design) = modules.iter()
-            .find(|module| module.kind == ModuleKind::Form && module.name.eq_ignore_ascii_case(receiver))
+            .find(|module| module.kind == ModuleKind::Form && module.name.to_lowercase() == *class)
             .and_then(|module| module.design.as_ref()?.as_ref().ok())
         else { continue };
         let tail = &kinds[pos + 3..];
@@ -2116,6 +2122,11 @@ End Sub
                 ("Call UserForm1.Show()", default),
                 ("userform1.show vbModal", true),
                 ("Call UserForm1.Show(1)", true),
+                ("Dim dialog As New UserForm1\ndialog.Show", default),
+                ("Dim dialog As UserForm1\nSet dialog = New UserForm1\ndialog.Show Modal:=vbModal", true),
+                ("Dim UserForm1 As Object\nUserForm1.Show vbModal", false),
+                ("Dim UserForm1\nUserForm1.Show vbModal", false),
+                ("Dim dialog As New UserForm1\ndialog.Show Modal:=vbModeless", false),
                 ("UserForm1.Show vbModeless", false),
                 ("UserForm1.Show 0", false),
                 ("UserForm1.Show mode", false),

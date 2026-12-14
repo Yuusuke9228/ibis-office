@@ -3185,6 +3185,23 @@ pub(super) fn procedure_body_at(source: &str, cursor: usize) -> Option<Range<usi
     symbols(source, cursor).procedure_body
 }
 
+/// Resolve class names for direct receiver calls in one procedure. Keep
+/// untyped names too, since they shadow a same-named default form instance.
+pub(super) fn procedure_receivers(
+    source: &str,
+    cursor: usize,
+) -> Option<(Range<usize>, BTreeMap<String, Option<String>>)> {
+    let scope = symbols(source, cursor);
+    let bindings = scope.globals.into_iter().chain(scope.locals).map(|(key, symbol)| {
+        let class = match symbol.kind {
+            Some(ReceiverType::Class(name)) => Some(name),
+            _ => None,
+        };
+        (key, class)
+    }).collect();
+    Some((scope.procedure_body?, bindings))
+}
+
 fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<ReceiverType> {
     let first = index
         + 1
