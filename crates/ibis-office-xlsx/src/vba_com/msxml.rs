@@ -80,6 +80,7 @@ impl Kind {
                     "haschildnodes",
                     "clonenode",
                     "getattribute",
+                    "getattributenode",
                     "setattribute",
                     "removeattribute",
                 ],
@@ -105,7 +106,10 @@ impl Kind {
                 ],
             ),
             Self::NodeList => (&["nextnode", "reset"], &["length", "item"]),
-            Self::Attributes => (&["getnameditem", "nextnode", "reset"], &["length", "item"]),
+            Self::Attributes => (
+                &["getnameditem", "getqualifieditem", "removenameditem", "removequalifieditem", "nextnode", "reset"],
+                &["length", "item"],
+            ),
             Self::ParseError => (
                 &[],
                 &[
@@ -141,6 +145,7 @@ impl Kind {
                 | "selectsinglenode" | "createtextnode" | "createattribute" | "appendchild"
                 | "createcomment" | "createcdatasection" | "createdocumentfragment"
                 | "removechild" | "insertbefore" | "replacechild" | "clonenode" | "getnameditem"
+                | "getattributenode" | "getqualifieditem" | "removenameditem" | "removequalifieditem"
                 | "nextnode",
             )
             | (Self::NodeList | Self::Attributes, "item" | "_newenum") => Self::Node,
@@ -227,6 +232,13 @@ Sub Main()
     node.SetAttribute "code", "C"
     Debug.Print xml.SelectSingleNode("/rows/entry[@code='C']").Text
     Debug.Print xml.SelectSingleNode("/missing") Is Nothing
+    Debug.Print xml.LoadXML("<r xmlns:q='urn:test' q:key='9' code='B'/>")
+    Set node = xml.documentElement
+    Debug.Print node.getAttributeNode("code").nodeValue
+    Debug.Print node.Attributes.getQualifiedItem("key", "urn:test").nodeValue
+    Debug.Print node.Attributes.removeQualifiedItem("key", "urn:test").nodeName
+    Debug.Print node.Attributes.removeNamedItem("code").nodeValue
+    Debug.Print node.getAttributeNode("code") Is Nothing
     On Error Resume Next
     xml.ResolveExternals = True
     Debug.Print Err.Number
@@ -251,6 +263,12 @@ End Sub
                 "one",
                 "two",
                 "updated",
+                "True",
+                "True",
+                "B",
+                "9",
+                "q:key",
+                "B",
                 "True",
                 "70",
                 "70",
