@@ -275,7 +275,7 @@ impl WorksheetHost<'_> {
                 if areas.as_ref().is_some_and(|ranges| !ranges.iter().any(|area| area.contains_cell(row, column))) {
                     continue;
                 }
-                if !contains_project_call(formula, &names) || data.spills.get(&(row, column)).is_some_and(|&area| super::active_spill(data, (row, column), area)) {
+                if !contains_project_call(formula, &names) {
                     if !refresh_dependents { native.push((row, column)); }
                     continue;
                 }
@@ -416,11 +416,63 @@ impl WorksheetHost<'_> {
         };
         let date1904 = self.staged.presentation().workbook.as_ref().is_some_and(|book| book.date1904);
         let mut patches = Vec::<SheetPatch>::new();
+        let mut spills = Vec::new();
+        let mut spill_inputs = Vec::new();
+        let mut calculated = Vec::new();
         let mut bytes = self.text_bytes;
+        let mut cache_value = |item, row, column| -> Result<CellValue, HostError> {
+            let value = match super::cell_input(item, "value2", date1904, (row, column))? {
+                CellInput::Value(value) => value,
+                CellInput::Clear => CellValue::Number(0.0),
+                CellInput::Formula(_) => return Err(HostError::new(1004, "Invalid formula cache result")),
+            };
+            if let CellValue::Text(text) = &value {
+                bytes = bytes.saturating_add(text.len());
+                if bytes > super::MAX_CELL_TEXT_BYTES {
+                    return Err(HostError::new(14, "VBA cell text budget exceeded"));
+                }
+            }
+            Ok(value)
+        };
         let mut count = 0;
         for ((sheet, row, column), result) in cells.iter().copied().zip(results) {
             let Some(result) = result else { continue };
             let data = self.sheet(sheet)?;
+            if let Some(&old) = data.spills.get(&(row, column))
+                && (matches!(result, Value::Array(_)) || super::range_count(old) > 1)
+            {
+                let size = |(low, high): (i32, i32)| usize::try_from(i64::from(high) - i64::from(low) + 1).unwrap_or(0);
+                let (height, width) = match &result {
+                    Value::Array(array) => match *array.bounds() {
+                        [x] => (1, size(x)),
+                        [y, x] => (size(y), size(x)),
+                        _ => return Err(HostError::new(1004, "Invalid project spill dimensions")),
+                    },
+                    _ => (1, 1),
+                };
+                let len = height.saturating_mul(width);
+                let prior = if super::active_spill(data, (row, column), old) { super::range_count(old) } else { 0 };
+                if len == 0 || len > super::MAX_CELL_WRITES - self.writes - count || prior > super::MAX_CELL_WRITES as u64 {
+                    return Err(HostError::new(7, "Project spill exceeds the VBA cell limit"));
+                }
+                let mut values = Vec::with_capacity(len);
+                for r in 0..height as u32 {
+                    for c in 0..width as u32 {
+                        let item = fixed_formula_item(&result, r, c)?;
+                        let value = cache_value(item, row + r, column + c)?;
+                        values.push(value);
+                    }
+                }
+                if prior > 0 {
+                    spill_inputs.extend(super::range_cells(&[old]).map(|(r, c)| (sheet, r, c)));
+                }
+                spills.push(Command::Sheet(SheetCommand::CacheExternalArray {
+                    sheet, anchor: (row, column), columns: width, values,
+                }));
+                calculated.push(sheet);
+                count += len;
+                continue;
+            }
             let area = data.legacy_array_regions.get(&(row, column)).copied()
                 .unwrap_or_else(|| corners(row, column, row, column));
             if super::range_count(area) > (super::MAX_CELL_WRITES - self.writes - count) as u64 {
@@ -431,17 +483,7 @@ impl WorksheetHost<'_> {
                     let mut cell = data.cell(row, column).cloned()
                         .ok_or_else(|| HostError::new(1004, "Missing project formula cell"))?;
                     let item = fixed_formula_item(&result, row - area.first_row, column - area.first_column)?;
-                    let value = match super::cell_input(item, "value2", date1904, (row, column))? {
-                        CellInput::Value(value) => value,
-                        CellInput::Clear => CellValue::Number(0.0),
-                        CellInput::Formula(_) => return Err(HostError::new(1004, "Invalid formula cache result")),
-                    };
-                    if let CellValue::Text(text) = &value {
-                        bytes = bytes.saturating_add(text.len());
-                        if bytes > super::MAX_CELL_TEXT_BYTES {
-                            return Err(HostError::new(14, "VBA cell text budget exceeded"));
-                        }
-                    }
+                    let value = cache_value(item, row, column)?;
                     let style = data.styles.get(cell.style as usize)
                         .ok_or_else(|| HostError::new(1004, "Missing project formula style"))?;
                     cell.kind = CellKind::of(&value);
@@ -463,14 +505,28 @@ impl WorksheetHost<'_> {
                 }
             }
         }
-        if patches.is_empty() { return Ok(()) }
-        let inputs = refresh_dependents.then(|| patches.iter().flat_map(|patch| {
+        if patches.is_empty() && spills.is_empty() { return Ok(()) }
+        calculated.extend(patches.iter().map(|patch| patch.slide));
+        spill_inputs.extend(patches.iter().flat_map(|patch| {
             patch.cells.iter().map(|slot| (patch.slide, slot.row, slot.column))
-        }).collect());
-        let mut calculated = patches.iter().map(|patch| patch.slide).collect::<Vec<_>>();
-        let mut commands = vec![Command::Sheet(SheetCommand::Restore(patches))];
-        if let Some(inputs) = inputs {
-            commands.push(Command::Sheet(SheetCommand::CalculateDependents { inputs }));
+        }));
+        let mut commands = spills;
+        if !patches.is_empty() {
+            commands.push(Command::Sheet(SheetCommand::Restore(patches)));
+        }
+        if refresh_dependents {
+            for command in &commands {
+                if let Command::Sheet(SheetCommand::CacheExternalArray { sheet, anchor: (row, col), columns, values }) = command {
+                    for offset in 0..values.len() {
+                        let r = row + (offset / columns) as u32;
+                        let c = col + (offset % columns) as u32;
+                        if (r, c) == (*row, *col) || self.sheet(*sheet)?.cell(r, c).is_none_or(|cell| cell.formula.is_none()) {
+                            spill_inputs.push((*sheet, r, c));
+                        }
+                    }
+                }
+            }
+            commands.push(Command::Sheet(SheetCommand::CalculateDependents { inputs: spill_inputs }));
         }
         let (result, downstream) = ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
             self.staged.execute(commands.clone())
@@ -817,6 +873,34 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_project_dynamic_spill_updates_dependents_shrinks_and_protects_blockers() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function PairOf(ByVal n As Long) As Variant
+    If n = 0 Then
+        PairOf = 0
+    Else
+        PairOf = Array(n, n + 1)
+    End If
+End Function
+Sub Probe()
+    Range("A1").Value2 = 2
+    Range("F1").Formula = "=D1+1"
+    Range("C1").Formula2 = "=PairOf(A1)"
+    Debug.Print Range("C1").HasSpill, Range("D1").Value2, Range("F1").Value2
+    Range("A1").Value2 = 0
+    Debug.Print Range("C1").HasSpill, IsEmpty(Range("D1").Value2), Range("F1").Value2
+    Range("D1").Value2 = 99
+    Range("A1").Value2 = 8
+    Debug.Print IsError(Range("C1").Value2), Range("D1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["True\t3\t4", "False\tTrue\t1", "True\t99"]);
     }
 
     #[test]
