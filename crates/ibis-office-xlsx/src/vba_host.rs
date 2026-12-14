@@ -10533,6 +10533,9 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && matches!(name, "rowdifferences" | "columndifferences") {
                 return self.range_differences(object, arguments, name == "rowdifferences");
             }
+            if class == "Workbook" && name == "close" {
+                return self.close_open_workbook(object, arguments);
+            }
             if class == "Workbook" && matches!(name, "saveas" | "savecopyas") {
                 return self.save_added_workbook(object, arguments, name == "savecopyas");
             }

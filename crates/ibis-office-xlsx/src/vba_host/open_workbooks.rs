@@ -71,6 +71,7 @@ pub(super) struct CopySource<'a> {
 
 struct OpenBook {
     identity: Arc<()>,
+    previous: Option<ObjectHandle>,
     // Only Workbooks.Add creates an editable, unsaved in-memory document.
     temporary: bool,
     modified: bool,
@@ -337,6 +338,7 @@ impl OpenWorkbooks {
             object,
             OpenBook {
                 identity: Arc::new(()),
+                previous: None,
                 temporary: false,
                 modified: false,
                 active_tab: None,
@@ -377,6 +379,7 @@ impl OpenWorkbooks {
         self.handles.push((object, ObjectKind::Workbook));
         self.books.push((object, OpenBook {
             identity: Arc::new(()),
+            previous: self.active,
             temporary: true, modified: false, active_tab: None, selections: Default::default(),
             path: PathBuf::from(&name), name, file_format: Ok(51), code_name: Ok(None),
             worksheet_codes: Ok(Default::default()), model: Arc::new(opened.presentation),
@@ -621,8 +624,12 @@ impl OpenWorkbooks {
                     {
                         return Err(self.read_only(handle));
                     }
+                    let previous = state.previous;
                     if self.active == Some(book) {
-                        self.active = None;
+                        self.active = previous;
+                    }
+                    for (_, other) in &mut self.books {
+                        if other.previous == Some(book) { other.previous = previous; }
                     }
                     self.books.retain(|(candidate, _)| *candidate != book);
                     Value::Empty
@@ -1715,6 +1722,26 @@ fn worksheet_index(
 }
 
 impl super::WorksheetHost<'_> {
+    pub(super) fn close_open_workbook(
+        &mut self, book: ObjectHandle, args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let state = self.ranges.opened_workbooks.book(book)?;
+        if state.temporary && args.len() <= CLOSE_PARAMETERS.len() && address_flag(args.first(), false)? {
+            if address_flag(args.get(2), false)? {
+                return Err(HostError::new(1004, "Workbook routing is unavailable"));
+            }
+            if let Some(filename) = args.get(1).filter(|v| !matches!(v, Value::Missing)) {
+                // Publish first. A denied path or existing file must leave
+                // this workbook active and its unsaved contents intact.
+                self.save_added_workbook(book, std::slice::from_ref(filename), false)?;
+            } else if state.modified {
+                return Err(HostError::new(1004, "Saving changes requires a new FileName"));
+            }
+            return self.ranges.opened_workbooks.member(book, "close", &[], ReadSettings::default());
+        }
+        self.ranges.opened_workbooks.member(book, "close", args, ReadSettings::default())
+    }
+
     pub(super) fn save_added_workbook(
         &mut self, book: ObjectHandle, args: &[Value], copy: bool,
     ) -> Result<Option<Value>, HostError> {
@@ -1933,6 +1960,39 @@ End Sub
             assert_eq!(data.cell(0, 2).unwrap().value, ibis_doc_model::CellValue::Number(expected));
             assert!(data.cell(0, 2).unwrap().formula.is_some());
         }
+    }
+
+    #[test]
+    fn vba_added_workbook_close_publishes_before_reactivating_the_previous_workbook() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Caller.xlsx");
+        let bytes = blank_file(Kind::Workbook).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut document = Document::new(open(bytes.clone()).unwrap().presentation);
+        document.set_file(Some(path.to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim a As Workbook, b As Workbook
+    Set a = Workbooks.Add
+    Range("A1").Value2 = 3
+    Set b = Workbooks.Add
+    Range("A1").Value2 = 5
+    On Error Resume Next
+    b.Close True, "Caller.xlsx"
+    Debug.Print Err.Number, Workbooks.Count, Range("A1").Value2
+    On Error GoTo 0
+    b.Close FileName:="Result.xlsx", SaveChanges:=True
+    Debug.Print Workbooks.Count, Range("A1").Value2, ActiveWorkbook Is a
+    a.Close False
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["70\t3\t5", "2\t3\tTrue"]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
+        let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
+        assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
     }
 
     #[test]
