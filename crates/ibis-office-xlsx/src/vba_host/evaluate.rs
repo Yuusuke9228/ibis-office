@@ -206,7 +206,8 @@ impl Iteration {
 }
 
 pub(super) struct Calculation {
-    automatic_functions: Vec<String>,
+    receiver: super::ObjectHandle,
+    spill_functions: Vec<String>,
     published: Vec<(SlideId, u32, u32)>,
     previous: std::collections::BTreeMap<(SlideId, u32, u32), ibis_doc_model::CellRange>,
     iteration: Option<Iteration>,
@@ -263,10 +264,9 @@ impl WorksheetHost<'_> {
         &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str], row_major: bool,
         spill: Option<Vec<(SlideId, u32, u32)>>,
     ) -> Result<FormulaRequests, HostError> {
-        let automatic = receiver.is_none();
         let following_spill = spill.is_some();
         let mut preceding = std::mem::take(&mut self.preceding_spills);
-        let dirty = if receiver.is_none() {
+        let dirty = if receiver.is_none() || following_spill {
             let edits = spill.unwrap_or_else(|| std::mem::take(&mut self.project_edits));
             if functions.is_empty() || edits.is_empty() {
                 return Ok(Vec::new());
@@ -332,7 +332,7 @@ impl WorksheetHost<'_> {
         let names: std::collections::BTreeSet<_> = functions.iter().map(|s| s.to_lowercase()).collect();
         let mut tasks = Vec::new();
         let mut cells = Vec::new();
-        let refresh_dependents = !row_major && (receiver == super::APPLICATION_OBJECT || dirty.is_some()
+        let refresh_dependents = !row_major && (receiver == super::APPLICATION_OBJECT
             || !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == super::CalcMode::Manual));
         let mut native = Vec::new();
         let mut checks = 0_u64;
@@ -380,7 +380,7 @@ impl WorksheetHost<'_> {
             if !row_major {
                 for (&cell, &anchor) in cells.iter().zip(&coords) {
                     let area = preceding.get(&cell).copied().unwrap_or(self.iteration_area(cell)?);
-                    if automatic && super::range_count(area) > 1 { preceding.insert(cell, area); }
+                    if super::range_count(area) > 1 { preceding.insert(cell, area); }
                     if super::range_count(area) == 1 { continue; }
                     for (row, col) in super::range_cells(&[area]) {
                         let child = (anchor.0, row, col);
@@ -394,7 +394,7 @@ impl WorksheetHost<'_> {
             }
             if !native.is_empty() {
                 let index = coords[0].0;
-                if !row_major {
+                if !row_major && !following_spill {
                     // The initial manual pass has already evaluated independent
                     // native formulas. Only repeat selected dependents of VBA.
                     let mut inputs = coords.clone();
@@ -463,13 +463,23 @@ impl WorksheetHost<'_> {
             let first = remaining.pop_front().expect("nonempty project calculation");
             pending.sort_unstable();
             let calculation = Calculation {
-                automatic_functions: if automatic { names.into_iter().collect() } else { Vec::new() },
+                receiver,
+                spill_functions: if row_major { Vec::new() } else { names.into_iter().collect() },
                 published: Vec::new(),
                 previous: preceding,
                 current: 0, volatility: Default::default(), cells: Vec::new(), remaining,
                 refresh_dependents, row_major, native: pending.into(), iteration: None,
             };
             tasks = self.start_project_pass(calculation, first)?;
+        } else if following_spill && !native.is_empty() {
+            // Scoped Calculate in manual mode leaves outside formulas alone.
+            // All candidates here were already filtered by sheet and range.
+            let sheet = self.bound_worksheet(receiver)
+                .or_else(|| self.range(receiver).ok().map(|range| range.worksheet))
+                .ok_or_else(|| HostError::new(1004, "Missing spill calculation worksheet"))?;
+            self.execute_recalculating(super::SheetCommand::CalculateRange {
+                sheet, ranges: ibis_doc_model::sheet::ranges_from_cells(native), row_major: false,
+            })?;
         }
         Ok(tasks)
     }
@@ -665,7 +675,7 @@ impl WorksheetHost<'_> {
         }
         // Previously empty children cannot be in the original dependency
         // graph. Only schedule their readers, without replaying volatile roots.
-        if !calculation.automatic_functions.is_empty() {
+        if !calculation.spill_functions.is_empty() {
             for &cell @ (sheet, row, col) in &calculation.cells {
                 let data = self.sheet(sheet)?;
                 let Some(&area) = data.spills.get(&(row, col)) else { continue };
@@ -719,8 +729,8 @@ impl WorksheetHost<'_> {
             }
         }
         if !calculation.published.is_empty() {
-            let names = calculation.automatic_functions.iter().map(String::as_str).collect::<Vec<_>>();
-            return self.schedule_project_cells(None, &names, false, Some(calculation.published));
+            let names = calculation.spill_functions.iter().map(String::as_str).collect::<Vec<_>>();
+            return self.schedule_project_cells(Some(calculation.receiver), &names, false, Some(calculation.published));
         }
         Ok(Vec::new())
     }
@@ -1472,6 +1482,37 @@ End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(run.immediate_output, ["15\t1", "10\t2"]);
+    }
+
+    #[test]
+    fn vba_project_manual_growth_limits_new_dependencies_to_the_requested_scope() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function Pair(ByVal n As Long) As Variant
+    Pair = Array(n, n + 1)
+End Function
+Function ReadChild(ByVal n As Long) As Long
+    ReadChild = n + 10
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 4
+    Range("B1").Formula = "=ReadChild(E1)"
+    Range("C1").Formula = "=E1*2"
+    Range("G1").Formula = "=ReadChild(E1)"
+    Application.CalculateFull
+    Range("D1").Formula2 = "=Pair(A1)"
+    Range("B1:E1").Calculate
+    Debug.Print Range("B1").Value2, Range("C1").Value2, Range("G1").Value2
+    Range("B2").Formula = "=ReadChild(E2)"
+    Range("D2").Formula2 = "=Pair(A1)"
+    Application.CalculateFull
+    Debug.Print Range("B2").Value2, Range("G1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["15\t10\t10", "15\t15"]);
     }
 
     #[test]
