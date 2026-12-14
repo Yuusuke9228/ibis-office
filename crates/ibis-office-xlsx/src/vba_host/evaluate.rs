@@ -586,6 +586,51 @@ End Sub
     }
 
     #[test]
+    fn vba_calculate_project_cells_keeps_hidden_sheet_cache_after_save_and_undo() {
+        use ibis_doc_model::{CellValue, Command, SheetCommand, sheet_calc::{worksheet_by_id, worksheet_tabs}};
+        use ibis_formats::{blank_file, open};
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let sheet = document.presentation().slides[0].id;
+        let other = document.ids().new_slide_id();
+        let shape = document.ids().new_shape_id();
+        document.execute(vec![
+            Command::Sheet(SheetCommand::AddSheet { index: 1, name: "Other".into(), sheet: other, shape }),
+            Command::Sheet(SheetCommand::HideSheet { sheet: other, index: 1, hidden: true, shape }),
+        ]).unwrap();
+        let source = r#"
+Function Gross(ByVal n As Double) As Double
+    Gross = n * 1.5
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 4
+    Range("B1").Formula = "=Gross(A1)"
+    With Worksheets("Other")
+        .Range("A1").Value2 = 7
+        .Range("B1").NumberFormat = "0.00"
+        .Range("B1").Formula = "=Gross(A1)"
+    End With
+    Application.CalculateFullRebuild
+    Debug.Print Range("B1").Value2, Worksheets("Other").Range("B1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["6\t10.5"]);
+        assert!(document.undo());
+        assert!(worksheet_by_id(document.presentation(), other).unwrap().cell(0, 1).is_none());
+        assert!(document.redo());
+        let bytes = workbook.source.save(document.presentation(), Default::default()).unwrap();
+        let reopened = open(bytes).unwrap();
+        let hidden = worksheet_tabs(&reopened.presentation)
+            .find_map(|(id, name)| (name == "Other").then_some(id).flatten()).unwrap();
+        let cached = worksheet_by_id(&reopened.presentation, hidden).unwrap().cell(0, 1).unwrap();
+        assert_eq!(cached.value, CellValue::Number(10.5));
+        assert_eq!(cached.formula.as_deref(), Some("Gross(A1)"));
+        assert_eq!(cached.text, "10.50");
+    }
+
+    #[test]
     fn vba_calculate_project_cells_preserves_formula_scope_state_and_undo() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
