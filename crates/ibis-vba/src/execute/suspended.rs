@@ -183,13 +183,13 @@ impl Session {
                 return None;
             }
             let lifetime = instance.form_host_lifetime.try_borrow().ok()?.clone()?;
-            let fields = save(&*instance.fields.try_borrow().ok()?, &mut budget, &[])?;
+            let fields = save(&*instance.fields.try_borrow().ok()?, &mut budget, &self.open_forms)?;
             let statics = instance
                 .statics
                 .try_borrow()
                 .ok()?
                 .iter()
-                .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &[])?)))
+                .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &self.open_forms)?)))
                 .collect::<Option<Vec<_>>>()?;
             forms.push((
                 name,
@@ -214,6 +214,9 @@ impl Session {
                 binding.slot.borrow_mut().value = Value::Nothing;
             });
             session.objects.retain(|object| object.strong_count() != 0);
+            // Fields and Static locals can point to Me or a later instance.
+            // Allocate all identities on this thread before binding any edges.
+            let mut contents = Vec::with_capacity(forms.len());
             for (name, is_default, order, lifetime, fields, properties) in forms {
                 let class = &session.classes[&name];
                 let object = ClassObject(
@@ -221,7 +224,7 @@ impl Session {
                         class_name: name.clone(),
                         type_name: class.name.clone(),
                         module: class.module.clone(),
-                        fields: RefCell::new(restore(fields, &[])),
+                        fields: RefCell::new(Slots::default()),
                         collection: None,
                         dictionary: None,
                         regexp: None,
@@ -230,12 +233,7 @@ impl Session {
                         form_state: Some(State::Loaded.into()),
                         form_load_order: order.into(),
                         form_host_lifetime: RefCell::new(Some(lifetime)),
-                        statics: RefCell::new(
-                            properties
-                                .into_iter()
-                                .map(|(key, state)| (key, restore(state, &[])))
-                                .collect(),
-                        ),
+                        statics: RefCell::default(),
                         owner: session.identity.clone(),
                     }),
                     None,
@@ -246,6 +244,14 @@ impl Session {
                         Value::Instance(object.clone());
                 }
                 session.open_forms.push(object);
+                contents.push((fields, properties));
+            }
+            for (form, (fields, properties)) in session.open_forms.iter().zip(contents) {
+                *form.0.fields.borrow_mut() = restore(fields, &session.open_forms);
+                *form.0.statics.borrow_mut() = properties
+                    .into_iter()
+                    .map(|(key, state)| (key, restore(state, &session.open_forms)))
+                    .collect();
             }
             session.globals = restore(globals, &session.open_forms);
             session.statics = statics

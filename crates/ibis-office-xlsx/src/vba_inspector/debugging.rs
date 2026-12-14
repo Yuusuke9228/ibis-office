@@ -2764,10 +2764,18 @@ End Sub
         let form = modules.iter().position(|m| m.kind == ModuleKind::Form).unwrap();
         modules[form].draft = Some(r#"
 Private visits As Long
+Private saved As Object
 Private Sub UserForm_Initialize()
     Caption = "new"
+    Set saved = Me
 End Sub
 Private Sub CommandButton1_Click()
+    Static previous As Object
+    If Not (saved Is Me) Then Caption = "lost field"
+    If visits > 0 Then
+        If Not (previous Is Me) Then Caption = "lost static"
+    End If
+    Set previous = Me
     visits = visits + 1
     Caption = Caption & CStr(visits)
     Hide
