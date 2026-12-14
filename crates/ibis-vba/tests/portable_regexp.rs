@@ -55,3 +55,27 @@ End Sub
         ]
     );
 }
+
+#[test]
+fn portable_regexp_replace_uses_the_automation_parameter_names() {
+    let module = parse_module(
+        r#"
+Sub Main()
+    Dim re As Object
+    Set re = CreateObject("VBScript.RegExp")
+    re.Pattern = "[A-Z]+"
+    Debug.Print re.Replace(replaceVar:="!", sourceString:="abcABC")
+    Debug.Print re.Replace("ABCdef", replaceVar:=42)
+    On Error Resume Next
+    Debug.Print re.Replace(sourceString:="ABC", other:="!")
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print re.Replace(sourceString:="ABC")
+    Debug.Print Err.Number
+End Sub
+"#,
+    )
+    .unwrap();
+    let result = module.load().unwrap().invoke("Main", &[]).unwrap();
+    assert_eq!(result.immediate_output, ["abc!", "42def", "448", "449"]);
+}

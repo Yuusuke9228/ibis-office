@@ -207,7 +207,7 @@ impl Run<'_> {
             }
             "replace" => {
                 let [Some(text), Some(replacement)] =
-                    self.bind_intrinsic_arguments(args, &["sourcestring", "replacestring"])?
+                    self.bind_intrinsic_arguments(args, &["sourcestring", "replacevar"])?
                 else {
                     return Err(self.fail(
                         449,

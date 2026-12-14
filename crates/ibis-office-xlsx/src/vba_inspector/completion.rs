@@ -2589,7 +2589,7 @@ fn members(kind: Kind) -> &'static [Member] {
             property("MultiLine", "Boolean"),
             property("PasswordChar", "String"),
             collection_method("Execute", RegExpMatches, "(SourceString As String) As MatchCollection"),
-            property("Replace", "(SourceString As String, ReplaceString As String) As String"),
+            property("Replace", "(SourceString As String, ReplaceVar As Variant) As String"),
             property("Test", "(SourceString As String) As Boolean"),
         ] },
         RegExpMatches => const { &[
