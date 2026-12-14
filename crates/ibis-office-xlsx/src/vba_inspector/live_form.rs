@@ -178,6 +178,7 @@ pub(crate) enum ModalFormAction {
     PositionViewport { parent: Option<usize>, axis: usize, fraction: f64 },
     KeyUp { control: Option<usize>, code: i16, shift: i16, after_tab_navigation: bool },
     KeyInput { control: Option<usize>, code: i16, shift: Option<i16>, result: Arc<AtomicI16> },
+    ListKey { index: usize, code: i16, shift: i16, action: ControlAction },
     TabKey { focused: Option<usize>, shift: i16 },
     TextKey(ModalTextKey),
     Control(usize, ControlAction),
@@ -2730,6 +2731,7 @@ impl SlideEditor {
     ) -> bool {
         self.modeless_form_cancels_key_down(key, window, cx)
             || self.program_form_command_key(key, window, cx)
+            || self.modal_list_key(key, window, cx)
             || self.modeless_form_key_press(key, window, cx)
             || self.modal_form_key_press(key, window, cx)
     }
@@ -2961,6 +2963,29 @@ impl SlideEditor {
         let action = ModalFormAction::KeyInput { control, code, shift, result: Arc::clone(&result) };
         self.modeless_vba_form_action(instance, action, window, cx);
         result.load(Ordering::Relaxed)
+    }
+
+    fn modal_list_key(
+        &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return false };
+        if panel.native_modeless_form(window).is_some() {
+            return false;
+        }
+        let Some(form) = &mut panel.debug_form else { return false };
+        let Some(index) = form.focused_control(window, cx) else { return false };
+        let control = &form.model.controls[index];
+        if matches!(control.kind, ControlKind::ComboBox { editable: true }) {
+            return false;
+        }
+        let Some(list) = &control.list else { return false };
+        let Some(action) = list_selection_key(key, list.is_multi_select(), list.matches_typing())
+        else { return false };
+        let Some(code) = forms_key_code(&key.key) else { return false };
+        form.respond(ModalFormAction::ListKey {
+            index, code, shift: forms_shift_state(key.modifiers), action,
+        });
+        true
     }
 
     fn modal_form_key_press(

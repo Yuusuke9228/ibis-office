@@ -170,6 +170,8 @@ pub(super) struct Target {
 
 enum KeyInputResult {
     Report(Arc<AtomicI16>),
+    ListDown(usize, ControlAction),
+    ListPress(usize),
     Tab { origin: Option<usize>, backwards: bool },
     Text(ModalTextKey),
 }
@@ -485,6 +487,11 @@ impl WorksheetHost<'_> {
             ModalFormAction::KeyInput { control, code, shift, result } => {
                 return self.queue_form_key_input(instance, control, code, shift, KeyInputResult::Report(result));
             }
+            ModalFormAction::ListKey { index, code, shift, action } => {
+                return self.queue_form_key_input(
+                    instance, Some(index), code, Some(shift), KeyInputResult::ListDown(index, action),
+                );
+            }
             ModalFormAction::TabKey { focused, shift } => {
                 let form = self.ranges.program_forms.instances.get(&instance).ok_or_else(unavailable)?;
                 let origin = form.focus.active.filter(|&index| form.control_enabled(index))
@@ -705,6 +712,33 @@ impl WorksheetHost<'_> {
         else { return Ok(()) };
         match result {
             KeyInputResult::Report(result) => result.store(code, Ordering::Relaxed),
+            KeyInputResult::ListDown(index, action) if code != 0 => {
+                let form = &self.ranges.program_forms.instances[&instance];
+                if form.focus.active.is_some_and(|active| active != index) {
+                    return Ok(());
+                }
+                if let ControlAction::SearchList(character) = action {
+                    if character.len_utf16() == 1 {
+                        self.queue_form_key_input(
+                            instance, Some(index), character as u16 as i16, None,
+                            KeyInputResult::ListPress(index),
+                        )?;
+                    }
+                } else {
+                    self.apply_program_form_action(instance, ModalFormAction::Control(index, action))?;
+                }
+            }
+            KeyInputResult::ListPress(index) if code != 0 => {
+                let form = &self.ranges.program_forms.instances[&instance];
+                if form.focus.active.is_none_or(|active| active == index)
+                    && let Some(character) = char::from_u32(u32::from(code as u16))
+                    && !character.is_control()
+                {
+                    self.apply_program_form_action(
+                        instance, ModalFormAction::Control(index, ControlAction::SearchList(character)),
+                    )?;
+                }
+            }
             KeyInputResult::Tab { origin, backwards } if code != 0 => {
                 let form = &self.ranges.program_forms.instances[&instance];
                 if form.focus.active.filter(|&index| form.control_enabled(index)).is_none_or(|active| Some(active) == origin)

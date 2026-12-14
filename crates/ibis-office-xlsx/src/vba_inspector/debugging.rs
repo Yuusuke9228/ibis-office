@@ -1513,6 +1513,73 @@ End Sub
     }
 
     #[test]
+    fn vba_debugger_modal_list_waits_for_keydown_and_uses_rewritten_keypress() {
+        use super::super::{
+            form::{ControlEdit, NewControl},
+            inspect_project,
+            live_form::{ControlAction, ModalFormAction},
+            writer,
+        };
+        use crate::vba_host::ListSelectionGesture;
+
+        let bytes = writer::create_workbook_project(
+            "Sub Main()\nUserForm1.Show\nEnd Sub", "ThisWorkbook", &[],
+        ).and_then(writer::append_blank_form).unwrap();
+        let bytes = writer::edit_form_controls(
+            bytes, "UserForm1", &ControlEdit::Append(NewControl::ListBox),
+        ).unwrap();
+        let mut modules = inspect_project(bytes).unwrap();
+        let form = modules.iter_mut().find(|module| module.kind == ModuleKind::Form).unwrap();
+        form.draft = Some(r#"
+Private Sub UserForm_Initialize()
+    Me.ListBox1.AddItem "Alpha"
+    Me.ListBox1.AddItem "Beta"
+    Me.ListBox1.AddItem "Charlie"
+End Sub
+Private Sub ListBox1_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As MSForms.fmShiftState)
+    Debug.Print "down", KeyCode.Value
+    If Shift = 1 Then KeyCode.Value = 0
+End Sub
+Private Sub ListBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    Debug.Print "press", KeyAscii.Value
+    KeyAscii.Value = 99
+End Sub
+Private Sub ListBox1_Change()
+    Debug.Print "change", Me.ListBox1.ListIndex
+End Sub
+"#.into());
+        let current = modules.iter().position(|module| module.kind == ModuleKind::Standard).unwrap();
+        let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let (_run, updates) = debugger::start_project(
+            document, sheet, None, "Main".into(), debugger::DebugSettings::default(),
+            debugger::Launch::Continue, super::project_loader(&modules, current, Vec::new(), Default::default()),
+        ).unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let prompt = || match next() {
+            DebugMessage::UserForm { form, response, .. } => (form, response),
+            other => panic!("expected modal UserForm, got {other:?}"),
+        };
+        for shift in [1, 0] {
+            let (_, response) = prompt();
+            response.send(ModalFormAction::ListKey {
+                index: 0, code: 40, shift,
+                action: ControlAction::MoveListFocus {
+                    forward: true, boundary: false, gesture: ListSelectionGesture::Select,
+                },
+            }).unwrap();
+        }
+        let (_, response) = prompt();
+        response.send(ModalFormAction::ListKey {
+            index: 0, code: 66, shift: 0, action: ControlAction::SearchList('b'),
+        }).unwrap();
+        let (_, response) = prompt();
+        response.send(ModalFormAction::Close).unwrap();
+        let DebugMessage::Finished(Ok(output)) = next() else { panic!("form failed") };
+        assert_eq!(output, "down\t40\ndown\t40\nchange\t0\ndown\t66\npress\t98\nchange\t2");
+    }
+
+    #[test]
     fn vba_debugger_modal_tab_waits_for_cancellable_key_down_and_routes_release() {
         use super::super::{inspect_project, writer, form::{ControlEdit, NewControl}, live_form::ModalFormAction};
         use crate::vba_host::FormFocusSelection;
