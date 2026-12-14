@@ -2539,7 +2539,7 @@ impl SlideEditor {
                                         let owner = cx.entity().downgrade();
                                         move |menu, window, cx| {
                                             use debugging::LiveEvent;
-                                            let mut items: Vec<_> = [
+                                            let events = [
                                                 ("xlsx.vba-live-change-trace-next", Some(LiveEvent::Change)),
                                                 ("xlsx.vba-live-selection-next", Some(LiveEvent::SelectionChange)),
                                                 ("xlsx.vba-live-calculate-next", Some(LiveEvent::Calculate)),
@@ -2554,29 +2554,24 @@ impl SlideEditor {
                                                 ("xlsx.vba-live-double-next", Some(LiveEvent::Click(SheetClickEvent::Double))),
                                                 ("xlsx.vba-live-right-next", Some(LiveEvent::Click(SheetClickEvent::Right))),
                                                 ("xlsx.vba-live-event-cancel", None),
-                                            ].into_iter().map(|(key, event)| {
+                                            ];
+                                            let mut items: Vec<_> = events.into_iter().map(|(key, event)| {
                                                 crate::shell::chrome::MenuItem::tr(key)
                                                     .on(move |this, window, cx| {
                                                         this.set_live_event_trace(event, window, cx);
                                                     }).into()
                                             }).collect();
                                             if cfg!(any(windows, target_os = "macos")) {
-                                                for (key, event) in [
-                                                    ("xlsx.vba-live-break-change", LiveEvent::Change),
-                                                    ("xlsx.vba-live-break-selection", LiveEvent::SelectionChange),
-                                                    ("xlsx.vba-live-break-calculate", LiveEvent::Calculate),
-                                                ] {
-                                                    items.push(crate::shell::chrome::MenuItem::tr(key)
+                                                let breaks = events.into_iter().filter_map(|(key, event)| {
+                                                    let event = event?;
+                                                    let (sheet, book) = event.procedures();
+                                                    let label = if sheet.is_empty() { book.to_owned() } else { format!("{sheet} / {book}") };
+                                                    Some(crate::shell::chrome::MenuItem::new(key, label)
                                                         .on(move |this, window, cx| {
-                                                            this.set_live_event_trace(Some(event), window, cx);
-                                                            if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
-                                                                && let Some((armed, _, pause)) = &mut panel.live_event_trace
-                                                                && *armed == event
-                                                            {
-                                                                *pause = Some(debugging::pause_live_event);
-                                                            }
-                                                        }).into());
-                                                }
+                                                            this.arm_live_callback(Some(event), Some(debugging::pause_live_event), window, cx);
+                                                        }).into())
+                                                }).collect();
+                                                items.insert(0, crate::shell::chrome::Submenu::tr("xlsx.vba-live-break-next", "pause", breaks).into());
                                             }
                                             crate::shell::chrome::fill_menu(menu.min_w(px(230.)), &items, &owner, window, cx)
                                         }

@@ -100,7 +100,24 @@ impl LiveEvent {
     }
 }
 
-pub(super) type LivePause = fn(&str) -> DebugAction;
+pub(crate) type LivePause = fn(&str) -> DebugAction;
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn select_live_action(mut choose: impl FnMut([&str; 2], &str) -> Option<bool>) -> DebugAction {
+    match choose(["xlsx.vba-debug-continue", "xlsx.vba-live-break-step"], "xlsx.vba-live-break-keys") {
+        Some(true) => DebugAction::Continue,
+        Some(false) => match choose(["xlsx.vba-live-into", "xlsx.vba-live-more"], "xlsx.vba-live-depth-keys") {
+            Some(true) => DebugAction::StepInto,
+            Some(false) => match choose(["xlsx.vba-live-over", "xlsx.vba-live-out"], "xlsx.vba-live-return-keys") {
+                Some(true) => DebugAction::StepOver,
+                Some(false) => DebugAction::StepOut,
+                None => DebugAction::Stop,
+            },
+            None => DebugAction::Stop,
+        },
+        None => DebugAction::Stop,
+    }
+}
 
 // A synchronous workbook callback cannot wait on its own GPUI event queue.
 // No document or session handle crosses into the native prompt.
@@ -111,37 +128,41 @@ pub(super) fn pause_live_event(message: &str) -> DebugAction {
     use std::ptr::null;
     let title = CFString::new("ibisOffice VBA");
     let body = CFString::new(message);
-    let resume = CFString::new(&text("xlsx.vba-debug-continue"));
-    let step = CFString::new(&text("xlsx.vba-live-break-step"));
-    let stop = CFString::new(&text("xlsx.vba-debug-stop"));
-    let mut response = kCFUserNotificationCancelResponse;
-    // The strings and writable response slot live through the blocking call.
-    let status = unsafe {
-        CFUserNotificationDisplayAlert(0.0, kCFUserNotificationPlainAlertLevel,
-            null(), null(), null(), title.as_concrete_TypeRef(), body.as_concrete_TypeRef(),
-            resume.as_concrete_TypeRef(), step.as_concrete_TypeRef(), stop.as_concrete_TypeRef(),
-            &mut response)
-    };
-    if status != 0 { return DebugAction::Stop; }
-    if response == kCFUserNotificationDefaultResponse { DebugAction::Continue }
-    else if response == kCFUserNotificationAlternateResponse { DebugAction::StepInto }
-    else { DebugAction::Stop }
+    select_live_action(|[primary, alternate], _| {
+        let resume = CFString::new(&text(primary));
+        let step = CFString::new(&text(alternate));
+        let stop = CFString::new(&text("xlsx.vba-debug-stop"));
+        let mut response = kCFUserNotificationCancelResponse;
+        // The strings and writable response slot live through the blocking call.
+        let status = unsafe {
+            CFUserNotificationDisplayAlert(0.0, kCFUserNotificationPlainAlertLevel,
+                null(), null(), null(), title.as_concrete_TypeRef(), body.as_concrete_TypeRef(),
+                resume.as_concrete_TypeRef(), step.as_concrete_TypeRef(), stop.as_concrete_TypeRef(),
+                &mut response)
+        };
+        if status != 0 { return None; }
+        if response == kCFUserNotificationDefaultResponse { Some(true) }
+        else if response == kCFUserNotificationAlternateResponse { Some(false) }
+        else { None }
+    })
 }
 
 #[cfg(windows)]
 pub(super) fn pause_live_event(message: &str) -> DebugAction {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_YESNOCANCEL, MB_SETFOREGROUND, IDYES, IDNO};
     use windows::core::{HSTRING, w};
-    let body = format!("{message}\n\n{}", text("xlsx.vba-live-break-keys"));
-    // Keep the Windows message loop separate from the borrowed editor.
-    std::thread::Builder::new().spawn(move || {
-        let body = HSTRING::from(body);
-        match unsafe { MessageBoxW(None, &body, w!("ibisOffice VBA"), MB_YESNOCANCEL | MB_SETFOREGROUND) } {
-            IDYES => DebugAction::Continue,
-            IDNO => DebugAction::StepInto,
-            _ => DebugAction::Stop,
-        }
-    }).ok().and_then(|thread| thread.join().ok()).unwrap_or(DebugAction::Stop)
+    select_live_action(|_, hint| {
+        let body = format!("{message}\n\n{}", text(hint));
+        // Keep the Windows message loop separate from the borrowed editor.
+        std::thread::Builder::new().spawn(move || {
+            let body = HSTRING::from(body);
+            match unsafe { MessageBoxW(None, &body, w!("ibisOffice VBA"), MB_YESNOCANCEL | MB_SETFOREGROUND) } {
+                IDYES => Some(true),
+                IDNO => Some(false),
+                _ => None,
+            }
+        }).ok()?.join().ok()?
+    })
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -760,6 +781,10 @@ fn debug_event(
 #[ibis_office_macros::editor_ext(VbaInspectorDebugExt)]
 impl SlideEditor {
     pub(crate) fn set_live_event_trace(&mut self, event: Option<LiveEvent>, window: &mut Window, cx: &mut Context<Self>) {
+        self.arm_live_callback(event, None, window, cx);
+    }
+
+    pub(crate) fn arm_live_callback(&mut self, event: Option<LiveEvent>, pause: Option<LivePause>, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_read_only() || self.wb().panels.vba_events.is_none() {
             return;
         }
@@ -767,8 +792,9 @@ impl SlideEditor {
         if panel.debug_run.is_some() {
             return;
         }
-        panel.live_event_trace = event.map(|kind| (kind, window.window_handle(), None));
+        panel.live_event_trace = event.map(|kind| (kind, window.window_handle(), pause));
         let message = match event {
+            Some(_) if pause.is_some() => "xlsx.vba-live-break-next",
             None => "xlsx.vba-live-event-cancelled",
             Some(LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::BeforeDelete | LiveEvent::Click(_) | LiveEvent::Workbook(_)) => "xlsx.vba-live-event-pending",
             Some(LiveEvent::Change) => "xlsx.vba-live-change-trace-armed",
@@ -1604,6 +1630,22 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn vba_live_step_choices_cancel_at_every_depth() {
+        for (answers, action) in [
+            (vec![true], DebugAction::Continue),
+            (vec![false,true], DebugAction::StepInto),
+            (vec![false,false,true], DebugAction::StepOver),
+            (vec![false,false,false], DebugAction::StepOut),
+            (vec![], DebugAction::Stop),
+            (vec![false], DebugAction::Stop),
+            (vec![false,false], DebugAction::Stop),
+        ] {
+            let mut answers = answers.into_iter();
+            assert_eq!(super::select_live_action(|_, _| answers.next()), action);
+        }
+    }
+
+    #[test]
     fn vba_live_selection_and_calculate_trace_only_the_requested_real_event() {
         use super::VbaInspectorDebugExtCrate as _;
         use crate::ext::*;
@@ -1731,7 +1773,10 @@ End Sub
         for callback in [BookEvent::BeforeClose, BookEvent::BeforeSave, BookEvent::BeforePrint, BookEvent::AfterSave] {
             app.update(|cx| {
                 home.update(cx, |editor, window, cx| {
-                    editor.set_live_event_trace(Some(LiveEvent::Workbook(callback)), window, cx);
+                    editor.arm_live_callback(Some(LiveEvent::Workbook(callback)), Some(|message| {
+                        assert!(message.to_ascii_lowercase().contains("workbook_"), "{message}");
+                        ibis_vba::DebugAction::StepOver
+                    }), window, cx);
                     let mut cancel = false;
                     let argument = matches!(callback, BookEvent::BeforeSave | BookEvent::AfterSave).then_some(true);
                     let veto = (callback != BookEvent::AfterSave).then_some(&mut cancel);

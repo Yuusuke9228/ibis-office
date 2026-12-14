@@ -3303,11 +3303,15 @@ xlsx.vba-live-activate-next	Trace next Activate
 xlsx.vba-live-deactivate-next	Trace next Deactivate
 xlsx.vba-live-double-next	Trace next double-click
 xlsx.vba-live-right-next	Trace next right-click
-xlsx.vba-live-break-change	Break on cell change
-xlsx.vba-live-break-selection	Break on selection change
-xlsx.vba-live-break-calculate	Break on calculation
-xlsx.vba-live-break-step	Step Into
-xlsx.vba-live-break-keys	Yes = Continue    No = Step Into    Cancel = Stop
+xlsx.vba-live-break-next	Break on next event
+xlsx.vba-live-break-step	Step…
+xlsx.vba-live-into	Step Into
+xlsx.vba-live-more	More…
+xlsx.vba-live-over	Step Over
+xlsx.vba-live-out	Step Out
+xlsx.vba-live-break-keys	Yes = Continue    No = Step    Cancel = Stop
+xlsx.vba-live-depth-keys	Yes = Step Into    No = More    Cancel = Stop
+xlsx.vba-live-return-keys	Yes = Step Over    No = Step Out    Cancel = Stop
 xlsx.vba-live-event-next	Trace live event
 xlsx.vba-live-event-pending	Waiting for event
 xlsx.vba-live-event-cancel	Cancel tracing
