@@ -731,6 +731,15 @@ impl Regional {
     }
 
     pub(crate) fn format_date(&self, date: NaiveDate, long: bool) -> Result<String, Fault> {
+        self.format_date_for_host(date, long, cfg!(windows))
+    }
+
+    pub(crate) fn format_date_for_host(
+        &self,
+        date: NaiveDate,
+        long: bool,
+        windows_formats: bool,
+    ) -> Result<String, Fault> {
         #[cfg(windows)]
         if self.hijri.is_none()
             && let Some(formatted) = self.overrides.as_ref()
@@ -748,8 +757,13 @@ impl Regional {
             let (year, month, day) = crate::hijri::parts(date, adjustment).ok_or(OVERFLOW)?;
             let sep = self.date_separator();
             return Ok(if long && self.language == Language::Japanese {
-                let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
-                format!("{year}年{month}月{day}日 {weekday}")
+                let formatted = format!("{year}年{month}月{day}日");
+                if windows_formats {
+                    formatted
+                } else {
+                    let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
+                    format!("{formatted} {weekday}")
+                }
             } else if long {
                 format!("{day} {} {year}", self.month_name(month, false))
             } else {

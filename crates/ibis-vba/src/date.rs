@@ -771,6 +771,15 @@ pub(crate) fn format_datetime(
     style: i32,
     regional: &crate::regional::Regional,
 ) -> Result<String, Fault> {
+    format_datetime_for_host(serial, style, regional, cfg!(windows))
+}
+
+pub(crate) fn format_datetime_for_host(
+    serial: f64,
+    style: i32,
+    regional: &crate::regional::Regional,
+    windows_formats: bool,
+) -> Result<String, Fault> {
     let date = calendar_day(serial)?;
     let time = time_of_day(serial);
     Ok(match style {
@@ -781,7 +790,7 @@ pub(crate) fn format_datetime(
             regional.format_date(date, false)?,
             regional.format_time(time, true)
         ),
-        1 => regional.format_date(date, true)?,
+        1 => regional.format_date_for_host(date, true, windows_formats)?,
         2 => regional.format_date(date, false)?,
         3 => regional.format_time(time, true),
         4 => regional.format_time(time, false),
@@ -980,7 +989,7 @@ impl DatePicture {
                 "aaa" | "aaaa" => {
                     regional.weekday_name(date.weekday().num_days_from_sunday(), pattern == "aaa")
                 }
-                "ddddd" | "dddddd" => regional.format_date(date, pattern == "dddddd")?,
+                "ddddd" | "dddddd" => regional.format_date_for_host(date, pattern == "dddddd", windows_formats)?,
                 "w" | "ww" | "q" | "y" => {
                     calendar_part(pattern, serial, first_day, min_days, regional.hijri)?.to_string()
                 }

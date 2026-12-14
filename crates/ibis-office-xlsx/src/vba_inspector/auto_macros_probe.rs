@@ -3804,6 +3804,37 @@ End Sub"#;
             |sheet| std::array::from_fn::<_, 9, _>(|i| sheet.cell(i as u32, 0)
                 .map_or(CellValue::Empty, |cell| cell.value.clone())));
         assert_eq!(result[8], CellValue::Number(0.));
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("HijriDates.xlsm");
+        save_new_project_copy(
+            &blank.source,
+            &blank.presentation,
+            &format!("{source}\nPublic Sub Auto_Open()\n    CheckDates\nEnd Sub\n"),
+            &path,
+        ).unwrap();
+        for (windows, variable, medium, long) in [
+            (true, "IBIS_VBA_HIJRI_NAMED_WIN_RESULT", "[45-07-09]", "[1445年7月9日]"),
+            (false, "IBIS_VBA_HIJRI_NAMED_MAC_RESULT", "[09-رجب-45]", "[1445年7月9日 金曜日]"),
+        ] {
+            let book = open(std::fs::read(&path).unwrap()).unwrap();
+            let mut events = super::super::saved_workbook_events(&book.source).unwrap();
+            events.runtime.set_regional_test_profile("ja-JP", windows);
+            let mut doc = Document::new(book.presentation);
+            let id = doc.presentation().slides[0].id;
+            events.run_open(&mut doc, id).unwrap();
+            let read = |sheet: &ibis_doc_model::Sheet| {
+                std::array::from_fn::<_, 9, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone())
+            };
+            let actual = read(sheet_of_slide(&doc.presentation().slides[0]).unwrap());
+            assert_eq!(actual[2], CellValue::Text(medium.into()));
+            assert_eq!(actual[3], CellValue::Text(long.into()));
+            assert_eq!(actual[8], CellValue::Number(0.));
+            if let Some(native) = std::env::var_os(variable) {
+                let saved = open(std::fs::read(native).unwrap()).unwrap();
+                assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), actual, "{variable}");
+            }
+        }
     }
 
     #[test]

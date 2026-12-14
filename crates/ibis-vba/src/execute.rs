@@ -8436,7 +8436,7 @@ impl Run<'_> {
             let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
                 unreachable!()
             };
-            return crate::date::format_datetime(serial, date_style, &self.regional)
+            return crate::date::format_datetime_for_host(serial, date_style, &self.regional, self.host.windows_format_conventions())
                 .map(Value::Text)
                 .map_err(|fault| self.fault(fault));
         }
@@ -8632,7 +8632,7 @@ impl Run<'_> {
             .map(|value| self.array_index(value))
             .transpose()?
             .unwrap_or(0);
-        crate::date::format_datetime(serial, style, &self.regional)
+        crate::date::format_datetime_for_host(serial, style, &self.regional, self.host.windows_format_conventions())
             .map(Value::Text)
             .map_err(|fault| self.fault(fault))
     }
