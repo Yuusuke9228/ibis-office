@@ -59,6 +59,18 @@ pub(super) fn evaluate_scalar(value: CalcValue) -> Result<Option<Value>, HostErr
     }
 }
 
+// A selector may be evaluated again by the calculation engine if the chosen
+// branch has no project function. Do not probe volatile calls, arrays or names.
+fn stable_selector(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(_) | Expr::Number(_) | Expr::Text(_) | Expr::Error(_) => true,
+        Expr::Ref(area) => area.is_cell(),
+        Expr::Neg(arg) | Expr::Plus(arg) | Expr::Percent(arg) => stable_selector(arg),
+        Expr::Binary(_, left, right) => stable_selector(left) && stable_selector(right),
+        _ => false,
+    }
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn evaluate(
         &mut self,
@@ -97,7 +109,28 @@ impl WorksheetHost<'_> {
         emit: &mut dyn FnMut(usize, Vec<Option<Value>>),
     ) -> Result<bool, HostError> {
         let Expr::Call { name, args } = expr else { return Ok(false) };
-        // Leave built-ins (especially lazy IF branches) entirely to the calculation engine.
+        // Ask the engine to select a branch by ordinal, without evaluating
+        // either VBA branch or reimplementing Excel's condition coercion.
+        if ((name == "IF" && matches!(args.len(), 2 | 3))
+            || (name == "CHOOSE" && (2..=255).contains(&args.len())))
+            && args[1..].iter().any(|arg| matches!(arg, Expr::Call { .. }))
+            && stable_selector(&args[0])
+        {
+            let selector = Expr::Call {
+                name: name.clone(),
+                args: std::iter::once(args[0].clone())
+                    .chain((1..args.len()).map(|index| Expr::Number(index as f64)))
+                    .collect(),
+            };
+            if let Some(Value::Double(index)) = self.evaluate_parsed(worksheet, &selector)?
+                && index >= 1.0
+                && let Some(chosen) = args.get(index as usize)
+            {
+                return self.plan_project_call(worksheet, chosen, resolve, emit);
+            }
+            return Ok(false);
+        }
+        // All other built-ins stay in the calculation engine.
         if name.contains(['.', '!', '[', ']'])
             || ibis_calc::functions::table::function_info(name).is_some()
             || ibis_calc::functions::lookup(name).is_some()
@@ -243,10 +276,19 @@ Sub Probe()
     Debug.Print Evaluate("JoinDigits(Tag(1),JoinDigits(Tag(B1),Tag(3)))"), history
     Debug.Print [JoinDigits(Tag(4),Tag(5))], history
     Debug.Print Worksheets(1).Evaluate("Tag(IF(TRUE,6,Tag(9)))"), history
+    Debug.Print Evaluate("IF(B1=2,Tag(7),Tag(9))"), history
+    Debug.Print Evaluate("Tag(IF(FALSE,Tag(9),Tag(8)))"), history
+    Debug.Print Evaluate("CHOOSE(B1,Tag(1),Tag(9))"), history
+    Debug.Print Evaluate("IF(FALSE,Tag(3))"), history
+    Debug.Print IsError(Evaluate("IF(1/0,Tag(1),Tag(2))")), history
 End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
-        assert_eq!(run.immediate_output, ["33\t123", "45\t12345", "6\t123456"]);
+        assert_eq!(run.immediate_output, [
+            "33\t123", "45\t12345", "6\t123456",
+            "7\t1234567", "8\t123456788", "9\t1234567889",
+            "False\t1234567889", "True\t1234567889",
+        ]);
     }
 
     #[test]
