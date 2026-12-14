@@ -387,6 +387,14 @@ providers within one procedure retain generic completions.
 - `dfb875b7` compares each profile against Excel files without executing any VBA from those files. Set `IBIS_VBA_TEXT_CASE_{WIN,MAC}_RESULT` to MaskCase{Win,Mac}.xlsm and `IBIS_VBA_HIJRI_NAMED_{WIN,MAC}_RESULT` to HijriNamed{Win,Mac}.xlsm in target/vba-gates-14/geometry. The 48 UTF-16 results match per profile. `IBIS_VBA_MAC_MONTHS_DIR` points to the same directory. Both Medium and Long Date matched all 12 months for en_US, de_DE, fr_FR and pt_BR. Both capture batches passed, including numeric precision, literal pictures, separators, grouped scientific notation, long masks and text masks (target/parity-extended-{mac,win}.log).
 - `d3d719a5` uses resolved class aliases in the inspector and suppresses non-creatable entries after New. A saved project with a Scripts alias exercises nested file member navigation and removal. Fixture-enabled XLSX suite passed 1123, failed 0, ignored 0 (target/parity-alias.log).
 
+### 2026-12-14 form input and workbook regression checks
+
+- After `d3d719a5` the macOS application built and the Windows ARM64 XLSX test target passed cross-checking (target/parity-desktop.log and target/parity-arm.log). These checks predate the following changes.
+- `0f165c5c` routes choice control shortcuts through the bound or unbound click path. The tests verify a linked cell, focus, group name, opaque tail and accelerator removal. The fixture suite passed 1,124 tests, failed 0, ignored 0 (target/parity-bound2.log).
+- `69b88abb` reads Locked and FormulaHidden in a separate macro workbook, covering uniform, mixed, disjoint and empty cells. The fixture suite passed 1,124 tests, failed 0, ignored 0 (target/parity-flags.log).
+- `6d4b7906` and `ec6e8bb5` exercise modal list KeyDown cancellation, KeyPress substitution and modeless type-ahead on the focused instance. Both fixture runs passed 1,125 tests, failed 0, ignored 0 (target/parity-listkey.log and target/parity-modelist.log).
+- `a444d4e7` excludes Mac medium date overrides from Windows profile comparisons. The runtime suite passed 404 tests, failed 0, ignored 0. Strict runtime Clippy passed (target/parity-region-test.log and target/parity-region-lint.log). Saved native results and headless UI checks do not establish a fresh Windows Excel comparison.
+
 ### Taiwanese text import, runtime RefEdit and reference signatures
 
 - `Range.TextToColumns` now accepts `xlEMDFormat` for delimited fields under the Taiwan Chinese locale. It converts Republic of China calendar years to worksheet serial dates and retains invalid input as text. The integration test covers the locale check, leap days and a skipped preceding column. The calculator additionally checks both workbook date systems. See `fcf105ef` and [Range.TextToColumns](https://learn.microsoft.com/en-us/office/vba/api/excel.range.texttocolumns).
