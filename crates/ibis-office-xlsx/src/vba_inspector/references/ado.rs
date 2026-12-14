@@ -192,4 +192,84 @@ pub(super) const ENUMS: Enumerations = &[
             ("adRecDBDeleted", 0x4_0000),
         ],
     ),
+    (
+        "ConnectModeEnum",
+        &[
+            ("adModeUnknown", 0),
+            ("adModeRead", 1),
+            ("adModeWrite", 2),
+            ("adModeReadWrite", 3),
+            ("adModeShareDenyRead", 4),
+            ("adModeShareDenyWrite", 8),
+            ("adModeShareExclusive", 12),
+            ("adModeShareDenyNone", 16),
+            ("adModeRecursive", 0x40_0000),
+        ],
+    ),
+    (
+        "IsolationLevelEnum",
+        &[
+            ("adXactUnspecified", -1),
+            ("adXactChaos", 16),
+            ("adXactReadUncommitted", 256),
+            ("adXactBrowse", 256),
+            ("adXactReadCommitted", 4096),
+            ("adXactCursorStability", 4096),
+            ("adXactRepeatableRead", 65536),
+            ("adXactSerializable", 0x10_0000),
+            ("adXactIsolated", 0x10_0000),
+        ],
+    ),
+    (
+        "ExecuteOptionEnum",
+        &[
+            ("adOptionUnspecified", -1),
+            ("adAsyncExecute", 16),
+            ("adAsyncFetch", 32),
+            ("adAsyncFetchNonBlocking", 64),
+            ("adExecuteNoRecords", 128),
+            ("adExecuteStream", 1024),
+            ("adExecuteRecord", 2048),
+        ],
+    ),
+    (
+        "MarshalOptionsEnum",
+        &[("adMarshalAll", 0), ("adMarshalModifiedOnly", 1)],
+    ),
+    (
+        "PositionEnum",
+        &[("adPosUnknown", -1), ("adPosBOF", -2), ("adPosEOF", -3)],
+    ),
+    (
+        "BookmarkEnum",
+        &[
+            ("adBookmarkCurrent", 0),
+            ("adBookmarkFirst", 1),
+            ("adBookmarkLast", 2),
+        ],
+    ),
+    (
+        "AffectEnum",
+        &[
+            ("adAffectCurrent", 1),
+            ("adAffectGroup", 2),
+            ("adAffectAll", 3),
+            ("adAffectAllChapters", 4),
+        ],
+    ),
+    (
+        "SearchDirectionEnum",
+        &[("adSearchBackward", -1), ("adSearchForward", 1)],
+    ),
+    (
+        "FilterGroupEnum",
+        &[
+            ("adFilterNone", 0),
+            ("adFilterPendingRecords", 1),
+            ("adFilterAffectedRecords", 2),
+            ("adFilterFetchedRecords", 3),
+            ("adFilterPredicate", 4),
+            ("adFilterConflictingRecords", 5),
+        ],
+    ),
 ];

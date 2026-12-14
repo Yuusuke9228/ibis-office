@@ -2752,6 +2752,18 @@ Public Sub Auto_Open()
     Range("D2").Value2 = Location
     Range("E2").Value2 = FieldType
     Range("F2").Value2 = TextField
+    Dim access As Db.ConnectModeEnum, level As IsolationLevelEnum
+    access = Db.adModeReadWrite Or adModeShareDenyWrite
+    level = Db.IsolationLevelEnum.adXactCursorStability
+    Range("G2").Value2 = access
+    Range("H2").Value2 = level
+    Range("I2").Value2 = Db.ExecuteOptionEnum.adExecuteNoRecords Or adAsyncExecute
+    Range("J2").Value2 = Db.PositionEnum.adPosEOF
+    Range("K2").Value2 = Db.BookmarkEnum.adBookmarkLast
+    Range("L2").Value2 = Db.SearchDirectionEnum.adSearchBackward
+    Range("M2").Value2 = Db.FilterGroupEnum.adFilterConflictingRecords
+    Range("N2").Value2 = Db.AffectEnum.adAffectAllChapters
+    Range("O2").Value2 = Db.MarshalOptionsEnum.adMarshalModifiedOnly
 End Sub
 "#;
         #[cfg(windows)]
@@ -2804,6 +2816,9 @@ End Sub
             assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(3.0));
             assert_eq!(sheet.cell(1, 4).unwrap().value, CellValue::Number(3.0));
             assert_eq!(sheet.cell(1, 5).unwrap().value, CellValue::Number(202.0));
+            for (column, expected) in (6..=14).zip([11., 4096., 144., -3., 2., -1., 5., 4., 1.]) {
+                assert_eq!(sheet.cell(1, column).unwrap().value, CellValue::Number(expected));
+            }
         }
     }
 
@@ -2826,7 +2841,7 @@ End Sub
         let parsed = ReferenceDirectory::read(&directory).unwrap();
         let catalog = super::portable_reference_enums(&parsed);
         assert!(!catalog.iter().any(|kind| kind.library == "UnknownVersion"));
-        assert_eq!(catalog.iter().filter(|kind| kind.library == "ModernDb").count(), 11);
+        assert_eq!(catalog.iter().filter(|kind| kind.library == "ModernDb").count(), 20);
         let priority = |directory: &[u8], alias: &str| {
             let parsed = ReferenceDirectory::read(directory).unwrap();
             super::portable_reference_enums(&parsed).into_iter().find(|kind| {
