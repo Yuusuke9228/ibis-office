@@ -1344,8 +1344,15 @@ impl ModalFormPrompt {
                 .controls
                 .iter()
                 .zip(&self.model.controls)
-                .any(|(new, old)| new.kind != old.kind)
+                .any(|(new, old)| new.kind != old.kind || new.name != old.name || new.parent != old.parent)
         {
+            // A queued key or repeat tick must not target a replacement at the same index.
+            self.step_repeat = None;
+            self.pointer_capture = None;
+            self.enter_release_target = None;
+            self.pending.retain(|action| {
+                matches!(action, ModalFormAction::Close | ModalFormAction::QueueOverflow)
+            });
             self.inputs.clear();
             self.scrollbars.clear();
             self.subscriptions.clear();
@@ -4978,6 +4985,16 @@ mod tests {
                 form.refresh(model, Some(response), window, cx);
                 let ModalFormAction::TextKey(second) = next.try_recv().unwrap() else { panic!("expected queued printable key") };
                 assert_eq!((second.code, second.previous.as_str(), second.selection), (98, "AZ\tB", 2..2));
+                form.enter_release_target = Some(0);
+                form.respond(ModalFormAction::TabKey { focused: Some(0), shift: 0 });
+                form.respond(ModalFormAction::Close);
+                let (response, next) = std::sync::mpsc::channel();
+                let mut replacement = form.model.clone();
+                replacement.controls[0].name = "NewTextBox".into();
+                form.refresh(replacement, Some(response), window, cx);
+                assert!(form.enter_release_target.is_none());
+                assert!(matches!(next.try_recv(), Ok(ModalFormAction::Close)));
+                assert!(form.pending.is_empty());
             }).unwrap();
         });
     }
