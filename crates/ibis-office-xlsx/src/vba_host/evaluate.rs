@@ -77,7 +77,14 @@ fn eager_function(name: &str, count: usize) -> Option<&'static str> {
     if !matches!(name, "SUM" | "AVERAGE" | "MIN" | "MAX" | "PRODUCT" | "ABS" | "INT"
         | "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "MOD" | "POWER" | "SQRT"
         | "LEN" | "LEFT" | "RIGHT" | "MID" | "LOWER" | "UPPER" | "TRIM"
-        | "CONCATENATE" | "ISERROR" | "ISNUMBER" | "ISTEXT") {
+        | "COUNT" | "COUNTA" | "MEDIAN" | "LARGE" | "SMALL" | "SUMPRODUCT"
+        | "STDEV" | "STDEVP" | "STDEV.S" | "STDEV.P" | "VAR" | "VARP" | "VAR.S" | "VAR.P"
+        | "MROUND" | "QUOTIENT" | "SIGN" | "TRUNC" | "EXP" | "LN" | "LOG" | "LOG10"
+        | "INDEX" | "MATCH" | "XMATCH" | "LOOKUP" | "VLOOKUP" | "HLOOKUP"
+        | "COUNTIF" | "SUMIF" | "AVERAGEIF" | "COUNTIFS" | "SUMIFS" | "AVERAGEIFS"
+        | "FIND" | "SEARCH" | "SUBSTITUTE" | "REPLACE" | "CLEAN" | "PROPER" | "REPT"
+        | "UNICHAR" | "UNICODE" | "EXACT" | "CONCATENATE" | "CONCAT" | "TEXTJOIN"
+        | "ISERROR" | "ISERR" | "ISNA" | "ISNUMBER" | "ISTEXT" | "ISLOGICAL" | "NOT") {
         return None;
     }
     let info = ibis_calc::functions::table::function_info(name)?;
@@ -497,6 +504,38 @@ End Sub
 "#;
         let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(output.immediate_output, ["15\t2", "4\t3", "ab\t4", "9\t5"]);
+    }
+
+    #[test]
+    fn vba_evaluate_reuses_project_values_in_lookups_criteria_and_text_operations() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private calls As Long
+Function KeyOf(ByVal n As Long) As Long
+    calls = calls + 1
+    KeyOf = n
+End Function
+Sub Probe()
+    Range("A1").Value2 = 1
+    Range("A2").Value2 = 2
+    Range("B1").Value2 = 20
+    Range("B2").Value2 = 40
+    Debug.Print Evaluate("VLOOKUP(KeyOf(2),A1:B2,2,FALSE)"), calls
+    Debug.Print Evaluate("MATCH(KeyOf(1),A1:A2,0)"), calls
+    Debug.Print Evaluate("SUMIF(A1:A2,KeyOf(2),B1:B2)"), calls
+    Debug.Print Evaluate("COUNTIF(A1:A2,"">=""&KeyOf(1))"), calls
+    Debug.Print Evaluate("MEDIAN(B1:B2,KeyOf(25))"), calls
+    Debug.Print Evaluate("LARGE(B1:B2,KeyOf(2))"), calls
+    Debug.Print Evaluate("SUBSTITUTE(REPT(""AB"",KeyOf(2)),""B"",""c"")"), calls
+    Debug.Print Evaluate("ISNA(MATCH(KeyOf(9),A1:A2,0))"), calls
+    Debug.Print Evaluate("IF(TRUE,KeyOf(1),VLOOKUP(KeyOf(2),A1:B2,2,FALSE))"), calls
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "40\t1", "1\t2", "40\t3", "2\t4", "25\t5", "20\t6", "AcAc\t7", "True\t8", "1\t9",
+        ]);
     }
 
     #[test]
