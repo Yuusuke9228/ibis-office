@@ -281,7 +281,70 @@ pub(super) fn inspect_registered_types(
     if let Some(member) = member {
         result.focus_member(member)?;
     }
+    follow_project_returns(&mut result, &parsed.entries, |index, name| {
+        let reference = &parsed.entries[index];
+        let Some(id) = reference.catalog_identity() else { return Ok(None) };
+        let alias = reference.name.as_deref().filter(|s| !s.is_empty());
+        inspect_registered_catalog(id, None, alias, name, index)
+    })?;
     Ok(result)
+}
+
+// A return descriptor alone does not grant access to another library.
+// Only the explicit browser action follows exact project references. Neither
+// the workbook path nor a same-named interface may substitute for identity.
+#[cfg(any(windows, test))]
+fn follow_project_returns(
+    browser: &mut BrowserResult, entries: &[Reference],
+    mut inspect: impl FnMut(usize, &str) -> Result<Option<BrowserResult>, String>,
+) -> Result<(), String> {
+    use std::collections::{BTreeSet, VecDeque};
+    let mut available = std::collections::BTreeMap::new();
+    for (priority, entry) in entries.iter().enumerate() {
+        let Some(id) = entry.catalog_identity() else { continue };
+        let Ok(guid) = u128::from_str_radix(&id.guid[1..id.guid.len() - 1].replace('-', ""), 16) else { continue };
+        available.entry((guid, id.major, id.minor, id.lcid)).or_insert(priority);
+    }
+    let key = |id: CatalogLibraryId| (id.guid, id.major, id.minor, id.lcid);
+    let mut queue = VecDeque::new();
+    let mut seen = BTreeSet::new();
+    let mut remaining = 8192usize;
+    let enqueue = |item: &CatalogType, queue: &mut VecDeque<CatalogReturn>| {
+        for result in item.members.iter().filter_map(|m| m.result.as_ref()) {
+            if queue.len() >= 128 { break; }
+            if result.library_id != item.library_id && available.contains_key(&key(result.library_id)) {
+                queue.push_back(result.clone());
+            }
+        }
+    };
+    for item in browser.catalog_type.iter().chain(&browser.related) {
+        seen.insert((key(item.library_id), item.name.to_lowercase()));
+        remaining = remaining.saturating_sub(item.members.len());
+        enqueue(item, &mut queue);
+    }
+    let mut loaded = 0;
+    while let Some(target) = queue.pop_front() {
+        if loaded >= 16 || seen.len() >= 128 || remaining == 0 { break; }
+        let identity = key(target.library_id);
+        let name = target.name.to_lowercase();
+        if seen.contains(&(identity, name.clone())) { continue; }
+        let index = available[&identity];
+        loaded += 1;
+        let Some(found) = inspect(index, &target.name)? else { continue };
+        let Some(root) = found.catalog_type else { continue };
+        if !root.object_type || root.library_id != target.library_id || root.name.to_lowercase() != name {
+            continue;
+        }
+        for item in std::iter::once(root).chain(found.related) {
+            if seen.len() >= 128 || item.members.len() > remaining { break; }
+            if item.library_id != target.library_id || !item.object_type
+                || !seen.insert((identity, item.name.to_lowercase())) { continue; }
+            remaining -= item.members.len();
+            enqueue(&item, &mut queue);
+            browser.related.push(item);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1749,6 +1812,43 @@ mod tests {
         assert_eq!(result.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["List", "Item"]);
         assert!(result.iter().all(|item| item.priority == 3 && item.library == "Alias" && item.library_id == id));
         assert!(related_types(&root, |_| Err("invalid descriptor".into())).is_err());
+    }
+
+    #[test]
+    fn vba_browser_follows_cross_library_returns_only_with_matching_project_identity() {
+        use super::{BrowserResult, CatalogLibraryId, CatalogMember, CatalogReturn, CatalogType, Reference};
+        let a = CatalogLibraryId { guid: 1, major: 2, minor: 1, lcid: 0 };
+        let b = CatalogLibraryId { guid: 2, ..a };
+        let entry = |guid| Reference {
+            name: None, identifier: format!(r"*\G{{00000000-0000-0000-0000-{guid:012x}}}#2.1#0##"),
+            record: 0..0, kind: 0x0d, control_library: None,
+        };
+        let member = |id, name: &str| CatalogMember {
+            name: name.into(), detail: String::new(), kind: lsp_types::CompletionItemKind::METHOD,
+            result: Some(CatalogReturn { library_id: id, name: name.into() }), enum_value: None,
+        };
+        let browser = |library_id, name: &str, members, priority| BrowserResult {
+            message: String::new(), related: Vec::new(),
+            catalog_type: Some(CatalogType {
+                library: "Alias".into(), library_id, name: name.into(), members, priority,
+                enumeration: false, object_type: true,
+            }),
+        };
+        let mut result = browser(a, "Root", vec![
+            member(b, "Child"), member(b, "child"),
+            member(CatalogLibraryId { minor: 9, ..b }, "WrongVersion"),
+            member(CatalogLibraryId { lcid: 1041, ..b }, "WrongLocale"),
+            member(CatalogLibraryId { guid: 3, ..a }, "Missing"),
+        ], 0);
+        let mut calls = 0;
+        super::follow_project_returns(&mut result, &[entry(1), entry(2), entry(2)], |index, name| {
+            assert_eq!((index, name), (1, "Child"));
+            calls += 1;
+            Ok(Some(browser(b, name, vec![member(a, "Root")], index)))
+        }).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(result.related.len(), 1);
+        assert_eq!(result.related[0].library_id, b);
     }
 
     #[test]
