@@ -288,6 +288,8 @@ pub fn page_marks(print: &SheetPrint, default_style: &CellStyle, scale: f32, pag
 pub struct GraphicMark {
     pub media: ibis_doc_model::MediaId,
     pub color: ibis_doc_model::sheet::HeaderFooterPictureColor,
+    pub black_level: i32,
+    pub gain: i32,
     pub crop: ibis_doc_model::Crop,
     pub bounds: (f32, f32, f32, f32),
 }
@@ -371,6 +373,8 @@ pub fn page_graphics(print: &SheetPrint, scale: f32, page: u32) -> Vec<GraphicMa
             pictures.push(GraphicMark {
                 media: graphic.media,
                 color: graphic.color,
+                black_level: graphic.black_level,
+                gain: graphic.gain,
                 crop: graphic.crop,
                 bounds: (x, y, width, height),
             });
@@ -379,7 +383,7 @@ pub fn page_graphics(print: &SheetPrint, scale: f32, page: u32) -> Vec<GraphicMa
     pictures
 }
 
-fn black_and_white(source: gpui_kit::ImageSource) -> Option<gpui_kit::ImageSource> {
+fn adjusted_picture(source: gpui_kit::ImageSource, gain: i32, black_level: i32, bilevel: bool) -> Option<gpui_kit::ImageSource> {
     use gpui_kit::{ImageSource, RenderImage, SvgRenderer};
     use std::sync::Arc;
 
@@ -396,7 +400,18 @@ fn black_and_white(source: gpui_kit::ImageSource) -> Option<gpui_kit::ImageSourc
         return None;
     }
     let mut pixels = image::RgbaImage::from_raw(width, height, image.as_bytes(0)?.to_vec())?;
+    let gain = gain as f64 / 65_536.;
+    let offset = black_level as f64 * 255. / 65_536.;
+    let levels: [u8; 256] = std::array::from_fn(|i| {
+        ((i as f64 - 127.5) * gain + 127.5 + offset).round() as u8
+    });
     for pixel in pixels.pixels_mut() {
+        for channel in &mut pixel.0[..3] {
+            *channel = levels[*channel as usize];
+        }
+        if !bilevel {
+            continue;
+        }
         let [blue, green, red, _] = pixel.0;
         let luminance = 2126 * u32::from(red) + 7152 * u32::from(green) + 722 * u32::from(blue);
         let level = if luminance >= 1_280_000 { 255 } else { 0 };
@@ -424,8 +439,10 @@ pub fn graphic_elements(
                 return None;
             }
             let image = resources.picture_at_crop_size(mark.media, width * point_px, height * point_px, crop)?;
-            let image = if mark.color == HeaderFooterPictureColor::BlackAndWhite {
-                black_and_white(image)?
+            let image = if mark.color == HeaderFooterPictureColor::BlackAndWhite
+                || mark.black_level != 0 || mark.gain != 65_536
+            {
+                adjusted_picture(image, mark.gain, mark.black_level, mark.color == HeaderFooterPictureColor::BlackAndWhite)?
             } else {
                 image
             };
@@ -647,7 +664,7 @@ pub(crate) fn join_sections(left: &str, center: &str, right: &str) -> Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::{Fields, black_and_white, join_sections, parse, parse_titles, split_sections};
+    use super::{Fields, adjusted_picture, join_sections, parse, parse_titles, split_sections};
 
     #[test]
     fn header_graphic_black_and_white_preserves_alpha() {
@@ -658,7 +675,11 @@ mod tests {
             2, 1, vec![32, 32, 240, 150, 0, 220, 200, 255],
         ).unwrap();
         let source = ImageSource::Render(Arc::new(RenderImage::new([image::Frame::new(pixels)])));
-        let Some(ImageSource::Render(image)) = black_and_white(source) else {
+        let Some(ImageSource::Render(gray)) = adjusted_picture(source.clone(), 0, -16_384, false) else {
+            panic!("expected rasterized graphic");
+        };
+        assert_eq!(gray.as_bytes(0), Some(&[64, 64, 64, 150, 64, 64, 64, 255][..]));
+        let Some(ImageSource::Render(image)) = adjusted_picture(source, 65_536, 0, true) else {
             panic!("expected rasterized graphic");
         };
         assert_eq!(image.as_bytes(0), Some(&[0, 0, 0, 150, 255, 255, 255, 255][..]));

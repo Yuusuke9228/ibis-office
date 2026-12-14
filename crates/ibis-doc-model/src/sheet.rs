@@ -2294,6 +2294,10 @@ pub struct SheetHeaderFooterPicture {
     pub height: Emu,
     pub lock_aspect_ratio: bool,
     pub color: HeaderFooterPictureColor,
+    /// VML blacklevel in signed 16.16 units, neutral at zero.
+    pub black_level: i32,
+    /// VML gain in 16.16 units, neutral at 65536.
+    pub gain: i32,
     /// Cropped fractions of the original image, in thousandths of a percent.
     pub crop: crate::model::Crop,
     /// File name used to insert the picture during this editing session.

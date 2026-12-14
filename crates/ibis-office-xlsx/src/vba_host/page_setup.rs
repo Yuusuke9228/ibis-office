@@ -457,6 +457,16 @@ impl WorksheetHost<'_> {
                 let original = if horizontal { width } else { height };
                 Value::Single((original * f64::from(fraction) / 100_000.) as f32)
             }
+            "brightness" => Value::Single(graphic.map_or(0.5, |p| {
+                (0.5 + p.black_level as f32 / 65_536.).clamp(0., 1.)
+            })),
+            "contrast" => Value::Single(graphic.map_or(0.5, |p| {
+                match p.gain {
+                    i32::MAX => 1.,
+                    gain if gain <= 65_536 => gain as f32 / 131_072.,
+                    gain => 1. - 32_768. / gain as f32,
+                }
+            })),
             "colortype" => Value::Long(match graphic.map(|graphic| graphic.color).unwrap_or_default() {
                 HeaderFooterPictureColor::Automatic => 1,
                 HeaderFooterPictureColor::Grayscale => 2,
@@ -547,6 +557,8 @@ impl WorksheetHost<'_> {
                         height: (height * EMU_PER_POINT as f64).round().max(1.) as i64,
                         lock_aspect_ratio: false,
                         color: HeaderFooterPictureColor::Automatic,
+                        black_level: 0,
+                        gain: 65_536,
                         crop: Default::default(),
                         filename: Some(filename),
                     });
@@ -573,6 +585,25 @@ impl WorksheetHost<'_> {
                     return Err(HostError::new(1004, "Graphic crop leaves no visible image"));
                 }
                 *selected = crop;
+            }
+            "brightness" | "contrast" => {
+                let picture = graphic.as_mut()
+                    .ok_or_else(|| HostError::new(1004, "The header/footer picture is empty"))?;
+                let level = required_number(&value)?;
+                if !(0.0..=1.0).contains(&level) {
+                    return Err(HostError::new(1004, "Picture adjustment must be between zero and one"));
+                }
+                if name == "brightness" {
+                    picture.black_level = ((level - 0.5) * 65_536.).round() as i32;
+                } else {
+                    picture.gain = if level <= 0.5 {
+                        (level * 131_072.).round() as i32
+                    } else if level == 1. {
+                        i32::MAX
+                    } else {
+                        (32_768. / (1. - level)).round() as i32
+                    };
+                }
             }
             "width" | "height" | "lockaspectratio" | "colortype" => {
                 let graphic = graphic
@@ -1180,6 +1211,12 @@ Sub Probe()
     logo.LockAspectRatio = msoTrue
     logo.Width = 24
     logo.ColorType = msoPictureGrayscale
+    logo.Brightness = 0.25
+    logo.Contrast = 0.75
+    On Error Resume Next
+    logo.Contrast = 1.01
+    Debug.Print Err.Number, logo.Brightness, logo.Contrast
+    On Error GoTo 0
     logo.CropLeft = 3.75
     logo.CropRight = -1.875
     logo.CropTop = 1.875
@@ -1192,7 +1229,7 @@ End Sub
         let output = run_workbook_macro(&mut document, id, macro_source, "Probe", &[]).unwrap();
         assert_eq!(
             output.immediate_output,
-            ["Graphic\t24\t12\t2", "True\tlogo.png"]
+            ["1004\t0.25\t0.75", "Graphic\t24\t12\t2", "True\tlogo.png"]
         );
         let saved = original
             .source
@@ -1209,6 +1246,8 @@ End Sub
         assert_eq!(picture.width, 24 * ibis_doc_model::EMU_PER_POINT);
         assert_eq!(picture.height, 12 * ibis_doc_model::EMU_PER_POINT);
         assert!(picture.lock_aspect_ratio);
+        assert_eq!(picture.black_level, -16_384);
+        assert_eq!(picture.gain, 131_072);
         assert_eq!(picture.color, ibis_doc_model::sheet::HeaderFooterPictureColor::Grayscale);
         assert_eq!(
             &*reopened.presentation.media(picture.media).unwrap().data,

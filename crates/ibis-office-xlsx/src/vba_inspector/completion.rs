@@ -677,6 +677,8 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("Height", "Single"),
                 property("LockAspectRatio", "MsoTriState"),
                 property("ColorType", "MsoPictureColorType"),
+                property("Brightness", "Single"),
+                property("Contrast", "Single"),
                 property("CropLeft", "Single"),
                 property("CropRight", "Single"),
                 property("CropTop", "Single"),
@@ -3583,7 +3585,8 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
         | Some(("stdole", "stdpicture" | "ipicturedisp" | "picture"))
         | Some(("vba", "collection"))
         | Some(("office", "fillformat" | "lineformat" | "colorformat"))
-        | Some(("scripting", "dictionary"))
+        | Some(("scripting", "dictionary" | "filesystemobject" | "file" | "folder" | "files" | "folders" | "textstream"))
+        | Some(("stdole", "stdfont"))
         | Some(("vbscript_regexp_55" | "vbscript", "regexp" | "matchcollection" | "match" | "submatches"))
         | None => declared_kind(name).map_or(kind, ReceiverType::Host),
         Some(_) => kind,
@@ -5910,6 +5913,16 @@ End Sub
         assert_eq!(
             lookup("Sub Main()\nDebug.Print WorksheetFunction.AccrInt(1, 2, 3, 4, 5, 6)", "AccrInt").as_deref(),
             Some("WorksheetFunction.AccrInt(Arg1, Arg2, Arg3, Arg4, Arg5, Arg6, [Arg7]) As Double")
+        );
+        assert_eq!(
+            lookup(r#"Sub Main()
+Dim fs As Scripting.FileSystemObject
+Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
+            Some("Folder.Name As String")
+        );
+        assert_eq!(
+            lookup("Sub Main()\nDim reader As Scripting.TextStream\nDebug.Print reader.AtEndOfStream", "AtEndOfStream").as_deref(),
+            Some("TextStream.AtEndOfStream As Boolean")
         );
         let definition = lookup("Sub Main()\nDim cell As Excel.Range", "Range").unwrap();
         assert!(definition.starts_with("Range\n"));

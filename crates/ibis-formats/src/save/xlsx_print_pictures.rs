@@ -33,6 +33,21 @@ fn dimension(style: &str, key: &str) -> Option<i64> {
     (emu.is_finite() && (0. ..=i32::MAX as f64).contains(&emu)).then_some(emu as i64)
 }
 
+fn adjustment(value: Option<&str>, default: i32) -> i32 {
+    let Some(text) = value.map(str::trim) else {
+        return default;
+    };
+    let (digits, scale) = if let Some(fixed) = text.strip_suffix('f') {
+        (fixed, 1.)
+    } else if let Some(percent) = text.strip_suffix('%') {
+        (percent, 655.36)
+    } else {
+        (text, 65_536.)
+    };
+    digits.parse::<f64>().ok().filter(|x| x.is_finite())
+        .map_or(default, |x| (x * scale).round() as i32)
+}
+
 fn crop_fraction(value: Option<&str>) -> i32 {
     let Some(value) = value.map(str::trim) else {
         return 0;
@@ -141,6 +156,8 @@ pub(crate) fn read(
                 .and_then(|lock| attr(lock, "aspectratio"))
                 .is_some_and(|value| matches!(value, "t" | "true" | "1")),
             color,
+            black_level: adjustment(attr(image, "blacklevel"), 0),
+            gain: adjustment(attr(image, "gain"), 65_536).max(0),
             crop: Crop {
                 left: crop_fraction(attr(image, "cropleft")),
                 right: crop_fraction(attr(image, "cropright")),
@@ -307,6 +324,21 @@ pub(super) fn write(
                 HeaderFooterPictureColor::Automatic => {}
                 HeaderFooterPictureColor::Grayscale => drawing.set_attr(image, "grayscale", "t"),
                 HeaderFooterPictureColor::BlackAndWhite => drawing.set_attr(image, "bilevel", "t"),
+            }
+        }
+        if let Some(image) = drawing.child(shape, "imagedata") {
+            let before = old[index].as_ref();
+            for (name, value, previous, neutral) in [
+                ("blacklevel", picture.black_level, before.map_or(0, |p| p.black_level), 0),
+                ("gain", picture.gain, before.map_or(65_536, |p| p.gain), 65_536),
+            ] {
+                if value != previous {
+                    if value == neutral {
+                        drawing.remove_attr(image, name);
+                    } else {
+                        drawing.set_attr(image, name, &format!("{value}f"));
+                    }
+                }
             }
         }
         let old_crop = old[index]
