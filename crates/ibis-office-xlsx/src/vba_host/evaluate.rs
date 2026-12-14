@@ -146,6 +146,7 @@ struct Pass {
 }
 
 pub(super) struct Calculation {
+    pub(super) current: usize,
     remaining: std::collections::VecDeque<Pass>,
     native: std::collections::VecDeque<(usize, u32, u32)>,
     row_major: bool,
@@ -154,6 +155,21 @@ pub(super) struct Calculation {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn application_caller(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if !matches!(arguments, [] | [Value::Missing]) {
+            return Err(HostError::new(450, "Caller index requires an array caller"));
+        }
+        if let Some(plan) = &self.calculating_project {
+            let &(sheet, row, col) = plan.cells.get(plan.current)
+                .ok_or_else(|| HostError::new(1004, "Missing worksheet caller"))?;
+            return self.register_range(sheet, std::sync::Arc::from([corners(row, col, row, col)]), RangeView::Cells);
+        }
+        if self.auto_macro_context {
+            return Ok(Some(Value::Text(self.book_name.clone())));
+        }
+        Ok(Some(Value::Error(2023)))
+    }
+
     // Only a running project can request calculation. Never discover or
     // invoke VBA while opening a file, rendering cells or restoring Undo.
     pub(super) fn begin_calculated_cells(
@@ -268,7 +284,7 @@ impl WorksheetHost<'_> {
             let mut remaining: std::collections::VecDeque<_> = groups.into_values().collect();
             let first = remaining.pop_front().expect("nonempty project calculation");
             native.sort_unstable();
-            let mut calculation = Calculation { cells: first.cells, remaining, refresh_dependents, row_major, native: native.into() };
+            let mut calculation = Calculation { current: 0, cells: first.cells, remaining, refresh_dependents, row_major, native: native.into() };
             self.calculate_native_prefix(&mut calculation, Some(first.level))?;
             self.calculating_project = Some(calculation);
             tasks = first.requests;
@@ -306,6 +322,7 @@ impl WorksheetHost<'_> {
         self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results)?;
         if let Some(next) = calculation.remaining.pop_front() {
             calculation.cells = next.cells;
+            calculation.current = 0;
             self.calculate_native_prefix(&mut calculation, Some(next.level))?;
             self.calculating_project = Some(calculation);
             return Ok(next.requests);
@@ -714,6 +731,32 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_application_caller_tracks_each_formula_and_restores_automatic_macro_context() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function WhereAmI() As String
+    WhereAmI = Application.Caller.Address
+End Function
+Sub Auto_Open()
+    Debug.Print Application.Caller = ThisWorkbook.Name
+End Sub
+Sub Probe()
+    Debug.Print IsError(Application.Caller)
+    ThisWorkbook.RunAutoMacros xlAutoOpen
+    Debug.Print IsError(Application.Caller)
+    Application.Calculation = xlCalculationManual
+    Range("C2").Formula = "=WhereAmI()"
+    Range("F3").Formula = "=WhereAmI()"
+    Application.CalculateFull
+    Debug.Print Range("C2").Value2, Range("F3").Value2, IsError(Application.Caller)
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["True", "True", "True", "$C$2\t$F$3\tTrue"]);
     }
 
     #[test]

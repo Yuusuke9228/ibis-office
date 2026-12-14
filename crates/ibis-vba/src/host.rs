@@ -356,6 +356,12 @@ pub trait Host {
         Ok(Vec::new())
     }
 
+    /// Identify the current formula within this pass for Application.Caller.
+    fn select_project_cell(&mut self, _index: usize) {}
+
+    /// Preserve nested host entry context around a resolved automatic macro.
+    fn set_auto_macro_context(&mut self, _active: bool) -> bool { false }
+
     /// One result per candidate, including unresolved formulas. An empty
     /// batch cancels the outstanding calculation after an interpreter fault.
     /// Return the next group only after its input values are available.

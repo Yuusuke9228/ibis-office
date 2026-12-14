@@ -5176,7 +5176,10 @@ impl Run<'_> {
             }
             if let Some((target, entry)) = target {
                 let code = Rc::clone(&self.sessions[target].module.code);
-                self.with_project_module(target, &code.procedures[entry], Vec::new())?;
+                let previous = self.host.set_auto_macro_context(true);
+                let result = self.with_project_module(target, &code.procedures[entry], Vec::new());
+                self.host.set_auto_macro_context(previous);
+                result?;
             }
             return Ok(Value::Empty);
         }
@@ -5209,7 +5212,8 @@ impl Run<'_> {
             .map_err(|error| self.host_error(error))?;
         let handled = !cells.is_empty();
         while !cells.is_empty() {
-            let results = cells.into_iter().map(|(sheet, formula)| {
+            let results = cells.into_iter().enumerate().map(|(index, (sheet, formula))| {
+                self.host.select_project_cell(index);
                 self.tick()?;
                 self.evaluate_project_function(Some(sheet), &[Value::Text(formula)])?
                     .map(|value| self.scalar(value)).transpose()

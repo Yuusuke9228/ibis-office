@@ -1479,6 +1479,7 @@ impl WorkbookMacro {
             calculating_project: None,
             project_edits: Vec::new(),
             deferred_calculations: None,
+            auto_macro_context: false,
             form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events: self.may_handle_application_events(),
@@ -2100,6 +2101,7 @@ impl WorkbookEventRuntime {
             calculating_project: None,
             project_edits: Vec::new(),
             deferred_calculations: None,
+            auto_macro_context: false,
             form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events,
@@ -2189,6 +2191,8 @@ impl WorkbookEventRuntime {
                 (Session::dispatch_routed_with_project(routes, None, &mut state.sessions, &mut host), true)
             }
             WorkbookExecution::StandardEntry { module, procedure, mut arguments, .. } => {
+                host.auto_macro_context = matches!(procedure.to_ascii_lowercase().as_str(),
+                    "auto_open" | "auto_close" | "auto_activate" | "auto_deactivate");
                 let project = standards.as_deref_mut().ok_or_else(|| {
                     WorkbookMacroError::Runtime(RuntimeError::new(35, None, "Missing VBA project"))
                 })?;
@@ -2670,6 +2674,7 @@ struct WorksheetHost<'a> {
     calculating_project: Option<evaluate::Calculation>,
     project_edits: Vec<(SlideId, u32, u32)>,
     deferred_calculations: Option<Vec<SlideId>>,
+    auto_macro_context: bool,
     form_scroll_callbacks: BTreeMap<u64, form_viewport::ScrollCallback>,
     application_cancel: Option<bool>,
     application_events: bool,
@@ -8737,6 +8742,16 @@ impl Host for WorksheetHost<'_> {
         !self.project_edits.is_empty() && self.calculating_project.is_none()
     }
 
+    fn select_project_cell(&mut self, index: usize) {
+        if let Some(plan) = &mut self.calculating_project {
+            plan.current = index;
+        }
+    }
+
+    fn set_auto_macro_context(&mut self, active: bool) -> bool {
+        std::mem::replace(&mut self.auto_macro_context, active)
+    }
+
     fn row_major_project_calculation(
         &mut self, receiver: ObjectHandle, functions: &[&str],
     ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
@@ -9268,13 +9283,13 @@ impl Host for WorksheetHost<'_> {
             "evaluate" => &["name"],
             "intersect" | "union" => &RANGE_COMBINATION_PARAMETERS,
             "goto" => &["reference", "scroll"],
-            "previousselections" => &["index"],
+            "previousselections" | "caller" => &["index"],
             _ => &[],
         }
     }
 
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
-        if self.calculating_project.is_some() && !matches!(name, "range" | "cells" | "rows" | "columns" | "application" | "worksheetfunction" | "worksheets" | "activesheet" | "thisworkbook") {
+        if self.calculating_project.is_some() && !matches!(name, "caller" | "range" | "cells" | "rows" | "columns" | "application" | "worksheetfunction" | "worksheets" | "activesheet" | "thisworkbook") {
             return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
         }
         if arguments.is_empty()
@@ -9343,6 +9358,7 @@ impl Host for WorksheetHost<'_> {
             ("intersect", arguments) => self.intersect(arguments),
             ("union", arguments) => self.union(arguments),
             ("goto", arguments) => self.goto_selection(arguments),
+            ("caller", _) => self.application_caller(arguments),
             ("previousselections", arguments) => self.previous_selections(arguments),
             ("me", []) if self.me.is_some() => Ok(self.me.map(Value::Object)),
             ("me", []) if self.form.is_some() => Ok(Some(Value::Object(FORM_OBJECT))),
@@ -9943,7 +9959,7 @@ impl Host for WorksheetHost<'_> {
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
             | ("evaluate", Some("Worksheet" | "Application" | "Chart"))
-            | ("intersect" | "union" | "goto" | "previousselections", Some("Application"))
+            | ("intersect" | "union" | "goto" | "previousselections" | "caller", Some("Application"))
             | ("inchestopoints" | "centimeterstopoints", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
@@ -10178,7 +10194,7 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if self.calculating_project.is_some() && !matches!(name, "range" | "cells" | "rows" | "columns" | "value" | "value2" | "text" | "row" | "column" | "count" | "countlarge" | "item" | "address" | "name" | "worksheets" | "activesheet" | "worksheetfunction") {
+        if self.calculating_project.is_some() && !matches!(name, "caller" | "range" | "cells" | "rows" | "columns" | "value" | "value2" | "text" | "row" | "column" | "count" | "countlarge" | "item" | "address" | "name" | "worksheets" | "activesheet" | "worksheetfunction") {
             return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
         }
         if let Some(owner) = self.form_font_owner(object) {
@@ -10424,6 +10440,7 @@ impl Host for WorksheetHost<'_> {
                 ("goto", _) => self.goto_selection(arguments),
                 ("ontime", _) => self.schedule_macro(arguments),
                 ("inputbox", _) => self.application_input_box(arguments),
+                ("caller", _) => self.application_caller(arguments),
                 ("previousselections", _) => self.previous_selections(arguments),
                 ("range" | "cells" | "rows" | "columns", _) => {
                     if self.ranges.isolated_addin {
