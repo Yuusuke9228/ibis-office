@@ -57,3 +57,30 @@ fn a_chain_of_a_million_cells_is_calculated_on_a_small_stack() {
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn external_formula_cycles_keep_distinct_convergence_groups_across_native_bridges() {
+    use ibis_calc::recalc::DependencyIndex;
+
+    // A2 and A3 form one cycle. A4 is independent and references itself.
+    // Native A5 connects both to A6, the last external function.
+    let book = Running {
+        formulas: ["Custom(A3)", "Custom(A2)", "Custom(A4)", "A3+A4", "Custom(A5)"]
+            .map(String::from)
+            .to_vec(),
+    };
+    let cells = (1..=5).map(|row| (0, row, 0)).collect::<Vec<_>>();
+    let index = DependencyIndex::build(&book, &cells);
+    for order in [[4, 2, 1, 0], [0, 1, 2, 4]] {
+        let inputs = order.map(|i| cells[i]);
+        let schedule = index.external_schedule(&inputs, true).unwrap();
+        let at = |row: usize| schedule[order.iter().position(|&i| i == row - 2).unwrap()];
+        assert_eq!(at(2), at(3));
+        assert!(at(2).1.is_some() && at(4).1.is_some());
+        assert_ne!(at(2).1, at(4).1);
+        assert_eq!((at(2).0, at(4).0), (0, 0));
+        assert_eq!(at(6), (1, None));
+        assert_eq!(index.external_passes(&inputs, true), None);
+    }
+    assert_eq!(index.external_schedule(&[], true), Some(Vec::new()));
+}
