@@ -53,6 +53,7 @@ pub(super) const CLOSE_PARAMETERS: &[&str] = &["savechanges", "filename", "route
 
 #[derive(Default)]
 pub(super) struct OpenWorkbooks {
+    pub(super) active: Option<ObjectHandle>,
     books: Vec<(ObjectHandle, OpenBook)>,
     handles: Vec<(ObjectHandle, ObjectKind)>,
 }
@@ -68,6 +69,7 @@ pub(super) struct CopySource<'a> {
 }
 
 struct OpenBook {
+    active_tab: Option<usize>,
     path: PathBuf,
     name: String,
     model: Arc<Presentation>,
@@ -328,6 +330,7 @@ impl OpenWorkbooks {
         self.books.push((
             object,
             OpenBook {
+                active_tab: None,
                 path,
                 name,
                 file_format,
@@ -440,6 +443,17 @@ impl OpenWorkbooks {
             })
     }
 
+    pub(super) fn selection(&mut self, book: ObjectHandle, cell: bool) -> Result<Value, HostError> {
+        let state = self.book(book)?;
+        let model = state.model.workbook.as_deref().expect("validated at open");
+        let index = state.active_tab.unwrap_or(model.active_tab);
+        let view = &sheet(state, index)?.view;
+        let (column, row) = view.active_cell.unwrap_or_default();
+        let active = corners(row, column, row, column);
+        let area = if cell { active } else { view.selection.unwrap_or(active) };
+        self.register(book, cell_range(index, Arc::from([area])))
+    }
+
     pub(super) fn member(
         &mut self,
         handle: ObjectHandle,
@@ -459,6 +473,23 @@ impl OpenWorkbooks {
             return Ok(Some(Value::Long(XL_CREATOR_CODE)));
         }
 
+        if name == "activate" && matches!(kind, ObjectKind::Workbook | ObjectKind::Worksheet(_)) {
+            if !args.is_empty() {
+                return Err(HostError::new(450, "Activate takes no arguments"));
+            }
+            if model.is_add_in {
+                return Err(HostError::new(1004, "Cannot activate an add-in window"));
+            }
+            if let ObjectKind::Worksheet(index) = kind {
+                if model.sheets[index].state != ibis_doc_model::SheetState::Visible {
+                    return Err(HostError::new(1004, "Cannot activate a hidden worksheet"));
+                }
+                self.books.iter_mut().find(|(id, _)| *id == book)
+                    .ok_or_else(closed)?.1.active_tab = Some(index);
+            }
+            self.active = Some(book);
+            return Ok(Some(Value::Empty));
+        }
         let value = match kind {
             ObjectKind::Workbook => match (name, args) {
                 ("close", _) => {
@@ -470,6 +501,9 @@ impl OpenWorkbooks {
                         || address_flag(args.get(2), false)?
                     {
                         return Err(self.read_only(handle));
+                    }
+                    if self.active == Some(book) {
+                        self.active = None;
                     }
                     self.books.retain(|(candidate, _)| *candidate != book);
                     Value::Empty
@@ -501,7 +535,7 @@ impl OpenWorkbooks {
                     self.register(book, ObjectKind::Worksheet(index))?
                 }
                 ("activesheet", []) => {
-                    let index = model.active_tab;
+                    let index = state.active_tab.unwrap_or(model.active_tab);
                     if model.sheets.get(index).is_none_or(|sheet| sheet.other) {
                         return Err(HostError::new(438, "The active sheet is not a worksheet"));
                     }
@@ -791,7 +825,7 @@ impl OpenWorkbooks {
                     "referstorange" => {
                         let context = model
                             .sheets
-                            .get(model.active_tab)
+                            .get(state.active_tab.unwrap_or(model.active_tab))
                             .and_then(|sheet| sheet.worksheet_id())
                             .or_else(|| model.sheets.iter().find_map(|sheet| sheet.worksheet_id()))
                             .ok_or_else(unknown_name)?;
@@ -1841,6 +1875,39 @@ End Sub"#);
         let output = run_workbook_macro(&mut local, id, &code, "Query", &[]).unwrap();
         assert_eq!(output.immediate_output, expected);
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_explicit_activation_retargets_reads_and_protects_local_cells() {
+        assert_external_query(
+            r#"
+    Worksheets(1).Name = "Source"
+    Range("A1") = 93
+    Worksheets.Add After:=Worksheets(1)
+    ActiveSheet.Name = "Second"
+    Worksheets("Second").Range("A1") = 71
+"#,
+            r#"
+    Range("A1") = 12
+    data.Activate
+    Debug.Print ActiveWorkbook.Name, ActiveSheet.Name, Cells(1, 1).Value2
+    Debug.Print Application.Range("A1").Value2, ActiveCell.Parent.Name, Selection.Parent.Name
+    On Error Resume Next
+    Range("A1") = 88
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Worksheets("Second").Activate
+    Debug.Print Application.ActiveSheet.Name, ActiveSheet.Cells(1, 1).Value2
+    ThisWorkbook.Activate
+    Debug.Print ActiveWorkbook.Name, Range("A1").Value2
+    book.Activate
+    Debug.Print ActiveSheet.Name, ThisWorkbook.ActiveSheet.Range("A1").Value2
+    book.Close False
+    Debug.Print ActiveWorkbook.Name, Cells(1, 1).Value2
+"#,
+            &["Data.xlsx	Source	93", "93	Source	Source", "1004", "Second	71",
+                "Local.xlsm	12", "Second	12", "Local.xlsm	12"],
+        );
     }
 
     #[test]

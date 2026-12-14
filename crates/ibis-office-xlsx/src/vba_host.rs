@@ -4173,7 +4173,15 @@ impl WorksheetHost<'_> {
         }
     }
 
+    fn external_active_range(&mut self, book: ObjectHandle, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let Some(Value::Object(sheet)) = self.member(book, "activesheet", &[])? else {
+            return Err(HostError::new(1004, "No active external worksheet"));
+        };
+        self.member(sheet, name, arguments)
+    }
+
     fn activate_worksheet(&mut self, sheet: SlideId) -> Result<Option<Value>, HostError> {
+        self.ranges.opened_workbooks.active = None;
         let current = self.active_worksheet;
         if sheet != current {
             // Deactivate receives the old Me/Sh, but Excel has already switched ActiveSheet.
@@ -5324,10 +5332,42 @@ impl WorksheetHost<'_> {
             )),
             ("range" | "cells" | "rows" | "columns", _) => {
                 let previous = std::mem::replace(&mut self.worksheet, sheet);
-                let result = self.global(name, arguments);
+                let result = self.local_grid_member(name, arguments);
                 self.worksheet = previous;
                 result
             }
+            _ => Ok(None),
+        }
+    }
+
+    fn local_grid_member(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        match (name, arguments) {
+            ("range", arguments) => self.range_from_arguments(self.worksheet, None, arguments),
+            ("cells", []) => self.range_object(CellRange {
+                first_row: 0,
+                last_row: MAX_ROW,
+                first_column: 0,
+                last_column: MAX_COLUMN,
+            }),
+            ("cells", arguments) => self.range_item(
+                &RangeObject {
+                    worksheet: self.worksheet,
+                    areas: Arc::from([corners(0, 0, MAX_ROW, MAX_COLUMN)]),
+                    view: RangeView::Cells,
+                    areas_parent: None,
+                },
+                arguments,
+            ),
+            ("rows" | "columns", arguments) => self.range_axis(
+                self.worksheet,
+                corners(0, 0, MAX_ROW, MAX_COLUMN),
+                if name == "rows" {
+                    RangeView::Rows
+                } else {
+                    RangeView::Columns
+                },
+                arguments,
+            ),
             _ => Ok(None),
         }
     }
@@ -9473,6 +9513,26 @@ impl Host for WorksheetHost<'_> {
         ) {
             return Err(HostError::new(1004, "The caller workbook is unavailable to an isolated add-in"));
         }
+        if let Some(book) = self.ranges.opened_workbooks.active {
+            match (name, arguments) {
+                ("activeworkbook", []) => return Ok(Some(Value::Object(book))),
+                ("activesheet" | "worksheets" | "sheets" | "names", _) => {
+                    return self.member(book, name, arguments);
+                }
+                ("activecell" | "selection", []) => {
+                    return self.ranges.opened_workbooks.selection(book, name == "activecell").map(Some);
+                }
+                ("range" | "cells" | "rows" | "columns", _)
+                    if self.me.is_none() || self.me == Some(WORKBOOK_OBJECT) =>
+                {
+                    return self.external_active_range(book, name, arguments);
+                }
+                ("activewindow" | "evaluate" | "goto", _) => {
+                    return Err(HostError::new(1004, "Unavailable in a read-only external window"));
+                }
+                _ => {}
+            }
+        }
         match (name, arguments) {
             #[cfg(windows)]
             ("environ", [selector]) => windows_environment(selector).map(Some),
@@ -9539,32 +9599,7 @@ impl Host for WorksheetHost<'_> {
             ("activesheet", []) => Ok(Some(Value::Object(
                 self.worksheet_object(self.active_worksheet),
             ))),
-            ("range", arguments) => self.range_from_arguments(self.worksheet, None, arguments),
-            ("cells", []) => self.range_object(CellRange {
-                first_row: 0,
-                last_row: MAX_ROW,
-                first_column: 0,
-                last_column: MAX_COLUMN,
-            }),
-            ("cells", arguments) => self.range_item(
-                &RangeObject {
-                    worksheet: self.worksheet,
-                    areas: Arc::from([corners(0, 0, MAX_ROW, MAX_COLUMN)]),
-                    view: RangeView::Cells,
-                    areas_parent: None,
-                },
-                arguments,
-            ),
-            ("rows" | "columns", arguments) => self.range_axis(
-                self.worksheet,
-                corners(0, 0, MAX_ROW, MAX_COLUMN),
-                if name == "rows" {
-                    RangeView::Rows
-                } else {
-                    RangeView::Columns
-                },
-                arguments,
-            ),
+            ("range" | "cells" | "rows" | "columns", _) => self.local_grid_member(name, arguments),
             (name, [])
                 if self.event_scopes.is_empty()
                     && self
@@ -10609,7 +10644,9 @@ impl Host for WorksheetHost<'_> {
                 ("caller", _) => self.application_caller(arguments),
                 ("previousselections", _) => self.previous_selections(arguments),
                 ("range" | "cells" | "rows" | "columns", _) => {
-                    if self.ranges.isolated_addin {
+                    if let Some(book) = self.ranges.opened_workbooks.active {
+                        self.external_active_range(book, name, arguments)
+                    } else if self.ranges.isolated_addin {
                         self.global(name, arguments)
                     } else {
                         self.worksheet_member(self.active_worksheet, name, arguments)
@@ -10766,10 +10803,15 @@ impl Host for WorksheetHost<'_> {
                         .unwrap_or_default();
                     Ok(Some(Value::Text(parent.into())))
                 }
-                ("activesheet", []) if self.ranges.isolated_addin => Ok(Some(Value::Object(
+                ("activate", []) if !self.ranges.isolated_addin => {
+                    self.ranges.opened_workbooks.active = None;
+                    Ok(Some(Value::Empty))
+                }
+                ("activate", []) => Err(HostError::new(1004, "Cannot activate an add-in window")),
+                ("activate", _) => Err(HostError::new(450, "Workbook.Activate takes no arguments")),
+                ("activesheet", []) => Ok(Some(Value::Object(
                     self.worksheet_object(self.active_worksheet),
                 ))),
-                ("activesheet", []) => self.global(name, arguments),
                 ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
                 _ => Ok(None),
             };
