@@ -137,20 +137,12 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let (worksheet, index, table) = self.table_from_handle(object)?;
-        if let Some(option) = style::StyleOption::from_member(member) {
-            return if arguments.is_empty() {
-                Ok(Some(option.get(table.style.as_ref())))
-            } else {
-                Err(HostError::new(450, "ListObject style options take no arguments"))
-            };
+        if let Some(property) = table_property(table, member, arguments)? {
+            return Ok(Some(property));
         }
         match (member, arguments) {
-            ("name", []) => Ok(Some(Value::Text(table.object_name().to_owned()))),
-            ("displayname", []) => Ok(Some(Value::Text(table.name.clone()))),
             ("listcolumns", args) => self.list_part_collection(object, parts::Kind::Columns, args),
             ("listrows", args) => self.list_part_collection(object, parts::Kind::Rows, args),
-            ("showheaders", []) => Ok(Some(Value::Boolean(table.header_rows != 0))),
-            ("showtotals", []) => Ok(Some(Value::Boolean(table.totals_rows != 0))),
             ("autofilter", []) => Ok(Some(self.table_auto_filter(object))),
             ("sort", []) => self.sort_object(super::sort_objects::Owner::Table(object.0)),
             ("parent", []) => Ok(Some(Value::Object(self.worksheet_object(worksheet)))),
@@ -182,7 +174,7 @@ impl WorksheetHost<'_> {
                 self.register_range(worksheet, Arc::from([area]), RangeView::Cells)
             }
             (
-                "name" | "displayname" | "showheaders" | "showtotals" | "parent" | "application"
+                "parent" | "application"
                 | "creator" | "range" | "headerrowrange" | "databodyrange" | "totalsrowrange"
                 | "autofilter" | "sort",
                 _,
@@ -349,6 +341,29 @@ fn table_conflicts(sheet: &Sheet, range: CellRange, except: Option<usize>) -> bo
 
 fn missing_table() -> HostError {
     HostError::new(9, "Worksheet table was not found")
+}
+
+pub(super) fn table_property(
+    table: &SheetTable,
+    member: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, HostError> {
+    let property = match member {
+        "name" => Value::Text(table.object_name().to_owned()),
+        "displayname" => Value::Text(table.name.clone()),
+        "showheaders" => Value::Boolean(table.header_rows != 0),
+        "showtotals" => Value::Boolean(table.totals_rows != 0),
+        _ => {
+            let Some(option) = style::StyleOption::from_member(member) else {
+                return Ok(None);
+            };
+            option.get(table.style.as_ref())
+        }
+    };
+    if !arguments.is_empty() {
+        return Err(HostError::new(450, "ListObject properties take no arguments"));
+    }
+    Ok(Some(property))
 }
 
 pub(super) fn table_index(tables: &[SheetTable], args: &[Value]) -> Result<usize, HostError> {

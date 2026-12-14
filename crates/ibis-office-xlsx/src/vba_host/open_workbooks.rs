@@ -557,9 +557,10 @@ impl OpenWorkbooks {
             },
             ObjectKind::ListObject(index, position) => {
                 let table = &sheet(state, index)?.tables[position];
+                if let Some(property) = super::list_objects::table_property(table, name, args)? {
+                    return Ok(Some(property));
+                }
                 match (name, args) {
-                    ("name", []) => Value::Text(table.object_name().to_owned()),
-                    ("displayname", []) => Value::Text(table.name.clone()),
                     ("listrows" | "listcolumns", args) => {
                         let part = if name == "listrows" { TablePart::Rows } else { TablePart::Columns };
                         if !args.is_empty() {
@@ -567,8 +568,6 @@ impl OpenWorkbooks {
                         }
                         self.register(book, ObjectKind::Part(index, position, part))?
                     }
-                    ("showheaders", []) => Value::Boolean(table.header_rows != 0),
-                    ("showtotals", []) => Value::Boolean(table.totals_rows != 0),
                     ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
                     ("range" | "headerrowrange" | "databodyrange" | "totalsrowrange", []) => {
                         match super::list_objects::table_member_range(table, name)? {
@@ -577,7 +576,7 @@ impl OpenWorkbooks {
                         }
                     }
                     ("delete" | "unlist" | "resize", _) => return Err(self.read_only(handle)),
-                    ("name" | "displayname" | "showheaders" | "showtotals" | "parent" | "range"
+                    ("parent" | "range"
                         | "headerrowrange" | "databodyrange" | "totalsrowrange", _) => {
                         return Err(HostError::new(450, "ListObject properties take no arguments"));
                     }
@@ -1921,6 +1920,7 @@ End Sub"#);
     Next
     Set t = tables.Item(Index:=1)
     Dim column As ListColumn, row As ListRow
+    Debug.Print t.ShowHeaders, t.ShowTotals, TypeName(t.ShowTableStyleRowStripes)
     Set column = t.ListColumns("code")
     Debug.Print column.Index, column.DataBodyRange.Address, column.Parent Is t
     Debug.Print t.ListColumns(1).Name, t.ListRows.Count, t.ListRows(1).Range.Value2
@@ -1941,7 +1941,7 @@ End Sub"#);
     Debug.Print t.Name
     Debug.Print Err.Number
 "#,
-            &["1\tSales\t$B$2:$B$4", "$B$2\t$B$3:$B$4\t42", "True\tTrue",
+            &["1\tSales\t$B$2:$B$4", "$B$2\t$B$3:$B$4\t42", "True\tTrue", "True\tFalse\tBoolean",
               "1\t$B$3:$B$4\tTrue", "Code\t2\t42", "1\t$B$3", "2\t$B$4", "1004", "1004\t1", "9", "91"],
         );
     }
