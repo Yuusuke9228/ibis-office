@@ -641,31 +641,12 @@ End Sub
     fn vba_calculate_project_cells_updates_automatic_dependents_without_event_permission() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
-        let source = r#"
-Private hits As Long
-Function DoubleInput(ByVal n As Long) As Long
-    hits = hits + 1
-    DoubleInput = n * 2
-End Function
-Sub Probe()
-    Application.EnableEvents = False
-    Range("A1").Value2 = 3
-    Range("C1").Formula = "=B1+1"
-    Range("B1").Formula = "=DoubleInput(A1)"
-    Debug.Print hits, Range("B1").Value2, Range("C1").Value2
-    Range("A2").Value2 = 99
-    Debug.Print hits
-    Range("A1").Value2 = 5
-    Debug.Print hits, Range("B1").Value2, Range("C1").Value2
-    Application.Calculation = xlCalculationManual
-    Range("A1").Value2 = 6
-    Debug.Print hits, Range("B1").Value2, Range("C1").Value2
-    Range("B1").Calculate
-    Debug.Print hits, Range("B1").Value2, Range("C1").Value2
-End Sub
-"#;
-        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
-        assert_eq!(run.immediate_output, ["1\t6\t7", "1", "2\t10\t11", "2\t10\t11", "3\t12\t11"]);
+        let source = include_str!("../../../ibis-vba/tests/fixtures/project_cells_parity.bas");
+        let run = run_workbook_macro(&mut document, sheet, source, "ProjectCellsParity", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "entered\t1\t6\t7", "unrelated\t1", "changed\t2\t10\t11",
+            "manual\t2\t10\t11", "range\t3\t12\t11", "full\t4\t12\t13",
+        ]);
     }
 
     #[test]
