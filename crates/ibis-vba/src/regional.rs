@@ -64,6 +64,9 @@ struct LocaleConventions {
     number_leading_zero: bool,
     number_negative: Option<usize>,
     currency_negative: Option<usize>,
+    percent_positive: Option<usize>,
+    percent_negative: Option<usize>,
+    percent_symbol: String,
     negative_sign: String,
     money: Separators,
     currency_symbol: String,
@@ -1550,8 +1553,17 @@ impl Regional {
         let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
         let currency = matches!(style, NumberStyle::Currency);
         let separators = self.separators(currency);
-        if negative && parentheses.is_none() && let Some(settings) = &self.overrides {
+        if let Some(settings) = &self.overrides {
+            let signed = negative && parentheses != Some(true);
             let pattern = match style {
+                NumberStyle::Percent if signed => settings.percent_negative.and_then(|index| {
+                    ["-n %", "-n%", "-%n", "%-n", "%n-", "n-%", "n%-", "-% n",
+                        "n %-", "% n-", "% -n", "n- %"].get(index).copied()
+                }),
+                NumberStyle::Percent => settings.percent_positive.and_then(|index| {
+                    ["n %", "n%", "%n", "% n"].get(index).copied()
+                }),
+                _ if !negative || parentheses.is_some() => None,
                 NumberStyle::Currency => settings.currency_negative.and_then(|index| {
                     ["($n)", "-$n", "$-n", "$n-", "(n$)", "-n$", "n-$", "n$-",
                         "-n $", "-$ n", "n $-", "$ n-", "$ -n", "n- $", "($ n)", "(n $)", "$- n"]
@@ -1560,17 +1572,23 @@ impl Regional {
                 NumberStyle::Number => settings.number_negative.and_then(|index| {
                     ["(n)", "-n", "- n", "n-", "n -"].get(index).copied()
                 }),
-                NumberStyle::Percent => None,
             };
             if let Some(pattern) = pattern {
                 let mut output = String::with_capacity(rendered.len() + settings.currency_symbol.len() + 8);
+                if negative && !signed {
+                    output.push('(');
+                }
                 for character in pattern.chars() {
                     match character {
                         'n' => write_number_magnitude(&mut output, whole, fraction, separators, leading, grouping),
                         '$' => output.push_str(&settings.currency_symbol),
+                        '%' => output.push_str(&settings.percent_symbol),
                         '-' => output.push_str(self.number_negative_sign()),
                         literal => output.push(literal),
                     }
+                }
+                if negative && !signed {
+                    output.push(')');
                 }
                 return output;
             }
@@ -2581,6 +2599,9 @@ mod tests {
             number_leading_zero: false,
             number_negative: Some(4),
             currency_negative: Some(12),
+            percent_positive: None,
+            percent_negative: None,
+            percent_symbol: "%".into(),
             negative_sign: "−".into(),
             currency_suffix: true,
             currency_space: Some(' '),
@@ -2664,6 +2685,25 @@ mod tests {
             assert_eq!(settings.normalize_number(&amount, false).unwrap(), "-12.50", "{layout}: {amount}");
             assert!(settings.normalize_number(&format!("+{amount}"), false).is_err());
         }
+        settings.overrides.as_mut().unwrap().percent_symbol = "％".into();
+        for (index, expected) in ["12 ％", "12％", "％12", "％ 12"].iter().enumerate() {
+            settings.overrides.as_mut().unwrap().percent_positive = Some(index);
+            assert_eq!(settings.format_number_with_sign("12", NumberStyle::Percent, true, None, false), *expected);
+            assert_eq!(
+                settings.format_number_with_sign("-12", NumberStyle::Percent, true, Some(true), false),
+                format!("({expected})")
+            );
+        }
+        for (index, expected) in [
+            "−12 ％", "−12％", "−％12", "％−12", "％12−", "12−％",
+            "12％−", "−％ 12", "12 ％−", "％ 12−", "％ −12", "12− ％",
+        ].iter().enumerate() {
+            settings.overrides.as_mut().unwrap().percent_negative = Some(index);
+            assert_eq!(settings.format_number_with_sign("-12", NumberStyle::Percent, true, None, false), *expected);
+        }
+        settings.overrides.as_mut().unwrap().percent_negative = None;
+        settings.overrides.as_mut().unwrap().percent_positive = None;
+        settings.overrides.as_mut().unwrap().percent_symbol = "%".into();
         let alternate = &mut settings;
         alternate.overrides.as_mut().unwrap().negative_sign = "minus".into();
         assert_eq!(

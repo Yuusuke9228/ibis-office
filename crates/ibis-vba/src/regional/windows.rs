@@ -16,7 +16,7 @@ use windows::{
         LOCALE_SDATE, LOCALE_SDAYNAME1, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE,
         LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING, LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP,
         LOCALE_SSHORTDATE, LOCALE_STHOUSAND, LOCALE_STIME, LOCALE_STIMEFORMAT,
-        LOCALE_RETURN_GENITIVE_NAMES,
+        LOCALE_RETURN_GENITIVE_NAMES, LOCALE_INEGATIVEPERCENT, LOCALE_IPOSITIVEPERCENT, LOCALE_SPERCENT,
     },
     core::PCWSTR,
 };
@@ -156,6 +156,9 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         number_digits: text(LOCALE_IDIGITS).and_then(|digits| digits.parse::<u32>().ok()).unwrap_or(2).min(99),
         number_leading_zero: text(LOCALE_ILZERO).as_deref() != Some("0"),
         number_negative: text(LOCALE_INEGNUMBER).and_then(|pattern| pattern.parse().ok()),
+        percent_positive: text(LOCALE_IPOSITIVEPERCENT).and_then(|pattern| pattern.parse().ok()),
+        percent_negative: text(LOCALE_INEGATIVEPERCENT).and_then(|pattern| pattern.parse().ok()),
+        percent_symbol: text(LOCALE_SPERCENT).filter(|symbol| !symbol.is_empty()).unwrap_or_else(|| "%".into()),
         currency_negative: text(LOCALE_INEGCURR).and_then(|pattern| pattern.parse().ok()),
         negative_sign: text(LOCALE_SNEGATIVESIGN).filter(|sign| !sign.is_empty()).unwrap_or_else(|| "-".into()),
         currency_suffix: currency_arrangement & 1 != 0,
