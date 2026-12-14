@@ -436,6 +436,12 @@ providers within one procedure retain generic completions.
 
 - `d4d134b5` shares Graphic reads against the owning workbook's embedded media. A saved PNG round trip checks parent identity, tone, color, dimensions, crop points, rejected mutation, stale access and identical source bytes. Both local runs passed 1,143 tests with no failures or ignored tests (target/parity-graphics.log). This does not verify the printer's rendering curve.
 
+### 2026-12-14 — project evaluation and saved Excel display comparisons
+
+- `04f389d9` resolves explicit top-level Evaluate and bracket calls to unique public project functions while executing authorized VBA. Tests cover optional parameters, Range arguments, private and ambiguous names, built-in precedence and retained state. This does not enable automatic recalculation of worksheet VBA functions. The macOS application build and ARM64 Windows test-target check passed (target/parity-evaluation-{app,arm}.log).
+- `0adcbb3e` removes the extra weekday in Japanese Windows Long Date after reproducing the A4 difference in target/parity-date-old.log. The seven named date/time formats are compared separately against saved Excel captures. VBA tests passed 406/406, strict runtime Clippy passed and both XLSX runs passed 1,145/1,145 (target/parity-jp-{test,lint,batch}.log).
+- `f8a0dc37` adds saved General Number (19 cells per platform), hidden-column text (57 per platform) and Windows exponent edge (12) comparisons. Both local XLSX runs passed 1,145 with zero failures or ignored tests (target/parity-numeric-profiles.log). These comparisons use previously saved results, not a new Excel run.
+
 ### Taiwanese text import, runtime RefEdit and reference signatures
 
 - `Range.TextToColumns` now accepts `xlEMDFormat` for delimited fields under the Taiwan Chinese locale. It converts Republic of China calendar years to worksheet serial dates and retains invalid input as text. The integration test covers the locale check, leap days and a skipped preceding column. The calculator additionally checks both workbook date systems. See `fcf105ef` and [Range.TextToColumns](https://learn.microsoft.com/en-us/office/vba/api/excel.range.texttocolumns).
