@@ -271,7 +271,26 @@ impl Debugger for LiveEventTrace {
                 watchable: false,
             });
         }
-        let locals_truncated = stop.locals_truncated || stop.locals.len() > 12 || watches.next().is_some();
+        let mut locals_truncated = stop.locals_truncated || stop.locals.len() > 12 || watches.next().is_some();
+        // Live handlers run synchronously. Snapshot caller slots at marked
+        // statements before they unwind, without evaluating any getters.
+        if self.settings.marked(location) || hit.is_some() {
+            locals_truncated |= stop.call_stack.len() > 5;
+            for (frame, (values, more)) in stop.call_stack.iter().rev().skip(1)
+                .zip(stop.caller_locals()).take(4)
+            {
+                let owner = match &frame.module {
+                    Some(module) => format!("{module}.{}", frame.procedure),
+                    None => frame.procedure.clone(),
+                };
+                locals_truncated |= more || values.len() > 4;
+                locals.extend(values.into_iter().take(4).map(|value| ibis_vba::TraceLocal {
+                    name: format!("↑ {owner}.{}", value.name),
+                    value: value.value.chars().take(256).collect(),
+                    watchable: false,
+                }));
+            }
+        }
         locals.extend(stop.locals.into_iter().take(12));
         self.trace.events.push(TraceEvent {
             procedure: Rc::from(location.procedure),
@@ -1748,6 +1767,10 @@ Private Sub Worksheet_Change(ByVal Target As Range)
     Range("E1").Value2 = count
     Application.EnableEvents = True
     Debug.Print "sheet:" & Target.Address & ":" & count
+    Call CheckCount(count)
+End Sub
+Private Sub CheckCount(ByVal expected As Long)
+    If expected < 0 Then Err.Raise 5
 End Sub
 "#), module("ThisWorkbook", r#"
 Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
@@ -1780,6 +1803,7 @@ End Sub
                 settings.add_trace_condition("ThisWorkbook", "Workbook_SheetChange", "i = 180", false);
                 settings.lock().unwrap().entry("thisworkbook".into()).or_default().insert(8);
                 settings.lock().unwrap().entry("sheet1".into()).or_default().insert(7);
+                settings.lock().unwrap().entry("sheet1".into()).or_default().insert(14);
                 settings.add_trace_watch("Sheet2", "Worksheet_Change", "count + 99");
                 editor.set_live_event_trace(Some(super::LiveEvent::Change), window, cx);
                 editor.wb_mut().panels.vba_events.as_mut().unwrap().enabled = false;
@@ -1803,6 +1827,7 @@ End Sub
                 let output = editor.wb().panels.vba_inspector.as_ref().unwrap().output.clone();
                 let recorded = output.read(cx).value().to_string();
                 assert!(recorded.contains("!C3"), "{recorded}");
+                assert!(recorded.to_lowercase().contains("↑ sheet1.worksheet_change.count = 2"), "{recorded}");
                 assert!(recorded.contains("count = 2"), "{recorded}");
                 assert!(recorded.contains("? count + 17 = 19"), "{recorded}");
                 assert!(recorded.contains("◆ count = 2"), "{recorded}");
