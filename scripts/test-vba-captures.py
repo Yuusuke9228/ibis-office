@@ -6,6 +6,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,30 @@ def fixtures(root, windows):
     matrix = root.parent / "vba-auto-matrix-1128"
     integrated = manual / "WindowsIntegrated"
     paths = {
+        "CONTROL_FLOW_EXCEL_RESULT": matrix / "NestedControlFlow",
+        "NEGATIVE_DATE_EXCEL_RESULT": matrix / "NegativeDates",
+        "FORMAT_OPTIONAL_EXCEL_RESULT": matrix / "OptionalPicturesV2",
+        "SORT_COLUMNS_EXCEL_RESULT": matrix / "SortColumnsV3",
+        "CLEAR_COMMENTS_EXCEL_RESULT": matrix / "ClearComments",
+        "GEOMETRY_TYPES_EXCEL_RESULT": geometry / f"Geometry{short}",
+        "ACTIVE_TYPES_EXCEL_RESULT": geometry / f"IndexedTypes{long}",
+        "VALIDATION_AREAS_EXCEL_RESULT": geometry / f"ValidationAreas{long}",
+        "VALIDATION_ANCHOR_EXCEL_RESULT": geometry / f"AnchorBands{short}",
+        "RELATIVE_AXES_EXCEL_RESULT": geometry / f"AxisErrors{short}",
+        "FONT_INDEX_EXCEL_RESULT": geometry / f"FontIndex2{short}",
+        "FILL_INDEX_EXCEL_RESULT": geometry / f"FillRGB{short}",
+        "TAB_PALETTE_EXCEL_RESULT": geometry / f"Tab256{short}",
+        "PALETTE_DISTANCE_EXCEL_RESULT": geometry / f"Palette512{short}",
+        "WITH_IMPORTED_EXCEL_RESULT": geometry / f"ClassImport{long}",
+        "FIND_SCOPE_EXCEL_RESULT": geometry / f"LookIn2{short}",
+        "LONG_SCIENTIFIC_EXCEL_RESULT": geometry / f"SciWidthBounds{short}",
+        "PASTE_LINK_EXCEL_RESULT": geometry / f"LinkShape{short}",
+        "FORM_WMF_EXCEL_RESULT": geometry / f"UserFormWmf{short}",
+        "ACTIVATE_ORDER_EXCEL_RESULT": geometry / f"Activation{short}",
+        "CODENAME_TYPES_EXCEL_RESULT": geometry / f"CodeNameTypes{short}",
+        "CROSS_RELEASE_EXCEL_RESULT": geometry / f"Reacquire{short}",
+        "RELEASE_LAYOUT_EXCEL_RESULT": geometry / f"LocalScope{short}",
+        "CF_ANCHOR_EXCEL_RESULT": geometry / f"ConditionalModes{short}",
         "INTEGRATED_CELL_EXCEL_RESULT": matrix / "CellParity",
         "INTEGRATED_LANGUAGE_EXCEL_RESULT": matrix / "ExcelLanguageParity",
         "INTEGRATED_EXCEL_RESULT": integrated,
@@ -84,6 +109,13 @@ def fixtures(root, windows):
         "FORMAT_LENGTH_EXCEL_RESULT": geometry / f"LongMasks2{short}",
         "NAMED_COMPOUND_EXCEL_RESULT": geometry / f"CompoundNames2{short}",
     }
+    # Font fitting uses Core Text on macOS and GDI on Windows. The two
+    # captures differ at four cells. Exercise the native renderer against
+    # its own Excel baseline, regardless of the other fixture switches.
+    if os.name == "nt":
+        paths["FONT_WIDTH_EXCEL_RESULT"] = geometry / "FontWidthWin"
+    elif sys.platform == "darwin":
+        paths["FONT_WIDTH_EXCEL_RESULT"] = geometry / "FontWidthMac"
     # The Windows scalar capture stops on index zero. Its separate nonzero
     # probe has 16 results, while the Mac probe covers all 24 conversions.
     if windows:
