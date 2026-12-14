@@ -6,6 +6,7 @@ use std::sync::Arc;
 use ibis_doc_model::{CellRange, Presentation, Sheet, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
+use super::range_notes::{self, NoteKey};
 use super::range_format::{RangeFormat, RangeStyleProperty, read_range_format, read_range_style};
 use super::defined_names::{
     name_formula, name_item, names_indices, qualified_name, range_name_in_scope,
@@ -84,6 +85,8 @@ enum ObjectKind {
     PageSetup(usize),
     Graphic(usize, usize),
     PrintPage(usize, super::page_setup::PrintedPage, Option<(bool, usize)>),
+    Comments(usize),
+    Comment(usize, NoteKey),
     Validation(ObjectHandle),
     DisplayFormat(ObjectHandle),
     Format(ObjectHandle, RangeFormat),
@@ -106,6 +109,8 @@ impl ObjectKind {
             Self::Graphic(..) => "Graphic",
             Self::PrintPage(_, _, None) => "Page",
             Self::PrintPage(_, _, Some(_)) => "HeaderFooter",
+            Self::Comments(_) => "Comments",
+            Self::Comment(..) => "Comment",
             Self::Validation(_) => "Validation",
             Self::DisplayFormat(_) => "DisplayFormat",
             Self::Format(_, kind) => kind.name(),
@@ -508,6 +513,29 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
+            ObjectKind::Comments(index) => match (name, args) {
+                ("count", []) => Value::Long(range_notes::legacy_notes(sheet(state, index)?).count() as i32),
+                ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
+                ("item", _) => self.comment_item(book, index, args)?,
+                ("count" | "parent", _) => return Err(HostError::new(450, "Invalid Comments arguments")),
+                _ => return Ok(None),
+            },
+            ObjectKind::Comment(index, key) => {
+                let note = key.note(sheet(state, index)?)
+                    .ok_or_else(|| HostError::new(1004, "The worksheet note is unavailable"))?;
+                match (name, args) {
+                    ("parent", []) => self.register(book, cell_range(index, Arc::from([key.area()])))?,
+                    ("author", []) => Value::Text(note.author.clone()),
+                    ("text", args) if args.len() <= 3 && range_notes::note_string(args.first())?.is_none() => {
+                        Value::Text(note.text.clone())
+                    }
+                    ("delete", []) | ("text", [_, ..]) if args.len() <= 3 => return Err(self.read_only(handle)),
+                    ("parent" | "author" | "text" | "delete", _) => {
+                        return Err(HostError::new(450, "Invalid Comment arguments"));
+                    }
+                    _ => return Ok(None),
+                }
+            }
             ObjectKind::Validation(parent) => {
                 if matches!(name, "add" | "modify" | "delete") {
                     return Err(self.read_only(handle));
@@ -641,6 +669,8 @@ impl OpenWorkbooks {
                 ("next" | "previous" | "standardheight" | "standardwidth", _) => {
                     return Err(HostError::new(450, "Worksheet properties take no arguments"));
                 }
+                ("comments", []) => self.register(book, ObjectKind::Comments(index))?,
+                ("comments", _) => self.comment_item(book, index, args)?,
                 ("names", args) => return self.names(book, Some(index), "names", args),
                 ("cells", _) => self.cells(book, index, args)?,
                 ("rows" | "columns", _) => {
@@ -743,6 +773,23 @@ impl OpenWorkbooks {
                             settings.numeric,
                         )?
                     }
+                    ("comment", []) | ("notetext", _) => {
+                        let worksheet = model.sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
+                        let key = NoteKey::at(worksheet, area);
+                        let note = key.note(sheet);
+                        if name == "notetext" {
+                            if range_notes::note_string(args.first())?.is_some() {
+                                return Err(self.read_only(handle));
+                            }
+                            range_notes::read_note_text(note, args)?
+                        } else if note.is_some() {
+                            self.register(book, ObjectKind::Comment(index, key))?
+                        } else {
+                            Value::Nothing
+                        }
+                    }
+                    ("comment", _) => return Err(HostError::new(450, "Comment takes no arguments")),
+                    ("addcomment", _) => return Err(self.read_only(handle)),
                     ("validation", []) => self.register(book, ObjectKind::Validation(handle))?,
                     ("validation", _) => return Err(HostError::new(450, "Validation takes no arguments")),
                     ("displayformat", []) => self.register(book, ObjectKind::DisplayFormat(handle))?,
@@ -946,6 +993,20 @@ impl OpenWorkbooks {
         }
     }
 
+    fn comment_item(&mut self, book: ObjectHandle, index: usize, args: &[Value]) -> Result<Value, HostError> {
+        let position = match args {
+            [] | [Value::Missing] => return Err(HostError::new(449, "Comments.Item requires Index")),
+            [value] => excel_index(value, i32::MAX as u32)? as usize,
+            _ => return Err(HostError::new(450, "Invalid Comments.Item arguments")),
+        };
+        let state = self.book(book)?;
+        let worksheet = state.model.workbook.as_deref().expect("validated at open")
+            .sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
+        let keys = range_notes::sorted_note_keys(sheet(state, index)?, worksheet)?;
+        let key = keys.get(position).ok_or_else(|| HostError::new(1004, "Comments index is out of range"))?;
+        self.register(book, ObjectKind::Comment(index, *key))
+    }
+
     fn area_item(
         &mut self,
         book: ObjectHandle,
@@ -1039,7 +1100,7 @@ impl OpenWorkbooks {
         let member = match (self.class(handle), args) {
             (Some("Range"), []) => "value",
             (Some("Name"), []) => "value",
-            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders"), _) => "item",
+            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders" | "Comments"), _) => "item",
             _ => return Ok(None),
         };
         self.member(handle, member, args, ReadSettings::default())
@@ -1059,6 +1120,11 @@ impl OpenWorkbooks {
             .as_deref()
             .expect("validated at open");
         let kinds: Vec<_> = match kind {
+            ObjectKind::Comments(index) => {
+                let worksheet = model.sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
+                range_notes::sorted_note_keys(sheet(self.book(book)?, index)?, worksheet)?
+                    .into_iter().map(|key| ObjectKind::Comment(index, key)).collect()
+            }
             ObjectKind::Areas(parent) => {
                 let (sheet, areas) = self.areas_parent(parent)?;
                 areas
@@ -1691,6 +1757,37 @@ End Sub"#);
     Debug.Print Err.Number
 "#,
             &["True\tTrue\tTrue", "$B$2:$C$4\t$1:$2\t300\t600", "regular\tcover\teven", "1004\tcover", "91"],
+        );
+    }
+
+    #[test]
+    fn vba_external_comments_keep_note_ownership_order_and_utf16_boundaries() {
+        assert_external_query(
+            r#"
+    Range("A3").AddComment "third"
+    Range("B1").AddComment "a😀b"
+"#,
+            r#"
+    Dim notes As Comments, item As Comment
+    Set notes = data.Comments
+    Debug.Print notes.Count, notes(1).Parent.Address, data.Comments(2).Text
+    Debug.Print data.Range("B1").NoteText(, 2, 2), data.Range("C3").Comment Is Nothing
+    For Each item In notes
+        Debug.Print item.Parent.Address, item.Text
+    Next
+    Set item = data.Range("B1").Comment
+    On Error Resume Next
+    item.Text "replacement"
+    Debug.Print Err.Number, item.Text
+    Err.Clear
+    item.Delete
+    Debug.Print Err.Number, notes.Count
+    Err.Clear
+    book.Close False
+    Debug.Print item.Text
+    Debug.Print Err.Number
+"#,
+            &["2\t$B$1\tthird", "😀\tTrue", "$B$1\ta😀b", "$A$3\tthird", "1004\ta😀b", "1004\t2", "91"],
         );
     }
 

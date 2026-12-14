@@ -28,7 +28,7 @@ pub(super) struct NoteKey {
 }
 
 impl NoteKey {
-    fn at(sheet: SlideId, area: CellRange) -> Self {
+    pub(super) fn at(sheet: SlideId, area: CellRange) -> Self {
         Self {
             sheet,
             row: area.first_row,
@@ -36,10 +36,14 @@ impl NoteKey {
         }
     }
 
-    fn note(self, sheet: &Sheet) -> Option<&SheetComment> {
+    pub(super) fn note(self, sheet: &Sheet) -> Option<&SheetComment> {
         sheet
             .comment_at(self.row, self.column)
             .filter(|_| !self.has_thread(sheet))
+    }
+
+    pub(super) fn area(self) -> CellRange {
+        corners(self.row, self.column, self.row, self.column)
     }
 
     fn has_thread(self, sheet: &Sheet) -> bool {
@@ -134,19 +138,7 @@ impl WorksheetHost<'_> {
     }
 
     fn comment_keys(&self, worksheet: SlideId) -> Result<Vec<NoteKey>, HostError> {
-        let mut keys = legacy_notes(self.sheet(worksheet)?)
-            .take(MAX_RANGE_OBJECTS + 1)
-            .map(|note| NoteKey {
-                sheet: worksheet,
-                row: note.row,
-                column: note.column,
-            })
-            .collect::<Vec<_>>();
-        if keys.len() > MAX_RANGE_OBJECTS {
-            return Err(HostError::new(28, "Too many worksheet notes to enumerate"));
-        }
-        keys.sort_unstable();
-        Ok(keys)
+        sorted_note_keys(self.sheet(worksheet)?, worksheet)
     }
 
     fn bound_note(&self, key: NoteKey) -> Option<ObjectHandle> {
@@ -243,7 +235,7 @@ impl WorksheetHost<'_> {
         let note = key.note(sheet).ok_or_else(unavailable)?;
         match (name, arguments) {
             ("parent", []) => {
-                let area = corners(key.row, key.column, key.row, key.column);
+                let area = key.area();
                 self.register_range(key.sheet, [area].into(), RangeView::Cells)
             }
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
@@ -298,25 +290,16 @@ impl WorksheetHost<'_> {
         area: CellRange,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if arguments.len() > PARAMETERS.len() {
-            return Err(HostError::new(450, "Too many Range.NoteText arguments"));
-        }
-        let start = range_geometry_argument(arguments.get(1))?.unwrap_or(1);
-        let length = range_geometry_argument(arguments.get(2))?.unwrap_or(NOTE_CHUNK as i64);
-        if start < 1 || length < 0 {
-            return Err(HostError::new(1004, "Invalid Range.NoteText text bounds"));
-        }
+        let (start, length) = note_bounds(arguments)?;
         let key = NoteKey::at(worksheet, area);
         let sheet = self.sheet(worksheet)?;
         let existing = key.note(sheet);
         let old_text = existing.map_or("", |note| note.text.as_str());
-        let units = old_text.encode_utf16().collect::<Vec<_>>();
-        let start = (start as usize - 1).min(units.len());
-        let length = length as usize;
         let Some(replacement) = note_string(arguments.first())? else {
-            let end = (start + length.min(NOTE_CHUNK)).min(units.len());
-            return Ok(Some(Value::from_utf16(units[start..end].to_vec())));
+            return read_note_text(existing, arguments).map(Some);
         };
+        let units = old_text.encode_utf16().count();
+        let start = start.min(units);
         if replacement.encode_utf16().count() > NOTE_CHUNK {
             return Err(HostError::new(
                 1004,
@@ -324,7 +307,7 @@ impl WorksheetHost<'_> {
             ));
         }
         ensure_note_editable(sheet, key)?;
-        let end = (start + length).min(units.len());
+        let end = start.saturating_add(length).min(units);
         let bytes = utf16_byte_offset(old_text, start)?..utf16_byte_offset(old_text, end)?;
         let result = Value::Text(replacement.to_owned());
         if &old_text[bytes.clone()] == replacement {
@@ -361,7 +344,52 @@ impl WorksheetHost<'_> {
     }
 }
 
-fn legacy_notes(sheet: &Sheet) -> impl Iterator<Item = &SheetComment> {
+fn note_bounds(arguments: &[Value]) -> Result<(usize, usize), HostError> {
+    if arguments.len() > PARAMETERS.len() {
+        return Err(HostError::new(450, "Too many Range.NoteText arguments"));
+    }
+    let start = range_geometry_argument(arguments.get(1))?.unwrap_or(1);
+    let length = range_geometry_argument(arguments.get(2))?.unwrap_or(NOTE_CHUNK as i64);
+    if start < 1 || length < 0 {
+        return Err(HostError::new(1004, "Invalid Range.NoteText text bounds"));
+    }
+    Ok((start as usize - 1, length as usize))
+}
+
+pub(super) fn read_note_text(
+    note: Option<&SheetComment>,
+    args: &[Value],
+) -> Result<Value, HostError> {
+    let (start, length) = note_bounds(args)?;
+    let text = note.map_or("", |note| note.text.as_str());
+    Ok(Value::from_utf16(
+        text.encode_utf16()
+            .skip(start)
+            .take(length.min(NOTE_CHUNK))
+            .collect(),
+    ))
+}
+
+pub(super) fn sorted_note_keys(
+    sheet: &Sheet,
+    worksheet: SlideId,
+) -> Result<Vec<NoteKey>, HostError> {
+    let mut keys = legacy_notes(sheet)
+        .take(MAX_RANGE_OBJECTS + 1)
+        .map(|note| NoteKey {
+            sheet: worksheet,
+            row: note.row,
+            column: note.column,
+        })
+        .collect::<Vec<_>>();
+    if keys.len() > MAX_RANGE_OBJECTS {
+        return Err(HostError::new(28, "Too many worksheet notes to enumerate"));
+    }
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+pub(super) fn legacy_notes(sheet: &Sheet) -> impl Iterator<Item = &SheetComment> {
     let threaded = sheet
         .threads
         .iter()
