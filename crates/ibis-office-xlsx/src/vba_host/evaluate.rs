@@ -200,22 +200,6 @@ impl WorksheetHost<'_> {
             }
             return Ok(false);
         }
-        // When the selector itself calls VBA, pure scalar alternatives may
-        // be captured as values. Never speculatively run a branch macro.
-        if conditional_operator(name, args.len())
-            && let Some(info) = ibis_calc::functions::table::function_info(name)
-            && args[1..].iter().all(stable_selector)
-            && self.plan_project_call(worksheet, &args[0], resolve, emit, operation)?
-        {
-            let mut values = vec![None];
-            for branch in &args[1..] {
-                let value = self.evaluate_parsed(worksheet, branch)?
-                    .ok_or_else(|| HostError::new(1004, "Cannot resolve worksheet alternative"))?;
-                values.push(Some(value));
-            }
-            operation(info.name, values);
-            return Ok(true);
-        }
         // Ask the engine to select a branch by ordinal, without evaluating
         // either VBA branch or reimplementing Excel's condition coercion.
         if ((name == "IF" && matches!(args.len(), 2 | 3))
@@ -235,6 +219,31 @@ impl WorksheetHost<'_> {
                 return self.plan_project_call(worksheet, chosen, resolve, emit, operation);
             }
             return Ok(false);
+        }
+        // Emit branch dependencies separately. The interpreter visits only
+        // the selected subtree, even for nested calls with side effects.
+        if conditional_operator(name, args.len())
+            && let Some(info) = ibis_calc::functions::table::function_info(name)
+        {
+            let mut values = Vec::with_capacity(args.len());
+            for arg in args {
+                values.push(if self.plan_project_call(worksheet, arg, resolve, emit, operation)? {
+                    None
+                } else {
+                    Some(arg)
+                });
+            }
+            if values.iter().all(Option::is_some) {
+                return Ok(false);
+            }
+            let arguments = values.into_iter().map(|item| match item {
+                None => Ok(None),
+                Some(Expr::Missing) => Ok(Some(Value::Missing)),
+                Some(expr) => self.evaluate_parsed(worksheet, expr)?.map(Some)
+                    .ok_or_else(|| HostError::new(1004, "Cannot resolve worksheet alternative")),
+            }).collect::<Result<Vec<_>, _>>()?;
+            operation(info.name, arguments);
+            return Ok(true);
         }
         // All other built-ins stay in the calculation engine.
         if name.contains(['.', '!', '[', ']'])
@@ -421,6 +430,36 @@ End Sub
             "33\t123", "45\t12345", "6\t123456",
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
+        ]);
+    }
+
+    #[test]
+    fn vba_evaluate_project_branch_calls_are_lazy_and_ordered() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private history As String
+Function Hit(ByVal n As Long)
+    history = history & CStr(n)
+    If n = 0 Then
+        Hit = CVErr(2042)
+    Else
+        Hit = n
+    End If
+End Function
+Sub Probe()
+    Debug.Print Evaluate("IF(Hit(1),Hit(2),Hit(9))"), history
+    Debug.Print Evaluate("CHOOSE(Hit(2),Hit(9),IFNA(Hit(0),Hit(3)))"), history
+    Debug.Print Evaluate("Hit(4)+IFERROR(Hit(5),Hit(9))+Hit(6)"), history
+    Debug.Print Evaluate("IF(Hit(7)<0,Hit(9))"), history
+    Debug.Print IsError(Evaluate("CHOOSE(Hit(8),Hit(9))")), history
+    Debug.Print Evaluate("IFERROR(IF(Hit(0),Hit(9),Hit(9)),Hit(1))"), history
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "2\t12", "3\t12203", "15\t12203456", "False\t122034567",
+            "True\t1220345678", "1\t122034567801",
         ]);
     }
 

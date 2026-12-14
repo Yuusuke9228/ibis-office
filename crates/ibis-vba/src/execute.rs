@@ -5005,29 +5005,98 @@ impl Run<'_> {
             &mut |slot, values| calls.borrow_mut().push((Step::Call(slot), values)),
             &mut |op, values| calls.borrow_mut().push((Step::Operation(op), values)),
         ).map_err(|error| self.host_error(error))?;
+        // Reconstruct dependencies before invoking any project code. Use
+        // indices rather than recursive evaluation on the interpreter stack.
+        enum Input {
+            Literal(Value),
+            Node(usize),
+        }
+        enum Work {
+            Visit(Input),
+            Apply(Step, usize),
+            Select(&'static str, Vec<Input>),
+        }
+        let mut nodes = Vec::new();
+        let mut roots = Vec::new();
+        for (step, values) in calls.into_inner() {
+            let mut inputs = Vec::with_capacity(values.len());
+            for value in values.into_iter().rev() {
+                inputs.push(match value {
+                    Some(value) => Input::Literal(value),
+                    None => roots.pop().ok_or_else(|| self.fail(1004, "Missing nested function result"))?,
+                });
+            }
+            roots.push(Input::Node(nodes.len()));
+            nodes.push(Some((step, inputs)));
+        }
+        if roots.len() > 1 {
+            return Err(self.fail(1004, "Unconsumed worksheet function result"));
+        }
+        let Some(root) = roots.pop() else { return Ok(None) };
+        let mut work = vec![Work::Visit(root)];
         let mut results = Vec::new();
-        for (step, mut values) in calls.into_inner() {
-            for value in values.iter_mut().rev() {
-                if value.is_none() {
-                    *value = Some(results.pop().ok_or_else(|| self.fail(1004, "Missing nested function result"))?);
+        while let Some(item) = work.pop() {
+            match item {
+                Work::Visit(Input::Literal(value)) => results.push(value),
+                Work::Visit(Input::Node(index)) => {
+                    let (step, mut inputs) = nodes[index].take()
+                        .ok_or_else(|| self.fail(1004, "Duplicate expression node"))?;
+                    if let Step::Operation(op @ ("IF" | "CHOOSE" | "IFERROR" | "IFNA")) = step
+                        && let Some(selector) = inputs.pop()
+                    {
+                        work.push(Work::Select(op, inputs));
+                        work.push(Work::Visit(selector));
+                    } else {
+                        work.push(Work::Apply(step, inputs.len()));
+                        work.extend(inputs.into_iter().map(Work::Visit));
+                    }
+                }
+                Work::Select(op, mut alternatives) => {
+                    let selector = results.pop().ok_or_else(|| self.fail(1004, "Missing selector"))?;
+                    let count = alternatives.len();
+                    let mut args = vec![selector];
+                    let choice = if matches!(op, "IFNA" | "IFERROR") {
+                        let check = if op == "IFNA" { "ISNA" } else { "ISERROR" };
+                        let error = self.host.evaluate_operation(receiver, check, &args)
+                            .map_err(|error| self.host_error(error))?;
+                        if matches!(error, Value::Boolean(true)) {
+                            Value::Double(1.0)
+                        } else {
+                            results.extend(args);
+                            continue;
+                        }
+                    } else {
+                        args.extend((1..=count).map(|n| Value::Double(n as f64)));
+                        self.host.evaluate_operation(receiver, op, &args)
+                            .map_err(|error| self.host_error(error))?
+                    };
+                    if let Value::Double(n) = choice
+                        && n >= 1.0 && n <= count as f64 && n.fract() == 0.0
+                    {
+                        work.push(Work::Apply(Step::Operation(op), count + 1));
+                        results.extend(args.into_iter().take(1));
+                        let selected = count - n as usize;
+                        for (index, input) in alternatives.drain(..).enumerate() {
+                            work.push(Work::Visit(if index == selected { input } else { Input::Literal(Value::Empty) }));
+                        }
+                    } else {
+                        results.push(choice);
+                    }
+                }
+                Work::Apply(step, count) => {
+                    let values = results.split_off(results.len() - count);
+                    let result = match step {
+                        Step::Call(slot) => {
+                            let &(index, entry) = targets.get(slot)
+                                .ok_or_else(|| self.fail(1004, "Invalid worksheet function binding"))?;
+                            self.invoke_evaluated_function(index, entry, values.into_iter())?
+                        }
+                        Step::Operation(op) => self.host.evaluate_operation(receiver, op, &values)
+                            .map_err(|error| self.host_error(error))?,
+                    };
+                    results.push(result);
                 }
             }
-            let result = match step {
-                Step::Call(slot) => {
-                    let &(index, entry) = targets.get(slot)
-                        .ok_or_else(|| self.fail(1004, "Invalid worksheet function binding"))?;
-                    self.invoke_evaluated_function(index, entry, values.into_iter().flatten())?
-                }
-                Step::Operation(op) => {
-                    let operands = values.into_iter().flatten().collect::<Vec<_>>();
-                    self.host.evaluate_operation(receiver, op, &operands)
-                        .map_err(|error| self.host_error(error))?
-                }
-            };
-            results.push(result);
-        }
-        if results.len() > 1 {
-            return Err(self.fail(1004, "Unconsumed worksheet function result"));
         }
         Ok(results.pop())
     }
