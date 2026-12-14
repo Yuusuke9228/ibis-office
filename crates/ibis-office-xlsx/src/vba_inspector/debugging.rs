@@ -521,6 +521,28 @@ fn project_loader(
     move || compile_workbook_module_with_references(&load_drafts(), index, &automation, references)
 }
 
+// Editor drafts can change while a worker is paused even when no
+// workbook cell or event handler has changed. Inspect the editor buffer
+// directly, since its selected module may not have stored the draft yet.
+struct RunSources(Vec<(String, ModuleKind, super::CompilerConstants, String)>);
+
+impl RunSources {
+    fn capture(modules: &[Module]) -> Self {
+        Self(modules.iter().map(|m| (
+            m.name.clone(), m.kind, Arc::clone(&m.compiler_constants), module_source(m).to_owned(),
+        )).collect())
+    }
+
+    fn matches(&self, modules: &[Module], selected: usize, buffer: &str) -> bool {
+        self.0.len() == modules.len() && selected < modules.len()
+            && self.0.iter().zip(modules).enumerate().all(|(index, ((name, kind, constants, source), module))| {
+                name == &module.name && kind == &module.kind && constants == &module.compiler_constants
+                    && source == module_source(module)
+                    && (index != selected || source.lines().eq(buffer.trim_end_matches('\0').lines()))
+            })
+    }
+}
+
 fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + 'static {
     let drafts: Vec<_> = modules.iter().map(|module| Module {
         code_page: module.code_page,
@@ -947,6 +969,7 @@ impl SlideEditor {
         panel.store_draft(cx);
         let procedure = panel.procedure.read(cx).value().trim().to_owned();
         let references = panel.completions.reference_bindings();
+        let source_guard = apply_edits.then(|| (RunSources::capture(&panel.modules), references.clone()));
         let breakpoints = panel.breakpoints.clone();
         let started = if let Some(event) = event {
             let names = source.as_ref().and_then(|source| source.worksheet_vba_code_names().ok()).unwrap_or_default();
@@ -1086,6 +1109,12 @@ impl SlideEditor {
                             let applied = if stopped {
                                 Err(text("xlsx.vba-debug-ended").to_string())
                             } else if this.is_read_only()
+                                || !this.wb().panels.vba_inspector.as_ref().is_some_and(|panel| {
+                                    source_guard.as_ref().is_some_and(|(sources, bindings)| {
+                                        bindings == &panel.completions.reference_bindings()
+                                            && sources.matches(&panel.modules, panel.selected, &panel.code.read(cx).value())
+                                    })
+                                })
                                 || !this.wb().panels.vba_events.as_ref().is_some_and(|events| {
                                     project_guard.as_ref().is_some_and(|same| same(&events.runtime))
                                 })
@@ -2568,6 +2597,25 @@ End Sub
         assert!(super::needs_modal_window(&modules, main, "Main"));
         modules[main].draft = Some("Sub Main()\nRunDialog\nEnd Sub\nPrivate Sub RunDialog()\nEnd Sub".into());
         assert!(!super::needs_modal_window(&modules, main, "Main"));
+    }
+
+    #[test]
+    fn vba_pending_worker_rejects_unstored_and_other_module_source_edits() {
+        use super::super::{inspect_project, writer};
+        let bytes = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form).unwrap();
+        let mut modules = inspect_project(bytes).unwrap();
+        let current = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+        let form = modules.iter().position(|m| m.kind == ModuleKind::Form).unwrap();
+        let guard = super::RunSources::capture(&modules);
+        let code = super::module_source(&modules[current]).replace("\r\n", "\n");
+        assert!(guard.matches(&modules, current, &code));
+        assert!(!guard.matches(&modules, current, &format!("{code}\n' edited")));
+        modules[form].draft = Some("Private Sub UserForm_Click()\nEnd Sub".to_string());
+        assert!(!guard.matches(&modules, current, &code));
+        modules[form].draft = None;
+        modules[form].compiler_constants = vec![("TEST".to_string(), 1)].into();
+        assert!(!guard.matches(&modules, current, &code));
     }
 
     #[test]
