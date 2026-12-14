@@ -1,5 +1,23 @@
 # VBA parity progress
 
+## Open work by subsystem (14 December)
+
+The [acceptance gates](#current-acceptance-gates) and phase checkboxes below remain authoritative.
+For reproducible comparisons from an existing fixture directory run
+`python3 scripts/test-vba-captures.py`. Both profiles execute the local Rust binary.
+They read results saved by Excel, and do not launch Excel.
+
+| Implementation area | Latest evidence | Outstanding acceptance work |
+| --- | --- | --- |
+| [Format](#phase-1--language-runtime) | Native percentage affixes, Japanese date and numeric captures | Additional picture grammar, medium date profiles and Hijri comparison |
+| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, reference removal | General type-library resolution, COM lifetimes and native dispatch |
+| [Workbook](#phase-3--workbook-host-and-automation) | Explicit nested Evaluate and read-only external tables | Passive UDF recalculation, additional cross-book operations |
+| [Forms](#phase-4--forms-projects-and-editor) | Instance-owned numeric repeat, control replacement and icon selection | Modal execution from ordinary Run, native focus and picture behavior |
+| [Editor](#phase-4--forms-projects-and-editor) | Live event trace and sheet-specific table completion | Live suspension and stepping, symbol coverage, native interaction |
+
+[Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
+
+
 ## Windows Excel acceptance evidence (28 November)
 
 Module Properties now renames standard and class modules in saved copies, including
@@ -463,6 +481,15 @@ providers within one procedure retain generic completions.
 - `df0b748b` routes numeric repeat to the originating program form. `7cff5942` invalidates pending input, pointer capture and repeat when a replacement takes over a control index, preserving close and overflow notifications. GPUI exercises both the queued key path and independent form windows.
 - `ecfd1ce5` uses library identity and version for MSXML6 node constants and adds DOM factory/member support. `4427bac8` reads requested ICO frames for LoadPicture, selects by size and depth, and checks directory offsets and output budgets. A missing exact size is resampled. The default axis uses 32 pixels. Windows icon selection and color conversion still require comparison.
 - `669e1f34` uses Core Foundation percent affixes with the runtime's existing magnitude formatting. The runtime suite passed 406 tests with zero failed or ignored and strict runtime Clippy passed. The two saved capture profiles in `target/parity-affix-batch.log` each passed 1,155 XLSX tests, zero failures and zero ignored. The xlsx test target checked for Windows ARM64 and the macOS app built before the percent change (`target/parity-ico-{arm,app}.log`). These runs do not establish native GUI or Excel parity.
+
+### 2026-12-14 — workbook tables and code completion
+
+- `c27ad657` and `bb63fadf` use shared name, position, intersection and geometry rules for ListObjects, ListColumns and ListRows. The external workbook test saves and reopens a real table, checks object identity, iterates rows, rejects edits, detects stale handles on close and compares the entire input file. The first local run exposed a missing indexed default member (438), corrected in the collection dispatch.
+- `48741253` completes ActiveSheet.ListObjects names and chained ListColumns captions using workbook metadata. Quoted VBA replacements double embedded quotes. The first test exposed a missed dot in the receiver chain. The corrected test also exercises escaped captions and excludes comments and foreign receivers. Imported SQL schemas are kept separate. The follow-up in `daef5f96` narrows these candidates to the selected worksheet and updates both editor panels on activation, independently of macro permission. SQL completion retains its workbook-wide catalog.
+- `target/parity-linked-vba-xlsx.log` passed 950, filtered 159 and ignored 48. `target/parity-linked-xlsx.log` passed 1,109 with 48 ignored. Both saved-capture runs in `target/parity-table-editor2.log` passed 1,157 with no failures or ignored cases, including all 48 opt-ins. Windows ARM64 test-target compilation and macOS desktop build passed. Native Excel did not run in these tests. The same two saved profiles passed again after `b5a58fc7` and `daef5f96`, together with the ARM64 check and desktop build (logs under `target/parity-switch-table*`).
+
+- `51d458ad` binds stdole 2.0 picture flags and OLE_TRISTATE. The project-level test checks reference removal and restoration, qualified enum members and shadowing by a local Color. The filtered and full default runs passed 951 and 1,110 respectively (48 opt-ins ignored in each). Both capture profiles passed 1,158 with zero ignored, and the ARM64 check and desktop build passed (`target/parity-stdole-all*`).
+- `76e0a4d8` adds namespace-aware attribute access and removal to the MSXML dispatch list and editor. Both saved profiles passed 1,158 with zero ignored and the Windows ARM64 test target compiled (`target/parity-xmlattrs*`). The Windows-only COM test was compiled, not executed.
 
 ### Taiwanese text import, runtime RefEdit and reference signatures
 
