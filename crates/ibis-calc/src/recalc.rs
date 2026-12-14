@@ -788,14 +788,45 @@ impl DependencyIndex {
     /// supplied formula. Native bridges outside a cycle stay engine-owned.
     pub fn external_schedule_with_peers(
         &self, inputs: &[CellId], include_dependents: bool,
+        peer: impl FnMut(CellId, usize, usize),
+    ) -> Option<Vec<(usize, Option<usize>)>> {
+        self.external_array_schedule(inputs, include_dependents, &[], peer)
+    }
+
+    /// Map reads of published array children back to their formula anchor.
+    /// Children are dependencies, never independent iteration participants.
+    pub fn external_array_schedule(
+        &self, inputs: &[CellId], include_dependents: bool, children: &[(CellId, CellId)],
         mut peer: impl FnMut(CellId, usize, usize),
     ) -> Option<Vec<(usize, Option<usize>)>> {
         let external: HashSet<_> = inputs.iter().copied().collect();
         let mut ordered: std::collections::BTreeSet<_> = external.iter().copied().collect();
-        if include_dependents {
-            ordered.extend(self.find_dirty(inputs));
+        let mut owners = HashMap::with_capacity(children.len());
+        for &(child, anchor) in children {
+            if !external.contains(&anchor) || external.contains(&child) || owners.insert(child, anchor).is_some() {
+                return None;
+            }
+            ordered.insert(child);
         }
-        let adj = self.precedents(&ordered, inputs.to_vec(), true);
+        if include_dependents {
+            if children.is_empty() {
+                ordered.extend(self.find_dirty(inputs));
+            } else {
+                ordered.extend(self.find_dirty(&ordered.iter().copied().collect::<Vec<_>>()));
+            }
+        }
+        let mut adj = self.precedents(&ordered, inputs.to_vec(), true);
+        if !owners.is_empty() {
+            for deps in adj.values_mut() {
+                for dep in deps.iter_mut() {
+                    if let Some(&owner) = owners.get(dep) {
+                        *dep = owner;
+                    }
+                }
+                deps.sort_unstable();
+                deps.dedup();
+            }
+        }
         let mut passes = HashMap::new();
         let mut cycles = HashMap::new();
         for (id, group) in find_sccs(inputs, &adj).into_iter().enumerate() {

@@ -103,3 +103,30 @@ fn external_schedule_reports_only_native_members_of_the_same_cycle() {
     assert_eq!(peers, [(cells[1], 0, id), (cells[2], 0, id)]);
     assert_eq!(plan[1], (1, None));
 }
+
+#[test]
+fn external_array_children_alias_the_anchor_but_never_become_peers() {
+    use ibis_calc::recalc::DependencyIndex;
+
+    let book = Running {
+        formulas: ["Pair(A3)", "B2+1", "Custom(B2)"].map(String::from).to_vec(),
+    };
+    let cells = [(0, 1, 0), (0, 2, 0), (0, 3, 0)];
+    let inputs = [cells[0], cells[2]];
+    let child = (0, 1, 1);
+    let index = DependencyIndex::build(&book, &cells);
+    let mut peers = Vec::new();
+    let plan = index.external_array_schedule(&inputs, true, &[(child, cells[0])], |cell, _, _| {
+        peers.push(cell);
+    }).unwrap();
+    assert!(plan[0].1.is_some());
+    assert_eq!(peers, [cells[1]]);
+    assert_eq!(plan[1], (1, None));
+    for invalid in [
+        vec![(child, cells[1])],
+        vec![(cells[2], cells[0])],
+        vec![(child, cells[0]), (child, cells[2])],
+    ] {
+        assert!(index.external_array_schedule(&inputs, true, &invalid, |_, _, _| {}).is_none());
+    }
+}

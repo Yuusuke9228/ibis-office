@@ -253,6 +253,7 @@ impl WorksheetHost<'_> {
     pub(super) fn begin_calculated_cells(
         &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str], row_major: bool,
     ) -> Result<Vec<(super::ObjectHandle, String)>, HostError> {
+        let preceding = std::mem::take(&mut self.preceding_spills);
         let dirty = if receiver.is_none() {
             let edits = std::mem::take(&mut self.project_edits);
             if functions.is_empty() || edits.is_empty() {
@@ -338,12 +339,29 @@ impl WorksheetHost<'_> {
                     .ok_or_else(|| HostError::new(1004, "Missing project calculation worksheet"))
             }).collect::<Result<Vec<_>, _>>()?;
             let project_count = coords.len();
+            let mut children = Vec::new();
+            if !row_major {
+                for (&cell, &anchor) in cells.iter().zip(&coords) {
+                    let area = preceding.get(&cell).copied().unwrap_or(self.iteration_area(cell)?);
+                    if super::range_count(area) == 1 { continue; }
+                    for (row, col) in super::range_cells(&[area]) {
+                        let child = (anchor.0, row, col);
+                        if child == anchor { continue; }
+                        if children.len() >= super::MAX_CELL_WRITES {
+                            return Err(HostError::new(7, "Project array dependency limit exceeded"));
+                        }
+                        children.push((child, anchor));
+                    }
+                }
+            }
             if !native.is_empty() {
                 let index = coords[0].0;
                 if !row_major {
                     // The initial manual pass has already evaluated independent
                     // native formulas. Only repeat selected dependents of VBA.
-                    let affected = view.dirty_formula_cells(&coords);
+                    let mut inputs = coords.clone();
+                    inputs.extend(children.iter().map(|&(child, _)| child));
+                    let affected = view.dirty_formula_cells(&inputs);
                     native.retain(|&(row, col)| affected.contains(&(index, row, col)));
                 }
                 coords.extend(native.iter().map(|&(row, col)| (index, row, col)));
@@ -358,15 +376,11 @@ impl WorksheetHost<'_> {
                 }
                 ranks.into_iter().map(|rank| (rank, None)).collect()
             } else {
-                let schedule = if refresh_dependents {
-                    view.external_formula_schedule_with_peers(&coords, |cell, level, id| {
-                        if peers.len() <= super::MAX_CELL_WRITES {
-                            peers.push((cell, level, id));
-                        }
-                    })
-                } else {
-                    view.external_formula_schedule(&coords, false)
-                };
+                let schedule = view.external_array_schedule(&coords, refresh_dependents, &children, |cell, level, id| {
+                    if peers.len() <= super::MAX_CELL_WRITES {
+                        peers.push((cell, level, id));
+                    }
+                });
                 if peers.len() > super::MAX_CELL_WRITES {
                     return Err(HostError::new(7, "Native iteration peer limit exceeded"));
                 }
@@ -1299,6 +1313,37 @@ End Sub
         assert_eq!(run.immediate_output, ["8.75\t9.75\t1", "9.375\t10.375\t2"]);
         assert!(document.undo());
         assert!(document.redo());
+    }
+
+    #[test]
+    fn vba_project_spill_children_order_other_project_calls_before_and_after_native_bridges() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function Pair(ByVal n As Long) As Variant
+    Pair = Array(n, n + 1)
+End Function
+Function ReadChild(ByVal n As Long) As Long
+    ReadChild = n + 10
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 1
+    Range("D1").Formula2 = "=Pair(A1)"
+    Application.CalculateFull
+    Range("B1").Formula = "=ReadChild(E1)"
+    Range("C1").Formula = "=ReadChild(F1)"
+    Range("F1").Formula = "=E1*2"
+    Range("A1").Value2 = 4
+    Application.CalculateFull
+    Debug.Print Range("B1").Value2, Range("C1").Value2
+    Range("A1").Value2 = 6
+    Range("B1:F1").Calculate
+    Debug.Print Range("B1").Value2, Range("C1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["15	20", "17	24"]);
     }
 
     #[test]

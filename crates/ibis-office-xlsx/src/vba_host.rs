@@ -1485,6 +1485,7 @@ impl WorkbookMacro {
             pending_events: Vec::new(),
             calculating_project: None,
             project_edits: Vec::new(),
+            preceding_spills: BTreeMap::new(),
             iteration_seeds: BTreeMap::new(),
             deferred_calculations: None,
             auto_macro_context: false,
@@ -2179,6 +2180,7 @@ impl WorkbookEventRuntime {
             pending_events: Vec::new(),
             calculating_project: None,
             project_edits: Vec::new(),
+            preceding_spills: BTreeMap::new(),
             iteration_seeds: BTreeMap::new(),
             deferred_calculations: None,
             auto_macro_context: false,
@@ -2771,6 +2773,7 @@ struct WorksheetHost<'a> {
     pending_events: Vec<HostEvent>,
     calculating_project: Option<evaluate::Calculation>,
     project_edits: Vec<(SlideId, u32, u32)>,
+    preceding_spills: BTreeMap<(SlideId, u32, u32), CellRange>,
     iteration_seeds: BTreeMap<(SlideId, u32, u32), (String, f64)>,
     deferred_calculations: Option<Vec<SlideId>>,
     auto_macro_context: bool,
@@ -4514,6 +4517,26 @@ impl WorksheetHost<'_> {
     }
 
     fn execute_recalculating(&mut self, calculation: SheetCommand) -> Result<(), HostError> {
+        // The native pass can collapse a VBA spill to its anchor before
+        // the project scheduler discovers readers of its former children.
+        self.preceding_spills.clear();
+        if matches!(calculation, SheetCommand::CalculateNow | SheetCommand::CalculateFullRebuild
+            | SheetCommand::CalculateSheet { .. } | SheetCommand::CalculateRange { .. })
+        {
+            let document = self.staged.presentation();
+            for (sheet, _) in ibis_doc_model::sheet_calc::worksheet_tabs(document) {
+                let Some(sheet) = sheet else { continue };
+                let Some(data) = ibis_doc_model::sheet_calc::worksheet_by_id(document, sheet) else { continue };
+                for (&anchor, &area) in data.spills.iter() {
+                    if active_spill(data, anchor, area) {
+                        if self.preceding_spills.len() >= MAX_CELL_WRITES {
+                            return Err(HostError::new(7, "Spill dependency limit exceeded"));
+                        }
+                        self.preceding_spills.insert((sheet, anchor.0, anchor.1), area);
+                    }
+                }
+            }
+        }
         // Native recalculation does not know project functions and can
         // replace their numeric cache with #NAME? before VBA gets the pass.
         // Preserve only numeric formula inputs within this macro invocation.

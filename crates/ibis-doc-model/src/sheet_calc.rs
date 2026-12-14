@@ -284,6 +284,14 @@ impl<'a> BookView<'a> {
         self.with_dependency_index(|index| index.external_schedule_with_peers(cells, true, peer))
     }
 
+    /// Order reads of array children after their external owner.
+    pub fn external_array_schedule(
+        &self, cells: &[CellId], include_dependents: bool, children: &[(CellId, CellId)],
+        peer: impl FnMut(CellId, usize, usize),
+    ) -> Option<Vec<(usize, Option<usize>)>> {
+        self.with_dependency_index(|index| index.external_array_schedule(cells, include_dependents, children, peer))
+    }
+
     /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
     pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
         self.with_dependency_index(|index| index.calculate_only(self, cells))
