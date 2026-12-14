@@ -1758,6 +1758,19 @@ End Sub"#;
             .invoke_form(&mut document, sheet, "UserForm_Initialize", &mut instance, &mut true).unwrap();
         let read = |s: &ibis_doc_model::Sheet| std::array::from_fn::<_, 25, _>(|i| s.cell((i/4) as u32, (i%4) as u32).map(|c| c.text.clone()));
         let values = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        // The first captures predate the design-time Tag check. Require the original
+        // coercion loop in the saved module as well as all 24 output cells.
+        if let Some(path) = std::env::var_os("IBIS_VBA_FORM_TEXT_COERCION_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let modules = inspect_project(native.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+            let form = modules.iter().find(|module| module.name == "UserForm1").unwrap();
+            let body = |source: &str| source.lines().map(str::trim).skip_while(|line| *line != "On Error Resume Next")
+                .take_while(|line| *line != "End Sub").collect::<Vec<_>>().join("\n").to_lowercase();
+            assert_eq!(body(&form.source), body(initialize));
+            let saved = read(sheet_of_slide(&native.presentation.slides[0]).unwrap());
+            assert_eq!(values[..24], saved[..24]);
+            assert!(saved[24].is_none());
+        }
         if let Some(path) = std::env::var_os("IBIS_VBA_FORM_TEXT_EXCEL_RESULT") {
             let native = open(std::fs::read(path).unwrap()).unwrap();
             assert_eq!(values, read(sheet_of_slide(&native.presentation.slides[0]).unwrap()));
