@@ -480,10 +480,12 @@ fn modal_calls(
     let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
     let mut modal = false;
     let mut scopes = Vec::new();
+    let mut constructed = std::collections::BTreeMap::new();
     let mut start = 0;
     for (pos, kind) in kinds.iter().enumerate() {
         if matches!(kind, EndLine | EndFile | Punctuation(':')) {
             let statement = &kinds[start..pos];
+            super::completion::track_new_receiver(&mut constructed, statement);
             let call = match statement {
                 [Word(call), rest @ ..] if call.eq_ignore_ascii_case("call") => rest,
                 _ => statement,
@@ -525,9 +527,12 @@ fn modal_calls(
         let Some(receiver) = receiver else { continue };
         let name = receiver.to_lowercase();
         let class = match bindings.get(&name) {
-            Some(Some(class)) => class,
-            Some(None) => continue,
-            None => &name,
+            Some(Some(class)) if class != "object" && class != "variant" => class,
+            Some(_) => match constructed.get(&name) {
+                Some(class) => class,
+                None => continue,
+            },
+            None => constructed.get(&name).unwrap_or(&name),
         };
         let Some(design) = modules.iter()
             .find(|module| module.kind == ModuleKind::Form && module.name.to_lowercase() == *class)
@@ -2205,6 +2210,10 @@ End Sub
                 ("Call UserForm1.Show()", default),
                 ("userform1.show vbModal", true),
                 ("Call UserForm1.Show(1)", true),
+                ("Dim dlg As Object\nSet dlg = New UserForm1\ndlg.Show", default),
+                ("Dim dlg As Variant, aliasDlg\nSet dlg = New UserForm1\nSet aliasDlg = dlg\nWith aliasDlg\n.Show vbModal\nEnd With", true),
+                ("Dim dlg As Object\nSet dlg = New UserForm1\nSet dlg = Nothing\ndlg.Show vbModal", false),
+                ("Dim dlg As Object\nSet dlg = New UserForm1\nIf flag Then Set dlg = Nothing\ndlg.Show vbModal", false),
                 ("Dim dialog As New UserForm1\ndialog.Show", default),
                 ("Dim dialog As UserForm1\nSet dialog = New UserForm1\ndialog.Show Modal:=vbModal", true),
                 ("Dim UserForm1 As Object\nUserForm1.Show vbModal", false),

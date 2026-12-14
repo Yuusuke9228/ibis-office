@@ -3439,9 +3439,41 @@ fn assigned_object_kind(
     rest.is_empty().then_some(kind)
 }
 
+// Only propagate straight-line assignments. Neither editor completion nor
+// the modal runner should guess which side of a branch was taken.
+pub(super) fn track_new_receiver(
+    inferred: &mut BTreeMap<String, String>, statement: &[TokenKind<'_>],
+) {
+    use TokenKind::{Operator, Punctuation, Word};
+    let Some(Word(first)) = statement.first() else { return };
+    if ["If", "ElseIf", "Else", "End", "Select", "Case", "For", "Next",
+        "Do", "Loop", "While", "Wend", "GoTo", "GoSub", "Resume", "Return"]
+        .iter().any(|keyword| first.eq_ignore_ascii_case(keyword))
+    {
+        inferred.clear();
+        return;
+    }
+    let [Word(set), Word(variable), Operator("="), rhs @ ..] = statement else { return };
+    if !set.eq_ignore_ascii_case("Set") { return }
+    let class = match rhs {
+        [Word(new), Word(name)] if new.eq_ignore_ascii_case("New") => Some(name.to_lowercase()),
+        [Word(new), Word(owner), Punctuation('.'), Word(name)] if new.eq_ignore_ascii_case("New") =>
+            Some(format!("{owner}.{name}").to_lowercase()),
+        [Word(name)] => inferred.get(&name.to_lowercase()).cloned(),
+        _ => None,
+    };
+    let key = variable.to_lowercase();
+    if let Some(class) = class {
+        inferred.insert(key, class);
+    } else {
+        inferred.remove(&key);
+    }
+}
+
 fn symbols(source: &str, cursor: usize) -> Symbols {
     let mut result = Symbols::default();
     let mut inferred = BTreeMap::new();
+    let mut constructed = BTreeMap::new();
     let mut procedure: Option<(usize, Option<String>)> = None;
     let mut locals = BTreeMap::new();
     let mut record: Option<RecordDeclaration> = None;
@@ -3460,6 +3492,12 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 continue;
             };
             if procedure.is_some() && start + first.range.start < cursor {
+                if label > 0 {
+                    constructed.clear();
+                } else if is_word(first, "Set") || !constructed.is_empty() {
+                    let statement: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
+                    track_new_receiver(&mut constructed, &statement);
+                }
                 if label > 0 || ["If", "ElseIf", "Else", "End", "Select", "Case", "For", "Next",
                     "Do", "Loop", "While", "Wend", "GoTo", "GoSub", "Resume", "Return"]
                     .iter().any(|keyword| is_word(first, keyword))
@@ -3592,6 +3630,7 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                     procedure = Some((start + first.range.start, sub));
                     if start + first.range.start < cursor {
                         inferred.clear();
+                        constructed.clear();
                     }
                     locals.clear();
                 }
@@ -3660,6 +3699,14 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
         result.locals = locals;
         result.active_sub = sub;
         result.procedure_body = Some(begin..source.len());
+    }
+    for (name, class) in constructed {
+        if let Some(local) = result.locals.get_mut(&name)
+            && (local.kind.is_none() || matches!(&local.kind, Some(ReceiverType::Class(ty))
+                if ty == "object" || ty == "variant"))
+        {
+            local.kind = Some(ReceiverType::Class(class));
+        }
     }
     if !result.procedures.contains_key("createobject") && result.declaration("createobject").is_none() {
         for (name, kind) in inferred {
@@ -6736,6 +6783,11 @@ End Sub
                     results.into_iter().map(|(name, _, _)| name).collect()
                 })
         };
+        let late = "Sub Main()\nDim item As Object, other\nSet item = New Report\nSet other = item\n";
+        assert_eq!(labels(&format!("{late}other.Owner.Works")), ["Worksheets"]);
+        assert!(labels(&format!("{late}Set item = Nothing\nitem.Own")).is_empty());
+        assert!(labels(&format!("{late}If flag Then Set other = Nothing\nother.Own")).is_empty());
+        assert!(labels(&format!("{late}End Sub\nSub More()\nDim other\nother.Own")).is_empty());
         assert_eq!(
             labels("Sub Run()\nDim item As New Report\nDebug.Print item.R"),
             ["Rows"]
