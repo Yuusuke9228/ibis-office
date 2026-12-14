@@ -88,11 +88,13 @@ struct LocaleConventions {
     alternative_months: [[String; 12]; 2],
     alternative_months_are_genitive: bool,
     weekdays: [[String; 7]; 2],
+    #[cfg(target_os = "macos")]
+    standalone_weekdays: [[String; 7]; 2],
     week_rules: Option<(u32, u32)>,
 }
 
 #[cfg(target_os = "macos")]
-const PROFILE_DATE_FIELDS: &str = "dMLyg";
+const PROFILE_DATE_FIELDS: &str = "dMLygc";
 #[cfg(not(target_os = "macos"))]
 const PROFILE_DATE_FIELDS: &str = "dMyg";
 
@@ -901,6 +903,16 @@ impl Regional {
         format_profile_picture(picture, PROFILE_DATE_FIELDS, |text, token, width| {
             match (token, width) {
                 ('d', 1 | 2) => write!(text, "{:0width$}", day).ok()?,
+                #[cfg(target_os = "macos")]
+                ('c', 3 | 4) => {
+                    let index = date.weekday().num_days_from_sunday();
+                    let name = &self.overrides.as_ref()?.standalone_weekdays[usize::from(width == 3)][index as usize];
+                    if name.is_empty() {
+                        text.push_str(&self.weekday_name(index, width == 3));
+                    } else {
+                        text.push_str(name);
+                    }
+                }
                 ('d', 3 | 4) => text.push_str(
                     &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
                 ),
@@ -2728,6 +2740,8 @@ mod tests {
             alternative_months: Default::default(),
             alternative_months_are_genitive: true,
             weekdays: [const { [const { String::new() }; 7] }; 2],
+            #[cfg(target_os = "macos")]
+            standalone_weekdays: Default::default(),
             week_rules: Some((6, 4)),
         });
         let conventions = settings.overrides.as_mut().unwrap();

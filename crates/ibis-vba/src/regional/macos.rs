@@ -87,6 +87,8 @@ fn profile_picture(picture: &str, clock: bool) -> Option<String> {
                 (false, 'y') => ('y', if width == 2 { 2 } else { 4 }),
                 (false, 'M' | 'L') => (ch, width.min(4)),
                 (false, 'd') => ('d', width.min(2)),
+                (false, 'c') if width >= 3 => ('c', width.min(4)),
+                (false, 'e') if width >= 3 => ('d', width.min(4)),
                 (false, 'E') => ('d', if width < 4 { 3 } else { 4 }),
                 (true, 'h' | 'K' | 'H' | 'k') => (ch, width.min(2)),
                 (true, 'm' | 's') => (ch, width.min(2)),
@@ -323,6 +325,11 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         months: [month_symbols(full_months)?, month_symbols(short_months)?],
         alternative_months,
         alternative_months_are_genitive: false,
+        // Foundation distinguishes free-standing names (cccc) from
+        // inflected weekday names in a date expression (EEEE).
+        standalone_weekdays: unsafe {
+            [kCFDateFormatterStandaloneWeekdaySymbols, kCFDateFormatterShortStandaloneWeekdaySymbols]
+        }.map(|key| weekday_symbols(key).unwrap_or_default()),
         weekdays: [
             weekday_symbols(full_weekdays)?,
             weekday_symbols(short_weekdays)?,
@@ -340,6 +347,27 @@ mod tests {
         fn comparison_locale(&self) -> Option<&str> {
             Some(self.0)
         }
+    }
+
+    #[test]
+    fn finnish_standalone_weekday_keeps_the_native_profile_and_clock() {
+        assert_eq!(super::profile_picture("cccc d. MMMM y", false).unwrap(), "cccc d. MMMM yyyy");
+        assert_eq!(super::profile_picture("eee 'c' d", false).unwrap(), "ddd 'c' d");
+        assert!(super::profile_picture("cc", false).is_none());
+        let profile = super::conventions(&"fi-FI".parse().unwrap()).unwrap();
+        assert_eq!(profile.standalone_weekdays[0][5].to_lowercase(), "perjantai");
+        let result = parse_module(r#"
+Sub Main()
+    Dim dt As Date
+    dt = #2/9/2024#
+    Debug.Print Format$(dt, "Long Date")
+    Debug.Print Format$(dt, "Medium Date")
+    Debug.Print CDate(Format$(dt, "Medium Date")) = dt
+    Debug.Print Format$(#4:05:06 PM#, "hh:nn:ss")
+End Sub
+"#).unwrap().load().unwrap().invoke_with_host("Main", &[], &mut LocaleHost("fi-FI")).unwrap();
+        assert_eq!(result.immediate_output[0].to_lowercase(), "perjantai 9. helmikuuta 2024");
+        assert_eq!(&result.immediate_output[1..], ["9.2.2024", "True", "16.05.06"]);
     }
 
     #[test]
