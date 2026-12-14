@@ -2523,6 +2523,7 @@ struct ModuleContext {
     sql_tables: super::embedded_sql::TableSchema,
     project: std::sync::Arc<[ProjectDefinitions]>,
     references: std::sync::Arc<[CatalogType]>,
+    automation: std::sync::Arc<[ibis_vba::AutomationClass]>,
 }
 
 #[derive(Default)]
@@ -2613,6 +2614,10 @@ impl EditorCompletions {
 
     pub(super) fn reference_bindings(&self) -> super::references::ReferenceBindings {
         self.reference_bindings.borrow().clone()
+    }
+
+    pub(super) fn set_automation_classes(&self, classes: &[ibis_vba::AutomationClass]) {
+        self.context.borrow_mut().automation = classes.into();
     }
 
     pub(super) fn set_reference_types(&self, mut types: Vec<CatalogType>) {
@@ -2721,6 +2726,7 @@ impl EditorCompletions {
         context.sql_tables = std::mem::take(&mut old.sql_tables);
         context.project = std::mem::take(&mut old.project);
         context.references = std::mem::take(&mut old.references);
+        context.automation = std::mem::take(&mut old.automation);
         *old = context;
     }
 }
@@ -3580,6 +3586,10 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
             })
         };
     }
+    // Match the runtime's recorded names, including aliases from the project dir.
+    if let Some(binding) = context.automation.iter().find(|class| class.name.to_lowercase() == *name) {
+        return declared_kind(&binding.object_type).map_or(kind, ReceiverType::Host);
+    }
     match name.split_once('.') {
         Some(("excel" | "msforms", _))
         | Some(("stdole", "stdpicture" | "ipicturedisp" | "picture"))
@@ -3965,6 +3975,14 @@ fn candidates(
                 .nth(1)
                 .and_then(word)
                 .is_some_and(|word| word.eq_ignore_ascii_case("New"));
+            for class in context.automation.iter() {
+                if let Some((owner, name)) = class.name.split_once('.')
+                    && owner.to_lowercase() == library.to_lowercase()
+                    && (!constructing || !class.program_id.is_empty())
+                {
+                    insert(name, owner, CompletionItemKind::CLASS);
+                }
+            }
             for catalog in context.references.iter().filter(|catalog| {
                 catalog.library.eq_ignore_ascii_case(library)
                     && (!constructing || !catalog.enumeration)
@@ -4257,6 +4275,16 @@ fn candidates(
                     if source_enum(&name.to_lowercase(), context, &symbols).is_some() {
                         insert(name, "VBA Enum", CompletionItemKind::ENUM);
                     }
+                }
+            }
+            for class in context.automation.iter() {
+                if constructing && class.program_id.is_empty() {
+                    continue;
+                }
+                if let Some((library, _)) = class.name.split_once('.') {
+                    insert(library, "VBA reference", CompletionItemKind::MODULE);
+                } else {
+                    insert(&class.name, &class.object_type, CompletionItemKind::CLASS);
                 }
             }
             for catalog in context.references.iter() {
@@ -6123,6 +6151,33 @@ End Sub
         let reset = find(&format!("{report}\nSub Edit()\nMe.Reset"), "Reset").unwrap();
         assert_eq!(reset.target_uri.as_str(), "vba://current-module");
         assert_eq!(reset.target_range.start.line, 6);
+    }
+
+    #[test]
+    fn vba_reference_aliases_follow_runtime_classes_and_creation_rights() {
+        use super::super::{references, writer};
+        let project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let bytes = writer::edit_references(project, &references::Edit::AddRegistered {
+            name: "Scripts".into(),
+            libid: r"*\G{420B2830-E718-11CF-893D-00A0C9054228}#1.0#0#C:\Windows\System32\scrrun.dll#Microsoft Scripting Runtime".into(),
+        }).unwrap();
+        let provider = super::EditorCompletions::default();
+        provider.set_automation_classes(&references::automation_classes(&bytes));
+        let labels = |source: &str| {
+            super::items_at(&ropey::Rope::from_str(source), source.len(), &provider.context.borrow())
+                .map(|(_, items)| items.into_iter().map(|item| item.label).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        assert!(labels("Sub Main()\nDim f As Scripts.Te").contains(&"TextStream".into()));
+        assert!(labels("Sub Main()\nDim f As New Scripts.Te").is_empty());
+        assert_eq!(labels("Sub Main()\nDim f As New Scripts.Fi"), ["FileSystemObject"]);
+        let source = "Sub Main()\nDim f As sCrIpTs.FileSystemObject\nf.GetFolder(\".\").Files.Item(\"a\").DateLastModified";
+        assert_eq!(
+            super::reference_definition(source, source.rfind("DateLastModified").unwrap(), &provider.context.borrow()).as_deref(),
+            Some("File.DateLastModified As Date")
+        );
+        provider.set_automation_classes(&[]);
+        assert!(labels("Sub Main()\nDim f As Scripts.Te").is_empty());
     }
 
     #[test]

@@ -292,6 +292,7 @@ impl SlideEditor {
         let completions = std::rc::Rc::new(completion::EditorCompletions::default());
         if let Ok(Some(bytes)) = &inspected {
             completions.set_reference_types(references::startup_reference_enums(bytes));
+            completions.set_automation_classes(&automation);
         }
         let inspected = inspected.and_then(|bytes| bytes.map(inspect_project).transpose());
         let (modules, status) = match inspected {
