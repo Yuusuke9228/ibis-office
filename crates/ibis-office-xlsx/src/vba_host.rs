@@ -312,6 +312,10 @@ impl ControlKind {
         self.has_text_value() || matches!(self, Self::ComboBox { .. })
     }
 
+    fn supports_locked(self) -> bool {
+        self.has_text_settings() || self.toggles() || self == Self::ListBox
+    }
+
     pub(crate) fn has_text_value(self) -> bool {
         matches!(self, Self::TextBox | Self::RefEdit)
     }
@@ -3402,7 +3406,7 @@ impl WorksheetHost<'_> {
             "value" | "text" if control.kind.has_text_value() => {
                 Some(Value::Text(control.value.clone()))
             }
-            "locked" if control.kind.has_text_settings() => {
+            "locked" if control.kind.supports_locked() => {
                 Some(Value::Boolean(control.editing.locked))
             }
             "maxlength" if control.kind.has_text_settings() => {
@@ -3789,7 +3793,7 @@ impl WorksheetHost<'_> {
                     tabs.set_layout(name, value)?;
                     Vec::new()
                 }
-                ("locked", value) if control.kind.has_text_settings() => {
+                ("locked", value) if control.kind.supports_locked() => {
                     control.editing.locked = address_flag(Some(&value), false)?;
                     Vec::new()
                 }
@@ -4002,6 +4006,9 @@ impl WorksheetHost<'_> {
             .as_deref()
             .and_then(|form| form.controls.get(index))
             .ok_or_else(|| HostError::new(380, "The bound control is unavailable"))?;
+        if user_edit && control.editing.locked {
+            return Ok(false);
+        }
         let (worksheet, row, column) = control.editing.source.as_ref()
             .and_then(|source| source.cell)
             .ok_or_else(|| HostError::new(380, "The ControlSource is unavailable"))?;

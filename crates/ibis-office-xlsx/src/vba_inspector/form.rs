@@ -3856,9 +3856,10 @@ fn read_morph_control(
             max_length: i32::try_from(values[3]).map_err(|_| invalid())?,
             ..TextEditing::default()
         }
-    } else if kind.toggles() {
+    } else if kind.toggles() || kind == ControlKind::ListBox {
         TextEditing {
-            accelerator: values[MORPH_ACCELERATOR] as u16,
+            locked: flags & (1 << 2) != 0,
+            accelerator: if kind.toggles() { values[MORPH_ACCELERATOR] as u16 } else { 0 },
             ..TextEditing::default()
         }
     } else {
@@ -4830,6 +4831,7 @@ End Sub
         ).unwrap();
         let source = r#"
 Sub Run()
+    CheckBox1.Locked = True
     CheckBox1.Value = True
     ToggleButton1.Value = True
     Debug.Print Range("B1").Value2, Range("C1").Value2
@@ -4849,6 +4851,19 @@ End Sub
         let output = runner.invoke_form(&mut document, worksheet, "Run", &mut form, &mut true).unwrap();
         assert_eq!(output.immediate_output, ["change\tTrue", "True\tTrue", "True\tTrue"]);
         let mut runtime = WorkbookEventRuntime::for_runner(&runner);
+        assert!(form.controls[0].editing.locked);
+        let blocked = runtime.dispatch(
+            &mut document, worksheet,
+            WorkbookExecution::BoundControl {
+                runner: &mut runner, form: &mut form, index: 0,
+                input: BoundFormInput::Toggle(Some(false)),
+            },
+            &mut Default::default(), None, &mut true,
+        ).unwrap();
+        assert!(blocked.immediate_output.is_empty());
+        assert_eq!(worksheet_by_id(document.presentation(), worksheet).unwrap()
+            .cell(0, 1).unwrap().value, CellValue::Bool(true));
+        form.controls[0].editing.locked = false;
         let clicked = runtime.dispatch(
             &mut document, worksheet,
             WorkbookExecution::BoundControl {
@@ -8550,6 +8565,25 @@ End Sub
         }
         data[9] = 3;
         assert!(read_morph_control(&mut Reader::new(&data), ControlKind::ListBox).is_err());
+    }
+
+    #[test]
+    fn vba_reads_locked_morph_flags_for_choices_and_lists() {
+        for (kind, display) in [
+            (ControlKind::ListBox, 2), (ControlKind::CheckBox, 4),
+            (ControlKind::OptionButton, 5), (ControlKind::ToggleButton, 6),
+        ] {
+            for locked in [false, true] {
+                let mut data = Vec::new();
+                let mask = 1_u32 | (1 << 6) | (1 << 8);
+                let flags = super::MORPH_DEFAULT_FLAGS | (u32::from(locked) << 2);
+                for field in [mask, 0, flags, display, 5080, 635] {
+                    data.extend(field.to_le_bytes());
+                }
+                let (_, settings) = read_morph_control(&mut Reader::new(&data), kind).unwrap();
+                assert_eq!(settings.editing.locked, locked);
+            }
+        }
     }
 
     #[test]

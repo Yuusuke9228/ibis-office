@@ -1774,6 +1774,9 @@ pub(crate) fn apply_control_action(
         return Ok(None);
     }
     let control = &mut model.controls[index];
+    if control.editing.locked && control.kind.toggles() && matches!(action, ControlAction::Click) {
+        return Ok(None);
+    }
     if control.editing.locked && matches!(action,
         ControlAction::Text(_) | ControlAction::SelectListRow(..) | ControlAction::SelectFocusedListRow(_)
         | ControlAction::SearchList(_) | ControlAction::MoveListFocus { .. } | ControlAction::Step { .. }
@@ -6882,6 +6885,7 @@ Option Explicit
 Private Sub UserForm_Initialize()
     Dim list As MSForms.ListBox
     Set list = Me.Entries
+    list.Locked = True
     list.AddItem "Alpha"
     list.AddItem Item:="Gamma"
     list.AddItem "Beta", 1
@@ -6892,6 +6896,9 @@ Private Sub UserForm_Initialize()
     On Error Resume Next
     list.List(4, 0) = "Invalid"
     Range("A2") = Err.Number
+End Sub
+Private Sub UnlockList()
+    Entries.Locked = False
 End Sub
 Private Sub Entries_Change()
     If IsNull(Entries.Value) Then
@@ -6945,6 +6952,13 @@ End Sub
             cell(&document, 0, 1),
             Some(CellValue::Text("Changed".into()))
         );
+        assert!(form.model.controls[0].editing.locked);
+        form.control_action(
+            &mut document, 0, ControlAction::SelectListRow(1, ListSelectionGesture::Select), &mut None,
+        ).unwrap();
+        assert_eq!(form.model.controls[0].list.as_ref().unwrap().selected, Some(0));
+        assert_eq!(cell(&document, 0, 1), Some(CellValue::Text("Changed".into())));
+        form.event(&mut document, "UnlockList", &mut None).unwrap();
         assert_eq!(cell(&document, 0, 2), None);
         form.control_action(
             &mut document,
@@ -7052,6 +7066,16 @@ End Sub
         let runner = WorkbookMacro::load(
             r#"
 Option Explicit
+Private Sub LockChoices()
+    Check1.Locked = True
+    Toggle1.Locked = Check1.Locked
+    Option2.Locked = True
+End Sub
+Private Sub UnlockChoices()
+    Check1.Locked = False
+    Toggle1.Locked = False
+    Option2.Locked = False
+End Sub
 Private Sub Check1_Change()
     Application.EnableEvents = False
     If IsNull(Check1.Value) Then
@@ -7190,6 +7214,14 @@ End Sub
             control_focus: Vec::new(),
             command_release: None,
         };
+        form.event(&mut document, "LockChoices", &mut None).unwrap();
+        for index in [0, 1, 3] {
+            let before = form.model.controls[index].selected();
+            assert!(form.model.controls[index].editing.locked);
+            form.control_action(&mut document, index, ControlAction::Click, &mut None).unwrap();
+            assert_eq!(form.model.controls[index].selected(), before);
+        }
+        form.event(&mut document, "UnlockChoices", &mut None).unwrap();
         assert!(
             !form
                 .control_action(&mut document, 0, ControlAction::Click, &mut None)
