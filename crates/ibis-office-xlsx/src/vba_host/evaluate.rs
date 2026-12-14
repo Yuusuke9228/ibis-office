@@ -772,29 +772,8 @@ End Sub
     fn vba_calculate_project_cells_row_major_uses_prior_values_for_forward_references() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
-        let source = r#"
-Private calls As String
-Function StepUp(ByVal n As Long) As Long
-    calls = calls & CStr(n)
-    StepUp = n + 1
-End Function
-Sub Probe()
-    Application.Calculation = xlCalculationManual
-    Range("A1").Value2 = 1
-    Range("B1").Formula = "=StepUp(A1)"
-    Range("C1").Formula = "=StepUp(B1)"
-    Range("D1").Formula = "=StepUp(E1)"
-    Range("E1").Formula = "=StepUp(A1)"
-    Application.CalculateFull
-    Range("A1").Value2 = 4
-    calls = ""
-    Range("B1:E1").CalculateRowMajorOrder
-    Debug.Print calls, Range("C1").Value2, Range("D1").Value2
-    Range("B1:E1").Calculate
-    Debug.Print Range("C1").Value2, Range("D1").Value2
-End Sub
-"#;
-        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        let source = include_str!("../../../ibis-vba/tests/fixtures/project_row_major.bas");
+        let run = run_workbook_macro(&mut document, sheet, source, "ProjectRowMajorParity", &[]).unwrap();
         assert_eq!(run.immediate_output, ["4524\t6\t3", "6\t6"]);
     }
 
