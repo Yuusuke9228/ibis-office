@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use ibis_doc_model::{CellRange, CellValue, Sheet};
 use ibis_vba::{HostError, Value};
 
 use super::{
-    MAX_RANGE_AREAS, MAX_RANGE_COMBINATION_CHECKS, RangeObject, RangeView, WorksheetHost, corners,
+    MAX_RANGE_AREAS, MAX_RANGE_COMBINATION_CHECKS, RangeView, WorksheetHost, corners,
 };
 
 type Segment = (u32, u32);
@@ -136,7 +135,7 @@ fn difference_areas(
 impl WorksheetHost<'_> {
     pub(super) fn range_differences(
         &mut self,
-        range: &RangeObject,
+        handle: ibis_vba::ObjectHandle,
         arguments: &[Value],
         across_rows: bool,
     ) -> Result<Option<Value>, HostError> {
@@ -146,14 +145,15 @@ impl WorksheetHost<'_> {
                 "Differences requires a single comparison cell",
             ));
         };
-        let comparison = self.range(*comparison)?;
+        let range = self.function_range(handle)?;
+        let comparison = self.function_range(*comparison)?;
         let &[area] = &*comparison.areas else {
             return Err(HostError::new(
                 1004,
                 "Comparison must be one cell on the same worksheet",
             ));
         };
-        if comparison.worksheet != range.worksheet
+        if comparison.source != range.source || comparison.view == RangeView::Areas
             || area.first_row != area.last_row
             || area.first_column != area.last_column
         {
@@ -162,7 +162,7 @@ impl WorksheetHost<'_> {
                 "Comparison must be one cell on the same worksheet",
             ));
         }
-        let sheet = self.sheet(range.worksheet)?;
+        let sheet = range.sheet;
         let mut matches = Vec::new();
         for &search in &*range.areas {
             difference_areas(sheet, search, area, across_rows, &mut matches)?;
@@ -170,7 +170,7 @@ impl WorksheetHost<'_> {
         if matches.is_empty() {
             return Err(HostError::new(1004, "No differing cells were found"));
         }
-        self.register_range(range.worksheet, Arc::from(matches), RangeView::Cells)
+        self.register_combined_range(range.source, matches)
     }
 }
 

@@ -1554,6 +1554,49 @@ End Sub"#, "Query", &[]).unwrap();
     }
 
     #[test]
+    fn vba_open_workbooks_retain_source_for_special_cells_and_axis_differences() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut report = Document::new(source.presentation);
+        let sheet = report.presentation().slides[0].id;
+        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+    Range("A1:B2") = 4
+    Range("B2").Formula = "=A1+1"
+    Rows(2).Hidden = True
+End Sub"#, "Seed", &[]).unwrap();
+        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
+        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
+        let mut local = Document::new(blank(Kind::Workbook));
+        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
+        let id = local.presentation().slides[0].id;
+        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
+    Dim book As Workbook, data As Worksheet
+    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
+    Set data = book.Worksheets(1)
+    Dim source As Range, result As Range
+    Set source = data.Range("A1:B2")
+    Set result = source.SpecialCells(Type:=xlCellTypeFormulas, Value:=xlNumbers)
+    Debug.Print result.Address, result.Value2, result.Parent.Parent.Name
+    Debug.Print source.SpecialCells(xlCellTypeVisible).Address
+    Debug.Print source.SpecialCells(xlCellTypeConstants).Count
+    Debug.Print source.RowDifferences(Comparison:=data.Range("A1")).Address
+    Debug.Print source.ColumnDifferences(data.Range("A1")).Address
+    On Error Resume Next
+    Debug.Print source.RowDifferences(Range("A1")).Address
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print source.SpecialCells(xlCellTypeBlanks).Address
+    Debug.Print Err.Number
+    On Error GoTo 0
+    book.Close False
+End Sub"#, "Query", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "$B$2\t5\tData.xlsx", "$A$1:$B$1", "3", "$B$2", "$B$2", "1004", "1004",
+        ]);
+        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
+    }
+
+    #[test]
     fn vba_open_workbooks_read_outline_levels_and_hidden_axes_from_the_external_sheet() {
         let dir = tempfile::tempdir().unwrap();
         let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();

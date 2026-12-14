@@ -5458,6 +5458,9 @@ impl WorksheetHost<'_> {
         sheet: RangeSheet,
         areas: Vec<CellRange>,
     ) -> Result<Option<Value>, HostError> {
+        if areas.is_empty() || areas.len() > MAX_RANGE_AREAS {
+            return Err(HostError::new(1004, "The Range area count exceeds the execution limit"));
+        }
         match sheet {
             RangeSheet::Current(sheet) => self.register_range(sheet, areas.into(), RangeView::Cells),
             RangeSheet::OpenWorkbook { book, index } => {
@@ -6037,9 +6040,26 @@ impl WorksheetHost<'_> {
 
     fn special_cells(
         &mut self,
-        range: &RangeObject,
+        handle: ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        let mut checks = self.range_combination_checks;
+        let range = self.function_range(handle)?;
+        let source = range.source;
+        let areas = Self::special_cell_areas(range.sheet, &range.areas, arguments, &mut checks)?;
+        self.range_combination_checks = checks;
+        if areas.is_empty() {
+            return Err(HostError::new(1004, "No cells were found"));
+        }
+        self.register_combined_range(source, areas)
+    }
+
+    fn special_cell_areas(
+        sheet: &ibis_doc_model::Sheet,
+        areas: &[CellRange],
+        arguments: &[Value],
+        checks: &mut usize,
+    ) -> Result<Vec<CellRange>, HostError> {
         if arguments.len() > 2 {
             return Err(HostError::new(
                 450,
@@ -6057,7 +6077,6 @@ impl WorksheetHost<'_> {
         } else {
             23
         };
-        let sheet = self.sheet(range.worksheet)?;
         let used = sheet.used_range();
         if kind == 11 {
             let last = CellRange {
@@ -6066,9 +6085,9 @@ impl WorksheetHost<'_> {
                 first_column: used.last_column,
                 last_column: used.last_column,
             };
-            return self.register_range(range.worksheet, Arc::from([last]), RangeView::Cells);
+            return Ok(vec![last]);
         }
-        let mut search = range.areas.to_vec();
+        let mut search = areas.to_vec();
         if let [single] = search.as_mut_slice()
             && range_count(*single) == 1
         {
@@ -6095,10 +6114,10 @@ impl WorksheetHost<'_> {
         }
         let contains = |row, column| search.iter().any(|area| area.contains_cell(row, column));
         if matches!(kind, -4175..=-4172) {
-            let anchor = range.areas[0];
+            let anchor = areas[0];
             let contains_anchor =
                 |area: &CellRange| area.contains_cell(anchor.first_row, anchor.first_column);
-            let mut remaining = MAX_RANGE_COMBINATION_CHECKS - self.range_combination_checks;
+            let mut remaining = MAX_RANGE_COMBINATION_CHECKS.saturating_sub(*checks);
             if kind == -4173 {
                 for group in &sheet.conditional {
                     remaining = remaining.checked_sub(group.ranges.len())
@@ -6114,8 +6133,8 @@ impl WorksheetHost<'_> {
                         .ok_or_else(|| HostError::new(28, "SpecialCells rule intersection limit exceeded"))?,
                     None => Vec::new(),
                 };
-                self.range_combination_checks = MAX_RANGE_COMBINATION_CHECKS - remaining;
-                return self.register_special_cells(range.worksheet, areas);
+                *checks = MAX_RANGE_COMBINATION_CHECKS - remaining;
+                return Ok(areas);
             }
             let sources: Vec<CellRange> = if kind == -4172 {
                 sheet.conditional.iter().flat_map(|group| group.ranges.iter().copied()).take(remaining + 1).collect()
@@ -6139,8 +6158,8 @@ impl WorksheetHost<'_> {
                     return Err(HostError::new(28, "SpecialCells area limit exceeded"));
                 }
             }
-            self.range_combination_checks = MAX_RANGE_COMBINATION_CHECKS - remaining;
-            return self.register_special_cells(range.worksheet, areas);
+            *checks = MAX_RANGE_COMBINATION_CHECKS - remaining;
+            return Ok(areas);
         }
         if kind == 12 {
             let mut areas = Vec::new();
@@ -6165,7 +6184,7 @@ impl WorksheetHost<'_> {
                     }
                 }
             }
-            return self.register_special_cells(range.worksheet, areas);
+            return Ok(areas);
         }
         let legacy_cells = if matches!(kind, 2 | -4123 | 4) {
             legacy_arrays::selected_legacy_cells(sheet, &search)?
@@ -6215,21 +6234,7 @@ impl WorksheetHost<'_> {
         if coordinates.len() > MAX_RANGE_INSPECT_CELLS as usize {
             return Err(HostError::new(28, "SpecialCells result limit exceeded"));
         }
-        self.register_special_cells(
-            range.worksheet,
-            ibis_doc_model::sheet::ranges_from_cells(coordinates),
-        )
-    }
-
-    fn register_special_cells(
-        &mut self,
-        worksheet: SlideId,
-        areas: Vec<CellRange>,
-    ) -> Result<Option<Value>, HostError> {
-        if areas.is_empty() {
-            return Err(HostError::new(1004, "No cells were found"));
-        }
-        self.register_range(worksheet, areas.into(), RangeView::Cells)
+        Ok(ibis_doc_model::sheet::ranges_from_cells(coordinates))
     }
 
     fn clear_range_annotations(
@@ -10029,6 +10034,12 @@ impl Host for WorksheetHost<'_> {
             };
         }
         if let Some(class) = self.ranges.opened_workbooks.class(object) {
+            if class == "Range" && name == "specialcells" {
+                return self.special_cells(object, arguments);
+            }
+            if class == "Range" && matches!(name, "rowdifferences" | "columndifferences") {
+                return self.range_differences(object, arguments, name == "rowdifferences");
+            }
             if class == "Range" && name == "copy" {
                 return self.copy_open_workbook_range(object, arguments);
             }
@@ -10517,7 +10528,7 @@ impl Host for WorksheetHost<'_> {
             return self.find_in_range(&range, name, arguments);
         }
         if name == "specialcells" && range.view != RangeView::Areas {
-            return self.special_cells(&range, arguments);
+            return self.special_cells(object, arguments);
         }
         if matches!(name, "hasarray" | "currentarray" | "formulaarray")
             && range.view != RangeView::Areas
@@ -10526,7 +10537,7 @@ impl Host for WorksheetHost<'_> {
         }
         if matches!(name, "rowdifferences" | "columndifferences") && range.view != RangeView::Areas
         {
-            return self.range_differences(&range, arguments, name == "rowdifferences");
+            return self.range_differences(object, arguments, name == "rowdifferences");
         }
         if matches!(
             name,

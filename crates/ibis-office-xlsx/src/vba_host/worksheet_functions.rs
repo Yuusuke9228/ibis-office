@@ -708,13 +708,8 @@ impl WorksheetHost<'_> {
                         area.last_row,
                         area.last_column,
                     );
-                    return match worksheet {
-                        RangeSheet::Current(id) => self
-                            .register_range(id, Arc::from([cell]), RangeView::Cells)?
-                            .ok_or_else(|| HostError::new(1004, "Index did not return a Range")),
-                        RangeSheet::OpenWorkbook { book, index } => self.ranges.opened_workbooks
-                            .combined_range(book, index, Arc::from([cell])),
-                    };
+                    return self.register_combined_range(worksheet, vec![cell])?
+                        .ok_or_else(|| HostError::new(1004, "Index did not return a Range"));
                 }
                 if !area.is_cell() {
                     if u64::from(area.rows()) * u64::from(area.columns()) > MAX_RANGE_INSPECT_CELLS
@@ -734,7 +729,7 @@ impl WorksheetHost<'_> {
         cell_result(ctx.cell_result(result), "INDEX", throw_cell_errors)
     }
 
-    fn function_range(&self, handle: ibis_vba::ObjectHandle) -> Result<FunctionRange<'_>, HostError> {
+    pub(super) fn function_range(&self, handle: ibis_vba::ObjectHandle) -> Result<FunctionRange<'_>, HostError> {
         if let Some(range) = self.ranges.opened_workbooks.function_range(handle)? {
             return Ok(range);
         }
