@@ -3294,6 +3294,42 @@ fn literal_automation_kind(tokens: &[&Token<'_>]) -> Option<Kind> {
     })
 }
 
+fn assigned_automation_kind(
+    rhs: &[&Token<'_>],
+    inferred: &BTreeMap<String, Kind>,
+) -> Option<Kind> {
+    if let Some(created) = literal_automation_kind(rhs) {
+        return Some(created);
+    }
+    let (root, mut rest) = rhs.split_first()?;
+    let mut kind = *inferred.get(&word(root)?.to_lowercase())?;
+    while let [dot, field, tail @ ..] = rest {
+        if dot.kind != TokenKind::Punctuation('.') {
+            return None;
+        }
+        let name = word(field)?;
+        let entry = members(kind).iter().find(|member| member.name.eq_ignore_ascii_case(name))?;
+        kind = entry.result?;
+        rest = tail;
+        if rest.first().is_some_and(|token| token.kind == TokenKind::Punctuation('(')) {
+            let mut depth = 0usize;
+            let end = rest.iter().position(|token| {
+                match token.kind {
+                    TokenKind::Punctuation('(') => depth += 1,
+                    TokenKind::Punctuation(')') => depth -= 1,
+                    _ => {}
+                }
+                depth == 0
+            })?;
+            rest = &rest[end + 1..];
+            if !entry.returns_collection {
+                kind = indexed_kind(kind);
+            }
+        }
+    }
+    rest.is_empty().then_some(kind)
+}
+
 fn symbols(source: &str, cursor: usize) -> Symbols {
     let mut result = Symbols::default();
     let mut inferred = BTreeMap::new();
@@ -3325,9 +3361,10 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                     && let Some(variable) = word(variable)
                 {
                     let key = variable.to_lowercase();
-                    inferred.remove(&key);
-                    if let Some(kind) = literal_automation_kind(rhs) {
+                    if let Some(kind) = assigned_automation_kind(rhs, &inferred) {
                         inferred.insert(key, kind);
+                    } else {
+                        inferred.remove(&key);
                     }
                 }
             }
@@ -6493,6 +6530,13 @@ End Sub
         assert_eq!(labels(&format!("{prefix}cmd.Execute().Fields(0).Val")), ["Value"]);
         assert_eq!(labels(&format!("{prefix}cmd.Parameters(0).Dire")), ["Direction"]);
         assert_eq!(labels(&format!("{prefix}Set cmd = CreateObject(\"Scripting.Dictionary\") : cmd.Exi")), ["Exists"]);
+        let chain = format!("{prefix}Dim rs As Object, col As Variant\nSet rs = cmd.Execute(BuildSql(1))\nSet col = rs.Fields(0)\n");
+        assert_eq!(labels(&format!("{chain}col.OriginalV")), ["OriginalValue"]);
+        assert_eq!(labels(&format!("{chain}Set cmd = Nothing\nrs.RecordC")), ["RecordCount"]);
+        assert!(labels(&format!("{chain}Set col = rs.Fields(0) + 1\ncol.OriginalV")).is_empty());
+        let xml = "Sub Probe()\nDim doc, nodes\nSet doc = CreateObject(\"MSXML2.DOMDocument.6.0\")\nSet nodes = doc.selectNodes(\"//item\")\n";
+        assert_eq!(labels(&format!("{xml}nodes.nextN")), ["nextNode"]);
+        assert_eq!(labels(&format!("{xml}nodes(0).nodeN")), ["nodeName"]);
         for transition in [
             "Set cmd = Nothing",
             "Set cmd = CreateObject(provider)",
