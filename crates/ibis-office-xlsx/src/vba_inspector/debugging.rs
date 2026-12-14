@@ -52,6 +52,9 @@ pub(crate) enum LiveEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BookEvent {
+    Open,
+    Activate,
+    Deactivate,
     NewSheet,
     BeforeClose,
     BeforePrint,
@@ -70,6 +73,9 @@ impl BookEvent {
 
     fn name(self) -> &'static str {
         match self {
+            Self::Open => "Workbook_Open",
+            Self::Activate => "Workbook_Activate",
+            Self::Deactivate => "Workbook_Deactivate",
             Self::NewSheet => "Workbook_NewSheet",
             Self::BeforeClose => "Workbook_BeforeClose",
             Self::BeforePrint => "Workbook_BeforePrint",
@@ -473,7 +479,7 @@ fn debug_event(
     let mut cancel = false;
     let entry = match event {
         // Supply the selected sheet as Sh without creating or deleting a real sheet.
-        LiveEvent::BeforeDelete | LiveEvent::Workbook(BookEvent::NewSheet) => WorkbookExecution::Event {
+        LiveEvent::BeforeDelete | LiveEvent::Workbook(BookEvent::NewSheet | BookEvent::Open) => WorkbookExecution::Event {
             procedures, target: Vec::new(), amend: false,
         },
         LiveEvent::Workbook(callback) => WorkbookExecution::WorkbookCallback {
@@ -483,7 +489,10 @@ fn debug_event(
                 BookEvent::BeforeSaveAs | BookEvent::AfterSave => vec![ibis_vba::Value::Boolean(true)],
                 _ => Vec::new(),
             },
-            cancel: (!matches!(callback, BookEvent::AfterSave | BookEvent::AfterFailedSave)).then_some(&mut cancel),
+            cancel: matches!(
+                callback,
+                BookEvent::BeforeClose | BookEvent::BeforePrint | BookEvent::BeforeSave | BookEvent::BeforeSaveAs
+            ).then_some(&mut cancel),
         },
         LiveEvent::Click(_) => {
             let [cell] = regions.as_slice() else {
@@ -1819,6 +1828,9 @@ End Sub
     fn vba_workbook_copy_breaks_before_close_print_and_save_without_performing_the_action() {
         use super::BookEvent;
         for (callback, args, body, expected) in [
+            (BookEvent::Open, "", "Debug.Print 10", "10"),
+            (BookEvent::Activate, "", "Debug.Print 11", "11"),
+            (BookEvent::Deactivate, "", "Debug.Print 12", "12"),
             (BookEvent::NewSheet, "ByVal Sh As Object", "Debug.Print Sh.Range(\"A1\").Address", "$A$1"),
             (BookEvent::BeforeClose, "Cancel As Boolean", "Cancel = True\nDebug.Print Cancel", "True"),
             (BookEvent::BeforePrint, "Cancel As Boolean", "Debug.Print Cancel", "False"),

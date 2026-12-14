@@ -3333,6 +3333,9 @@ xlsx.vba-form-input-multiline	Multiple lines
 xlsx.vba-form-input-word-wrap	Wrap text
 xlsx.vba-form-input-enter-key	Enter inserts a new line
 xlsx.vba-form-input-tab-key	Tab inserts a tab character
+xlsx.vba-debug-book-open	Debug Workbook_Open on copy
+xlsx.vba-debug-book-activate	Debug Workbook_Activate on copy
+xlsx.vba-debug-book-deactivate	Debug Workbook_Deactivate on copy
 xlsx.vba-debug-new-sheet	Debug NewSheet on copy
 xlsx.vba-debug-before-delete	Debug SheetBeforeDelete on copy
 xlsx.vba-debug-before-close	Debug BeforeClose on copy
