@@ -509,20 +509,50 @@ impl WorksheetHost<'_> {
     fn calculate_iteration_peers(&mut self, cycle: &mut Iteration) -> Result<(), HostError> {
         let Some(peers) = cycle.pass.peers.get(&cycle.index) else { return Ok(()) };
         for &cell @ (sheet, row, column) in peers {
-            let old = self.iteration_number(cell)?;
             let view = BookView::new(self.staged.presentation());
             let index = view.index_of_slide(sheet)
                 .ok_or_else(|| HostError::new(1004, "Missing iteration worksheet"))?;
             // Read published peer caches, never recursively evaluate the
             // project call or a cell outside the selected range.
             let result = view.calculate_only(&[(index, row, column)]).pop()
-                .filter(|r| !r.unsupported && r.image.is_none() && r.spill.is_none())
-                .ok_or_else(|| HostError::new(1004, "Iteration requires a scalar native formula"))?;
-            let value = cell_result(result.value, "Calculate", false)?;
-            self.apply_calculation_pass(&[cell], !cycle.protected.is_empty(), vec![Some(value)], &cycle.protected)?;
-            cycle.max_delta = cycle.max_delta.max(Iteration::delta(old, self.iteration_number(cell)?));
+                .filter(|r| !r.unsupported && r.image.is_none())
+                .ok_or_else(|| HostError::new(1004, "Unsupported native iteration formula"))?;
+            let value = if let Some((rows, columns, items)) = result.spill {
+                if rows == 0 || columns == 0 || rows.checked_mul(columns) != Some(items.len())
+                    || items.len() > super::MAX_CELL_WRITES - self.writes
+                {
+                    return Err(HostError::new(7, "Native iteration array exceeds the VBA cell limit"));
+                }
+                let items = items.into_iter().map(|item| cell_result(item, "Calculate", false))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Value::Array(Box::new(super::VbaArray::matrix(rows as i32, columns as i32, items)
+                    .ok_or_else(|| HostError::new(1004, "Invalid native iteration dimensions"))?))
+            } else {
+                cell_result(result.value, "Calculate", false)?
+            };
+            let delta = self.publish_iteration(cell, value, &cycle.protected)?;
+            cycle.max_delta = cycle.max_delta.max(delta);
         }
         Ok(())
+    }
+
+    // A stable anchor alone is insufficient for both native and VBA arrays.
+    // Publish every element before the next member of the cycle reads it.
+    fn publish_iteration(&mut self, cell: (SlideId, u32, u32), value: Value, protected: &[(SlideId, u32, u32)]) -> Result<f64, HostError> {
+        let area = self.iteration_area(cell)?;
+        let previous = super::range_cells(&[area])
+            .map(|(r, c)| self.iteration_number((cell.0, r, c)))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.apply_calculation_pass(&[cell], !protected.is_empty(), vec![Some(value)], protected)?;
+        if self.iteration_area(cell)? != area {
+            return Ok(f64::INFINITY);
+        }
+        let mut delta = 0.0_f64;
+        for ((r, c), old) in super::range_cells(&[area]).zip(previous) {
+            let new = self.iteration_number((cell.0, r, c))?;
+            delta = delta.max(Iteration::delta(old, new));
+        }
+        Ok(delta)
     }
 
     fn iteration_area(&self, (sheet, row, col): (SlideId, u32, u32)) -> Result<ibis_doc_model::CellRange, HostError> {
@@ -553,25 +583,10 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(1004, "Incomplete project calculation"));
         }
         if let Some(mut cycle) = calculation.iteration.take() {
-            if results[0].is_none() {
-                return Err(HostError::new(1004, "Missing iterative formula result"));
-            }
-            let cell = calculation.cells[0];
-            let area = self.iteration_area(cell)?;
-            let previous = super::range_cells(&[area])
-                .map(|(r, c)| self.iteration_number((cell.0, r, c)))
-                .collect::<Result<Vec<_>, _>>()?;
-            // The anchor can converge while the rest of the array changes.
-            // Publish the entire region before the next formula reads it.
-            self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results, &cycle.protected)?;
-            if self.iteration_area(cell)? != area {
-                cycle.max_delta = f64::INFINITY;
-            } else {
-                for ((r, c), old) in super::range_cells(&[area]).zip(previous) {
-                    let new = self.iteration_number((cell.0, r, c))?;
-                    cycle.max_delta = cycle.max_delta.max(Iteration::delta(old, new));
-                }
-            }
+            let value = results.into_iter().next().flatten()
+                .ok_or_else(|| HostError::new(1004, "Missing iterative formula result"))?;
+            let delta = self.publish_iteration(calculation.cells[0], value, &cycle.protected)?;
+            cycle.max_delta = cycle.max_delta.max(delta);
             cycle.index += 1;
             self.calculate_iteration_peers(&mut cycle)?;
             if cycle.index == cycle.pass.cells.len() {
@@ -1165,6 +1180,31 @@ End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(run.immediate_output, ["7\t8\t9\t18\t18\t1"]);
+        assert!(document.undo());
+        assert!(document.redo());
+    }
+
+    #[test]
+    fn vba_project_iteration_publishes_native_spills_to_dependents() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function AdvanceOne(ByVal n As Double) As Double
+    AdvanceOne = n + 1
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Application.Iteration = True
+    Application.MaxIterations = 3
+    Range("A1").Formula = "=AdvanceOne(B1)"
+    Range("B1").Formula2 = "=SEQUENCE(1,2,A1+1)"
+    Range("D1").Formula = "=C1*10"
+    Application.CalculateFull
+    Debug.Print Range("A1").Value2, Range("B1").Value2, Range("C1").Value2, Range("D1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["5\t6\t7\t70"]);
         assert!(document.undo());
         assert!(document.redo());
     }
