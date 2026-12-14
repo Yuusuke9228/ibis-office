@@ -9,18 +9,37 @@ They read results saved by Excel, and do not launch Excel.
 
 | Implementation area | Latest evidence | Outstanding acceptance work |
 | --- | --- | --- |
-| [Format](#phase-1--language-runtime) | Native percentage affixes, compound month names, weekday and Gregorian era fields, four macOS hour cycles | Additional picture grammar, medium date profiles and Hijri comparison |
-| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes, same-library return graphs and inherited Automation names and aliases | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Iterative scalar, CSE and dynamic UDFs, large sparse edits, overlapping spill replacement and external Goto and spill queries | Full calculation cycle ordering, variable spill dependencies and writable external workbooks |
-| [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases and first-run session transfer | Computed targets, live object state, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains and concatenated constant targets | Additional symbol coverage and native interaction including live step prompts |
+| [Format](#phase-1--language-runtime) | Native percentage affixes, compound month names, weekday and Gregorian era fields, four macOS hour cycles and Windows system Medium Date via Automation | Additional picture grammar, medium date profiles and Hijri comparison |
+| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes, same-library and exact cross-library return graphs and inherited Automation names and aliases | General type-library resolution, COM lifetimes and native dispatch |
+| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add and new XLSX exports | Cross-book write coverage, variable spill cycles and native workbook comparison |
+| [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases, dormant class graphs, local events and portable collections | Computed targets, live object state, native focus and picture behavior |
+| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets and numeric form suffixes | Additional symbol coverage and native interaction including live step prompts |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
 ### Current local regression baseline
 
-The saved-profile regressions and ARM64 test-target check cover `9db4bb26`. The working tree includes the pre-existing unstaged ibis-vba/src/lib.rs changes. These were excluded from all commits.
+The user changes to crates/ibis-vba/src/lib.rs were present during testing and excluded from the commits. The saved inputs are historical Excel results. No new native Excel run is implied.
+
+- 454fb61d lets added workbooks rename a worksheet, apply NumberFormat, preserve leading zeroes and clear values without changing formatting. book-format.log passes 30 tests including invalid sheet names.
+- 2a45a497 handles Close with explicit SaveChanges and FileName on newly added workbooks. save-close.log passes 29 tests. Denied publication retains the active book and its edits. Successful publication restores the previous book.
+- 63cb1381 implements SaveAs and [SaveCopyAs](https://learn.microsoft.com/en-us/office/vba/api/excel.workbook.savecopyas) for newly added workbooks, restricted to new sibling XLSX files. added-save.log passes 28 tests including reopening both outputs, distinct formula caches and rejection of overwrite, caller replacement and directory traversal. Existing disk workbooks remain read-only.
+- 9f32c08c supports [Workbooks.Add](https://learn.microsoft.com/en-us/office/vba/api/excel.workbooks.add) with a blank sheet or xlWBATWorksheet. A new in-memory workbook owns its edits, selection history identity and formula caches. Editing an existing Workbooks.Open snapshot remains prohibited. add-multiple.log caught a dispatch failure for indexed Cells assignment, fixed in added-index.log (27 passed). The tests also cover stale range handles, separate workbooks, named arguments and explicit discard. Multiple sheet defaults and other templates remain open.
+- 3c1f124d extends automatic spill expansion to explicit full and scoped calculations. select-growth.log passes 21 project tests. A manual B1:E1 calculation updates B1 and C1 via a new child but keeps G1 unchanged until CalculateFull.
+- d503b243 resolves module constants in form completion, callback navigation and modal discovery. Parameters and local variables shadow module constants. constant-scope.log initially expected an unknown mode to be statically nonmodal. module-constants.log checks the unknown result separately from the actual window decision (467 passed, 48 excluded).
+- 747976ce uses Automation for the three named Boolean pictures under the Windows system locale. fast-arm.log checks the Windows-only code and tests at compile time. This is not a native formatting comparison.
+- 51962f8b routes OptionButton arrows through group and container checks, tab order and focus handling. arrow-actions.log passed 22 with one opt-in excluded. The saved-profile runs include that opt-in. Native keyboard dispatch and focus cancellation still need interactive comparison.
+- 86ca81fa deduplicates unresolved library return types before bounded traversal. unique-types.log passes 30 with two ignored, including a regression with 150 repeated references before a valid type.
+- d3ebda93 schedules consumers of new spill children after automatic edits and avoids rerunning unrelated volatile functions. grow-chain.log passes 20 tests, including growth followed by contraction. Native spill-order comparison remains open.
+- 6fd72fd2 expands automatic dirty dependencies through multiple published arrays and intermediate native formulas. auto-chain.log passes 19 project tests. auto-full.log passes 1,177 with 48 ignored. Both auto-profiles.log runs pass 1,225 including all opt-ins.
+- 91b7af54 preserves the previous spill area before native calculation and maps its children back to the owner. The previous run returned 10/10 and 10/20 in resume-graph.log. Full and manual range calculation now return 15/20 and 17/24 in resume2.log (18 passed). resume-calc.log passes three external scheduling tests, including invalid ownership and a cycle through a child.
+- e310c758, 5619e107, d0bed4e5, 83cc0a36 and 0b115745 transfer dormant in-project objects between dialog sessions. The receiving session rebuilds aliases, cycles, interface views, ordered termination, Collection, Dictionary, RegExp match identity, Err, UserForms and local WithEvents registrations. The 11 suspended tests in graph-events.log include detach, reconnect and ByRef propagation. Foreign handles and open files still prevent transfer.
+- 70e5240f, e95a829c and 309daaf1 track typed local assignments before the cursor, propagate safe text concatenations and decimal suffixes, and recognize nested modal arguments. Inspector tests in form-expression.log passed 467 with 48 fixture tests excluded. Dynamic calls and ambiguous numeric additions do not supply inferred form names.
+- 15e3fb6e follows explicit referenced return types only through an exact GUID, version and LCID match. returns15.log covers the browser. Native dispatch against installed third-party types still needs comparison.
+- f1b5a934 uses Windows Automation VarFormat for Medium Date under the system profile. The Windows tests were cross-checked by the compiler and still require native execution.
+- 726ac1df publishes native array peers in mixed iteration and checks deltas across the entire output. native-peer.log includes a two-column SEQUENCE, a scalar project call and a native dependent.
+- 9a88dfc8 schedules native worksheet peers before, between and after VBA calls in the same iterative component. full-cycle.log includes downstream formulas consuming the final values once.
 
 - 9db4bb26 restores loaded form references in fields and Static locals after all receiving instances exist. Both cold modal cases in parity-edges15.log retain Me through Hide and release the form after Unload.
 - b23a1fc0 applies MySQL RENAME TABLE swaps only after validating all pairs. The embedded SQL suite passed 60 tests in parity-rename15.log, including incomplete input and dialect isolation.
@@ -36,7 +55,7 @@ The saved-profile regressions and ARM64 test-target check cover `9db4bb26`. The 
 - d8684d56 resolves parenthesized concatenations of constant names during form dispatch and Run navigation. 8f8f523e transfers hidden modal instances with their field values and aliases across matching sessions, including the first invocation. The two cold-start tests verify separate default and explicit instances, Hide and Unload. Visible instances and arbitrary live objects cannot be transferred.
 - e893821d enables one-shot interactive breaks on real worksheet callbacks. 9e33afcd extends the same choice to every traced callback and adds Step Over and Step Out. The four tests in parity-liveall3.log use injected decisions and verify cancellation, event ordering and a single edit history entry. A recursive test attribute in the initial build was corrected. Native dialog and focus checks remain open.
 - fd687ddb follows registered object results within the same library identity. a1a18919 follows object aliases while the OLE type descriptor is still valid. Windows ARM64 compilation passed in parity-aliasarm2.log. These operations inspect metadata without granting activation rights.
-- d40c7f60 reads spill parents and mixed spill status across workbook boundaries. 860d3987 publishes array results in one transaction to release stale spill children before assigning overlapping ranges. The exchange test in parity-swap.log covers recalculation and Undo/Redo. All 11 model tests passed in parity-swapmodel.log.
+- d40c7f60 reads spill parents and mixed spill status across workbook boundaries. 860d3987 publishes array results in one transaction to release stale spill children before assigning overlapping ranges. The exchange test in parity-swap.log covers recalculation and Undo/Redo. All 11 model tests passed in re-dirty.log.
 - 910bc5fc and 73924a9b retain Finnish weekday profiles and distinguish contextual and stand-alone month names for Polish and Russian VBA pictures on macOS. Native regional settings were read locally. Excel comparisons remain separate.
 - aea20695 and 00d5b7a4 resolve UserForms.Add using literal names and local constants in editor completion and modal dispatch. The inspector filter passed 456 tests with 48 opt-ins excluded in parity-formconst.log.
 
@@ -85,16 +104,16 @@ The saved-profile regressions and ARM64 test-target check cover `9db4bb26`. The 
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
 | ibis-calc external cycle groups (4a1e4323, one unrelated test filtered) | 1 | 0 | 0 | parity-two-cycles.log |
-| ibis-vba | 419 | 0 | 0 | parity-self15-test.log |
+| ibis-vba | 425 | 0 | 0 | fast-vba.log |
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 1,013 | 0 | 48 | parity-cohort15-filter.log |
-| XLSX full default | 1,172 | 0 | 48 | parity-cohort15-xlsx.log |
-| XLSX including opt-ins, saved Mac profile | 1,220 | 0 | 0 | parity-afteredges15.log |
-| XLSX including opt-ins, saved Windows profile | 1,220 | 0 | 0 | parity-afteredges15.log |
+| XLSX vba_ filter | 1,025 | 0 | 48 | fresh-book-filter.log |
+| XLSX full default | 1,184 | 0 | 48 | fresh-book-full.log |
+| XLSX including opt-ins, saved Mac profile | 1,232 | 0 | 0 | fresh-book-replay.log |
+| XLSX including opt-ins, saved Windows profile | 1,232 | 0 | 0 | fresh-book-replay.log |
 
-The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-self15-lint.log`, `parity-afteredges15-arm.log`, `parity-draftguard-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`fast-lint.log`, `fresh-book-arm.log`, `fresh-book-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
