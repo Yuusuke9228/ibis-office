@@ -402,3 +402,28 @@ fn rectangular_formula_roots_cover_large_edits_without_enumerating_blank_cells()
     column.first_row = 0;
     assert!(!view.formula_roots_in_edit(1, column).contains(&(0, 0, 1)));
 }
+
+#[test]
+fn external_spills_reject_malformed_shapes_and_keep_formula_and_undo_state() {
+    let (mut doc, sheet) = workbook();
+    let cache = |columns, numbers: &[f64]| Command::Sheet(SheetCommand::CacheExternalArray {
+        sheet, anchor: (0, 0), columns,
+        values: numbers.iter().copied().map(CellValue::Number).collect(),
+    });
+    assert!(doc.execute(vec![cache(1, &[1.0])]).is_err());
+    doc.execute(vec![Command::Sheet(SheetCommand::SetCells {
+        sheet, edits: vec![CellEdit { row: 0, column: 0, input: CellInput::Formula("Custom()".into()) }],
+    })]).unwrap();
+    for malformed in [cache(0, &[1.0]), cache(1, &[]), cache(2, &[1.0, 2.0, 3.0])] {
+        assert!(doc.execute(vec![malformed]).is_err());
+    }
+    doc.execute(vec![cache(2, &[1.0, 2.0, 3.0, 4.0])]).unwrap();
+    assert_eq!(cell(&doc, sheet, 0, 0).unwrap().formula.as_deref(), Some("Custom()"));
+    assert_eq!(cell(&doc, sheet, 1, 1).unwrap().value, CellValue::Number(4.0));
+    doc.execute(vec![cache(1, &[7.0])]).unwrap();
+    assert!(cell(&doc, sheet, 1, 1).is_none());
+    assert!(doc.undo());
+    assert_eq!(cell(&doc, sheet, 1, 1).unwrap().value, CellValue::Number(4.0));
+    assert!(doc.redo());
+    assert_eq!(cell(&doc, sheet, 0, 0).unwrap().value, CellValue::Number(7.0));
+}

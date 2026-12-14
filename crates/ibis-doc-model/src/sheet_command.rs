@@ -301,6 +301,8 @@ pub enum SheetCommand {
     /// Recalculate downstream formulas using the supplied cells' existing
     /// cached values. Do not replace results supplied by another evaluator.
     CalculateDependents { inputs: Vec<(SlideId, u32, u32)> },
+    /// Publish a rectangular external function result using native spill rules.
+    CacheExternalArray { sheet: SlideId, anchor: (u32, u32), columns: usize, values: Vec<CellValue> },
     /// Mark formulas in the ranges for the next calculation in manual mode.
     /// Otherwise recalculate them and their dependents immediately.
     DirtyRange { sheet: SlideId, ranges: Vec<CellRange> },
@@ -1044,6 +1046,28 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             recalculate_cells_force(presentation, &formula_cells)?;
             let mut undo = Undo::default();
             refresh_data_tables(presentation, slide, &mut undo)?;
+            Ok(inverse)
+        }
+        SheetCommand::CacheExternalArray { sheet: slide, anchor, columns, values } => {
+            if columns == 0 || values.is_empty() || values.len() > 1_048_576 || !values.len().is_multiple_of(columns) {
+                return Err(EditError::IndexOutOfRange);
+            }
+            let inverse = snapshot(presentation);
+            let d1904 = presentation.workbook.as_ref().is_some_and(|book| book.date1904);
+            let sheet = sheet_mut(presentation, slide)?;
+            check_bounds(sheet, anchor.0, anchor.1)?;
+            let mut cell = sheet.cell(anchor.0, anchor.1).filter(|cell| cell.formula.is_some())
+                .cloned().ok_or(EditError::IndexOutOfRange)?;
+            if !sheet.spills.contains_key(&anchor) || sheet.legacy_array_regions.contains_key(&anchor) {
+                return Err(EditError::IndexOutOfRange);
+            }
+            let array = (values.len() / columns, columns, values);
+            let (value, _) = spill(sheet, anchor, array.2[0].clone(), Some(&array), d1904);
+            cell.kind = CellKind::of(&value);
+            cell.text = display_text(&value, &sheet.styles[cell.style as usize], d1904);
+            cell.value = value;
+            sheet.put_cell(anchor.0, anchor.1, Some(cell));
+            sheet.set_formula_calculation_pending(anchor.0, anchor.1, false);
             Ok(inverse)
         }
         SheetCommand::CalculateDependents { inputs } => {
