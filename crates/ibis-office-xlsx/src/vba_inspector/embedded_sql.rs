@@ -1180,6 +1180,38 @@ fn update_synonym(
     true
 }
 
+// MySQL applies RENAME TABLE pairs from left to right. Validate the
+// entire list before mutating the catalog so a partially typed swap cannot
+// hide a table or change the columns suggested to the editor.
+fn rename_mysql_tables(mut tokens: &[&str], tables: &mut Cow<'_, TableSchema>) -> Option<()> {
+    let mut occupied = std::collections::BTreeMap::new();
+    let mut moves = Vec::new();
+    loop {
+        let (old, [to, target @ ..]) = schema_relation_name(tokens)? else { return None };
+        if !to.eq_ignore_ascii_case("TO") { return None; }
+        let (name, rest) = schema_relation_name(target)?;
+        let key = old.to_lowercase();
+        let next = name.to_lowercase();
+        if !occupied.get(&key).copied().unwrap_or_else(|| tables.contains_key(&key))
+            || occupied.get(&next).copied().unwrap_or_else(|| tables.contains_key(&next))
+        {
+            return None;
+        }
+        occupied.insert(key.clone(), false);
+        occupied.insert(next, true);
+        moves.push((key, name));
+        match rest {
+            [] => break,
+            [",", tail @ ..] => tokens = tail,
+            _ => return None,
+        }
+    }
+    for (key, name) in moves {
+        move_schema_relation(tables, &key, name);
+    }
+    Some(())
+}
+
 fn update_schema_statement(
     statement: &[&str],
     dialect: Dialect,
@@ -1190,6 +1222,13 @@ fn update_schema_statement(
     let Some((&verb, mut rest)) = statement.split_first() else {
         return;
     };
+    if dialect == Dialect::MySql && verb.eq_ignore_ascii_case("RENAME")
+        && let [table, pairs @ ..] = rest
+        && table.eq_ignore_ascii_case("TABLE")
+    {
+        let _ = rename_mysql_tables(pairs, tables);
+        return;
+    }
     if matches_any(verb, &["SELECT", "WITH"])
         && let Some(name) = select_into_table(statement, dialect)
     {
@@ -4408,6 +4447,26 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             }
             assert_eq!(next["archive.orders"].1, ["sku"]);
         }
+    }
+
+    #[test]
+    fn vba_mysql_rename_table_validates_the_entire_swap_before_completion() {
+        let schema = |moves: &str, dialect| {
+            let sql = format!("CREATE TABLE db.a (old_col INT); CREATE TABLE db.b (new_col INT); RENAME TABLE {moves};");
+            super::batch_table_schema(&sql, &super::TableSchema::new(), dialect).into_owned()
+        };
+        let swap = "db.a TO db.tmp, db.b TO db.a, db.tmp TO db.b";
+        let updated = schema(swap, super::Dialect::MySql);
+        assert_eq!(updated["db.a"].1, ["new_col"]);
+        assert_eq!(updated["db.b"].1, ["old_col"]);
+        assert!(!updated.contains_key("db.tmp"));
+        let initial = schema(swap, super::Dialect::SqlServer);
+        assert_eq!(initial["db.a"].1, ["old_col"]);
+        for invalid in ["db.a TO db.tmp,", "db.a TO db.tmp, db.b TO db.tmp", "db.a TO db.tmp, db.a TO db.b"] {
+            assert_eq!(schema(invalid, super::Dialect::MySql), initial);
+        }
+        let renamed = schema("db.a TO archive.`Last Year`", super::Dialect::MySql);
+        assert_eq!(renamed["archive.last year"].1, ["old_col"]);
     }
 
     #[test]
