@@ -193,6 +193,9 @@ enum Kind {
     Errors,
     DOMDocument60,
     IXMLDOMElement,
+    IXMLDOMAttribute,
+    IXMLDOMCharacterData,
+    IXMLDOMText,
     IXMLDOMNode,
     IXMLDOMNodeList,
     IXMLDOMNamedNodeMap,
@@ -424,8 +427,8 @@ fn members(kind: Kind) -> &'static [Member] {
             property("nodeName", "String"), property("nodeValue", "Variant"),
             property("nodeType", "DOMNodeType"), property("nodeTypeString", "String"),
             property("hasChildNodes", "() As Boolean"),
-            method("createComment", IXMLDOMNode, "(data As String) As IXMLDOMComment"),
-            method("createCDATASection", IXMLDOMNode, "(data As String) As IXMLDOMCDATASection"),
+            method("createComment", IXMLDOMCharacterData, "(data As String) As IXMLDOMComment"),
+            method("createCDATASection", IXMLDOMText, "(data As String) As IXMLDOMCDATASection"),
             member("createDocumentFragment", IXMLDOMNode),
             property("loadXML", "(bstrXML As String) As Boolean"),
             member("documentElement", IXMLDOMElement),
@@ -437,8 +440,8 @@ fn members(kind: Kind) -> &'static [Member] {
             method("selectSingleNode", IXMLDOMNode, "(queryString As String) As IXMLDOMNode"),
             collection_method("getElementsByTagName", IXMLDOMNodeList, "(tagName As String) As IXMLDOMNodeList"),
             method("createElement", IXMLDOMElement, "(tagName As String) As IXMLDOMElement"),
-            member("createTextNode", IXMLDOMNode),
-            member("createAttribute", IXMLDOMNode),
+            member("createTextNode", IXMLDOMText),
+            member("createAttribute", IXMLDOMAttribute),
             member("appendChild", IXMLDOMNode),
             member("removeChild", IXMLDOMNode),
             property("getProperty", "(name As String) As Variant"),
@@ -447,13 +450,37 @@ fn members(kind: Kind) -> &'static [Member] {
             property("async", "Boolean"), property("preserveWhiteSpace", "Boolean"),
             property("resolveExternals", "Boolean"), property("validateOnParse", "Boolean"),
         ] },
+        IXMLDOMAttribute => {
+            static ATTR: std::sync::LazyLock<Vec<Member>> = std::sync::LazyLock::new(|| {
+                let mut fields = members(IXMLDOMNode).to_vec();
+                fields.extend([property("name", "String"), property("value", "Variant")]);
+                fields
+            });
+            &ATTR
+        }
+        IXMLDOMCharacterData | IXMLDOMText => {
+            static DATA: std::sync::LazyLock<Vec<Member>> = std::sync::LazyLock::new(|| {
+                let mut fields = members(IXMLDOMNode).to_vec();
+                fields.extend([
+                    property("data", "String"), property("length", "Long"),
+                    property("substringData", "(offset As Long, count As Long) As String"),
+                    property("appendData", "(data As String)"),
+                    property("insertData", "(offset As Long, data As String)"),
+                    property("deleteData", "(offset As Long, count As Long)"),
+                    property("replaceData", "(offset As Long, count As Long, data As String)"),
+                    method("splitText", IXMLDOMText, "(offset As Long) As IXMLDOMText"),
+                ]);
+                fields
+            });
+            if kind == IXMLDOMText { &DATA } else { &DATA[..DATA.len() - 1] }
+        }
         IXMLDOMNode | IXMLDOMElement => {
             const NODE: &[Member] = &[
                 property("nodeName", "String"), property("nodeValue", "Variant"),
                 property("nodeType", "DOMNodeType"), property("nodeTypeString", "String"),
                 property("xml", "String"), property("text", "String"),
                 property("namespaceURI", "String"), property("prefix", "String"),
-                property("baseName", "String"),
+                property("baseName", "String"), property("specified", "Boolean"),
                 member("attributes", IXMLDOMNamedNodeMap),
                 member("childNodes", IXMLDOMNodeList),
                 member("firstChild", IXMLDOMNode), member("lastChild", IXMLDOMNode),
@@ -466,9 +493,9 @@ fn members(kind: Kind) -> &'static [Member] {
                 method("selectSingleNode", IXMLDOMNode, "(queryString As String) As IXMLDOMNode"),
                 property("tagName", "String"),
                 property("getAttribute", "(name As String) As Variant"),
-                method("getAttributeNode", IXMLDOMNode, "(name As String) As IXMLDOMAttribute"),
-                method("setAttributeNode", IXMLDOMNode, "(DOMAttribute As IXMLDOMAttribute) As IXMLDOMAttribute"),
-                method("removeAttributeNode", IXMLDOMNode, "(DOMAttribute As IXMLDOMAttribute) As IXMLDOMAttribute"),
+                method("getAttributeNode", IXMLDOMAttribute, "(name As String) As IXMLDOMAttribute"),
+                method("setAttributeNode", IXMLDOMAttribute, "(DOMAttribute As IXMLDOMAttribute) As IXMLDOMAttribute"),
+                method("removeAttributeNode", IXMLDOMAttribute, "(DOMAttribute As IXMLDOMAttribute) As IXMLDOMAttribute"),
                 property("setAttribute", "(name As String, value As Variant)"),
                 property("removeAttribute", "(name As String)"),
                 collection_method("getElementsByTagName", IXMLDOMNodeList, "(tagName As String) As IXMLDOMNodeList"),
@@ -4021,8 +4048,10 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
             "Properties" => Kind::Properties,
             "Errors" => Kind::Errors,
             "DOMDocument60" => Kind::DOMDocument60,
-            "IXMLDOMAttribute" | "IXMLDOMCharacterData" | "IXMLDOMText" | "IXMLDOMCDATASection"
-            | "IXMLDOMComment" | "IXMLDOMDocumentFragment" | "IXMLDOMProcessingInstruction"
+            "IXMLDOMAttribute" => Kind::IXMLDOMAttribute,
+            "IXMLDOMText" | "IXMLDOMCDATASection" => Kind::IXMLDOMText,
+            "IXMLDOMCharacterData" | "IXMLDOMComment" => Kind::IXMLDOMCharacterData,
+            "IXMLDOMDocumentFragment" | "IXMLDOMProcessingInstruction"
             | "IXMLDOMDocumentType" | "IXMLDOMEntity" | "IXMLDOMEntityReference" | "IXMLDOMNotation"
             | "IXMLDOMNode" => Kind::IXMLDOMNode,
             "IXMLDOMElement" => Kind::IXMLDOMElement,
@@ -5424,7 +5453,14 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
         ReceiverType::Registered(result) => registered_return(context, &result)?.member_detail(&lookup.name),
         ReceiverType::Host(kind) => {
             if let Some(member) = members(kind).iter().find(|member| member.name.eq_ignore_ascii_case(&lookup.name)) {
-                return Some(format!("{kind:?}.{}", host_member_signature(member)));
+                let owner = if matches!(kind, Kind::IXMLDOMAttribute | Kind::IXMLDOMText | Kind::IXMLDOMCharacterData)
+                    && members(Kind::IXMLDOMNode).iter().any(|base| base.name == member.name)
+                {
+                    Kind::IXMLDOMNode
+                } else {
+                    kind
+                };
+                return Some(format!("{owner:?}.{}", host_member_signature(member)));
             }
             if kind == Kind::WorksheetFunction {
                 let &(name, formula, result) = crate::vba_host::worksheet_function_catalog::METHODS.iter()
@@ -6819,6 +6855,10 @@ End Sub
         provider.set_automation_classes(&classes);
         for (path, expected) in [
             ("nodeType", "DOMDocument60.nodeType As DOMNodeType"),
+            ("createAttribute(\"id\").value", "IXMLDOMAttribute.value As Variant"),
+            ("documentElement.getAttributeNode(\"id\").name", "IXMLDOMAttribute.name As String"),
+            ("createComment(\"x\").data", "IXMLDOMCharacterData.data As String"),
+            ("createTextNode(\"text\").splitText(1).length", "IXMLDOMText.length As Long"),
             ("createCDATASection(\"test\").nodeName", "IXMLDOMNode.nodeName As String"),
             ("parseError.reason", "IXMLDOMParseError.reason As String"),
             ("documentElement.tagName", "IXMLDOMElement.tagName As String"),
@@ -6833,6 +6873,8 @@ End Sub
         ] {
             assert_eq!(lookup(path).as_deref(), Some(expected), "{path}");
         }
+        assert!(lookup("createComment(\"x\").splitText").is_none());
+        assert!(lookup("createAttribute(\"x\").data").is_none());
         assert!(lookup("firstChild.tagName").is_none());
         assert!(lookup("firstChild.getAttributeNode").is_none());
         assert!(lookup("childNodes.getQualifiedItem").is_none());
