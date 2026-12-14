@@ -3576,11 +3576,8 @@ End Sub"#;
         let expected = [CellValue::Number(8201.0), CellValue::Number(-1.0), CellValue::Number(1.0),
             CellValue::Bool(true), CellValue::Bool(true), CellValue::Bool(true)];
         let read = |sheet: &ibis_doc_model::Sheet| std::array::from_fn::<_, 6, _>(|r| sheet.cell(r as u32,0).unwrap().value.clone());
-        #[cfg(windows)]
-        {
-            result.unwrap();
-            assert_eq!(read(sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap()), expected);
-        }
+        result.unwrap();
+        assert_eq!(read(sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap()), expected);
         if let Some(path) = std::env::var_os("IBIS_VBA_COM_OBJECT_ARRAY_EXCEL_RESULT") {
             let saved = open(std::fs::read(path).unwrap()).unwrap();
             assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), expected);
