@@ -10,27 +10,32 @@ They read results saved by Excel, and do not launch Excel.
 | Implementation area | Latest evidence | Outstanding acceptance work |
 | --- | --- | --- |
 | [Format](#phase-1--language-runtime) | Native percentage affixes, compact clock parsing and four macOS hour cycles | Additional picture grammar, medium date profiles and Hijri comparison |
-| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, MSXML attribute nodes | General type-library resolution, COM lifetimes and native dispatch |
+| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML node interfaces | General type-library resolution, COM lifetimes and native dispatch |
 | [Workbook](#phase-3--workbook-host-and-automation) | Explicit nested Evaluate with operators and conditional fallbacks, external tables | Passive UDF recalculation, additional cross-book operations |
-| [Forms](#phase-4--forms-projects-and-editor) | Designer keyboard navigation, instance-owned repeat and icon selection | Modal execution from ordinary Run, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay and SQL schema changes | Live suspension and stepping, symbol coverage, native interaction |
+| [Forms](#phase-4--forms-projects-and-editor) | Designer keyboard navigation, instance-owned repeat and icon selection | Indirect modal calls and loaded sessions, native focus and picture behavior |
+| [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay and SQL schema changes and XML member chains | Live suspension and stepping, symbol coverage, native interaction |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
 ### Current local regression baseline
 
-Code through `d7c2b7fe` includes Evaluate lookup, criteria, statistics and string operations with nested public project functions. Regression cases check both cell results and invocation counts. This is still explicit Evaluate, not automatic formula recalculation.
+Code through `b42f7c96` has the following local regression evidence.
+
+- `8bdf2241`, `9beb0276`, `582a8e97` route direct modal Show, typed receivers and nested With scopes to the isolated dialog runner before executing a fresh macro. A loaded session, late binding and indirect helper calls still need coverage. Do not retry a failed macro after side effects.
+- `0dcd7f83` covers localized Japanese and Dutch AMPM fallback and parsing.
+- `c9dd2f42`, `b42f7c96` bind eleven MSXML interfaces without activation rights, validate DOM node kinds and follow attribute and character data chains in the editor. The Windows dispatch tests compiled but have not run on Windows in this batch.
+- `e589acbc` evaluates nested project selectors and only the selected VBA calls in IF, CHOOSE, IFNA and IFERROR. Tests check order, errors and skipped calls. Passive formula recalculation remains separate.
 
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
-| ibis-vba | 408 | 0 | 0 | parity-hours-test.log |
-| XLSX vba_ filter | 962 | 0 | 48 | parity-lookup-vba-xlsx.log |
-| XLSX full default | 1,121 | 0 | 48 | parity-lookup-xlsx.log |
-| XLSX including opt-ins, saved Mac profile | 1,169 | 0 | 0 | parity-lookup_udf.log |
-| XLSX including opt-ins, saved Windows profile | 1,169 | 0 | 0 | parity-lookup_udf.log |
+| ibis-vba | 409 | 0 | 0 | parity-lazy-test.log |
+| XLSX vba_ filter | 964 | 0 | 48 | parity-withscope-filter.log |
+| XLSX full default | 1,123 | 0 | 48 | parity-xmlhint-xlsx.log |
+| XLSX including opt-ins, saved Mac profile | 1,171 | 0 | 0 | parity-xmlhint.log |
+| XLSX including opt-ins, saved Windows profile | 1,171 | 0 | 0 | parity-xmlhint.log |
 
-The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-hours-lint.log`, `parity-lookup-arm.log`, `parity-lookup-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-lazy-lint.log`, `parity-xmlhint-arm.log`, `parity-xmlhint-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
