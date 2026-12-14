@@ -593,7 +593,11 @@ fn modal_calls(
     let tokens = ibis_vba::tokenize(&source[body]).ok()?;
     let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
     let shadowed = bindings.contains_key("userforms");
-    let created = |expr| if shadowed { None } else { super::completion::added_form(expr) };
+    let mut constants = super::completion::FormConstants::default();
+    for statement in kinds.split(|kind| matches!(kind, EndLine | EndFile | Punctuation(':'))) {
+        constants.record(statement);
+    }
+    let created = |expr| if shadowed { None } else { constants.added_form(expr) };
     let mut modal = false;
     let mut scopes = Vec::new();
     let mut constructed = std::collections::BTreeMap::new();
@@ -601,7 +605,7 @@ fn modal_calls(
     for (pos, kind) in kinds.iter().enumerate() {
         if matches!(kind, EndLine | EndFile | Punctuation(':')) {
             let statement = &kinds[start..pos];
-            super::completion::track_new_receiver(&mut constructed, statement, shadowed, |key| {
+            super::completion::track_new_receiver(&mut constructed, statement, shadowed, &constants, |key| {
                 if let Some(binding) = bindings.get(key) {
                     return binding.clone();
                 }
@@ -675,7 +679,7 @@ fn modal_calls(
         };
         match args {
             [] if !design.modeless_by_default => modal = true,
-            [Word(mode)] if mode.eq_ignore_ascii_case("vbModal") => modal = true,
+            [Word(mode)] if constants.modal(mode) == Some(true) => modal = true,
             [Number("1")] => modal = true,
             _ => return None,
         }
@@ -2390,6 +2394,9 @@ End Sub
                 ("UserForms.Add(\"UserForm1\").Show vbModal", true),
                 ("Call UserForms.Add(\"UserForm1\").Show(vbModal)", true),
                 ("Dim UserForms As Object\nUserForms.Add(\"UserForm1\").Show vbModal", false),
+                ("Const which As String = \"UserForm1\", style As Long = vbModal\nUserForms.Add(which).Show style", true),
+                ("Const which = \"UserForm1\", aliasName = which, style = 1\nDim dlg As Object\nSet dlg = UserForms.Add(aliasName)\ndlg.Show style", true),
+                ("Const which = \"UserForm1\", style = vbModeless\nWith UserForms.Add(which)\n.Show style\nEnd With", false),
                 ("UserForms.Add(dynamicName).Show vbModal", false),
                 ("Dim dlg As Object\nSet dlg = UserForm1\ndlg.Show", default),
                 ("Dim UserForm1 As Object, dlg As Object\nSet dlg = UserForm1\ndlg.Show vbModal", false),

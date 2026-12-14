@@ -3465,12 +3465,64 @@ fn assigned_object_kind(
     rest.is_empty().then_some(kind)
 }
 
-pub(super) fn added_form<'a>(tokens: &'a [TokenKind<'_>]) -> Option<&'a str> {
-    use TokenKind::{Punctuation, Text, Word};
-    match tokens {
-        [Word(collection), Punctuation('.'), Word(add), Punctuation('('), Text(name), Punctuation(')')]
-            if collection.eq_ignore_ascii_case("UserForms") && add.eq_ignore_ascii_case("Add") => Some(name),
-        _ => None,
+// Keep constant substitution local to a procedure. Reading arbitrary
+// expressions here would execute user code while the editor is typing.
+#[derive(Default)]
+pub(super) struct FormConstants {
+    names: BTreeMap<String, String>,
+    modes: BTreeMap<String, bool>,
+}
+
+impl FormConstants {
+    pub(super) fn record(&mut self, statement: &[TokenKind<'_>]) {
+        use TokenKind::{Number, Operator, Punctuation, Text, Word};
+        let [Word(first), declarations @ ..] = statement else { return };
+        if !first.eq_ignore_ascii_case("Const") { return }
+        for item in declarations.split(|token| matches!(token, Punctuation(','))) {
+            let (name, value) = match item {
+                [Word(name), Operator("="), value] => (name, value),
+                [Word(name), Word(keyword), Word(ty), Operator("="), value]
+                    if keyword.eq_ignore_ascii_case("As")
+                        && ["String", "Integer", "Long", "Variant"].iter().any(|t| ty.eq_ignore_ascii_case(t)) => (name, value),
+                _ => continue,
+            };
+            let key = name.to_lowercase();
+            match value {
+                Text(text) => { self.names.insert(key, text.to_string()); }
+                Number("1") => { self.modes.insert(key, true); }
+                Number("0") => { self.modes.insert(key, false); }
+                Word(word) => {
+                    let source = word.to_lowercase();
+                    if let Some(value) = self.names.get(&source).cloned() {
+                        self.names.insert(key, value);
+                    } else if let Some(mode) = self.modal(word) {
+                        self.modes.insert(key, mode);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn modal(&self, word: &str) -> Option<bool> {
+        match word.to_lowercase().as_str() {
+            "vbmodal" => Some(true),
+            "vbmodeless" => Some(false),
+            key => self.modes.get(key).copied(),
+        }
+    }
+
+    pub(super) fn added_form<'a>(&'a self, tokens: &'a [TokenKind<'_>]) -> Option<&'a str> {
+        use TokenKind::{Punctuation, Text, Word};
+        let [Word(collection), Punctuation('.'), Word(add), Punctuation('('), arg, Punctuation(')')] = tokens else { return None };
+        if !collection.eq_ignore_ascii_case("UserForms") || !add.eq_ignore_ascii_case("Add") {
+            return None;
+        }
+        match arg {
+            Text(name) => Some(name),
+            Word(name) => self.names.get(&name.to_lowercase()).map(String::as_str),
+            _ => None,
+        }
     }
 }
 
@@ -3478,7 +3530,7 @@ pub(super) fn added_form<'a>(tokens: &'a [TokenKind<'_>]) -> Option<&'a str> {
 // the modal runner should guess which side of a branch was taken.
 pub(super) fn track_new_receiver(
     inferred: &mut BTreeMap<String, String>, statement: &[TokenKind<'_>],
-    user_forms_shadowed: bool, declared: impl Fn(&str) -> Option<String>,
+    user_forms_shadowed: bool, constants: &FormConstants, declared: impl Fn(&str) -> Option<String>,
 ) {
     use TokenKind::{Operator, Punctuation, Word};
     let Some(Word(first)) = statement.first() else { return };
@@ -3500,7 +3552,7 @@ pub(super) fn track_new_receiver(
             declared(&key).filter(|ty| ty != "object" && ty != "variant")
                 .or_else(|| inferred.get(&key).cloned())
         }
-        _ if !user_forms_shadowed => added_form(rhs).map(str::to_lowercase),
+        _ if !user_forms_shadowed => constants.added_form(rhs).map(str::to_lowercase),
         _ => None,
     };
     let key = variable.to_lowercase();
@@ -3519,6 +3571,7 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
     let mut result = Symbols::default();
     let mut inferred = BTreeMap::new();
     let mut constructed = BTreeMap::new();
+    let mut constants = FormConstants::default();
     let mut procedure: Option<(usize, Option<String>)> = None;
     let mut locals = BTreeMap::new();
     let mut record: Option<RecordDeclaration> = None;
@@ -3539,11 +3592,12 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
             if procedure.is_some() && start + first.range.start < cursor {
                 if label > 0 {
                     constructed.clear();
-                } else if is_word(first, "Set") || !constructed.is_empty() {
+                } else if is_word(first, "Set") || is_word(first, "Const") || !constructed.is_empty() {
                     let statement: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
                     let shadowed = locals.contains_key("userforms")
                         || result.globals.contains_key("userforms") || result.procedures.contains_key("userforms");
-                    track_new_receiver(&mut constructed, &statement, shadowed, |key| {
+                    constants.record(&statement);
+                    track_new_receiver(&mut constructed, &statement, shadowed, &constants, |key| {
                         let Some(symbol) = locals.get(key).or_else(|| result.globals.get(key)) else {
                             // The default form instance is implicit only when unshadowed.
                             return project.iter().find(|module| module.kind == ModuleKind::Form
@@ -3689,6 +3743,7 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
                     if start + first.range.start < cursor {
                         inferred.clear();
                         constructed.clear();
+                        constants = FormConstants::default();
                     }
                     locals.clear();
                 }
@@ -6717,6 +6772,9 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
         assert_eq!(suggest(&format!("Sub Main()\n{factory}")), ["Text", "TextAlign", "TextLength"]);
         assert!(suggest(&format!("Sub Main()\nDim UserForms As Object\n{factory}")).is_empty());
         assert!(suggest(&format!("Sub Main()\n{}", factory.replace("\"UserForm1\"", "formName"))).is_empty());
+        let with_name = factory.replace("\"UserForm1\"", "formName");
+        assert_eq!(suggest(&format!("Sub Main()\nConst FormName As String = \"UserForm1\"\n{with_name}")), ["Text", "TextAlign", "TextLength"]);
+        assert!(suggest(&format!("Sub A()\nConst FormName = \"UserForm1\"\nEnd Sub\nSub B()\n{with_name}")).is_empty());
         let alias = "Dim f As Object\nSet f = UserForm1\nf.DataCell.Val";
         assert_eq!(suggest(&format!("Sub Main()\n{alias}")), ["Validation", "Value", "Value2"]);
         assert!(suggest(&format!("Sub Main()\nDim UserForm1 As Object\n{alias}")).is_empty());
