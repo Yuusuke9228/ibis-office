@@ -196,7 +196,9 @@ fn parse_separated_date(
             punctuation = true;
         }
     }
-    let max_parts = if hijri { 5 } else { 3 };
+    // Native month symbols can contain words or digits (e.g. tháng 2).
+    // The two numeric fields still have to be the day and the year.
+    let max_parts = if regional.is_some() { 6 } else { 3 };
     let parts = text
         .split(separator)
         .filter(|part| !part.is_empty() && !regional.is_some_and(|r| r.date_connective(part)))
@@ -253,12 +255,23 @@ fn parse_separated_date(
             named = Some(month);
             &remaining[consumed..]
         } else {
-            named = Some(
-                regional
-                    .and_then(|regional| regional.localized_month(part))
-                    .or_else(|| named_month(part))?,
-            );
-            tail
+            let compound = regional.and_then(|profile| {
+                (2..=remaining.len().min(4)).rev().find_map(|count| {
+                    // Preserve punctuation inside native labels, but do not
+                    // accept an unrelated date delimiter in place of a space.
+                    let first = part.as_ptr().addr().checked_sub(text.as_ptr().addr())?;
+                    let last = remaining[count - 1];
+                    let end = last.as_ptr().addr().checked_sub(text.as_ptr().addr())? + last.len();
+                    let label = text.get(first..end).filter(|s| s.len() <= 256)?;
+                    profile.localized_month(label).map(|month| (month, count))
+                })
+            });
+            let (month, used) = compound.or_else(|| {
+                regional.and_then(|regional| regional.localized_month(part))
+                    .or_else(|| named_month(part)).map(|month| (month, 1))
+            })?;
+            named = Some(month);
+            &remaining[used..]
         };
     }
     match (named, numbers.as_slice()) {

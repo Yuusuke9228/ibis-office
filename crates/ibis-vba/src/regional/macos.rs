@@ -592,6 +592,27 @@ End Sub
     }
 
     #[test]
+    fn custom_date_pictures_round_trip_compound_month_names() {
+        let program = parse_module(r#"
+Sub Main()
+    Dim stamp As Date, label As String
+    stamp = #9/19/2024#
+    label = Format$(stamp, "d mmmm yyyy")
+    Debug.Print label, CDate(label) = stamp, DateValue(label) = stamp
+    Debug.Print IsDate("19 extra " & MonthName(9) & " 2024")
+End Sub
+"#).unwrap();
+        for locale in ["ga-IE", "vi-VN"] {
+            let result = program.load().unwrap()
+                .invoke_with_host("Main", &[], &mut LocaleHost(locale)).unwrap();
+            let line = &result.immediate_output[0];
+            assert!(line.ends_with("\tTrue\tTrue"), "{locale}: {line}");
+            assert!(line.split('\t').next().unwrap().split_whitespace().count() >= 4, "{line}");
+            assert_eq!(result.immediate_output[1], "False");
+        }
+    }
+
+    #[test]
     fn vba_dates_accept_contextual_and_standalone_month_names() {
         let program = parse_module(
             r#"
