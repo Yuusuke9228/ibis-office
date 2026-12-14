@@ -261,6 +261,7 @@ impl ObjectKind {
 #[derive(Default)]
 pub(crate) struct Objects {
     objects: Vec<(ObjectKind, IDispatch)>,
+    private_dictionaries: Vec<ObjectHandle>,
     variadic_signatures: RefCell<HashMap<(ObjectHandle, i32, u16), Option<usize>>>,
     // Drop native objects before uninitializing the apartment.
     apartment: Option<Apartment>,
@@ -312,7 +313,14 @@ impl Objects {
             invoke_id(&dispatch, resolve_member(&dispatch, "setProperty")?, DISPATCH_METHOD,
                 [&on, &prohibit_dtd].into_iter(), None)?;
         }
-        self.retain_dispatch(dispatch, kind)
+        let count = self.objects.len();
+        let result = self.retain_dispatch(dispatch, kind)?;
+        if kind == ObjectKind::Dictionary && self.objects.len() > count
+            && let Value::Object(handle) = &result
+        {
+            self.private_dictionaries.push(*handle);
+        }
+        Ok(result)
     }
 
     pub(crate) fn active(&mut self, name: &str) -> Result<Value, HostError> {
@@ -327,7 +335,16 @@ impl Objects {
             .map_err(|error| HostError::new(429, error.to_string()))?;
         let dispatch: IDispatch = active.and_then(|object| object.cast().ok())
             .ok_or_else(|| HostError::new(429, "The active COM object has no Automation interface"))?;
-        self.retain_dispatch(dispatch, kind)
+        self.retain_active(dispatch, kind)
+    }
+
+    fn retain_active(&mut self, dispatch: IDispatch, kind: ObjectKind) -> Result<Value, HostError> {
+        let result = self.retain_dispatch(dispatch, kind)?;
+        // An existing identity may now be shared through the running object table.
+        if let Value::Object(handle) = &result {
+            self.private_dictionaries.retain(|owned| owned != handle);
+        }
+        Ok(result)
     }
 
     fn get(&self, object: ObjectHandle) -> Option<&IDispatch> {
@@ -731,11 +748,10 @@ impl Objects {
 impl Drop for Objects {
     fn drop(&mut self) {
         // Dictionaries can retain themselves or each other through object-valued items.
-        // Clear entries while all registry references and the apartment are still alive.
-        for (kind, dictionary) in &self.objects {
-            if *kind != ObjectKind::Dictionary {
-                continue;
-            }
+        // Only break cycles in private objects. GetObject can return another
+        // client's dictionary, which must survive our registry's teardown.
+        for &handle in &self.private_dictionaries {
+            let Some(dictionary) = self.get(handle) else { continue };
             if let Ok(member) = resolve_member(dictionary, "removeall") {
                 let _ = dispatch(dictionary, member, DISPATCH_METHOD, &mut []);
             }
@@ -3169,6 +3185,23 @@ End Sub
         .invoke_with_host("Main", &[], &mut Probe(ArrayEditor.into()))
         .unwrap();
         assert_eq!(result.immediate_output, ["42", "13\t7", "10\t99", "10\t99"]);
+    }
+
+    #[test]
+    fn vba_teardown_preserves_borrowed_dictionary_contents_and_shared_aliases() {
+        let mut owner = Objects::default();
+        let Value::Object(handle) = owner.create("Scripting.Dictionary").unwrap() else { panic!() };
+        let key = Value::Text("keep".into());
+        owner.member(handle, "add", &[key.clone(), Value::Long(17)]).unwrap();
+        let dispatch = owner.get(handle).unwrap().clone();
+        {
+            let mut borrower = Objects::default();
+            borrower.retain_active(dispatch.clone(), ObjectKind::Dictionary).unwrap();
+        }
+        assert_eq!(owner.member(handle, "item", &[key]).unwrap(), Some(Value::Long(17)));
+        assert_eq!(owner.private_dictionaries, [handle]);
+        assert_eq!(owner.retain_active(dispatch, ObjectKind::Dictionary).unwrap(), Value::Object(handle));
+        assert!(owner.private_dictionaries.is_empty());
     }
 
     #[test]
