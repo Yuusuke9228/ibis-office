@@ -172,6 +172,7 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, old: Option<&ibis
         }
 
         for (name, on) in [
+            ("showLegendKey", b.show_legend_key),
             ("showVal", b.show_value),
             ("showCatName", b.show_category),
             ("showSerName", b.show_series_name),
@@ -200,7 +201,7 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, old: Option<&ibis
         doc.set_attr(p, "val", safe_label_pos_str(pos, &chart_kind));
     }
     for (name, on) in [
-        ("showLegendKey", false),
+        ("showLegendKey", b.show_legend_key),
         ("showVal", b.show_value),
         ("showCatName", b.show_category),
         ("showSerName", b.show_series_name),
@@ -281,6 +282,7 @@ fn write_point_labels(
             ("showVal", old.and_then(|p| p.show_value), point.show_value),
             ("showCatName", old.and_then(|p| p.show_category), point.show_category),
             ("showSerName", old.and_then(|p| p.show_series_name), point.show_series_name),
+            ("showLegendKey", old.and_then(|p| p.show_legend_key), point.show_legend_key),
             ("showBubbleSize", old.and_then(|p| p.show_bubble_size), point.show_bubble_size),
             ("showPercent", old.and_then(|p| p.show_percent), point.show_percent),
         ] {

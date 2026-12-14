@@ -71,13 +71,14 @@ struct Label {
     text: String,
     style: ChartText,
     anchor: Anchor,
+    key: Option<Hsla>,
     fill: Fill,
     border: Option<Stroke>,
 }
 
 impl Label {
     fn plain(x: f32, y: f32, text: String, style: ChartText, anchor: Anchor) -> Self {
-        Self { x, y, text, style, anchor, fill: Fill::None, border: None }
+        Self { x, y, text, style, anchor, key: None, fill: Fill::None, border: None }
     }
 }
 
@@ -1678,7 +1679,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                     // Automatic outside/best-fit pie labels need room around the
                     // slices; keep their anchors while reserving a text line.
                     let reserve = if chart.plot_area.is_none() && matches!(group.kind, ChartType::Pie { .. }) {
-                        series.labels.as_ref().filter(|l| l.show_value || l.show_category || l.show_series_name || l.show_percent)
+                        series.labels.as_ref().filter(|l| l.show_value || l.show_category || l.show_series_name || l.show_percent || l.show_legend_key)
                             .filter(|l| matches!(l.position, None | Some(LabelPosition::OutsideEnd | LabelPosition::BestFit)))
                             .map_or(0.0, |l| text_height(&l.style, px_per_point))
                     } else { 0.0 };
@@ -3277,7 +3278,7 @@ fn automatic_plot(chart: &Chart, w: f32, h: f32, px_per_point: f32, res: &Resour
     };
     let pie_outside_labels = chart.groups.iter().filter(|g| matches!(g.kind, ChartType::Pie { .. })).flat_map(|g| &g.series).any(|s| {
         s.labels.as_ref().is_some_and(|l| {
-            (l.show_value || l.show_category || l.show_series_name || l.show_percent)
+            (l.show_value || l.show_category || l.show_series_name || l.show_percent || l.show_legend_key)
                 && matches!(l.position, None | Some(LabelPosition::OutsideEnd | LabelPosition::BestFit))
         })
     });
@@ -3933,6 +3934,16 @@ fn text_height(style: &ChartText, px_per_point: f32) -> f32 {
     style.size as f32 / 100.0 * px_per_point * 1.2
 }
 
+fn data_label_key(series: &Series, index: usize) -> Option<Hsla> {
+    let labels = series.labels.as_ref()?;
+    let point = labels.points.iter().find(|p| p.index == index);
+    if point.is_some_and(|p| p.deleted) || !point.and_then(|p| p.show_legend_key).unwrap_or(labels.show_legend_key) {
+        return None;
+    }
+    let fill = series.marker.as_ref().map_or_else(|| point_fill(series, index), |marker| marker_fill(series, index, marker));
+    background_color(fill).or_else(|| series_color(series))
+}
+
 /// Add the data label of point `index` of `series`, if it has one.
 /// `place` maps a label position, the text's height and a width estimate to
 /// the label's anchor point.
@@ -3955,6 +3966,7 @@ fn push_label(
     if point.is_some_and(|p| p.deleted) {
         return;
     }
+    let key = data_label_key(series, index);
     let show_series_name = point.and_then(|p| p.show_series_name).unwrap_or(settings.show_series_name);
     let show_category = point.and_then(|p| p.show_category).unwrap_or(settings.show_category);
     let show_value = point.and_then(|p| p.show_value).unwrap_or(settings.show_value);
@@ -4001,7 +4013,7 @@ fn push_label(
             if show_bubble_size && let Some(Some(size)) = series.bubble_sizes.get(index) {
                 parts.push(format_number(size.0, settings.format.as_deref().unwrap_or("General")));
             }
-            if parts.is_empty() {
+            if parts.is_empty() && key.is_none() {
                 return;
             }
             parts.join(settings.separator.as_deref().unwrap_or(", "))
@@ -4013,7 +4025,8 @@ fn push_label(
     let position = point.and_then(|p| p.position).or(settings.position).unwrap_or(default);
     let lines = text.lines().count().max(1) as f32;
     let text_h = label_line(&text, &style, px_per_point, res) * lines;
-    let text_w = text_width(&text, &style, px_per_point);
+    let key_width = if key.is_some() { text_h / lines } else { 0.0 };
+    let text_w = text_width(&text, &style, px_per_point) + key_width;
     let (x, y, anchor) = place(position, text_h, text_w);
     // PowerPoint keeps data labels inside the plot area: a label outside a
     // bar's end before it is moved, any other label where it stays. A label
@@ -4029,7 +4042,7 @@ fn push_label(
     let (x, y) = (x + dx as f32 / 100_000.0 * move_w, y + dy as f32 / 100_000.0 * move_h);
     // A label moved by hand may leave the plot area.
     let y = if (dx, dy) == (0, 0) { inside(y) } else { y };
-    labels.push(Label { x, y, text, style, anchor, fill, border });
+    labels.push(Label { x, y, text, style, anchor, key, fill, border });
 }
 
 /// The side on which a value axis places its tick labels (`c:tickLblPos`). "Low" is the low end of the crossing axis, which is at the top (or the right) when that
@@ -4115,6 +4128,10 @@ fn label_element(label: Label, px_per_point: f32, res: &Resources) -> Option<Div
                 Anchor::Center => d.justify_center().text_center(),
                 Anchor::Start => d.justify_start().text_left(),
                 Anchor::End => d.justify_end().text_right(),
+            })
+            .when_some(label.key, |d, color| {
+                let side = line * 0.72;
+                d.items_center().child(div().flex_shrink_0().size(px(side)).mr(px(line - side)).bg(color))
             })
             .child(text),
     )
@@ -5524,6 +5541,15 @@ mod marker_tests {
         assert_eq!(marker_fill(&series, 0, &marker), &red);
         assert_eq!(marker_fill(&series, 1, &marker), &green);
         assert_eq!(marker_fill(&series, 2, &marker), &Fill::None);
+        let mut series = series;
+        assert!(super::data_label_key(&series, 0).is_none());
+        series.labels = Some(ibis_doc_model::DataLabels {
+            show_legend_key: true,
+            points: vec![ibis_doc_model::PointLabel { index: 0, show_legend_key: Some(false), ..Default::default() }],
+            ..Default::default()
+        });
+        assert!(super::data_label_key(&series, 0).is_none());
+        assert_eq!(super::data_label_key(&series, 1), super::background_color(&green));
         let unfilled = Marker { fill: Fill::None, ..marker };
         assert_eq!(marker_fill(&series, 0, &unfilled), &Fill::None);
     }

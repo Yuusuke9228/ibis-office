@@ -153,6 +153,7 @@ impl WorksheetHost<'_> {
             "showpercentage" => Value::Boolean(labels.show_percent),
             "showcategoryname" => Value::Boolean(labels.show_category),
             "showseriesname" => Value::Boolean(labels.show_series_name),
+            "showlegendkey" => Value::Boolean(labels.show_legend_key),
             "showbubblesize" => Value::Boolean(labels.show_bubble_size),
             "separator" => Value::Text(labels.separator.clone().unwrap_or_else(|| ", ".into())),
             "numberformat" => {
@@ -227,6 +228,7 @@ impl WorksheetHost<'_> {
             "showcategoryname" => Value::Boolean(flags[1]),
             "showvalue" => Value::Boolean(flags[2]),
             "showpercentage" => Value::Boolean(flags[3]),
+            "showlegendkey" => Value::Boolean(flags[5]),
             "showbubblesize" => Value::Boolean(flags[4]),
             "position" => Value::Long(position_code(position)),
             "autotext" => Value::Boolean(settings.is_none_or(|p| p.text.is_none())),
@@ -306,6 +308,7 @@ impl WorksheetHost<'_> {
                         && !labels.show_category
                         && !labels.show_series_name
                         && !labels.show_percent
+                        && !labels.show_legend_key
                         && !labels.show_bubble_size
                         && point.text.is_none()
                     {
@@ -319,6 +322,7 @@ impl WorksheetHost<'_> {
                 "showseriesname" => {
                     point.show_series_name = Some(address_flag(Some(&value), false)?)
                 }
+                "showlegendkey" => point.show_legend_key = Some(address_flag(Some(&value), false)?),
                 "showbubblesize" => {
                     point.show_bubble_size =
                         Some(bubble_size_flag(kind, address_flag(Some(&value), false)?)?)
@@ -363,6 +367,7 @@ impl WorksheetHost<'_> {
                 "showvalue" => labels.show_value = flag()?,
                 "showseriesname" => labels.show_series_name = flag()?,
                 "showcategoryname" => labels.show_category = flag()?,
+                "showlegendkey" => labels.show_legend_key = flag()?,
                 "showbubblesize" => labels.show_bubble_size = bubble_size_flag(kind, flag()?)?,
                 "showpercentage" => update_percentage(kind, &mut labels.show_percent, flag()?)?,
                 "separator" => labels.separator = Some(label_text(value)?),
@@ -435,16 +440,8 @@ impl WorksheetHost<'_> {
         if args.len() > APPLY_PARAMETERS.len() {
             return Err(HostError::new(450, "Too many ApplyDataLabels arguments"));
         }
-        for position in [1, 2] {
-            if args
-                .get(position)
-                .is_some_and(|value| *value != Value::Missing)
-            {
-                return Err(HostError::new(
-                    438,
-                    "The requested data label option is unavailable",
-                ));
-            }
+        if args.get(2).is_some_and(|value| *value != Value::Missing) {
+            return Err(HostError::new(438, "ApplyDataLabels AutoText is unavailable"));
         }
         let ty = super::super::range_geometry_argument(args.first())?.unwrap_or(i64::from(VALUE));
         let apply = |kind, labels: &mut Option<DataLabels>| {
@@ -476,6 +473,7 @@ impl WorksheetHost<'_> {
                     return Err(pie_leader_lines_error());
                 }
             }
+            labels.show_legend_key = flag(1, labels.show_legend_key)?;
             labels.show_value = flag(6, show_value)?;
             labels.show_category = flag(5, show_category)?;
             labels.show_series_name = flag(4, false)?;
@@ -583,7 +581,7 @@ fn label_exists(labels: &DataLabels, point: Option<&PointLabel>) -> bool {
             || label_flags(labels, point).contains(&true))
 }
 
-fn label_flags(labels: &DataLabels, point: Option<&PointLabel>) -> [bool; 5] {
+fn label_flags(labels: &DataLabels, point: Option<&PointLabel>) -> [bool; 6] {
     [
         point
             .and_then(|p| p.show_series_name)
@@ -600,6 +598,7 @@ fn label_flags(labels: &DataLabels, point: Option<&PointLabel>) -> [bool; 5] {
         point
             .and_then(|p| p.show_bubble_size)
             .unwrap_or(labels.show_bubble_size),
+        point.and_then(|p| p.show_legend_key).unwrap_or(labels.show_legend_key),
     ]
 }
 
@@ -627,7 +626,7 @@ fn display_label(
     labels: &DataLabels,
     point: Option<&PointLabel>,
     index: usize,
-    flags: [bool; 5],
+    flags: [bool; 6],
 ) -> String {
     let value = series.values[index].map_or(0.0, |number| number.0);
     let display = |piece: &LabelPiece| match piece {

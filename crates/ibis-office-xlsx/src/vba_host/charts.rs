@@ -3160,6 +3160,42 @@ End Sub
     }
 
     #[test]
+    fn vba_chart_legend_keys_round_trip_point_overrides_and_series_defaults() {
+        let opened = open(chart_workbook_bytes_with_kind(NewChartKind::ClusteredColumn)).unwrap();
+        let mut book = Document::new(opened.presentation);
+        let sheet = book.presentation().slides[0].id;
+        let code = r#"
+Sub Configure()
+    Dim item As Series
+    Range("A1").Value2 = 5
+    Range("A2").Value2 = 12
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    item.ApplyDataLabels LegendKey:=True
+    Debug.Print item.DataLabels(1).ShowLegendKey
+    item.DataLabels(1).ShowLegendKey = False
+    Call ReadBack
+End Sub
+Sub ReadBack()
+    Dim item As Series
+    Set item = ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1)
+    Debug.Print item.DataLabels.ShowLegendKey, item.DataLabels(1).ShowLegendKey, item.DataLabels(2).ShowLegendKey
+End Sub
+Sub Disable()
+    ActiveSheet.ChartObjects(1).Chart.SeriesCollection(1).DataLabels.ShowLegendKey = False
+    Call ReadBack
+End Sub
+"#;
+        let output = run_workbook_macro(&mut book, sheet, code, "Configure", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["True", "True\tFalse\tTrue"]);
+        let saved = opened.source.save(book.presentation(), Default::default()).unwrap();
+        let mut book = Document::new(open(saved).unwrap().presentation);
+        let sheet = book.presentation().slides[0].id;
+        for (name, expected) in [("ReadBack", "True\tFalse\tTrue"), ("Disable", "False\tFalse\tFalse")] {
+            assert_eq!(run_workbook_macro(&mut book, sheet, code, name, &[]).unwrap().immediate_output, [expected]);
+        }
+    }
+
+    #[test]
     fn vba_apply_data_labels_handles_chart_scope_leader_lines_and_undo() {
         let code = r#"
 Sub Configure()
