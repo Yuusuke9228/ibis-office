@@ -439,13 +439,38 @@ pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &s
     let Ok(tokens) = ibis_vba::tokenize(&source[body]) else { return false };
     let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
     let mut modal = false;
-    for (pos, call) in kinds.windows(3).enumerate() {
-        let [Word(receiver), Punctuation('.'), Word(method)] = call else { continue };
-        if !method.eq_ignore_ascii_case("show")
-            || pos > 0 && matches!(kinds[pos - 1], Punctuation('.' | '!'))
-        {
+    let mut scopes = Vec::new();
+    let mut start = 0;
+    for (pos, kind) in kinds.iter().enumerate() {
+        if matches!(kind, EndLine | EndFile | Punctuation(':')) {
+            match &kinds[start..pos] {
+                [Word(end), Word(block)] if end.eq_ignore_ascii_case("end")
+                    && block.eq_ignore_ascii_case("with") => { scopes.pop(); }
+                [Word(block), expr @ ..] if block.eq_ignore_ascii_case("with") => {
+                    // An unresolved inner With masks its enclosing receiver.
+                    scopes.push(match expr {
+                        [Word(name)] => Some(*name),
+                        _ => None,
+                    });
+                }
+                _ => {}
+            }
+            start = pos + 1;
             continue;
         }
+        if !matches!(kind, Word(method) if method.eq_ignore_ascii_case("show")) {
+            continue;
+        }
+        let receiver = match &kinds[start..pos] {
+            [Punctuation('.')] => scopes.last().copied().flatten(),
+            [Word(call), Punctuation('.')] if call.eq_ignore_ascii_case("call") => {
+                scopes.last().copied().flatten()
+            }
+            [prefix @ .., Word(receiver), Punctuation('.')]
+                if !matches!(prefix.last(), Some(Punctuation('.' | '!'))) => Some(*receiver),
+            _ => None,
+        };
+        let Some(receiver) = receiver else { continue };
         let name = receiver.to_lowercase();
         let class = match bindings.get(&name) {
             Some(Some(class)) => class,
@@ -456,7 +481,7 @@ pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &s
             .find(|module| module.kind == ModuleKind::Form && module.name.to_lowercase() == *class)
             .and_then(|module| module.design.as_ref()?.as_ref().ok())
         else { continue };
-        let tail = &kinds[pos + 3..];
+        let tail = &kinds[pos + 1..];
         let end = tail.iter().position(|kind| matches!(kind, EndFile | EndLine | Punctuation(':')))
             .unwrap_or(tail.len());
         let args = match &tail[..end] {
@@ -2127,6 +2152,11 @@ End Sub
                 ("Dim UserForm1 As Object\nUserForm1.Show vbModal", false),
                 ("Dim UserForm1\nUserForm1.Show vbModal", false),
                 ("Dim dialog As New UserForm1\ndialog.Show Modal:=vbModeless", false),
+                ("With UserForm1\n.Show\nEnd With", default),
+                ("Dim dlg As New UserForm1\nWith dlg: Call .Show(vbModal): End With", true),
+                ("With UserForm1\nWith .Controls(0)\n.Show vbModal\nEnd With\nEnd With", false),
+                ("With UserForm1\nWith .Controls(0)\nEnd With\n.Show 1\nEnd With", true),
+                ("With UserForm1\n.Show vbModeless\nEnd With", false),
                 ("UserForm1.Show vbModeless", false),
                 ("UserForm1.Show 0", false),
                 ("UserForm1.Show mode", false),
