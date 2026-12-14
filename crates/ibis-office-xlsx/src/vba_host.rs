@@ -10533,6 +10533,11 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && matches!(name, "rowdifferences" | "columndifferences") {
                 return self.range_differences(object, arguments, name == "rowdifferences");
             }
+            if class == "Range" && name == "clearcontents" {
+                if !arguments.is_empty() { return Err(HostError::new(450, "ClearContents takes no arguments")); }
+                self.set_added_range(object, "value", &[], Value::Empty)?;
+                return Ok(Some(Value::Empty));
+            }
             if class == "Workbook" && name == "close" {
                 return self.close_open_workbook(object, arguments);
             }

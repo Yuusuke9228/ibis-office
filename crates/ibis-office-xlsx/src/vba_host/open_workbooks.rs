@@ -1786,12 +1786,43 @@ impl super::WorksheetHost<'_> {
         Ok(Some(Value::Empty))
     }
 
+    fn edit_added_workbook(
+        &mut self, book: ObjectHandle, commands: Vec<super::Command>, count: usize, bytes: usize,
+    ) -> Result<(), HostError> {
+        let (_, state) = self.ranges.opened_workbooks.books.iter_mut()
+            .find(|(id, _)| *id == book).ok_or_else(closed)?;
+        if !state.temporary { return Err(HostError::new(1004, "This workbook is read-only")); }
+        if count > super::MAX_CELL_WRITES - self.writes || bytes > super::MAX_CELL_TEXT_BYTES {
+            return Err(HostError::new(14, "Workbook edit budget exceeded"));
+        }
+        let mut document = ibis_doc_model::Document::new((*state.model).clone());
+        document.execute(commands).map_err(|error| HostError::new(1004, error.to_string()))?;
+        state.model = Arc::new(document.presentation().clone());
+        state.modified = true;
+        self.writes += count;
+        self.text_bytes = bytes;
+        Ok(())
+    }
+
     pub(super) fn set_added_range(&mut self, object: ObjectHandle, name: &str, args: &[Value], value: Value) -> Result<(), HostError> {
         use super::{CellEdit, CellInput, Command, SheetCommand};
         let books = &self.ranges.opened_workbooks;
         let (book, kind) = books.object(object).cloned().ok_or_else(closed)?;
         let state = books.book(book)?;
         if !state.temporary { return Err(books.read_only(object)); }
+        if let ObjectKind::Worksheet(index) = &kind && name == "name" {
+            if !args.is_empty() { return Err(HostError::new(450, "Worksheet.Name takes no arguments")); }
+            let name = match value {
+                Value::Text(name) => name,
+                Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
+                Value::Empty => String::new(),
+                _ => return Err(HostError::new(13, "Worksheet.Name requires a string")),
+            };
+            let sheet = state.model.workbook.as_ref().and_then(|w| w.sheets.get(*index))
+                .and_then(|tab| tab.worksheet_id()).ok_or_else(closed)?;
+            let bytes = self.text_bytes.saturating_add(name.len());
+            return self.edit_added_workbook(book, vec![Command::Sheet(SheetCommand::RenameSheet { sheet, name })], 1, bytes);
+        }
         // A default assignment to ws.Cells(r, c) arrives as an indexed
         // property write on the sheet. Resolve it using the same geometry
         // as a read and write only to the resulting Range.
@@ -1809,7 +1840,7 @@ impl super::WorksheetHost<'_> {
         let ObjectKind::Range(index, areas, _) = kind else {
             return Err(HostError::new(438, "Expected a writable range"));
         };
-        if !matches!(name, "value" | "value2" | "formula" | "formular1c1") {
+        if !matches!(name, "value" | "value2" | "formula" | "formular1c1" | "numberformat") {
             return Err(HostError::new(438, "Unsupported range property on an added workbook"));
         }
         if !args.is_empty() { return Err(HostError::new(450, "Unexpected range property arguments")); }
@@ -1819,6 +1850,15 @@ impl super::WorksheetHost<'_> {
         if count > (super::MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
+        if name == "numberformat" {
+            let Value::Text(format) = value else { return Err(HostError::new(13, "Expected a number format")) };
+            let bytes = self.text_bytes.saturating_add(format.len().saturating_mul(count as usize));
+            return self.edit_added_workbook(book, vec![Command::Sheet(SheetCommand::SetFormat {
+                sheet: id, ranges: areas.to_vec(), change: super::StyleChange::NumberFormat(format),
+            })], count as usize, bytes);
+        }
+        let data = sheet(state, index)?;
+        let mut formats = std::collections::BTreeMap::<_, Vec<_>>::new();
         let numbers = self.ranges.number_separators.input(self);
         let mut bytes = self.text_bytes;
         let mut edits = Vec::with_capacity(count as usize);
@@ -1835,8 +1875,15 @@ impl super::WorksheetHost<'_> {
                     }.unwrap_or(Value::Error(2042))
                 } else { value.clone() };
                 let input = match item {
-                    Value::Text(text) if matches!(name, "value" | "value2") =>
-                        super::parse_range_value_text(&text, false, 1004, numbers)?.0,
+                    Value::Text(text) if matches!(name, "value" | "value2") => {
+                        let format = data.cell(row, column).and_then(|cell| data.styles.get(cell.style as usize))
+                            .map_or("General", |style| style.number_format.as_str());
+                        let (input, style) = super::range_value_text_for_format(&text, format, || {
+                            super::parse_range_value_text(&text, false, 1004, numbers)
+                        })?;
+                        if let Some(style) = style { formats.entry(style).or_default().push((row, column)); }
+                        input
+                    }
                     item => super::cell_input(item, name, false, (row, column))?,
                 };
                 if let CellInput::Value(ibis_doc_model::CellValue::Text(text)) | CellInput::Formula(text) = &input {
@@ -1846,15 +1893,14 @@ impl super::WorksheetHost<'_> {
                 edits.push(CellEdit { row, column, input });
             }
         }
-        let mut document = ibis_doc_model::Document::new((*state.model).clone());
-        document.execute(vec![Command::Sheet(SheetCommand::SetCells { sheet: id, edits })])
-            .map_err(|error| HostError::new(1004, error.to_string()))?;
-        let (_, state) = self.ranges.opened_workbooks.books.iter_mut().find(|(id, _)| *id == book).ok_or_else(closed)?;
-        state.model = Arc::new(document.presentation().clone());
-        state.modified = true;
-        self.writes += count as usize;
-        self.text_bytes = bytes;
-        Ok(())
+        let mut commands = vec![Command::Sheet(SheetCommand::SetCells { sheet: id, edits })];
+        for (style, cells) in formats {
+            commands.push(Command::Sheet(SheetCommand::SetFormat {
+                sheet: id, ranges: ibis_doc_model::sheet::ranges_from_cells(cells),
+                change: super::StyleChange::NumberFormat(style.into()),
+            }));
+        }
+        self.edit_added_workbook(book, commands, count as usize, bytes)
     }
 }
 
@@ -1993,6 +2039,31 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_formats_and_clears_text_without_changing_sheet_identity() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, tabOut As Worksheet, cell As Range
+    Set book = Workbooks.Add
+    Set tabOut = book.Worksheets(1)
+    Set cell = tabOut.Range("B2")
+    tabOut.Name = "明細"
+    cell.NumberFormat = "@"
+    cell.Value2 = "0012"
+    Debug.Print book.Worksheets("明細").Range("B2").Value2, cell.Parent.Name
+    cell.ClearContents
+    Debug.Print IsEmpty(cell.Value2), cell.NumberFormat
+    On Error Resume Next
+    tabOut.Name = "Bad/Name"
+    Debug.Print Err.Number, tabOut.Name
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["0012\t明細", "True\t@", "1004\t明細"]);
     }
 
     #[test]
