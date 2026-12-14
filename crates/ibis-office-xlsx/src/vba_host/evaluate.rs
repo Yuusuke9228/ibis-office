@@ -489,9 +489,9 @@ impl WorksheetHost<'_> {
                     spill_inputs.extend(super::range_cells(&[old]).map(|(r, c)| (sheet, r, c)));
                 }
                 spill_anchors.push((sheet, row, column));
-                spills.push(Command::Sheet(SheetCommand::CacheExternalArray {
+                spills.push(ibis_doc_model::sheet_command::ExternalArray {
                     sheet, anchor: (row, column), columns: width, values,
-                }));
+                });
                 calculated.push(sheet);
                 count += len;
                 continue;
@@ -533,7 +533,10 @@ impl WorksheetHost<'_> {
         spill_inputs.extend(patches.iter().flat_map(|patch| {
             patch.cells.iter().map(|slot| (patch.slide, slot.row, slot.column))
         }));
-        let mut commands = spills;
+        let mut commands = Vec::new();
+        if !spills.is_empty() {
+            commands.push(Command::Sheet(SheetCommand::CacheExternalArrays(spills)));
+        }
         if !patches.is_empty() {
             commands.push(Command::Sheet(SheetCommand::Restore(patches)));
         }
@@ -896,6 +899,52 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_project_spills_can_exchange_a_cell_in_one_recalculation() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function DownPair(ByVal n As Long) As Variant
+    Dim pair(1 To 2, 1 To 1) As Long
+    pair(1, 1) = 1
+    pair(2, 1) = 2
+    If n = 0 Then
+        DownPair = 1
+    Else
+        DownPair = pair
+    End If
+End Function
+Function AcrossPair(ByVal n As Long) As Variant
+    If n = 0 Then
+        AcrossPair = Array(7, 8)
+    Else
+        AcrossPair = 7
+    End If
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 0
+    Range("D1").Formula2 = "=DownPair(A1)"
+    Range("C2").Formula2 = "=AcrossPair(A1)"
+    Range("F1").Formula = "=D2+10"
+    Application.CalculateFull
+    Debug.Print Range("D2").Value2, Range("F1").Value2
+    Range("A1").Value2 = 1
+    Application.CalculateFull
+    Debug.Print Range("D2").Value2, Range("F1").Value2, Range("D2").SpillParent.Address
+    Range("A1").Value2 = 0
+    Application.CalculateFull
+    Debug.Print Range("D2").Value2, Range("F1").Value2, Range("D2").SpillParent.Address
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["8\t18", "2\t12\t$D$1", "8\t18\t$C$2"]);
+        assert!(document.undo());
+        assert!(document.redo());
+        let data = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        assert_eq!(data.cell(1, 3).unwrap().value, ibis_doc_model::CellValue::Number(8.0));
     }
 
     #[test]

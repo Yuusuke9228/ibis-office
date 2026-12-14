@@ -265,6 +265,14 @@ impl StyleChange {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalArray {
+    pub sheet: SlideId,
+    pub anchor: (u32, u32),
+    pub columns: usize,
+    pub values: Vec<CellValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SheetCommand {
     /// Put values or formulas in cells (their formats stay), then calculate
     /// again what depends on them.
@@ -305,6 +313,8 @@ pub enum SheetCommand {
     CalculateDependents { inputs: Vec<(SlideId, u32, u32)>, spill_anchors: Vec<(SlideId, u32, u32)> },
     /// Publish a rectangular external function result using native spill rules.
     CacheExternalArray { sheet: SlideId, anchor: (u32, u32), columns: usize, values: Vec<CellValue> },
+    /// Publish one calculation pass after retiring its previous spill children.
+    CacheExternalArrays(Vec<ExternalArray>),
     /// Mark formulas in the ranges for the next calculation in manual mode.
     /// Otherwise recalculate them and their dependents immediately.
     DirtyRange { sheet: SlideId, ranges: Vec<CellRange> },
@@ -1051,25 +1061,59 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             Ok(inverse)
         }
         SheetCommand::CacheExternalArray { sheet: slide, anchor, columns, values } => {
-            if columns == 0 || values.is_empty() || values.len() > 1_048_576 || !values.len().is_multiple_of(columns) {
+            apply(presentation, SheetCommand::CacheExternalArrays(vec![ExternalArray { sheet: slide, anchor, columns, values }]))
+        }
+        SheetCommand::CacheExternalArrays(arrays) => {
+            if arrays.is_empty() {
                 return Err(EditError::IndexOutOfRange);
+            }
+            let mut seen = std::collections::HashSet::new();
+            let mut total = 0usize;
+            for ExternalArray { sheet: slide, anchor, columns, values } in &arrays {
+                total = total.saturating_add(values.len());
+                if *columns == 0 || values.is_empty() || total > 1_048_576 || !values.len().is_multiple_of(*columns)
+                    || !seen.insert((*slide, *anchor))
+                {
+                    return Err(EditError::IndexOutOfRange);
+                }
+                let sheet = sheet_mut(presentation, *slide)?;
+                check_bounds(sheet, anchor.0, anchor.1)?;
+                if !sheet.spills.contains_key(anchor) || sheet.legacy_array_regions.contains_key(anchor)
+                    || sheet.cell(anchor.0, anchor.1).is_none_or(|cell| cell.formula.is_none())
+                {
+                    return Err(EditError::IndexOutOfRange);
+                }
             }
             let inverse = snapshot(presentation);
             let d1904 = presentation.workbook.as_ref().is_some_and(|book| book.date1904);
-            let sheet = sheet_mut(presentation, slide)?;
-            check_bounds(sheet, anchor.0, anchor.1)?;
-            let mut cell = sheet.cell(anchor.0, anchor.1).filter(|cell| cell.formula.is_some())
-                .cloned().ok_or(EditError::IndexOutOfRange)?;
-            if !sheet.spills.contains_key(&anchor) || sheet.legacy_array_regions.contains_key(&anchor) {
-                return Err(EditError::IndexOutOfRange);
+            // A growing spill may need cells released by a later result.
+            // Retire children only after validating the entire pass. Blocked
+            // rectangles own no children, so their blockers must stay intact.
+            if arrays.len() > 1 {
+                for item in &arrays {
+                    let sheet = sheet_mut(presentation, item.sheet)?;
+                    let anchor = item.anchor;
+                    let old = sheet.spills[&anchor];
+                    if old.first_row == old.last_row && old.first_column == old.last_column {
+                        continue;
+                    }
+                    clear_spilled(sheet, anchor, old, None, d1904);
+                    sheet.spills.insert(anchor, CellRange {
+                        first_row: anchor.0, last_row: anchor.0, first_column: anchor.1, last_column: anchor.1,
+                    });
+                }
             }
-            let array = (values.len() / columns, columns, values);
-            let (value, _) = spill(sheet, anchor, array.2[0].clone(), Some(&array), d1904);
-            cell.kind = CellKind::of(&value);
-            cell.text = display_text(&value, &sheet.styles[cell.style as usize], d1904);
-            cell.value = value;
-            sheet.put_cell(anchor.0, anchor.1, Some(cell));
-            sheet.set_formula_calculation_pending(anchor.0, anchor.1, false);
+            for ExternalArray { sheet: slide, anchor, columns, values } in arrays {
+                let sheet = sheet_mut(presentation, slide)?;
+                let mut cell = sheet.cell(anchor.0, anchor.1).cloned().ok_or(EditError::IndexOutOfRange)?;
+                let array = (values.len() / columns, columns, values);
+                let (value, _) = spill(sheet, anchor, array.2[0].clone(), Some(&array), d1904);
+                cell.kind = CellKind::of(&value);
+                cell.text = display_text(&value, &sheet.styles[cell.style as usize], d1904);
+                cell.value = value;
+                sheet.put_cell(anchor.0, anchor.1, Some(cell));
+                sheet.set_formula_calculation_pending(anchor.0, anchor.1, false);
+            }
             Ok(inverse)
         }
         SheetCommand::CalculateDependents { inputs, spill_anchors } => {

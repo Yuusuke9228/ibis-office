@@ -462,3 +462,28 @@ fn blocked_external_spill_refreshes_only_anchor_dependents() {
         assert_eq!(cell(&doc, sheet, 0, 3).unwrap().value, CellValue::Bool(blocked));
     }
 }
+
+#[test]
+fn external_batch_rejects_invalid_anchors_before_releasing_children() {
+    use ibis_doc_model::sheet_command::ExternalArray;
+    let (mut doc, sheet) = workbook();
+    let publish = |arrays| Command::Sheet(SheetCommand::CacheExternalArrays(arrays));
+    let entry = |anchor, columns| ExternalArray {
+        sheet, anchor, columns, values: vec![CellValue::Number(3.0), CellValue::Number(4.0)],
+    };
+    doc.execute(vec![Command::Sheet(SheetCommand::SetCells {
+        sheet, edits: vec![CellEdit { row: 0, column: 0, input: CellInput::Formula("Custom()".into()) }],
+    }), publish(vec![entry((0, 0), 2)])]).unwrap();
+    let before = doc.undo_len();
+    for invalid in [
+        vec![],
+        vec![entry((0, 0), 1), entry((0, 0), 2)],
+        vec![entry((0, 0), 1), entry((0, 1), 2)],
+        vec![entry((0, 0), 1), entry((1, 0), 0)],
+    ] {
+        assert!(doc.execute(vec![publish(invalid)]).is_err());
+        assert_eq!(doc.undo_len(), before);
+        assert_eq!(cell(&doc, sheet, 0, 1).unwrap().value, CellValue::Number(4.0));
+        assert!(cell(&doc, sheet, 1, 0).is_none());
+    }
+}
