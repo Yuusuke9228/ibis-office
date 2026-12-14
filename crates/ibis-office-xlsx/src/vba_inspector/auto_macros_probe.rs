@@ -431,19 +431,24 @@ End Sub"#,
 
     #[test]
     fn vba_general_number_exponent_boundaries_native_probe() {
-        let result = compare_native_probe(
-            "IBIS_VBA_GENERAL_EXPONENT",
-            r#"Sub CaptureExponent()
+        let source = r#"Sub CaptureExponent()
     Dim n As Variant, row As Integer
     For Each n In Array(1E-14, 1E-15, 1E-16, 1.23E-12, 1.23E-13, 1.23E-14, CSng(1E-6), CSng(1E-7), CSng(1E-8), CSng(0.01234567), CSng(0.0123456), CSng(-0.0123456))
         row = row + 1
         Cells(row, 1).Value2 = "v:" & Format$(n, "General Number")
     Next
-End Sub"#,
+End Sub"#;
+        let result = compare_native_probe(
+            "IBIS_VBA_GENERAL_EXPONENT",
+            source,
             "CaptureExponent",
             None,
             |sheet| std::array::from_fn::<_, 12, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()),
         );
+        let [windows, mac] = compare_saved_profiles::<12>(
+            source, "CaptureExponent", "IBIS_VBA_GENERAL_EXPONENT",
+        );
+        assert_eq!(result, if cfg!(windows) { windows } else { mac });
         assert_eq!(result[2], CellValue::Text("v:1E-16".into()));
     }
 
@@ -1644,6 +1649,10 @@ End Sub
                 })
             },
         );
+        let [windows, mac] = compare_saved_profiles::<19>(
+            source, "ProbeGeneralNumber", "IBIS_VBA_GENERAL_NUMBER",
+        );
+        assert_eq!(rust, if cfg!(windows) { windows } else { mac });
         assert_eq!(
             rust,
             [
