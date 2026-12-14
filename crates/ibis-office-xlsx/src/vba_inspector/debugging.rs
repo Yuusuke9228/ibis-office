@@ -41,11 +41,16 @@ struct DebugEdits {
 #[derive(Default)]
 pub(super) struct LiveChangeTrace {
     targets: Vec<String>,
+    watches: std::collections::BTreeSet<(Option<String>, String, String)>,
     trace: ExecutionTrace,
     truncated: Cell<bool>,
 }
 
 impl LiveChangeTrace {
+    pub(super) fn new(settings: &debugger::DebugSettings) -> Self {
+        Self { watches: settings.trace_watches(), ..Self::default() }
+    }
+
     pub(super) fn record_target(&mut self, document: &Document, worksheet: SlideId, target: &[CellRange]) {
         if self.targets.len() >= 32 {
             self.truncated.set(true);
@@ -98,14 +103,32 @@ impl Debugger for LiveChangeTrace {
 
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
         let location = stop.location;
+        let mut watches = self.watches.iter().filter(|(owner, procedure, _)| {
+            procedure.eq_ignore_ascii_case(location.procedure)
+                && match (owner.as_deref(), location.module) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        let mut locals: Vec<_> = watches.by_ref().take(8).map(|(_, _, source)| {
+            let value = stop.evaluate_expression(source).unwrap_or_else(|error| format!("<{error}>"));
+            ibis_vba::TraceLocal {
+                name: format!("? {source}"),
+                value: value.chars().take(256).collect(),
+                watchable: false,
+            }
+        }).collect();
+        let locals_truncated = stop.locals_truncated || stop.locals.len() > 12 || watches.next().is_some();
+        locals.extend(stop.locals.into_iter().take(12));
         self.trace.events.push(TraceEvent {
             procedure: Rc::from(location.procedure),
             module: location.module.map(Rc::from),
             depth: location.depth,
             location: Some(location.range),
             kind: TraceKind::Statement,
-            locals_truncated: stop.locals_truncated || stop.locals.len() > 12,
-            locals: stop.locals.into_iter().take(12).collect(),
+            locals_truncated,
+            locals,
         });
         DebugAction::Continue
     }
@@ -1170,6 +1193,9 @@ End Sub
                 ).unwrap();
                 editor.wb_mut().panels.vba_events = Some(events);
                 edit(editor, 0, 0, "10", cx);
+                let settings = &editor.wb().panels.vba_inspector.as_ref().unwrap().breakpoints;
+                settings.add_trace_watch("Sheet1", "Worksheet_Change", "count + 17");
+                settings.add_trace_watch("Sheet2", "Worksheet_Change", "count + 99");
                 editor.toggle_live_change_trace(window, cx);
                 editor.wb_mut().panels.vba_events.as_mut().unwrap().enabled = false;
                 edit(editor, 1, 1, "20", cx);
@@ -1193,6 +1219,8 @@ End Sub
                 let recorded = output.read(cx).value().to_string();
                 assert!(recorded.contains("!C3"), "{recorded}");
                 assert!(recorded.contains("count = 2"), "{recorded}");
+                assert!(recorded.contains("? count + 17 = 19"), "{recorded}");
+                assert!(!recorded.contains("count + 99"));
                 let lower = recorded.to_ascii_lowercase();
                 assert!(lower.find("worksheet_change").unwrap() < lower.find("workbook_sheetchange").unwrap());
                 assert!(!recorded.contains("!B2"));

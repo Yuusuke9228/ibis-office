@@ -80,6 +80,20 @@ struct WatchDefinitions {
 }
 
 impl DebugSettings {
+    /// Snapshot before the synchronous sheet edit. Never hold the settings lock
+    /// while evaluating expressions in a workbook event.
+    pub(crate) fn trace_watches(&self) -> BTreeSet<WatchKey> {
+        let watches = self.watches.lock().unwrap_or_else(|err| err.into_inner());
+        watches.expressions.iter().chain(watches.breaks.keys()).cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_trace_watch(&self, module: &str, procedure: &str, source: &str) {
+        self.watches.lock().unwrap().expressions.insert((
+            Some(module.into()), procedure.into(), source.into(),
+        ));
+    }
+
     pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BreakpointLines>> {
         self.lines.lock()
     }

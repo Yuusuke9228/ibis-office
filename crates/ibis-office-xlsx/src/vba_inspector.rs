@@ -1507,11 +1507,11 @@ impl SlideEditor {
         let observer = if targets.iter().any(|(worksheet, target)| !target.is_empty() && events.has_change_handler_on(*worksheet)) {
             self.wb_mut().panels.vba_inspector.as_mut()
                 .filter(|panel| panel.debug_run.is_none())
-                .and_then(|panel| panel.live_change_trace.take().map(|window| (window, panel.output.clone())))
+                .and_then(|panel| panel.live_change_trace.take().map(|window| (window, panel.output.clone(), panel.breakpoints.clone())))
         } else {
             None
         };
-        let mut trace = observer.as_ref().map(|_| debugging::LiveChangeTrace::default());
+        let mut trace = observer.as_ref().map(|(_, _, settings)| debugging::LiveChangeTrace::new(settings));
         let mut failure = None;
         for (worksheet, target) in targets {
             let result = if let Some(trace) = trace.as_mut().filter(|_| events.has_change_handler_on(worksheet)) {
@@ -1529,7 +1529,7 @@ impl SlideEditor {
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         self.sync_shape_formulas(cx);
-        if let Some((trace, (window, output))) = trace.zip(observer) {
+        if let Some((trace, (window, output, _))) = trace.zip(observer) {
             let message = trace.into_output(failure.as_deref());
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, cx| {
