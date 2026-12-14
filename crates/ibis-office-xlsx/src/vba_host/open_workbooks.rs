@@ -70,6 +70,7 @@ pub(super) struct CopySource<'a> {
 
 struct OpenBook {
     active_tab: Option<usize>,
+    selections: std::collections::BTreeMap<usize, super::WorkbookSelection>,
     path: PathBuf,
     name: String,
     model: Arc<Presentation>,
@@ -331,6 +332,7 @@ impl OpenWorkbooks {
             object,
             OpenBook {
                 active_tab: None,
+                selections: Default::default(),
                 path,
                 name,
                 file_format,
@@ -447,11 +449,24 @@ impl OpenWorkbooks {
         let state = self.book(book)?;
         let model = state.model.workbook.as_deref().expect("validated at open");
         let index = state.active_tab.unwrap_or(model.active_tab);
+        let selection = Self::sheet_selection(state, index)?;
+        let (row, column) = (selection.row, selection.column);
+        let areas = if cell { vec![corners(row, column, row, column)] } else { selection.areas };
+        self.register(book, cell_range(index, areas.into()))
+    }
+
+    fn sheet_selection(state: &OpenBook, index: usize) -> Result<super::WorkbookSelection, HostError> {
+        if let Some(saved) = state.selections.get(&index) {
+            return Ok(saved.clone());
+        }
         let view = &sheet(state, index)?.view;
+        let worksheet = state.model.workbook.as_ref().and_then(|model| model.sheets.get(index))
+            .and_then(|tab| tab.worksheet_id()).ok_or_else(chart_sheet_unavailable)?;
         let (column, row) = view.active_cell.unwrap_or_default();
-        let active = corners(row, column, row, column);
-        let area = if cell { active } else { view.selection.unwrap_or(active) };
-        self.register(book, cell_range(index, Arc::from([area])))
+        Ok(super::WorkbookSelection {
+            worksheet, row, column, goto_scroll: None,
+            areas: vec![view.selection.unwrap_or_else(|| corners(row, column, row, column))],
+        })
     }
 
     pub(super) fn member(
@@ -856,6 +871,25 @@ impl OpenWorkbooks {
                 let sheet = sheet(state, index)?;
                 let area = areas[0];
                 match (name, args) {
+                    ("select" | "activate", []) => {
+                        if self.active != Some(book) || state.active_tab.unwrap_or(model.active_tab) != index {
+                            return Err(HostError::new(1004, "Select requires an active worksheet"));
+                        }
+                        let mut selected = Self::sheet_selection(state, index)?;
+                        let (row, col) = (area.first_row, area.first_column);
+                        let (row, col) = sheet.merge_at(row, col)
+                            .map_or((row, col), |merged| (merged.first_row, merged.first_column));
+                        if name == "select" || !selected.areas.iter().any(|area| area.contains_cell(row, col)) {
+                            super::WorksheetHost::check_range_selection(sheet, &areas)?;
+                            selected.areas = areas.to_vec();
+                        }
+                        selected.row = row;
+                        selected.column = col;
+                        self.books.iter_mut().find(|(id, _)| *id == book).ok_or_else(closed)?
+                            .1.selections.insert(index, selected);
+                        Value::Empty
+                    }
+                    ("select" | "activate", _) => return Err(HostError::new(450, "Expected no arguments")),
                     (
                         "value" | "value2" | "formula" | "formula2" | "formular1c1"
                         | "formula2r1c1" | "formulalocal" | "formula2local" | "formular1c1local"
@@ -1875,6 +1909,31 @@ End Sub"#);
         let output = run_workbook_macro(&mut local, id, &code, "Query", &[]).unwrap();
         assert_eq!(output.immediate_output, expected);
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_selections_are_window_local_and_evaluate_uses_active_snapshot() {
+        assert_external_query(
+            r#"Range("A1") = 35"#,
+            r#"
+    Range("A1") = 19
+    Range("B3").Select
+    On Error Resume Next
+    data.Range("A1").Select
+    Debug.Print Err.Number
+    On Error GoTo 0
+    data.Activate
+    Range("C1:E3,G6").Select
+    Range("D2").Activate
+    Debug.Print Selection.Address, ActiveCell.Address
+    Debug.Print Application.Evaluate("A1+7"), Evaluate("A1+1")
+    ThisWorkbook.Activate
+    Debug.Print Selection.Address, ActiveCell.Address
+    data.Activate
+    Debug.Print Application.Selection.Address, Application.ActiveCell.Address
+"#,
+            &["1004", "$C$1:$E$3,$G$6\t$D$2", "42\t36", "$B$3\t$B$3", "$C$1:$E$3,$G$6\t$D$2"],
+        );
     }
 
     #[test]

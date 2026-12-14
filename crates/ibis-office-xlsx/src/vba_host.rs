@@ -5541,6 +5541,9 @@ impl WorksheetHost<'_> {
     }
 
     fn activate_range(&mut self, worksheet: SlideId, areas: &[CellRange]) -> Result<(), HostError> {
+        if self.ranges.opened_workbooks.active.is_some() {
+            return Err(HostError::new(1004, "Activate requires an active worksheet"));
+        }
         let (row, column) = (areas[0].first_row, areas[0].first_column);
         let sheet = self.sheet(worksheet)?;
         let (row, column) = sheet
@@ -5565,11 +5568,7 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
-    fn select_range(&mut self, worksheet: SlideId, areas: &[CellRange]) -> Result<(), HostError> {
-        if worksheet != self.active_worksheet {
-            return Err(HostError::new(1004, "Select requires an active worksheet"));
-        }
-        let sheet = self.sheet(worksheet)?;
+    fn check_range_selection(sheet: &Sheet, areas: &[CellRange]) -> Result<(), HostError> {
         if let Some(protection) = &sheet.protection {
             let allowed = protection.allowed;
             if !allowed.select_locked || !allowed.select_unlocked {
@@ -5603,6 +5602,15 @@ impl WorksheetHost<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn select_range(&mut self, worksheet: SlideId, areas: &[CellRange]) -> Result<(), HostError> {
+        if self.ranges.opened_workbooks.active.is_some() || worksheet != self.active_worksheet {
+            return Err(HostError::new(1004, "Select requires an active worksheet"));
+        }
+        let sheet = self.sheet(worksheet)?;
+        Self::check_range_selection(sheet, areas)?;
         let same_selection = self.selection.as_ref().map_or_else(
             || {
                 let (column, row) = sheet.view.active_cell.unwrap_or_default();
@@ -9522,12 +9530,12 @@ impl Host for WorksheetHost<'_> {
                 ("activecell" | "selection", []) => {
                     return self.ranges.opened_workbooks.selection(book, name == "activecell").map(Some);
                 }
-                ("range" | "cells" | "rows" | "columns", _)
+                ("range" | "cells" | "rows" | "columns" | "evaluate", _)
                     if self.me.is_none() || self.me == Some(WORKBOOK_OBJECT) =>
                 {
                     return self.external_active_range(book, name, arguments);
                 }
-                ("activewindow" | "evaluate" | "goto", _) => {
+                ("activewindow" | "goto", _) => {
                     return Err(HostError::new(1004, "Unavailable in a read-only external window"));
                 }
                 _ => {}
@@ -10633,11 +10641,16 @@ impl Host for WorksheetHost<'_> {
                 )),
                 ("worksheetfunction", []) => self.global(name, arguments),
                 ("convertformula", arguments) => self.convert_formula(arguments).map(Some),
-                ("evaluate", arguments) => self.evaluate(self.active_worksheet, arguments),
+                ("evaluate", arguments) if self.ranges.opened_workbooks.active.is_none() => {
+                    self.evaluate(self.active_worksheet, arguments)
+                }
+                ("evaluate", arguments) => self.external_active_range(
+                    self.ranges.opened_workbooks.active.expect("external window"), name, arguments,
+                ),
                 ("inchestopoints" | "centimeterstopoints", _) => self.global(name, arguments),
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
-                ("goto", _) => self.goto_selection(arguments),
+                ("goto", _) => self.global(name, arguments),
                 ("ontime", _) => self.schedule_macro(arguments),
                 ("inputbox", _) => self.application_input_box(arguments),
                 ("volatile", _) => self.application_volatile(arguments),
