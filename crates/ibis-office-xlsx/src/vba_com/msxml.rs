@@ -66,6 +66,10 @@ impl Kind {
                     "createcomment",
                     "createcdatasection",
                     "createdocumentfragment",
+                    "createprocessinginstruction",
+                    "insertbefore",
+                    "replacechild",
+                    "clonenode",
                     "haschildnodes",
                     "createattribute",
                     "appendchild",
@@ -126,6 +130,7 @@ impl Kind {
                     "name",
                     "value",
                     "data",
+                    "target",
                     "length",
                     "specified",
                     "namespaceuri",
@@ -179,7 +184,7 @@ impl Kind {
                 _,
                 "firstchild" | "lastchild" | "parentnode" | "nextsibling" | "previoussibling"
                 | "selectsinglenode" | "createtextnode" | "createattribute" | "appendchild"
-                | "createcomment" | "createcdatasection" | "createdocumentfragment"
+                | "createcomment" | "createcdatasection" | "createdocumentfragment" | "createprocessinginstruction"
                 | "removechild" | "insertbefore" | "replacechild" | "clonenode" | "getnameditem"
                 | "setattributenode" | "removeattributenode" | "setnameditem"
                 | "getattributenode" | "getqualifieditem" | "removenameditem" | "removequalifieditem"
@@ -260,6 +265,13 @@ Sub Main()
     Debug.Print xml.LoadXML("<rows><entry code='A'>one</entry><entry code='B'>two</entry></rows>")
     Debug.Print xml.nodeType, xml.HasChildNodes, xml.DocumentElement.nodeType
     Debug.Print xml.createComment("note").nodeType, xml.createCDATASection("a<b").nodeType, xml.createDocumentFragment().nodeType
+    Dim instruction As Object
+    Set instruction = xml.createProcessingInstruction("probe", "alpha")
+    Debug.Print instruction.nodeType, instruction.target, instruction.data
+    instruction.data = "beta"
+    xml.insertBefore instruction, xml.documentElement
+    Debug.Print xml.firstChild.nodeName, xml.firstChild.nodeValue
+    xml.removeChild instruction
     Set nodes = xml.SelectNodes("/rows/entry")
     Debug.Print nodes.Length, nodes(0).GetAttribute("code")
     For Each node In nodes
@@ -309,6 +321,8 @@ End Sub
                 "True",
                 "9\tTrue\t1",
                 "8\t4\t11",
+                "7\tprobe\talpha",
+                "probe\tbeta",
                 "2\tA",
                 "one",
                 "two",

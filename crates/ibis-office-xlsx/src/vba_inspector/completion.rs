@@ -195,6 +195,7 @@ enum Kind {
     IXMLDOMElement,
     IXMLDOMAttribute,
     IXMLDOMCharacterData,
+    IXMLDOMProcessingInstruction,
     IXMLDOMText,
     IXMLDOMNode,
     IXMLDOMNodeList,
@@ -430,6 +431,10 @@ fn members(kind: Kind) -> &'static [Member] {
             method("createComment", IXMLDOMCharacterData, "(data As String) As IXMLDOMComment"),
             method("createCDATASection", IXMLDOMText, "(data As String) As IXMLDOMCDATASection"),
             member("createDocumentFragment", IXMLDOMNode),
+            method("createProcessingInstruction", IXMLDOMProcessingInstruction, "(target As String, data As String) As IXMLDOMProcessingInstruction"),
+            method("insertBefore", IXMLDOMNode, "(newChild As IXMLDOMNode, refChild As Variant) As IXMLDOMNode"),
+            method("replaceChild", IXMLDOMNode, "(newChild As IXMLDOMNode, oldChild As IXMLDOMNode) As IXMLDOMNode"),
+            method("cloneNode", IXMLDOMNode, "(deep As Boolean) As IXMLDOMNode"),
             property("loadXML", "(bstrXML As String) As Boolean"),
             member("documentElement", IXMLDOMElement),
             member("parseError", IXMLDOMParseError),
@@ -457,6 +462,14 @@ fn members(kind: Kind) -> &'static [Member] {
                 fields
             });
             &ATTR
+        }
+        IXMLDOMProcessingInstruction => {
+            static INSTRUCTION: std::sync::LazyLock<Vec<Member>> = std::sync::LazyLock::new(|| {
+                let mut fields = members(IXMLDOMNode).to_vec();
+                fields.extend([property("target", "String"), property("data", "String")]);
+                fields
+            });
+            &INSTRUCTION
         }
         IXMLDOMCharacterData | IXMLDOMText => {
             static DATA: std::sync::LazyLock<Vec<Member>> = std::sync::LazyLock::new(|| {
@@ -4116,7 +4129,8 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
             "IXMLDOMAttribute" => Kind::IXMLDOMAttribute,
             "IXMLDOMText" | "IXMLDOMCDATASection" => Kind::IXMLDOMText,
             "IXMLDOMCharacterData" | "IXMLDOMComment" => Kind::IXMLDOMCharacterData,
-            "IXMLDOMDocumentFragment" | "IXMLDOMProcessingInstruction"
+            "IXMLDOMProcessingInstruction" => Kind::IXMLDOMProcessingInstruction,
+            "IXMLDOMDocumentFragment"
             | "IXMLDOMDocumentType" | "IXMLDOMEntity" | "IXMLDOMEntityReference" | "IXMLDOMNotation"
             | "IXMLDOMNode" => Kind::IXMLDOMNode,
             "IXMLDOMElement" => Kind::IXMLDOMElement,
@@ -5518,7 +5532,7 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
         ReceiverType::Registered(result) => registered_return(context, &result)?.member_detail(&lookup.name),
         ReceiverType::Host(kind) => {
             if let Some(member) = members(kind).iter().find(|member| member.name.eq_ignore_ascii_case(&lookup.name)) {
-                let owner = if matches!(kind, Kind::IXMLDOMAttribute | Kind::IXMLDOMText | Kind::IXMLDOMCharacterData)
+                let owner = if matches!(kind, Kind::IXMLDOMAttribute | Kind::IXMLDOMText | Kind::IXMLDOMCharacterData | Kind::IXMLDOMProcessingInstruction)
                     && members(Kind::IXMLDOMNode).iter().any(|base| base.name == member.name)
                 {
                     Kind::IXMLDOMNode
@@ -6930,6 +6944,9 @@ End Sub
             ("createComment(\"x\").data", "IXMLDOMCharacterData.data As String"),
             ("createTextNode(\"text\").splitText(1).length", "IXMLDOMText.length As Long"),
             ("createCDATASection(\"test\").nodeName", "IXMLDOMNode.nodeName As String"),
+            ("createProcessingInstruction(\"probe\", \"alpha\").target", "IXMLDOMProcessingInstruction.target As String"),
+            ("createProcessingInstruction(\"probe\", \"alpha\").nodeName", "IXMLDOMNode.nodeName As String"),
+            ("cloneNode(True).nodeType", "IXMLDOMNode.nodeType As DOMNodeType"),
             ("parseError.reason", "IXMLDOMParseError.reason As String"),
             ("documentElement.tagName", "IXMLDOMElement.tagName As String"),
             ("documentElement.getAttributeNode(\"id\").nodeName", "IXMLDOMNode.nodeName As String"),
