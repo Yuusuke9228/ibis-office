@@ -418,6 +418,7 @@ impl WorksheetHost<'_> {
         let mut patches = Vec::<SheetPatch>::new();
         let mut spills = Vec::new();
         let mut spill_inputs = Vec::new();
+        let mut spill_anchors = Vec::new();
         let mut calculated = Vec::new();
         let mut bytes = self.text_bytes;
         let mut cache_value = |item, row, column| -> Result<CellValue, HostError> {
@@ -466,6 +467,7 @@ impl WorksheetHost<'_> {
                 if prior > 0 {
                     spill_inputs.extend(super::range_cells(&[old]).map(|(r, c)| (sheet, r, c)));
                 }
+                spill_anchors.push((sheet, row, column));
                 spills.push(Command::Sheet(SheetCommand::CacheExternalArray {
                     sheet, anchor: (row, column), columns: width, values,
                 }));
@@ -515,18 +517,9 @@ impl WorksheetHost<'_> {
             commands.push(Command::Sheet(SheetCommand::Restore(patches)));
         }
         if refresh_dependents {
-            for command in &commands {
-                if let Command::Sheet(SheetCommand::CacheExternalArray { sheet, anchor: (row, col), columns, values }) = command {
-                    for offset in 0..values.len() {
-                        let r = row + (offset / columns) as u32;
-                        let c = col + (offset % columns) as u32;
-                        if (r, c) == (*row, *col) || self.sheet(*sheet)?.cell(r, c).is_none_or(|cell| cell.formula.is_none()) {
-                            spill_inputs.push((*sheet, r, c));
-                        }
-                    }
-                }
-            }
-            commands.push(Command::Sheet(SheetCommand::CalculateDependents { inputs: spill_inputs }));
+            commands.push(Command::Sheet(SheetCommand::CalculateDependents {
+                inputs: spill_inputs, spill_anchors,
+            }));
         }
         let (result, downstream) = ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
             self.staged.execute(commands.clone())

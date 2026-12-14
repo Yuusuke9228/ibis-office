@@ -300,7 +300,9 @@ pub enum SheetCommand {
     CalculateRange { sheet: SlideId, ranges: Vec<CellRange>, row_major: bool },
     /// Recalculate downstream formulas using the supplied cells' existing
     /// cached values. Do not replace results supplied by another evaluator.
-    CalculateDependents { inputs: Vec<(SlideId, u32, u32)> },
+    /// Resolve external spill anchors after publication so a blocked
+    /// rectangle never invalidates unrelated cells underneath it.
+    CalculateDependents { inputs: Vec<(SlideId, u32, u32)>, spill_anchors: Vec<(SlideId, u32, u32)> },
     /// Publish a rectangular external function result using native spill rules.
     CacheExternalArray { sheet: SlideId, anchor: (u32, u32), columns: usize, values: Vec<CellValue> },
     /// Mark formulas in the ranges for the next calculation in manual mode.
@@ -1070,12 +1072,29 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             sheet.set_formula_calculation_pending(anchor.0, anchor.1, false);
             Ok(inverse)
         }
-        SheetCommand::CalculateDependents { inputs } => {
+        SheetCommand::CalculateDependents { inputs, spill_anchors } => {
             let view = BookView::new(presentation);
             let mut changed = Vec::with_capacity(inputs.len());
             for (slide, row, column) in inputs {
                 let index = view.index_of_slide(slide).ok_or(EditError::NoSuchSlide(slide))?;
                 changed.push((index, row, column));
+            }
+            for (slide, row, column) in spill_anchors {
+                let index = view.index_of_slide(slide).ok_or(EditError::NoSuchSlide(slide))?;
+                let data = crate::sheet_calc::worksheet_by_id(presentation, slide).ok_or(EditError::NoSuchSlide(slide))?;
+                let range = data.spills.get(&(row, column)).ok_or(EditError::IndexOutOfRange)?;
+                if data.cell(row, column).is_some_and(|cell| cell.value == CellValue::Error(crate::sheet::CellError::Spill)) {
+                    changed.push((index, row, column));
+                    continue;
+                }
+                let rows = u64::from(range.last_row - range.first_row + 1);
+                let columns = u64::from(range.last_column - range.first_column + 1);
+                if rows * columns > 1_048_576 {
+                    return Err(EditError::IndexOutOfRange);
+                }
+                for r in range.first_row..=range.last_row {
+                    changed.extend((range.first_column..=range.last_column).map(|c| (index, r, c)));
+                }
             }
             let mut dirty = view.dirty_formula_cells(&changed);
             for input in changed {

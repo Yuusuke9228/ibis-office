@@ -350,7 +350,7 @@ fn calculated_inputs_keep_external_values_and_refresh_only_dependents() {
     target.put_cell(0, 1, Some(cached));
     let mut doc = Document::new(presentation);
     doc.execute(vec![Command::Sheet(SheetCommand::CalculateDependents {
-        inputs: vec![(sheet, 0, 1)],
+        inputs: vec![(sheet, 0, 1)], spill_anchors: Vec::new(),
     })])
     .unwrap();
     assert_eq!(cell(&doc, sheet, 0, 1).unwrap().value, CellValue::Number(77.0));
@@ -426,4 +426,39 @@ fn external_spills_reject_malformed_shapes_and_keep_formula_and_undo_state() {
     assert_eq!(cell(&doc, sheet, 1, 1).unwrap().value, CellValue::Number(4.0));
     assert!(doc.redo());
     assert_eq!(cell(&doc, sheet, 0, 0).unwrap().value, CellValue::Number(7.0));
+}
+
+#[test]
+fn blocked_external_spill_refreshes_only_anchor_dependents() {
+    for blocked in [true, false] {
+        let (mut doc, sheet) = workbook();
+        let mut edits = vec![
+            CellEdit { row: 0, column: 0, input: CellInput::Formula("Custom()".into()) },
+            CellEdit { row: 0, column: 2, input: CellInput::Formula("B1+1".into()) },
+            CellEdit { row: 0, column: 3, input: CellInput::Formula("ISERROR(A1)".into()) },
+        ];
+        if blocked {
+            edits.push(CellEdit { row: 0, column: 1, input: CellInput::Value(CellValue::Number(8.0)) });
+        }
+        doc.execute(vec![Command::Sheet(SheetCommand::SetCells { sheet, edits })]).unwrap();
+        let mut presentation = doc.presentation().clone();
+        let target = sheet_mut(&mut presentation, sheet).unwrap();
+        for col in [2, 3] {
+            let mut cached = target.cell(0, col).unwrap().clone();
+            cached.value = CellValue::Number(77.0);
+            target.put_cell(0, col, Some(cached));
+        }
+        let mut doc = Document::new(presentation);
+        doc.execute(vec![
+            Command::Sheet(SheetCommand::CacheExternalArray {
+                sheet, anchor: (0, 0), columns: 2,
+                values: vec![CellValue::Number(1.0), CellValue::Number(2.0)],
+            }),
+            Command::Sheet(SheetCommand::CalculateDependents {
+                inputs: Vec::new(), spill_anchors: vec![(sheet, 0, 0)],
+            }),
+        ]).unwrap();
+        assert_eq!(cell(&doc, sheet, 0, 2).unwrap().value, CellValue::Number(if blocked { 77.0 } else { 3.0 }));
+        assert_eq!(cell(&doc, sheet, 0, 3).unwrap().value, CellValue::Bool(blocked));
+    }
 }
