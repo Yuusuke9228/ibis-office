@@ -1208,6 +1208,19 @@ fn update_schema_statement(
         return;
     };
     let key = name.to_lowercase();
+    if alter && let [set, schema, to] = rest
+        && matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
+        && set.eq_ignore_ascii_case("SET")
+        && schema.eq_ignore_ascii_case("SCHEMA")
+        && is_source_name(to)
+    {
+        if let Some((name, _)) = tables.get(&key) {
+            let basename = name.rsplit_once('.').map_or(name.as_str(), |(_, name)| name);
+            let name = format!("{}.{basename}", identifier_text(to));
+            move_schema_relation(tables, &key, name);
+        }
+        return;
+    }
     if alter && !view {
         alter_table_schema(tables, &key, rest, dialect);
         return;
@@ -1217,19 +1230,6 @@ fn update_schema_statement(
             && rest.first().is_some_and(|verb| verb.eq_ignore_ascii_case("RENAME"))
         {
             alter_table_schema(tables, &key, rest, dialect);
-            return;
-        }
-        if let [set, schema, to] = rest
-            && matches!(dialect, Dialect::Generic | Dialect::PostgreSql)
-            && set.eq_ignore_ascii_case("SET")
-            && schema.eq_ignore_ascii_case("SCHEMA")
-            && is_source_name(to)
-        {
-            if let Some((name, _)) = tables.get(&key) {
-                let basename = name.rsplit_once('.').map_or(name.as_str(), |(_, name)| name);
-                let name = format!("{}.{basename}", identifier_text(to));
-                move_schema_relation(tables, &key, name);
-            }
             return;
         }
         if !matches!(dialect, Dialect::Generic | Dialect::SqlServer | Dialect::MySql) {
@@ -4085,6 +4085,30 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
         let incomplete = format!("{statements} DROP VIEW reports.one,;");
         let result = batch_table_schema(&incomplete, &catalog, Dialect::PostgreSql);
         assert!(result.contains_key("reports.one"));
+    }
+
+    #[test]
+    fn embedded_sql_table_schema_moves_preserve_columns_and_avoid_collisions() {
+        let sql = "CREATE TABLE raw.orders (id INT, price DECIMAL(8, 2)); \
+                   CREATE TABLE archive.orders (sku INT); \
+                   ALTER TABLE raw.orders SET SCHEMA archive;";
+        let tables = super::imported_table_schema(sql);
+        assert_eq!(tables["raw.orders"].1, ["id", "price"]);
+        assert_eq!(tables["archive.orders"].1, ["sku"]);
+        for (dialect, moved) in [
+            (super::Dialect::PostgreSql, true),
+            (super::Dialect::Generic, true),
+            (super::Dialect::SqlServer, false),
+            (super::Dialect::Access, false),
+        ] {
+            let next = super::batch_table_schema("ALTER TABLE raw.orders SET SCHEMA reporting;", &tables, dialect);
+            assert_eq!(next.contains_key("raw.orders"), !moved);
+            assert_eq!(next.contains_key("reporting.orders"), moved);
+            if moved {
+                assert_eq!(next["reporting.orders"].1, ["id", "price"]);
+            }
+            assert_eq!(next["archive.orders"].1, ["sku"]);
+        }
     }
 
     #[test]
