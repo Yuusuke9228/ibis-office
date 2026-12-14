@@ -107,6 +107,35 @@ const BINARY: &[(BinaryOp, &str)] = &[
     (BinaryOp::Ge, ">="), (BinaryOp::Lt, "<"), (BinaryOp::Le, "<="),
 ];
 
+// Work from parsed calls, never from quoted text that merely looks like a
+// function. Only descend into expressions supported by the project planner.
+fn contains_project_call(formula: &str, names: &std::collections::BTreeSet<String>) -> bool {
+    if !formula.contains('(') { return false }
+    let Ok(root) = parse(formula) else { return false };
+    let mut pending = vec![&root];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::Call { name, args } => {
+                if names.contains(&name.to_lowercase()) {
+                    return true;
+                }
+                if conditional_operator(name, args.len()) || eager_function(name, args.len()).is_some() {
+                    pending.extend(args);
+                }
+            }
+            Expr::Neg(child) | Expr::Plus(child) | Expr::Percent(child) => {
+                pending.push(child);
+            }
+            Expr::Binary(_, left, right) => {
+                pending.push(left);
+                pending.push(right);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(super) struct Calculation {
     refresh_dependents: bool,
     cells: Vec<(SlideId, u32, u32)>,
@@ -164,12 +193,10 @@ impl WorksheetHost<'_> {
             };
             for cell in candidates {
                 let Some(formula) = cell.formula.as_deref() else { continue };
-                let Some((name, _)) = formula.split_once('(') else { continue };
-                if !names.contains(&name.trim().to_lowercase()) {
-                    continue;
-                }
                 let (row, column) = (cell.row, cell.column);
-                checks += areas.as_ref().map_or(1, |ranges| ranges.len() as u64);
+                if areas.is_some() {
+                    checks += areas.as_ref().map_or(0, |ranges| ranges.len() as u64);
+                }
                 if checks > MAX_RANGE_INSPECT_CELLS {
                     return Err(HostError::new(7, "Project formula inspection limit exceeded"));
                 }
@@ -179,11 +206,9 @@ impl WorksheetHost<'_> {
                 if data.legacy_array_regions.contains_key(&(row, column)) || data.spills.get(&(row, column)).is_some_and(|&area| super::active_spill(data, (row, column), area)) {
                     continue;
                 }
+                if !contains_project_call(formula, &names) { continue }
                 if tasks.len() >= super::MAX_CELL_WRITES - self.writes {
                     return Err(HostError::new(7, "Project formula calculation limit exceeded"));
-                }
-                if formula.encode_utf16().count() > 255 {
-                    return Err(HostError::new(1004, "Project formula exceeds the Evaluate limit"));
                 }
                 tasks.push((handle, formula.to_owned()));
                 cells.push((sheet, row, column));
@@ -302,7 +327,13 @@ impl WorksheetHost<'_> {
         if !matches!(arguments, [Value::Text(source)] if source.contains('(')) {
             return Ok(());
         }
-        if let Some(expr) = evaluate_expression(arguments)? {
+        // Persisted formulas have already passed the worksheet parser and
+        // do not use the much shorter Application.Evaluate text limit.
+        let expr = match arguments {
+            [Value::Text(formula)] if self.calculating_project.is_some() => parse(formula).ok(),
+            _ => evaluate_expression(arguments)?,
+        };
+        if let Some(expr) = expr {
             self.plan_project_call(worksheet, &expr, resolve, emit, operation)?;
         }
         Ok(())
@@ -601,6 +632,37 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_calculate_project_cells_distinguishes_stored_formulas_from_evaluate_text() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private hits As Long
+Function Marked(ByVal n As Long) As Long
+    hits = hits + 1
+    Marked = n
+End Function
+Sub Probe()
+    Dim formula As String
+    Range("A1").Value2 = 4
+    Range("B1").Formula = "=SUM(2,Marked(A1)*3)"
+    Debug.Print Range("B1").Value2, hits
+    Range("B2").Formula = "=IF(Marked(1),Marked(5),Marked(9))"
+    Debug.Print Range("B2").Value2, hits
+    Range("B3").Formula = "=LEN(""Marked(0)"")"
+    Debug.Print Range("B3").Value2, hits
+    formula = "Marked(" & Space$(260) & "6)"
+    Range("B4").Formula = "=" & formula
+    Debug.Print Range("B4").Value2, hits
+    On Error Resume Next
+    Debug.Print Evaluate(formula)
+    Debug.Print Err.Number, hits
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["14\t1", "5\t3", "9\t3", "6\t4", "1004\t4"]);
     }
 
     #[test]
