@@ -1274,6 +1274,7 @@ pub(super) struct ModalFormPrompt {
     inputs: Vec<Option<FormInput>>,
     scrollbars: Vec<Option<Entity<SliderState>>>,
     subscriptions: Vec<Subscription>,
+    step_repeat: Option<Task<()>>,
     control_focus: Vec<Option<FocusHandle>>,
     response: Option<std::sync::mpsc::Sender<ModalFormAction>>,
     focus: FocusHandle,
@@ -1315,6 +1316,7 @@ impl ModalFormPrompt {
             inputs: Vec::new(),
             scrollbars: Vec::new(),
             subscriptions: Vec::new(),
+            step_repeat: None,
             control_focus: Vec::new(),
             response: None,
             focus,
@@ -1577,6 +1579,9 @@ impl ModalFormPrompt {
         input: PointerInput,
         hovered: Option<PointerTarget>,
     ) -> Option<ModalFormAction> {
+        if matches!(phase, PointerPhase::Up(1)) {
+            self.step_repeat = None;
+        }
         let (target, suffix, button) = route_pointer(&mut self.pointer_capture, hovered, phase)?;
         let procedure = pointer_procedure(&self.model, target, suffix)?;
         if !self
@@ -2716,9 +2721,17 @@ impl SlideEditor {
         action
     }
 
-    fn inspected_vba_step_delay(&self, index: usize, forward: bool, page: bool) -> Option<i32> {
-        let form = self.wb().panels.vba_inspector.as_ref()?.live.as_ref()?;
-        let control = form.model.controls.get(index)?;
+    fn inspected_vba_step_delay(
+        &mut self, instance: Option<u64>, index: usize, forward: bool, page: bool, window: &Window,
+    ) -> Option<(i32, bool)> {
+        let panel = self.wb_mut().panels.vba_inspector.as_mut()?;
+        let (model, busy) = if let Some(id) = instance {
+            let form = panel.program_form_at_mut(window).filter(|form| form.instance == id)?;
+            (&form.model, form.waiting_for_worker)
+        } else {
+            (&panel.live.as_ref()?.model, false)
+        };
+        let control = model.controls.get(index)?;
         let ControlKind::Numeric(settings) = control.kind else {
             return None;
         };
@@ -2728,32 +2741,34 @@ impl SlideEditor {
         } else {
             settings.small_change
         };
-        (form.model.control_enabled(index) && settings.offset(current, amount, forward) != current)
-            .then_some(settings.delay)
+        (model.control_enabled(index) && !control.editing.locked && settings.offset(current, amount, forward) != current)
+            .then_some((settings.delay, busy))
     }
 
     fn start_inspected_vba_step(
         &mut self,
+        instance: Option<u64>,
         index: usize,
         forward: bool,
         page: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(delay) = self.inspected_vba_step_delay(index, forward, page) else {
+        let Some((delay, _)) = self.inspected_vba_step_delay(instance, index, forward, page, window) else {
             return;
         };
         self.inspected_vba_form_action(index, ControlAction::Step { forward, page }, window, cx);
-        let Some(form) = self
-            .wb_mut()
-            .panels
-            .vba_inspector
-            .as_mut()
-            .and_then(|panel| panel.live.as_mut())
-        else {
-            return;
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
+        let repeat = if let Some(id) = instance {
+            let Some(form) = panel.program_form_at_mut(window).filter(|form| form.instance == id) else {
+                return;
+            };
+            &mut form.step_repeat
+        } else {
+            let Some(form) = panel.live.as_mut() else { return };
+            &mut form.step_repeat
         };
-        form.step_repeat = Some(cx.spawn_in(window, async move |editor, cx| {
+        *repeat = Some(cx.spawn_in(window, async move |editor, cx| {
             let timer = cx.background_executor().clone();
             let mut interval = step_repeat_interval(delay, true);
             loop {
@@ -2762,7 +2777,11 @@ impl SlideEditor {
                     if !window.is_window_active() {
                         return None;
                     }
-                    let delay = editor.inspected_vba_step_delay(index, forward, page)?;
+                    let (delay, busy) = editor.inspected_vba_step_delay(instance, index, forward, page, window)?;
+                    // Do not accumulate timer ticks while a modal callback is paused in VBA.
+                    if busy {
+                        return Some(step_repeat_interval(delay, false));
+                    }
                     editor.inspected_vba_form_action(
                         index,
                         ControlAction::Step { forward, page },
@@ -4366,6 +4385,7 @@ fn render_controls(
                             });
                         }
                     }
+                    let instance = form.instance;
                     let step_button = |page, label, amount| {
                         let pointer = Rc::clone(pointer);
                         div()
@@ -4381,7 +4401,7 @@ fn render_controls(
                                             == Some(index)
                                     {
                                         editor.start_inspected_vba_step(
-                                            index, forward, page, window, cx,
+                                            instance, index, forward, page, window, cx,
                                         );
                                     }
                                 },
@@ -5005,6 +5025,9 @@ Sub Main()
     Dim inputCombo As Object
     Set inputCombo = first.Controls.Add("Forms.ComboBox.1", "InputCombo")
     inputCombo.Text = "AB"
+    Dim counter As Object
+    Set counter = first.Controls.Add("Forms.SpinButton.1", "Counter")
+    counter.SmallChange = 3
     Debug.Print input.PasswordChar, input.Text
     first.Show vbModeless
     Set second = New UserForm1
@@ -5176,6 +5199,23 @@ End Sub
             assert!(first.row_source_problem.is_none());
         });
         let (first, handle, _) = &forms[0];
+        app.update_window(*handle, |_, window, cx| {
+            let editor = home.entity(cx).unwrap();
+            editor.update(cx, |editor, cx| {
+                editor.start_inspected_vba_step(Some(forms[1].0), 6, true, false, window, cx);
+                editor.start_inspected_vba_step(Some(*first), 6, true, false, window, cx);
+                let panel = editor.wb_mut().panels.vba_inspector.as_mut().unwrap();
+                let form = panel.modeless_forms.get_mut(first).unwrap();
+                assert_eq!(form.model.controls[6].numeric_value(), 3);
+                assert!(form.step_repeat.is_some());
+                form.pointer_action(
+                    super::PointerPhase::Up(1),
+                    super::PointerInput { position: Default::default(), modifiers: Default::default() },
+                    None,
+                );
+                assert!(form.step_repeat.is_none());
+            });
+        }).unwrap();
         app.update_window(*handle, |_, window, cx| {
             window.activate_window();
             window.draw(cx).clear(cx);
