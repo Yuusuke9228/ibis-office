@@ -184,6 +184,9 @@ End Function
 Public Function RangeLabel(ByVal inputRange As Range) As String
     RangeLabel = inputRange.Address
 End Function
+Public Function InspectReference(ByVal item As Variant) As String
+    InspectReference = TypeName(item)
+End Function
 Private Function HiddenValue() As Long
     calls = 99
 End Function
@@ -199,10 +202,11 @@ Sub Probe()
     Debug.Print Worksheets(1).Evaluate("RangeLabel(A1:B2)"), [Scaled(2)]
     Debug.Print IsError(Evaluate("HiddenValue()")), IsError(Evaluate("SideEffect()"))
     Debug.Print Evaluate("SUM(1,2)"), calls
+    Debug.Print Evaluate("Scaled(B1)"), Evaluate("RangeLabel(B1)"), Evaluate("InspectReference(B1)")
 End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
-        assert_eq!(run.immediate_output, ["15\t24", "$A$1:$B$2\t6", "True\tTrue", "3\t3"]);
+        assert_eq!(run.immediate_output, ["15\t24", "$A$1:$B$2\t6", "True\tTrue", "3\t3", "15\t$B$1\tRange"]);
     }
 
     #[test]

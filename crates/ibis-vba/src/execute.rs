@@ -5000,11 +5000,20 @@ impl Run<'_> {
             return Ok(None);
         };
         let code = Rc::clone(&self.sessions[index].module.code);
-        let args = values.into_iter().map(|value| match value {
-            Value::Missing => Argument::Omitted,
-            _ => Argument::Value(value),
-        }).collect();
-        self.with_project_module(index, &code.procedures[entry], args).map(Some)
+        let procedure = &code.procedures[entry];
+        let mut args = Vec::with_capacity(values.len());
+        for (position, value) in values.into_iter().enumerate() {
+            // A worksheet reference can bind as a Range or supply its default value.
+            let scalar = procedure.parameters.get(position).is_some_and(|parameter| {
+                !matches!(parameter.declaration.kind, Type::Variant | Type::Object | Type::Class(_))
+            });
+            args.push(match value {
+                Value::Missing => Argument::Omitted,
+                Value::Object(_) if scalar => Argument::Value(self.scalar(value)?),
+                _ => Argument::Value(value),
+            });
+        }
+        self.with_project_module(index, procedure, args).map(Some)
     }
 
     fn call_host_member(
