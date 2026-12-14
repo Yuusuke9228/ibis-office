@@ -307,6 +307,26 @@ fn merge_registered_enums(catalog: &mut Vec<CatalogType>, registered: Vec<Catalo
 
 type Enumerations = &'static [(&'static str, &'static [(&'static str, i32)])];
 
+// Scripting Runtime constants are metadata. Resolving them never loads scrrun.dll.
+const SCRIPTING_ENUMS: Enumerations = &[
+    ("IOMode", &[("ForReading", 1), ("ForWriting", 2), ("ForAppending", 8)]),
+    ("CompareMethod", &[("BinaryCompare", 0), ("TextCompare", 1), ("DatabaseCompare", 2)]),
+    ("Tristate", &[
+        ("TristateUseDefault", -2), ("TristateMixed", -2),
+        ("TristateTrue", -1), ("TristateFalse", 0),
+    ]),
+    ("FileAttribute", &[
+        ("Normal", 0), ("ReadOnly", 1), ("Hidden", 2), ("System", 4), ("Volume", 8),
+        ("Directory", 16), ("Archive", 32), ("Alias", 1024), ("Compressed", 2048),
+    ]),
+    ("SpecialFolderConst", &[("WindowsFolder", 0), ("SystemFolder", 1), ("TemporaryFolder", 2)]),
+    ("DriveTypeConst", &[
+        ("UnknownType", 0), ("Removable", 1), ("Fixed", 2),
+        ("Remote", 3), ("CDRom", 4), ("RamDisk", 5),
+    ]),
+    ("StandardStreamTypes", &[("StdIn", 0), ("StdOut", 1), ("StdErr", 2)]),
+];
+
 const FORMS_LIBRARY_GUID: &str = "{0d452ee1-e08f-101a-852e-02608c4d0bb4}";
 
 fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
@@ -327,6 +347,9 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                     0x0d452ee1_e08f_101a_852e_02608c4d0bb4,
                     "MSForms",
                     FORMS_ENUMS,
+                ),
+                (0x0d, "{420b2830-e718-11cf-893d-00a0c9054228}", 1) => (
+                    0x420b2830_e718_11cf_893d_00a0c9054228, "Scripting", SCRIPTING_ENUMS,
                 ),
                 (0x0d, _, _) => {
                     let Some(guid) = ado::library_guid(&id) else { continue };
@@ -1637,6 +1660,44 @@ mod tests {
         assert!(selected_browser_query("Foreign.CompareMethod.TextCompare", alias).is_err());
         assert!(selected_browser_query("Scripts.CompareMethod.TextCompare.More", alias).is_err());
         assert!(selected_browser_query("Scripts..TextCompare", alias).is_err());
+    }
+
+    #[test]
+    fn vba_scripting_reference_exports_typed_constants_under_the_recorded_alias() {
+        use super::{Edit, startup_reference_enums};
+        use crate::vba_inspector::{
+            Module, ModuleKind, compile_workbook_module_with_references,
+            completion::EditorCompletions,
+            writer::{create_workbook_project, edit_references},
+        };
+        let source = r#"Option Explicit
+Sub Check()
+    Dim mode As Scripts.IOMode
+    mode = Scripts.IOMode.ForReading Or ForAppending
+    Debug.Print mode, Tristate.TristateUseDefault, Scripts.Compressed, Scripts.StdErr
+End Sub"#;
+        let project = create_workbook_project(source, "ThisWorkbook", &[]).unwrap();
+        let editor = EditorCompletions::default();
+        editor.set_reference_types(startup_reference_enums(&project));
+        assert!(!editor.reference_bindings().longs.contains_key("forreading"));
+        let bytes = edit_references(project, &Edit::AddRegistered {
+            name: "Scripts".into(),
+            libid: r"*\G{420B2830-E718-11CF-893D-00A0C9054228}#1.0#0#C:\Windows\System32\scrrun.dll#Microsoft Scripting Runtime".into(),
+        }).unwrap();
+        editor.set_reference_types(startup_reference_enums(&bytes));
+        let bindings = editor.reference_bindings();
+        assert!(bindings.enums.contains("scripts.iomode"));
+        assert!(!bindings.enums.contains("scripting.iomode"));
+        let modules = [Module {
+            name: "Runner".into(), kind: ModuleKind::Standard, source: source.into(),
+            draft: None, read_only: false, design: None, form_objects: None,
+            code_page: 1252, compiler_constants: Default::default(),
+        }];
+        let mut runner = compile_workbook_module_with_references(&modules, 0, &[], bindings).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Check", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["9\t-2\t2048\t2"]);
     }
 
     #[cfg(windows)]
