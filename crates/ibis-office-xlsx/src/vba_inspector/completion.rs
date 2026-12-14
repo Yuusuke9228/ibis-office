@@ -5786,6 +5786,40 @@ fn to_lsp(rope: &ropey::Rope, range: &Range<usize>) -> lsp_types::Range {
     )
 }
 
+// String arguments normally have no definition. Application.Run is an
+// exception only when the complete macro name is a single static argument.
+fn run_literal(source: &str, offset: usize) -> Option<(Range<usize>, String, bool)> {
+    use TokenKind::{Punctuation, Text, Word};
+    let (start, line) = logical_line_at(source, offset)?;
+    let tokens = tokenize(line).ok()?;
+    let index = tokens.iter().position(|token| matches!(token.kind, Text(_))
+        && (start + token.range.start..start + token.range.end).contains(&offset))?;
+    if !matches!(tokens.get(index + 1).map(|token| &token.kind),
+        None | Some(TokenKind::EndLine | TokenKind::EndFile | Punctuation(',' | ')' | ':')))
+    {
+        return None;
+    }
+    let token = &tokens[index];
+    let Text(name) = &token.kind else { return None };
+    let prefix = tokens[..index].iter().map(|token| &token.kind).collect::<Vec<_>>();
+    let prefix = match prefix.as_slice() {
+        [before @ .., Punctuation('(')] => before,
+        before => before,
+    };
+    let qualified = match prefix {
+        [before @ .., Word(app), Punctuation('.'), Word(run)]
+            if app.eq_ignore_ascii_case("Application") && run.eq_ignore_ascii_case("Run")
+                && !matches!(before.last(), Some(Punctuation('.' | '!'))) => true,
+        [before @ .., Word(run)] if run.eq_ignore_ascii_case("Run")
+            && !matches!(before.last(), Some(Punctuation('.' | '!'))) => false,
+        _ => return None,
+    };
+    if name.contains('!') {
+        return None;
+    }
+    Some((start + token.range.start..start + token.range.end, name.to_lowercase(), qualified))
+}
+
 fn definition_link(
     source: &ropey::Rope,
     offset: usize,
@@ -5802,7 +5836,7 @@ fn definition_link(
             target_selection_range: target,
         });
     }
-    let lookup = definition_use(&text, offset)?;
+    let literal = run_literal(&text, offset);
     let symbols = project_symbols(&text, offset, &context.project);
     let current = |symbol: &Symbol| {
         (
@@ -5816,6 +5850,37 @@ fn definition_link(
             to_lsp(&module.source, &symbol.range),
         )
     };
+    if let Some((origin, name, qualified)) = literal {
+        let receiver = if qualified { "application" } else { "run" };
+        if symbols.declaration(receiver).is_some() || symbols.procedures.contains_key(receiver) {
+            return None;
+        }
+        let (owner, member) = name.split_once('.').map_or((None, name.as_str()), |(m, p)| (Some(m), p));
+        let (uri, target) = if owner.is_none_or(|key| context.module_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(key)))
+            && let Some(symbol) = symbols.procedures.get(member).filter(|s| !s.property && !s.external)
+        {
+            current(symbol)
+        } else {
+            let candidates = context.project.iter().filter(|m| m.kind == ModuleKind::Standard
+                && owner.is_none_or(|key| m.name == key))
+                .filter_map(|module| {
+                    let symbol = module.public.get(member)?;
+                    if symbol.external || symbol.property { return None; }
+                    let source = module.source.to_string();
+                    callable_procedures(&source).iter().any(|(n, _, public)| *public && n == member)
+                        .then_some((module, symbol))
+                });
+            let (module, symbol) = unique(candidates)?;
+            external(module, symbol)
+        };
+        return Some(lsp_types::LocationLink {
+            origin_selection_range: Some(to_lsp(source, &origin)),
+            target_uri: uri.parse().ok()?,
+            target_range: target,
+            target_selection_range: target,
+        });
+    }
+    let lookup = definition_use(&text, offset)?;
     let module_link = |module: &ProjectDefinitions| {
         let line = module.source.to_string().lines().position(|line| {
             let line = line.trim_start();
@@ -7725,6 +7790,17 @@ End Function
         assert_eq!(class.target_range.start.line, 1);
         let form = link_at("Dim dialog As EntryForm", "EntryForm").unwrap();
         assert_eq!(form.target_uri.as_str(), "vba://project-module/5");
+        let dynamic = link_at(r#"Call Application.Run("Helpers.Build", 1)"#, "Build").unwrap();
+        assert_eq!(dynamic.target_uri.as_str(), "vba://project-module/1");
+        assert_eq!(dynamic.target_range.start.line, 2);
+        assert_eq!(link_at(r#"Run "Main""#, "Main").unwrap().target_uri.as_str(), "vba://current-module");
+        for arg in [r#"Application.Run "Build""#, r#"Application.Run "Helpers.Hidden""#,
+            r#"Application.Run "Helpers.Limit""#, r#"Application.Run "Helpers.Build" & suffix"#,
+            r#"Debug.Print "Helpers.Build""#, r#"other.Run "Helpers.Build""#,
+            r#"Application.Run "External.xlsm!Helpers.Build""#] {
+            let token = if arg.contains("Hidden") { "Hidden" } else if arg.contains("Limit") { "Limit" } else { "Build" };
+            assert!(link_at(arg, token).is_none(), "{arg}");
+        }
         let standard = link_at("Call Helpers.Build()", "Helpers").unwrap();
         assert_eq!(standard.target_uri.as_str(), "vba://project-module/1");
         let local = link_at("Dim Helpers As Object
