@@ -271,7 +271,8 @@ pub(super) fn render(
             } else if event.keystroke.key == "escape" {
                 editor.cancel_form_design_drag(cx)
             } else {
-                editor.nudge_form_control(&event.keystroke, window, cx)
+                editor.navigate_form_control(&event.keystroke, window, cx)
+                    || editor.nudge_form_control(&event.keystroke, window, cx)
             };
             if handled {
                 window.prevent_default();
@@ -454,6 +455,47 @@ impl SlideEditor {
         panel.form_canvas.in_front = true;
         panel.workspace.focus_designer(&panel.form_canvas.focus, window, cx);
         cx.notify();
+        true
+    }
+
+    fn navigate_form_control(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key.modifiers.number_of_modifiers() != 0 {
+            return false;
+        }
+        let read_only = self.is_read_only();
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return false };
+        let canvas = &panel.form_canvas;
+        if canvas.drag.is_some() || !canvas.focus.is_focused(window) || canvas.module != Some(panel.selected) {
+            return false;
+        }
+        // Follow the displayed root controls only. Container children may
+        // appear between them in the site's binary storage order.
+        let tiles = &canvas.tiles;
+        let current = tiles.iter().position(|tile| tile.site == panel.form_site);
+        let target = match key.key.as_str() {
+            "home" => tiles.first(),
+            "end" => tiles.last(),
+            "left" | "up" => current.map_or_else(|| tiles.last(), |i| tiles.get(i.saturating_sub(1))),
+            "right" | "down" => current.map_or_else(|| tiles.first(), |i| tiles.get(i + 1).or_else(|| tiles.last())),
+            "enter" if !read_only && current.is_some()
+                && panel.modules.get(panel.selected).is_some_and(|module| !module.read_only) =>
+            {
+                let site = panel.form_site;
+                self.open_form_default_handler(site, window, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        let Some(site) = target.map(|tile| tile.site) else { return false };
+        if panel.form_site != site {
+            panel.select_site(site, window, cx);
+            cx.notify();
+        }
         true
     }
 
@@ -670,6 +712,9 @@ mod tests {
         let project = writer::edit_form_controls(
             project, "UserForm1", &ControlEdit::Append(NewControl::CommandButton),
         ).unwrap();
+        let project = writer::edit_form_controls(
+            project, "UserForm1", &ControlEdit::Append(NewControl::CommandButton),
+        ).unwrap();
         let modules = inspect_project(project).unwrap();
         let index = modules.iter().position(|module| module.name == "UserForm1").unwrap();
         app.update(|cx| {
@@ -681,20 +726,31 @@ mod tests {
                 assert!(panel.select_module(index, window, cx));
                 panel.code.update(cx, |code, cx| code.set_value("' unsaved", window, cx));
                 let before = panel.modules[index].design.as_ref().unwrap().as_ref().unwrap().bytes.clone();
+                let next = gpui_kit::Keystroke::parse("right").unwrap();
+                let home = gpui_kit::Keystroke::parse("home").unwrap();
+                assert!(!editor.navigate_form_control(&next, window, cx));
                 let right = gpui_kit::Keystroke::parse("ctrl-right").unwrap();
                 let left = gpui_kit::Keystroke::parse("ctrl-left").unwrap();
                 assert!(!editor.nudge_form_control(&right, window, cx));
                 let start = point(px(20.), px(30.));
                 editor.begin_form_design_drag(0, 1., true, start, window, cx);
                 assert!(!editor.nudge_form_control(&right, window, cx));
+                assert!(!editor.navigate_form_control(&next, window, cx));
                 assert!(editor.cancel_form_design_drag(cx));
+                assert!(!editor.navigate_form_control(&right, window, cx));
+                assert!(editor.navigate_form_control(&next, window, cx));
+                assert!(editor.navigate_form_control(&next, window, cx));
+                assert_eq!(editor.wb().panels.vba_inspector.as_ref().unwrap().form_site, 1);
+                assert!(editor.navigate_form_control(&home, window, cx));
+                assert_eq!(editor.wb().panels.vba_inspector.as_ref().unwrap().form_site, 0);
                 assert!(editor.nudge_form_control(&right, window, cx));
                 let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
                 assert_ne!(panel.modules[index].design.as_ref().unwrap().as_ref().unwrap().bytes, before);
                 assert!(editor.nudge_form_control(&left, window, cx));
                 let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
                 assert_eq!(panel.modules[index].design.as_ref().unwrap().as_ref().unwrap().bytes, before);
-                editor.open_form_default_handler(0, window, cx);
+                let enter = gpui_kit::Keystroke::parse("enter").unwrap();
+                assert!(editor.navigate_form_control(&enter, window, cx));
                 let panel = editor.wb_mut().panels.vba_inspector.as_mut().unwrap();
                 let draft = panel.modules[index].draft.clone().unwrap();
                 assert!(draft.starts_with("' unsaved"));
