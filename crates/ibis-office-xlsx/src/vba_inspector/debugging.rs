@@ -504,7 +504,7 @@ fn modal_calls(
     for (pos, kind) in kinds.iter().enumerate() {
         if matches!(kind, EndLine | EndFile | Punctuation(':')) {
             let statement = &kinds[start..pos];
-            super::completion::track_new_receiver(&mut constructed, statement);
+            super::completion::track_new_receiver(&mut constructed, statement, |key| bindings.get(key).cloned().flatten());
             let call = match statement {
                 [Word(call), rest @ ..] if call.eq_ignore_ascii_case("call") => rest,
                 _ => statement,
@@ -2235,6 +2235,8 @@ End Sub
                 ("Call UserForm1.Show()", default),
                 ("userform1.show vbModal", true),
                 ("Call UserForm1.Show(1)", true),
+                ("Dim src As New UserForm1, dlg As Object\nSet dlg = src\ndlg.Show vbModal", true),
+                ("Dim src As New UserForm1, dlg As Object\nSet dlg = (src)\ndlg.Show vbModeless", false),
                 ("Dim dlg As Object\nSet dlg = New UserForm1\ndlg.Show", default),
                 ("Dim dlg As Variant, aliasDlg\nSet dlg = New UserForm1\nSet aliasDlg = dlg\nWith aliasDlg\n.Show vbModal\nEnd With", true),
                 ("Dim dlg As Object\nSet dlg = New UserForm1\nSet dlg = Nothing\ndlg.Show vbModal", false),

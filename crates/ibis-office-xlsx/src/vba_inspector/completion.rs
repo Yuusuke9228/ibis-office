@@ -3458,6 +3458,7 @@ fn assigned_object_kind(
 // the modal runner should guess which side of a branch was taken.
 pub(super) fn track_new_receiver(
     inferred: &mut BTreeMap<String, String>, statement: &[TokenKind<'_>],
+    declared: impl Fn(&str) -> Option<String>,
 ) {
     use TokenKind::{Operator, Punctuation, Word};
     let Some(Word(first)) = statement.first() else { return };
@@ -3474,7 +3475,11 @@ pub(super) fn track_new_receiver(
         [Word(new), Word(name)] if new.eq_ignore_ascii_case("New") => Some(name.to_lowercase()),
         [Word(new), Word(owner), Punctuation('.'), Word(name)] if new.eq_ignore_ascii_case("New") =>
             Some(format!("{owner}.{name}").to_lowercase()),
-        [Word(name)] => inferred.get(&name.to_lowercase()).cloned(),
+        [Word(name)] | [Punctuation('('), Word(name), Punctuation(')')] => {
+            let key = name.to_lowercase();
+            declared(&key).filter(|ty| ty != "object" && ty != "variant")
+                .or_else(|| inferred.get(&key).cloned())
+        }
         _ => None,
     };
     let key = variable.to_lowercase();
@@ -3511,7 +3516,13 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                     constructed.clear();
                 } else if is_word(first, "Set") || !constructed.is_empty() {
                     let statement: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
-                    track_new_receiver(&mut constructed, &statement);
+                    track_new_receiver(&mut constructed, &statement, |key| {
+                        let symbol: &Symbol = locals.get(key).or_else(|| result.globals.get(key))?;
+                        match &symbol.kind {
+                            Some(ReceiverType::Class(ty)) => Some(ty.clone()),
+                            _ => None,
+                        }
+                    });
                 }
                 if label > 0 || ["If", "ElseIf", "Else", "End", "Select", "Case", "For", "Next",
                     "Do", "Loop", "While", "Wend", "GoTo", "GoSub", "Resume", "Return"]
@@ -6800,6 +6811,11 @@ End Sub
                 })
         };
         let late = "Sub Main()\nDim item As Object, other\nSet item = New Report\nSet other = item\n";
+        let typed = "Sub Main(ByVal reportArg As Report)\nDim other As Object\n";
+        for expr in ["reportArg", "(reportArg)"] {
+            assert_eq!(labels(&format!("{typed}Set other = {expr}\nother.Owner.Works")), ["Worksheets"]);
+        }
+        assert!(labels(&format!("{typed}Set other = (reportArg) + 1\nother.Own")).is_empty());
         assert_eq!(labels(&format!("{late}other.Owner.Works")), ["Worksheets"]);
         assert!(labels(&format!("{late}Set item = Nothing\nitem.Own")).is_empty());
         assert!(labels(&format!("{late}If flag Then Set other = Nothing\nother.Own")).is_empty());
