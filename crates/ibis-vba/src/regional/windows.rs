@@ -23,6 +23,32 @@ use windows::{
 
 use super::{ClockConventions, DateOrder, DigitGrouping, LocaleConventions, Separators};
 
+pub(super) fn medium_date(serial: f64, hijri: bool) -> Option<String> {
+    use windows::{
+        Win32::System::{
+            Ole::{VarFormat, VARFORMAT_FIRST_DAY_SYSTEMDEFAULT, VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT,
+                VAR_CALENDAR_HIJRI, VAR_FORMAT_NOSUBSTITUTE},
+            Variant::{VARIANT, VT_DATE},
+        },
+        core::w,
+    };
+    let mut value = VARIANT::default();
+    // The initialized union carries a scalar DATE and owns no pointers.
+    // The format is fixed and the returned BSTR is owned by the caller.
+    let rendered = unsafe {
+        let data = &mut *value.Anonymous.Anonymous;
+        data.vt = VT_DATE;
+        data.Anonymous.date = serial;
+        VarFormat(
+            &value, w!("Medium Date"), VARFORMAT_FIRST_DAY_SYSTEMDEFAULT,
+            VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT,
+            VAR_FORMAT_NOSUBSTITUTE | if hijri { VAR_CALENDAR_HIJRI } else { 0 },
+        )
+    }.ok()?;
+    let result = String::from_utf16(&rendered).ok()?;
+    (!result.is_empty() && !result.eq_ignore_ascii_case("Medium Date")).then_some(result)
+}
+
 pub(super) fn hijri_adjustment() -> i8 {
     use windows::{
         Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
@@ -141,6 +167,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         .filter(|calendar| matches!(*calendar, CAL_JAPAN | CAL_TAIWAN))
         .map(|_| EraCalendar { locale_name: locale_name.clone() });
     Some(LocaleConventions {
+        system_profile: locale.is_none(),
         number: separators(
             text(LOCALE_SDECIMAL)?,
             text(LOCALE_STHOUSAND)?,
@@ -284,6 +311,19 @@ mod tests {
         ] {
             assert_eq!(parse_hijri_adjustment(value), offset);
         }
+    }
+
+    #[test]
+    fn medium_date_uses_automation_only_for_the_system_profile() {
+        let explicit = "es-ES".parse().unwrap();
+        let regional = super::super::Regional::from_locale(Some(&explicit));
+        assert_eq!(regional.system_medium_date(45_000.0), None);
+        let system = super::super::Regional::from_system_locale(None);
+        for serial in [2.0, 45_000.0, 45_001.0] {
+            let native = super::medium_date(serial, false).unwrap();
+            assert_eq!(crate::date::format_medium_date(serial, &system, true).unwrap(), native);
+        }
+        assert_ne!(system.system_medium_date(45_000.0), system.system_medium_date(45_001.0));
     }
 
     #[test]

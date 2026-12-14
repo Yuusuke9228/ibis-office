@@ -817,6 +817,10 @@ pub(crate) fn format_medium_date(
     windows_formats: bool,
 ) -> Result<String, Fault> {
     validate(serial)?;
+    #[cfg(windows)]
+    if windows_formats && let Some(text) = regional.system_medium_date(serial) {
+        return Ok(text);
+    }
     let date = calendar_day(serial)?;
     let (year, month, day) = if let Some(adjustment) = regional.hijri {
         crate::hijri::parts(date, adjustment).ok_or(OVERFLOW)?

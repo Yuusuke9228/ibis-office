@@ -80,6 +80,8 @@ struct LocaleConventions {
     medium_date_pattern: Option<RegionalDatePicture>,
     #[cfg(windows)]
     era_calendar: Option<windows::EraCalendar>,
+    #[cfg(windows)]
+    system_profile: bool,
     two_digit_year_max: Option<i32>,
     date_separator: String,
     time_separator: String,
@@ -731,6 +733,16 @@ impl Regional {
             ('İ', false) => Some('i'),
             _ => None,
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn system_medium_date(&self, serial: f64) -> Option<String> {
+        // OleAut32 always uses the user's locale. Never apply it to an
+        // explicitly selected workbook locale or captured test profile.
+        if !self.overrides.as_ref()?.system_profile {
+            return None;
+        }
+        windows::medium_date(serial, self.hijri.is_some())
     }
 
     pub(crate) fn format_medium_date_parts(
@@ -2745,6 +2757,8 @@ mod tests {
             date_patterns: Default::default(),
             #[cfg(windows)]
             era_calendar: None,
+            #[cfg(windows)]
+            system_profile: false,
             two_digit_year_max: Some(2049),
             date_separator: "-".into(),
             time_separator: ".".into(),
