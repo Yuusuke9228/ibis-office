@@ -610,6 +610,20 @@ impl OpenWorkbooks {
                             settings.numeric,
                         )?
                     }
+                    ("locked" | "formulahidden", []) => {
+                        if areas.iter().copied().map(range_count).sum::<u64>()
+                            > super::MAX_RANGE_INSPECT_CELLS
+                        {
+                            return Err(HostError::new(28, "VBA range inspection limit exceeded"));
+                        }
+                        let fallback = ibis_doc_model::CellStyle::default();
+                        super::range_protection_flag(
+                            sheet,
+                            &areas,
+                            model.default_style.as_ref().unwrap_or(&fallback),
+                            name,
+                        )
+                    }
                     ("numberformat" | "numberformatlocal", []) => {
                         if areas.iter().copied().map(range_count).sum::<u64>()
                             > super::MAX_RANGE_INSPECT_CELLS
@@ -635,7 +649,7 @@ impl OpenWorkbooks {
                             Value::Null
                         }
                     }
-                    ("text" | "numberformat" | "numberformatlocal", _) => {
+                    ("text" | "numberformat" | "numberformatlocal" | "locked" | "formulahidden", _) => {
                         return Err(HostError::new(
                             450,
                             "Range display properties take no arguments",
@@ -1464,6 +1478,8 @@ End Sub"#, "Query", &[]).unwrap();
     Worksheets(1).Name = "Data"
     Range("A1").Value2 = 12
     Range("B1").Formula = "=A1*2"
+    Range("A1").Locked = False
+    Range("B1").FormulaHidden = True
     Worksheets.Add(After:=Worksheets(1)).Name = "Private Data"
     Worksheets("Private Data").Range("A1").Value2 = "hidden data"
     Worksheets("Private Data").Visible = xlSheetVeryHidden
@@ -1502,6 +1518,9 @@ End Sub"#,
     Next found
     Set data = external.Worksheets("data")
     Debug.Print data.Range("B1").HasFormula, data.Range("A1").HasFormula, IsNull(data.Range("A1:B1").HasFormula)
+    Debug.Print data.Range("A1").Locked, data.Range("B1").FormulaHidden
+    Debug.Print IsNull(data.Range("A1,B1").Locked), IsNull(data.Range("A1:B1").FormulaHidden)
+    Debug.Print data.Range("Z1").Locked, data.Range("Z1").FormulaHidden
     Debug.Print data.Range("A1").MergeCells, data.Range("B1").MergeArea.Address
     Debug.Print data.Range("A1:B1").EntireColumn.Address, data.Range("A1").EntireRow.Address
     values = data.Range("A1:B1").Value2
@@ -1543,6 +1562,9 @@ End Sub"#,
                 "Dashboard.xlsm",
                 "Report.xlsm",
                 "True\tFalse\tTrue",
+                "False\tTrue",
+                "True\tTrue",
+                "True\tFalse",
                 "False\t$B$1",
                 "$A:$B\t$1:$1",
                 "12\t=A1*2\t$A$1:$B$1",

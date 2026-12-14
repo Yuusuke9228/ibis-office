@@ -6961,6 +6961,30 @@ fn merged_cell_state(sheet: &ibis_doc_model::Sheet, areas: &[CellRange]) -> Resu
     })
 }
 
+fn range_protection_flag(
+    sheet: &ibis_doc_model::Sheet,
+    areas: &[CellRange],
+    default_style: &ibis_doc_model::CellStyle,
+    name: &str,
+) -> Value {
+    let flag_at = |(row, column)| {
+        let style = sheet
+            .cell(row, column)
+            .and_then(|cell| sheet.styles.get(cell.style as usize))
+            .unwrap_or(default_style);
+        if name == "locked" {
+            !style.unlocked
+        } else {
+            style.formula_hidden
+        }
+    };
+    let mut flags = range_cells(areas).map(flag_at);
+    match flags.next() {
+        Some(first) if flags.all(|flag| flag == first) => Value::Boolean(first),
+        _ => Value::Null,
+    }
+}
+
 fn formula_state(sheet: &ibis_doc_model::Sheet, areas: &[CellRange]) -> Result<Value, HostError> {
     let (row, column) = (areas[0].first_row, areas[0].first_column);
     legacy_arrays::check_array_inspection_budget(sheet, areas.len())?;
@@ -11015,22 +11039,7 @@ impl Host for WorksheetHost<'_> {
                         .unwrap_or(default_style)
                 };
                 if matches!(name, "locked" | "formulahidden") {
-                    let flag_at = |row, column| {
-                        let style = cell_style(row, column);
-                        if name == "locked" {
-                            !style.unlocked
-                        } else {
-                            style.formula_hidden
-                        }
-                    };
-                    let first = flag_at(row, column);
-                    return Ok(Some(
-                        if range_cells(&areas).all(|(r, c)| flag_at(r, c) == first) {
-                            Value::Boolean(first)
-                        } else {
-                            Value::Null
-                        },
-                    ));
+                    return Ok(Some(range_protection_flag(sheet, &areas, default_style, name)));
                 }
                 let format_at = |row, column| cell_style(row, column).number_format.as_str();
                 let first_format = format_at(row, column);
