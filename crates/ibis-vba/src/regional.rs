@@ -891,16 +891,11 @@ impl Regional {
             Some(adjustment) => crate::hijri::parts(date, adjustment)?,
             None => (date.year(), date.month(), date.day()),
         };
-        let genitive_month = self.overrides.as_ref().and_then(|settings| {
+        let genitive_months = self.overrides.as_ref().and_then(|settings| {
             if self.hijri.is_some()
                 || !settings.alternative_months_are_genitive
-                || !picture.contains("MMMM")
+                || !picture.contains("MMM")
             {
-                return None;
-            }
-            let index = (month - 1) as usize;
-            let name = &settings.alternative_months[0][index];
-            if name.is_empty() || name == &settings.months[0][index] {
                 return None;
             }
             let mut has_numeric_day = false;
@@ -908,7 +903,7 @@ impl Regional {
                 has_numeric_day |= matches!(part, ProfilePicturePart::Field('d', 1 | 2));
                 Some(())
             })?;
-            has_numeric_day.then_some(name.as_str())
+            has_numeric_day.then_some(&settings.alternative_months)
         });
         format_profile_picture(picture, PROFILE_DATE_FIELDS, |text, token, width| {
             match (token, width) {
@@ -917,10 +912,16 @@ impl Regional {
                     &self.weekday_name(date.weekday().num_days_from_sunday(), width == 3),
                 ),
                 ('M' | 'L', 1 | 2) => write!(text, "{:0width$}", month).ok()?,
-                ('M', 3 | 4) => match genitive_month.filter(|_| width == 4) {
-                    Some(name) => text.push_str(name),
-                    None => text.push_str(&self.month_name(month, width == 3)),
-                },
+                ('M', 3 | 4) => {
+                    let abbreviated = width == 3;
+                    let name = genitive_months
+                        .map(|names| &names[usize::from(abbreviated)][(month - 1) as usize])
+                        .filter(|name| !name.is_empty());
+                    match name {
+                        Some(name) => text.push_str(name),
+                        None => text.push_str(&self.month_name(month, abbreviated)),
+                    }
+                }
                 ('L', 3 | 4) => {
                     let abbreviated = width == 3;
                     let name = self
@@ -3068,6 +3069,20 @@ mod tests {
             settings.format_profile_date(date, "d MMM yy").unwrap(),
             "7 ene. 24"
         );
+        settings.overrides.as_mut().unwrap().alternative_months[1][0] = "січ.".into();
+        assert_eq!(
+            settings.format_profile_date(date, "dd MMM yy").unwrap(),
+            "07 січ. 24"
+        );
+        assert_eq!(
+            settings.format_profile_date(date, "'dd' MMM yy").unwrap(),
+            "dd ene. 24"
+        );
+        assert_eq!(
+            settings.format_profile_date(date, "d LLL yyyy").unwrap(),
+            "7 ene. 2024"
+        );
+        settings.overrides.as_mut().unwrap().alternative_months[1][0].clear();
         settings.overrides.as_mut().unwrap().date_patterns =
             ["yy' year 'MMMM''dd", "dddd, d MMMM yyyy"].map(|s| s.to_owned().into());
         let custom = settings.format_date(date, false).unwrap();
