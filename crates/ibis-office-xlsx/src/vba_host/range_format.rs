@@ -212,7 +212,7 @@ pub(super) const XL_UNDERLINES: [(&str, i32, CellUnderline); 5] = [
     ),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RangeFormat {
     Font,
     Interior,
@@ -327,6 +327,100 @@ fn read_style(
     })
 }
 
+pub(super) fn read_range_style(
+    sheet: &ibis_doc_model::Sheet,
+    areas: &[CellRange],
+    default: &CellStyle,
+    property: RangeStyleProperty,
+) -> Result<Value, HostError> {
+    let default_value = property.value(default);
+    let mut common = None;
+    let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
+    for &area in areas {
+        let cells = sheet.cells_in_rows(area.first_row, area.last_row);
+        remaining = remaining
+            .checked_sub(cells.len())
+            .ok_or_else(|| HostError::new(28, "VBA format inspection limit exceeded"))?;
+        let mut stored = 0;
+        for cell in cells
+            .iter()
+            .filter(|cell| (area.first_column..=area.last_column).contains(&cell.column))
+        {
+            let value =
+                property.value(sheet.styles.get(cell.style as usize).unwrap_or(default));
+            if common.as_ref().is_some_and(|prior| *prior != value) {
+                return Ok(Value::Null);
+            }
+            common = Some(value);
+            stored += 1;
+        }
+        if stored < range_count(area) {
+            if common.as_ref().is_some_and(|prior| *prior != default_value) {
+                return Ok(Value::Null);
+            }
+            common = Some(default_value.clone());
+        }
+    }
+    Ok(common.unwrap_or(default_value))
+}
+
+pub(super) fn read_range_format(
+    sheet: &ibis_doc_model::Sheet,
+    workbook: Option<&ibis_doc_model::Workbook>,
+    areas: &[CellRange],
+    kind: RangeFormat,
+    name: &str,
+) -> Result<Option<Value>, HostError> {
+    if areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
+        return Err(HostError::new(28, "VBA range inspection limit exceeded"));
+    }
+    let builtin = CellStyle::default();
+    let default = workbook.and_then(|book| book.default_style.as_ref()).unwrap_or(&builtin);
+    let default_font = default
+        .font
+        .as_deref()
+        .or_else(|| sheet.styles.first().and_then(|style| style.font.as_deref()))
+        .unwrap_or("游ゴシック");
+    let mut values = range_cells(areas).map(|(row, column)| {
+        let style = sheet
+            .cell(row, column)
+            .and_then(|cell| sheet.styles.get(cell.style as usize))
+            .unwrap_or(default);
+        if matches!(kind, RangeFormat::Font) && name == "colorindex" {
+            let index = match style.font_color_index {
+                Some(64) => -4105,
+                Some(index @ 8..=63) => i32::from(index) - 7,
+                _ => workbook?.nearest_legacy_color(style.color)? as i32,
+            };
+            return Some(Value::Long(index));
+        }
+        if matches!(kind, RangeFormat::Interior) && name == "colorindex" {
+            let index = match (style.fill_index, style.fill) {
+                (Some(65), _) => -4105,
+                (Some(index @ 8..=63), _) => i32::from(index) - 7,
+                (_, None) => XL_COLOR_INDEX_NONE,
+                (_, Some(color)) => {
+                    let book = workbook?;
+                    book.nearest_legacy_color(color)? as i32
+                }
+            };
+            return Some(Value::Long(index));
+        }
+        read_style(kind, name, style, default_font)
+    });
+    let first = values.next().flatten();
+    Ok(if values.any(|value| value != first) {
+        Some(Value::Null)
+    } else if name == "themecolor" && first == Some(Value::Null) {
+        return Err(HostError::new(
+            1004,
+            "The range has no readable theme color",
+        ));
+    } else {
+        first
+    })
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn range_style_property(
         &self,
@@ -343,35 +437,7 @@ impl WorksheetHost<'_> {
             .as_ref()
             .and_then(|book| book.default_style.as_ref())
             .unwrap_or(&fallback);
-        let default_value = property.value(default);
-        let mut common = None;
-        let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
-        for &area in areas {
-            let cells = sheet.cells_in_rows(area.first_row, area.last_row);
-            remaining = remaining
-                .checked_sub(cells.len())
-                .ok_or_else(|| HostError::new(28, "VBA format inspection limit exceeded"))?;
-            let mut stored = 0;
-            for cell in cells
-                .iter()
-                .filter(|cell| (area.first_column..=area.last_column).contains(&cell.column))
-            {
-                let value =
-                    property.value(sheet.styles.get(cell.style as usize).unwrap_or(default));
-                if common.as_ref().is_some_and(|prior| *prior != value) {
-                    return Ok(Value::Null);
-                }
-                common = Some(value);
-                stored += 1;
-            }
-            if stored < range_count(area) {
-                if common.as_ref().is_some_and(|prior| *prior != default_value) {
-                    return Ok(Value::Null);
-                }
-                common = Some(default_value.clone());
-            }
-        }
-        Ok(common.unwrap_or(default_value))
+        read_range_style(sheet, areas, default, property)
     }
 
     pub(super) fn set_range_style_property(
@@ -519,57 +585,7 @@ impl WorksheetHost<'_> {
         let base = self.sheet(range.worksheet)?;
         let applied = if display { self.effective_format(base)? } else { None };
         let sheet = applied.as_ref().map_or(base, |(sheet, _)| sheet);
-        let builtin = CellStyle::default();
-        let default = self
-            .staged
-            .presentation()
-            .workbook
-            .as_ref()
-            .and_then(|book| book.default_style.as_ref())
-            .unwrap_or(&builtin);
-        let default_font = default
-            .font
-            .as_deref()
-            .or_else(|| sheet.styles.first().and_then(|style| style.font.as_deref()))
-            .unwrap_or("游ゴシック");
-        let mut values = range_cells(&range.areas).map(|(row, column)| {
-            let style = sheet
-                .cell(row, column)
-                .and_then(|cell| sheet.styles.get(cell.style as usize))
-                .unwrap_or(default);
-            if matches!(kind, RangeFormat::Font) && name == "colorindex" {
-                let index = match style.font_color_index {
-                    Some(64) => -4105,
-                    Some(index @ 8..=63) => i32::from(index) - 7,
-                    _ => self.staged.presentation().workbook.as_ref()?.nearest_legacy_color(style.color)? as i32,
-                };
-                return Some(Value::Long(index));
-            }
-            if matches!(kind, RangeFormat::Interior) && name == "colorindex" {
-                let index = match (style.fill_index, style.fill) {
-                    (Some(65), _) => -4105,
-                    (Some(index @ 8..=63), _) => i32::from(index) - 7,
-                    (_, None) => XL_COLOR_INDEX_NONE,
-                    (_, Some(color)) => {
-                        let book = self.staged.presentation().workbook.as_ref()?;
-                        book.nearest_legacy_color(color)? as i32
-                    }
-                };
-                return Some(Value::Long(index));
-            }
-            read_style(kind, name, style, default_font)
-        });
-        let first = values.next().flatten();
-        Ok(if values.any(|value| value != first) {
-            Some(Value::Null)
-        } else if name == "themecolor" && first == Some(Value::Null) {
-            return Err(HostError::new(
-                1004,
-                "The range has no readable theme color",
-            ));
-        } else {
-            first
-        })
+        read_range_format(sheet, self.staged.presentation().workbook.as_deref(), &range.areas, kind, name)
     }
 
     pub(super) fn set_range_format_member(

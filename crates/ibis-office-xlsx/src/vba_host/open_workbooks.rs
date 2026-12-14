@@ -6,6 +6,7 @@ use std::sync::Arc;
 use ibis_doc_model::{CellRange, Presentation, Sheet, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
+use super::range_format::{RangeFormat, RangeStyleProperty, read_range_format, read_range_style};
 use super::defined_names::{
     name_formula, name_item, names_indices, qualified_name, range_name_in_scope,
     resolve_name_range, unknown_name,
@@ -80,6 +81,7 @@ enum ObjectKind {
     Worksheets,
     Worksheet(usize),
     Protection(usize),
+    Format(ObjectHandle, RangeFormat),
     Names(Option<usize>),
     Name(usize),
     Areas(ObjectHandle),
@@ -94,6 +96,7 @@ impl ObjectKind {
             Self::Worksheets => "Worksheets",
             Self::Worksheet(_) => "Worksheet",
             Self::Protection(_) => "Protection",
+            Self::Format(_, kind) => kind.name(),
             Self::Names(_) => "Names",
             Self::Name(_) => "Name",
             Self::Areas(_) => "Areas",
@@ -509,6 +512,16 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
+            ObjectKind::Format(parent, kind) => {
+                if !args.is_empty() {
+                    return Err(HostError::new(450, "Cell format properties take no arguments"));
+                }
+                if name == "parent" {
+                    return Ok(Some(Value::Object(parent)));
+                }
+                let (index, areas) = self.areas_parent(parent)?;
+                return read_range_format(sheet(state, index)?, Some(model), &areas, kind, name);
+            }
             ObjectKind::Protection(index) => {
                 return super::protection::read_option(sheet(state, index)?, name, args);
             }
@@ -649,6 +662,20 @@ impl OpenWorkbooks {
                             model.date1904,
                             settings.numeric,
                         )?
+                    }
+                    ("font" | "interior", []) => {
+                        let kind = if name == "font" { RangeFormat::Font } else { RangeFormat::Interior };
+                        self.register(book, ObjectKind::Format(handle, kind))?
+                    }
+                    ("font" | "interior", _) => {
+                        return Err(HostError::new(450, "Range format takes no arguments"));
+                    }
+                    _ if let Some(property) = RangeStyleProperty::from_member(name) => {
+                        if !args.is_empty() {
+                            return Err(HostError::new(450, "Range property takes no arguments"));
+                        }
+                        let fallback = ibis_doc_model::CellStyle::default();
+                        read_range_style(sheet, &areas, model.default_style.as_ref().unwrap_or(&fallback), property)?
                     }
                     ("locked" | "formulahidden", []) => {
                         if areas.iter().copied().map(range_count).sum::<u64>()
@@ -1495,6 +1522,34 @@ End Sub"#);
         let output = run_workbook_macro(&mut local, id, &code, "Query", &[]).unwrap();
         assert_eq!(output.immediate_output, expected);
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_keep_external_format_objects_read_only() {
+        assert_external_query(
+            r#"
+    Range("A1:B1").Font.Bold = True
+    Range("A1").Font.Italic = True
+    Range("A1").Interior.Color = RGB(10, 20, 30)
+    Range("A1").HorizontalAlignment = xlCenter
+    Range("A1").WrapText = True
+"#,
+            r#"
+    Dim style As Object
+    Set style = data.Range("A1:B1").Font
+    Debug.Print style.Bold, IsNull(style.Italic), style.Parent.Address
+    Debug.Print data.Range("A1").Interior.Color = RGB(10, 20, 30)
+    Debug.Print data.Range("A1").HorizontalAlignment = xlCenter, IsNull(data.Range("A1:B1").WrapText)
+    On Error Resume Next
+    style.Bold = False
+    Debug.Print Err.Number, style.Bold
+    Err.Clear
+    book.Close False
+    Debug.Print style.Bold
+    Debug.Print Err.Number
+"#,
+            &["True\tTrue\t$A$1:$B$1", "True", "True\tTrue", "1004\tTrue", "91"],
+        );
     }
 
     #[test]
