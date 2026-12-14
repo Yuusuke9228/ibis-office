@@ -16,7 +16,7 @@ pub(super) const TABLE_BASE: u64 = COLLECTION_BASE + MAX_RANGE_OBJECTS as u64;
 #[path = "list_objects/create.rs"]
 mod create;
 #[path = "list_objects/parts.rs"]
-mod parts;
+pub(super) mod parts;
 #[path = "list_objects/totals.rs"]
 pub(crate) mod totals;
 #[path = "list_objects/style.rs"]

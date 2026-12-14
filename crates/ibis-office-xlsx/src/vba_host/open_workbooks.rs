@@ -6,6 +6,7 @@ use std::sync::Arc;
 use ibis_doc_model::{CellRange, Presentation, Sheet, SlideId};
 use ibis_vba::{HostError, ObjectHandle, Value};
 
+use super::list_objects::parts::{self, Kind as TablePart, PartValue};
 use super::range_notes::{self, NoteKey};
 use super::range_format::{RangeFormat, RangeStyleProperty, read_range_format, read_range_style};
 use super::defined_names::{
@@ -89,6 +90,7 @@ enum ObjectKind {
     Hyperlink(usize, CellRange),
     ListObjects(usize),
     ListObject(usize, usize),
+    Part(usize, usize, TablePart),
     Comments(usize),
     Comment(usize, NoteKey),
     Validation(ObjectHandle),
@@ -117,6 +119,7 @@ impl ObjectKind {
             Self::Hyperlink(..) => "Hyperlink",
             Self::ListObjects(_) => "ListObjects",
             Self::ListObject(..) => "ListObject",
+            Self::Part(_, _, part) => part.class(),
             Self::Comments(_) => "Comments",
             Self::Comment(..) => "Comment",
             Self::Validation(_) => "Validation",
@@ -547,11 +550,23 @@ impl OpenWorkbooks {
                 ("count" | "parent", _) => return Err(HostError::new(450, "Invalid ListObjects arguments")),
                 _ => return Ok(None),
             },
+            ObjectKind::Part(index, position, part) => match (name, args) {
+                ("parent", []) => self.register(book, ObjectKind::ListObject(index, position))?,
+                ("add" | "delete", _) => return Err(self.read_only(handle)),
+                _ => return self.read_table_part(book, index, position, part, name, args),
+            },
             ObjectKind::ListObject(index, position) => {
                 let table = &sheet(state, index)?.tables[position];
                 match (name, args) {
                     ("name", []) => Value::Text(table.object_name().to_owned()),
                     ("displayname", []) => Value::Text(table.name.clone()),
+                    ("listrows" | "listcolumns", args) => {
+                        let part = if name == "listrows" { TablePart::Rows } else { TablePart::Columns };
+                        if !args.is_empty() {
+                            return self.read_table_part(book, index, position, part, "item", args);
+                        }
+                        self.register(book, ObjectKind::Part(index, position, part))?
+                    }
                     ("showheaders", []) => Value::Boolean(table.header_rows != 0),
                     ("showtotals", []) => Value::Boolean(table.totals_rows != 0),
                     ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
@@ -1084,6 +1099,24 @@ impl OpenWorkbooks {
         self.register(book, ObjectKind::Hyperlink(index, *area))
     }
 
+    fn read_table_part(
+        &mut self,
+        book: ObjectHandle,
+        index: usize,
+        position: usize,
+        part: TablePart,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let table = &sheet(self.book(book)?, index)?.tables[position];
+        Ok(Some(match parts::read_part(table, part, name, args)? {
+            PartValue::Item(kind) => self.register(book, ObjectKind::Part(index, position, kind))?,
+            PartValue::Area(area) => self.register(book, cell_range(index, Arc::from([area])))?,
+            PartValue::Scalar(value) => value,
+            PartValue::Unknown => return Ok(None),
+        }))
+    }
+
     fn table_item(&mut self, book: ObjectHandle, index: usize, args: &[Value]) -> Result<Value, HostError> {
         let position = super::list_objects::table_index(&sheet(self.book(book)?, index)?.tables, args)?;
         self.register(book, ObjectKind::ListObject(index, position))
@@ -1196,7 +1229,7 @@ impl OpenWorkbooks {
         let member = match (self.class(handle), args) {
             (Some("Range"), []) => "value",
             (Some("Name"), []) => "value",
-            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders" | "Comments" | "Hyperlinks" | "ListObjects"), _) => "item",
+            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders" | "Comments" | "Hyperlinks" | "ListObjects" | "ListRows" | "ListColumns"), _) => "item",
             _ => return Ok(None),
         };
         self.member(handle, member, args, ReadSettings::default())
@@ -1218,6 +1251,14 @@ impl OpenWorkbooks {
         let kinds: Vec<_> = match kind {
             ObjectKind::Hyperlinks(index, parent) => self.link_areas(book, index, parent)?
                 .into_iter().map(|area| ObjectKind::Hyperlink(index, area)).collect(),
+            ObjectKind::Part(index, position, part) if part.is_collection() => {
+                let table = &sheet(self.book(book)?, index)?.tables[position];
+                let count = parts::part_count(table, part)?;
+                if count as usize > MAX_OBJECTS {
+                    return Err(HostError::new(28, "Too many external table parts to enumerate"));
+                }
+                (0..count).map(|n| ObjectKind::Part(index, position, part.at(n))).collect()
+            }
             ObjectKind::ListObjects(index) => (0..sheet(self.book(book)?, index)?.tables.len())
                 .map(|position| ObjectKind::ListObject(index, position)).collect(),
             ObjectKind::Comments(index) => {
@@ -1879,7 +1920,17 @@ End Sub"#);
         Debug.Print t Is data.Range("B3").ListObject, t.Parent Is data
     Next
     Set t = tables.Item(Index:=1)
+    Dim column As ListColumn, row As ListRow
+    Set column = t.ListColumns("code")
+    Debug.Print column.Index, column.DataBodyRange.Address, column.Parent Is t
+    Debug.Print t.ListColumns(1).Name, t.ListRows.Count, t.ListRows(1).Range.Value2
+    For Each row In t.ListRows
+        Debug.Print row.Index, row.Range.Address
+    Next
     On Error Resume Next
+    column.Delete
+    Debug.Print Err.Number
+    Err.Clear
     t.Unlist
     Debug.Print Err.Number, tables.Count
     Err.Clear
@@ -1890,7 +1941,8 @@ End Sub"#);
     Debug.Print t.Name
     Debug.Print Err.Number
 "#,
-            &["1\tSales\t$B$2:$B$4", "$B$2\t$B$3:$B$4\t42", "True\tTrue", "1004\t1", "9", "91"],
+            &["1\tSales\t$B$2:$B$4", "$B$2\t$B$3:$B$4\t42", "True\tTrue",
+              "1\t$B$3:$B$4\tTrue", "Code\t2\t42", "1\t$B$3", "2\t$B$4", "1004", "1004\t1", "9", "91"],
         );
     }
 

@@ -37,7 +37,7 @@ impl Kind {
         matches!(self, Self::Columns | Self::Rows)
     }
 
-    fn at(self, index: u32) -> Self {
+    pub(crate) fn at(self, index: u32) -> Self {
         match self {
             Self::Columns | Self::Column(_) => Self::Column(index),
             Self::Rows | Self::Row(_) => Self::Row(index),
@@ -180,18 +180,7 @@ impl WorksheetHost<'_> {
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         let (worksheet, table_index, table) = self.table_from_handle(ObjectHandle(part.table))?;
-        let body = table_member_range(table, "databodyrange")?;
-        let columns = matches!(part.kind, Kind::Columns | Kind::Column(_));
-        let count = if columns {
-            column_count(table)?
-        } else {
-            body.map_or(0, |body| body.last_row - body.first_row + 1)
-        };
-        if let Kind::Column(index) | Kind::Row(index) = part.kind
-            && index >= count
-        {
-            return Err(invalid_index());
-        }
+        let count = part_count(table, part.kind)?;
         let value = match (part.kind, member, arguments) {
             (_, "parent", []) => Value::Object(ObjectHandle(part.table)),
             (_, "application", []) => Value::Object(APPLICATION_OBJECT),
@@ -248,78 +237,12 @@ impl WorksheetHost<'_> {
                 self.edit_table_row(worksheet, table_index, table, index, None)?;
                 Value::Empty
             }
-            (Kind::Columns | Kind::Rows, "count", []) => Value::Long(count as i32),
-            (Kind::Columns | Kind::Rows, "item", [] | [Value::Missing]) => {
-                return Err(HostError::new(449, "Item requires Index"));
-            }
-            (Kind::Columns | Kind::Rows, "item", [value]) => {
-                let index = match value {
-                    Value::Text(name) if columns => {
-                        let name = name.to_lowercase();
-                        table
-                            .columns
-                            .iter()
-                            .position(|column| column.to_lowercase() == name)
-                            .ok_or_else(invalid_index)? as u32
-                    }
-                    value => part_index(value)?,
-                };
-                if index >= count {
-                    return Err(invalid_index());
-                }
-                self.ranges.tables.parts.object(TablePart {
-                    table: part.table,
-                    kind: part.kind.at(index),
-                })?
-            }
-            (Kind::Column(index) | Kind::Row(index), "index", []) => Value::Long(index as i32 + 1),
-            (Kind::Column(index), "name", []) => Value::Text(table.columns[index as usize].clone()),
-            (Kind::Column(index), "totalscalculation", []) => Value::Long(super::totals::calculation(table, index)),
-            (Kind::Column(index), "range" | "databodyrange" | "total", []) => {
-                let area = match member {
-                    "range" => Some(table.range),
-                    "total" => super::table_member_range(table, "totalsrowrange")?,
-                    _ => body,
-                };
-                let Some(area) = area else {
-                    return Ok(Some(Value::Nothing));
-                };
-                let column = area.first_column + index;
-                return self.register_range(
-                    worksheet,
-                    Arc::from([CellRange {
-                        first_column: column,
-                        last_column: column,
-                        ..area
-                    }]),
-                    RangeView::Cells,
-                );
-            }
-            (Kind::Row(index), "range", []) => {
-                let area = body.ok_or_else(invalid_index)?;
-                let row = area.first_row + index;
-                return self.register_range(
-                    worksheet,
-                    Arc::from([CellRange {
-                        first_row: row,
-                        last_row: row,
-                        ..area
-                    }]),
-                    RangeView::Cells,
-                );
-            }
-            (
-                _,
-                "parent" | "application" | "creator" | "count" | "item" | "index" | "name"
-                | "range" | "databodyrange",
-                [_first, ..],
-            ) => {
-                return Err(HostError::new(
-                    450,
-                    "Wrong number of table row or column arguments",
-                ));
-            }
-            _ => return Ok(None),
+            _ => match read_part(table, part.kind, member, arguments)? {
+                PartValue::Scalar(value) => value,
+                PartValue::Item(kind) => self.ranges.tables.parts.object(TablePart { table: part.table, kind })?,
+                PartValue::Area(area) => return self.register_range(worksheet, Arc::from([area]), RangeView::Cells),
+                PartValue::Unknown => return Ok(None),
+            },
         };
         Ok(Some(value))
     }
@@ -591,6 +514,105 @@ impl WorksheetHost<'_> {
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
     }
+}
+
+pub(crate) enum PartValue {
+    Scalar(Value),
+    Item(Kind),
+    Area(CellRange),
+    Unknown,
+}
+
+pub(crate) fn part_count(table: &SheetTable, kind: Kind) -> Result<u32, HostError> {
+    let body = table_member_range(table, "databodyrange")?;
+    let columns = matches!(kind, Kind::Columns | Kind::Column(_));
+    let count = if columns {
+        column_count(table)?
+    } else {
+        body.map_or(0, |body| body.last_row - body.first_row + 1)
+    };
+    if let Kind::Column(index) | Kind::Row(index) = kind
+        && index >= count
+    {
+        return Err(invalid_index());
+    }
+    Ok(count)
+}
+
+pub(crate) fn read_part(
+    table: &SheetTable,
+    kind: Kind,
+    member: &str,
+    arguments: &[Value],
+) -> Result<PartValue, HostError> {
+    let count = part_count(table, kind)?;
+    let body = table_member_range(table, "databodyrange")?;
+    let value = match (kind, member, arguments) {
+        (Kind::Columns | Kind::Rows, "count", []) => Value::Long(count as i32),
+        (Kind::Columns | Kind::Rows, "item", [] | [Value::Missing]) => {
+            return Err(HostError::new(449, "Item requires Index"));
+        }
+        (Kind::Columns | Kind::Rows, "item", [value]) => {
+            let index = match value {
+                Value::Text(name) if kind == Kind::Columns => {
+                    let name = name.to_lowercase();
+                    table
+                        .columns
+                        .iter()
+                        .position(|column| column.to_lowercase() == name)
+                        .ok_or_else(invalid_index)? as u32
+                }
+                value => part_index(value)?,
+            };
+            if index >= count {
+                return Err(invalid_index());
+            }
+            return Ok(PartValue::Item(kind.at(index)));
+        }
+        (Kind::Column(index) | Kind::Row(index), "index", []) => Value::Long(index as i32 + 1),
+        (Kind::Column(index), "name", []) => Value::Text(table.columns[index as usize].clone()),
+        (Kind::Column(index), "totalscalculation", []) => {
+            Value::Long(super::totals::calculation(table, index))
+        }
+        (Kind::Column(index), "range" | "databodyrange" | "total", []) => {
+            let area = match member {
+                "range" => Some(table.range),
+                "total" => super::table_member_range(table, "totalsrowrange")?,
+                _ => body,
+            };
+            let Some(area) = area else {
+                return Ok(PartValue::Scalar(Value::Nothing));
+            };
+            let column = area.first_column + index;
+            return Ok(PartValue::Area(CellRange {
+                first_column: column,
+                last_column: column,
+                ..area
+            }));
+        }
+        (Kind::Row(index), "range", []) => {
+            let area = body.ok_or_else(invalid_index)?;
+            let row = area.first_row + index;
+            return Ok(PartValue::Area(CellRange {
+                first_row: row,
+                last_row: row,
+                ..area
+            }));
+        }
+        (
+            _,
+            "parent" | "application" | "creator" | "count" | "item" | "index" | "name" | "range"
+            | "databodyrange",
+            [_first, ..],
+        ) => {
+            return Err(HostError::new(
+                450,
+                "Wrong number of table row or column arguments",
+            ));
+        }
+        _ => return Ok(PartValue::Unknown),
+    };
+    Ok(PartValue::Scalar(value))
 }
 
 fn column_count(table: &SheetTable) -> Result<u32, HostError> {
