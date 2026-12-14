@@ -6956,9 +6956,16 @@ impl WorksheetHost<'_> {
         };
         result.map_err(|error| HostError::new(1004, error.to_string()))?;
         if !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == CalcMode::Manual)
-            && let Some(Command::Sheet(SheetCommand::SetCells { edits, .. })) = commands.first()
         {
-            self.project_edits.extend(edits.iter().map(|edit| (worksheet, edit.row, edit.column)));
+            match commands.first() {
+                Some(Command::Sheet(SheetCommand::SetCells { edits, .. })) => {
+                    self.project_edits.extend(edits.iter().map(|edit| (worksheet, edit.row, edit.column)));
+                }
+                Some(Command::Sheet(SheetCommand::SetLegacyArray { range, .. })) => {
+                    self.project_edits.push((worksheet, range.first_row, range.first_column));
+                }
+                _ => {}
+            }
         }
         self.commands.extend(commands);
         self.writes += count;

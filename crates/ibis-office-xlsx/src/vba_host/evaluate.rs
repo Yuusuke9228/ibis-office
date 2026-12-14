@@ -136,6 +136,22 @@ fn contains_project_call(formula: &str, names: &std::collections::BTreeSet<Strin
     false
 }
 
+// A legacy CSE range broadcasts singleton axes. Uncovered cells of
+// a larger destination receive #N/A, just like native fixed arrays.
+fn fixed_formula_item(value: &Value, row: u32, column: u32) -> Result<Value, HostError> {
+    let Value::Array(array) = value else { return Ok(value.clone()) };
+    let index = |(low, high): (i32, i32), delta: u32| {
+        if low == high { Some(low) } else { low.checked_add(delta as i32) }
+    };
+    let item = match *array.bounds() {
+        [x] => index(x, column).and_then(|col| array.value_at(&[col])),
+        [y, x] => index(y, row).zip(index(x, column))
+            .and_then(|(r, c)| array.value_at(&[r, c])),
+        _ => return Err(HostError::new(1004, "Expected a one- or two-dimensional formula result")),
+    };
+    Ok(item.unwrap_or(Value::Error(2042)))
+}
+
 type FormulaRequests = Vec<(super::ObjectHandle, String)>;
 
 #[derive(Default)]
@@ -177,7 +193,9 @@ impl WorksheetHost<'_> {
         if let Some(plan) = &self.calculating_project {
             let &(sheet, row, col) = plan.cells.get(plan.current)
                 .ok_or_else(|| HostError::new(1004, "Missing worksheet caller"))?;
-            return self.register_range(sheet, std::sync::Arc::from([corners(row, col, row, col)]), RangeView::Cells);
+            let area = self.sheet(sheet)?.legacy_array_regions.get(&(row, col)).copied()
+                .unwrap_or_else(|| corners(row, col, row, col));
+            return self.register_range(sheet, std::sync::Arc::from([area]), RangeView::Cells);
         }
         if self.auto_macro_context {
             return Ok(Some(Value::Text(self.book_name.clone())));
@@ -257,7 +275,7 @@ impl WorksheetHost<'_> {
                 if areas.as_ref().is_some_and(|ranges| !ranges.iter().any(|area| area.contains_cell(row, column))) {
                     continue;
                 }
-                if !contains_project_call(formula, &names) || data.legacy_array_regions.contains_key(&(row, column)) || data.spills.get(&(row, column)).is_some_and(|&area| super::active_spill(data, (row, column), area)) {
+                if !contains_project_call(formula, &names) || data.spills.get(&(row, column)).is_some_and(|&area| super::active_spill(data, (row, column), area)) {
                     if !refresh_dependents { native.push((row, column)); }
                     continue;
                 }
@@ -403,37 +421,47 @@ impl WorksheetHost<'_> {
         for ((sheet, row, column), result) in cells.iter().copied().zip(results) {
             let Some(result) = result else { continue };
             let data = self.sheet(sheet)?;
-            let mut cell = data.cell(row, column).cloned()
-                .ok_or_else(|| HostError::new(1004, "Missing project formula cell"))?;
-            let value = match super::cell_input(result, "value2", date1904, (row, column))? {
-                CellInput::Value(value) => value,
-                CellInput::Clear => CellValue::Number(0.0),
-                CellInput::Formula(_) => return Err(HostError::new(1004, "Invalid formula cache result")),
-            };
-            if let CellValue::Text(text) = &value {
-                bytes = bytes.saturating_add(text.len());
-                if bytes > super::MAX_CELL_TEXT_BYTES {
-                    return Err(HostError::new(14, "VBA cell text budget exceeded"));
+            let area = data.legacy_array_regions.get(&(row, column)).copied()
+                .unwrap_or_else(|| corners(row, column, row, column));
+            if super::range_count(area) > (super::MAX_CELL_WRITES - self.writes - count) as u64 {
+                return Err(HostError::new(7, "Project formula output exceeds the VBA cell limit"));
+            }
+            for row in area.first_row..=area.last_row {
+                for column in area.first_column..=area.last_column {
+                    let mut cell = data.cell(row, column).cloned()
+                        .ok_or_else(|| HostError::new(1004, "Missing project formula cell"))?;
+                    let item = fixed_formula_item(&result, row - area.first_row, column - area.first_column)?;
+                    let value = match super::cell_input(item, "value2", date1904, (row, column))? {
+                        CellInput::Value(value) => value,
+                        CellInput::Clear => CellValue::Number(0.0),
+                        CellInput::Formula(_) => return Err(HostError::new(1004, "Invalid formula cache result")),
+                    };
+                    if let CellValue::Text(text) = &value {
+                        bytes = bytes.saturating_add(text.len());
+                        if bytes > super::MAX_CELL_TEXT_BYTES {
+                            return Err(HostError::new(14, "VBA cell text budget exceeded"));
+                        }
+                    }
+                    let style = data.styles.get(cell.style as usize)
+                        .ok_or_else(|| HostError::new(1004, "Missing project formula style"))?;
+                    cell.kind = CellKind::of(&value);
+                    cell.text = display_text(&value, style, date1904);
+                    cell.value = value;
+                    if patches.last().is_none_or(|patch| patch.slide != sheet) {
+                        patches.push(SheetPatch {
+                            slide: sheet, cells: Vec::new(), styles: None, images: Vec::new(),
+                            pending_formula_calculations: None,
+                        });
+                    }
+                    let patch = patches.last_mut().expect("current worksheet patch");
+                    patch.cells.push(CellSlot { row, column, cell: Some(cell) });
+                    if data.formula_calculation_is_pending(row, column) {
+                        let pending = patch.pending_formula_calculations.get_or_insert_with(|| data.pending_formula_calculations.clone());
+                        std::sync::Arc::make_mut(pending).remove(&(row, column));
+                    }
+                    count += 1;
                 }
             }
-            let style = data.styles.get(cell.style as usize)
-                .ok_or_else(|| HostError::new(1004, "Missing project formula style"))?;
-            cell.kind = CellKind::of(&value);
-            cell.text = display_text(&value, style, date1904);
-            cell.value = value;
-            if patches.last().is_none_or(|patch| patch.slide != sheet) {
-                patches.push(SheetPatch {
-                    slide: sheet, cells: Vec::new(), styles: None, images: Vec::new(),
-                    pending_formula_calculations: None,
-                });
-            }
-            let patch = patches.last_mut().expect("current worksheet patch");
-            patch.cells.push(CellSlot { row, column, cell: Some(cell) });
-            if data.formula_calculation_is_pending(row, column) {
-                let pending = patch.pending_formula_calculations.get_or_insert_with(|| data.pending_formula_calculations.clone());
-                std::sync::Arc::make_mut(pending).remove(&(row, column));
-            }
-            count += 1;
         }
         if patches.is_empty() { return Ok(()) }
         let inputs = refresh_dependents.then(|| patches.iter().flat_map(|patch| {
@@ -789,6 +817,63 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_project_cse_refreshes_two_dimensional_bounds_and_dependent_values() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function Numbers(ByVal n As Long) As Variant
+    Dim values(-1 To 0, 3 To 4) As Long
+    values(-1, 3) = n
+    values(-1, 4) = n + 1
+    values(0, 3) = n + 2
+    values(0, 4) = n + 3
+    Numbers = values
+End Function
+Sub Probe()
+    Range("A1").Value2 = 10
+    Range("E1").Formula = "=C3+1"
+    Range("B2:C3").FormulaArray = "=Numbers(A1)"
+    Debug.Print Range("B2").Value2, Range("C2").Value2, Range("B3").Value2, Range("C3").Value2, Range("E1").Value2
+    Range("A1").Value2 = 20
+    Debug.Print Range("C3").Value2, Range("E1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["10\t11\t12\t13\t14", "23\t24"]);
+    }
+
+    #[test]
+    fn vba_project_cse_formula_publishes_array_with_caller_and_preserves_region() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private site As String
+Function PairValues(ByVal n As Long) As Variant
+    site = Application.Caller.Address
+    PairValues = Array(n, n + 1)
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 4
+    Range("B2:D3").FormulaArray = "=PairValues(A1)"
+    Application.CalculateFull
+    Debug.Print site, Range("B2").Value2, Range("C3").Value2, IsError(Range("D3").Value2)
+    Debug.Print Range("C3").CurrentArray.Address
+    Range("A1").Value2 = 7
+    Range("B2:D3").Calculate
+    Debug.Print Range("B3").Value2, Range("C2").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["$B$2:$D$3\t4\t5\tTrue", "$B$2:$D$3", "7\t8"]);
+        assert!(document.undo());
+        assert!(document.redo());
+        let data = ibis_doc_model::sheet_calc::worksheet_by_id(document.presentation(), sheet).unwrap();
+        assert_eq!(data.legacy_array_regions[&(1, 1)], super::corners(1, 1, 2, 3));
+        assert_eq!(data.cell(2, 3).unwrap().value, ibis_doc_model::CellValue::Error(ibis_doc_model::CellError::NA));
     }
 
     #[test]
