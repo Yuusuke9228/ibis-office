@@ -9,18 +9,18 @@ They read results saved by Excel, and do not launch Excel.
 
 | Implementation area | Latest evidence | Outstanding acceptance work |
 | --- | --- | --- |
-| [Format](#phase-1--language-runtime) | Native percentage affixes, genitive month names, compact clocks and four macOS hour cycles | Additional picture grammar, medium date profiles and Hijri comparison |
-| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes and inspected object declarations | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Lazy Evaluate, chained UDFs, manual and row-major calculation, fixed and spilling arrays | Large edit batches, overlapping spills and iterative UDFs, additional cross-book operations |
-| [Forms](#phase-4--forms-projects-and-editor) | Designer navigation, instance-owned repeat, modal selection through local aliases | Dynamic calls and loaded sessions, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay, SQL schema changes, XML chains and inferred project receivers | Additional symbol coverage and native interaction including live step prompts |
+| [Format](#phase-1--language-runtime) | Native percentage affixes, contextual month names, weekday and Gregorian era fields, four macOS hour cycles | Additional picture grammar, medium date profiles and Hijri comparison |
+| [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes, same-library return graphs and Automation aliases | General type-library resolution, COM lifetimes and native dispatch |
+| [Workbook](#phase-3--workbook-host-and-automation) | Iterative scalar UDFs, large sparse edits, overlapping spill replacement and external spill queries | Mixed cycles, iterative arrays, additional cross-book operations |
+| [Forms](#phase-4--forms-projects-and-editor) | Designer navigation, instance-owned repeat, modal aliases, revision-guarded loaded scalar state | Dynamic calls and live object state, native focus and picture behavior |
+| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains and inferred project receivers | Additional symbol coverage and native interaction including live step prompts |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
 ### Current local regression baseline
 
-Code through `aea20695` has the following full XLSX regression evidence. Later focused results are labelled separately.
+Code through `01191525` has the following full XLSX regression evidence. Later focused results are labelled separately.
 
 - e893821d enables one-shot interactive breaks on real worksheet callbacks. 9e33afcd extends the same choice to every traced callback and adds Step Over and Step Out. The four tests in parity-liveall3.log use injected decisions and verify cancellation, event ordering and a single edit history entry. A recursive test attribute in the initial build was corrected. Native dialog and focus checks remain open.
 - fd687ddb follows registered object results within the same library identity. a1a18919 follows object aliases while the OLE type descriptor is still valid. Windows ARM64 compilation passed in parity-aliasarm2.log. These operations inspect metadata without granting activation rights.
@@ -59,18 +59,24 @@ Code through `aea20695` has the following full XLSX regression evidence. Later f
 - b61fc079 implements [DataLabels.AutoText](https://learn.microsoft.com/en-us/office/vba/api/excel.datalabels.autotext) and the ApplyDataLabels argument. The VBA regression checks a mixture of custom and generated text, freezes the captions, changes the source, saves, reopens and restores automatic captions. Native Excel comparison of these chart operations and visual label placement is pending.
 - Additional render suite (parity-legend-render.log) had 110 passes, two failures and no ignored tests. The Korean line break at 10.07 em in rich_text.rs differed from the test, and tasks/doc/m54-marked/word-p3-4-all-chars.tsv required by vertical_text.rs was absent in all three local checkouts. Neither file was modified. The marker test passed. Restore the original TSV from the Word PDF comparison dataset for issue 54 before rerunning the full render suite.
 
+- 940db971 resolves Automation aliases and typed enum output descriptors against the declaring interface. Windows cross-check only, no native COM execution.
+- 300c190d runs modal KeyDown before KeyPress, honors cancellation and rechecks the target. 98b21a3c, ddccf499 and 01191525 transfer inactive globals, statics and sparse arrays for a loaded project with source and dispatch guards. The integration test in parity-loadmodaltest.log follows the counter through 5/1, 10/2, 15/3 and 20/4. Open resources and live object references cannot be transferred.
+- efd8b0ae orders cyclic worksheet UDFs by strongly connected component and retains previous results for scalar iteration. 51a6e775 coalesces sparse edits while retaining volatile calls. See parity-sccmodel.log, parity-cycle4.log and parity-gridmass.log. Mixed native and external cycles and iterative arrays still have limitations.
+- 68db6c85 uses native localized Gregorian era labels on macOS. bd5ef74d navigates unqualified and library-qualified enum members respecting shadowing. 1bc39916 adds SQL Server table type columns across batches (57 focused tests in parity-tabletypes.log).
+- The modalround filter and saved profiles preceded the new SQL test. The default full suite includes it.
+
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
-| ibis-vba | 412 | 0 | 0 | parity-grammatical-test.log |
+| ibis-vba | 416 | 0 | 0 | parity-modalstate-test.log |
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 992 | 0 | 48 | parity-livegraph-filter.log |
-| XLSX full default | 1,151 | 0 | 48 | parity-livegraph-xlsx.log |
-| XLSX including opt-ins, saved Mac profile | 1,199 | 0 | 0 | parity-livegraph.log |
-| XLSX including opt-ins, saved Windows profile | 1,199 | 0 | 0 | parity-livegraph.log |
+| XLSX vba_ filter | 998 | 0 | 48 | parity-modalround-filter.log |
+| XLSX full default | 1,158 | 0 | 48 | parity-modalround-xlsx.log |
+| XLSX including opt-ins, saved Mac profile | 1,205 | 0 | 0 | parity-modalround.log |
+| XLSX including opt-ins, saved Windows profile | 1,205 | 0 | 0 | parity-modalround.log |
 
-The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-grammatical-lint.log`, `parity-livegraph-arm.log`, `parity-livegraph-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-modalstate-lint.log`, `parity-modalround-arm.log`, `parity-modalround-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
