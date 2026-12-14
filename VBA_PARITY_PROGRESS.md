@@ -374,6 +374,13 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+### 2026-12-14 implementation
+
+- VBA can stack worksheet subtotals with `Replace:=False` and keep the original cells through workbook commit, XLSX save/reopen, and removal. It supports summary rows above and below the data. The document now isolates recalculation indices when staged and live copies diverge and restores the matching index on undo. The macro recorder writes and replays `Subtotal` and `RemoveSubtotal`. The five subtotal tests and the five calculation integration tests passed. See `f80eaeaa`, `target/VbaParitySubtotalFinal.log`, `target/VbaParityDependencyIsolation.log`, and [Excel Range.Subtotal](https://learn.microsoft.com/en-us/office/vba/api/excel.range.subtotal).
+- VBA string completion now offers `RETURNING` columns for PostgreSQL and SQLite according to the target and source scope, including PostgreSQL `DELETE ... USING` and output names for data-modifying CTEs. See `e58cbc11`, [PostgreSQL RETURNING](https://www.postgresql.org/docs/current/dml-returning.html), and [SQLite RETURNING](https://www.sqlite.org/lang_returning.html).
+- The COM decoder accepts numeric and other resource-free scalar SAFEARRAYs without a descriptor type tag when the outer typed VARIANT, feature flags, and element width agree. It still rejects nonempty arrays without data and requires normal descriptor metadata for resource-bearing elements. The new Windows regression and library cross-checked for ARM64 (`5dba009d`, `target/VbaParityPlainArrayWindowsCheck.log`). Native Windows execution is pending. See [SafeArrayGetVartype](https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-safearraygetvartype).
+- The fixture-enabled XLSX suite passed 1,118 tests with no failures or harness-level ignores. The final subtotal classification guard was tested separately after that full run. VBA passed 403 tests and strict Clippy. The macOS desktop build with export passed. See `target/VbaParityCheckpointWithFixtures.log`, `target/VbaParityCheckpointRuntime.log`, `target/VbaParityCheckpointClippy.log`, and `target/VbaParityCheckpointDesktopBuild.log`. Seven acceptance gates remain open. No new Windows Excel comparison was performed.
+
 ### 2026-12-11 development checkpoint
 
 - Seven gates remain open. The five implementation areas are Format / Format$, project and reference binding (3-1), named arguments and the Excel object model (3-2), UserForm (4-1), and editor/debugger (4-3). C-2 and 5-3 remain open for final verification.
