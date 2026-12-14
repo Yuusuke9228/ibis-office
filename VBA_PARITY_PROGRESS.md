@@ -504,6 +504,13 @@ providers within one procedure retain generic completions.
 
 - The first project guard build missed a constructor. The corrected `target/parity-generation*` run passed both saved profiles (1,161 each, no ignored tests), the default filtered and full library suites (954 and 1,113, each with 48 opt-ins ignored), the Windows ARM64 test-target check and macOS app build. The new tests verify three edits across modal Show/Click/Hide undo together and that recompiled projects cannot receive stale edits even when they share object handles.
 
+### Form keys and versioned native results
+
+- `aa2509ee` maps modifier, keypad and additional navigation key events delivered by the UI and checks their numbers against a running VBA module. Physical keyboard delivery on each platform still needs native checks.
+- `50cdbec5` adds 25 capture inputs. The first candidate set had 11 stale or empty source workbooks. Current results use the expanded IndexedTypes, AxisErrors, AnchorBands, ConditionalModes, LocalScope, Reacquire, LinkShape, Palette512, Tab256 and FillRGB captures. The WithBindings template contains no results. The separate ClassImport capture exercises the imported-class path only.
+- FontWidthMac and FontWidthWin differ in D2, E2, D14 and E14. Running the Windows reference on Mac exposed all four differences (`target/parity-versioned.log`). Each OS now checks its own native metrics. The Windows GDI run remains open. No expected cells have been changed.
+- `target/parity-native_renderer.log`: each local replay passed 1,168 tests with zero failures and zero ignored. `target/parity-keyfinal-{vba-xlsx,xlsx,arm,app}.log`: 961 filtered-suite and 1,120 full-suite passes, 48 ignored in each default run, ARM64 Windows test-target compilation and macOS desktop build successful. No new native Excel session was used.
+
 ### Workbook edit replay and expanded saved Excel comparisons
 
 - `d899cc42` enables step-through SelectionChange and Calculate with explicit application of resulting edits in one undo operation. Change with apply now rejects a missing selection instead of silently substituting A1. The isolated copy remains separate from live event suspension.
