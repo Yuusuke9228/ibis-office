@@ -5884,6 +5884,54 @@ mod tests {
     }
 
     #[test]
+    fn vba_project_arrays_reopen_with_cached_results_and_recalculate_from_saved_source() {
+        use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
+        let workbook = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let draft = r#"
+Option Explicit
+Public Function SampleGrid(ByVal n As Long) As Variant
+    Dim grid(1 To 2, 1 To 2) As Long
+    grid(1, 1) = n
+    grid(1, 2) = n + 1
+    grid(2, 1) = n + 2
+    grid(2, 2) = n + 3
+    SampleGrid = grid
+End Function
+Public Sub Prepare()
+    Range("A1").Value2 = 4
+    Range("B2:C3").FormulaArray = "=SampleGrid(A1)"
+    Range("E2").Formula2 = "=SampleGrid(A1)"
+End Sub
+Public Sub Recalculate()
+    Range("A1").Value2 = 10
+    Application.CalculateFull
+    Debug.Print Range("C3").Value2, Range("F3").Value2
+    Debug.Print Range("C3").CurrentArray.Address, Range("E2").SpillingToRange.Address
+End Sub
+"#;
+        super::WorkbookMacro::load(draft).unwrap().invoke(&mut document, worksheet, "Prepare", &[]).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ProjectArrays.xlsm");
+        super::save_new_project_copy(&workbook.source, document.presentation(), draft, &path).unwrap();
+        let opened = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+        let sheet = sheet_of_slide(&opened.presentation.slides[0]).unwrap();
+        for column in [2, 5] {
+            assert_eq!(sheet.cell(2, column).unwrap().value, CellValue::Number(7.0));
+        }
+        assert!(sheet.legacy_array_regions.contains_key(&(1, 1)));
+        assert!(sheet.spills.contains_key(&(1, 4)));
+        let modules = inspect_project(opened.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        let index = modules.iter().position(|module| module.name == "Module1").unwrap();
+        let mut session = super::compile_workbook_module(&modules, index, &[]).unwrap();
+        let mut document = Document::new(opened.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let result = session.invoke(&mut document, worksheet, "Recalculate", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["13\t13", "$B$2:$C$3\t$E$2:$F$3"]);
+    }
+
+    #[test]
     fn exports_and_reopens_a_new_vba_project_from_an_xlsx_draft() {
         use ibis_doc_model::{CellValue, Document, sheet_calc::sheet_of_slide};
         let original = ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap();
