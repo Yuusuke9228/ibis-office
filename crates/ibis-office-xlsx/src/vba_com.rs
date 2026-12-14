@@ -460,22 +460,35 @@ impl Objects {
             return Ok(None);
         };
         let member = resolve_member(dispatch, name)?;
-        let mut names = vec![BSTR::new(); 257];
-        let mut count = 0;
-        // GetNames returns the member name first, followed by its parameter names.
-        if unsafe { info.GetNames(member, &mut names, &mut count) }.is_err() || count <= 1 {
-            return Ok(None);
-        }
-        let count = usize::try_from(count)
-            .ok()
-            .filter(|&count| count <= names.len())
-            .ok_or_else(|| HostError::new(440, "Invalid COM parameter metadata"))?;
-        let names = &names[1..count];
-        let names = inspect_dispatch_member(&info, member, flags, |_, function| {
-            // The ITypeInfo owns the parameter descriptors until ReleaseFuncDesc.
-            unsafe { visible_parameter_names(function, names) }.map(Some)
-        })?
-        .unwrap_or_else(|| names.iter().map(BSTR::to_string).collect());
+        // A derived dispinterface can omit inherited names. Read names
+        // and HREFTYPEs in the same declaring interface as the FUNCDESC.
+        let names_for = |owner: &ITypeInfo| -> Result<Vec<BSTR>, HostError> {
+            let mut names = vec![BSTR::new(); 257];
+            let mut count = 0;
+            if unsafe { owner.GetNames(member, &mut names, &mut count) }.is_err() || count <= 1 {
+                return Ok(Vec::new());
+            }
+            if count as usize > names.len() {
+                return Err(HostError::new(440, "Invalid COM parameter metadata"));
+            }
+            names.truncate(count as usize);
+            names.remove(0);
+            Ok(names)
+        };
+        let names = inspect_dispatch_member(&info, member, flags, |owner, function| {
+            let mut names = names_for(owner)?;
+            if names.is_empty() && owner != &info {
+                names = names_for(&info)?;
+            }
+            if names.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            unsafe { visible_parameter_names(Some(owner), function, &names) }.map(Some)
+        })?;
+        let names = match names {
+            Some(names) => names,
+            None => names_for(&info)?.iter().map(BSTR::to_string).collect(),
+        };
         Ok((!names.is_empty()).then_some(names))
     }
 
@@ -541,7 +554,7 @@ impl Objects {
         let member = resolve_member(dispatch, name)?;
         let (parameters, fixed, defaults) = inspect_object_member(dispatch, member, flags, |owner, function| {
             let parameters = unsafe { supplied_writable_parameters(Some(owner), function, arguments.len()) }?;
-            let fixed = unsafe { variadic_prefix(function) }?;
+            let fixed = unsafe { variadic_prefix(Some(owner), function) }?;
             let defaults = unsafe { optional_defaults(Some(owner), function, arguments) }?.unwrap_or_default();
             Ok(Some((parameters.unwrap_or_default(), fixed, defaults)))
         })?.unwrap_or_default();
@@ -599,7 +612,7 @@ impl Objects {
         let mut defaults = Vec::new();
         let fixed = self.cached_variadic_prefix(object, member, flags, || {
             let metadata = inspect_object_member(dictionary, member, flags, |owner, function| {
-                let prefix = unsafe { variadic_prefix(function) }?;
+                let prefix = unsafe { variadic_prefix(Some(owner), function) }?;
                 let defaults = unsafe { optional_defaults(Some(owner), function, arguments) }?;
                 Ok(Some((prefix, defaults)))
             })?;
@@ -778,14 +791,6 @@ fn automation_value_kind(owner: Option<&ITypeInfo>, ty: &TYPEDESC, depth: usize)
     };
     unsafe { target.ReleaseTypeAttr(attributes) };
     result
-}
-
-fn safe_array_element(array: &TYPEDESC) -> Option<VARENUM> {
-    if array.vt != VT_SAFEARRAY {
-        return None;
-    }
-    let element = unsafe { array.Anonymous.lptdesc.as_ref() }?.vt;
-    automation_element_size(element).map(|_| element)
 }
 
 fn inspect_object_member<T>(
@@ -994,7 +999,7 @@ fn default_text_size(value: &VARIANT_0_0) -> Result<usize, HostError> {
 }
 
 /// The caller must keep the complete COM descriptor alive.
-unsafe fn variadic_prefix(function: &FUNCDESC) -> Result<Option<usize>, HostError> {
+unsafe fn variadic_prefix(owner: Option<&ITypeInfo>, function: &FUNCDESC) -> Result<Option<usize>, HostError> {
     if function.cParamsOpt != -1 {
         return Ok(None);
     }
@@ -1008,7 +1013,8 @@ unsafe fn variadic_prefix(function: &FUNCDESC) -> Result<Option<usize>, HostErro
     } else {
         Some(&tail.tdesc)
     };
-    if flags & PARAMFLAG_FOUT.0 != 0 || descriptor.and_then(safe_array_element) != Some(VT_VARIANT) {
+    let packing = descriptor.map(|ty| automation_value_kind(owner, ty, 0)).transpose()?;
+    if flags & PARAMFLAG_FOUT.0 != 0 || packing != Some(VARENUM(VT_ARRAY.0 | VT_VARIANT.0)) {
         return Err(HostError::new(440, "Invalid COM varargs packing parameter"));
     }
     Ok(Some(visible.count()))
@@ -1017,6 +1023,7 @@ unsafe fn variadic_prefix(function: &FUNCDESC) -> Result<Option<usize>, HostErro
 /// GetNames omits hidden parameters on dispinterfaces. Other interfaces can
 /// return names in the full descriptor order, including LCID and the result.
 unsafe fn visible_parameter_names(
+    owner: Option<&ITypeInfo>,
     function: &FUNCDESC,
     names: &[BSTR],
 ) -> Result<Vec<String>, HostError> {
@@ -1032,7 +1039,7 @@ unsafe fn visible_parameter_names(
     } else {
         return Err(HostError::new(440, "Invalid COM parameter name metadata"));
     };
-    if let Some(fixed) = unsafe { variadic_prefix(function) }? {
+    if let Some(fixed) = unsafe { variadic_prefix(owner, function) }? {
         // The final descriptor describes the packing array, not a named VBA argument.
         named.truncate(fixed);
     }
@@ -1052,7 +1059,7 @@ unsafe fn supplied_writable_parameters(
         .iter()
         .filter(|parameter| is_visible_parameter(parameter))
         .collect::<Vec<_>>();
-    let fixed = unsafe { variadic_prefix(function) }?;
+    let fixed = unsafe { variadic_prefix(owner, function) }?;
     if optional > visible.len() {
         return Err(HostError::new(440, "Invalid COM optional parameter count"));
     }
@@ -2176,11 +2183,11 @@ mod tests {
         let caller_names = ["output", "inOut"].map(BSTR::from);
         for names in [full_names.as_slice(), caller_names.as_slice()] {
             assert_eq!(
-                unsafe { visible_parameter_names(&f, names) }.unwrap(),
+                unsafe { visible_parameter_names(None, &f, names) }.unwrap(),
                 ["output", "inOut"]
             );
         }
-        assert!(unsafe { visible_parameter_names(&f, &full_names[..3]) }.is_err());
+        assert!(unsafe { visible_parameter_names(None, &f, &full_names[..3]) }.is_err());
         assert_eq!(
             unsafe { supplied_writable_parameters(None, &f, 2) }.unwrap(),
             Some(vec![(0, 3, true), (1, 3, false)])
@@ -2228,8 +2235,8 @@ mod tests {
         };
         let function = describe(&mut parameters);
         let names = ["id", "out", "packingArray", "returnValue"].map(BSTR::from);
-        assert_eq!(unsafe { visible_parameter_names(&function, &names) }.unwrap(), ["id", "out"]);
-        assert_eq!(unsafe { variadic_prefix(&function) }.unwrap(), Some(2));
+        assert_eq!(unsafe { visible_parameter_names(None, &function, &names) }.unwrap(), ["id", "out"]);
+        assert_eq!(unsafe { variadic_prefix(None, &function) }.unwrap(), Some(2));
         assert!(unsafe { supplied_writable_parameters(None, &function, 1) }.unwrap().is_none());
         for count in [2, 3, 6] {
             assert_eq!(
@@ -2241,9 +2248,13 @@ mod tests {
             vt: VT_PTR,
             Anonymous: TYPEDESC_0 { lptdesc: &mut pack },
         };
-        assert_eq!(unsafe { variadic_prefix(&describe(&mut parameters)) }.unwrap(), Some(2));
+        assert_eq!(unsafe { variadic_prefix(None, &describe(&mut parameters)) }.unwrap(), Some(2));
+        parameters[2].tdesc.vt = VT_USERDEFINED;
+        assert_eq!(unsafe { variadic_prefix(None, &describe(&mut parameters)) }.unwrap_err().number, 440);
+        parameters[2].tdesc.vt = VARENUM(VT_ARRAY.0 | VT_VARIANT.0);
+        assert_eq!(unsafe { variadic_prefix(None, &describe(&mut parameters)) }.unwrap_err().number, 13);
         parameters[2].tdesc.vt = VT_I4;
-        assert!(unsafe { variadic_prefix(&describe(&mut parameters)) }.is_err());
+        assert!(unsafe { variadic_prefix(None, &describe(&mut parameters)) }.is_err());
     }
 
     fn variadic_fixture_values() -> [Value; 3] {
