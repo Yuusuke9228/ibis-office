@@ -11,31 +11,34 @@ They read results saved by Excel, and do not launch Excel.
 | --- | --- | --- |
 | [Format](#phase-1--language-runtime) | Native percentage affixes, compact clock parsing and four macOS hour cycles | Additional picture grammar, medium date profiles and Hijri comparison |
 | [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML node interfaces | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Explicit nested Evaluate with operators and conditional fallbacks, external tables | Passive UDF recalculation, additional cross-book operations |
-| [Forms](#phase-4--forms-projects-and-editor) | Designer keyboard navigation, instance-owned repeat and icon selection | Indirect modal calls and loaded sessions, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay and SQL schema changes and XML member chains | Live suspension and stepping, symbol coverage, native interaction |
+| [Workbook](#phase-3--workbook-host-and-automation) | Lazy Evaluate, direct scalar UDFs on macro edits and explicit calculation | Sheet UI edits, chained UDF dependencies, additional cross-book operations |
+| [Forms](#phase-4--forms-projects-and-editor) | Designer keyboard navigation, instance-owned repeat and icon selection | Late binding and loaded sessions, native focus and picture behavior |
+| [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay, SQL schema changes and XML member chains | Live suspension and stepping, symbol coverage, native interaction |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
 ### Current local regression baseline
 
-Code through `b42f7c96` has the following local regression evidence.
+Code through `33f7b207` has the following local regression evidence.
 
-- `8bdf2241`, `9beb0276`, `582a8e97` route direct modal Show, typed receivers and nested With scopes to the isolated dialog runner before executing a fresh macro. A loaded session, late binding and indirect helper calls still need coverage. Do not retry a failed macro after side effects.
+- `8bdf2241`, `9beb0276`, `582a8e97` route direct modal Show, typed receivers and nested With scopes to the isolated dialog runner before executing a fresh macro. `1adcbc0b` follows local and unambiguous standard-module helper calls. Loaded sessions, dynamic dispatch and modeless combinations still need coverage. Do not retry a failed macro after side effects.
 - `0dcd7f83` covers localized Japanese and Dutch AMPM fallback and parsing.
 - `c9dd2f42`, `b42f7c96` bind eleven MSXML interfaces without activation rights, validate DOM node kinds and follow attribute and character data chains in the editor. The Windows dispatch tests compiled but have not run on Windows in this batch.
-- `e589acbc` evaluates nested project selectors and only the selected VBA calls in IF, CHOOSE, IFNA and IFERROR. Tests check order, errors and skipped calls. Passive formula recalculation remains separate.
+- `e589acbc` evaluates nested project selectors and only the selected VBA calls in IF, CHOOSE, IFNA and IFERROR. Tests check order, errors and skipped calls. Automatic evaluation outside a running macro remains separate.
+- `c037feec`, `bf3e908a`, `bae797e9` and `f0d0cc1e` support direct scalar project formulas on Range, Worksheet and Application calculation and automatic recalculation after VBA cell edits. Tests cover event ordering, rejection of writes, guard cleanup, hidden-sheet caches and Undo/Redo. The active session supplies public functions. Opening an untrusted document never starts a calculation session. Root function detection, the 255-unit Evaluate limit, nested UDF dependencies, spill formulas, manual edits outside VBA and error conversion still require work.
+- For Excel comparison, import `crates/ibis-vba/tests/fixtures/project_cells_parity.bas` from `33f7b207` into an empty disposable workbook in an isolated Excel instance. Run `ProjectCellsParity` once and capture all six labelled Immediate rows including hit counts. Compare with the Rust fixture test in `vba_host/evaluate.rs`. No new native capture is claimed here.
 
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
-| ibis-vba | 409 | 0 | 0 | parity-lazy-test.log |
-| XLSX vba_ filter | 964 | 0 | 48 | parity-withscope-filter.log |
-| XLSX full default | 1,123 | 0 | 48 | parity-xmlhint-xlsx.log |
-| XLSX including opt-ins, saved Mac profile | 1,171 | 0 | 0 | parity-xmlhint.log |
-| XLSX including opt-ins, saved Windows profile | 1,171 | 0 | 0 | parity-xmlhint.log |
+| ibis-vba | 409 | 0 | 0 | parity-autocells-test.log |
+| Document model dirty_calculation | 6 | 0 | 0 | parity-dependent-model.log |
+| XLSX vba_ filter | 970 | 0 | 48 | parity-downstream-filter.log |
+| XLSX full default | 1,129 | 0 | 48 | parity-downstream-xlsx.log |
+| XLSX including opt-ins, saved Mac profile | 1,177 | 0 | 0 | parity-downstream.log |
+| XLSX including opt-ins, saved Windows profile | 1,177 | 0 | 0 | parity-downstream.log |
 
-The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-lazy-lint.log`, `parity-xmlhint-arm.log`, `parity-xmlhint-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-autocells-lint.log`, `parity-downstream-arm.log`, `parity-downstream-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
