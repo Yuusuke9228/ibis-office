@@ -2606,7 +2606,15 @@ pub(crate) struct WorkbookSelection {
 const PREVIOUS_SELECTION_LIMIT: usize = 4;
 
 #[derive(Clone, Default)]
-pub(crate) struct SelectionHistory(VecDeque<RangeObject>);
+pub(crate) struct SelectionHistory(VecDeque<SelectionOrigin>);
+
+#[derive(Clone)]
+enum SelectionOrigin {
+    Local(RangeObject),
+    // A later session may reuse a numeric handle. Never resolve it to a
+    // different snapshot, even if that book has the same name.
+    External(ObjectHandle, std::sync::Weak<ibis_doc_model::Presentation>),
+}
 
 impl SelectionHistory {
     pub(crate) fn remember(&mut self, selection: WorkbookSelection) {
@@ -2619,7 +2627,11 @@ impl SelectionHistory {
     }
 
     fn push(&mut self, range: RangeObject) {
-        self.0.push_front(range);
+        self.push_origin(SelectionOrigin::Local(range));
+    }
+
+    fn push_origin(&mut self, origin: SelectionOrigin) {
+        self.0.push_front(origin);
         self.0.truncate(PREVIOUS_SELECTION_LIMIT);
     }
 }
@@ -4261,25 +4273,25 @@ impl WorksheetHost<'_> {
             Some(Value::Text(address)) => self.goto_reference(address)?,
             _ => return Err(HostError::new(13, "Expected a range or reference for Goto")),
         };
+        let previous = if let Some(book) = self.ranges.opened_workbooks.active {
+            self.ranges.opened_workbooks.selection(book, false)?
+        } else if let Some(selection) = self.selection.clone().or_else(|| self.view_selection(self.active_worksheet)) {
+            self.register_range(selection.worksheet, selection.areas.into(), RangeView::Cells)?
+                .unwrap_or(Value::Empty)
+        } else {
+            Value::Empty
+        };
+        if self.ranges.opened_workbooks.class(range).is_some() {
+            self.ranges.opened_workbooks.goto_range(range, scroll)?;
+            self.remember_goto_origin(previous);
+            self.last_goto = Some(range);
+            return Ok(Some(Value::Empty));
+        }
         let target = self.range(range)?;
         if target.view == RangeView::Areas {
             return Err(HostError::new(13, "Expected a range for Goto"));
         }
         self.sheet(target.worksheet)?;
-        let previous = self
-            .selection
-            .clone()
-            .or_else(|| self.view_selection(self.active_worksheet));
-        let previous = match previous {
-            Some(selection) => self
-                .register_range(
-                    selection.worksheet,
-                    selection.areas.into(),
-                    RangeView::Cells,
-                )?
-                .unwrap_or(Value::Empty),
-            None => Value::Empty,
-        };
         self.activate_worksheet(target.worksheet)?;
         self.pending_events.push(HostEvent {
             route: None,
@@ -4290,12 +4302,33 @@ impl WorksheetHost<'_> {
         Ok(Some(Value::Empty))
     }
 
+    fn remember_goto_origin(&mut self, previous: Value) {
+        if let Value::Object(handle) = previous {
+            if let Some(identity) = self.ranges.opened_workbooks.range_owner(handle) {
+                self.previous_selections.push_origin(SelectionOrigin::External(handle, identity));
+            } else if let Ok(range) = self.range(handle) {
+                self.previous_selections.push(range);
+            }
+        }
+    }
+
+    fn previous_range(&mut self, origin: SelectionOrigin) -> Result<Option<Value>, HostError> {
+        match origin {
+            SelectionOrigin::Local(range) => self.register_range(range.worksheet, range.areas, range.view),
+            SelectionOrigin::External(handle, _) => Ok(Some(Value::Object(handle))),
+        }
+    }
+
     fn previous_selections(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         let history: Vec<_> = self
             .previous_selections
             .0
             .iter()
-            .filter(|range| self.sheet(range.worksheet).is_ok())
+            .filter(|origin| match origin {
+                SelectionOrigin::Local(range) => self.sheet(range.worksheet).is_ok(),
+                SelectionOrigin::External(handle, identity) => self.ranges.opened_workbooks
+                    .range_owner(*handle).is_some_and(|current| current.ptr_eq(identity)),
+            })
             .cloned()
             .collect();
         match arguments {
@@ -4305,7 +4338,7 @@ impl WorksheetHost<'_> {
                 let mut ranges = Vec::with_capacity(history.len());
                 for range in history {
                     if let Some(value) =
-                        self.register_range(range.worksheet, range.areas, range.view)?
+                        self.previous_range(range)?
                     {
                         ranges.push(value);
                     }
@@ -4324,7 +4357,7 @@ impl WorksheetHost<'_> {
                     .and_then(|index| usize::try_from(index).ok())
                     .and_then(|index| history.into_iter().nth(index))
                     .ok_or_else(|| HostError::new(9, "Previous selection index is out of range"))?;
-                self.register_range(range.worksheet, range.areas, range.view)
+                self.previous_range(range)
             }
             _ => Err(HostError::new(
                 450,
@@ -4336,16 +4369,38 @@ impl WorksheetHost<'_> {
     fn goto_reference(&mut self, address: &str) -> Result<ObjectHandle, HostError> {
         use ibis_calc::formula::{Expr, parse, r1c1_reference_to_a1};
         let worksheet = self.active_worksheet;
-        let reference = self.defined_range_on(worksheet, address)?;
+        let active = self.ranges.opened_workbooks.active;
+        let reference = if active.is_none() { self.defined_range_on(worksheet, address)? } else { None };
         let (worksheet, areas) = if let Some(reference) = reference {
             reference
         } else {
             let invalid = || HostError::new(1004, "Goto requires a reference in this workbook");
-            let anchor = self.selection.as_ref().map(|s| (s.column, s.row));
+            let anchor = if let Some(book) = active {
+                let Value::Object(handle) = self.ranges.opened_workbooks.selection(book, true)? else {
+                    return Err(invalid());
+                };
+                let area = self.ranges.opened_workbooks.range_query(handle)?.ok_or_else(invalid)?.areas[0];
+                Some((area.first_column, area.first_row))
+            } else {
+                self.selection.as_ref().map(|s| (s.column, s.row))
+            };
             let address = r1c1_reference_to_a1(address.trim(), anchor).ok_or_else(invalid)?;
             let Expr::Ref(reference) = parse(&address).map_err(|_| invalid())? else {
                 return Err(invalid());
             };
+            let qualifier = reference.sheet.as_ref();
+            if qualifier.is_some_and(|s| s.path.is_some() || s.last.is_some()) {
+                return Err(invalid());
+            }
+            let external = match qualifier.and_then(|s| s.book.as_deref()) {
+                Some(book) if book.to_lowercase() == self.book_name.to_lowercase() => None,
+                Some(book) => Some(self.ranges.opened_workbooks.named(book).ok_or_else(invalid)?),
+                None => active,
+            };
+            if let Some(book) = external {
+                let area = corners(reference.start.row, reference.start.column, reference.end.row, reference.end.column);
+                return self.ranges.opened_workbooks.goto_address(book, qualifier.map(|s| s.first.as_str()), area);
+            }
             let (target, area) = self
                 .local_reference_area(worksheet, reference)
                 .ok_or_else(invalid)?;
@@ -5109,7 +5164,7 @@ impl WorksheetHost<'_> {
         self.selection_permissions.remove(&sheet);
         self.previous_selections
             .0
-            .retain(|range| range.worksheet != sheet);
+            .retain(|entry| !matches!(entry, SelectionOrigin::Local(range) if range.worksheet == sheet));
         if self
             .last_goto
             .is_some_and(|handle| self.range(handle).is_err())
@@ -9145,11 +9200,7 @@ impl Host for WorksheetHost<'_> {
             self.switch_worksheet(range.worksheet);
         }
         self.select_range(range.worksheet, &range.areas)?;
-        if let Value::Object(previous) = previous
-            && let Ok(range) = self.range(*previous)
-        {
-            self.previous_selections.push(range);
-        }
+        self.remember_goto_origin(previous.clone());
         if let Some(selection) = &mut self.selection {
             selection.goto_scroll = Some(*scroll);
         }
@@ -9535,7 +9586,7 @@ impl Host for WorksheetHost<'_> {
                 {
                     return self.external_active_range(book, name, arguments);
                 }
-                ("activewindow" | "goto", _) => {
+                ("activewindow", _) => {
                     return Err(HostError::new(1004, "Unavailable in a read-only external window"));
                 }
                 _ => {}

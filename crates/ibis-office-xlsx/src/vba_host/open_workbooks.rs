@@ -445,6 +445,49 @@ impl OpenWorkbooks {
             })
     }
 
+    pub(super) fn range_owner(&self, handle: ObjectHandle) -> Option<std::sync::Weak<Presentation>> {
+        let (book, ObjectKind::Range(..)) = self.object(handle)? else { return None };
+        Some(Arc::downgrade(&self.book(*book).ok()?.model))
+    }
+
+    pub(super) fn goto_address(
+        &mut self, book: ObjectHandle, name: Option<&str>, area: CellRange,
+    ) -> Result<ObjectHandle, HostError> {
+        let state = self.book(book)?;
+        let model = state.model.workbook.as_deref().expect("validated at open");
+        let index = match name {
+            Some(name) => model.sheets.iter().position(|s| s.name.to_lowercase() == name.to_lowercase())
+                .ok_or_else(|| HostError::new(1004, "Unknown external worksheet"))?,
+            None => state.active_tab.unwrap_or(model.active_tab),
+        };
+        let Value::Object(handle) = self.register(book, cell_range(index, Arc::from([area])))? else {
+            unreachable!("registered range")
+        };
+        Ok(handle)
+    }
+
+    pub(super) fn goto_range(&mut self, handle: ObjectHandle, scroll: bool) -> Result<(), HostError> {
+        let Some((book, ObjectKind::Range(index, areas, _))) = self.object(handle).cloned() else {
+            return Err(HostError::new(13, "Expected an external range"));
+        };
+        let state = self.book(book)?;
+        let model = state.model.workbook.as_deref().expect("validated at open");
+        if model.is_add_in || model.sheets[index].state != ibis_doc_model::SheetState::Visible {
+            return Err(HostError::new(1004, "Cannot activate this worksheet"));
+        }
+        super::WorksheetHost::check_range_selection(sheet(state, index)?, &areas)?;
+        let mut selection = Self::sheet_selection(state, index)?;
+        selection.row = areas[0].first_row;
+        selection.column = areas[0].first_column;
+        selection.areas = areas.to_vec();
+        selection.goto_scroll = Some(scroll);
+        let (_, target) = self.books.iter_mut().find(|(id, _)| *id == book).ok_or_else(closed)?;
+        target.selections.insert(index, selection);
+        target.active_tab = Some(index);
+        self.active = Some(book);
+        Ok(())
+    }
+
     pub(super) fn selection(&mut self, book: ObjectHandle, cell: bool) -> Result<Value, HostError> {
         let state = self.book(book)?;
         let model = state.model.workbook.as_deref().expect("validated at open");
@@ -1909,6 +1952,25 @@ End Sub"#);
         let output = run_workbook_macro(&mut local, id, &code, "Query", &[]).unwrap();
         assert_eq!(output.immediate_output, expected);
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_goto_switches_windows_and_expires_closed_history() {
+        assert_external_query(
+            r#"Worksheets(1).Name = "Imported""#,
+            r#"
+    Range("C5").Select
+    Application.Goto Reference:=data.Range("A1:B2"), Scroll:=True
+    Debug.Print ActiveWorkbook.Name, Selection.Address, Application.PreviousSelections(1).Address
+    Application.Goto "[Data.xlsx]Imported!R6C7"
+    Debug.Print ActiveCell.Address, Application.PreviousSelections(1).Address
+    Application.Goto ThisWorkbook.Worksheets(1).Range("D4")
+    Debug.Print ActiveWorkbook.Name, Application.PreviousSelections(1).Parent.Name
+    book.Close False
+    Debug.Print Application.PreviousSelections(1).Address
+"#,
+            &["Data.xlsx\t$A$1:$B$2\t$C$5", "$G$6\t$A$1:$B$2", "Local.xlsm\tImported", "$C$5"],
+        );
     }
 
     #[test]
