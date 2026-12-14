@@ -1808,6 +1808,61 @@ End Sub
     }
 
     #[test]
+    fn vba_modal_page_navigation_obeys_keydown_cancellation_and_fires_change_once() {
+        use super::super::{
+            form::{ControlEdit, NewControl},
+            inspect_project,
+            live_form::{ControlAction, ModalFormAction},
+            writer,
+        };
+
+        for (kind, name) in [(NewControl::TabStrip, "TabStrip1"), (NewControl::MultiPage, "MultiPage1")] {
+            let bytes = writer::create_workbook_project(
+                "Sub Main()\nUserForm1.Show\nEnd Sub", "ThisWorkbook", &[],
+            ).and_then(writer::append_blank_form).unwrap();
+            let bytes = writer::edit_form_controls(
+                bytes, "UserForm1", &ControlEdit::Append(kind),
+            ).unwrap();
+            let mut modules = inspect_project(bytes).unwrap();
+            let form = modules.iter_mut().find(|module| module.kind == ModuleKind::Form).unwrap();
+            form.draft = Some(format!(r#"
+Private Sub {name}_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As MSForms.fmShiftState)
+    Debug.Print "down", KeyCode.Value
+    If KeyCode.Value = 39 Then KeyCode.Value = 0
+End Sub
+Private Sub {name}_Change()
+    Debug.Print "change", Me.{name}.Value
+End Sub
+"#));
+            let current = modules.iter().position(|module| module.kind == ModuleKind::Standard).unwrap();
+            let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+            let sheet = document.presentation().slides[0].id;
+            let (_run, updates) = debugger::start_project(
+                document, sheet, None, "Main".into(), debugger::DebugSettings::default(),
+                debugger::Launch::Continue, super::project_loader(&modules, current, Vec::new(), Default::default()),
+            ).unwrap();
+            let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+            for (selected, code) in [(0, 39), (0, 35), (1, 35), (1, 0)] {
+                let prompt = next();
+                let DebugMessage::UserForm { form, response, .. } = prompt else {
+                    panic!("{name}: {prompt:?}");
+                };
+                assert_eq!(form.controls[0].tabs.as_ref().unwrap().selected, selected, "{name}");
+                response.send(if code == 0 {
+                    ModalFormAction::Close
+                } else {
+                    ModalFormAction::SelectionKey {
+                        index: 0, code, shift: 0,
+                        action: ControlAction::NavigateTabs { forward: true, boundary: code == 35 },
+                    }
+                }).unwrap();
+            }
+            let DebugMessage::Finished(Ok(output)) = next() else { panic!("form failed") };
+            assert_eq!(output, "down\t39\ndown\t35\nchange\t1\ndown\t35", "{name}");
+        }
+    }
+
+    #[test]
     fn vba_debugger_modal_list_waits_for_keydown_and_uses_rewritten_keypress() {
         use super::super::{
             form::{ControlEdit, NewControl},
