@@ -1333,10 +1333,19 @@ fn update_schema_statement(
         }
         return;
     }
-    let Some((fields, _)) = parenthesized(rest) else {
-        return;
+    let columns = if let [like, source @ ..] = rest
+        && like.eq_ignore_ascii_case("LIKE")
+        && matches!(dialect, Dialect::MySql | Dialect::Generic)
+    {
+        let Some((origin, [])) = schema_relation_name(source) else { return };
+        let Some((_, columns)) = tables.get(&origin.to_lowercase()) else { return };
+        if columns.len() > MAX_PROJECTED_COLUMNS { return }
+        columns.clone()
+    } else {
+        let Some((fields, _)) = parenthesized(rest) else { return };
+        let Some(columns) = table_definition_columns(fields, tables, dialect) else { return };
+        columns
     };
-    let columns = declared_columns(fields);
     if !columns.is_empty() {
         tables.to_mut().insert(key, (name, columns));
     }
@@ -1399,6 +1408,43 @@ fn declared_table_variables<'a, 'sql>(
         let (fields, []) = parenthesized(rest)? else { return None; };
         Some((name, declared_columns(fields)))
     })
+}
+
+// LIKE copies the column list at declaration time. A later ALTER on
+// the source must not leak into the copy or into an earlier completion.
+fn table_definition_columns(fields: &[&str], tables: &TableSchema, dialect: Dialect) -> Option<Vec<String>> {
+    if !fields.iter().any(|word| word.eq_ignore_ascii_case("LIKE")) {
+        return Some(declared_columns(fields));
+    }
+    let outer: Vec<_> = top_level_tokens(fields.iter().copied()).collect();
+    let mut columns = Vec::new();
+    for field in outer.split(|token| *token == ",") {
+        if let [like, source @ ..] = field && like.eq_ignore_ascii_case("LIKE") {
+            if !matches!(dialect, Dialect::PostgreSql | Dialect::Generic | Dialect::MySql)
+                || dialect == Dialect::MySql && field.len() != outer.len()
+            {
+                return None;
+            }
+            let (relation, options) = schema_relation_name(source)?;
+            if dialect == Dialect::MySql && !options.is_empty() { return None }
+            for option in options.chunks(2) {
+                if !matches!(option, [verb, attribute] if matches_any(verb, &["INCLUDING", "EXCLUDING"])
+                    && matches_any(attribute, &["ALL", "COMMENTS", "COMPRESSION", "CONSTRAINTS", "DEFAULTS",
+                        "GENERATED", "IDENTITY", "INDEXES", "STATISTICS", "STORAGE"]))
+                {
+                    return None;
+                }
+            }
+            let inherited = &tables.get(&relation.to_lowercase())?.1;
+            if inherited.len() > MAX_PROJECTED_COLUMNS - columns.len() { return None }
+            columns.extend(inherited.iter().cloned());
+        } else {
+            columns.extend(declared_columns(field));
+            if columns.len() > MAX_PROJECTED_COLUMNS { return None }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    columns.iter().all(|name| seen.insert(name.to_lowercase())).then_some(columns)
 }
 
 fn declared_columns(fields: &[&str]) -> Vec<String> {
@@ -4046,6 +4092,29 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
         let collision = "CREATE TABLE stage (existing INT); SELECT 1 AS x INTO stage; SELECT x.| FROM stage x";
         assert_eq!(candidates(collision, super::Dialect::SqlServer).1,
             [("existing".into(), SuggestionKind::Column)]);
+    }
+
+    #[test]
+    fn vba_sql_like_copies_known_columns_in_dialect_and_statement_order() {
+        let columns = |driver: &str, definition: &str| {
+            let source = format!("cn = \"Driver={driver};\"\nq = \"CREATE TABLE app.inventory (sku INT, cost DECIMAL(8,2)); CREATE TABLE stage {definition}; ALTER TABLE app.inventory ADD later INT; SELECT x. FROM stage x\"");
+            let caret = source.rfind("x.").unwrap() + 2;
+            complete(&source, caret).unwrap().1
+        };
+        let mysql = "MySQL ODBC 8.0";
+        let pg = "PostgreSQL Unicode";
+        for definition in ["LIKE app.inventory", "(LIKE app.inventory)"] {
+            assert_eq!(columns(mysql, definition), ["cost", "sku"].map(|name| (name.into(), SuggestionKind::Column)));
+        }
+        assert_eq!(columns(pg, "(id int, LIKE app.inventory INCLUDING ALL EXCLUDING INDEXES, tag int)"),
+            ["cost", "id", "sku", "tag"].map(|name| (name.into(), SuggestionKind::Column)));
+        for (dialect, definition) in [
+            ("SQL Server", "(LIKE app.inventory)"), (pg, "LIKE app.inventory"),
+            (mysql, "(LIKE app.inventory, id int)"), (pg, "(LIKE unknown, id int)"),
+            (pg, "(LIKE app.inventory INCLUDING)"), (pg, "(LIKE app.inventory, sku int)"),
+        ] {
+            assert!(columns(dialect, definition).is_empty(), "{dialect} {definition}");
+        }
     }
 
     #[test]
