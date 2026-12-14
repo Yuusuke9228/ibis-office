@@ -25,6 +25,7 @@ mod debug_expression;
 mod dictionary;
 mod records;
 mod regexp;
+mod suspended;
 mod user_forms;
 pub use debug_expression::DebugCondition;
 use debug_expression::DebugExpressionContext;

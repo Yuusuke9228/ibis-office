@@ -87,6 +87,10 @@ impl VbaArray {
         Some(array)
     }
 
+    pub(crate) fn stored_entries(&self) -> impl Iterator<Item = (&Vec<i32>, &Value)> {
+        self.values.iter()
+    }
+
     pub(crate) fn new(element: Type, bounds: Vec<(i32, i32)>) -> Self {
         Self {
             element,
