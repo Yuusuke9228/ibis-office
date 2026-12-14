@@ -179,6 +179,12 @@ enum Kind {
     Folders,
     TextStream,
     RegExp,
+    DOMDocument60,
+    IXMLDOMElement,
+    IXMLDOMNode,
+    IXMLDOMNodeList,
+    IXMLDOMNamedNodeMap,
+    IXMLDOMParseError,
     RegExpMatches,
     RegExpMatch,
     RegExpSubMatches,
@@ -188,6 +194,7 @@ enum Kind {
 
 #[derive(Clone, Copy)]
 struct Member {
+    returns_collection: bool,
     name: &'static str,
     result: Option<Kind>,
     detail: &'static str,
@@ -199,14 +206,21 @@ const fn member(name: &'static str, result: Kind) -> Member {
 
 const fn method(name: &'static str, result: Kind, detail: &'static str) -> Member {
     Member {
+        returns_collection: false,
         name,
         result: Some(result),
         detail,
     }
 }
 
+// The call consumes the arguments. Only a subsequent index selects an item.
+const fn collection_method(name: &'static str, result: Kind, detail: &'static str) -> Member {
+    Member { returns_collection: true, ..method(name, result, detail) }
+}
+
 const fn property(name: &'static str, detail: &'static str) -> Member {
     Member {
+        returns_collection: false,
         name,
         result: None,
         detail,
@@ -223,6 +237,66 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Bold", "Boolean"), property("Italic", "Boolean"),
             property("Underline", "Boolean"), property("Strikethrough", "Boolean"),
             property("Weight", "Integer"), property("Charset", "Integer"),
+        ] },
+        DOMDocument60 => const { &[
+            property("loadXML", "(bstrXML As String) As Boolean"),
+            member("documentElement", IXMLDOMElement),
+            member("parseError", IXMLDOMParseError),
+            member("childNodes", IXMLDOMNodeList),
+            member("firstChild", IXMLDOMNode),
+            member("lastChild", IXMLDOMNode),
+            collection_method("selectNodes", IXMLDOMNodeList, "(queryString As String) As IXMLDOMNodeList"),
+            method("selectSingleNode", IXMLDOMNode, "(queryString As String) As IXMLDOMNode"),
+            collection_method("getElementsByTagName", IXMLDOMNodeList, "(tagName As String) As IXMLDOMNodeList"),
+            method("createElement", IXMLDOMElement, "(tagName As String) As IXMLDOMElement"),
+            member("createTextNode", IXMLDOMNode),
+            member("createAttribute", IXMLDOMNode),
+            member("appendChild", IXMLDOMNode),
+            member("removeChild", IXMLDOMNode),
+            property("getProperty", "(name As String) As Variant"),
+            property("setProperty", "(name As String, value As Variant)"),
+            property("xml", "String"), property("text", "String"),
+            property("async", "Boolean"), property("preserveWhiteSpace", "Boolean"),
+            property("resolveExternals", "Boolean"), property("validateOnParse", "Boolean"),
+        ] },
+        IXMLDOMNode | IXMLDOMElement => {
+            const NODE: &[Member] = &[
+                property("nodeName", "String"), property("nodeValue", "Variant"),
+                property("nodeType", "DOMNodeType"), property("nodeTypeString", "String"),
+                property("xml", "String"), property("text", "String"),
+                property("namespaceURI", "String"), property("prefix", "String"),
+                property("baseName", "String"),
+                member("attributes", IXMLDOMNamedNodeMap),
+                member("childNodes", IXMLDOMNodeList),
+                member("firstChild", IXMLDOMNode), member("lastChild", IXMLDOMNode),
+                member("previousSibling", IXMLDOMNode), member("nextSibling", IXMLDOMNode),
+                member("parentNode", IXMLDOMNode), member("ownerDocument", DOMDocument60),
+                member("appendChild", IXMLDOMNode), member("removeChild", IXMLDOMNode),
+                member("insertBefore", IXMLDOMNode), member("replaceChild", IXMLDOMNode),
+                member("cloneNode", IXMLDOMNode), property("hasChildNodes", "() As Boolean"),
+                collection_method("selectNodes", IXMLDOMNodeList, "(queryString As String) As IXMLDOMNodeList"),
+                method("selectSingleNode", IXMLDOMNode, "(queryString As String) As IXMLDOMNode"),
+                property("tagName", "String"),
+                property("getAttribute", "(name As String) As Variant"),
+                property("setAttribute", "(name As String, value As Variant)"),
+                property("removeAttribute", "(name As String)"),
+                collection_method("getElementsByTagName", IXMLDOMNodeList, "(tagName As String) As IXMLDOMNodeList"),
+            ];
+            if matches!(kind, IXMLDOMElement) { NODE } else { &NODE[..NODE.len() - 5] }
+        }
+        IXMLDOMNodeList | IXMLDOMNamedNodeMap => {
+            const LIST: &[Member] = &[
+                property("length", "Long"),
+                method("item", IXMLDOMNode, "(index As Long) As IXMLDOMNode"),
+                member("nextNode", IXMLDOMNode), property("reset", "()"),
+                method("getNamedItem", IXMLDOMNode, "(name As String) As IXMLDOMNode"),
+            ];
+            if matches!(kind, IXMLDOMNamedNodeMap) { LIST } else { &LIST[..LIST.len() - 1] }
+        }
+        IXMLDOMParseError => const { &[
+            property("errorCode", "Long"), property("reason", "String"),
+            property("url", "String"), property("line", "Long"),
+            property("linepos", "Long"), property("filepos", "Long"), property("srcText", "String"),
         ] },
         FileSystemObject => const { &[
             property("BuildPath", "(Path As String, Name As String) As String"),
@@ -2343,7 +2417,7 @@ fn members(kind: Kind) -> &'static [Member] {
             property("IgnoreCase", "Boolean"),
             property("MultiLine", "Boolean"),
             property("PasswordChar", "String"),
-            method("Execute", RegExpMatches, "(SourceString As String) As MatchCollection"),
+            collection_method("Execute", RegExpMatches, "(SourceString As String) As MatchCollection"),
             property("Replace", "(SourceString As String, ReplaceString As String) As String"),
             property("Test", "(SourceString As String) As Boolean"),
         ] },
@@ -3589,7 +3663,16 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
     }
     // Match the runtime's recorded names, including aliases from the project dir.
     if let Some(binding) = context.automation.iter().find(|class| class.name.to_lowercase() == *name) {
-        return declared_kind(&binding.object_type).map_or(kind, ReceiverType::Host);
+        let bound = match binding.object_type.as_str() {
+            "DOMDocument60" => Kind::DOMDocument60,
+            "IXMLDOMNode" => Kind::IXMLDOMNode,
+            "IXMLDOMElement" => Kind::IXMLDOMElement,
+            "IXMLDOMNodeList" => Kind::IXMLDOMNodeList,
+            "IXMLDOMNamedNodeMap" => Kind::IXMLDOMNamedNodeMap,
+            "IXMLDOMParseError" => Kind::IXMLDOMParseError,
+            other => return declared_kind(other).map_or(kind, ReceiverType::Host),
+        };
+        return ReceiverType::Host(bound);
     }
     match name.split_once('.') {
         Some(("excel" | "msforms", _))
@@ -3683,6 +3766,7 @@ fn member_path(
     symbols: &Symbols,
 ) -> Option<ReceiverType> {
     for (name, called) in rest {
+        let mut indexed = *called;
         let member = match kind {
             ReceiverType::Array(_) => return None,
             ReceiverType::Me => symbols
@@ -3721,15 +3805,16 @@ fn member_path(
                 {
                     *kind
                 } else {
-                    members(host)
+                    let entry = members(host)
                         .iter()
-                        .find(|entry| entry.name.eq_ignore_ascii_case(name))?
-                        .result?
+                        .find(|entry| entry.name.eq_ignore_ascii_case(name))?;
+                    indexed &= !entry.returns_collection;
+                    entry.result?
                 };
                 ReceiverType::Host(next)
             }
         };
-        kind = resolve_subscript(member, *called, context, symbols);
+        kind = resolve_subscript(member, indexed, context, symbols);
     }
     Some(kind)
 }
@@ -3757,6 +3842,7 @@ fn indexed_kind(kind: Kind) -> Kind {
         Kind::ChartGroups => Kind::ChartGroup,
         Kind::Points => Kind::Point,
         Kind::DataLabels => Kind::DataLabel,
+        Kind::IXMLDOMNodeList | Kind::IXMLDOMNamedNodeMap => Kind::IXMLDOMNode,
         Kind::RegExpMatches => Kind::RegExpMatch,
         Kind::Axes => Kind::Axis,
         Kind::Areas => Kind::Range,
@@ -6152,6 +6238,35 @@ End Sub
         let reset = find(&format!("{report}\nSub Edit()\nMe.Reset"), "Reset").unwrap();
         assert_eq!(reset.target_uri.as_str(), "vba://current-module");
         assert_eq!(reset.target_range.start.line, 6);
+    }
+
+    #[test]
+    fn vba_xml_reference_binds_document_interfaces_and_child_types_without_activation() {
+        use super::super::{references, writer};
+        let project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let bytes = writer::edit_references(project, &references::Edit::AddRegistered {
+            name: "XmlTools".into(),
+            libid: r"*\G{F5078F18-C551-11D3-89B9-0000F81FE221}#6.0#0#C:\Windows\System32\msxml6.dll#Microsoft XML, v6.0".into(),
+        }).unwrap();
+        let provider = super::EditorCompletions::default();
+        let lookup = |path: &str| {
+            let source = format!("Sub Main()\nDim doc As XmlTools.IXMLDOMDocument2\ndoc.{path}");
+            super::reference_definition(&source, source.rfind('.').unwrap() + 1, &provider.context.borrow())
+        };
+        assert!(lookup("parseError.reason").is_none());
+        provider.set_automation_classes(&references::automation_classes(&bytes));
+        for (path, expected) in [
+            ("parseError.reason", "IXMLDOMParseError.reason As String"),
+            ("documentElement.tagName", "IXMLDOMElement.tagName As String"),
+            ("documentElement.attributes.getNamedItem(\"id\").nodeValue", "IXMLDOMNode.nodeValue As Variant"),
+            ("selectNodes(\"//row\").item(0).nodeName", "IXMLDOMNode.nodeName As String"),
+            ("childNodes(0).ownerDocument.parseError.line", "IXMLDOMParseError.line As Long"),
+        ] {
+            assert_eq!(lookup(path).as_deref(), Some(expected), "{path}");
+        }
+        assert!(lookup("firstChild.tagName").is_none());
+        provider.set_automation_classes(&[]);
+        assert!(lookup("parseError.reason").is_none());
     }
 
     #[test]
