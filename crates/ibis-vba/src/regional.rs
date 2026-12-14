@@ -742,12 +742,15 @@ impl Regional {
     ) -> String {
         #[cfg(target_os = "macos")]
         if !windows_formats
-            && self.hijri.is_none()
             && let Some(picture) = self
                 .overrides
                 .as_ref()
                 .and_then(|settings| settings.medium_date_pattern.as_ref())
-            && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
+            && (self.hijri.is_none() || !picture.gregorian_only)
+            && let Some(date) = (match self.hijri {
+                Some(adjustment) => crate::hijri::date(year, month, day, adjustment),
+                None => NaiveDate::from_ymd_opt(year, month, day),
+            })
             && let Some(formatted) = self.format_profile_date(date, &picture.source)
         {
             return formatted;
@@ -2769,6 +2772,15 @@ mod tests {
             conventions.medium_date_pattern = Some(String::from("yyyy MMM dd").into());
             assert_eq!(settings.format_medium_date_parts(2024, 1, 19, false), "2024 ene. 19");
             assert_eq!(settings.format_medium_date_parts(2024, 1, 19, true), "19-ene.-24");
+            for adjustment in [-2, 0, 2] {
+                settings.hijri = Some(adjustment);
+                let medium = settings.format_medium_date_parts(1445, 12, 9, false);
+                assert_eq!(medium, "1445 Dhu al-Hijjah 09");
+                assert_eq!(settings.parse_profile_date(&medium), Some((1445, 12, 9)));
+            }
+            settings.overrides.as_mut().unwrap().medium_date_pattern.as_mut().unwrap().gregorian_only = true;
+            assert_eq!(settings.format_medium_date_parts(1445, 12, 9, false), "09-Dhu al-Hijjah-45");
+            settings.hijri = None;
             settings.overrides.as_mut().unwrap().medium_date_pattern = None;
         }
         for (picture, expected) in [("#,##0", "−12,34,567"), ("0;-0", "-1234567")] {
