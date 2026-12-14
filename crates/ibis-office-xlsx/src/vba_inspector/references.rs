@@ -375,6 +375,12 @@ const SCRIPTING_ENUMS: Enumerations = &[
     ("StandardStreamTypes", &[("StdIn", 0), ("StdOut", 1), ("StdErr", 2)]),
 ];
 
+const STDOLE_GUID: &str = "{00020430-0000-0000-c000-000000000046}";
+const STDOLE_ENUMS: Enumerations = &[
+    ("LoadPictureConstants", &[("Default", 0), ("Monochrome", 1), ("VgaColor", 2), ("Color", 4)]),
+    ("OLE_TRISTATE", &[("Unchecked", 0), ("Checked", 1), ("Gray", 2)]),
+];
+
 const MSXML6_GUID: &str = "{f5078f18-c551-11d3-89b9-0000f81fe221}";
 const XML_ENUMS: Enumerations = &[
     ("DOMNodeType", &[
@@ -409,6 +415,9 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                 ),
                 (0x0d, "{420b2830-e718-11cf-893d-00a0c9054228}", 1) => (
                     0x420b2830_e718_11cf_893d_00a0c9054228, "Scripting", SCRIPTING_ENUMS,
+                ),
+                (0x0d, STDOLE_GUID, 2) if id.minor == 0 => (
+                    0x00020430_0000_0000_c000_000000000046, "stdole", STDOLE_ENUMS,
                 ),
                 (0x0d, MSXML6_GUID, 6) if id.minor == 0 => (
                     0xf5078f18_c551_11d3_89b9_0000f81fe221, "MSXML2", XML_ENUMS,
@@ -1024,7 +1033,7 @@ pub(super) fn has_stdole(bytes: &[u8]) -> Result<bool, String> {
     Ok(reference_directory(bytes)?.entries.iter().any(|entry| {
         library_id(&entry.identifier).is_some_and(|id| {
             id.guid
-                .eq_ignore_ascii_case("{00020430-0000-0000-C000-000000000046}")
+                .eq_ignore_ascii_case(STDOLE_GUID)
                 && id.major == 2
         })
     }))
@@ -1894,6 +1903,53 @@ End Sub"#;
             "Scripts.CompareMethod.TextCompare\nConst As Long = 1"
         );
         assert_eq!(browser.catalog_type.unwrap().members.len(), 1);
+    }
+
+    #[test]
+    fn vba_stdole_enums_track_the_reference_when_removed_and_reloaded() {
+        use crate::vba_inspector::{
+            completion::EditorCompletions,
+            writer::{create_workbook_project, edit_references},
+        };
+        let project = create_workbook_project("", "ThisWorkbook", &[]).unwrap();
+        let removed = edit_references(project.clone(), &super::Edit::Remove(2)).unwrap();
+        let provider = EditorCompletions::default();
+        for bytes in [&project, &removed, &project] {
+            provider.set_reference_types(super::startup_reference_enums(bytes));
+            let bindings = provider.reference_bindings();
+            let present = super::has_stdole(bytes).unwrap();
+            assert_eq!(bindings.enums.contains("stdole.loadpictureconstants"), present);
+            for (name, value) in [
+                ("stdole.loadpictureconstants.default", 0),
+                ("stdole.monochrome", 1),
+                ("loadpictureconstants.vgacolor", 2),
+                ("stdole.loadpictureconstants.color", 4),
+                ("stdole.ole_tristate.gray", 2),
+            ] {
+                assert_eq!(bindings.longs.get(name).copied(), present.then_some(value), "{name}");
+            }
+        }
+
+        use crate::vba_inspector::{Module, ModuleKind, compile_workbook_module_with_references};
+        let source = r#"Option Explicit
+Sub Probe()
+    Dim depth As stdole.LoadPictureConstants, Color As Long
+    Color = 99
+    depth = stdole.LoadPictureConstants.Color
+    Debug.Print depth, Color, stdole.OLE_TRISTATE.Gray, LoadPictureConstants.VgaColor
+End Sub"#;
+        let modules = [Module {
+            name: "Runner".into(), kind: ModuleKind::Standard, source: source.into(),
+            draft: None, read_only: false, design: None, form_objects: None,
+            code_page: 1252, compiler_constants: Default::default(),
+        }];
+        let mut runner = compile_workbook_module_with_references(
+            &modules, 0, &[], provider.reference_bindings(),
+        ).unwrap();
+        let mut doc = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = doc.presentation().slides[0].id;
+        let result = runner.invoke(&mut doc, sheet, "Probe", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["4\t99\t2\t2"]);
     }
 
     #[test]
