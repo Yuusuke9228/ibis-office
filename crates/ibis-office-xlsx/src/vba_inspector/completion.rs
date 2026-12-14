@@ -4021,7 +4021,10 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
             "Properties" => Kind::Properties,
             "Errors" => Kind::Errors,
             "DOMDocument60" => Kind::DOMDocument60,
-            "IXMLDOMNode" => Kind::IXMLDOMNode,
+            "IXMLDOMAttribute" | "IXMLDOMCharacterData" | "IXMLDOMText" | "IXMLDOMCDATASection"
+            | "IXMLDOMComment" | "IXMLDOMDocumentFragment" | "IXMLDOMProcessingInstruction"
+            | "IXMLDOMDocumentType" | "IXMLDOMEntity" | "IXMLDOMEntityReference" | "IXMLDOMNotation"
+            | "IXMLDOMNode" => Kind::IXMLDOMNode,
             "IXMLDOMElement" => Kind::IXMLDOMElement,
             "IXMLDOMNodeList" => Kind::IXMLDOMNodeList,
             "IXMLDOMNamedNodeMap" => Kind::IXMLDOMNamedNodeMap,
@@ -6808,7 +6811,12 @@ End Sub
             super::reference_definition(&source, source.rfind('.').unwrap() + 1, &provider.context.borrow())
         };
         assert!(lookup("parseError.reason").is_none());
-        provider.set_automation_classes(&references::automation_classes(&bytes));
+        let classes = references::automation_classes(&bytes);
+        for name in ["IXMLDOMAttribute", "IXMLDOMText", "IXMLDOMCDATASection", "IXMLDOMComment", "IXMLDOMDocumentFragment"] {
+            let alias = format!("XmlTools.{name}");
+            assert!(classes.iter().any(|class| class.name == alias && class.program_id.is_empty() && class.object_type == name));
+        }
+        provider.set_automation_classes(&classes);
         for (path, expected) in [
             ("nodeType", "DOMDocument60.nodeType As DOMNodeType"),
             ("createCDATASection(\"test\").nodeName", "IXMLDOMNode.nodeName As String"),

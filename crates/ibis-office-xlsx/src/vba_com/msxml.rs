@@ -18,6 +18,29 @@ pub(super) enum Kind {
     ParseError,
 }
 
+// A generic Node dispatch can come from XPath or a collection. Bind its
+// actual DOM subtype without granting permission to create another class.
+pub(super) fn node_supports(code: i32, class: &str) -> bool {
+    let interface = match code {
+        1 => "IXMLDOMElement",
+        2 => "IXMLDOMAttribute",
+        3 => "IXMLDOMText",
+        4 => "IXMLDOMCDATASection",
+        5 => "IXMLDOMEntityReference",
+        6 => "IXMLDOMEntity",
+        7 => "IXMLDOMProcessingInstruction",
+        8 => "IXMLDOMComment",
+        9 => "IXMLDOMDocument",
+        10 => "IXMLDOMDocumentType",
+        11 => "IXMLDOMDocumentFragment",
+        12 => "IXMLDOMNotation",
+        _ => return false,
+    };
+    interface.eq_ignore_ascii_case(class)
+        || code == 4 && class.eq_ignore_ascii_case("IXMLDOMText")
+        || matches!(code, 3 | 4 | 8) && class.eq_ignore_ascii_case("IXMLDOMCharacterData")
+}
+
 impl Kind {
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -80,6 +103,12 @@ impl Kind {
                     "haschildnodes",
                     "clonenode",
                     "getattribute",
+                    "substringdata",
+                    "appenddata",
+                    "insertdata",
+                    "deletedata",
+                    "replacedata",
+                    "splittext",
                     "getattributenode",
                     "setattributenode",
                     "removeattributenode",
@@ -94,6 +123,11 @@ impl Kind {
                     "nodetype",
                     "nodetypestring",
                     "tagname",
+                    "name",
+                    "value",
+                    "data",
+                    "length",
+                    "specified",
                     "namespaceuri",
                     "prefix",
                     "basename",
@@ -149,7 +183,7 @@ impl Kind {
                 | "removechild" | "insertbefore" | "replacechild" | "clonenode" | "getnameditem"
                 | "setattributenode" | "removeattributenode" | "setnameditem"
                 | "getattributenode" | "getqualifieditem" | "removenameditem" | "removequalifieditem"
-                | "nextnode",
+                | "splittext" | "nextnode",
             )
             | (Self::NodeList | Self::Attributes, "item" | "_newenum") => Self::Node,
             _ => return None,
@@ -199,6 +233,7 @@ impl Kind {
                 HostError::new(70, "This XML parser option cannot be enabled"),
             ),
             (Self::Document, "preservewhitespace")
+            | (Self::Node, "value" | "data")
             | (Self::Element | Self::Node, "text" | "nodevalue") => Ok(()),
             _ => Err(HostError::new(438, "The XML property cannot be assigned")),
         }

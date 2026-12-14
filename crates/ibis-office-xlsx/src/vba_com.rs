@@ -355,12 +355,16 @@ impl Objects {
         {
             return true;
         }
-        if kind == msxml::Kind::Node && class.eq_ignore_ascii_case("IXMLDOMElement") {
+        if kind == msxml::Kind::Node && class.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("IXMLDOM")) {
             return self.get(object).is_some_and(|dispatch| {
                 resolve_member(dispatch, "nodeType")
                     .and_then(|member| invoke_id(dispatch, member, DISPATCH_PROPERTYGET, std::iter::empty(), Some(self)))
                     .and_then(|result| result.into_value_with_objects(Some(self)))
-                    .is_ok_and(|result| matches!(result, Value::Integer(1) | Value::Long(1)))
+                    .is_ok_and(|result| match result {
+                        Value::Integer(code) => msxml::node_supports(i32::from(code), class),
+                        Value::Long(code) => msxml::node_supports(code, class),
+                        _ => false,
+                    })
             });
         }
         false
@@ -2621,6 +2625,19 @@ mod tests {
         let Some(Value::Object(element)) = objects.member(document, "documentelement", &[]).unwrap() else {
             panic!("expected the root XML element");
         };
+        for (factory, interface) in [
+            ("createattribute", "IXMLDOMAttribute"),
+            ("createtextnode", "IXMLDOMText"),
+            ("createcomment", "IXMLDOMComment"),
+            ("createcdatasection", "IXMLDOMCDATASection"),
+        ] {
+            let Some(Value::Object(node)) = objects.member(document, factory, &[Value::Text("sample".into())]).unwrap()
+            else { panic!("missing {factory} result") };
+            assert!(objects.supports_xml_type(node, interface));
+            assert!(objects.supports_xml_type(node, "IXMLDOMNode"));
+            assert!(!objects.supports_xml_type(node, "IXMLDOMElement"));
+            assert_eq!(objects.supports_xml_type(node, "IXMLDOMCharacterData"), factory != "createattribute");
+        }
         let dispatch = objects.get(element).unwrap();
         let reported = unsafe { dispatch.GetTypeInfo(0, 0) }.unwrap();
         let attributes = unsafe { reported.GetTypeAttr() }.unwrap();
