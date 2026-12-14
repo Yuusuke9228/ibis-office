@@ -82,6 +82,7 @@ enum ObjectKind {
     Worksheet(usize),
     Protection(usize),
     PageSetup(usize),
+    Graphic(usize, usize),
     PrintPage(usize, super::page_setup::PrintedPage, Option<(bool, usize)>),
     DisplayFormat(ObjectHandle),
     Format(ObjectHandle, RangeFormat),
@@ -101,6 +102,7 @@ impl ObjectKind {
             Self::Worksheet(_) => "Worksheet",
             Self::Protection(_) => "Protection",
             Self::PageSetup(_) => "PageSetup",
+            Self::Graphic(..) => "Graphic",
             Self::PrintPage(_, _, None) => "Page",
             Self::PrintPage(_, _, Some(_)) => "HeaderFooter",
             Self::DisplayFormat(_) => "DisplayFormat",
@@ -547,8 +549,20 @@ impl OpenWorkbooks {
                     read_range_format(sheet, Some(model), areas, kind, name)
                 });
             }
+            ObjectKind::Graphic(index, position) => {
+                if name == "parent" && args.is_empty() {
+                    self.register(book, ObjectKind::PageSetup(index))?
+                } else {
+                    return super::page_setup::read_picture(
+                        &state.model, &sheet(state, index)?.print, position, name, args,
+                    );
+                }
+            }
             ObjectKind::PageSetup(index) => match (name, args) {
                 ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
+                (_, []) if let Some(position) = super::page_setup::picture_position(name) => {
+                    self.register(book, ObjectKind::Graphic(index, position))?
+                }
                 ("firstpage" | "evenpage", []) => {
                     use super::page_setup::PrintedPage;
                     let page = if name == "firstpage" { PrintedPage::First } else { PrintedPage::Even };

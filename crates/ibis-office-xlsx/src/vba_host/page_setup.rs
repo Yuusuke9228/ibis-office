@@ -275,6 +275,86 @@ impl PrintedPageObject {
     }
 }
 
+fn original_graphic_points(
+    model: &ibis_doc_model::Presentation,
+    graphic: &SheetHeaderFooterPicture,
+) -> Result<(f64, f64), HostError> {
+    let media = model
+        .media(graphic.media)
+        .ok_or_else(|| HostError::new(91, "The graphic's media is unavailable"))?;
+    let (width, height) = graphic_pixels(media.format, &media.data)
+        .filter(|&(width, height)| width > 0 && height > 0)
+        .ok_or_else(|| HostError::new(481, "The graphic's dimensions are unavailable"))?;
+    Ok(picture_points(&media.data, width, height))
+}
+
+pub(super) fn read_picture(
+    model: &ibis_doc_model::Presentation,
+    print: &SheetPrint,
+    position: usize,
+    name: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, HostError> {
+    if !arguments.is_empty() {
+        return Err(HostError::new(450, "Graphic properties take no arguments"));
+    }
+    let settings = &print.header_footer;
+    let graphic = settings.pictures[position].as_ref();
+    let value = match name {
+        "filename" => Value::Text(
+            graphic
+                .and_then(|graphic| graphic.filename.clone())
+                .unwrap_or_default(),
+        ),
+        "width" => {
+            Value::Single(graphic.map_or(0., |graphic| graphic.width as f32 / EMU_PER_POINT as f32))
+        }
+        "height" => Value::Single(
+            graphic.map_or(0., |graphic| graphic.height as f32 / EMU_PER_POINT as f32),
+        ),
+        "lockaspectratio" => Value::Long(
+            if graphic.is_some_and(|graphic| graphic.lock_aspect_ratio) {
+                -1
+            } else {
+                0
+            },
+        ),
+        "cropleft" | "cropright" | "croptop" | "cropbottom" => {
+            let Some(graphic) = graphic else {
+                return Ok(Some(Value::Single(0.)));
+            };
+            let (horizontal, fraction) = match name {
+                "cropleft" => (true, graphic.crop.left),
+                "cropright" => (true, graphic.crop.right),
+                "croptop" => (false, graphic.crop.top),
+                _ => (false, graphic.crop.bottom),
+            };
+            let (width, height) = original_graphic_points(model, graphic)?;
+            let original = if horizontal { width } else { height };
+            Value::Single((original * f64::from(fraction) / 100_000.) as f32)
+        }
+        "brightness" => Value::Single(graphic.map_or(0.5, |p| {
+            (0.5 + p.black_level as f32 / 65_536.).clamp(0., 1.)
+        })),
+        "contrast" => Value::Single(graphic.map_or(0.5, |p| match p.gain {
+            i32::MAX => 1.,
+            gain if gain <= 65_536 => gain as f32 / 131_072.,
+            gain => 1. - 32_768. / gain as f32,
+        })),
+        "colortype" => Value::Long(
+            match graphic.map(|graphic| graphic.color).unwrap_or_default() {
+                HeaderFooterPictureColor::Automatic => 1,
+                HeaderFooterPictureColor::Grayscale => 2,
+                HeaderFooterPictureColor::BlackAndWhite => 3,
+            },
+        ),
+        "application" => Value::Object(APPLICATION_OBJECT),
+        "creator" => Value::Long(XL_CREATOR_CODE),
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
 fn read_titles(
     book: &ibis_doc_model::Workbook,
     worksheet: SlideId,
@@ -582,15 +662,6 @@ impl WorksheetHost<'_> {
         Some((worksheet, position))
     }
 
-    fn original_graphic_points(&self, graphic: &SheetHeaderFooterPicture) -> Result<(f64, f64), HostError> {
-        let media = self.staged.presentation().media(graphic.media)
-            .ok_or_else(|| HostError::new(91, "The graphic's media is unavailable"))?;
-        let (width, height) = graphic_pixels(media.format, &media.data)
-            .filter(|&(width, height)| width > 0 && height > 0)
-            .ok_or_else(|| HostError::new(481, "The graphic's dimensions are unavailable"))?;
-        Ok(picture_points(&media.data, width, height))
-    }
-
     pub(super) fn header_footer_picture_member(
         &mut self,
         worksheet: SlideId,
@@ -598,63 +669,12 @@ impl WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if !arguments.is_empty() {
-            return Err(HostError::new(450, "Graphic properties take no arguments"));
+        if name == "parent" && arguments.is_empty() {
+            return Ok(Some(self.page_setup(worksheet)));
         }
-        let settings = &self.sheet(worksheet)?.print.header_footer;
-        let graphic = settings.pictures[position].as_ref();
-        let value = match name {
-            "filename" => Value::Text(
-                graphic
-                    .and_then(|graphic| graphic.filename.clone())
-                    .unwrap_or_default(),
-            ),
-            "width" => Value::Single(
-                graphic.map_or(0., |graphic| graphic.width as f32 / EMU_PER_POINT as f32),
-            ),
-            "height" => Value::Single(
-                graphic.map_or(0., |graphic| graphic.height as f32 / EMU_PER_POINT as f32),
-            ),
-            "lockaspectratio" => Value::Long(
-                if graphic.is_some_and(|graphic| graphic.lock_aspect_ratio) {
-                    -1
-                } else {
-                    0
-                },
-            ),
-            "cropleft" | "cropright" | "croptop" | "cropbottom" => {
-                let Some(graphic) = graphic else { return Ok(Some(Value::Single(0.))) };
-                let (horizontal, fraction) = match name {
-                    "cropleft" => (true, graphic.crop.left),
-                    "cropright" => (true, graphic.crop.right),
-                    "croptop" => (false, graphic.crop.top),
-                    _ => (false, graphic.crop.bottom),
-                };
-                let (width, height) = self.original_graphic_points(graphic)?;
-                let original = if horizontal { width } else { height };
-                Value::Single((original * f64::from(fraction) / 100_000.) as f32)
-            }
-            "brightness" => Value::Single(graphic.map_or(0.5, |p| {
-                (0.5 + p.black_level as f32 / 65_536.).clamp(0., 1.)
-            })),
-            "contrast" => Value::Single(graphic.map_or(0.5, |p| {
-                match p.gain {
-                    i32::MAX => 1.,
-                    gain if gain <= 65_536 => gain as f32 / 131_072.,
-                    gain => 1. - 32_768. / gain as f32,
-                }
-            })),
-            "colortype" => Value::Long(match graphic.map(|graphic| graphic.color).unwrap_or_default() {
-                HeaderFooterPictureColor::Automatic => 1,
-                HeaderFooterPictureColor::Grayscale => 2,
-                HeaderFooterPictureColor::BlackAndWhite => 3,
-            }),
-            "application" => Value::Object(APPLICATION_OBJECT),
-            "creator" => Value::Long(XL_CREATOR_CODE),
-            "parent" => self.page_setup(worksheet),
-            _ => return Ok(None),
-        };
-        Ok(Some(value))
+        read_picture(
+            self.staged.presentation(), &self.sheet(worksheet)?.print, position, name, arguments,
+        )
     }
 
     pub(super) fn set_header_footer_picture_member(
@@ -745,7 +765,7 @@ impl WorksheetHost<'_> {
                 let graphic = graphic.as_mut()
                     .ok_or_else(|| HostError::new(1004, "The header/footer picture is empty"))?;
                 let horizontal = matches!(name, "cropleft" | "cropright");
-                let (width, height) = self.original_graphic_points(graphic)?;
+                let (width, height) = original_graphic_points(self.staged.presentation(), graphic)?;
                 let original = if horizontal { width } else { height };
                 let crop = (required_number(&value)? / original * 100_000.).round();
                 if !(-1_000_000. ..1_000_000.).contains(&crop) {
@@ -799,7 +819,7 @@ impl WorksheetHost<'_> {
                     let size = margin(&value, i64::from(i32::MAX))?;
                     let change_width = name == "width";
                     if graphic.lock_aspect_ratio {
-                        let (width, height) = self.original_graphic_points(graphic)?;
+                        let (width, height) = original_graphic_points(self.staged.presentation(), graphic)?;
                         let factor = if change_width { height / width } else { width / height };
                         let other = (size as f64 * factor).round();
                         if other > f64::from(i32::MAX) {
@@ -1278,6 +1298,29 @@ End Sub
                 ibis_formats::SaveOptions::default(),
             )
             .unwrap();
+        let copy = directory.path().join("Printed.xlsx");
+        std::fs::write(&copy, &saved).unwrap();
+        let output = run_workbook_macro(&mut document, id, r#"
+Sub External()
+    Dim source As Workbook, art As Graphic
+    Set source = Workbooks.Open("Printed.xlsx", ReadOnly:=True)
+    Set art = source.Worksheets(1).PageSetup.LeftHeaderPicture
+    Debug.Print TypeName(art), art.Parent.Parent.Parent Is source
+    Debug.Print art.Width, art.Height, art.Brightness, art.Contrast, art.ColorType
+    Debug.Print art.CropLeft, art.CropRight, art.CropTop, art.CropBottom
+    On Error Resume Next
+    art.Width = 99
+    Debug.Print Err.Number, art.Width
+    Err.Clear
+    source.Close False
+    Debug.Print art.Height
+    Debug.Print Err.Number
+End Sub
+"#, "External", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "Graphic\tTrue", "24\t12\t0.25\t0.75\t2", "3.75\t-1.875\t1.875\t0.9375", "1004\t24", "91",
+        ]);
+        assert_eq!(std::fs::read(copy).unwrap(), saved);
         let reopened = open(saved).unwrap();
         let id = reopened.presentation.slides[0].id;
         let sheet =
