@@ -374,6 +374,13 @@ providers within one procedure retain generic completions.
 
 ## Verification and resumption
 
+### Taiwanese text import, runtime RefEdit and reference signatures
+
+- `Range.TextToColumns` now accepts `xlEMDFormat` for delimited fields under the Taiwan Chinese locale. It converts Republic of China calendar years to worksheet serial dates and retains invalid input as text. The integration test covers the locale check, leap days and a skipped preceding column. The calculator additionally checks both workbook date systems. See `fcf105ef` and [Range.TextToColumns](https://learn.microsoft.com/en-us/office/vba/api/excel.range.texttocolumns).
+- `Controls.Add("RefEdit.Ctrl", …)` creates a runtime UserForm reference editor using the existing input and range-picker widget. The regression verifies its type, tab order, initial text, and `Change` handler after an edit. See `6e76e0ba`.
+- WorksheetFunction completion, hover, and definition lookup now use the same Automation argument limit as execution. The regression checks `BahtText` and the seven-argument `AccrInt` signature with its optional final argument. See `f4d4c71e`, `target/VbaWorksheetFunctionReferenceSignatures.log`, and [WorksheetFunction.AccrInt](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheetfunction.accrint).
+- The fixture-enabled XLSX library run passed 1,119 tests with zero failures and zero harness-level ignores (`target/VbaScopedImplementationRegression.log`). The calculator's era-date regression and strict VBA Clippy passed (`target/VbaTaiwaneseEraCalcFinal.log`, `target/VbaTaiwaneseEraClippy.log`). These changes leave the five implementation gates and both final verification gates open. Fresh native Excel comparisons are pending.
+
 ### 2026-12-14 implementation
 
 - VBA can stack worksheet subtotals with `Replace:=False` and keep the original cells through workbook commit, XLSX save/reopen, and removal. It supports summary rows above and below the data. The document now isolates recalculation indices when staged and live copies diverge and restores the matching index on undo. The macro recorder writes and replays `Subtotal` and `RemoveSubtotal`. The five subtotal tests and the five calculation integration tests passed. See `f80eaeaa`, `target/VbaParitySubtotalFinal.log`, `target/VbaParityDependencyIsolation.log`, and [Excel Range.Subtotal](https://learn.microsoft.com/en-us/office/vba/api/excel.range.subtotal).
