@@ -1389,6 +1389,10 @@ impl Regional {
             && let Some(clock) = &settings.clock
         {
             &clock.designators[usize::from(afternoon)]
+        } else if self.language == Language::Japanese {
+            if afternoon { "午後" } else { "午前" }
+        } else if self.language == Language::Dutch {
+            if afternoon { "p.m." } else { "a.m." }
         } else if self.language == Language::Arabic {
             ARABIC_MERIDIEM[usize::from(afternoon)]
         } else if self.language == Language::Turkish {
@@ -2477,6 +2481,29 @@ mod tests {
             .convert(&Type::Currency)
             .unwrap();
         assert_eq!(parsed, Value::Currency(12_345_000));
+    }
+
+    #[test]
+    fn localized_ampm_pictures_round_trip_without_changing_explicit_designators() {
+        let picture = crate::date::DatePicture::parse("hh:nn AMPM").unwrap();
+        let literal = crate::date::DatePicture::parse("hh:nn am/pm").unwrap();
+        for (locale, morning, evening) in [
+            ("ja-JP", "午前", "午後"),
+            ("nl-NL", "a.m.", "p.m."),
+        ] {
+            let mut settings = Regional::from_locale(Some(&locale.parse().unwrap()));
+            settings.overrides = None;
+            for (serial, hour, local, fixed) in [
+                (0.0, "12", morning, "am"),
+                (0.5, "12", evening, "pm"),
+                (0.75, "06", evening, "pm"),
+            ] {
+                let rendered = picture.format(serial, &settings, 0, 1).unwrap();
+                assert_eq!(rendered, format!("{hour}:00 {local}"));
+                assert_eq!(crate::date::parse_localized(&rendered, &settings), Ok(serial));
+                assert_eq!(literal.format(serial, &settings, 0, 1).unwrap(), format!("{hour}:00 {fixed}"));
+            }
+        }
     }
 
     #[test]
