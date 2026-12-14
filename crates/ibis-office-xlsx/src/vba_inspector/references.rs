@@ -309,10 +309,15 @@ fn follow_project_returns(
     let mut queue = VecDeque::new();
     let mut seen = BTreeSet::new();
     let mut remaining = 8192usize;
-    let enqueue = |item: &CatalogType, queue: &mut VecDeque<CatalogReturn>| {
+    // Repeated return types (including unresolved ones) must not consume
+    // the lookup allowance or crowd later members out of the queue.
+    let mut scheduled = BTreeSet::new();
+    let mut enqueue = |item: &CatalogType, queue: &mut VecDeque<CatalogReturn>| {
         for result in item.members.iter().filter_map(|m| m.result.as_ref()) {
             if queue.len() >= 128 { break; }
-            if result.library_id != item.library_id && available.contains_key(&key(result.library_id)) {
+            if result.library_id != item.library_id && available.contains_key(&key(result.library_id))
+                && scheduled.insert((key(result.library_id), result.name.to_lowercase()))
+            {
                 queue.push_back(result.clone());
             }
         }
@@ -1849,6 +1854,18 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(result.related.len(), 1);
         assert_eq!(result.related[0].library_id, b);
+
+        let mut members = (0..150).map(|i| member(b, if i % 2 == 0 { "Missing" } else { "missing" }))
+            .collect::<Vec<_>>();
+        members.push(member(b, "Reachable"));
+        let mut result = browser(a, "Root", members, 0);
+        let mut looked_up = Vec::new();
+        super::follow_project_returns(&mut result, &[entry(1), entry(2)], |index, name| {
+            looked_up.push(name.to_owned());
+            Ok((name == "Reachable").then(|| browser(b, name, vec![], index)))
+        }).unwrap();
+        assert_eq!(looked_up, ["Missing", "Reachable"]);
+        assert_eq!(result.related[0].name, "Reachable");
     }
 
     #[test]
