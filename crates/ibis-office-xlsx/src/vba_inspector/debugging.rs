@@ -619,7 +619,12 @@ fn modal_calls(
     for statement in kinds.split(|kind| matches!(kind, EndLine | EndFile | Punctuation(':'))) {
         constants.record(statement);
     }
-    let created = |expr| if shadowed { None } else { constants.added_form(expr) };
+    let created = |expr| {
+        if shadowed { return None; }
+        let name = constants.added_form(expr)?;
+        modules.iter().find(|m| m.kind == ModuleKind::Form && m.name.eq_ignore_ascii_case(&name))
+            .map(|m| m.name.as_str())
+    };
     let mut modal = false;
     let mut scopes = Vec::new();
     let mut constructed = std::collections::BTreeMap::new();
@@ -653,13 +658,13 @@ fn modal_calls(
                     [Punctuation('('), args @ .., Punctuation(')')] => args,
                     _ => args,
                 };
-                if let [arg] | [arg, Punctuation(','), ..] = args
-                    && let Some(target) = constants.literal(arg)
+                let target = args.split(|kind| matches!(kind, Punctuation(','))).next().unwrap_or_default();
+                if let Some(target) = constants.constant_text(target)
                     && !target.contains('!')
                 {
                     match target.split_once('.') {
                         Some((owner, name)) => follow(Some(owner), name),
-                        None => follow(None, target),
+                        None => follow(None, &target),
                     }
                 }
             }
@@ -698,8 +703,9 @@ fn modal_calls(
                 args => args,
             };
             let Some(comma) = args.iter().position(|token| matches!(token, Punctuation(','))) else { continue };
-            let [member, Punctuation(','), mode, rest @ ..] = &args[comma + 1..] else { continue };
-            if !constants.literal(member).is_some_and(|key| key.eq_ignore_ascii_case("show"))
+            let mut parts = args[comma + 1..].splitn(2, |kind| matches!(kind, Punctuation(',')));
+            let (Some(member), Some([mode, rest @ ..])) = (parts.next(), parts.next()) else { continue };
+            if !constants.constant_text(member).is_some_and(|key| key.eq_ignore_ascii_case("show"))
                 || !(matches!(mode, Number("1")) || matches!(mode, Word(w) if w.eq_ignore_ascii_case("vbmethod")))
             {
                 continue;
@@ -2511,6 +2517,10 @@ End Sub
             let index = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
             for (statement, expected) in [
                 ("Call Other()", true),
+                ("Application.Run \"Ot\" & \"her\"", true),
+                ("Const prefix = \"User\" & \"Form\"\nWith UserForms.Add(prefix & \"1\")\n.Show vbModal\nEnd With", true),
+                ("CallByName UserForm1, \"Sh\" & \"ow\", vbMethod, vbModal", true),
+                ("CallByName UserForm1, \"Sh\" & action, vbMethod, vbModal", false),
                 ("Application.Run \"Other\"", true),
                 ("Const entry = \"Other\"\nCall Application.Run(entry)", true),
                 ("Application.Run \"Other\" & \"Suffix\"", false),

@@ -3479,6 +3479,19 @@ impl FormConstants {
         let [Word(first), declarations @ ..] = statement else { return };
         if !first.eq_ignore_ascii_case("Const") { return }
         for item in declarations.split(|token| matches!(token, Punctuation(','))) {
+            let expression = match item {
+                [Word(name), Operator("="), expr @ ..] => Some((name, expr)),
+                [Word(name), Word(keyword), Word(ty), Operator("="), expr @ ..]
+                    if keyword.eq_ignore_ascii_case("As")
+                        && (ty.eq_ignore_ascii_case("String") || ty.eq_ignore_ascii_case("Variant")) => Some((name, expr)),
+                _ => None,
+            };
+            if let Some((name, expr)) = expression
+                && expr.len() > 1 && let Some(value) = self.constant_text(expr)
+            {
+                self.names.insert(name.to_lowercase(), value);
+                continue;
+            }
             let (name, value) = match item {
                 [Word(name), Operator("="), value] => (name, value),
                 [Word(name), Word(keyword), Word(ty), Operator("="), value]
@@ -3488,7 +3501,7 @@ impl FormConstants {
             };
             let key = name.to_lowercase();
             match value {
-                Text(text) => { self.names.insert(key, text.to_string()); }
+                Text(text) if text.len() <= 512 => { self.names.insert(key, text.to_string()); }
                 Number("1") => { self.modes.insert(key, true); }
                 Number("0") => { self.modes.insert(key, false); }
                 Word(word) => {
@@ -3520,13 +3533,37 @@ impl FormConstants {
         }
     }
 
-    pub(super) fn added_form<'a>(&'a self, tokens: &'a [TokenKind<'_>]) -> Option<&'a str> {
+    // Fold only side-effect-free string constants. Bounds prevent
+    // exponentially growing declarations from exhausting the editor.
+    pub(super) fn constant_text(&self, tokens: &[TokenKind<'_>]) -> Option<String> {
+        use TokenKind::{Operator, Punctuation};
+        let mut value = String::new();
+        let mut depth = 0usize;
+        let mut operand = true;
+        for token in tokens {
+            match token {
+                Punctuation('(') if operand && depth < 32 => depth += 1,
+                Punctuation(')') if !operand && depth > 0 => depth -= 1,
+                Operator("&") if !operand => operand = true,
+                _ if operand => {
+                    let part = self.literal(token)?;
+                    if part.len() > 512 - value.len() { return None; }
+                    value.push_str(part);
+                    operand = false;
+                }
+                _ => return None,
+            }
+        }
+        (!operand && depth == 0).then_some(value)
+    }
+
+    pub(super) fn added_form(&self, tokens: &[TokenKind<'_>]) -> Option<String> {
         use TokenKind::{Punctuation, Word};
-        let [Word(collection), Punctuation('.'), Word(add), Punctuation('('), arg, Punctuation(')')] = tokens else { return None };
+        let [Word(collection), Punctuation('.'), Word(add), Punctuation('('), args @ .., Punctuation(')')] = tokens else { return None };
         if !collection.eq_ignore_ascii_case("UserForms") || !add.eq_ignore_ascii_case("Add") {
             return None;
         }
-        self.literal(arg)
+        self.constant_text(args)
     }
 }
 
@@ -3556,7 +3593,7 @@ pub(super) fn track_new_receiver(
             declared(&key).filter(|ty| ty != "object" && ty != "variant")
                 .or_else(|| inferred.get(&key).cloned())
         }
-        _ if !user_forms_shadowed => constants.added_form(rhs).map(str::to_lowercase),
+        _ if !user_forms_shadowed => constants.added_form(rhs).map(|name| name.to_lowercase()),
         _ => None,
     };
     let key = variable.to_lowercase();
@@ -5794,30 +5831,48 @@ fn run_literal(source: &str, offset: usize) -> Option<(Range<usize>, String, boo
     let tokens = tokenize(line).ok()?;
     let index = tokens.iter().position(|token| matches!(token.kind, Text(_))
         && (start + token.range.start..start + token.range.end).contains(&offset))?;
-    if !matches!(tokens.get(index + 1).map(|token| &token.kind),
-        None | Some(TokenKind::EndLine | TokenKind::EndFile | Punctuation(',' | ')' | ':')))
-    {
-        return None;
+    let run = tokens[..index].iter().rposition(|t| matches!(&t.kind, Word(w) if w.eq_ignore_ascii_case("run")))?;
+    let qualified = match tokens.get(run.wrapping_sub(1)).map(|t| &t.kind) {
+        Some(Punctuation('.')) => {
+            if run < 2 || !matches!(&tokens[run - 2].kind, Word(w) if w.eq_ignore_ascii_case("application"))
+                || run >= 3 && matches!(tokens[run - 3].kind, Punctuation('.' | '!'))
+            {
+                return None;
+            }
+            true
+        }
+        Some(Punctuation('!')) => return None,
+        _ => false,
+    };
+    let from = run + 1 + usize::from(matches!(tokens[run + 1].kind, Punctuation('(')));
+    let mut depth = 0;
+    let mut end = from;
+    while let Some(token) = tokens.get(end) {
+        match token.kind {
+            Punctuation('(') => depth += 1,
+            Punctuation(')') if depth > 0 => depth -= 1,
+            TokenKind::EndLine | TokenKind::EndFile | Punctuation(',' | ')' | ':') => break,
+            _ => {}
+        }
+        end += 1;
     }
-    let token = &tokens[index];
-    let Text(name) = &token.kind else { return None };
-    let prefix = tokens[..index].iter().map(|token| &token.kind).collect::<Vec<_>>();
-    let prefix = match prefix.as_slice() {
-        [before @ .., Punctuation('(')] => before,
-        before => before,
-    };
-    let qualified = match prefix {
-        [before @ .., Word(app), Punctuation('.'), Word(run)]
-            if app.eq_ignore_ascii_case("Application") && run.eq_ignore_ascii_case("Run")
-                && !matches!(before.last(), Some(Punctuation('.' | '!'))) => true,
-        [before @ .., Word(run)] if run.eq_ignore_ascii_case("Run")
-            && !matches!(before.last(), Some(Punctuation('.' | '!'))) => false,
-        _ => return None,
-    };
+    if !(from..end).contains(&index) { return None; }
+    let mut constants = FormConstants::default();
+    if tokens[from..end].iter().any(|t| matches!(t.kind, Word(_)))
+        && let Some(body) = procedure_body_at(source, offset)
+    {
+        let kinds = tokenize(&source[body]).ok()?.into_iter().map(|t| t.kind).collect::<Vec<_>>();
+        for statement in kinds.split(|kind| matches!(kind, TokenKind::EndLine | TokenKind::EndFile | Punctuation(':'))) {
+            constants.record(statement);
+        }
+    }
+    let parts = tokens[from..end].iter().map(|t| t.kind.clone()).collect::<Vec<_>>();
+    let name = constants.constant_text(&parts)?;
+    let origin = start + tokens[from].range.start..start + tokens[end - 1].range.end;
     if name.contains('!') {
         return None;
     }
-    Some((start + token.range.start..start + token.range.end, name.to_lowercase(), qualified))
+    Some((origin, name.to_lowercase(), qualified))
 }
 
 fn definition_link(
@@ -6878,6 +6933,10 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
         assert_eq!(suggest(&format!("Sub Main()\n{factory}")), ["Text", "TextAlign", "TextLength"]);
         assert!(suggest(&format!("Sub Main()\nDim UserForms As Object\n{factory}")).is_empty());
         assert!(suggest(&format!("Sub Main()\n{}", factory.replace("\"UserForm1\"", "formName"))).is_empty());
+        let computed = factory.replace("\"UserForm1\"", "prefix & (\"Form\" & suffix)");
+        assert_eq!(suggest(&format!("Sub Main()\nConst prefix = \"Us\" & \"er\", suffix = \"1\"\n{computed}")),
+            ["Text", "TextAlign", "TextLength"]);
+        assert!(suggest(&format!("Sub Main()\nConst prefix = \"User\"\n{computed}")).is_empty());
         let with_name = factory.replace("\"UserForm1\"", "formName");
         assert_eq!(suggest(&format!("Sub Main()\nConst FormName As String = \"UserForm1\"\n{with_name}")), ["Text", "TextAlign", "TextLength"]);
         assert!(suggest(&format!("Sub A()\nConst FormName = \"UserForm1\"\nEnd Sub\nSub B()\n{with_name}")).is_empty());
@@ -7790,6 +7849,9 @@ End Function
         assert_eq!(class.target_range.start.line, 1);
         let form = link_at("Dim dialog As EntryForm", "EntryForm").unwrap();
         assert_eq!(form.target_uri.as_str(), "vba://project-module/5");
+        let folded = link_at("Const owner = \"Help\" & \"ers.\"\nCall Application.Run(owner & (\"Bu\" & \"ild\"), 1)", "ild").unwrap();
+        assert_eq!(folded.target_uri.as_str(), "vba://project-module/1");
+        assert!(link_at("Application.Run \"Helpers.Build\", \"Helpers.Build\"", "Build").is_none());
         let dynamic = link_at(r#"Call Application.Run("Helpers.Build", 1)"#, "Build").unwrap();
         assert_eq!(dynamic.target_uri.as_str(), "vba://project-module/1");
         assert_eq!(dynamic.target_range.start.line, 2);
