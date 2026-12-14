@@ -742,11 +742,26 @@ fn dictionary_member_flags(name: &str) -> Option<DISPATCH_FLAGS> {
 // of the reported IDispatch. Only follow value aliases while TYPEATTR is
 // borrowed. A user-defined class must not silently become a writable pointer.
 fn automation_value_kind(owner: Option<&ITypeInfo>, ty: &TYPEDESC, depth: usize) -> Result<VARENUM, HostError> {
-    if ty.vt != VT_USERDEFINED {
+    if !matches!(ty.vt, VT_USERDEFINED | VT_SAFEARRAY) {
+        // In a TYPEDESC arrays must carry an element descriptor. Never
+        // interpret a synthetic VARIANT flag as a validated array pointer.
+        if ty.vt.0 & VT_ARRAY.0 != 0 {
+            return Err(HostError::new(13, "Invalid COM array descriptor"));
+        }
         return Ok(ty.vt);
     }
     if depth >= 8 {
         return Err(HostError::new(28, "COM type alias nesting limit exceeded"));
+    }
+    if ty.vt == VT_SAFEARRAY {
+        // Resolve while the declaring interface's TYPEATTR still owns
+        // tdescAlias. The alias can describe the entire array or its element.
+        let element = unsafe { ty.Anonymous.lptdesc.as_ref() }
+            .ok_or_else(|| HostError::new(440, "Missing COM array element type"))?;
+        let kind = automation_value_kind(owner, element, depth + 1)?;
+        automation_element_size(kind)
+            .ok_or_else(|| HostError::new(13, "Unsupported writable COM array element"))?;
+        return Ok(VARENUM(VT_ARRAY.0 | kind.0));
     }
     let owner = owner.ok_or_else(|| HostError::new(440, "Missing COM parameter type owner"))?;
     let target = unsafe { owner.GetRefTypeInfo(ty.Anonymous.hreftype) }
@@ -1063,14 +1078,7 @@ unsafe fn supplied_writable_parameters(
         let ty = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
             .ok_or_else(|| HostError::new(440, "Missing COM output type"))?;
         let resolved = automation_value_kind(owner, ty, 0)?;
-        let kind = if ty.vt == VT_SAFEARRAY {
-            let element = unsafe { ty.Anonymous.lptdesc.as_ref() }
-                .ok_or_else(|| HostError::new(440, "Missing COM array element type"))?;
-            let kind = automation_value_kind(owner, element, 0)?;
-            automation_element_size(kind)
-                .ok_or_else(|| HostError::new(13, "Unsupported writable COM array element"))?;
-            VT_ARRAY.0 | kind.0
-        } else if matches!(
+        let kind = if resolved.0 & VT_ARRAY.0 != 0 || matches!(
             resolved,
             VT_I1
                 | VT_I2
@@ -2017,6 +2025,26 @@ mod tests {
         descriptor.vt = VT_USERDEFINED;
         assert_eq!(automation_value_kind(None, &descriptor, 0).unwrap_err().number, 440);
         assert_eq!(automation_value_kind(None, &descriptor, 8).unwrap_err().number, 28);
+    }
+
+    #[test]
+    fn vba_automation_array_alias_target_is_resolved_before_releasing_its_owner() {
+        use windows::Win32::System::Com::TYPEDESC_0;
+        let mut element = TYPEDESC { vt: VT_CY, ..Default::default() };
+        let mut array = TYPEDESC {
+            vt: VT_SAFEARRAY,
+            Anonymous: TYPEDESC_0 { lptdesc: &mut element },
+        };
+        assert_eq!(automation_value_kind(None, &array, 1).unwrap().0, VT_ARRAY.0 | VT_CY.0);
+        let nested = TYPEDESC {
+            vt: VT_SAFEARRAY,
+            Anonymous: TYPEDESC_0 { lptdesc: &mut array },
+        };
+        assert_eq!(automation_value_kind(None, &nested, 0).unwrap_err().number, 13);
+        let forged = TYPEDESC { vt: VARENUM(VT_ARRAY.0 | VT_CY.0), ..Default::default() };
+        assert_eq!(automation_value_kind(None, &forged, 0).unwrap_err().number, 13);
+        let empty = TYPEDESC { vt: VT_SAFEARRAY, ..Default::default() };
+        assert_eq!(automation_value_kind(None, &empty, 0).unwrap_err().number, 440);
     }
 
     #[test]
