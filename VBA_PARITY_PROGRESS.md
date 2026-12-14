@@ -504,6 +504,11 @@ providers within one procedure retain generic completions.
 
 - The first project guard build missed a constructor. The corrected `target/parity-generation*` run passed both saved profiles (1,161 each, no ignored tests), the default filtered and full library suites (954 and 1,113, each with 48 opt-ins ignored), the Windows ARM64 test-target check and macOS app build. The new tests verify three edits across modal Show/Click/Hide undo together and that recompiled projects cannot receive stale edits even when they share object handles.
 
+### Explicit workbook Evaluate with project functions
+
+- `b3494b4b` and `ff7bc36b` select stable IF/CHOOSE branches before invoking project functions and combine results with arithmetic, comparisons and selected eager worksheet functions. This is explicit evaluation under an existing macro execution, not passive recalculation on file open.
+- `target/parity-ops2.log` replays both saved Excel profiles, each 1,163 passed, zero failed or ignored. `parity-operators-vba-xlsx.log` and `parity-operators-xlsx.log` report 956 and 1,115 passed respectively, each with 48 opt-ins ignored by default. macOS app build and Windows ARM64 test-target check passed (`parity-operators-{app,arm}.log`). These are saved captures and builds, not fresh native Excel runs.
+
 ### Taiwanese text import, runtime RefEdit and reference signatures
 
 - `Range.TextToColumns` now accepts `xlEMDFormat` for delimited fields under the Taiwan Chinese locale. It converts Republic of China calendar years to worksheet serial dates and retains invalid input as text. The integration test covers the locale check, leap days and a skipped preceding column. The calculator additionally checks both workbook date systems. See `fcf105ef` and [Range.TextToColumns](https://learn.microsoft.com/en-us/office/vba/api/excel.range.texttocolumns).
