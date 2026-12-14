@@ -3333,3 +3333,12 @@ xlsx.vba-form-input-multiline	Multiple lines
 xlsx.vba-form-input-word-wrap	Wrap text
 xlsx.vba-form-input-enter-key	Enter inserts a new line
 xlsx.vba-form-input-tab-key	Tab inserts a tab character
+xlsx.vba-debug-before-close	Debug BeforeClose on copy
+xlsx.vba-live-before-close	Trace next BeforeClose
+xlsx.vba-debug-before-print	Debug BeforePrint on copy
+xlsx.vba-live-before-print	Trace next BeforePrint
+xlsx.vba-debug-before-save	Debug BeforeSave (SaveAsUI=False) on copy
+xlsx.vba-live-before-save	Trace next BeforeSave
+xlsx.vba-debug-after-save	Debug AfterSave (Success=True) on copy
+xlsx.vba-live-after-save	Trace next AfterSave
+xlsx.vba-debug-no-book-handler	The workbook has no handler for this event.

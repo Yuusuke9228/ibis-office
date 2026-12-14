@@ -1901,13 +1901,21 @@ impl SlideEditor {
         let selection = self.vba_current_selection();
         events.runtime.set_selection(selection);
         let undo_before = self.document.undo_len();
-        let result = events.workbook_callback(
-            &mut self.document,
-            self.current_slide,
-            procedure,
-            argument,
-            cancel,
+        let mut observation = debugging::BookEvent::from_procedure(procedure)
+            .filter(|_| events.has_handlers(self.current_slide, ("", procedure)))
+            .and_then(|event| debugging::Observation::take(
+                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Workbook(event),
+            ));
+        if let Some(trace) = &mut observation {
+            trace.record(&self.document, self.current_slide, &[]);
+        }
+        let result = events.monitored_workbook_callback(
+            &mut self.document, self.current_slide, procedure, argument, cancel,
+            observation.as_mut().map(debugging::Observation::monitor),
         );
+        if let Some(trace) = observation {
+            trace.publish(result.as_ref().err().map(String::as_str), cx);
+        }
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         if self.document.undo_len() != undo_before {
@@ -2433,6 +2441,10 @@ impl SlideEditor {
                                                 ("xlsx.vba-debug-calculate-on-copy", LiveEvent::Calculate),
                                                 ("xlsx.vba-debug-activate-on-copy", LiveEvent::Activate),
                                                 ("xlsx.vba-debug-deactivate-on-copy", LiveEvent::Deactivate),
+                                                ("xlsx.vba-debug-before-close", LiveEvent::Workbook(debugging::BookEvent::BeforeClose)),
+                                                ("xlsx.vba-debug-before-print", LiveEvent::Workbook(debugging::BookEvent::BeforePrint)),
+                                                ("xlsx.vba-debug-before-save", LiveEvent::Workbook(debugging::BookEvent::BeforeSave)),
+                                                ("xlsx.vba-debug-after-save", LiveEvent::Workbook(debugging::BookEvent::AfterSave)),
                                             ].into_iter().map(|(key, event)| {
                                                 crate::shell::chrome::MenuItem::tr(key)
                                                     .on(move |this, window, cx| {
@@ -2470,6 +2482,10 @@ impl SlideEditor {
                                                 ("xlsx.vba-live-calculate-next", Some(LiveEvent::Calculate)),
                                                 ("xlsx.vba-live-activate-next", Some(LiveEvent::Activate)),
                                                 ("xlsx.vba-live-deactivate-next", Some(LiveEvent::Deactivate)),
+                                                ("xlsx.vba-live-before-close", Some(LiveEvent::Workbook(debugging::BookEvent::BeforeClose))),
+                                                ("xlsx.vba-live-before-print", Some(LiveEvent::Workbook(debugging::BookEvent::BeforePrint))),
+                                                ("xlsx.vba-live-before-save", Some(LiveEvent::Workbook(debugging::BookEvent::BeforeSave))),
+                                                ("xlsx.vba-live-after-save", Some(LiveEvent::Workbook(debugging::BookEvent::AfterSave))),
                                                 ("xlsx.vba-live-double-next", Some(LiveEvent::Click(SheetClickEvent::Double))),
                                                 ("xlsx.vba-live-right-next", Some(LiveEvent::Click(SheetClickEvent::Right))),
                                                 ("xlsx.vba-live-event-cancel", None),
@@ -4518,6 +4534,18 @@ impl WorkbookEvents {
         argument: Option<bool>,
         cancel: Option<&mut bool>,
     ) -> Result<(), String> {
+        self.monitored_workbook_callback(document, sheet, procedure, argument, cancel, None)
+    }
+
+    fn monitored_workbook_callback(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        sheet: ibis_doc_model::SlideId,
+        procedure: &str,
+        argument: Option<bool>,
+        cancel: Option<&mut bool>,
+        monitor: Option<crate::vba_host::ExecutionMonitor<'_>>,
+    ) -> Result<(), String> {
         if !self.enabled
             || !(self.workbook.as_ref().is_some_and(|book| book.has_procedure(procedure))
                 || crate::vba_host::application_workbook_event(procedure).is_some()
@@ -4526,7 +4554,7 @@ impl WorkbookEvents {
             return Ok(());
         }
         self.runtime
-            .dispatch(
+            .dispatch_inner(
                 document,
                 sheet,
                 WorkbookExecution::WorkbookCallback {
@@ -4537,6 +4565,7 @@ impl WorkbookEvents {
                 &mut self.sheets,
                 self.workbook.as_mut(),
                 &mut self.enabled,
+                monitor,
             )
             .map(|_| ())
             .map_err(|error| error.to_string())

@@ -3330,3 +3330,12 @@ xlsx.vba-form-input-multiline	複数行を入力
 xlsx.vba-form-input-word-wrap	文字列を折り返す
 xlsx.vba-form-input-enter-key	Enter キーで改行を挿入
 xlsx.vba-form-input-tab-key	Tab キーでタブ文字を挿入
+xlsx.vba-debug-before-close	コピーで BeforeClose をデバッグ
+xlsx.vba-live-before-close	次の BeforeClose をトレース
+xlsx.vba-debug-before-print	コピーで BeforePrint をデバッグ
+xlsx.vba-live-before-print	次の BeforePrint をトレース
+xlsx.vba-debug-before-save	コピーで BeforeSave (SaveAsUI=False) をデバッグ
+xlsx.vba-live-before-save	次の BeforeSave をトレース
+xlsx.vba-debug-after-save	コピーで AfterSave (Success=True) をデバッグ
+xlsx.vba-live-after-save	次の AfterSave をトレース
+xlsx.vba-debug-no-book-handler	このイベントに対応するブックの処理がありません。

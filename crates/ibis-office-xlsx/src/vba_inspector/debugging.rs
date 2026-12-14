@@ -46,11 +46,38 @@ pub(crate) enum LiveEvent {
     Activate,
     Deactivate,
     Click(super::SheetClickEvent),
+    Workbook(BookEvent),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BookEvent {
+    BeforeClose,
+    BeforePrint,
+    BeforeSave,
+    AfterSave,
+}
+
+impl BookEvent {
+    pub(super) fn from_procedure(name: &str) -> Option<Self> {
+        [Self::BeforeClose, Self::BeforePrint, Self::BeforeSave, Self::AfterSave]
+            .into_iter()
+            .find(|event| event.name().eq_ignore_ascii_case(name))
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::BeforeClose => "Workbook_BeforeClose",
+            Self::BeforePrint => "Workbook_BeforePrint",
+            Self::BeforeSave => "Workbook_BeforeSave",
+            Self::AfterSave => "Workbook_AfterSave",
+        }
+    }
 }
 
 impl LiveEvent {
     pub(super) fn procedures(self) -> (&'static str, &'static str) {
         match self {
+            Self::Workbook(event) => ("", event.name()),
             Self::Activate => ("Worksheet_Activate", "Workbook_SheetActivate"),
             Self::Deactivate => ("Worksheet_Deactivate", "Workbook_SheetDeactivate"),
             Self::Click(action) => action.procedures(),
@@ -153,7 +180,7 @@ impl LiveEventTrace {
     pub(super) fn into_output(mut self, event: LiveEvent, error: Option<&str>) -> String {
         self.trace.truncated |= self.truncated.get();
         let mut output = text(match event {
-            LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::Click(_) => "xlsx.vba-live-event-trace",
+            LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::Click(_) | LiveEvent::Workbook(_) => "xlsx.vba-live-event-trace",
             LiveEvent::Change => "xlsx.vba-live-change-trace",
             LiveEvent::SelectionChange => "xlsx.vba-live-selection-trace",
             LiveEvent::Calculate => "xlsx.vba-live-calculate-trace",
@@ -400,6 +427,7 @@ fn debug_event(
         LiveEvent::Activate => "xlsx.vba-debug-no-activate-handler",
         LiveEvent::Deactivate => "xlsx.vba-debug-no-deactivate-handler",
         LiveEvent::Click(_) => "xlsx.vba-debug-no-click-handler",
+        LiveEvent::Workbook(_) => "xlsx.vba-debug-no-book-handler",
     };
     if !events.sheets.get(&target_sheet).is_some_and(|runner| runner.has_procedure(sheet_handler))
         && !events.workbook.as_ref().is_some_and(|runner| runner.has_procedure(book_handler))
@@ -410,6 +438,15 @@ fn debug_event(
     let procedures = (sheet_handler, book_handler);
     let mut cancel = false;
     let entry = match event {
+        LiveEvent::Workbook(callback) => WorkbookExecution::WorkbookCallback {
+            procedure: callback.name(),
+            arguments: match callback {
+                BookEvent::BeforeSave => vec![ibis_vba::Value::Boolean(false)],
+                BookEvent::AfterSave => vec![ibis_vba::Value::Boolean(true)],
+                _ => Vec::new(),
+            },
+            cancel: (callback != BookEvent::AfterSave).then_some(&mut cancel),
+        },
         LiveEvent::Click(_) => {
             let [cell] = regions.as_slice() else {
                 return Err(text("xlsx.vba-debug-click-target").to_string());
@@ -446,14 +483,19 @@ impl SlideEditor {
         panel.live_event_trace = event.map(|kind| (kind, window.window_handle()));
         let message = match event {
             None => "xlsx.vba-live-event-cancelled",
-            Some(LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::Click(_)) => "xlsx.vba-live-event-pending",
+            Some(LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::Click(_) | LiveEvent::Workbook(_)) => "xlsx.vba-live-event-pending",
             Some(LiveEvent::Change) => "xlsx.vba-live-change-trace-armed",
             Some(LiveEvent::SelectionChange) => "xlsx.vba-live-selection-armed",
             Some(LiveEvent::Calculate) => "xlsx.vba-live-calculate-armed",
         };
         panel.trace_display = true;
         let status = event.map_or_else(|| text(message).to_string(), |event| {
-            format!("{}\n{} / {}", text(message), event.procedures().0, event.procedures().1)
+            let (sheet, book) = event.procedures();
+            if sheet.is_empty() {
+                format!("{}\n{book}", text(message))
+            } else {
+                format!("{}\n{sheet} / {book}", text(message))
+            }
         });
         panel.output.update(cx, |output, cx| output.set_value(status, window, cx));
         cx.notify();
@@ -515,7 +557,7 @@ impl SlideEditor {
             let names = source.as_ref().and_then(|source| source.worksheet_vba_code_names().ok()).unwrap_or_default();
             let workbook_name = source.as_ref().and_then(|source| source.workbook_vba_code_name().ok().flatten());
             let workbook = super::workbook_module_index(&panel.modules, workbook_name.as_deref());
-            let target_sheet = if workbook == Some(panel.selected) {
+            let target_sheet = if workbook == Some(panel.selected) || matches!(event, LiveEvent::Workbook(_)) {
                 sheet
             } else {
                 let name = &panel.modules[panel.selected].name;
@@ -1320,6 +1362,18 @@ Private Sub Worksheet_Calculate()
     Debug.Print "calculated"
 End Sub
 "#), module("ThisWorkbook", r#"
+Private Sub Workbook_BeforeClose(Cancel As Boolean)
+    Cancel = True
+End Sub
+Private Sub Workbook_BeforeSave(ByVal SaveAsUI As Boolean, Cancel As Boolean)
+    Cancel = SaveAsUI
+End Sub
+Private Sub Workbook_BeforePrint(Cancel As Boolean)
+    Cancel = True
+End Sub
+Private Sub Workbook_AfterSave(ByVal Success As Boolean)
+    Debug.Print Success
+End Sub
 Private Sub Workbook_SheetActivate(ByVal Sh As Object)
     Debug.Print "book on"
 End Sub
@@ -1382,6 +1436,28 @@ End Sub
         });
         use super::LiveEvent;
         use super::super::SheetClickEvent::{Double, Right};
+        use super::BookEvent;
+        for callback in [BookEvent::BeforeClose, BookEvent::BeforeSave, BookEvent::BeforePrint, BookEvent::AfterSave] {
+            app.update(|cx| {
+                home.update(cx, |editor, window, cx| {
+                    editor.set_live_event_trace(Some(LiveEvent::Workbook(callback)), window, cx);
+                    let mut cancel = false;
+                    let argument = matches!(callback, BookEvent::BeforeSave | BookEvent::AfterSave).then_some(true);
+                    let veto = (callback != BookEvent::AfterSave).then_some(&mut cancel);
+                    editor.dispatch_vba_workbook_callback(callback.name(), argument, veto, cx).unwrap();
+                    assert_eq!(cancel, callback != BookEvent::AfterSave);
+                }).unwrap();
+            });
+            app.run_until_parked();
+            app.update(|cx| {
+                home.update(cx, |editor, _, cx| {
+                    let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                    assert!(panel.live_event_trace.is_none());
+                    let output = panel.output.read(cx).value().to_ascii_lowercase();
+                    assert!(output.contains(&callback.name().to_ascii_lowercase()), "{output}");
+                }).unwrap();
+            });
+        }
         for (event, suffix) in [
             (LiveEvent::Activate, "activate"),
             (LiveEvent::Deactivate, "deactivate"),
@@ -1647,6 +1723,24 @@ End Sub
     }
 
     #[test]
+    fn vba_workbook_copy_breaks_before_close_print_and_save_without_performing_the_action() {
+        use super::BookEvent;
+        for (callback, args, body, expected) in [
+            (BookEvent::BeforeClose, "Cancel As Boolean", "Cancel = True\nDebug.Print Cancel", "True"),
+            (BookEvent::BeforePrint, "Cancel As Boolean", "Debug.Print Cancel", "False"),
+            (BookEvent::BeforeSave, "ByVal SaveAsUI As Boolean, Cancel As Boolean", "Debug.Print SaveAsUI, Cancel", "False\tFalse"),
+            (BookEvent::AfterSave, "ByVal Success As Boolean", "Debug.Print Success", "True"),
+        ] {
+            assert_sheet_replay(
+                super::LiveEvent::Workbook(callback),
+                "Private Sub Worksheet_Activate()\nDebug.Print 99\nEnd Sub",
+                &format!("Private Sub {}({args})\n{body}\nEnd Sub", callback.name()),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn vba_debugger_event_copy_still_rejects_file_output() {
         assert_sheet_replay(
             super::LiveEvent::Calculate,
@@ -1701,7 +1795,12 @@ End Sub
             },
         ).unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(10)).unwrap();
-        for name in ["sheet1", "thisworkbook"] {
+        let modules: &[&str] = if matches!(event, super::LiveEvent::Workbook(_)) {
+            &["thisworkbook"]
+        } else {
+            &["sheet1", "thisworkbook"]
+        };
+        for &name in modules {
             let message = next();
             assert!(matches!(message, DebugMessage::Paused { range, module: Some(ref module), .. }
                 if range.line == 2 && module == name), "{message:?}");
