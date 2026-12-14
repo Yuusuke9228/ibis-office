@@ -81,6 +81,8 @@ enum ObjectKind {
     Worksheets,
     Worksheet(usize),
     Protection(usize),
+    PageSetup(usize),
+    PrintPage(usize, super::page_setup::PrintedPage, Option<(bool, usize)>),
     DisplayFormat(ObjectHandle),
     Format(ObjectHandle, RangeFormat),
     Borders(super::Borders),
@@ -98,6 +100,9 @@ impl ObjectKind {
             Self::Worksheets => "Worksheets",
             Self::Worksheet(_) => "Worksheet",
             Self::Protection(_) => "Protection",
+            Self::PageSetup(_) => "PageSetup",
+            Self::PrintPage(_, _, None) => "Page",
+            Self::PrintPage(_, _, Some(_)) => "HeaderFooter",
             Self::DisplayFormat(_) => "DisplayFormat",
             Self::Format(_, kind) => kind.name(),
             Self::Borders(borders) => borders.name(),
@@ -542,10 +547,39 @@ impl OpenWorkbooks {
                     read_range_format(sheet, Some(model), areas, kind, name)
                 });
             }
+            ObjectKind::PageSetup(index) => match (name, args) {
+                ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
+                ("firstpage" | "evenpage", []) => {
+                    use super::page_setup::PrintedPage;
+                    let page = if name == "firstpage" { PrintedPage::First } else { PrintedPage::Even };
+                    self.register(book, ObjectKind::PrintPage(index, page, None))?
+                }
+                _ => {
+                    let id = model.sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
+                    return super::page_setup::read_setup(sheet(state, index)?, Some(model), id, name, args);
+                }
+            },
+            ObjectKind::PrintPage(index, page, section) => {
+                if !args.is_empty() {
+                    return Err(HostError::new(450, "Page and HeaderFooter properties take no arguments"));
+                }
+                match section {
+                    None => {
+                        let Some(section) = super::page_setup::header_footer_section(name) else { return Ok(None) };
+                        self.register(book, ObjectKind::PrintPage(index, page, Some(section)))?
+                    }
+                    Some((footer, section)) if name == "text" => {
+                        super::page_setup::read_section(&sheet(state, index)?.print, page, footer, section)
+                    }
+                    _ => return Ok(None),
+                }
+            }
             ObjectKind::Protection(index) => {
                 return super::protection::read_option(sheet(state, index)?, name, args);
             }
             ObjectKind::Worksheet(index) => match (name, args) {
+                ("pagesetup", []) => self.register(book, ObjectKind::PageSetup(index))?,
+                ("pagesetup", _) => return Err(HostError::new(450, "PageSetup takes no arguments")),
                 ("protection", []) => self.register(book, ObjectKind::Protection(index))?,
                 ("protection", _) => return Err(HostError::new(450, "Protection takes no arguments")),
                 ("protectcontents" | "protectdrawingobjects" | "protectscenarios" | "enableselection", _) => {
@@ -1593,6 +1627,42 @@ End Sub"#);
     Debug.Print Err.Number
 "#,
             &["4\t$A$1:$B$1\tData.xlsx", "True\tTrue", "True", "1004\tTrue", "1004", "91"],
+        );
+    }
+
+    #[test]
+    fn vba_external_page_setup_uses_source_definitions_and_printed_sections() {
+        assert_external_query(
+            r#"
+    With ActiveSheet.PageSetup
+        .Orientation = xlLandscape
+        .PrintArea = "$B$2:$C$4"
+        .PrintTitleRows = "$1:$2"
+        .CenterHeader = "regular"
+        .FirstPage.LeftHeader.Text = "cover"
+        .EvenPage.RightFooter.Text = "even"
+        .DifferentFirstPageHeaderFooter = True
+        .OddAndEvenPagesHeaderFooter = True
+        .PrintGridlines = True
+        .PrintQuality = Array(300, 600)
+    End With
+"#,
+            r#"
+    Dim setup As PageSetup, cover As Object
+    Set setup = data.PageSetup
+    Set cover = setup.FirstPage.LeftHeader
+    Debug.Print setup.Parent Is data, setup.Orientation = xlLandscape, setup.PrintGridlines
+    Debug.Print setup.PrintArea, setup.PrintTitleRows, setup.PrintQuality(1), setup.PrintQuality(Index:=2)
+    Debug.Print setup.CenterHeader, cover.Text, setup.EvenPage.RightFooter.Text
+    On Error Resume Next
+    cover.Text = "changed"
+    Debug.Print Err.Number, cover.Text
+    Err.Clear
+    book.Close False
+    Debug.Print setup.PrintArea
+    Debug.Print Err.Number
+"#,
+            &["True\tTrue\tTrue", "$B$2:$C$4\t$1:$2\t300\t600", "regular\tcover\teven", "1004\tcover", "91"],
         );
     }
 

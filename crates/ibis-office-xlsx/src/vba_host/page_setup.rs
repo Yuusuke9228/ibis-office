@@ -197,7 +197,7 @@ fn fit_pages_value(pages: u32) -> Value {
     }
 }
 
-fn header_footer_section(name: &str) -> Option<(bool, usize)> {
+pub(super) fn header_footer_section(name: &str) -> Option<(bool, usize)> {
     let (section, footer) = if let Some(section) = name.strip_suffix("header") {
         (section, false)
     } else {
@@ -249,8 +249,8 @@ fn set_header_footer_text(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum PrintedPage {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrintedPage {
     First,
     Even,
 }
@@ -273,6 +273,183 @@ impl PrintedPageObject {
             "HeaderFooter"
         }
     }
+}
+
+fn read_titles(
+    book: &ibis_doc_model::Workbook,
+    worksheet: SlideId,
+) -> Result<(usize, &str, PrintTitles), HostError> {
+    let index = book
+        .sheets
+        .iter()
+        .position(|sheet| sheet.worksheet_id() == Some(worksheet))
+        .ok_or_else(|| HostError::new(1004, "The worksheet is unavailable"))?;
+    let sheet_name = &book.sheets[index].name;
+    let titles = book
+        .names
+        .iter()
+        .find(|entry| entry.sheet == Some(index) && entry.name.eq_ignore_ascii_case(PRINT_TITLES))
+        .map(|entry| {
+            PrintTitles::parse(&entry.formula, Some(sheet_name)).ok_or_else(|| {
+                HostError::new(
+                    1004,
+                    "The worksheet contains an invalid print titles definition",
+                )
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok((index, sheet_name, titles))
+}
+
+pub(super) fn read_section(
+    print: &SheetPrint,
+    page: PrintedPage,
+    footer: bool,
+    section: usize,
+) -> Value {
+    let settings = &print.header_footer;
+    let code = match (page, footer) {
+        (PrintedPage::First, false) => &settings.first_header,
+        (PrintedPage::First, true) => &settings.first_footer,
+        (PrintedPage::Even, false) => &settings.even_header,
+        (PrintedPage::Even, true) => &settings.even_footer,
+    };
+    Value::Text(header_footer_text(code, section))
+}
+
+pub(super) fn read_setup(
+    sheet: &ibis_doc_model::Sheet,
+    book: Option<&ibis_doc_model::Workbook>,
+    worksheet: SlideId,
+    name: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, HostError> {
+    if name == "printquality" {
+        let dpi = sheet.print.print_dpi;
+        let value = match quality_axis(arguments)? {
+            Some(axis) => quality_value(dpi[axis]),
+            None => Value::Array(Box::new(
+                VbaArray::from_automation_values(vec![(1, 2)], dpi.map(quality_value).to_vec())
+                    .expect("two print quality values have fixed bounds"),
+            )),
+        };
+        return Ok(Some(value));
+    }
+    if !arguments.is_empty() {
+        return Err(HostError::new(
+            450,
+            "PageSetup properties take no arguments",
+        ));
+    }
+    let print = &sheet.print;
+    let points = |emu| Value::Double(emu as f64 / EMU_PER_POINT as f64);
+    let result = match name {
+        "application" => Value::Object(APPLICATION_OBJECT),
+        "creator" => Value::Long(XL_CREATOR_CODE),
+        "orientation" => Value::Long(if print.landscape {
+            XL_LANDSCAPE
+        } else {
+            XL_PORTRAIT
+        }),
+        "papersize" => Value::Long(print.excel_paper_code().unwrap_or(XL_PAPER_USER)),
+        "zoom" => {
+            if print.fit_to.is_some() {
+                Value::Boolean(false)
+            } else {
+                Value::Long(print.scale as i32)
+            }
+        }
+        "fittopageswide" => fit_pages_value(print.fit_page_counts().0),
+        "fittopagestall" => fit_pages_value(print.fit_page_counts().1),
+        "order" => Value::Long(if print.over_then_down {
+            XL_OVER_THEN_DOWN
+        } else {
+            XL_DOWN_THEN_OVER
+        }),
+        "firstpagenumber" => Value::Long(
+            print
+                .first_page_number
+                .filter(|_| print.use_first_page_number)
+                .and_then(|page| i32::try_from(page).ok())
+                .unwrap_or(XL_AUTOMATIC),
+        ),
+        "printerrors" => Value::Long(
+            PRINT_ERRORS
+                .iter()
+                .position(|&mode| Some(mode) == print.cell_errors.as_deref())
+                .unwrap_or(0) as i32,
+        ),
+        "headermargin" => points(print.header_margin),
+        "footermargin" => points(print.footer_margin),
+        _ if let Some(index) = margin_index(name) => points(print.margins[index]),
+        "centerhorizontally" => Value::Boolean(print.centered.0),
+        "centervertically" => Value::Boolean(print.centered.1),
+        "printgridlines" => Value::Boolean(print.grid_lines),
+        "printheadings" => Value::Boolean(print.headings),
+        "blackandwhite" => Value::Boolean(print.black_and_white),
+        "draft" => Value::Boolean(print.draft),
+        "differentfirstpageheaderfooter" => Value::Boolean(print.header_footer.different_first),
+        "oddandevenpagesheaderfooter" => Value::Boolean(print.header_footer.different_odd_even),
+        "scalewithdocheaderfooter" => Value::Boolean(print.header_footer.scale_with_doc),
+        "alignmarginsheaderfooter" => Value::Boolean(print.header_footer.align_with_margins),
+        "printtitlerows" | "printtitlecolumns" => Value::Text(
+            read_titles(
+                book.ok_or_else(|| HostError::new(1004, "The workbook is unavailable"))?,
+                worksheet,
+            )?
+            .2
+            .address(name == "printtitlerows")
+            .unwrap_or_default(),
+        ),
+        _ if let Some((footer, section)) = header_footer_section(name) => {
+            let code = if footer {
+                &print.header_footer.odd_footer
+            } else {
+                &print.header_footer.odd_header
+            };
+            Value::Text(header_footer_text(code, section))
+        }
+        "printarea" => {
+            let address = RangeAddress {
+                row_absolute: true,
+                column_absolute: true,
+                r1c1: false,
+                origin: (0, 0),
+                axis_letters: ['R', 'C'],
+            };
+            let defined = book
+                .and_then(|book| {
+                    let scope = book
+                        .sheets
+                        .iter()
+                        .position(|entry| entry.worksheet_id() == Some(worksheet));
+                    super::defined_names::range_name_in_scope(book, scope, "_xlnm.Print_Area").map(
+                        |entry| super::defined_names::resolve_name_range(book, entry, worksheet),
+                    )
+                })
+                .transpose()?;
+            let areas = match defined {
+                Some((origin, areas)) if origin == worksheet => areas,
+                Some(_) => {
+                    return Err(HostError::new(
+                        1004,
+                        "The print area refers to another worksheet",
+                    ));
+                }
+                None => sheet.print_area.into_iter().collect(),
+            };
+            Value::Text(
+                areas
+                    .into_iter()
+                    .map(|area| address.format(area))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(result))
 }
 
 impl WorksheetHost<'_> {
@@ -728,14 +905,7 @@ impl WorksheetHost<'_> {
                 Value::Object(self.print_page_handle(object.worksheet, object.page, Some(section)))
             }
             Some((footer, section)) if name == "text" => {
-                let settings = &sheet.print.header_footer;
-                let code = match (object.page, footer) {
-                    (PrintedPage::First, false) => &settings.first_header,
-                    (PrintedPage::First, true) => &settings.first_footer,
-                    (PrintedPage::Even, false) => &settings.even_header,
-                    (PrintedPage::Even, true) => &settings.even_footer,
-                };
-                Value::Text(header_footer_text(code, section))
+                read_section(&sheet.print, object.page, footer, section)
             }
             _ => return Ok(None),
         };
@@ -788,29 +958,7 @@ impl WorksheetHost<'_> {
             .workbook
             .as_ref()
             .ok_or_else(|| HostError::new(1004, "The workbook is unavailable"))?;
-        let index = book
-            .sheets
-            .iter()
-            .position(|sheet| sheet.worksheet_id() == Some(worksheet))
-            .ok_or_else(|| HostError::new(1004, "The worksheet is unavailable"))?;
-        let sheet_name = &book.sheets[index].name;
-        let titles = book
-            .names
-            .iter()
-            .find(|entry| {
-                entry.sheet == Some(index) && entry.name.eq_ignore_ascii_case(PRINT_TITLES)
-            })
-            .map(|entry| {
-                PrintTitles::parse(&entry.formula, Some(sheet_name)).ok_or_else(|| {
-                    HostError::new(
-                        1004,
-                        "The worksheet contains an invalid print titles definition",
-                    )
-                })
-            })
-            .transpose()?
-            .unwrap_or_default();
-        Ok((index, sheet_name, titles))
+        read_titles(book, worksheet)
     }
 
     fn set_print_titles(
@@ -880,124 +1028,16 @@ impl WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if name == "printquality" {
-            let dpi = self.sheet(worksheet)?.print.print_dpi;
-            let value = match quality_axis(arguments)? {
-                Some(axis) => quality_value(dpi[axis]),
-                None => Value::Array(Box::new(
-                    VbaArray::from_automation_values(vec![(1, 2)], dpi.map(quality_value).to_vec())
-                        .expect("two print quality values have fixed bounds"),
-                )),
-            };
-            return Ok(Some(value));
-        }
-        if !arguments.is_empty() {
-            return Err(HostError::new(
-                450,
-                "PageSetup properties take no arguments",
-            ));
-        }
-        let sheet = self.sheet(worksheet)?;
-        let print = &sheet.print;
-        let points = |emu| Value::Double(emu as f64 / EMU_PER_POINT as f64);
-        let result = match name {
-            "application" => Value::Object(APPLICATION_OBJECT),
-            "creator" => Value::Long(XL_CREATOR_CODE),
-            "parent" => Value::Object(self.worksheet_object(worksheet)),
-            "orientation" => Value::Long(if print.landscape {
-                XL_LANDSCAPE
-            } else {
-                XL_PORTRAIT
-            }),
-            "papersize" => Value::Long(print.excel_paper_code().unwrap_or(XL_PAPER_USER)),
-            "zoom" => {
-                if print.fit_to.is_some() {
-                    Value::Boolean(false)
-                } else {
-                    Value::Long(print.scale as i32)
-                }
-            }
-            "fittopageswide" => fit_pages_value(print.fit_page_counts().0),
-            "fittopagestall" => fit_pages_value(print.fit_page_counts().1),
-            "order" => Value::Long(if print.over_then_down {
-                XL_OVER_THEN_DOWN
-            } else {
-                XL_DOWN_THEN_OVER
-            }),
-            "firstpagenumber" => Value::Long(
-                print
-                    .first_page_number
-                    .filter(|_| print.use_first_page_number)
-                    .and_then(|page| i32::try_from(page).ok())
-                    .unwrap_or(XL_AUTOMATIC),
-            ),
-            "printerrors" => Value::Long(
-                PRINT_ERRORS
-                    .iter()
-                    .position(|&mode| Some(mode) == print.cell_errors.as_deref())
-                    .unwrap_or(0) as i32,
-            ),
-            "headermargin" => points(print.header_margin),
-            "footermargin" => points(print.footer_margin),
-            _ if let Some(index) = margin_index(name) => points(print.margins[index]),
-            "centerhorizontally" => Value::Boolean(print.centered.0),
-            "centervertically" => Value::Boolean(print.centered.1),
-            "printgridlines" => Value::Boolean(print.grid_lines),
-            "printheadings" => Value::Boolean(print.headings),
-            "blackandwhite" => Value::Boolean(print.black_and_white),
-            "draft" => Value::Boolean(print.draft),
-            "differentfirstpageheaderfooter" => Value::Boolean(print.header_footer.different_first),
-            "oddandevenpagesheaderfooter" => Value::Boolean(print.header_footer.different_odd_even),
-            "scalewithdocheaderfooter" => Value::Boolean(print.header_footer.scale_with_doc),
-            "alignmarginsheaderfooter" => Value::Boolean(print.header_footer.align_with_margins),
-            "firstpage" => {
-                Value::Object(self.print_page_handle(worksheet, PrintedPage::First, None))
-            }
-            "evenpage" => Value::Object(self.print_page_handle(worksheet, PrintedPage::Even, None)),
-            "printtitlerows" | "printtitlecolumns" => Value::Text(
-                self.print_titles(worksheet)?
-                    .2
-                    .address(name == "printtitlerows")
-                    .unwrap_or_default(),
-            ),
-            _ if let Some(position) = picture_position(name) => {
+        let result = match (name, arguments) {
+            ("parent", []) => Value::Object(self.worksheet_object(worksheet)),
+            ("firstpage", []) => Value::Object(self.print_page_handle(worksheet, PrintedPage::First, None)),
+            ("evenpage", []) => Value::Object(self.print_page_handle(worksheet, PrintedPage::Even, None)),
+            (_, []) if let Some(position) = picture_position(name) => {
                 self.header_footer_picture_handle(worksheet, position)
             }
-            _ if let Some((footer, section)) = header_footer_section(name) => {
-                let code = if footer {
-                    &print.header_footer.odd_footer
-                } else {
-                    &print.header_footer.odd_header
-                };
-                Value::Text(header_footer_text(code, section))
-            }
-            "printarea" => {
-                let address = RangeAddress {
-                    row_absolute: true,
-                    column_absolute: true,
-                    r1c1: false,
-                    origin: (0, 0),
-                    axis_letters: ['R', 'C'],
-                };
-                let areas = match self.defined_range_on(worksheet, "_xlnm.Print_Area")? {
-                    Some((origin, areas)) if origin == worksheet => areas,
-                    Some(_) => {
-                        return Err(HostError::new(
-                            1004,
-                            "The print area refers to another worksheet",
-                        ));
-                    }
-                    None => sheet.print_area.into_iter().collect(),
-                };
-                Value::Text(
-                    areas
-                        .into_iter()
-                        .map(|area| address.format(area))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                )
-            }
-            _ => return Ok(None),
+            _ => return read_setup(
+                self.sheet(worksheet)?, self.staged.presentation().workbook.as_deref(), worksheet, name, arguments,
+            ),
         };
         Ok(Some(result))
     }
