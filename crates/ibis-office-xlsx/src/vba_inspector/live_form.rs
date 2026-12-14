@@ -158,6 +158,25 @@ pub(crate) enum ControlAction {
 }
 
 impl ControlAction {
+    pub(crate) fn list_character(&self) -> Option<char> {
+        match self {
+            Self::SearchList(character) => Some(*character),
+            Self::SelectFocusedListRow(_) => Some(' '),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn after_list_press(self, code: i16) -> Option<Self> {
+        let character = char::from_u32(u32::from(code as u16))?;
+        match self {
+            Self::SelectFocusedListRow(_) if character == ' ' => Some(self),
+            Self::SelectFocusedListRow(_) | Self::SearchList(_) if !character.is_control() => {
+                Some(Self::SearchList(character))
+            }
+            _ => None,
+        }
+    }
+
     // Resolve shortcuts before either the ControlSource or local edit path runs.
     pub(crate) fn resolve_shortcut(&mut self, model: &mut RuntimeForm, index: usize) -> bool {
         if let Self::Accelerator { click } = self {
@@ -2988,17 +3007,15 @@ impl SlideEditor {
         }
         // Modeless KeyDown has already run synchronously in program_form_key_down.
         let instance = form.instance;
-        let action = if let ControlAction::SearchList(character) = action {
+        let action = if let Some(character) = action.list_character() {
             if character.len_utf16() != 1 {
                 return false;
             }
             let returned = self.modeless_key_decision(
                 instance, Some(index), character as u16 as i16, None, window, cx,
             );
-            let Some(character) = char::from_u32(u32::from(returned as u16))
-                .filter(|character| !character.is_control())
-            else { return true };
-            ControlAction::SearchList(character)
+            let Some(action) = action.after_list_press(returned) else { return true };
+            action
         } else {
             action
         };
@@ -4350,8 +4367,10 @@ fn render_controls(
                                         (KeyAction::Continue, action) => {
                                             editor.inspected_vba_form_action(index, action, window, cx);
                                         }
-                                        (KeyAction::Insert(character), ControlAction::SearchList(_)) => {
-                                            editor.inspected_vba_form_action(index, ControlAction::SearchList(character), window, cx);
+                                        (KeyAction::Insert(character), action) if character.len_utf16() == 1 => {
+                                            if let Some(action) = action.after_list_press(character as u16 as i16) {
+                                                editor.inspected_vba_form_action(index, action, window, cx);
+                                            }
                                         }
                                         _ => {}
                                     }

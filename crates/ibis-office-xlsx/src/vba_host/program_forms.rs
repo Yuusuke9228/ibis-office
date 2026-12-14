@@ -171,7 +171,7 @@ pub(super) struct Target {
 enum KeyInputResult {
     Report(Arc<AtomicI16>),
     ListDown(usize, ControlAction),
-    ListPress(usize),
+    ListPress(usize, ControlAction),
     Tab { origin: Option<usize>, backwards: bool },
     Text(ModalTextKey),
 }
@@ -717,26 +717,23 @@ impl WorksheetHost<'_> {
                 if form.focus.active.is_some_and(|active| active != index) {
                     return Ok(());
                 }
-                if let ControlAction::SearchList(character) = action {
+                if let Some(character) = action.list_character() {
                     if character.len_utf16() == 1 {
                         self.queue_form_key_input(
                             instance, Some(index), character as u16 as i16, None,
-                            KeyInputResult::ListPress(index),
+                            KeyInputResult::ListPress(index, action),
                         )?;
                     }
                 } else {
                     self.apply_program_form_action(instance, ModalFormAction::Control(index, action))?;
                 }
             }
-            KeyInputResult::ListPress(index) if code != 0 => {
+            KeyInputResult::ListPress(index, action) if code != 0 => {
                 let form = &self.ranges.program_forms.instances[&instance];
                 if form.focus.active.is_none_or(|active| active == index)
-                    && let Some(character) = char::from_u32(u32::from(code as u16))
-                    && !character.is_control()
+                    && let Some(action) = action.after_list_press(code)
                 {
-                    self.apply_program_form_action(
-                        instance, ModalFormAction::Control(index, ControlAction::SearchList(character)),
-                    )?;
+                    self.apply_program_form_action(instance, ModalFormAction::Control(index, action))?;
                 }
             }
             KeyInputResult::Tab { origin, backwards } if code != 0 => {

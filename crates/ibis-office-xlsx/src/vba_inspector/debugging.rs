@@ -1625,7 +1625,11 @@ Private Sub ListBox1_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift
 End Sub
 Private Sub ListBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
     Debug.Print "press", KeyAscii.Value
-    KeyAscii.Value = 99
+    If KeyAscii.Value = 32 Then
+        KeyAscii.Value = 0
+    Else
+        KeyAscii.Value = 99
+    End If
 End Sub
 Private Sub ListBox1_Change()
     Debug.Print "change", Me.ListBox1.ListIndex
@@ -1657,9 +1661,13 @@ End Sub
             index: 0, code: 66, shift: 0, action: ControlAction::SearchList('b'),
         }).unwrap();
         let (_, response) = prompt();
+        response.send(ModalFormAction::ListKey {
+            index: 0, code: 32, shift: 0, action: ControlAction::SelectFocusedListRow(ListSelectionGesture::Toggle),
+        }).unwrap();
+        let (_, response) = prompt();
         response.send(ModalFormAction::Close).unwrap();
         let DebugMessage::Finished(Ok(output)) = next() else { panic!("form failed") };
-        assert_eq!(output, "down\t40\ndown\t40\nchange\t0\ndown\t66\npress\t98\nchange\t2");
+        assert_eq!(output, "down\t40\ndown\t40\nchange\t0\ndown\t66\npress\t98\nchange\t2\ndown\t32\npress\t32");
     }
 
     #[test]
