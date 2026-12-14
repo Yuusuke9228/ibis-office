@@ -418,6 +418,85 @@ fn value_text(value: CellValue) -> String {
     }
 }
 
+pub(super) fn read_property(
+    presentation: &ibis_doc_model::Presentation,
+    sheet: &ibis_doc_model::Sheet,
+    worksheet: ibis_doc_model::SlideId,
+    first: CellRange,
+    handle: ObjectHandle,
+    name: &str,
+    args: &[Value],
+) -> Result<Option<Value>, HostError> {
+    if !args.is_empty() {
+        return Err(HostError::new(
+            450,
+            "Validation properties take no arguments",
+        ));
+    }
+    if name == "parent" {
+        return Ok(Some(Value::Object(handle)));
+    }
+    if name == "application" {
+        return Ok(Some(Value::Object(APPLICATION_OBJECT)));
+    }
+    let row = first.first_row;
+    let col = first.first_column;
+    let rule = sheet.validation_at(row, col);
+    if name == "value" {
+        let Some(rule) = rule else {
+            return Ok(Some(Value::Boolean(true)));
+        };
+        let book = BookView::new(presentation);
+        let index = book
+            .index_of_slide(worksheet)
+            .ok_or_else(|| HostError::new(1004, "Worksheet unavailable"))?;
+        let value = sheet
+            .cell(row, col)
+            .map_or(CellValue::Empty, |cell| cell.value.clone());
+        return Ok(Some(Value::Boolean(test_value(
+            &book,
+            (index, row, col),
+            rule,
+            value,
+        ))));
+    }
+    let Some(rule) = rule else {
+        return Err(HostError::new(1004, "The cell has no validation rule"));
+    };
+    Ok(match name {
+        "type" => Some(Value::Long(code(&rule.kind, &TYPES, 0))),
+        "operator" => Some(Value::Long(code(&rule.operator, &OPERATORS, 1))),
+        "alertstyle" => Some(Value::Long(code(
+            rule.error
+                .as_ref()
+                .map_or("stop", |(style, _, _)| style.as_str()),
+            &ALERTS,
+            1,
+        ))),
+        "formula1" => Some(read_formula(rule, rule.formula1.as_deref(), row, col)),
+        "formula2" => Some(read_formula(rule, rule.formula2.as_deref(), row, col)),
+        "ignoreblank" => Some(Value::Boolean(rule.allow_blank)),
+        "incelldropdown" => Some(Value::Boolean(rule.dropdown)),
+        "showinput" => Some(Value::Boolean(rule.shows_prompt())),
+        "showerror" => Some(Value::Boolean(rule.shows_error())),
+        "inputtitle" | "inputmessage" => Some(Value::Text(
+            rule.prompt
+                .as_ref()
+                .map(|(title, message)| if name == "inputtitle" { title } else { message })
+                .cloned()
+                .unwrap_or_default(),
+        )),
+        "errortitle" | "errormessage" => Some(Value::Text(
+            rule.error
+                .as_ref()
+                .map(|(_, title, message)| if name == "errortitle" { title } else { message })
+                .cloned()
+                .unwrap_or_default(),
+        )),
+        _ => None,
+    })
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn validation_member(
         &mut self,
@@ -455,75 +534,9 @@ impl WorksheetHost<'_> {
             self.write_validation(&range, rule)?;
             return Ok(Some(Value::Empty));
         }
-        if !args.is_empty() {
-            return Err(HostError::new(
-                450,
-                "Validation properties take no arguments",
-            ));
-        }
-        if name == "parent" {
-            return Ok(Some(Value::Object(handle)));
-        }
-        if name == "application" {
-            return Ok(Some(Value::Object(APPLICATION_OBJECT)));
-        }
-        let first = range.areas[0];
-        let row = first.first_row;
-        let col = first.first_column;
-        let rule = sheet.validation_at(row, col);
-        if name == "value" {
-            let Some(rule) = rule else {
-                return Ok(Some(Value::Boolean(true)));
-            };
-            let book = BookView::new(self.staged.presentation());
-            let index = book
-                .index_of_slide(range.worksheet)
-                .ok_or_else(|| HostError::new(1004, "Worksheet unavailable"))?;
-            let value = sheet
-                .cell(row, col)
-                .map_or(CellValue::Empty, |cell| cell.value.clone());
-            return Ok(Some(Value::Boolean(test_value(
-                &book,
-                (index, row, col),
-                rule,
-                value,
-            ))));
-        }
-        let Some(rule) = rule else {
-            return Err(HostError::new(1004, "The cell has no validation rule"));
-        };
-        Ok(match name {
-            "type" => Some(Value::Long(code(&rule.kind, &TYPES, 0))),
-            "operator" => Some(Value::Long(code(&rule.operator, &OPERATORS, 1))),
-            "alertstyle" => Some(Value::Long(code(
-                rule.error
-                    .as_ref()
-                    .map_or("stop", |(style, _, _)| style.as_str()),
-                &ALERTS,
-                1,
-            ))),
-            "formula1" => Some(read_formula(rule, rule.formula1.as_deref(), row, col)),
-            "formula2" => Some(read_formula(rule, rule.formula2.as_deref(), row, col)),
-            "ignoreblank" => Some(Value::Boolean(rule.allow_blank)),
-            "incelldropdown" => Some(Value::Boolean(rule.dropdown)),
-            "showinput" => Some(Value::Boolean(rule.shows_prompt())),
-            "showerror" => Some(Value::Boolean(rule.shows_error())),
-            "inputtitle" | "inputmessage" => Some(Value::Text(
-                rule.prompt
-                    .as_ref()
-                    .map(|(title, message)| if name == "inputtitle" { title } else { message })
-                    .cloned()
-                    .unwrap_or_default(),
-            )),
-            "errortitle" | "errormessage" => Some(Value::Text(
-                rule.error
-                    .as_ref()
-                    .map(|(_, title, message)| if name == "errortitle" { title } else { message })
-                    .cloned()
-                    .unwrap_or_default(),
-            )),
-            _ => None,
-        })
+        read_property(
+            self.staged.presentation(), sheet, range.worksheet, range.areas[0], handle, name, args,
+        )
     }
 
     pub(super) fn set_validation_member(

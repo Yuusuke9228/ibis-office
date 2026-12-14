@@ -84,6 +84,7 @@ enum ObjectKind {
     PageSetup(usize),
     Graphic(usize, usize),
     PrintPage(usize, super::page_setup::PrintedPage, Option<(bool, usize)>),
+    Validation(ObjectHandle),
     DisplayFormat(ObjectHandle),
     Format(ObjectHandle, RangeFormat),
     Borders(super::Borders),
@@ -105,6 +106,7 @@ impl ObjectKind {
             Self::Graphic(..) => "Graphic",
             Self::PrintPage(_, _, None) => "Page",
             Self::PrintPage(_, _, Some(_)) => "HeaderFooter",
+            Self::Validation(_) => "Validation",
             Self::DisplayFormat(_) => "DisplayFormat",
             Self::Format(_, kind) => kind.name(),
             Self::Borders(borders) => borders.name(),
@@ -506,6 +508,16 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
+            ObjectKind::Validation(parent) => {
+                if matches!(name, "add" | "modify" | "delete") {
+                    return Err(self.read_only(handle));
+                }
+                let (index, areas) = self.areas_parent(parent)?;
+                let worksheet = model.sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
+                return super::validation::read_property(
+                    &state.model, sheet(state, index)?, worksheet, areas[0], parent, name, args,
+                );
+            }
             ObjectKind::DisplayFormat(parent) => match (name, args) {
                 ("parent", []) => Value::Object(parent),
                 ("borders", _) => {
@@ -731,6 +743,8 @@ impl OpenWorkbooks {
                             settings.numeric,
                         )?
                     }
+                    ("validation", []) => self.register(book, ObjectKind::Validation(handle))?,
+                    ("validation", _) => return Err(HostError::new(450, "Validation takes no arguments")),
                     ("displayformat", []) => self.register(book, ObjectKind::DisplayFormat(handle))?,
                     ("displayformat", _) => return Err(HostError::new(450, "DisplayFormat takes no arguments")),
                     ("borders", _) => {
@@ -1677,6 +1691,37 @@ End Sub"#);
     Debug.Print Err.Number
 "#,
             &["True\tTrue\tTrue", "$B$2:$C$4\t$1:$2\t300\t600", "regular\tcover\teven", "1004\tcover", "91"],
+        );
+    }
+
+    #[test]
+    fn vba_external_validation_reads_the_source_rule_and_checks_the_source_value() {
+        assert_external_query(
+            r#"
+    Range("A1").Value2 = 3
+    Range("A2").Value2 = 9
+    Range("A1:A2").Validation.Add xlValidateWholeNumber, xlValidAlertStop, xlBetween, 2, 5
+    Range("A1:A2").Validation.InputTitle = "Allowed"
+"#,
+            r#"
+    Dim rule As Validation
+    Range("A1").Value2 = 99
+    Set rule = data.Range("A1").Validation
+    Debug.Print rule.Parent.Address, rule.Type = xlValidateWholeNumber, rule.InputTitle
+    Debug.Print rule.Value, data.Range("A2").Validation.Value, data.Range("B1").Validation.Value
+    Debug.Print rule.Formula1, rule.Formula2
+    On Error Resume Next
+    rule.Delete
+    Debug.Print Err.Number, rule.InputTitle
+    Err.Clear
+    Debug.Print data.Range("B1").Validation.Type
+    Debug.Print Err.Number
+    Err.Clear
+    book.Close False
+    Debug.Print rule.Value
+    Debug.Print Err.Number
+"#,
+            &["$A$1\tTrue\tAllowed", "True\tFalse\tTrue", "2\t5", "1004\tAllowed", "1004", "91"],
         );
     }
 
