@@ -4816,30 +4816,42 @@ impl WorkbookEvents {
             return Ok(());
         }
         let view = ibis_doc_model::sheet_calc::BookView::new(document.presentation());
-        let mut edits = Vec::new();
+        // Bound the addresses inspected independently from the number of
+        // cells a macro may write. A discontiguous paste can have thousands
+        // of input cells and a single project formula as its only output.
+        let mut inputs = std::collections::BTreeSet::new();
+        let mut first = None;
         for (sheet, areas) in targets {
             let Some(index) = view.index_of_slide(*sheet) else { continue };
             for &area in areas {
+                first.get_or_insert((*sheet, area.first_row, area.first_column));
                 let rows = u64::from(area.last_row) + 1 - u64::from(area.first_row);
                 let columns = u64::from(area.last_column) + 1 - u64::from(area.first_column);
                 if rows * columns > crate::vba_host::MAX_CELL_WRITES as u64 {
-                    edits.extend(view.formula_roots_in_edit(index, area).into_iter().filter_map(|(tab, row, col)| {
-                        Some((view.worksheet_id(tab)?, row, col))
-                    }));
+                    // Large rectangles are never expanded into individual
+                    // addresses, even for a whole-sheet paste.
+                    inputs.extend(view.formula_roots_in_edit(index, area));
                 } else {
                     for row in area.first_row..=area.last_row {
                         for column in area.first_column..=area.last_column {
-                            edits.push((*sheet, row, column));
+                            inputs.insert((index, row, column));
                         }
                     }
                 }
-                if edits.len() > crate::vba_host::MAX_CELL_WRITES {
-                    return Err("Project formula grid edit exceeds the VBA cell limit".into());
+                if inputs.len() as u64 > crate::vba_host::MAX_RANGE_INSPECT_CELLS {
+                    return Err("Project formula grid inspection limit exceeded".into());
                 }
             }
         }
+        let Some((sheet, row, column)) = first else { return Ok(()) };
+        let mut edits: Vec<_> = inputs.into_iter().filter_map(|(tab, row, col)| {
+            Some((view.worksheet_id(tab)?, row, col))
+        }).collect();
+        // Even without static dependents, Application.Volatile must run.
+        if edits.is_empty() {
+            edits.push((sheet, row, column));
+        }
         drop(view);
-        let Some(&(sheet, _, _)) = edits.first() else { return Ok(()) };
         self.runtime.dispatch(
             document, sheet, WorkbookExecution::GridCalculation { edits, calculated },
             &mut self.sheets, self.workbook.as_mut(), &mut self.enabled,
@@ -7883,6 +7895,38 @@ End Sub
             read(&document, 5),
             Some(CellValue::Text("$B$3:True".into()))
         );
+    }
+
+    #[test]
+    fn vba_grid_calculation_deduplicates_large_batches_and_keeps_volatile_roots() {
+        use ibis_doc_model::{CellEdit, CellInput, CellRange, CellValue, Command, Document, SheetCommand, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let module = super::Module {
+            code_page: 1252, compiler_constants: Default::default(), name: "Module1".into(),
+            kind: super::ModuleKind::Standard,
+            source: "Private n As Long\nFunction SequenceNo() As Long\nApplication.Volatile\nn = n + 1\nSequenceNo = n\nEnd Function".into(),
+            draft: None, read_only: false, design: None, form_objects: None,
+        };
+        let mut runtime = super::load_sheet_events(&[module], &[(sheet, "Sheet1".into())], &[], Default::default()).unwrap();
+        let area = |column, last_row| CellRange { first_row: 0, last_row, first_column: column, last_column: column };
+        for (i, areas) in [
+            vec![area(0, 0)],
+            vec![area(1, 4095), area(2, 4095), area(1, 4095)],
+            vec![area(3, 1_048_575)],
+        ].into_iter().enumerate() {
+            let before = document.undo_len();
+            let input = if i == 0 { CellInput::Formula("SequenceNo()".into()) } else { CellInput::Value(CellValue::Number(i as f64)) };
+            document.execute(vec![Command::Sheet(SheetCommand::SetCells {
+                sheet, edits: vec![CellEdit { row: 0, column: areas[0].first_column, input }],
+            })]).unwrap();
+            let mut calculated = Vec::new();
+            runtime.calculate_grid_edits(&mut document, &vec![(sheet, areas)], &mut calculated).unwrap();
+            assert_eq!(document.undo_len(), before + 1);
+            assert_eq!(calculated, [sheet]);
+            let data = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
+            assert_eq!(data.cell(0, 0).unwrap().value, CellValue::Number((i + 1) as f64));
+        }
     }
 
     #[test]
