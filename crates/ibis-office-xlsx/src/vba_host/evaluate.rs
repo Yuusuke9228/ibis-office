@@ -140,13 +140,15 @@ type FormulaRequests = Vec<(super::ObjectHandle, String)>;
 
 #[derive(Default)]
 struct Pass {
+    level: usize,
     requests: FormulaRequests,
     cells: Vec<(SlideId, u32, u32)>,
 }
 
 pub(super) struct Calculation {
     remaining: std::collections::VecDeque<Pass>,
-    native: std::collections::VecDeque<(u32, u32)>,
+    native: std::collections::VecDeque<(usize, u32, u32)>,
+    row_major: bool,
     refresh_dependents: bool,
     cells: Vec<(SlideId, u32, u32)>,
 }
@@ -188,6 +190,8 @@ impl WorksheetHost<'_> {
         let names: std::collections::BTreeSet<_> = functions.iter().map(|s| s.to_lowercase()).collect();
         let mut tasks = Vec::new();
         let mut cells = Vec::new();
+        let refresh_dependents = !row_major && (receiver == super::APPLICATION_OBJECT || dirty.is_some()
+            || !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == super::CalcMode::Manual));
         let mut native = Vec::new();
         let mut checks = 0_u64;
         for sheet in sheets {
@@ -213,7 +217,7 @@ impl WorksheetHost<'_> {
                     continue;
                 }
                 if !contains_project_call(formula, &names) || data.legacy_array_regions.contains_key(&(row, column)) || data.spills.get(&(row, column)).is_some_and(|&area| super::active_spill(data, (row, column), area)) {
-                    if row_major { native.push((row, column)); }
+                    if !refresh_dependents { native.push((row, column)); }
                     continue;
                 }
                 if tasks.len() >= super::MAX_CELL_WRITES - self.writes {
@@ -224,16 +228,23 @@ impl WorksheetHost<'_> {
             }
         }
         if !cells.is_empty() {
-            let refresh_dependents = !row_major && (receiver == super::APPLICATION_OBJECT || dirty.is_some()
-                || !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == super::CalcMode::Manual));
             let view = BookView::new(self.staged.presentation());
-            let coords = cells.iter().map(|&(sheet, row, col)| {
+            let mut coords = cells.iter().map(|&(sheet, row, col)| {
                 view.index_of_slide(sheet).map(|index| (index, row, col))
                     .ok_or_else(|| HostError::new(1004, "Missing project calculation worksheet"))
             }).collect::<Result<Vec<_>, _>>()?;
+            let project_count = coords.len();
+            if !native.is_empty() {
+                let index = coords[0].0;
+                if !row_major {
+                    // The initial manual pass has already evaluated independent
+                    // native formulas. Only repeat selected dependents of VBA.
+                    let affected = view.dirty_formula_cells(&coords);
+                    native.retain(|&(row, col)| affected.contains(&(index, row, col)));
+                }
+                coords.extend(native.iter().map(|&(row, col)| (index, row, col)));
+            }
             let levels = if row_major {
-                // CalculateRowMajorOrder reads the old value of a later cell
-                // but sees edits to earlier cells in the very same pass.
                 let mut order: Vec<_> = (0..coords.len()).collect();
                 order.sort_unstable_by_key(|&index| coords[index]);
                 let mut ranks = vec![0; order.len()];
@@ -245,17 +256,20 @@ impl WorksheetHost<'_> {
                 view.external_formula_passes(&coords, refresh_dependents)
                     .ok_or_else(|| HostError::new(1004, "Circular project calculation requires iteration"))?
             };
+            let mut native = native.into_iter().zip(&levels[project_count..])
+                .map(|((row, col), &level)| (level, row, col)).collect::<Vec<_>>();
             let mut groups = std::collections::BTreeMap::<usize, Pass>::new();
             for ((cell, request), level) in cells.into_iter().zip(tasks).zip(levels) {
                 let group = groups.entry(level).or_default();
+                group.level = level;
                 group.cells.push(cell);
                 group.requests.push(request);
             }
             let mut remaining: std::collections::VecDeque<_> = groups.into_values().collect();
             let first = remaining.pop_front().expect("nonempty project calculation");
             native.sort_unstable();
-            let mut calculation = Calculation { cells: first.cells, remaining, refresh_dependents, native: native.into() };
-            self.calculate_native_prefix(&mut calculation, false)?;
+            let mut calculation = Calculation { cells: first.cells, remaining, refresh_dependents, row_major, native: native.into() };
+            self.calculate_native_prefix(&mut calculation, Some(first.level))?;
             self.calculating_project = Some(calculation);
             tasks = first.requests;
         }
@@ -264,15 +278,18 @@ impl WorksheetHost<'_> {
 
     // Leave later formula caches untouched until their turn, even when
     // a project function reads forward through a cell reference.
-    fn calculate_native_prefix(&mut self, plan: &mut Calculation, tail: bool) -> Result<(), HostError> {
-        let (sheet, row, column) = plan.cells[0];
+    fn calculate_native_prefix(&mut self, plan: &mut Calculation, before: Option<usize>) -> Result<(), HostError> {
+        let sheet = plan.cells[0].0;
         let mut cells = Vec::new();
-        while plan.native.front().is_some_and(|&pos| tail || pos < (row, column)) {
-            cells.push(plan.native.pop_front().expect("native formula"));
+        while let Some(&(level, row, column)) = plan.native.front()
+            && before.is_none_or(|limit| level < limit)
+        {
+            plan.native.pop_front();
+            cells.push((row, column));
         }
         if !cells.is_empty() {
             self.execute_recalculating(super::SheetCommand::CalculateRange {
-                sheet, ranges: ibis_doc_model::sheet::ranges_from_cells(cells), row_major: true,
+                sheet, ranges: ibis_doc_model::sheet::ranges_from_cells(cells), row_major: plan.row_major,
             })?;
         }
         Ok(())
@@ -289,11 +306,11 @@ impl WorksheetHost<'_> {
         self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results)?;
         if let Some(next) = calculation.remaining.pop_front() {
             calculation.cells = next.cells;
-            self.calculate_native_prefix(&mut calculation, false)?;
+            self.calculate_native_prefix(&mut calculation, Some(next.level))?;
             self.calculating_project = Some(calculation);
             return Ok(next.requests);
         }
-        self.calculate_native_prefix(&mut calculation, true)?;
+        self.calculate_native_prefix(&mut calculation, None)?;
         Ok(Vec::new())
     }
 
@@ -697,6 +714,34 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_calculate_project_cells_manual_recalculates_only_selected_native_dependents() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function StepUp(ByVal n As Long) As Long
+    StepUp = n + 1
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 2
+    Range("B1").Formula = "=StepUp(C1)"
+    Range("C1").Formula = "=D1*2"
+    Range("D1").Formula = "=StepUp(A1)"
+    Range("E1").Formula = "=B1*2"
+    Range("F1").Formula = "=E1*2"
+    Application.CalculateFull
+    Range("A1").Value2 = 4
+    Range("B1:E1").Calculate
+    Debug.Print Range("B1").Value2, Range("E1").Value2, Range("F1").Value2
+    ActiveSheet.Calculate
+    Debug.Print Range("F1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["11\t22\t28", "44"]);
     }
 
     #[test]
