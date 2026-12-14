@@ -8129,6 +8129,58 @@ fn ensure_writable_non_array(sheet: &Sheet, row: u32, column: u32) -> Result<(),
     Ok(())
 }
 
+fn spill_region(sheet: &Sheet, areas: &[CellRange], name: &str) -> Result<CellRange, HostError> {
+    if areas.len() != 1 || range_count(areas[0]) != 1 {
+        return Err(HostError::new(
+            1004,
+            "The spill property requires a single cell",
+        ));
+    }
+    let (row, column) = (areas[0].first_row, areas[0].first_column);
+    let (anchor, spill) = sheet
+        .spills
+        .iter()
+        .find(|&(&anchor, &spill)| {
+            (if name == "spillparent" {
+                spill.contains_cell(row, column)
+            } else {
+                anchor == (row, column)
+            }) && active_spill(sheet, anchor, spill)
+        })
+        .ok_or_else(|| HostError::new(1004, "The cell has no active spill"))?;
+    let result = if name == "spillparent" {
+        corners(anchor.0, anchor.1, anchor.0, anchor.1)
+    } else {
+        *spill
+    };
+    Ok(result)
+}
+
+fn spill_state(sheet: &Sheet, areas: &[CellRange]) -> Result<Value, HostError> {
+    if areas.len().saturating_mul(sheet.spills.len()) > MAX_RANGE_COMBINATION_CHECKS {
+        return Err(HostError::new(28, "VBA spill inspection limit exceeded"));
+    }
+    let covered: u64 = sheet
+        .spills
+        .iter()
+        .filter(|&(&anchor, &spill)| active_spill(sheet, anchor, spill))
+        .flat_map(|(_, &spill)| {
+            areas
+                .iter()
+                .filter_map(move |area| area.intersection(spill))
+        })
+        .map(range_count)
+        .sum();
+    let total: u64 = areas.iter().copied().map(range_count).sum();
+    Ok(if covered == 0 {
+        Value::Boolean(false)
+    } else if covered == total {
+        Value::Boolean(true)
+    } else {
+        Value::Null
+    })
+}
+
 fn active_spill(sheet: &Sheet, (row, column): (u32, u32), area: CellRange) -> bool {
     range_count(area) > 1
         && sheet.cell(row, column).is_some_and(|cell| {
@@ -11048,55 +11100,11 @@ impl Host for WorksheetHost<'_> {
                 return self.register_range(worksheet, Arc::from([region]), RangeView::Cells);
             }
             "spillparent" | "spillingtorange" if range.view != RangeView::Areas => {
-                if areas.len() != 1 || range_count(areas[0]) != 1 {
-                    return Err(HostError::new(
-                        1004,
-                        "The spill property requires a single cell",
-                    ));
-                }
-                let sheet = self.sheet(worksheet)?;
-                let (anchor, spill) = sheet
-                    .spills
-                    .iter()
-                    .find(|&(&anchor, &spill)| {
-                        (if name == "spillparent" {
-                            spill.contains_cell(row, column)
-                        } else {
-                            anchor == (row, column)
-                        }) && active_spill(sheet, anchor, spill)
-                    })
-                    .ok_or_else(|| HostError::new(1004, "The cell has no active spill"))?;
-                let result = if name == "spillparent" {
-                    corners(anchor.0, anchor.1, anchor.0, anchor.1)
-                } else {
-                    *spill
-                };
+                let result = spill_region(self.sheet(worksheet)?, &areas, name)?;
                 return self.register_range(worksheet, Arc::from([result]), RangeView::Cells);
             }
             "hasspill" if range.view != RangeView::Areas => {
-                let sheet = self.sheet(worksheet)?;
-                if areas.len().saturating_mul(sheet.spills.len()) > MAX_RANGE_COMBINATION_CHECKS {
-                    return Err(HostError::new(28, "VBA spill inspection limit exceeded"));
-                }
-                let covered: u64 = sheet
-                    .spills
-                    .iter()
-                    .filter(|&(&anchor, &spill)| active_spill(sheet, anchor, spill))
-                    .flat_map(|(_, &spill)| {
-                        areas
-                            .iter()
-                            .filter_map(move |area| area.intersection(spill))
-                    })
-                    .map(range_count)
-                    .sum();
-                let total: u64 = areas.iter().copied().map(range_count).sum();
-                return Ok(Some(if covered == 0 {
-                    Value::Boolean(false)
-                } else if covered == total {
-                    Value::Boolean(true)
-                } else {
-                    Value::Null
-                }));
+                return spill_state(self.sheet(worksheet)?, &areas).map(Some);
             }
             "row" => return Ok(Some(Value::Long(row as i32 + 1))),
             "column" => return Ok(Some(Value::Long(column as i32 + 1))),

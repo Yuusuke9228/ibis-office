@@ -938,6 +938,14 @@ impl OpenWorkbooks {
                             "Range display properties take no arguments",
                         ));
                     }
+                    ("hasspill", []) => super::spill_state(sheet, &areas)?,
+                    ("spillparent" | "spillingtorange", []) => {
+                        let range = super::spill_region(sheet, &areas, name)?;
+                        self.register(book, cell_range(index, Arc::from([range])))?
+                    }
+                    ("hasspill" | "spillparent" | "spillingtorange", _) => {
+                        return Err(HostError::new(450, "Spill properties take no arguments"));
+                    }
                     ("hasarray" | "currentarray" | "formulaarray", _) => {
                         use super::legacy_arrays::{LegacyRead, read_property};
                         match read_property(sheet, &areas, name, args)? {
@@ -2231,6 +2239,33 @@ End Sub"#);
     book.Close False
 "#,
             &["True\t2\t1", "True\t2\tFalse", "True\tTrue", "1004", "1004",],
+        );
+    }
+
+    #[test]
+    fn vba_open_workbooks_keep_spill_anchors_in_the_source_workbook() {
+        assert_external_query(
+            r#"
+    Range("B2").Formula2 = "=SEQUENCE(2,2)"
+    Range("E3").Value2 = 99
+    Range("E2").Formula2 = "=SEQUENCE(2)"
+"#,
+            r#"
+    Dim anchor As Range
+    Set anchor = data.Range("C3").SpillParent
+    Debug.Print anchor.Address, anchor.SpillingToRange.Address, anchor.Parent.Parent.Name
+    Debug.Print data.Range("B2:C3").HasSpill, IsNull(data.Range("A1:C3").HasSpill)
+    Debug.Print data.Range("E2").HasSpill, data.Range("E3").Value2
+    On Error Resume Next
+    Debug.Print data.Range("C3").SpillingToRange.Address
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print data.Range("B2:C2").SpillParent.Address
+    Debug.Print Err.Number
+    On Error GoTo 0
+    book.Close False
+"#,
+            &["$B$2\t$B$2:$C$3\tData.xlsx", "True\tTrue", "False\t99", "1004", "1004"],
         );
     }
 
