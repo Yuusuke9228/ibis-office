@@ -244,7 +244,6 @@ pub(crate) struct VbaInspector {
     selected_reference: Option<usize>,
     reference_name: Entity<InputState>,
     reference_libid: Entity<InputState>,
-    #[cfg(windows)]
     reference_type: Entity<InputState>,
 }
 
@@ -415,7 +414,6 @@ impl SlideEditor {
         let control_height = cx.new(|cx| InputState::new(window, cx));
         let reference_name = cx.new(|cx| InputState::new(window, cx));
         let reference_libid = cx.new(|cx| InputState::new(window, cx));
-        #[cfg(windows)]
         let reference_type = cx.new(|cx| InputState::new(window, cx));
         let event_runtime = self
             .wb()
@@ -502,7 +500,6 @@ impl SlideEditor {
             selected_reference: None,
             reference_name,
             reference_libid,
-            #[cfg(windows)]
             reference_type,
         });
         if let Some(panel) = state.panels.vba_inspector.as_mut() {
@@ -2153,7 +2150,6 @@ impl SlideEditor {
         }).detach();
     }
 
-    #[cfg(windows)]
     fn browse_vba_reference_types(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
@@ -2660,7 +2656,6 @@ impl SlideEditor {
                 );
             }
         }
-        #[cfg(windows)]
         if let Some(choices) = &panel.reference_choices
             && !self.is_read_only()
         {
@@ -2673,7 +2668,11 @@ impl SlideEditor {
                 .child(crate::shell::chrome::text_field(&panel.reference_type).full_width())
                 .child(
                     crate::shell::chrome::action_button("vba-reference-types")
-                        .label(text("xlsx.vba-reference-types"))
+                        .label(text(if cfg!(windows) {
+                            "xlsx.vba-reference-types"
+                        } else {
+                            "xlsx.vba-reference-portable-enums"
+                        }))
                         .disabled(cannot_browse)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.browse_vba_reference_types(window, cx)

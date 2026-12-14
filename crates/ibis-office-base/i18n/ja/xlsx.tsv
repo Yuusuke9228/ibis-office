@@ -3237,6 +3237,7 @@ xlsx.vba-event-drafts-applied	下書きを反映し、イベントセッショ�
 xlsx.vba-reference-remove	ブックのコピーから参照を削除
 xlsx.vba-reference-move-up	ブックのコピーで参照の優先順位を上げる
 xlsx.vba-reference-move-down	ブックのコピーで参照の優先順位を下げる
+xlsx.vba-reference-portable-enums	参照先の列挙型を表示（内蔵の型情報）
 xlsx.vba-reference-types	Windowsに登録されたライブラリの型を表示
 xlsx.vba-reference-type-name	選択したライブラリでは型名、型名.メンバー名、ライブラリ名.型名.メンバー名を入力します。すべての参照を検索する場合は型名、ライブラリ名.型名、ライブラリ名.型名.メンバー名を入力します。
 xlsx.vba-trace	トレース付きで実行

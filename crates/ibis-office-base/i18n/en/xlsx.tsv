@@ -3240,6 +3240,7 @@ xlsx.vba-event-drafts-applied	Applied the drafts and reset VBA variables for thi
 xlsx.vba-reference-remove	Remove reference from workbook copy
 xlsx.vba-reference-move-up	Move reference up in workbook copy
 xlsx.vba-reference-move-down	Move reference down in workbook copy
+xlsx.vba-reference-portable-enums	Browse built-in enum metadata for references
 xlsx.vba-reference-types	Browse registered Windows library types
 xlsx.vba-reference-type-name	Browse a selected library by Type, Type.Member, or Library.Type.Member. Search all references by Type, Library.Type, or Library.Type.Member.
 xlsx.vba-trace	Run with trace

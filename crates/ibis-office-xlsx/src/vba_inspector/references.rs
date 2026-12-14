@@ -67,13 +67,11 @@ pub(super) struct CatalogReturn {
     pub name: String,
 }
 
-#[cfg(any(windows, test))]
 pub(super) struct BrowserResult {
     pub message: String,
     pub catalog_type: Option<CatalogType>,
 }
 
-#[cfg(any(windows, test))]
 impl BrowserResult {
     fn focus_member(&mut self, name: &str) -> Result<(), String> {
         let catalog = self
@@ -87,7 +85,6 @@ impl BrowserResult {
     }
 }
 
-#[cfg(any(windows, test))]
 fn browser_query(text: &str, selected: bool) -> Result<(&str, Option<&str>), String> {
     if text.is_empty() && selected {
         return Ok((text, None));
@@ -113,7 +110,6 @@ fn reference_names_match(left: &str, right: &str) -> bool {
         || (!left.is_ascii() || !right.is_ascii()) && left.to_lowercase() == right.to_lowercase()
 }
 
-#[cfg(any(windows, test))]
 fn selected_browser_query<'a>(
     text: &'a str,
     alias: Option<&str>,
@@ -134,6 +130,58 @@ fn selected_browser_query<'a>(
         return Ok((None, type_name, None));
     }
     Ok((None, query, member))
+}
+
+#[cfg(not(windows))]
+pub(super) fn inspect_registered_types(
+    bytes: &[u8],
+    index: Option<usize>,
+    type_name: &str,
+) -> Result<BrowserResult, String> {
+    let directory = read_directory(bytes)?;
+    let parsed = ReferenceDirectory::read(&directory).ok_or("Invalid VBA reference records")?;
+    browse_portable_enums(&portable_reference_enums(&parsed), index, type_name)
+}
+
+// Resolve only metadata associated with the saved reference identity. Browsing a
+// workbook must never use its supplied file paths to load an external library.
+#[cfg(any(not(windows), test))]
+fn browse_portable_enums(
+    catalog: &[CatalogType],
+    index: Option<usize>,
+    query: &str,
+) -> Result<BrowserResult, String> {
+    let (library, name, member) = if let Some(index) = index {
+        let selected = catalog.iter().find(|entry| entry.priority == index)
+            .ok_or("No portable enum metadata for this reference")?;
+        selected_browser_query(query, Some(&selected.library))?
+    } else {
+        let (path, member) = browser_query(query, false)?;
+        let (library, name) = path.split_once('.').map_or((None, path), |(lib, name)| (Some(lib), name));
+        (library, name, member)
+    };
+    let entries = catalog.iter().filter(|entry| {
+        index.is_none_or(|index| entry.priority == index)
+            && library.is_none_or(|library| reference_names_match(library, &entry.library))
+    });
+    if name.is_empty() {
+        let names = entries.map(|entry| format!("{}.{}", entry.library, entry.name)).collect::<Vec<_>>();
+        return Ok(BrowserResult { message: names.join("\n"), catalog_type: None });
+    }
+    let entry = entries
+        .filter(|entry| reference_names_match(name, &entry.name))
+        .min_by_key(|entry| entry.priority)
+        .ok_or_else(|| format!("No portable enum metadata for {query}"))?;
+    let mut message = format!("{}.{}", entry.library, entry.name);
+    for item in &entry.members {
+        message.push('\n');
+        message.push_str(&item.detail);
+    }
+    let mut result = BrowserResult { message, catalog_type: Some(entry.clone()) };
+    if let Some(member) = member {
+        result.focus_member(member)?;
+    }
+    Ok(result)
 }
 
 #[cfg(windows)]
@@ -982,7 +1030,6 @@ pub(super) struct ReferenceChoice {
     pub move_up: bool,
     pub move_down: bool,
     pub remove: bool,
-    #[cfg(windows)]
     pub browse: bool,
 }
 
@@ -1266,7 +1313,6 @@ impl ReferenceDirectory {
                         .moving_entries(Some(index), index.checked_add(1))
                         .is_ok(),
                     remove: self.removable_entry(index).is_ok(),
-                    #[cfg(windows)]
                     browse: reference.catalog_identity().is_some(),
                 }
             })
@@ -1629,6 +1675,30 @@ mod tests {
                 .unwrap();
             assert_eq!(identities(&project), ids);
         }
+    }
+
+    #[test]
+    fn vba_portable_browser_respects_selected_reference_alias_and_member_scope() {
+        use super::{Edit, choices, browse_portable_enums, startup_reference_enums};
+        use crate::vba_inspector::writer::{create_workbook_project, edit_references};
+
+        let project = create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let index = choices(&project).unwrap().len();
+        let bytes = edit_references(project, &Edit::AddRegistered {
+            name: "Scripts".into(),
+            libid: r"*\G{420B2830-E718-11CF-893D-00A0C9054228}#1.0#0#C:\missing\scrrun.dll#Scripting".into(),
+        }).unwrap();
+        let catalog = startup_reference_enums(&bytes);
+        let browse = |selected, query| browse_portable_enums(&catalog, selected, query);
+        assert!(browse(Some(index), "").unwrap().message.contains("Scripts.IOMode"));
+        assert!(browse(None, "Scripts.IOMode").unwrap().message.contains("ForReading"));
+        let focused = browse(None, "scripts.iomode.forwriting").unwrap();
+        assert!(focused.message.contains("Scripts.IOMode.ForWriting"));
+        assert!(!focused.message.contains("ForReading"));
+        assert_eq!(browse(Some(index), "IOMode.ForWriting").unwrap().message, focused.message);
+        assert!(browse(Some(index), "Other.IOMode.ForWriting").is_err());
+        assert!(browse(None, "Scripts.IOMode.Missing").is_err());
+        assert!(browse(Some(usize::MAX), "").is_err());
     }
 
     #[test]

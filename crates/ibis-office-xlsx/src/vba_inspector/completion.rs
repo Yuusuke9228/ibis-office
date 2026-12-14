@@ -2873,7 +2873,6 @@ impl EditorCompletions {
         *self.reference_bindings.borrow_mut() = reference_binding_snapshot(&context);
     }
 
-    #[cfg(any(windows, test))]
     pub(super) fn add_reference_type(&self, catalog: CatalogType) {
         let mut context = self.context.borrow_mut();
         let mut types = context.references.to_vec();
