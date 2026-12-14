@@ -1091,13 +1091,14 @@ fn batch_table_schema<'a>(
         })
         .collect();
     let mut table_variables = std::collections::BTreeSet::new();
+    let mut table_types = TableSchema::new();
     for entry in tokens.split_inclusive(|token| matches!(*token, ";" | BATCH_END)) {
         let (statement, clears_variables) = match entry.split_last() {
             Some((&BATCH_END, statement)) => (statement, true),
             Some((&";", statement)) => (statement, false),
             _ => (entry, false),
         };
-        update_schema_statement(statement, dialect, &mut tables, &mut table_variables);
+        update_schema_statement(statement, dialect, &mut tables, &mut table_variables, &mut table_types);
         if clears_variables {
             for table in std::mem::take(&mut table_variables) {
                 tables.to_mut().remove(&table);
@@ -1112,6 +1113,7 @@ fn update_schema_statement(
     dialect: Dialect,
     tables: &mut Cow<'_, TableSchema>,
     table_variables: &mut BTreeSet<String>,
+    table_types: &mut TableSchema,
 ) {
     let Some((&verb, mut rest)) = statement.split_first() else {
         return;
@@ -1130,8 +1132,35 @@ fn update_schema_statement(
         }
         return;
     }
+    // A table type has schema scope and survives GO. Only variables
+    // declared with that type can appear in FROM or JOIN.
+    if dialect == Dialect::SqlServer
+        && let Some((kind, tail)) = rest.split_first()
+        && kind.eq_ignore_ascii_case("TYPE")
+    {
+        if verb.eq_ignore_ascii_case("CREATE")
+            && let Some((name, [as_word, table, body @ ..])) = schema_relation_name(tail)
+            && as_word.eq_ignore_ascii_case("AS") && table.eq_ignore_ascii_case("TABLE")
+            && let Some((fields, [])) = parenthesized(body)
+        {
+            let columns = declared_columns(fields);
+            if !columns.is_empty() {
+                table_types.entry(name.to_lowercase()).or_insert((name, columns));
+            }
+        } else if verb.eq_ignore_ascii_case("DROP") {
+            let target = match tail {
+                [if_word, exists, name @ ..] if if_word.eq_ignore_ascii_case("IF")
+                    && exists.eq_ignore_ascii_case("EXISTS") => name,
+                _ => tail,
+            };
+            if let Some((name, [])) = schema_relation_name(target) {
+                table_types.remove(&name.to_lowercase());
+            }
+        }
+        return;
+    }
     if dialect == Dialect::SqlServer && verb.eq_ignore_ascii_case("DECLARE") {
-        for (name, columns) in declared_table_variables(rest) {
+        for (name, columns) in declared_table_variables(rest, table_types) {
             let key = name.to_lowercase();
             if !columns.is_empty() && !tables.contains_key(&key) {
                 tables.to_mut().insert(key.clone(), (name.into(), columns));
@@ -1379,7 +1408,7 @@ fn materialized_view_projection(query: &[&str], tables: &TableSchema) -> Vec<Str
 }
 
 fn declared_table_variables<'a, 'sql>(
-    tokens: &'a [&'sql str],
+    tokens: &'a [&'sql str], types: &'a TableSchema,
 ) -> impl Iterator<Item = (&'sql str, Vec<String>)> + 'a {
     let commas = tokens.iter().enumerate().scan(0usize, |depth, (index, token)| {
         let boundary = match *token {
@@ -1401,11 +1430,16 @@ fn declared_table_variables<'a, 'sql>(
         if rest.first().is_some_and(|word| word.eq_ignore_ascii_case("AS")) {
             rest = &rest[1..];
         }
-        let (&table, rest) = rest.split_first()?;
+        let (&table, body) = rest.split_first()?;
         if !table.eq_ignore_ascii_case("TABLE") {
-            return None;
+            let (ty, []) = schema_relation_name(rest)? else { return None };
+            let ty = ty.to_lowercase();
+            let (_, columns) = types.get(&ty).or_else(|| {
+                (!ty.contains('.')).then(|| types.get(&format!("dbo.{ty}"))).flatten()
+            })?;
+            return Some((name, columns.clone()));
         }
-        let (fields, []) = parenthesized(rest)? else { return None; };
+        let (fields, []) = parenthesized(body)? else { return None; };
         Some((name, declared_columns(fields)))
     })
 }
@@ -4032,6 +4066,24 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             ),
             [("a".into(), SuggestionKind::Column)],
         );
+    }
+
+    #[test]
+    fn vba_sql_server_table_types_survive_go_without_leaking_variables() {
+        use super::{Dialect, TableSchema, batch_table_schema};
+        let ddl = "CREATE TYPE dbo.[LineItem] AS TABLE ([Item Code] int, amount decimal(10,2), PRIMARY KEY ([Item Code]));";
+        let sql = format!("{ddl} DECLARE @old dbo.LineItem;\nGO\nDECLARE @n int, @items AS [dbo].[LineItem], @copy LineItem;");
+        let tables = TableSchema::new();
+        let catalog = batch_table_schema(&sql, &tables, Dialect::SqlServer);
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog["@items"].1, ["Item Code", "amount"]);
+        assert_eq!(catalog["@copy"].1, catalog["@items"].1);
+        assert!(batch_table_schema(&sql, &tables, Dialect::PostgreSql).is_empty());
+        let dropped = format!("{sql}\nGO\nDROP TYPE IF EXISTS dbo.LineItem; DECLARE @missing dbo.LineItem;");
+        assert!(batch_table_schema(&dropped, &tables, Dialect::SqlServer).is_empty());
+        let source = format!("cn = \"Provider=MSOLEDBSQL;\"\nq = \"{ddl} DECLARE @items dbo.LineItem; SELECT i.amo FROM @items AS i\"");
+        let caret = source.find("i.amo").unwrap() + 5;
+        assert_eq!(complete(&source, caret).unwrap().1, [("amount".into(), SuggestionKind::Column)]);
     }
 
     #[test]
