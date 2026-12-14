@@ -15,7 +15,26 @@ def fixtures(root, windows):
     geometry = root / "geometry"
     forms = root / "forms4"
     short, long = ("Win", "Windows") if windows else ("Mac", "Mac")
+    earlier = root.parent / "vba-five-1128"
+    manual = root.parent / "vba-parity-manual-1128"
     paths = {
+        "WORKSHEET_DATES_EXCEL_RESULT": earlier / ("windows/WorksheetDatesWindows" if windows else "mac/WorksheetDatesMac"),
+        "JAPANESE_ERRORS_EXCEL_RESULT": root / "errors/JapaneseErrors",
+        "BLANK_FORM_SHOW_EXCEL_RESULT": earlier / f"form-grafts/BlankDirect{long}",
+        "MULTIPAGE_FORM_EXCEL_RESULT": earlier / f"form-grafts/MultiPageV9Show{long}",
+        "MULTIPAGE_DESIGNER_EDIT_RESULT": root / "vbe-edit2/DesignerEditTarget",
+        "SORT_EVENTS_EXCEL_RESULT": geometry / "SortEvents",
+        "FIND_OVERLAP_EXCEL_RESULT": geometry / f"Overlap{short}",
+        "FIND_REPLACE_OPTIONS_EXCEL_RESULT": manual / "WindowsFindReplace",
+        "DEFAULT_SHIFT_EXCEL_RESULT": earlier / "DefaultRangeShift",
+        "CLEAR_OUTLINE_EXCEL_RESULT": earlier / "ClearOutlineDisjointMac",
+        "PROJECT_CONSTANTS_EXCEL_RESULT": root / f"ProjectConstants{long}",
+        "ROUND_EXCEL_RESULT": root / "RoundWindows",
+        "NUMERIC_HOLD_EXCEL_RESULT": geometry / "HoldOrderWindows",
+        "PICTURE_ASSIGN_EXCEL_RESULT": geometry / f"PictureAssign{short}",
+        "STDPICTURE_EXCEL_RESULT": geometry / f"StdPicture{short}",
+        "PICTURE_SIZES_WINDOWS_RESULT": geometry / "LoadPicture/PictureDimensionsWin",
+        "LOADPICTURE_WINDOWS_RESULT": geometry / "LoadPicture/LoadPictureEmptyWin",
         "FORM_FIXTURE": forms / "ExcelBasicForm",
         "INSPECT_FIXTURE": forms / "ExcelBasicForm",
         "FRAME_NATIVE_FIXTURE": forms / "ExcelDesignerFixture",
