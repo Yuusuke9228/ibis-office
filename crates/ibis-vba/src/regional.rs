@@ -1511,12 +1511,15 @@ impl Regional {
     fn negative_currency_style(&self) -> i32 {
         let amount = self.format_worksheet_currency("-1");
         if amount.starts_with('(') { 0 }
-        else if amount.starts_with('-') { 1 }
-        else if amount.ends_with('-') { 3 }
+        else if amount.starts_with(self.number_negative_sign()) { 1 }
+        else if amount.ends_with(self.number_negative_sign()) { 3 }
         else { 2 }
     }
 
     pub(crate) fn format_worksheet_currency(&self, number: &str) -> String {
+        if self.overrides.as_ref().is_some_and(|settings| settings.currency_negative.is_some()) {
+            return self.format_number_with_sign(number, NumberStyle::Currency, true, None, true);
+        }
         let parentheses = self.language == Language::English && self.currency_symbols == ["$"];
         self.format_number(number, NumberStyle::Currency, true, parentheses, true)
     }
@@ -1564,7 +1567,7 @@ impl Regional {
                     match character {
                         'n' => write_number_magnitude(&mut output, whole, fraction, separators, leading, grouping),
                         '$' => output.push_str(&settings.currency_symbol),
-                        '-' => output.push_str(&settings.negative_sign),
+                        '-' => output.push_str(self.number_negative_sign()),
                         literal => output.push(literal),
                     }
                 }
@@ -1606,9 +1609,8 @@ impl Regional {
         let percent_prefix =
             percent && self.language == Language::Turkish && self.overrides.is_none();
         let mut output = String::with_capacity(rendered.len() + 8);
-        let minus = if self.language == Language::Swedish { '−' } else { '-' };
         if negative && !sign_after_symbol {
-            output.push(if parentheses { '(' } else { minus });
+            output.push_str(if parentheses { "(" } else { self.number_negative_sign() });
         }
         if percent_prefix {
             output.push('%');
@@ -1905,7 +1907,10 @@ impl Regional {
 
     fn normalize_number<'a>(&self, text: &'a str, currency: bool) -> Result<Cow<'a, str>, Fault> {
         let mut number = text.trim();
-        let (negative_parentheses, unwrapped) = if currency {
+        let layout = self.overrides.as_ref().and_then(|settings| {
+            if currency { settings.currency_negative } else { settings.number_negative }
+        });
+        let (negative_parentheses, unwrapped) = if currency || layout == Some(0) {
             number
                 .strip_prefix('(')
                 .and_then(|tail| tail.strip_suffix(')'))
@@ -1915,17 +1920,7 @@ impl Regional {
         };
         number = unwrapped;
         let strip_minus = |text: &'a str| {
-            text.strip_prefix('-').or_else(|| {
-                if let Some(settings) = &self.overrides {
-                    (!settings.negative_sign.is_empty())
-                        .then(|| text.strip_prefix(&settings.negative_sign))
-                        .flatten()
-                } else if self.language == Language::Swedish {
-                    text.strip_prefix('−')
-                } else {
-                    None
-                }
-            })
+            text.strip_prefix('-').or_else(|| text.strip_prefix(self.number_negative_sign()))
         };
         if negative_parentheses && (strip_minus(number).is_some() || number.starts_with('+')) {
             return Err(MISMATCH);
@@ -1941,6 +1936,20 @@ impl Regional {
         } else {
             ""
         };
+        // A locale can put the sign outside the entire amount, or between
+        // the digits and a trailing currency symbol. Only consume it once.
+        let trailing = if currency {
+            matches!(layout, Some(3 | 7 | 10 | 11))
+        } else {
+            matches!(layout, Some(3 | 4))
+        };
+        if trailing && let Some(rest) = number.strip_suffix(self.number_negative_sign()) {
+            if !sign.is_empty() {
+                return Err(MISMATCH);
+            }
+            sign = "-";
+            number = rest.trim_end();
+        }
         if currency {
             let strip = |symbol: &str| {
                 number
@@ -1953,6 +1962,15 @@ impl Regional {
             };
             if let Some(magnitude) = magnitude {
                 number = magnitude.trim();
+                if matches!(layout, Some(6 | 13))
+                    && let Some(rest) = number.strip_suffix(self.number_negative_sign())
+                {
+                    if !sign.is_empty() {
+                        return Err(MISMATCH);
+                    }
+                    sign = "-";
+                    number = rest.trim_end();
+                }
                 let signed = strip_minus(number).map(|rest| ("-", rest))
                     .or_else(|| number.strip_prefix('+').map(|rest| ("+", rest)));
                 if let Some((prefix, rest)) = signed {
@@ -2243,6 +2261,7 @@ mod tests {
             "ons 18-sep.-2024",
         );
         let text = regional.format_worksheet_currency("-1234.50");
+        assert_eq!(regional.worksheet_international(28), Some(Value::Long(1)));
         assert_eq!(text, "−1\u{a0}234,50\u{a0}kr");
         assert_eq!(
             regional.prepare_conversion(Value::Text(text), &Type::Currency)
@@ -2626,6 +2645,36 @@ mod tests {
             );
         }
         assert_eq!(settings.week_defaults(), (6, 4));
+        let signed = settings.format_number("-12.50", NumberStyle::Number, true, false, false);
+        assert_eq!(signed, "−12.50");
+        assert_eq!(settings.normalize_number(&signed, false).unwrap(), "-12.50");
+        assert_eq!(settings.negative_currency_style(), 2);
+        for layout in 0..=16 {
+            settings.overrides.as_mut().unwrap().currency_negative = Some(layout);
+            let amount = settings.format_worksheet_currency("-1234.50");
+            assert_eq!(settings.normalize_number(&amount, true).unwrap(), "-1234.50", "{layout}: {amount}");
+            assert!(settings.normalize_number(&format!("-{amount}"), true).is_err());
+        }
+        settings.overrides.as_mut().unwrap().currency_negative = Some(12);
+        for layout in 0..=4 {
+            settings.overrides.as_mut().unwrap().number_negative = Some(layout);
+            let amount = settings.format_number_with_sign("-12.50", NumberStyle::Number, true, None, true);
+            assert_eq!(settings.normalize_number(&amount, false).unwrap(), "-12.50", "{layout}: {amount}");
+            assert!(settings.normalize_number(&format!("+{amount}"), false).is_err());
+        }
+        let alternate = &mut settings;
+        alternate.overrides.as_mut().unwrap().negative_sign = "minus".into();
+        assert_eq!(
+            alternate.format_number("-12.50", NumberStyle::Percent, true, false, false),
+            "minus12.50%"
+        );
+        assert_eq!(alternate.normalize_number("minus12.50", false).unwrap(), "-12.50");
+        alternate.overrides.as_mut().unwrap().negative_sign.clear();
+        assert_eq!(
+            alternate.format_number_with_sign("-12.50", NumberStyle::Number, true, None, false),
+            "12.50 -"
+        );
+        alternate.overrides.as_mut().unwrap().negative_sign = "−".into();
         assert_eq!(settings.number_digits(), 3);
         assert!(!settings.number_leading_zero());
         assert_eq!(
