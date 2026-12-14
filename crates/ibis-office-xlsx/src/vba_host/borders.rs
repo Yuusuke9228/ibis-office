@@ -66,7 +66,7 @@ pub(super) fn constant(name: &str) -> Option<i32> {
         })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Borders {
     pub range: ObjectHandle,
     index: Option<i32>,
@@ -119,23 +119,107 @@ impl Borders {
     }
 
     pub(super) fn indexed(self, args: &[Value]) -> Result<Value, HostError> {
+        self.selection(args).map(Self::value)
+    }
+
+    pub(super) fn selection(self, args: &[Value]) -> Result<Self, HostError> {
         match args {
-            [] => Ok(self.value()),
+            [] => Ok(self),
             [value] if let Some(index @ 5..=12) = range_geometry_argument(Some(value))? => {
                 Ok(Self {
                     index: Some(index as i32),
                     ..self
-                }
-                .value())
+                })
             }
             [_] => Err(HostError::new(1004, "Invalid Excel border index")),
             _ => Err(HostError::new(450, "Borders takes one index")),
         }
     }
 
-    fn targets(self, range: &RangeObject) -> Vec<(Edge, CellRange)> {
+    pub(super) fn read_external(
+        self,
+        sheet: &Sheet,
+        workbook: &ibis_doc_model::Workbook,
+        areas: &[CellRange],
+        name: &str,
+    ) -> Result<Option<Value>, HostError> {
+        if !matches!(name, "linestyle" | "color" | "colorindex" | "weight" | "themecolor" | "tintandshade") {
+            return Ok(None);
+        }
+        let targets = self.targets(areas);
+        if targets.iter().map(|&(_, area)| range_count(area)).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
+            return Err(HostError::new(28, "VBA border inspection limit exceeded"));
+        }
+        self.read_targets(sheet, Some(workbook), targets, name)
+    }
+
+    fn read_targets(
+        self,
+        sheet: &Sheet,
+        workbook: Option<&ibis_doc_model::Workbook>,
+        targets: Vec<(Edge, CellRange)>,
+        name: &str,
+    ) -> Result<Option<Value>, HostError> {
+        let property = |border: Option<Border>| match name {
+            "linestyle" => Value::Long(border.map_or(NONE, |border| line_style(border.line))),
+            "weight" => Value::Long(border.map_or(2, |border| line_weight(border.line))),
+            "colorindex" => Value::Long(border.map_or(NONE, |border| {
+                match border.color_source {
+                    Some(BorderColor::Indexed {
+                        index: index @ 0..=7,
+                        ..
+                    }) => i32::from(index) + 1,
+                    Some(BorderColor::Indexed {
+                        index: index @ 8..=63,
+                        ..
+                    }) => i32::from(index) - 7,
+                    Some(BorderColor::Indexed { .. }) => AUTOMATIC,
+                    _ => workbook
+                        .and_then(|book| book.nearest_legacy_color(border.color))
+                        .map_or(AUTOMATIC, |index| index as i32),
+                }
+            })),
+            "themecolor" => match border.and_then(|border| border.color_source) {
+                Some(BorderColor::Theme(theme)) => XL_THEME_COLORS
+                    .iter()
+                    .find(|entry| entry.2 == theme.index)
+                    .map_or(Value::Null, |entry| Value::Long(i32::from(entry.1))),
+                _ => Value::Null,
+            },
+            "tintandshade" => Value::Single(
+                border
+                    .and_then(|border| border.color_source)
+                    .map_or(0., |source| source.tint() as f32 / 1_000_000.),
+            ),
+            _ => color_long(border.map_or(Rgb(0), |border| border.color)),
+        };
+        let mut common = None;
+        for (edge, area) in targets {
+            for (row, col) in range_cells(&[area]) {
+                let value = property(cell_border(sheet, row, col, edge).or_else(|| {
+                    let (row, col, edge) = opposite_cell(row, col, edge)?;
+                    cell_border(sheet, row, col, edge)
+                }));
+                if common.as_ref().is_some_and(|prior| *prior != value) {
+                    return Ok(Some(if name == "color" && self.is_collection() {
+                        Value::Long(0)
+                    } else {
+                        Value::Null
+                    }));
+                }
+                common = Some(value);
+            }
+        }
+        let value = common.unwrap_or_else(|| property(None));
+        if name == "themecolor" && value == Value::Null {
+            return Err(HostError::new(1004, "The border has no theme color"));
+        }
+        Ok(Some(value))
+    }
+
+    fn targets(self, areas: &[CellRange]) -> Vec<(Edge, CellRange)> {
         let mut targets = Vec::new();
-        for &area in range.areas.iter() {
+        for &area in areas {
             for index in self.index.map_or(7..=12, |index| index..=index) {
                 targets.extend(edge_range(area, index));
             }
@@ -471,7 +555,7 @@ impl WorksheetHost<'_> {
             _ => return Err(HostError::new(450, "Invalid Borders arguments")),
         }
         let range = self.range(borders.range)?;
-        let targets = borders.targets(&range);
+        let targets = borders.targets(&range.areas);
         let count: u64 = targets.iter().map(|&(_, area)| range_count(area)).sum();
         if count > MAX_RANGE_INSPECT_CELLS {
             return Err(HostError::new(28, "VBA border inspection limit exceeded"));
@@ -483,62 +567,7 @@ impl WorksheetHost<'_> {
             None
         };
         let sheet = formatted.as_ref().map_or(base, |(sheet, _)| sheet);
-        let workbook = self.staged.presentation().workbook.as_ref();
-        let property = |border: Option<Border>| match name {
-            "linestyle" => Value::Long(border.map_or(NONE, |border| line_style(border.line))),
-            "weight" => Value::Long(border.map_or(2, |border| line_weight(border.line))),
-            "colorindex" => Value::Long(border.map_or(NONE, |border| {
-                match border.color_source {
-                    Some(BorderColor::Indexed {
-                        index: index @ 0..=7,
-                        ..
-                    }) => i32::from(index) + 1,
-                    Some(BorderColor::Indexed {
-                        index: index @ 8..=63,
-                        ..
-                    }) => i32::from(index) - 7,
-                    Some(BorderColor::Indexed { .. }) => AUTOMATIC,
-                    _ => workbook
-                        .and_then(|book| book.nearest_legacy_color(border.color))
-                        .map_or(AUTOMATIC, |index| index as i32),
-                }
-            })),
-            "themecolor" => match border.and_then(|border| border.color_source) {
-                Some(BorderColor::Theme(theme)) => XL_THEME_COLORS
-                    .iter()
-                    .find(|entry| entry.2 == theme.index)
-                    .map_or(Value::Null, |entry| Value::Long(i32::from(entry.1))),
-                _ => Value::Null,
-            },
-            "tintandshade" => Value::Single(
-                border
-                    .and_then(|border| border.color_source)
-                    .map_or(0., |source| source.tint() as f32 / 1_000_000.),
-            ),
-            _ => color_long(border.map_or(Rgb(0), |border| border.color)),
-        };
-        let mut common = None;
-        for (edge, area) in targets {
-            for (row, col) in range_cells(&[area]) {
-                let value = property(cell_border(sheet, row, col, edge).or_else(|| {
-                    let (row, col, edge) = opposite_cell(row, col, edge)?;
-                    cell_border(sheet, row, col, edge)
-                }));
-                if common.as_ref().is_some_and(|prior| *prior != value) {
-                    return Ok(Some(if name == "color" && borders.is_collection() {
-                        Value::Long(0)
-                    } else {
-                        Value::Null
-                    }));
-                }
-                common = Some(value);
-            }
-        }
-        let value = common.unwrap_or_else(|| property(None));
-        if name == "themecolor" && value == Value::Null {
-            return Err(HostError::new(1004, "The border has no theme color"));
-        }
-        Ok(Some(value))
+        borders.read_targets(sheet, self.staged.presentation().workbook.as_deref(), targets, name)
     }
 
     fn border_theme_palette(&self) -> [Rgb; 12] {
@@ -581,7 +610,7 @@ impl WorksheetHost<'_> {
             BorderEdit::from_property(name, &value)?
         };
         let range = self.range(borders.range)?;
-        let targets = borders.targets(&range);
+        let targets = borders.targets(&range.areas);
         self.write_border_targets(range.worksheet, targets, edit)
     }
 

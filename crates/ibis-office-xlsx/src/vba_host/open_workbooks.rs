@@ -82,6 +82,7 @@ enum ObjectKind {
     Worksheet(usize),
     Protection(usize),
     Format(ObjectHandle, RangeFormat),
+    Borders(super::Borders),
     Names(Option<usize>),
     Name(usize),
     Areas(ObjectHandle),
@@ -97,6 +98,7 @@ impl ObjectKind {
             Self::Worksheet(_) => "Worksheet",
             Self::Protection(_) => "Protection",
             Self::Format(_, kind) => kind.name(),
+            Self::Borders(borders) => borders.name(),
             Self::Names(_) => "Names",
             Self::Name(_) => "Name",
             Self::Areas(_) => "Areas",
@@ -512,6 +514,21 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
+            ObjectKind::Borders(borders) => match (name, args) {
+                ("count", []) if borders.is_collection() => Value::Long(4),
+                ("item", []) if borders.is_collection() => {
+                    return Err(HostError::new(449, "Borders.Item requires an index"));
+                }
+                ("item", _) if borders.is_collection() => {
+                    self.register(book, ObjectKind::Borders(borders.selection(args)?))?
+                }
+                ("parent", []) => Value::Object(borders.range),
+                (_, []) => {
+                    let (index, areas) = self.areas_parent(borders.range)?;
+                    return borders.read_external(sheet(state, index)?, model, &areas, name);
+                }
+                _ => return Err(HostError::new(450, "Invalid Borders arguments")),
+            },
             ObjectKind::Format(parent, kind) => {
                 if !args.is_empty() {
                     return Err(HostError::new(450, "Cell format properties take no arguments"));
@@ -662,6 +679,10 @@ impl OpenWorkbooks {
                             model.date1904,
                             settings.numeric,
                         )?
+                    }
+                    ("borders", _) => {
+                        let borders = super::Borders::new(handle).selection(args)?;
+                        self.register(book, ObjectKind::Borders(borders))?
                     }
                     ("font" | "interior", []) => {
                         let kind = if name == "font" { RangeFormat::Font } else { RangeFormat::Interior };
@@ -934,7 +955,7 @@ impl OpenWorkbooks {
         let member = match (self.class(handle), args) {
             (Some("Range"), []) => "value",
             (Some("Name"), []) => "value",
-            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas"), _) => "item",
+            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders"), _) => "item",
             _ => return Ok(None),
         };
         self.member(handle, member, args, ReadSettings::default())
@@ -1522,6 +1543,35 @@ End Sub"#);
         let output = run_workbook_macro(&mut local, id, &code, "Query", &[]).unwrap();
         assert_eq!(output.immediate_output, expected);
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_read_indexed_borders_without_aliasing_local_handles() {
+        assert_external_query(
+            r#"
+    Range("A1:B1").Borders(xlEdgeBottom).LineStyle = xlContinuous
+    Range("A1:B1").Borders(xlEdgeBottom).Color = RGB(20, 40, 60)
+"#,
+            r#"
+    Dim edges As Object, edge As Object
+    Set edges = data.Range("A1:B1").Borders
+    Set edge = edges.Item(xlEdgeBottom)
+    Debug.Print edges.Count, edge.Parent.Address, edge.Parent.Parent.Parent.Name
+    Debug.Print edge.LineStyle = xlContinuous, edges(xlEdgeBottom).Color = RGB(20, 40, 60)
+    Debug.Print data.Range("A1:B1").Borders(xlEdgeTop).LineStyle = xlLineStyleNone
+    On Error Resume Next
+    edge.LineStyle = xlDouble
+    Debug.Print Err.Number, edge.LineStyle = xlContinuous
+    Err.Clear
+    Set edge = edges.Item(99)
+    Debug.Print Err.Number
+    Err.Clear
+    book.Close False
+    Debug.Print edges.Count
+    Debug.Print Err.Number
+"#,
+            &["4\t$A$1:$B$1\tData.xlsx", "True\tTrue", "True", "1004\tTrue", "1004", "91"],
+        );
     }
 
     #[test]
