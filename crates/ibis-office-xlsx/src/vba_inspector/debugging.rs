@@ -422,6 +422,55 @@ fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + '
     move || drafts
 }
 
+/// Direct calls on a known designer instance can be routed before Run.
+/// Leave late-bound modes and modeless windows on the persistent runner.
+pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &str) -> bool {
+    use ibis_vba::TokenKind::{EndFile, EndLine, Number, Operator, Punctuation, Word};
+    if !modules.iter().any(|module| module.kind == ModuleKind::Form) {
+        return false;
+    }
+    let Some(module) = modules.get(index) else { return false };
+    let source = super::module_source(module);
+    let Some((_, offset)) = super::completion::procedure_outline(source)
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(procedure))
+    else { return false };
+    let Some(body) = super::completion::procedure_body_at(source, offset) else { return false };
+    let Ok(tokens) = ibis_vba::tokenize(&source[body]) else { return false };
+    let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
+    let mut modal = false;
+    for (pos, call) in kinds.windows(3).enumerate() {
+        let [Word(receiver), Punctuation('.'), Word(method)] = call else { continue };
+        if !method.eq_ignore_ascii_case("show")
+            || pos > 0 && matches!(kinds[pos - 1], Punctuation('.' | '!'))
+        {
+            continue;
+        }
+        let Some(design) = modules.iter()
+            .find(|module| module.kind == ModuleKind::Form && module.name.eq_ignore_ascii_case(receiver))
+            .and_then(|module| module.design.as_ref()?.as_ref().ok())
+        else { continue };
+        let tail = &kinds[pos + 3..];
+        let end = tail.iter().position(|kind| matches!(kind, EndFile | EndLine | Punctuation(':')))
+            .unwrap_or(tail.len());
+        let args = match &tail[..end] {
+            [Punctuation('('), args @ .., Punctuation(')')] => args,
+            args => args,
+        };
+        let args = match args {
+            [Word(key), Operator(":="), args @ ..] if key.eq_ignore_ascii_case("modal") => args,
+            args => args,
+        };
+        match args {
+            [] if !design.modeless_by_default => modal = true,
+            [Word(mode)] if mode.eq_ignore_ascii_case("vbModal") => modal = true,
+            [Number("1")] => modal = true,
+            _ => return false,
+        }
+    }
+    modal
+}
+
 fn run_isolated_procedure(
     document: &mut Document,
     sheet: SlideId,
@@ -2050,6 +2099,38 @@ End Sub
         assert!(matches!(
             &message, DebugMessage::Finished(Err(error)) if error.contains("VBA error 28")
         ), "{message:?}");
+    }
+
+    #[test]
+    fn vba_run_selects_dialogs_only_for_direct_modal_calls_in_the_selected_draft() {
+        use super::super::{inspect_project, writer};
+        let bytes = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form).unwrap();
+        for default in [true, false] {
+            let mut modules = inspect_project(
+                writer::set_form_show_modal(bytes.clone(), "UserForm1", default).unwrap(),
+            ).unwrap();
+            let index = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+            for (statement, expected) in [
+                ("UserForm1.Show", default),
+                ("Call UserForm1.Show()", default),
+                ("userform1.show vbModal", true),
+                ("Call UserForm1.Show(1)", true),
+                ("UserForm1.Show vbModeless", false),
+                ("UserForm1.Show 0", false),
+                ("UserForm1.Show mode", false),
+                ("UserForm1.Show vbModal: UserForm1.Show 0", false),
+                ("Debug.Print \"UserForm1.Show vbModal\"", false),
+                ("' UserForm1.Show vbModal", false),
+                ("other.UserForm1.Show vbModal", false),
+            ] {
+                modules[index].draft = Some(format!(
+                    "Sub Main()\n{statement}\nEnd Sub\nSub Other()\nUserForm1.Show vbModal\nEnd Sub"
+                ));
+                assert_eq!(super::needs_modal_window(&modules, index, "main"), expected, "{statement}");
+                assert!(super::needs_modal_window(&modules, index, "Other"));
+            }
+        }
     }
 
     #[test]

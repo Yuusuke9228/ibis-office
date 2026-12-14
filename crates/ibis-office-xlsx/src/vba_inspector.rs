@@ -1059,6 +1059,9 @@ impl SlideEditor {
         if self.is_read_only() {
             return;
         }
+        let dialogs_available = !tracing
+            && !cfg!(target_family = "wasm")
+            && self.wb().panels.vba_events.is_some();
         let selection = self.vba_current_selection();
         let source = self.source.clone();
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
@@ -1076,6 +1079,16 @@ impl SlideEditor {
         panel.store_draft(cx);
         panel.trace_display = tracing;
         let name = panel.procedure.read(cx).value();
+        // Select the dialog-capable runner before executing any statements.
+        // Retrying after Show fails could repeat writes or external actions.
+        if dialogs_available
+            && panel.live.is_none()
+            && panel.loaded.is_none()
+            && debugging::needs_modal_window(&panel.modules, index, name.trim())
+        {
+            self.run_isolated_and_apply(window, cx);
+            return;
+        }
         let output = panel.output.clone();
         let event_runtime = panel.event_runtime.clone();
         event_runtime.set_workbook_source(source);
