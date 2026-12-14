@@ -10,7 +10,7 @@ use ibis_doc_model::{Presentation, SlideId};
 use ibis_vba::{HostError, HostEvent, ObjectHandle, Value};
 
 use crate::vba_inspector::live_form::{
-    ControlAction, ModalFormAction, ModalTextKey, apply_control_action, form_tab_target, form_text_key_code, normalized_lines,
+    ControlAction, ModalFormAction, ModalTextKey, apply_control_action, form_tab_target, form_text_character, form_text_key_code, normalized_lines,
 };
 
 use super::{
@@ -780,8 +780,10 @@ impl WorksheetHost<'_> {
                 }
                 ""
             }
-            32..=126 => char::from(code as u8).encode_utf8(&mut buffer),
-            _ => return Ok(()),
+            _ => match form_text_character(code) {
+                Some(character) => character.encode_utf8(&mut buffer),
+                None => return Ok(()),
+            },
         };
         let caret = selection.start + replacement.len();
         current.replace_range(selection, replacement);

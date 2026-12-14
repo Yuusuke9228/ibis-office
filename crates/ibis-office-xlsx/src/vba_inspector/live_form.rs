@@ -409,14 +409,48 @@ fn forms_character(key: &Keystroke) -> Option<i16> {
             _ => None,
         };
     }
-    let [byte] = key.key_char.as_deref()?.as_bytes() else {
-        return None;
-    };
-    byte.is_ascii().then_some(i16::from(*byte))
+    encode_form_character(key.key_char.as_deref()?, form_code_page())
+}
+
+fn form_code_page() -> u16 {
+    struct Keyboard;
+    impl ibis_vba::Host for Keyboard {}
+    ibis_vba::Host::ansi_code_page(&Keyboard)
+}
+
+// Leave IME composition and multi-byte input to the native text widget.
+// A KeyPress substitution must round-trip through the active ANSI page.
+fn encode_form_character(text: &str, page: u16) -> Option<i16> {
+    if let [byte @ 32..=126] = text.as_bytes() {
+        return Some(i16::from(*byte));
+    }
+    if text.chars().count() != 1 { return None }
+    let encoding = codepage::to_encoding_no_replacement(page)?;
+    let (bytes, _, failed) = encoding.encode(text);
+    let [byte] = bytes.as_ref() else { return None };
+    let code = i16::from(*byte);
+    (!failed && decode_form_character(code, page)? == text.chars().next()?).then_some(code)
+}
+
+fn decode_form_character(code: i16, page: u16) -> Option<char> {
+    let byte = u8::try_from(code).ok()?;
+    if byte.is_ascii() {
+        return (32..=126).contains(&byte).then_some(char::from(byte));
+    }
+    let encoding = codepage::to_encoding_no_replacement(page)?;
+    let bytes = [byte];
+    let decoded = encoding.decode_without_bom_handling_and_without_replacement(&bytes)?;
+    let mut chars = decoded.chars();
+    let ch = chars.next()?;
+    (!ch.is_control() && chars.next().is_none()).then_some(ch)
+}
+
+pub(crate) fn form_text_character(code: i16) -> Option<char> {
+    decode_form_character(code, form_code_page())
 }
 
 pub(crate) fn form_text_key_code(code: i16) -> bool {
-    matches!(code, 8 | 32..=126)
+    code == 8 || form_text_character(code).is_some()
 }
 
 fn accelerator_key(key: &Keystroke) -> Option<char> {
@@ -836,10 +870,9 @@ impl LiveForm {
             if returned == 0 {
                 action = KeyAction::Suppress;
             } else if returned != character
-                && let Ok(character) = u8::try_from(returned)
-                && (character.is_ascii_graphic() || character == b' ')
+                && let Some(character) = form_text_character(returned)
             {
-                action = KeyAction::Insert(char::from(character));
+                action = KeyAction::Insert(character);
             }
         }
         let closed = self.model.close_requested && self.close(document, 1, events)?;
@@ -3051,8 +3084,8 @@ impl SlideEditor {
         }
         if returned == 8 {
             window.dispatch_action(Box::new(Backspace), cx);
-        } else {
-            replace_form_input(&input, char::from(returned as u8), window, cx);
+        } else if let Some(character) = form_text_character(returned) {
+            replace_form_input(&input, character, window, cx);
         }
         true
     }
@@ -4862,6 +4895,20 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vba_form_key_press_round_trips_single_byte_ansi_without_intercepting_ime() {
+        for (page, key, code) in [(1252, "é", 233), (1252, "€", 128), (932, "ｱ", 177), (1251, "Я", 223)] {
+            assert_eq!(super::encode_form_character(key, page), Some(code));
+            assert_eq!(super::decode_form_character(code, page), key.chars().next());
+        }
+        for key in ["日", "😀", "ab", "", "é"] {
+            assert_eq!(super::encode_form_character(key, 932), None);
+        }
+        for code in [-1, 0, 9, 127, 0x81, 256] {
+            assert_eq!(super::decode_form_character(code, 932), None);
+        }
+    }
+
     #[test]
     fn vba_form_key_press_maps_control_characters_and_excludes_navigation() {
         let mut key = super::Keystroke { key: String::new(), key_char: Some("x".into()), modifiers: Default::default() };
