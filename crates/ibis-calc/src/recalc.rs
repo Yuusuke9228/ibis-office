@@ -640,9 +640,14 @@ impl DependencyIndex {
 
     /// Identify dirty formula cells affected by `changed` cells.
     pub fn find_dirty(&self, changed: &[CellId]) -> HashSet<CellId> {
+        self.find_dependents(changed, true)
+    }
+
+    /// A spill discovered mid-pass does not start a new volatile calculation.
+    pub fn find_dependents(&self, changed: &[CellId], include_volatile: bool) -> HashSet<CellId> {
         let mut dirty: HashSet<CellId> = changed.iter().copied().filter(|c| self.parsed.contains_key(c)).collect();
         let mut frontier: Vec<CellId> = changed.to_vec();
-        let mut first_round = true;
+        let mut first_round = include_volatile;
 
         while !frontier.is_empty() {
             let mut next = Vec::new();

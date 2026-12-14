@@ -206,6 +206,9 @@ impl Iteration {
 }
 
 pub(super) struct Calculation {
+    automatic_functions: Vec<String>,
+    published: Vec<(SlideId, u32, u32)>,
+    previous: std::collections::BTreeMap<(SlideId, u32, u32), ibis_doc_model::CellRange>,
     iteration: Option<Iteration>,
     pub(super) current: usize,
     volatility: std::collections::BTreeMap<(SlideId, u32, u32), bool>,
@@ -253,9 +256,18 @@ impl WorksheetHost<'_> {
     pub(super) fn begin_calculated_cells(
         &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str], row_major: bool,
     ) -> Result<Vec<(super::ObjectHandle, String)>, HostError> {
-        let preceding = std::mem::take(&mut self.preceding_spills);
+        self.schedule_project_cells(receiver, functions, row_major, None)
+    }
+
+    fn schedule_project_cells(
+        &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str], row_major: bool,
+        spill: Option<Vec<(SlideId, u32, u32)>>,
+    ) -> Result<FormulaRequests, HostError> {
+        let automatic = receiver.is_none();
+        let following_spill = spill.is_some();
+        let mut preceding = std::mem::take(&mut self.preceding_spills);
         let dirty = if receiver.is_none() {
-            let edits = std::mem::take(&mut self.project_edits);
+            let edits = spill.unwrap_or_else(|| std::mem::take(&mut self.project_edits));
             if functions.is_empty() || edits.is_empty() {
                 return Ok(Vec::new());
             }
@@ -267,7 +279,7 @@ impl WorksheetHost<'_> {
                     .and_then(|data| data.cell(row, column))
                     .and_then(|cell| cell.formula.as_deref());
                 if current != Some(formula.as_str()) { return false }
-                edits.push((sheet, row, column));
+                if !following_spill { edits.push((sheet, row, column)); }
                 true
             });
             let changed = edits.into_iter().filter_map(|(sheet, row, col)| {
@@ -275,7 +287,7 @@ impl WorksheetHost<'_> {
             }).collect::<Vec<_>>();
             // A project formula may read only a child of another array.
             // Follow those dependencies transitively, once per dirty anchor.
-            let mut affected = view.dirty_formula_cells(&changed);
+            let mut affected = if following_spill { view.spill_dependents(&changed) } else { view.dirty_formula_cells(&changed) };
             let mut pending = affected.iter().copied().collect::<Vec<_>>();
             let mut budget = super::MAX_CELL_WRITES;
             while !pending.is_empty() {
@@ -295,7 +307,7 @@ impl WorksheetHost<'_> {
                     }
                 }
                 if extra.is_empty() { break; }
-                for cell in view.dirty_formula_cells(&extra) {
+                for cell in view.spill_dependents(&extra) {
                     if affected.insert(cell) { pending.push(cell); }
                 }
             }
@@ -368,6 +380,7 @@ impl WorksheetHost<'_> {
             if !row_major {
                 for (&cell, &anchor) in cells.iter().zip(&coords) {
                     let area = preceding.get(&cell).copied().unwrap_or(self.iteration_area(cell)?);
+                    if automatic && super::range_count(area) > 1 { preceding.insert(cell, area); }
                     if super::range_count(area) == 1 { continue; }
                     for (row, col) in super::range_cells(&[area]) {
                         let child = (anchor.0, row, col);
@@ -450,6 +463,9 @@ impl WorksheetHost<'_> {
             let first = remaining.pop_front().expect("nonempty project calculation");
             pending.sort_unstable();
             let calculation = Calculation {
+                automatic_functions: if automatic { names.into_iter().collect() } else { Vec::new() },
+                published: Vec::new(),
+                previous: preceding,
                 current: 0, volatility: Default::default(), cells: Vec::new(), remaining,
                 refresh_dependents, row_major, native: pending.into(), iteration: None,
             };
@@ -647,6 +663,24 @@ impl WorksheetHost<'_> {
         } else {
             self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results, &[])?;
         }
+        // Previously empty children cannot be in the original dependency
+        // graph. Only schedule their readers, without replaying volatile roots.
+        if !calculation.automatic_functions.is_empty() {
+            for &cell @ (sheet, row, col) in &calculation.cells {
+                let data = self.sheet(sheet)?;
+                let Some(&area) = data.spills.get(&(row, col)) else { continue };
+                if !super::active_spill(data, (row, col), area) { continue; }
+                let old = calculation.previous.get(&cell);
+                if old == Some(&area) { continue; }
+                for (r, c) in super::range_cells(&[area]) {
+                    if (r, c) == (row, col) || old.is_some_and(|a| a.contains_cell(r, c)) { continue; }
+                    if calculation.published.len() >= super::MAX_CELL_WRITES {
+                        return Err(HostError::new(7, "Project spill dependency limit exceeded"));
+                    }
+                    calculation.published.push((sheet, r, c));
+                }
+            }
+        }
         if let Some(next) = calculation.remaining.pop_front() {
             return self.start_project_pass(calculation, next);
         }
@@ -683,6 +717,10 @@ impl WorksheetHost<'_> {
                     self.ranges.volatile_formulas.remove(&cell);
                 }
             }
+        }
+        if !calculation.published.is_empty() {
+            let names = calculation.automatic_functions.iter().map(String::as_str).collect::<Vec<_>>();
+            return self.schedule_project_cells(None, &names, false, Some(calculation.published));
         }
         Ok(Vec::new())
     }
@@ -1397,6 +1435,43 @@ End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(run.immediate_output, ["16\t22", "18\t26"]);
+    }
+
+    #[test]
+    fn vba_project_expanding_spill_reaches_readers_without_repeating_volatile_functions() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private calls As Long
+Function Grow(ByVal n As Long) As Variant
+    If n = 0 Then
+        Grow = 0
+    Else
+        Grow = Array(n, n + 1)
+    End If
+End Function
+Function Tick() As Long
+    Application.Volatile
+    calls = calls + 1
+    Tick = calls
+End Function
+Function PlusTen(ByVal n As Long) As Long
+    PlusTen = 10 + n
+End Function
+Sub Probe()
+    Range("A1").Value2 = 0
+    Range("D1").Formula2 = "=Grow(A1)"
+    Range("B1").Formula = "=PlusTen(E1)"
+    Range("G1").Formula = "=Tick()"
+    calls = 0
+    Range("A1").Value2 = 4
+    Debug.Print Range("B1").Value2, calls
+    Range("A1").Value2 = 0
+    Debug.Print Range("B1").Value2, calls
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["15\t1", "10\t2"]);
     }
 
     #[test]

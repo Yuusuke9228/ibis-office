@@ -250,6 +250,11 @@ impl<'a> BookView<'a> {
         self.with_dependency_index(|index| index.find_dirty(changed))
     }
 
+    /// Trace a newly published spill during an existing calculation.
+    pub fn spill_dependents(&self, changed: &[CellId]) -> std::collections::HashSet<CellId> {
+        self.with_dependency_index(|index| index.find_dependents(changed, false))
+    }
+
     /// Find the first recalculation frontier for a large rectangular edit
     /// without expanding whole rows or columns into individual addresses.
     pub fn formula_roots_in_edit(&self, sheet: usize, area: crate::CellRange) -> Vec<CellId> {
