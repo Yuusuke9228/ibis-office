@@ -1477,6 +1477,7 @@ impl WorkbookMacro {
             dialogs,
             pending_events: Vec::new(),
             calculating_project: None,
+            project_edits: Vec::new(),
             form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events: self.may_handle_application_events(),
@@ -2085,6 +2086,7 @@ impl WorkbookEventRuntime {
             dialogs,
             pending_events: Vec::new(),
             calculating_project: None,
+            project_edits: Vec::new(),
             form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events,
@@ -2635,6 +2637,7 @@ struct WorksheetHost<'a> {
     dialogs: Option<&'a mut (dyn DebugDialogs + 'static)>,
     pending_events: Vec<HostEvent>,
     calculating_project: Option<evaluate::Calculation>,
+    project_edits: Vec<(SlideId, u32, u32)>,
     form_scroll_callbacks: BTreeMap<u64, form_viewport::ScrollCallback>,
     application_cancel: Option<bool>,
     application_events: bool,
@@ -6902,6 +6905,11 @@ impl WorksheetHost<'_> {
             (execute(), Vec::new())
         };
         result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        if !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == CalcMode::Manual)
+            && let Some(Command::Sheet(SheetCommand::SetCells { edits, .. })) = commands.first()
+        {
+            self.project_edits.extend(edits.iter().map(|edit| (worksheet, edit.row, edit.column)));
+        }
         self.commands.extend(commands);
         self.writes += count;
         self.text_bytes += text_bytes;
@@ -8681,8 +8689,12 @@ impl Host for WorksheetHost<'_> {
         std::mem::take(&mut self.pending_events)
     }
 
+    fn pending_project_calculation(&self) -> bool {
+        !self.project_edits.is_empty() && self.calculating_project.is_none()
+    }
+
     fn project_calculation(
-        &mut self, receiver: ObjectHandle, functions: &[&str],
+        &mut self, receiver: Option<ObjectHandle>, functions: &[&str],
     ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
         self.begin_calculated_cells(receiver, functions)
     }

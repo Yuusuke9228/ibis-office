@@ -244,6 +244,12 @@ impl<'a> BookView<'a> {
         }
     }
 
+    /// Return formula coordinates affected by an edit, without evaluating
+    /// the formulas. External runtimes can reuse the workbook dependency index.
+    pub fn dirty_formula_cells(&self, changed: &[CellId]) -> std::collections::HashSet<CellId> {
+        self.with_dependency_index(|index| index.find_dirty(changed))
+    }
+
     /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
     pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
         self.with_dependency_index(|index| index.calculate_only(self, cells))

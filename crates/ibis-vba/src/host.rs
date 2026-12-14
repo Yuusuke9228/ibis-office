@@ -330,11 +330,17 @@ pub trait Host {
         Err(HostError::new(438, "Unknown worksheet expression operation"))
     }
 
-    /// Explicit calculation only. The host identifies candidate formulas,
+    /// Whether this running session edited cells with automatic calculation.
+    fn pending_project_calculation(&self) -> bool {
+        false
+    }
+
+    /// None identifies an automatic request from the current macro.
+    /// The host identifies candidate formulas,
     /// retaining ownership of the sheet and cell coordinates.
     fn project_calculation(
         &mut self,
-        _receiver: ObjectHandle,
+        _receiver: Option<ObjectHandle>,
         _functions: &[&str],
     ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
         Ok(Vec::new())

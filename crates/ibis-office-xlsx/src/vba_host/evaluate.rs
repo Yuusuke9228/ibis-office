@@ -115,8 +115,26 @@ impl WorksheetHost<'_> {
     // Only a running project can request calculation. Never discover or
     // invoke VBA while opening a file, rendering cells or restoring Undo.
     pub(super) fn begin_calculated_cells(
-        &mut self, receiver: super::ObjectHandle, functions: &[&str],
+        &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str],
     ) -> Result<Vec<(super::ObjectHandle, String)>, HostError> {
+        let dirty = if receiver.is_none() {
+            let edits = std::mem::take(&mut self.project_edits);
+            if functions.is_empty() || edits.is_empty() {
+                return Ok(Vec::new());
+            }
+            let view = BookView::new(self.staged.presentation());
+            let changed = edits.into_iter().filter_map(|(sheet, row, col)| {
+                Some((view.index_of_slide(sheet)?, row, col))
+            }).collect::<Vec<_>>();
+            let affected = view.dirty_formula_cells(&changed);
+            if affected.is_empty() { return Ok(Vec::new()) }
+            Some(affected.into_iter().filter_map(|(index, row, col)| {
+                Some((view.worksheet_id(index)?, row, col))
+            }).collect::<std::collections::BTreeSet<_>>())
+        } else {
+            None
+        };
+        let receiver = receiver.unwrap_or(super::APPLICATION_OBJECT);
         let (sheets, areas) = if receiver == super::APPLICATION_OBJECT {
             (ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation())
                 .filter_map(|(id, _)| id).collect::<Vec<_>>(), None)
@@ -134,7 +152,16 @@ impl WorksheetHost<'_> {
         for sheet in sheets {
             let handle = self.worksheet_object(sheet);
             let data = self.sheet(sheet)?;
-            for cell in data.cells.iter() {
+            // Dirty coordinates are already indexed. Do not scan a whole
+            // worksheet for each individual VBA write in automatic mode.
+            let candidates: Box<dyn Iterator<Item = &super::SheetCell> + '_> = match &dirty {
+                Some(dirty) => Box::new(
+                    dirty.range((sheet, 0, 0)..=(sheet, u32::MAX, u32::MAX))
+                        .filter_map(|&(_, row, column)| data.cell(row, column)),
+                ),
+                None => Box::new(data.cells.iter()),
+            };
+            for cell in candidates {
                 let Some(formula) = cell.formula.as_deref() else { continue };
                 let Some((name, _)) = formula.split_once('(') else { continue };
                 if !names.contains(&name.trim().to_lowercase()) {
@@ -553,6 +580,36 @@ End Sub
     }
 
     #[test]
+    fn vba_calculate_project_cells_updates_automatic_dependents_without_event_permission() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private hits As Long
+Function DoubleInput(ByVal n As Long) As Long
+    hits = hits + 1
+    DoubleInput = n * 2
+End Function
+Sub Probe()
+    Application.EnableEvents = False
+    Range("A1").Value2 = 3
+    Range("B1").Formula = "=DoubleInput(A1)"
+    Debug.Print hits, Range("B1").Value2
+    Range("A2").Value2 = 99
+    Debug.Print hits
+    Range("A1").Value2 = 5
+    Debug.Print hits, Range("B1").Value2
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 6
+    Debug.Print hits, Range("B1").Value2
+    Range("B1").Calculate
+    Debug.Print hits, Range("B1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["1\t6", "1", "2\t10", "2\t10", "3\t12"]);
+    }
+
+    #[test]
     fn vba_calculate_project_cells_rejects_writes_and_releases_the_guard_on_failure() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
@@ -568,6 +625,7 @@ Function SafeText()
     SafeText = "=1+2"
 End Function
 Sub Probe()
+    Application.Calculation = xlCalculationManual
     Range("A1").Value2 = 7
     Range("B1").Formula = "=Mutate()"
     Range("B2").Formula = "=Hidden()"
@@ -641,6 +699,7 @@ Function Twice(ByVal n As Long) As Long
     Twice = n * 2
 End Function
 Sub Probe()
+    Application.Calculation = xlCalculationManual
     Range("A1").Value2 = 9
     Range("B1").Formula = "=Twice(A1)"
     Range("B2").Formula = "=Twice(7)"

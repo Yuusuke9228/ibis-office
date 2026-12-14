@@ -5177,19 +5177,19 @@ impl Run<'_> {
             .map_err(|error| self.host_error(error))?
             .ok_or_else(|| self.fail(438, format!("Object does not support member {member}")))?;
         if matches!(member, "calculate" | "calculaterowmajororder" | "calculatefull" | "calculatefullrebuild") && arguments.is_empty() {
-            self.calculate_project_cells(object)?;
+            self.calculate_project_cells(Some(object))?;
         }
         Ok(value)
     }
 
-    fn calculate_project_cells(&mut self, object: ObjectHandle) -> Result<(), RuntimeError> {
+    fn calculate_project_cells(&mut self, object: Option<ObjectHandle>) -> Result<(), RuntimeError> {
         let names = self.sessions.iter()
             .filter(|session| session.host_project_entries && !session.module.code.private_module)
             .flat_map(|session| session.module.code.procedures.iter())
             .filter(|p| !p.private && p.external.is_none() && p.property.is_none() && p.returns.is_some())
             .map(|p| p.name.as_str())
             .collect::<Vec<_>>();
-        if names.is_empty() {
+        if names.is_empty() && object.is_some() {
             return Ok(());
         }
         let cells = self.host.project_calculation(object, &names)
@@ -11556,6 +11556,9 @@ impl Run<'_> {
 
     fn dispatch_host_events(&mut self) -> Result<(), RuntimeError> {
         loop {
+            if self.host.pending_project_calculation() {
+                self.calculate_project_cells(None)?;
+            }
             let events = self.host.take_pending_events();
             if events.is_empty() {
                 return Ok(());
