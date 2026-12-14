@@ -85,6 +85,8 @@ enum ObjectKind {
     PageSetup(usize),
     Graphic(usize, usize),
     PrintPage(usize, super::page_setup::PrintedPage, Option<(bool, usize)>),
+    Hyperlinks(usize, ObjectHandle),
+    Hyperlink(usize, CellRange),
     Comments(usize),
     Comment(usize, NoteKey),
     Validation(ObjectHandle),
@@ -109,6 +111,8 @@ impl ObjectKind {
             Self::Graphic(..) => "Graphic",
             Self::PrintPage(_, _, None) => "Page",
             Self::PrintPage(_, _, Some(_)) => "HeaderFooter",
+            Self::Hyperlinks(..) => "Hyperlinks",
+            Self::Hyperlink(..) => "Hyperlink",
             Self::Comments(_) => "Comments",
             Self::Comment(..) => "Comment",
             Self::Validation(_) => "Validation",
@@ -513,6 +517,24 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
+            ObjectKind::Hyperlinks(index, parent) => match (name, args) {
+                ("count", []) => Value::Long(self.link_areas(book, index, parent)?.len() as i32),
+                ("parent", []) => Value::Object(parent),
+                ("item", _) => self.link_item(book, index, parent, args)?,
+                ("add" | "delete", _) => return Err(self.read_only(handle)),
+                ("count" | "parent", _) => return Err(HostError::new(450, "Invalid Hyperlinks arguments")),
+                _ => return Ok(None),
+            },
+            ObjectKind::Hyperlink(index, area) => {
+                if name == "delete" {
+                    return Err(self.read_only(handle));
+                }
+                let Value::Object(range) = self.register(book, cell_range(index, Arc::from([area])))?
+                else { unreachable!() };
+                return super::range_hyperlinks::read_link(
+                    sheet(self.book(book)?, index)?, area, range, name, args,
+                );
+            }
             ObjectKind::Comments(index) => match (name, args) {
                 ("count", []) => Value::Long(range_notes::legacy_notes(sheet(state, index)?).count() as i32),
                 ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
@@ -669,6 +691,8 @@ impl OpenWorkbooks {
                 ("next" | "previous" | "standardheight" | "standardwidth", _) => {
                     return Err(HostError::new(450, "Worksheet properties take no arguments"));
                 }
+                ("hyperlinks", []) => self.register(book, ObjectKind::Hyperlinks(index, handle))?,
+                ("hyperlinks", _) => self.link_item(book, index, handle, args)?,
                 ("comments", []) => self.register(book, ObjectKind::Comments(index))?,
                 ("comments", _) => self.comment_item(book, index, args)?,
                 ("names", args) => return self.names(book, Some(index), "names", args),
@@ -773,6 +797,8 @@ impl OpenWorkbooks {
                             settings.numeric,
                         )?
                     }
+                    ("hyperlinks", []) => self.register(book, ObjectKind::Hyperlinks(index, handle))?,
+                    ("hyperlinks", _) => self.link_item(book, index, handle, args)?,
                     ("comment", []) | ("notetext", _) => {
                         let worksheet = model.sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
                         let key = NoteKey::at(worksheet, area);
@@ -993,6 +1019,30 @@ impl OpenWorkbooks {
         }
     }
 
+    fn link_areas(
+        &self, book: ObjectHandle, index: usize, parent: ObjectHandle,
+    ) -> Result<Vec<CellRange>, HostError> {
+        let areas = match self.object(parent) {
+            Some((_, ObjectKind::Worksheet(_))) => None,
+            Some((_, ObjectKind::Range(_, areas, _))) => Some(areas.as_ref()),
+            _ => return Err(HostError::new(91, "The Hyperlinks parent is unavailable")),
+        };
+        super::range_hyperlinks::matching_areas(sheet(self.book(book)?, index)?, areas)
+    }
+
+    fn link_item(
+        &mut self, book: ObjectHandle, index: usize, parent: ObjectHandle, args: &[Value],
+    ) -> Result<Value, HostError> {
+        let position = match args {
+            [] | [Value::Missing] => return Err(HostError::new(449, "Hyperlinks.Item requires Index")),
+            [value] => excel_index(value, i32::MAX as u32)? as usize,
+            _ => return Err(HostError::new(450, "Invalid Hyperlinks.Item arguments")),
+        };
+        let links = self.link_areas(book, index, parent)?;
+        let area = links.get(position).ok_or_else(|| HostError::new(1004, "Hyperlinks index is out of range"))?;
+        self.register(book, ObjectKind::Hyperlink(index, *area))
+    }
+
     fn comment_item(&mut self, book: ObjectHandle, index: usize, args: &[Value]) -> Result<Value, HostError> {
         let position = match args {
             [] | [Value::Missing] => return Err(HostError::new(449, "Comments.Item requires Index")),
@@ -1100,7 +1150,7 @@ impl OpenWorkbooks {
         let member = match (self.class(handle), args) {
             (Some("Range"), []) => "value",
             (Some("Name"), []) => "value",
-            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders" | "Comments"), _) => "item",
+            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders" | "Comments" | "Hyperlinks"), _) => "item",
             _ => return Ok(None),
         };
         self.member(handle, member, args, ReadSettings::default())
@@ -1120,6 +1170,8 @@ impl OpenWorkbooks {
             .as_deref()
             .expect("validated at open");
         let kinds: Vec<_> = match kind {
+            ObjectKind::Hyperlinks(index, parent) => self.link_areas(book, index, parent)?
+                .into_iter().map(|area| ObjectKind::Hyperlink(index, area)).collect(),
             ObjectKind::Comments(index) => {
                 let worksheet = model.sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
                 range_notes::sorted_note_keys(sheet(self.book(book)?, index)?, worksheet)?
@@ -1757,6 +1809,34 @@ End Sub"#);
     Debug.Print Err.Number
 "#,
             &["True\tTrue\tTrue", "$B$2:$C$4\t$1:$2\t300\t600", "regular\tcover\teven", "1004\tcover", "91"],
+        );
+    }
+
+    #[test]
+    fn vba_external_hyperlinks_filter_multi_area_ranges_and_preserve_source_bytes() {
+        assert_external_query(
+            r#"
+    ActiveSheet.Hyperlinks.Add Anchor:=Range("D2"), Address:="", SubAddress:="Sheet1!A1", TextToDisplay:="Top"
+    ActiveSheet.Hyperlinks.Add Anchor:=Range("A1"), Address:="https://example.org/", ScreenTip:="Read", TextToDisplay:="Info"
+"#,
+            r#"
+    Dim links As Hyperlinks, item As Hyperlink
+    Set links = data.Hyperlinks
+    Debug.Print links.Count, links(1).Address, data.Hyperlinks(2).SubAddress
+    Debug.Print data.Range("A1:B2").Hyperlinks.Count, data.Range("A1").Hyperlinks(1).ScreenTip
+    For Each item In data.Range("D2,A1").Hyperlinks
+        Debug.Print item.Range.Address, item.TextToDisplay
+    Next
+    Set item = links(1)
+    On Error Resume Next
+    item.Delete
+    Debug.Print Err.Number, links.Count
+    Err.Clear
+    book.Close False
+    Debug.Print item.Address
+    Debug.Print Err.Number
+"#,
+            &["2\thttps://example.org/\tSheet1!A1", "1\tRead", "$A$1\tInfo", "$D$2\tTop", "1004\t2", "91"],
         );
     }
 

@@ -126,41 +126,17 @@ impl WorksheetHost<'_> {
         let range_object = self.range(range)?;
         let sheet = self.sheet(range_object.worksheet)?;
         let area = range_object.areas[0];
-        let link = sheet
-            .hyperlinks
-            .iter()
-            .find(|link| link.range == area)
-            .ok_or_else(|| HostError::new(1004, "The worksheet hyperlink is unavailable"))?;
-        let value = match (name, arguments) {
-            ("address", []) => Value::Text(link.target.clone().unwrap_or_default()),
-            ("subaddress", []) => Value::Text(link.location.clone().unwrap_or_default()),
-            ("screentip", []) => Value::Text(link.tooltip.clone().unwrap_or_default()),
-            ("texttodisplay", []) => Value::Text(
-                sheet
-                    .cell(area.first_row, area.first_column)
-                    .map(|cell| cell.text.clone())
-                    .or_else(|| link.display.clone())
-                    .or_else(|| link.target.clone())
-                    .or_else(|| link.location.clone())
-                    .unwrap_or_default(),
-            ),
-            ("range", []) => Value::Object(range),
-            ("application", []) => Value::Object(APPLICATION_OBJECT),
-            ("creator", []) => Value::Long(XL_CREATOR_CODE),
-            ("delete", []) => {
-                self.delete_hyperlinks(range_object.worksheet, vec![area])?;
-                Value::Empty
+        if name == "delete" && arguments.is_empty() {
+            if !sheet.hyperlinks.iter().any(|link| link.range == area) {
+                return Err(HostError::new(
+                    1004,
+                    "The worksheet hyperlink is unavailable",
+                ));
             }
-            (
-                "address" | "subaddress" | "screentip" | "texttodisplay" | "range" | "application"
-                | "creator" | "delete",
-                _,
-            ) => {
-                return Err(HostError::new(450, "Wrong number of Hyperlink arguments"));
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(value))
+            self.delete_hyperlinks(range_object.worksheet, vec![area])?;
+            return Ok(Some(Value::Empty));
+        }
+        read_link(sheet, area, range, name, arguments)
     }
 
     pub(super) fn set_hyperlink_member(
@@ -286,39 +262,7 @@ impl WorksheetHost<'_> {
             Scope::Sheet(_) => None,
             Scope::Range(range) => Some(self.range(range)?),
         };
-        let areas = range.as_ref().map_or(1, |range| range.areas.len());
-        if areas.saturating_mul(sheet.hyperlinks.len()) > MAX_RANGE_COMBINATION_CHECKS {
-            return Err(HostError::new(
-                28,
-                "VBA hyperlink collection limit exceeded",
-            ));
-        }
-        let mut links = sheet
-            .hyperlinks
-            .iter()
-            .filter(|link| {
-                range
-                    .as_ref()
-                    .is_none_or(|range| contains_link(range, link.range))
-            })
-            .map(|link| link.range)
-            .take(MAX_RANGE_OBJECTS + 1)
-            .collect::<Vec<_>>();
-        if links.len() > MAX_RANGE_OBJECTS {
-            return Err(HostError::new(
-                28,
-                "VBA hyperlink collection limit exceeded",
-            ));
-        }
-        links.sort_unstable_by_key(|area| {
-            (
-                area.first_row,
-                area.first_column,
-                area.last_row,
-                area.last_column,
-            )
-        });
-        Ok(links)
+        matching_areas(sheet, range.as_ref().map(|range| range.areas.as_ref()))
     }
 
     fn delete_hyperlinks(
@@ -485,6 +429,87 @@ impl WorksheetHost<'_> {
         self.writes += usize::from(display.is_none());
         Ok(object)
     }
+}
+
+pub(super) fn read_link(
+    sheet: &ibis_doc_model::Sheet,
+    area: CellRange,
+    range: ObjectHandle,
+    name: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, HostError> {
+    let link = sheet
+        .hyperlinks
+        .iter()
+        .find(|link| link.range == area)
+        .ok_or_else(|| HostError::new(1004, "The worksheet hyperlink is unavailable"))?;
+    let value = match (name, arguments) {
+        ("address", []) => Value::Text(link.target.clone().unwrap_or_default()),
+        ("subaddress", []) => Value::Text(link.location.clone().unwrap_or_default()),
+        ("screentip", []) => Value::Text(link.tooltip.clone().unwrap_or_default()),
+        ("texttodisplay", []) => Value::Text(
+            sheet
+                .cell(area.first_row, area.first_column)
+                .map(|cell| cell.text.clone())
+                .or_else(|| link.display.clone())
+                .or_else(|| link.target.clone())
+                .or_else(|| link.location.clone())
+                .unwrap_or_default(),
+        ),
+        ("range", []) => Value::Object(range),
+        ("application", []) => Value::Object(APPLICATION_OBJECT),
+        ("creator", []) => Value::Long(XL_CREATOR_CODE),
+        (
+            "address" | "subaddress" | "screentip" | "texttodisplay" | "range" | "application"
+            | "creator" | "delete",
+            _,
+        ) => {
+            return Err(HostError::new(450, "Wrong number of Hyperlink arguments"));
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}
+
+pub(super) fn matching_areas(
+    sheet: &ibis_doc_model::Sheet,
+    range: Option<&[CellRange]>,
+) -> Result<Vec<CellRange>, HostError> {
+    let areas = range.map_or(1, <[CellRange]>::len);
+    if areas.saturating_mul(sheet.hyperlinks.len()) > MAX_RANGE_COMBINATION_CHECKS {
+        return Err(HostError::new(
+            28,
+            "VBA hyperlink collection limit exceeded",
+        ));
+    }
+    let mut links = sheet
+        .hyperlinks
+        .iter()
+        .filter(|link| {
+            range.is_none_or(|areas| {
+                areas
+                    .iter()
+                    .any(|area| area.intersection(link.range).is_some())
+            })
+        })
+        .map(|link| link.range)
+        .take(MAX_RANGE_OBJECTS + 1)
+        .collect::<Vec<_>>();
+    if links.len() > MAX_RANGE_OBJECTS {
+        return Err(HostError::new(
+            28,
+            "VBA hyperlink collection limit exceeded",
+        ));
+    }
+    links.sort_unstable_by_key(|area| {
+        (
+            area.first_row,
+            area.first_column,
+            area.last_row,
+            area.last_column,
+        )
+    });
+    Ok(links)
 }
 
 fn contains_link(range: &RangeObject, area: CellRange) -> bool {
