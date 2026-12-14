@@ -420,6 +420,10 @@ pub struct VbaRecord {
 impl VbaRecord {
     pub fn name(&self) -> &str { &self.layout.name }
 
+    pub(crate) fn stored_fields(&self) -> impl Iterator<Item = (usize, &Value)> {
+        self.fields.iter().map(|(&index, value)| (index, value))
+    }
+
     pub(crate) fn read(&self, index: usize) -> Value {
         self.fields.get(&index).cloned().unwrap_or_else(|| Value::default_for(&self.layout.fields[index].1))
     }

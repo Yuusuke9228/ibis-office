@@ -9,14 +9,6 @@ use std::collections::BTreeMap;
 type RestoreValue = Box<dyn FnOnce() -> Value + Send>;
 type Variables = BTreeMap<String, (Type, bool, bool, RestoreValue)>;
 
-fn transferable(ty: &Type) -> bool {
-    match ty {
-        Type::Record(_) => false,
-        Type::Array(element, _) => transferable(element),
-        _ => true,
-    }
-}
-
 fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreValue> {
     if depth > 32 {
         return None;
@@ -55,7 +47,23 @@ fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreVal
         Value::Text(n) => scalar!(Text, n),
         Value::Utf16(n) => scalar!(Utf16, n),
         Value::ByteString(n) => scalar!(ByteString, n),
-        Value::Array(array) if transferable(&array.element) => {
+        Value::Record(record) => {
+            let ty = Type::Record(record.layout.clone());
+            let fields = record
+                .stored_fields()
+                .map(|(index, value)| Some((index, capture(value, depth + 1, budget)?)))
+                .collect::<Option<Vec<_>>>()?;
+            Box::new(move || {
+                let Value::Record(mut result) = Value::default_for(&ty) else {
+                    unreachable!("record default")
+                };
+                for (index, read) in fields {
+                    result.write(index, read());
+                }
+                Value::Record(result)
+            })
+        }
+        Value::Array(array) => {
             let element = array.element.clone();
             let bounds = array.bounds.clone();
             let entries = array
@@ -72,7 +80,7 @@ fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreVal
                 Value::Array(Box::new(array))
             })
         }
-        Value::Object(_) | Value::Instance(_) | Value::Record(_) | Value::Array(_) => return None,
+        Value::Object(_) | Value::Instance(_) => return None,
     })
 }
 
@@ -82,7 +90,6 @@ fn save(slots: &Slots, budget: &mut usize) -> Option<Variables> {
         .map(|(name, binding)| {
             let slot = binding.slot.try_borrow().ok()?;
             if binding.variant_reference
-                || !transferable(&slot.kind)
                 || slot.event_connection.is_some()
                 || slot.param_entries.is_some()
                 || slot.element.is_some()
@@ -190,6 +197,46 @@ End Sub
         assert_eq!(
             original.invoke("NextValue", &[]).unwrap().immediate_output,
             ["3\t5\t9"]
+        );
+    }
+
+    #[test]
+    fn transfer_keeps_sparse_udt_arrays_and_nested_fixed_strings() {
+        let source = r#"
+Private Type Address
+    postal As String * 4
+End Type
+Private Type Customer
+    place As Address
+    visits As Long
+End Type
+Private clients(1 To 20) As Customer
+Sub Initialize()
+    clients(7).place.postal = "JP"
+    clients(7).visits = 4
+End Sub
+Sub Visit()
+    clients(7).visits = clients(7).visits + 1
+    Debug.Print clients(7).place.postal, clients(7).visits, clients(8).visits
+End Sub
+"#;
+        let mut original = parse_module(source).unwrap().load().unwrap();
+        original.invoke("Initialize", &[]).unwrap();
+        let saved = original.suspended_variables().unwrap();
+        std::thread::spawn(move || {
+            let mut worker = parse_module(source).unwrap().load().unwrap();
+            saved(&mut worker);
+            worker.invoke("Visit", &[]).unwrap();
+            assert_eq!(
+                worker.invoke("Visit", &[]).unwrap().immediate_output,
+                ["JP  \t6\t0"]
+            );
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            original.invoke("Visit", &[]).unwrap().immediate_output,
+            ["JP  \t5\t0"]
         );
     }
 
