@@ -79,6 +79,7 @@ enum ObjectKind {
     Sheets,
     Worksheets,
     Worksheet(usize),
+    Protection(usize),
     Names(Option<usize>),
     Name(usize),
     Areas(ObjectHandle),
@@ -92,6 +93,7 @@ impl ObjectKind {
             Self::Sheets => "Sheets",
             Self::Worksheets => "Worksheets",
             Self::Worksheet(_) => "Worksheet",
+            Self::Protection(_) => "Protection",
             Self::Names(_) => "Names",
             Self::Name(_) => "Name",
             Self::Areas(_) => "Areas",
@@ -446,6 +448,9 @@ impl OpenWorkbooks {
                 ("codename", []) => Value::Text(state.code_name.clone()?.unwrap_or_else(|| "ThisWorkbook".into())),
                 ("isaddin", []) => Value::Boolean(model.is_add_in),
                 ("readonly" | "saved", []) => Value::Boolean(true),
+                ("protectstructure" | "protectwindows", _) => {
+                    return super::protection::workbook_property(model.protection.as_ref(), name, args);
+                }
                 ("date1904", []) => Value::Boolean(model.date1904),
                 ("parent", []) => Value::Object(APPLICATION_OBJECT),
                 ("sheets", []) => self.register(book, ObjectKind::Sheets)?,
@@ -479,7 +484,17 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
+            ObjectKind::Protection(index) => {
+                return super::protection::read_option(sheet(state, index)?, name, args);
+            }
             ObjectKind::Worksheet(index) => match (name, args) {
+                ("protection", []) => self.register(book, ObjectKind::Protection(index))?,
+                ("protection", _) => return Err(HostError::new(450, "Protection takes no arguments")),
+                ("protectcontents" | "protectdrawingobjects" | "protectscenarios" | "enableselection", _) => {
+                    return super::protection::sheet_property(
+                        sheet(state, index)?.protection.as_ref(), None, name, args,
+                    );
+                }
                 ("name", []) => Value::Text(model.sheets[index].name.clone()),
                 ("visible", []) => worksheet_visibility(model.sheets[index].state),
                 ("codename", []) => {
@@ -1431,6 +1446,47 @@ End Sub
         );
         assert_eq!(std::fs::read(data_path).unwrap(), bytes);
         assert_eq!(caller.undo_len(), 0);
+    }
+
+    #[test]
+    fn vba_open_workbooks_read_saved_protection_without_unlocking_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut report = Document::new(source.presentation);
+        let sheet = report.presentation().slides[0].id;
+        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+    ActiveSheet.Protect AllowFiltering:=True, AllowFormattingRows:=True, Scenarios:=False
+    ActiveSheet.EnableSelection = xlUnlockedCells
+    ThisWorkbook.Protect Structure:=True
+End Sub"#, "Seed", &[]).unwrap();
+        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
+        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
+        let mut local = Document::new(blank(Kind::Workbook));
+        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
+        let id = local.presentation().slides[0].id;
+        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
+    Dim book As Workbook, data As Worksheet
+    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
+    Set data = book.Worksheets(1)
+    Debug.Print book.ProtectStructure, book.ProtectWindows
+    Debug.Print data.ProtectContents, data.ProtectDrawingObjects, data.ProtectScenarios, data.EnableSelection
+    Dim flags As Object
+    Set flags = data.Protection
+    Debug.Print flags.AllowFiltering, flags.AllowFormattingRows, flags.AllowFormattingColumns
+    On Error Resume Next
+    Debug.Print flags.AllowFiltering(1)
+    Debug.Print Err.Number
+    Err.Clear
+    On Error GoTo 0
+    book.Close False
+    On Error Resume Next
+    Debug.Print flags.AllowFiltering
+    Debug.Print Err.Number
+End Sub"#, "Query", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "True\tFalse", "True\tTrue\tFalse\t1", "True\tTrue\tFalse", "450", "91",
+        ]);
+        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
     }
 
     #[test]

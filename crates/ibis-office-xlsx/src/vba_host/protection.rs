@@ -59,6 +59,90 @@ fn wrong_password() -> HostError {
     HostError::new(1004, "The protection password is incorrect")
 }
 
+pub(super) fn read_option(
+    sheet: &ibis_doc_model::Sheet,
+    member: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, HostError> {
+    argument_count(arguments, 0)?;
+    let flags = sheet
+        .protection
+        .as_ref()
+        .map(|protection| protection.allowed)
+        .unwrap_or_default();
+    Ok(Some(Value::Boolean(match member {
+        "allowdeletingcolumns" => flags.delete_columns,
+        "allowdeletingrows" => flags.delete_rows,
+        "allowfiltering" => flags.auto_filter,
+        "allowformattingcells" => flags.format_cells,
+        "allowformattingcolumns" => flags.format_columns,
+        "allowformattingrows" => flags.format_rows,
+        "allowinsertingcolumns" => flags.insert_columns,
+        "allowinsertinghyperlinks" => flags.insert_hyperlinks,
+        "allowinsertingrows" => flags.insert_rows,
+        "allowsorting" => flags.sort,
+        "allowusingpivottables" => flags.pivot_tables,
+        _ => return Ok(None),
+    })))
+}
+
+pub(super) fn sheet_property(
+    current: Option<&ibis_doc_model::SheetProtection>,
+    selection: Option<(bool, bool)>,
+    name: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, HostError> {
+    match (name, arguments) {
+        ("protectcontents", []) => Ok(Some(Value::Boolean(current.is_some()))),
+        ("protectdrawingobjects", []) => {
+            Ok(Some(Value::Boolean(
+                current.is_some_and(|p| !p.allowed.objects),
+            )))
+        }
+        ("protectscenarios", []) => {
+            Ok(Some(Value::Boolean(
+                current.is_some_and(|p| !p.allowed.scenarios),
+            )))
+        }
+        ("enableselection", []) => {
+            let permissions = current
+                .map(|protection| {
+                    (
+                        protection.allowed.select_locked,
+                        protection.allowed.select_unlocked,
+                    )
+                })
+                .or(selection)
+                .unwrap_or((true, true));
+            let mode = match permissions {
+                (true, true) => XL_NO_RESTRICTIONS,
+                (false, true) => XL_UNLOCKED_CELLS,
+                (false, false) => XL_NO_SELECTION,
+                (true, false) => {
+                    return Err(HostError::new(
+                        1004,
+                        "No EnableSelection value represents selecting only locked cells",
+                    ));
+                }
+            };
+            Ok(Some(Value::Long(mode)))
+        }
+        _ => Err(HostError::new(450, "Invalid worksheet protection arguments")),
+    }
+}
+
+pub(super) fn workbook_property(
+    current: Option<&ibis_doc_model::WorkbookProtection>,
+    name: &str,
+    arguments: &[Value],
+) -> Result<Option<Value>, HostError> {
+    match (name, arguments) {
+        ("protectstructure", []) => Ok(Some(Value::Boolean(current.is_some_and(|p| p.lock_structure)))),
+        ("protectwindows", []) => Ok(Some(Value::Boolean(current.is_some_and(|p| p.lock_windows)))),
+        _ => Err(HostError::new(450, "Invalid workbook protection arguments")),
+    }
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn worksheet_protection(&mut self, worksheet: SlideId) -> Value {
         let index = self.worksheet_object(worksheet).0 ^ WORKSHEET_HANDLE_MASK;
@@ -82,27 +166,7 @@ impl WorksheetHost<'_> {
         if member == "alloweditranges" {
             return self.edit_ranges(worksheet, arguments);
         }
-        argument_count(arguments, 0)?;
-        let flags = self
-            .sheet(worksheet)?
-            .protection
-            .as_ref()
-            .map(|protection| protection.allowed)
-            .unwrap_or_default();
-        Ok(Some(Value::Boolean(match member {
-            "allowdeletingcolumns" => flags.delete_columns,
-            "allowdeletingrows" => flags.delete_rows,
-            "allowfiltering" => flags.auto_filter,
-            "allowformattingcells" => flags.format_cells,
-            "allowformattingcolumns" => flags.format_columns,
-            "allowformattingrows" => flags.format_rows,
-            "allowinsertingcolumns" => flags.insert_columns,
-            "allowinsertinghyperlinks" => flags.insert_hyperlinks,
-            "allowinsertingrows" => flags.insert_rows,
-            "allowsorting" => flags.sort,
-            "allowusingpivottables" => flags.pivot_tables,
-            _ => return Ok(None),
-        })))
+        read_option(self.sheet(worksheet)?, member, arguments)
     }
 
     pub(super) fn worksheet_protection_member(
@@ -113,39 +177,8 @@ impl WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         let current = self.sheet(worksheet)?.protection.as_ref();
         let protection = match (name, arguments) {
-            ("protectcontents", []) => return Ok(Some(Value::Boolean(current.is_some()))),
-            ("protectdrawingobjects", []) => {
-                return Ok(Some(Value::Boolean(
-                    current.is_some_and(|p| !p.allowed.objects),
-                )));
-            }
-            ("protectscenarios", []) => {
-                return Ok(Some(Value::Boolean(
-                    current.is_some_and(|p| !p.allowed.scenarios),
-                )));
-            }
-            ("enableselection", []) => {
-                let permissions = current
-                    .map(|protection| {
-                        (
-                            protection.allowed.select_locked,
-                            protection.allowed.select_unlocked,
-                        )
-                    })
-                    .or_else(|| self.selection_permissions.get(&worksheet).copied())
-                    .unwrap_or((true, true));
-                let mode = match permissions {
-                    (true, true) => XL_NO_RESTRICTIONS,
-                    (false, true) => XL_UNLOCKED_CELLS,
-                    (false, false) => XL_NO_SELECTION,
-                    (true, false) => {
-                        return Err(HostError::new(
-                            1004,
-                            "No EnableSelection value represents selecting only locked cells",
-                        ));
-                    }
-                };
-                return Ok(Some(Value::Long(mode)));
+            ("protectcontents" | "protectdrawingobjects" | "protectscenarios" | "enableselection", _) => {
+                return sheet_property(current, self.selection_permissions.get(&worksheet).copied(), name, arguments);
             }
             ("unprotect", args) => {
                 argument_count(args, 1)?;
@@ -269,15 +302,8 @@ impl WorksheetHost<'_> {
             .as_deref()
             .and_then(|workbook| workbook.protection.as_ref());
         let protection = match (name, arguments) {
-            ("protectstructure", []) => {
-                return Ok(Some(Value::Boolean(
-                    current.is_some_and(|p| p.lock_structure),
-                )));
-            }
-            ("protectwindows", []) => {
-                return Ok(Some(Value::Boolean(
-                    current.is_some_and(|p| p.lock_windows),
-                )));
+            ("protectstructure" | "protectwindows", _) => {
+                return workbook_property(current, name, arguments);
             }
             ("unprotect", args) => {
                 argument_count(args, 1)?;
