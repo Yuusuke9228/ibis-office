@@ -103,6 +103,35 @@ pub(crate) enum Dialect {
     Access,
 }
 
+// Semicolons in quoted OLE DB or braced ODBC values are data. An unfinished
+// quoted value at the caret must not expose its contents as new properties.
+fn connection_properties(mut text: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || loop {
+        let split = text.find(['=', ';'])?;
+        let key = text[..split].trim();
+        let separator = text.as_bytes()[split];
+        text = text[split + 1..].trim_start();
+        if separator == b';' {
+            continue;
+        }
+        let closing = match text.as_bytes().first() {
+            Some(b'{') => "}",
+            Some(b'\'') => "'",
+            Some(b'"') => "\"",
+            _ => {
+                let (value, tail) = text.split_once(';').unwrap_or((text, ""));
+                text = tail;
+                return Some((key, value.trim_end()));
+            }
+        };
+        let end = delimited_end(text, &text[..1], closing)?;
+        let value = &text[1..end - 1];
+        let tail = text[end..].trim_start();
+        text = if tail.is_empty() { tail } else { tail.strip_prefix(';')? };
+        return Some((key, value));
+    })
+}
+
 impl Dialect {
     fn from_connections(source: &str, fragments: &[Fragment], cursor: usize) -> Self {
         Self::connection_dialect(source, fragments).unwrap_or_else(|| {
@@ -118,18 +147,27 @@ impl Dialect {
     fn connection_dialect(source: &str, fragments: &[Fragment]) -> Option<Self> {
         let mut dialect = Self::Generic;
         for fragment in fragments.iter().filter(|fragment| !fragment.sql) {
-            for property in source[fragment.contents.clone()].split(';') {
-                let Some((key, value)) = property.split_once('=') else {
-                    continue;
-                };
-                let key = key.trim();
+            let raw = &source[fragment.contents.clone()];
+            if !raw.contains('=') {
+                continue;
+            }
+            let decoded;
+            let text = if raw.contains("\"\"") {
+                decoded = raw.replace("\"\"", "\"");
+                &decoded
+            } else {
+                raw
+            };
+            for (key, value) in connection_properties(text) {
                 if !matches_any(key, &["provider", "driver"]) {
                     continue;
                 }
-                let value = value.trim().trim_matches(['{', '}']).to_ascii_lowercase();
+                let value = value.trim().to_ascii_lowercase();
                 let detected = if matches!(
                     value.as_str(),
-                    "msoledbsql" | "msoledbsql19" | "sqloledb" | "sql server"
+                    "msoledbsql" | "msoledbsql19" | "sqloledb" | "sqloledb.1" | "sql server"
+                    | "sqlncli" | "sqlncli10" | "sqlncli11" | "sqlncli11.1"
+                    | "sql server native client 10.0" | "sql server native client 11.0"
                 ) || value.starts_with("odbc driver ")
                     && value.ends_with(" for sql server")
                 {
@@ -4361,6 +4399,21 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             complete_with_schema(source, offset, &tables).unwrap().1,
             [(r#"""Order Date"""#.into(), SuggestionKind::Column)],
         );
+    }
+
+    #[test]
+    fn vba_sql_completion_skips_provider_lookalikes_inside_connection_values() {
+        for connection in [
+            "ODBC;Driver={SQL Server Native Client 11.0};Description={a}};Driver=SQLite;z}",
+            "Description='it''s;Driver=SQLite;x';Provider='SQLNCLI11.1'",
+            "Provider=\"\"SQLOLEDB.1\"\";Description=\"\"東京;Driver=SQLite;x\"\"",
+            "Provider=SQLNCLI10;Description={unfinished;Driver=SQLite;",
+        ] {
+            let source = format!("c = \"{connection}\"\nq = \"SELECT LE");
+            let items = complete(&source, source.len()).unwrap().1;
+            assert!(items.contains(&("LEN".into(), SuggestionKind::Function)), "{connection}");
+            assert!(!items.contains(&("LENGTH".into(), SuggestionKind::Function)));
+        }
     }
 
     #[test]
