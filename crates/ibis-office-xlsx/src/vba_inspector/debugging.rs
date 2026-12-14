@@ -616,6 +616,31 @@ fn modal_calls(
                 [Word(call), rest @ ..] if call.eq_ignore_ascii_case("call") => rest,
                 _ => statement,
             };
+            // Follow statically resolvable Application.Run calls within this project.
+            // Workbook-qualified and computed names must not select a local procedure.
+            let invoked = match call {
+                [Word(app), Punctuation('.'), Word(run), args @ ..]
+                    if app.eq_ignore_ascii_case("application") && !bindings.contains_key("application")
+                        && run.eq_ignore_ascii_case("run") => Some(args),
+                [Word(run), args @ ..] if run.eq_ignore_ascii_case("run")
+                    && !bindings.contains_key("run") => Some(args),
+                _ => None,
+            };
+            if let Some(args) = invoked {
+                let args = match args {
+                    [Punctuation('('), args @ .., Punctuation(')')] => args,
+                    _ => args,
+                };
+                if let [arg] | [arg, Punctuation(','), ..] = args
+                    && let Some(target) = constants.literal(arg)
+                    && !target.contains('!')
+                {
+                    match target.split_once('.') {
+                        Some((owner, name)) => follow(Some(owner), name),
+                        None => follow(None, target),
+                    }
+                }
+            }
             match call {
                 [Word(module), Punctuation('.'), Word(name), ..]
                     if !bindings.contains_key(&module.to_lowercase()) => follow(Some(module), name),
@@ -638,19 +663,52 @@ fn modal_calls(
             start = pos + 1;
             continue;
         }
-        if !matches!(kind, Word(method) if method.eq_ignore_ascii_case("show")) {
-            continue;
-        }
-        let receiver = match &kinds[start..pos] {
-            [Punctuation('.')] => scopes.last().copied().flatten(),
-            [Word(call), Punctuation('.')] if call.eq_ignore_ascii_case("call") => {
-                scopes.last().copied().flatten()
+        let Word(method) = kind else { continue };
+        let (receiver, args) = if method.eq_ignore_ascii_case("callbyname")
+            && !bindings.contains_key("callbyname")
+            && !matches!(kinds[start..pos].last(), Some(Punctuation('.' | '!')))
+        {
+            let tail = &kinds[pos + 1..];
+            let end = tail.iter().position(|kind| matches!(kind, EndFile | EndLine | Punctuation(':')))
+                .unwrap_or(tail.len());
+            let args = match &tail[..end] {
+                [Punctuation('('), args @ .., Punctuation(')')] => args,
+                args => args,
+            };
+            let Some(comma) = args.iter().position(|token| matches!(token, Punctuation(','))) else { continue };
+            let [member, Punctuation(','), mode, rest @ ..] = &args[comma + 1..] else { continue };
+            if !constants.literal(member).is_some_and(|key| key.eq_ignore_ascii_case("show"))
+                || !(matches!(mode, Number("1")) || matches!(mode, Word(w) if w.eq_ignore_ascii_case("vbmethod")))
+            {
+                continue;
             }
-            [Word(call), expr @ .., Punctuation('.')] if call.eq_ignore_ascii_case("call") && created(expr).is_some() => created(expr),
-            [expr @ .., Punctuation('.')] if created(expr).is_some() => created(expr),
-            [prefix @ .., Word(receiver), Punctuation('.')]
-                if !matches!(prefix.last(), Some(Punctuation('.' | '!'))) => Some(*receiver),
-            _ => None,
+            let receiver = match &args[..comma] {
+                [Word(name)] => Some(*name),
+                expr => created(expr),
+            };
+            match rest {
+                [] => (receiver, rest),
+                [Punctuation(','), modes @ ..] => (receiver, modes),
+                _ => continue,
+            }
+        } else if method.eq_ignore_ascii_case("show") {
+            let receiver = match &kinds[start..pos] {
+                [Punctuation('.')] => scopes.last().copied().flatten(),
+                [Word(call), Punctuation('.')] if call.eq_ignore_ascii_case("call") => {
+                    scopes.last().copied().flatten()
+                }
+                [Word(call), expr @ .., Punctuation('.')] if call.eq_ignore_ascii_case("call") && created(expr).is_some() => created(expr),
+                [expr @ .., Punctuation('.')] if created(expr).is_some() => created(expr),
+                [prefix @ .., Word(receiver), Punctuation('.')]
+                    if !matches!(prefix.last(), Some(Punctuation('.' | '!'))) => Some(*receiver),
+                _ => None,
+            };
+            let tail = &kinds[pos + 1..];
+            let end = tail.iter().position(|kind| matches!(kind, EndFile | EndLine | Punctuation(':')))
+                .unwrap_or(tail.len());
+            (receiver, &tail[..end])
+        } else {
+            continue;
         };
         let Some(receiver) = receiver else { continue };
         let name = receiver.to_lowercase();
@@ -666,10 +724,7 @@ fn modal_calls(
             .find(|module| module.kind == ModuleKind::Form && module.name.to_lowercase() == *class)
             .and_then(|module| module.design.as_ref()?.as_ref().ok())
         else { continue };
-        let tail = &kinds[pos + 1..];
-        let end = tail.iter().position(|kind| matches!(kind, EndFile | EndLine | Punctuation(':')))
-            .unwrap_or(tail.len());
-        let args = match &tail[..end] {
+        let args = match args {
             [Punctuation('('), args @ .., Punctuation(')')] => args,
             args => args,
         };
@@ -2427,6 +2482,16 @@ End Sub
             let index = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
             for (statement, expected) in [
                 ("Call Other()", true),
+                ("Application.Run \"Other\"", true),
+                ("Const entry = \"Other\"\nCall Application.Run(entry)", true),
+                ("Application.Run \"Other\" & \"Suffix\"", false),
+                ("Application.Run \"External.xlsm!Other\"", false),
+                ("CallByName UserForm1, \"Show\", vbMethod", default),
+                ("Call CallByName(UserForm1, \"Show\", 1, vbModal)", true),
+                ("CallByName UserForm1, \"Show\", vbGet", false),
+                ("CallByName UserForm1, \"Hide\", vbMethod", false),
+                ("CallByName UserForm1, \"Show\", vbMethod, vbModeless", false),
+                ("Const action = \"Show\"\nDim d As Object\nSet d = New UserForm1\nCallByName d, action, vbMethod, 1", true),
                 ("Other", true),
                 ("Call Main()", false),
                 ("Call Main()\nOther", true),
@@ -2507,9 +2572,24 @@ End Sub
 
     #[test]
     fn vba_loaded_modal_round_trips_shared_counter_static_and_enabled_state() {
+        assert_modal_state("UserForm1.Show vbModal");
+    }
+
+    #[test]
+    fn vba_late_bound_show_runs_only_for_method_and_restores_the_loaded_session() {
+        assert_modal_state(r#"
+    On Error Resume Next
+    CallByName UserForm1, "Show", vbGet
+    If Err.Number <> 438 Then Debug.Print "unexpected get"
+    Err.Clear
+    On Error GoTo 0
+    CallByName UserForm1, "Show", vbMethod, vbModal"#);
+    }
+
+    fn assert_modal_state(show: &str) {
         use super::super::{inspect_project, writer, build_workbook_events, live_form::ModalFormAction};
         use crate::vba_host::WorkbookExecution;
-        let bytes = writer::create_workbook_project(r#"
+        let bytes = writer::create_workbook_project(&format!(r#"
 Private counter As Long
 Sub Bump()
     Static count As Long
@@ -2519,13 +2599,14 @@ Sub Bump()
 End Sub
 Sub Main()
     Bump
-    UserForm1.Show vbModal
+    {show}
     Application.EnableEvents = False
     Bump
 End Sub
-"#, "ThisWorkbook", &[]).and_then(writer::append_blank_form).unwrap();
+"#), "ThisWorkbook", &[]).and_then(writer::append_blank_form).unwrap();
         let modules = inspect_project(bytes).unwrap();
         let current = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+        assert!(super::needs_modal_window(&modules, current, "Main"));
         let mut live = build_workbook_events(&modules, &[], None, &[], Default::default()).unwrap();
         let mut runner = super::project_loader(&modules, current, Vec::new(), Default::default())().unwrap();
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));

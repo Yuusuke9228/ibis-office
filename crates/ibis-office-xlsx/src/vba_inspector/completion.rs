@@ -3512,17 +3512,21 @@ impl FormConstants {
         }
     }
 
+    pub(super) fn literal<'a>(&'a self, arg: &'a TokenKind<'_>) -> Option<&'a str> {
+        match arg {
+            TokenKind::Text(name) => Some(name),
+            TokenKind::Word(name) => self.names.get(&name.to_lowercase()).map(String::as_str),
+            _ => None,
+        }
+    }
+
     pub(super) fn added_form<'a>(&'a self, tokens: &'a [TokenKind<'_>]) -> Option<&'a str> {
-        use TokenKind::{Punctuation, Text, Word};
+        use TokenKind::{Punctuation, Word};
         let [Word(collection), Punctuation('.'), Word(add), Punctuation('('), arg, Punctuation(')')] = tokens else { return None };
         if !collection.eq_ignore_ascii_case("UserForms") || !add.eq_ignore_ascii_case("Add") {
             return None;
         }
-        match arg {
-            Text(name) => Some(name),
-            Word(name) => self.names.get(&name.to_lowercase()).map(String::as_str),
-            _ => None,
-        }
+        self.literal(arg)
     }
 }
 

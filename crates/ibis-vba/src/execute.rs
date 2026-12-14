@@ -8149,6 +8149,9 @@ impl Run<'_> {
                 };
             }
             if instance.0.form_state.is_some() && interface.is_none() {
+                if matches!(name.as_str(), "show" | "hide") && property.is_some() {
+                    return Err(self.fail(438, "UserForm visibility methods require vbMethod"));
+                }
                 let identity = instance.0.form_load_order.get();
                 if property == Some(PropertyKind::Let) {
                     let value = value.unwrap();
