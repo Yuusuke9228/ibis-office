@@ -504,6 +504,13 @@ providers within one procedure retain generic completions.
 
 - The first project guard build missed a constructor. The corrected `target/parity-generation*` run passed both saved profiles (1,161 each, no ignored tests), the default filtered and full library suites (954 and 1,113, each with 48 opt-ins ignored), the Windows ARM64 test-target check and macOS app build. The new tests verify three edits across modal Show/Click/Hide undo together and that recompiled projects cannot receive stale edits even when they share object handles.
 
+### Sheet lifecycle, expression fallbacks, designer navigation and MSXML
+
+- `b029c100` adds live NewSheet and BeforeDelete observation and copy-only handler replay on the selected sheet. Headless tests check invocation order, the deleted sheet identity, and the single deletion undo entry.
+- `f197e4a5` dispatches project fallbacks for matching scalar IFERROR/IFNA cases, and accepts project selectors with stable scalar alternatives. Dynamic project calls in both selector and alternatives remain outside this subset.
+- `41998e42` adds arrow, Home, End and Enter handling on the focused designer and exercises two controls with a pending code draft. `2c5b1030` adds MSXML attribute-node replacement/removal and typed editor completion. The native COM test still needs a Windows run.
+- `target/parity-xmlattr.log` replays 1,164 tests on each saved profile with zero skipped or failed. Default filtered and full suites passed 957 and 1,116 respectively with 48 ignored in each. ARM64 Windows test check and macOS app build passed (`target/parity-xmlattr-{vba-xlsx,xlsx,arm,app}.log`).
+
 ### Explicit workbook Evaluate with project functions
 
 - `b3494b4b` and `ff7bc36b` select stable IF/CHOOSE branches before invoking project functions and combine results with arithmetic, comparisons and selected eager worksheet functions. This is explicit evaluation under an existing macro execution, not passive recalculation on file open.
