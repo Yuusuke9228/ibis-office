@@ -312,7 +312,7 @@ pub(super) fn startup_reference_enums(bytes: &[u8]) -> Vec<CatalogType> {
             "{2df8d04c-5bfa-101b-bde5-00aa0044de52}" if id.major == 2 => "Office",
             "{420b2830-e718-11cf-893d-00a0c9054228}" if id.major == 1 => "Scripting",
             "{0d452ee1-e08f-101a-852e-02608c4d0bb4}" if id.major == 2 => "MSForms",
-            "{f5078f18-c551-11d3-89b9-0000f81fe221}" if id.major == 6 && id.minor == 0 => "MSXML2",
+            MSXML6_GUID if id.major == 6 && id.minor == 0 => "MSXML2",
             _ if ado::library_guid(&id).is_some() => "ADODB",
             _ => continue,
         };
@@ -375,6 +375,17 @@ const SCRIPTING_ENUMS: Enumerations = &[
     ("StandardStreamTypes", &[("StdIn", 0), ("StdOut", 1), ("StdErr", 2)]),
 ];
 
+const MSXML6_GUID: &str = "{f5078f18-c551-11d3-89b9-0000f81fe221}";
+const XML_ENUMS: Enumerations = &[
+    ("DOMNodeType", &[
+        ("NODE_INVALID", 0), ("NODE_ELEMENT", 1), ("NODE_ATTRIBUTE", 2),
+        ("NODE_TEXT", 3), ("NODE_CDATA_SECTION", 4), ("NODE_ENTITY_REFERENCE", 5),
+        ("NODE_ENTITY", 6), ("NODE_PROCESSING_INSTRUCTION", 7), ("NODE_COMMENT", 8),
+        ("NODE_DOCUMENT", 9), ("NODE_DOCUMENT_TYPE", 10), ("NODE_DOCUMENT_FRAGMENT", 11),
+        ("NODE_NOTATION", 12),
+    ]),
+];
+
 const FORMS_LIBRARY_GUID: &str = "{0d452ee1-e08f-101a-852e-02608c4d0bb4}";
 
 fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
@@ -398,6 +409,9 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                 ),
                 (0x0d, "{420b2830-e718-11cf-893d-00a0c9054228}", 1) => (
                     0x420b2830_e718_11cf_893d_00a0c9054228, "Scripting", SCRIPTING_ENUMS,
+                ),
+                (0x0d, MSXML6_GUID, 6) if id.minor == 0 => (
+                    0xf5078f18_c551_11d3_89b9_0000f81fe221, "MSXML2", XML_ENUMS,
                 ),
                 (0x0d, _, _) => {
                     let Some(guid) = ado::library_guid(&id) else { continue };
@@ -925,7 +939,7 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
             continue;
         }
         if id.major == 6 && id.minor == 0
-            && id.guid.eq_ignore_ascii_case("{F5078F18-C551-11D3-89B9-0000F81FE221}")
+            && id.guid.eq_ignore_ascii_case(MSXML6_GUID)
         {
             let library = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("MSXML2");
             for (class, object_type, program_id) in [
@@ -1730,6 +1744,29 @@ mod tests {
         assert!(selected_browser_query("Foreign.CompareMethod.TextCompare", alias).is_err());
         assert!(selected_browser_query("Scripts.CompareMethod.TextCompare.More", alias).is_err());
         assert!(selected_browser_query("Scripts..TextCompare", alias).is_err());
+    }
+
+    #[test]
+    fn vba_msxml_node_types_require_the_recorded_version_and_follow_the_project_alias() {
+        use super::super::{completion::EditorCompletions, writer::{create_workbook_project, edit_references}};
+        let project = create_workbook_project("", "ThisWorkbook", &[]).unwrap();
+        let provider = EditorCompletions::default();
+        for version in ["6.1", "6.0"] {
+            let bytes = edit_references(project.clone(), &super::Edit::AddRegistered {
+                name: "XmlTools".into(),
+                libid: format!(r"*\G{}#{version}#0##Microsoft XML", super::MSXML6_GUID),
+            }).unwrap();
+            provider.set_reference_types(super::startup_reference_enums(&bytes));
+            let bindings = provider.reference_bindings();
+            assert_eq!(bindings.enums.contains("xmltools.domnodetype"), version == "6.0");
+            assert!(!bindings.enums.contains("msxml2.domnodetype"));
+            if version == "6.0" {
+                assert_eq!(bindings.longs.get("node_document"), Some(&9));
+                assert_eq!(bindings.longs.get("xmltools.domnodetype.node_cdata_section"), Some(&4));
+            } else {
+                assert!(!bindings.longs.contains_key("node_document"));
+            }
+        }
     }
 
     #[test]

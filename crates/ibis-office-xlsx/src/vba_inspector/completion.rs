@@ -421,6 +421,12 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Refresh", ""),
         ] },
         DOMDocument60 => const { &[
+            property("nodeName", "String"), property("nodeValue", "Variant"),
+            property("nodeType", "DOMNodeType"), property("nodeTypeString", "String"),
+            property("hasChildNodes", "() As Boolean"),
+            method("createComment", IXMLDOMNode, "(data As String) As IXMLDOMComment"),
+            method("createCDATASection", IXMLDOMNode, "(data As String) As IXMLDOMCDATASection"),
+            member("createDocumentFragment", IXMLDOMNode),
             property("loadXML", "(bstrXML As String) As Boolean"),
             member("documentElement", IXMLDOMElement),
             member("parseError", IXMLDOMParseError),
@@ -6629,6 +6635,8 @@ End Sub
         assert!(lookup("parseError.reason").is_none());
         provider.set_automation_classes(&references::automation_classes(&bytes));
         for (path, expected) in [
+            ("nodeType", "DOMDocument60.nodeType As DOMNodeType"),
+            ("createCDATASection(\"test\").nodeName", "IXMLDOMNode.nodeName As String"),
             ("parseError.reason", "IXMLDOMParseError.reason As String"),
             ("documentElement.tagName", "IXMLDOMElement.tagName As String"),
             ("documentElement.attributes.getNamedItem(\"id\").nodeValue", "IXMLDOMNode.nodeValue As Variant"),

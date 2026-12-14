@@ -40,6 +40,10 @@ impl Kind {
                     "getelementsbytagname",
                     "createelement",
                     "createtextnode",
+                    "createcomment",
+                    "createcdatasection",
+                    "createdocumentfragment",
+                    "haschildnodes",
                     "createattribute",
                     "appendchild",
                     "removechild",
@@ -48,6 +52,10 @@ impl Kind {
                 ],
                 &[
                     "documentelement",
+                    "nodetype",
+                    "nodetypestring",
+                    "nodename",
+                    "nodevalue",
                     "parseerror",
                     "xml",
                     "text",
@@ -131,6 +139,7 @@ impl Kind {
                 _,
                 "firstchild" | "lastchild" | "parentnode" | "nextsibling" | "previoussibling"
                 | "selectsinglenode" | "createtextnode" | "createattribute" | "appendchild"
+                | "createcomment" | "createcdatasection" | "createdocumentfragment"
                 | "removechild" | "insertbefore" | "replacechild" | "clonenode" | "getnameditem"
                 | "nextnode",
             )
@@ -206,6 +215,8 @@ Sub Main()
     Set xml = CreateObject("MSXML2.DOMDocument.6.0")
     xml.Async = False
     Debug.Print xml.LoadXML("<rows><entry code='A'>one</entry><entry code='B'>two</entry></rows>")
+    Debug.Print xml.nodeType, xml.HasChildNodes, xml.DocumentElement.nodeType
+    Debug.Print xml.createComment("note").nodeType, xml.createCDATASection("a<b").nodeType, xml.createDocumentFragment().nodeType
     Set nodes = xml.SelectNodes("/rows/entry")
     Debug.Print nodes.Length, nodes(0).GetAttribute("code")
     For Each node In nodes
@@ -234,6 +245,8 @@ End Sub
             output.immediate_output,
             [
                 "True",
+                "9\tTrue\t1",
+                "8\t4\t11",
                 "2\tA",
                 "one",
                 "two",
