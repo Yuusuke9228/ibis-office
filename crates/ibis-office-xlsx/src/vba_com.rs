@@ -1101,13 +1101,6 @@ unsafe fn supplied_writable_parameters(
         let ty = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
             .ok_or_else(|| HostError::new(440, "Missing COM output type"))?;
         let resolved = automation_value_kind(owner, ty, 0)?;
-        // Widen incoming-only wire types after Invoke. In/out arrays also
-        // require an exact encoder for the original element width.
-        if resolved.0 & VT_ARRAY.0 != 0 && flags & PARAMFLAG_FIN.0 != 0
-            && automation_element_size(VARENUM(resolved.0 & !VT_ARRAY.0)).is_none()
-        {
-            return Err(HostError::new(13, "Unsupported COM input array element"));
-        }
         let kind = if resolved.0 & VT_ARRAY.0 != 0 || matches!(
             resolved,
             VT_I1
@@ -1448,7 +1441,17 @@ fn dispatch_references(
             if out {
                 return Ok(Variant::from_parts(kind, VARIANT_0_0_0::default()));
             }
-            let owner = if let Some(native) = native_integer_reference(kind, value)? {
+            let owner = if kind.0 & VT_ARRAY.0 != 0 {
+                let Value::Array(array) = value else {
+                    return Err(HostError::new(13, "Expected a COM array"));
+                };
+                Variant::from_array(
+                    array,
+                    VARENUM(kind.0 & !VT_ARRAY.0),
+                    0,
+                    &mut ArrayBudget { objects, ..Default::default() },
+                )?
+            } else if let Some(native) = native_integer_reference(kind, value)? {
                 native
             } else if kind == VT_UNKNOWN {
                 let identity = match value {
@@ -1586,7 +1589,7 @@ impl Variant {
 
     fn encode(value: &Value, depth: usize, budget: &mut ArrayBudget) -> Result<Self, HostError> {
         if let Value::Array(array) = value {
-            return Self::from_array(array, depth, budget);
+            return Self::from_array(array, VARENUM(array.element_type_code() as u16), depth, budget);
         }
         if let Value::Decimal(decimal) = value {
             let mantissa = decimal.mantissa();
@@ -1716,12 +1719,17 @@ impl Variant {
 
     fn from_array(
         array: &VbaArray,
+        kind: VARENUM,
         depth: usize,
         budget: &mut ArrayBudget,
     ) -> Result<Self, HostError> {
-        let kind = VARENUM(array.element_type_code() as u16);
-        automation_element_size(kind)
+        // ByRef arrays keep the declared wire width even when VBA stores
+        // their elements in a wider type. Check the subtype for empty arrays too.
+        let (_, expected) = incoming_array_element(kind)
             .ok_or_else(|| HostError::new(13, "Unsupported COM array element type"))?;
+        if array.element_type_code() != expected.0 as i16 {
+            return Err(HostError::new(13, "COM array element type mismatch"));
+        }
         budget.enter(array.bounds(), depth)?;
         let bounds: Vec<_> = array
             .bounds()
@@ -1756,20 +1764,35 @@ impl Variant {
                 // SafeArrayCreate initializes BSTR elements to the null BSTR.
                 continue;
             }
-            let value = Self::encode(&value, depth + 1, budget)?;
+            let value = match native_integer_reference(kind, &value)? {
+                Some(native) => native,
+                None => Self::encode(&value, depth + 1, budget)?,
+            };
+            let mut decimal;
+            let identity;
             // OLE copies the element from the initialized variant before it is dropped.
             let data = unsafe {
                 if kind == VT_VARIANT {
                     (&raw const value.0).cast()
                 } else {
                     let payload = &value.0.Anonymous.Anonymous;
-                    if payload.vt != kind {
+                    if kind == VT_UNKNOWN && payload.vt == VT_DISPATCH {
+                        let Some(dispatch) = payload.Anonymous.pdispVal.as_ref() else {
+                            continue;
+                        };
+                        identity = dispatch.cast::<IUnknown>()
+                            .map_err(|error| HostError::new(13, error.to_string()))?;
+                        identity.as_raw().cast_const()
+                    } else if payload.vt != kind {
                         return Err(HostError::new(
                             13,
                             "COM array element does not match its type",
                         ));
-                    }
-                    if kind == VT_BSTR {
+                    } else if kind == VT_DECIMAL {
+                        decimal = value.0.Anonymous.decVal;
+                        decimal.wReserved = 0;
+                        (&raw const decimal).cast()
+                    } else if kind == VT_BSTR {
                         bstr_bytes_pointer(&payload.Anonymous.bstrVal).cast()
                     } else if kind == VT_DISPATCH {
                         // SafeArrayPutElement takes the interface pointer itself and adds a reference.
@@ -2149,7 +2172,10 @@ mod tests {
             ..Default::default()
         }};
         function.lprgelemdescParam = parameters.as_mut_ptr();
-        assert_eq!(unsafe { supplied_writable_parameters(None, &function, 1) }.unwrap_err().number, 13);
+        assert_eq!(
+            unsafe { supplied_writable_parameters(None, &function, 1) }.unwrap(),
+            Some(vec![(0, (VT_ARRAY.0 | VT_UI4.0) as i16, false)])
+        );
         for count in [0, 3] {
             assert_eq!(
                 unsafe { supplied_writable_parameters(None, &function, count) }.unwrap(),
@@ -3716,6 +3742,36 @@ End Sub
         assert!(!plain_array_element(VT_BSTR, 0));
         assert!(!plain_array_element(VT_I4, FADF_BSTR.0));
         assert!(!plain_array_element(VT_I4, FADF_HAVEVARTYPE.0));
+    }
+
+    #[test]
+    fn rewrites_widened_arrays_at_their_declared_automation_width() {
+        for (wire, value) in [
+            (VT_I1, Value::Integer(-128)),
+            (VT_UI2, Value::Long(65_535)),
+            (VT_INT, Value::Long(i32::MIN)),
+            (VT_UI4, Value::LongLong(i64::from(u32::MAX))),
+            (VT_UINT, Value::LongLong(77)),
+            (VT_UI8, Value::from_decimal_parts(i128::from(u64::MAX), 0).unwrap()),
+            (VT_DECIMAL, Value::from_decimal_parts(-1234567, 4).unwrap()),
+            (VT_ERROR, Value::Error(2042)),
+            (VT_UNKNOWN, Value::Nothing),
+        ] {
+            let (_, subtype) = incoming_array_element(wire).unwrap();
+            let array = VbaArray::from_typed_automation_values(
+                subtype.0 as i16, vec![(-2, -1), (5, 5)], vec![value.clone(), value],
+            ).unwrap();
+            let encoded = Variant::from_array(&array, wire, 0, &mut ArrayBudget::default()).unwrap();
+            assert_eq!(unsafe { encoded.0.Anonymous.Anonymous.vt }, VARENUM(VT_ARRAY.0 | wire.0));
+            assert_eq!(encoded.into_value().unwrap(), Value::Array(Box::new(array)));
+        }
+        let invalid = VbaArray::from_typed_automation_values(
+            VT_I4.0 as i16, vec![(1, 2)], vec![Value::Long(42), Value::Long(-1)],
+        ).unwrap();
+        for (wire, number) in [(VT_UI2, 6), (VT_UINT, 13)] {
+            let result = Variant::from_array(&invalid, wire, 0, &mut ArrayBudget::default());
+            assert!(matches!(result, Err(error) if error.number == number));
+        }
     }
 
     #[test]
