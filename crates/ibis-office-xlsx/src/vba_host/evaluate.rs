@@ -84,6 +84,15 @@ fn eager_function(name: &str, count: usize) -> Option<&'static str> {
     (usize::from(info.min_args)..=usize::from(info.max_args)).contains(&count).then_some(info.name)
 }
 
+fn conditional_operator(name: &str, count: usize) -> bool {
+    match name {
+        "IF" => matches!(count, 2 | 3),
+        "CHOOSE" => (2..=255).contains(&count),
+        "IFERROR" | "IFNA" => count == 2,
+        _ => false,
+    }
+}
+
 const BINARY: &[(BinaryOp, &str)] = &[
     (BinaryOp::Add, "+"), (BinaryOp::Sub, "-"), (BinaryOp::Mul, "*"),
     (BinaryOp::Div, "/"), (BinaryOp::Pow, "^"), (BinaryOp::Concat, "&"),
@@ -167,6 +176,39 @@ impl WorksheetHost<'_> {
             return Ok(true);
         }
         let Expr::Call { name, args } = expr else { return Ok(false) };
+        // A fallback containing VBA must only be dispatched for the matching
+        // cell error. Use the calculation engine to dereference cells and
+        // distinguish #N/A from other errors without coercing the result.
+        if matches!(name.as_str(), "IFERROR" | "IFNA")
+            && let [value, fallback] = args.as_slice()
+            && (stable_selector(value)
+                || matches!(value, Expr::Call { name, args } if name == "NA" && args.is_empty()))
+        {
+            let check = Expr::Call {
+                name: if name == "IFNA" { "ISNA" } else { "ISERROR" }.into(),
+                args: vec![value.clone()],
+            };
+            if matches!(self.evaluate_parsed(worksheet, &check)?, Some(Value::Boolean(true))) {
+                return self.plan_project_call(worksheet, fallback, resolve, emit, operation);
+            }
+            return Ok(false);
+        }
+        // When the selector itself calls VBA, pure scalar alternatives may
+        // be captured as values. Never speculatively run a branch macro.
+        if conditional_operator(name, args.len())
+            && let Some(info) = ibis_calc::functions::table::function_info(name)
+            && args[1..].iter().all(stable_selector)
+            && self.plan_project_call(worksheet, &args[0], resolve, emit, operation)?
+        {
+            let mut values = vec![None];
+            for branch in &args[1..] {
+                let value = self.evaluate_parsed(worksheet, branch)?
+                    .ok_or_else(|| HostError::new(1004, "Cannot resolve worksheet alternative"))?;
+                values.push(Some(value));
+            }
+            operation(info.name, values);
+            return Ok(true);
+        }
         // Ask the engine to select a branch by ordinal, without evaluating
         // either VBA branch or reimplementing Excel's condition coercion.
         if ((name == "IF" && matches!(args.len(), 2 | 3))
@@ -228,7 +270,7 @@ impl WorksheetHost<'_> {
             ("neg", [value]) => Expr::Neg(operand(value)?),
             ("pos", [value]) => Expr::Plus(operand(value)?),
             ("percent", [value]) => Expr::Percent(operand(value)?),
-            (name, args) if eager_function(name, args.len()).is_some() => Expr::Call {
+            (name, args) if eager_function(name, args.len()).is_some() || conditional_operator(name, args.len()) => Expr::Call {
                 name: name.into(),
                 args: args.iter().map(|arg| operand(arg).map(|expr| *expr)).collect::<Result<_, _>>()?,
             },
@@ -372,6 +414,40 @@ End Sub
             "33\t123", "45\t12345", "6\t123456",
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
+        ]);
+    }
+
+    #[test]
+    fn vba_evaluate_selectors_and_error_fallbacks_do_not_run_unused_project_code() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private history As String
+Function Mark(ByVal n As Long)
+    history = history & CStr(n)
+    If n = 0 Then
+        Mark = CVErr(2042)
+    Else
+        Mark = n
+    End If
+End Function
+Sub Probe()
+    Range("A1").Value2 = CVErr(2042)
+    Debug.Print Evaluate("IFERROR(1/0,Mark(1)+2)"), history
+    Debug.Print Evaluate("IFERROR(42,Mark(9))"), history
+    Debug.Print IsError(Evaluate("IFNA(1/0,Mark(9))")), history
+    Debug.Print Evaluate("IFNA(NA(),Mark(2))"), history
+    Debug.Print Evaluate("IFNA(A1,Mark(3))"), history
+    Debug.Print Evaluate("IFNA(Mark(0),11)"), history
+    Debug.Print Evaluate("IFERROR(Mark(4),1/0)"), history
+    Debug.Print Evaluate("IF(Mark(5)>1,10,1/0)"), history
+    Debug.Print Evaluate("CHOOSE(Mark(2),11,22)"), history
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "3\t1", "42\t1", "True\t1", "2\t12", "3\t123", "11\t1230",
+            "4\t12304", "10\t123045", "22\t1230452",
         ]);
     }
 
