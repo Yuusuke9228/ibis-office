@@ -2731,7 +2731,7 @@ impl SlideEditor {
     ) -> bool {
         self.modeless_form_cancels_key_down(key, window, cx)
             || self.program_form_command_key(key, window, cx)
-            || self.modal_list_key(key, window, cx)
+            || self.program_list_key(key, window, cx)
             || self.modeless_form_key_press(key, window, cx)
             || self.modal_form_key_press(key, window, cx)
     }
@@ -2965,14 +2965,12 @@ impl SlideEditor {
         result.load(Ordering::Relaxed)
     }
 
-    fn modal_list_key(
+    fn program_list_key(
         &mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return false };
-        if panel.native_modeless_form(window).is_some() {
-            return false;
-        }
-        let Some(form) = &mut panel.debug_form else { return false };
+        let is_modal = panel.debug_form.is_some() && panel.native_modeless_form(window).is_none();
+        let Some(form) = panel.program_form_at_mut(window) else { return false };
         let Some(index) = form.focused_control(window, cx) else { return false };
         let control = &form.model.controls[index];
         if matches!(control.kind, ControlKind::ComboBox { editable: true }) {
@@ -2981,10 +2979,35 @@ impl SlideEditor {
         let Some(list) = &control.list else { return false };
         let Some(action) = list_selection_key(key, list.is_multi_select(), list.matches_typing())
         else { return false };
-        let Some(code) = forms_key_code(&key.key) else { return false };
-        form.respond(ModalFormAction::ListKey {
-            index, code, shift: forms_shift_state(key.modifiers), action,
-        });
+        if is_modal {
+            let Some(code) = forms_key_code(&key.key) else { return false };
+            form.respond(ModalFormAction::ListKey {
+                index, code, shift: forms_shift_state(key.modifiers), action,
+            });
+            return true;
+        }
+        // Modeless KeyDown has already run synchronously in program_form_key_down.
+        let instance = form.instance;
+        let action = if let ControlAction::SearchList(character) = action {
+            if character.len_utf16() != 1 {
+                return false;
+            }
+            let returned = self.modeless_key_decision(
+                instance, Some(index), character as u16 as i16, None, window, cx,
+            );
+            let Some(character) = char::from_u32(u32::from(returned as u16))
+                .filter(|character| !character.is_control())
+            else { return true };
+            ControlAction::SearchList(character)
+        } else {
+            action
+        };
+        if self.wb().panels.vba_inspector.as_ref()
+            .and_then(|panel| panel.modeless_input_form(window))
+            .is_some_and(|form| form.instance == instance && form.focused_control(window, cx) == Some(index))
+        {
+            self.modeless_vba_form_action(instance, ModalFormAction::Control(index, action), window, cx);
+        }
         true
     }
 
@@ -4913,6 +4936,10 @@ End Sub
 Private Sub DismissButton_Click()
     Range("K1").Value2 = "Cancel"
 End Sub
+Private Sub ListBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    If KeyAscii.Value = 110 Then KeyAscii.Value = 0
+    If KeyAscii.Value = 120 Then KeyAscii.Value = 110
+End Sub
 Private Sub ListBox1_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
     Range("I1").Value2 = Range("I1").Value2 & KeyCode.Value & ":" & Shift & ";"
 End Sub
@@ -5191,6 +5218,15 @@ End Sub
         app.update_window(*handle, |_, window, cx| {
             let editor = home.entity(cx).unwrap();
             editor.update(cx, |editor, cx| {
+                for (letter, expected) in [("n", None), ("x", Some(0))] {
+                    let key = super::Keystroke {
+                        key: letter.into(), key_char: Some(letter.into()), modifiers: Modifiers::default(),
+                    };
+                    assert!(editor.program_form_key_down(&key, window, cx));
+                    let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                    let list = panel.modeless_forms[first].model.controls[0].list.as_ref().unwrap();
+                    assert_eq!(list.selected, expected);
+                }
                 let enter = super::Keystroke { key: "enter".into(), key_char: None, modifiers: Modifiers::default() };
                 for _ in 0..2 {
                     assert!(editor.program_form_key_down(&enter, window, cx));
