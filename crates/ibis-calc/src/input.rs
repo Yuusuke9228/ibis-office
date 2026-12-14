@@ -259,6 +259,8 @@ pub enum DateOrder {
     Dym,
     Myd,
     Ydm,
+    /// Taiwanese era year, month and day.
+    Emd,
 }
 
 impl DateOrder {
@@ -272,6 +274,7 @@ impl DateOrder {
             Self::Dym => "DYM",
             Self::Myd => "MYD",
             Self::Ydm => "YDM",
+            Self::Emd => "EMD",
         }
     }
 }
@@ -280,6 +283,46 @@ impl DateOrder {
 /// as a serial number; `None` when it is not a date in that order. A year
 /// of two digits is 2000-2029 or 1930-1999.
 pub fn parse_date_in_order(text: &str, order: DateOrder, date1904: bool) -> Option<f64> {
+    if order == DateOrder::Emd {
+        const ERA_OFFSET: u16 = 1911;
+        let text = text.trim();
+        let text = text.strip_prefix("民國").unwrap_or(text).trim();
+        let (year, month, day) = if text.bytes().all(|byte| byte.is_ascii_digit()) {
+            if !(5..=7).contains(&text.len()) {
+                return None;
+            }
+            let year_end = text.len() - 4;
+            (
+                &text[..year_end],
+                &text[year_end..year_end + 2],
+                &text[year_end + 2..],
+            )
+        } else {
+            let mut parts = text.trim_end_matches('日')
+                .split(['/', '-', '.', '年', '月', ' '])
+                .filter(|part| !part.is_empty());
+            let date = (parts.next()?, parts.next()?, parts.next()?);
+            if parts.next().is_some() {
+                return None;
+            }
+            date
+        };
+        if [year, month, day]
+            .iter()
+            .any(|part| !part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        let era_year = year.parse::<u16>().ok()?;
+        if !(1..=9999 - ERA_OFFSET).contains(&era_year) {
+            return None;
+        }
+        return parse_date_in_order(
+            &format!("{}/{month}/{day}", era_year + ERA_OFFSET),
+            DateOrder::Ymd,
+            date1904,
+        );
+    }
     let t = text.trim();
     let digits: Vec<i64>;
     let mut widths = Vec::new();
@@ -296,6 +339,7 @@ pub fn parse_date_in_order(text: &str, order: DateOrder, date1904: bool) -> Opti
             DateOrder::Ymd | DateOrder::Ydm => (year_width, 2, 2),
             DateOrder::Mdy | DateOrder::Dmy => (2, 2, year_width),
             DateOrder::Dym | DateOrder::Myd => (2, year_width, 2),
+            DateOrder::Emd => unreachable!("era years are converted before splitting"),
         };
         a = cut(0, wa)?;
         b = cut(wa, wb)?;
@@ -317,6 +361,7 @@ pub fn parse_date_in_order(text: &str, order: DateOrder, date1904: bool) -> Opti
         DateOrder::Dmy => (digits[2], digits[1], digits[0], widths[2]),
         DateOrder::Myd => (digits[1], digits[0], digits[2], widths[1]),
         DateOrder::Dym => (digits[1], digits[2], digits[0], widths[1]),
+        DateOrder::Emd => unreachable!("era years are converted before reordering"),
     };
     let y = if year_width <= 2 { if y < 30 { 2000 + y } else { 1900 + y } } else { y };
     if !(1..=12).contains(&m) || d < 1 || y < 1900 || y > 9999 {
@@ -332,6 +377,19 @@ pub fn parse_date_in_order(text: &str, order: DateOrder, date1904: bool) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taiwanese_era_dates_follow_the_workbook_epoch_and_leap_year() {
+        for date1904 in [false, true] {
+            let expected = parse_date_in_order("2024/02/29", DateOrder::Ymd, date1904).unwrap();
+            for text in ["1130229", "113/2/29", "民國113年2月29日"] {
+                assert_eq!(parse_date_in_order(text, DateOrder::Emd, date1904), Some(expected));
+            }
+        }
+        for text in ["0/1/1", "112/2/29", "8089/1/1", "113/2/29/1", "113/13/1"] {
+            assert_eq!(parse_date_in_order(text, DateOrder::Emd, false), None);
+        }
+    }
 
     fn value(t: &str) -> (CellValue, Option<&'static str>) {
         match parse_input(t, false) {

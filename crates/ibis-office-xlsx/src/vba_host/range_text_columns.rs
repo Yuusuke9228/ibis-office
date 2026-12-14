@@ -109,7 +109,11 @@ impl WorksheetHost<'_> {
             2 => true,
             _ => return Err(HostError::new(1004, "Invalid TextToColumns data type")),
         };
-        let fields = field_info(arguments.get(10), fixed)?;
+        let fields = field_info(
+            arguments.get(10),
+            fixed,
+            ibis_vba::Host::supports_taiwanese_era_dates(self),
+        )?;
         let (split, fixed_types) = if fixed {
             if fields
                 .first_key_value()
@@ -340,6 +344,7 @@ fn delimited(arguments: &[Value]) -> Result<Split, HostError> {
 fn field_info(
     value: Option<&Value>,
     fixed: bool,
+    taiwanese_era: bool,
 ) -> Result<BTreeMap<usize, ColumnType>, HostError> {
     let mut fields = BTreeMap::new();
     let array = match value {
@@ -387,6 +392,7 @@ fn field_info(
             Some(7) => ColumnType::Date(DateOrder::Dym),
             Some(8) => ColumnType::Date(DateOrder::Ydm),
             Some(9) => ColumnType::Skip,
+            Some(10) if taiwanese_era && !fixed => ColumnType::Date(DateOrder::Emd),
             _ => {
                 return Err(HostError::new(
                     1004,
@@ -406,9 +412,35 @@ fn field_info(
 
 #[cfg(test)]
 mod tests {
-    use crate::vba_host::run_workbook_macro;
+    use crate::vba_host::{WorkbookEventRuntime, WorkbookMacro, run_workbook_macro};
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank_file, open};
+
+    #[test]
+    fn vba_text_to_columns_resolves_taiwanese_era_dates_under_the_taiwan_locale() {
+        let source = r#"
+Sub Seed()
+    Range("A1").Value2 = "id;91/08/02"
+    Range("A2").Value2 = "id;民國113年2月29日"
+    Range("A3").Value2 = "id;112/02/29"
+End Sub
+Sub Convert()
+    Range("A1:A3").TextToColumns Destination:=Range("C1"), Semicolon:=True, FieldInfo:=Array(Array(2, xlEMDFormat), Array(1, xlSkipColumn))
+    Debug.Print Year(Range("C1").Value), Month(Range("C1").Value), Day(Range("C1").Value)
+    Debug.Print Year(Range("C2").Value), Day(Range("C2").Value), Range("C3").Value2
+End Sub
+"#;
+        let mut document = Document::new(ibis_formats::blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        runner.invoke(&mut document, worksheet, "Seed", &[]).unwrap();
+        let runtime = WorkbookEventRuntime::for_runner(&runner);
+        runtime.set_regional_test_profile("zh-CN", false);
+        assert!(runner.invoke(&mut document, worksheet, "Convert", &[]).is_err());
+        runtime.set_regional_test_profile("zh-Hant-TW", false);
+        let result = runner.invoke(&mut document, worksheet, "Convert", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["2002\t8\t2", "2024\t29\t112/02/29"]);
+    }
 
     #[test]
     fn vba_text_to_columns_splits_delimited_and_fixed_width_fields_with_save_and_undo() {

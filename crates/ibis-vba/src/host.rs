@@ -174,6 +174,14 @@ pub trait Host {
         self.system_worksheet_international(index)
     }
 
+    /// Whether the worksheet import can use the Taiwanese era calendar.
+    fn supports_taiwanese_era_dates(&self) -> bool {
+        crate::collation::system_locale(self.comparison_locale()).is_some_and(|locale| {
+            locale.id.language.as_str() == "zh"
+                && locale.id.region.is_some_and(|region| region.as_str() == "TW")
+        })
+    }
+
     /// Worksheet regional defaults before applying application-specific overrides.
     fn system_worksheet_international(&self, index: i32) -> Option<Value> {
         #[cfg(windows)]

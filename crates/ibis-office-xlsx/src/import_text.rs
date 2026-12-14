@@ -56,6 +56,7 @@ impl ColumnType {
             Self::Date(DateOrder::Dym) => "_xlsx.date-dym",
             Self::Date(DateOrder::Myd) => "_xlsx.date-myd",
             Self::Date(DateOrder::Ydm) => "_xlsx.date-ydm",
+            Self::Date(DateOrder::Emd) => "EMD",
             Self::Skip => "_xlsx.do-not-import-column-skip",
         }
     }
