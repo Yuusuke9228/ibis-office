@@ -422,27 +422,79 @@ fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + '
     move || drafts
 }
 
-/// Direct calls on a known designer instance can be routed before Run.
-/// Leave late-bound modes and modeless windows on the persistent runner.
+/// Resolve direct calls before Run so a modal helper cannot block the UI.
+/// Late-bound modes and modeless calls stay on the persistent runner.
 pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &str) -> bool {
-    use ibis_vba::TokenKind::{EndFile, EndLine, Number, Operator, Punctuation, Word};
     if !modules.iter().any(|module| module.kind == ModuleKind::Form) {
         return false;
     }
-    let Some(module) = modules.get(index) else { return false };
-    let source = super::module_source(module);
-    let Some((_, offset)) = super::completion::procedure_outline(source)
-        .into_iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(procedure))
-    else { return false };
-    let Some((body, bindings)) = super::completion::procedure_receivers(source, offset) else { return false };
-    let Ok(tokens) = ibis_vba::tokenize(&source[body]) else { return false };
+    let mut entries = std::collections::BTreeMap::new();
+    for (owner, module) in modules.iter().enumerate() {
+        if owner != index && module.kind != ModuleKind::Standard {
+            continue;
+        }
+        for (name, offset, public) in super::completion::callable_procedures(super::module_source(module)) {
+            entries.entry(name).or_insert_with(Vec::new).push((owner, offset, public));
+        }
+    }
+    let Some(&(owner, offset, _)) = entries.get(&procedure.to_lowercase())
+        .and_then(|items| items.iter().find(|item| item.0 == index)) else { return false };
+    let mut pending = vec![(owner, offset)];
+    let mut visited = std::collections::BTreeSet::new();
+    let mut modal = false;
+    while let Some((owner, offset)) = pending.pop() {
+        if !visited.insert((owner, offset)) {
+            continue;
+        }
+        let mut follow = |qualifier: Option<&str>, name: &str| {
+            let Some(items) = entries.get(&name.to_lowercase()) else { return };
+            if qualifier.is_none()
+                && let Some(item) = items.iter().find(|item| item.0 == owner)
+            {
+                pending.push((owner, item.1));
+                return;
+            }
+            let mut targets = items.iter().filter(|&&(id, _, public)| {
+                (public || id == owner) && modules[id].kind == ModuleKind::Standard
+                    && qualifier.is_none_or(|key| modules[id].name.eq_ignore_ascii_case(key))
+            });
+            if let Some(&(id, start, _)) = targets.next()
+                && targets.next().is_none()
+            {
+                pending.push((id, start));
+            }
+        };
+        let Some(found) = modal_calls(modules, super::module_source(&modules[owner]), offset, &mut follow)
+        else { return false };
+        modal |= found;
+    }
+    modal
+}
+
+fn modal_calls(
+    modules: &[Module], source: &str, offset: usize, follow: &mut dyn FnMut(Option<&str>, &str),
+) -> Option<bool> {
+    use ibis_vba::TokenKind::{EndFile, EndLine, Number, Operator, Punctuation, Word};
+    let (body, bindings) = super::completion::procedure_receivers(source, offset)?;
+    let tokens = ibis_vba::tokenize(&source[body]).ok()?;
     let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
     let mut modal = false;
     let mut scopes = Vec::new();
     let mut start = 0;
     for (pos, kind) in kinds.iter().enumerate() {
         if matches!(kind, EndLine | EndFile | Punctuation(':')) {
+            let statement = &kinds[start..pos];
+            let call = match statement {
+                [Word(call), rest @ ..] if call.eq_ignore_ascii_case("call") => rest,
+                _ => statement,
+            };
+            match call {
+                [Word(module), Punctuation('.'), Word(name), ..]
+                    if !bindings.contains_key(&module.to_lowercase()) => follow(Some(module), name),
+                [Word(name), tail @ ..] if !bindings.contains_key(&name.to_lowercase())
+                    && !matches!(tail.first(), Some(Operator("=") | Punctuation('.' | '!'))) => follow(None, name),
+                _ => {}
+            }
             match &kinds[start..pos] {
                 [Word(end), Word(block)] if end.eq_ignore_ascii_case("end")
                     && block.eq_ignore_ascii_case("with") => { scopes.pop(); }
@@ -496,10 +548,10 @@ pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &s
             [] if !design.modeless_by_default => modal = true,
             [Word(mode)] if mode.eq_ignore_ascii_case("vbModal") => modal = true,
             [Number("1")] => modal = true,
-            _ => return false,
+            _ => return None,
         }
     }
-    modal
+    Some(modal)
 }
 
 fn run_isolated_procedure(
@@ -2143,6 +2195,12 @@ End Sub
             ).unwrap();
             let index = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
             for (statement, expected) in [
+                ("Call Other()", true),
+                ("Other", true),
+                ("Call Main()", false),
+                ("Call Main()\nOther", true),
+                ("Other\nUserForm1.Show 0", false),
+                ("Dim Other As Object\nOther = 1", false),
                 ("UserForm1.Show", default),
                 ("Call UserForm1.Show()", default),
                 ("userform1.show vbModal", true),
@@ -2172,6 +2230,31 @@ End Sub
                 assert!(super::needs_modal_window(&modules, index, "Other"));
             }
         }
+    }
+
+    #[test]
+    fn vba_modal_helper_resolution_respects_visibility_ambiguity_and_local_precedence() {
+        use super::super::{inspect_project, writer};
+        let mut project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form).unwrap();
+        for name in ["Helpers", "Extra"] {
+            let source = format!("Attribute VB_Name = \"{name}\"\r\nSub RunDialog()\r\nUserForm1.Show vbModal\r\nEnd Sub\r\n");
+            project = writer::append_module_file(project, ModuleKind::Standard, source.as_bytes()).unwrap();
+        }
+        let mut modules = inspect_project(project).unwrap();
+        let main = modules.iter().position(|m| m.kind == ModuleKind::Standard
+            && !matches!(m.name.as_str(), "Helpers" | "Extra")).unwrap();
+        let helpers = modules.iter().position(|m| m.name == "Helpers").unwrap();
+        modules[main].draft = Some("Sub Main()\nRunDialog\nEnd Sub".into());
+        assert!(!super::needs_modal_window(&modules, main, "Main"));
+        modules[main].draft = Some("Sub Main()\nCall Helpers.RunDialog()\nEnd Sub".into());
+        assert!(super::needs_modal_window(&modules, main, "Main"));
+        modules[helpers].draft = Some("Private Sub RunDialog()\nUserForm1.Show vbModal\nEnd Sub".into());
+        assert!(!super::needs_modal_window(&modules, main, "Main"));
+        modules[main].draft = Some("Sub Main()\nRunDialog\nEnd Sub".into());
+        assert!(super::needs_modal_window(&modules, main, "Main"));
+        modules[main].draft = Some("Sub Main()\nRunDialog\nEnd Sub\nPrivate Sub RunDialog()\nEnd Sub".into());
+        assert!(!super::needs_modal_window(&modules, main, "Main"));
     }
 
     #[test]

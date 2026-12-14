@@ -3204,6 +3204,13 @@ pub(crate) fn procedure_outline(source: &str) -> Vec<(String, usize)> {
     procedures
 }
 
+pub(super) fn callable_procedures(source: &str) -> Vec<(String, usize, bool)> {
+    symbols(source, source.len()).procedures.into_iter()
+        .filter(|(_, symbol)| !symbol.external && !symbol.property)
+        .map(|(key, symbol)| (key, symbol.range.start, symbol.public))
+        .collect()
+}
+
 pub(crate) fn sub_at_offset(source: &str, offset: usize) -> Option<String> {
     symbols(source, offset).active_sub
 }
