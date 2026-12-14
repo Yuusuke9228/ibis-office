@@ -1059,6 +1059,7 @@ impl SlideEditor {
         if self.is_read_only() {
             return;
         }
+        let live_sources = self.wb().panels.vba_events.as_ref().map(|events| events.runtime.dialog_sources.clone());
         let dialogs_available = !tracing
             && !cfg!(target_family = "wasm")
             && self.wb().panels.vba_events.is_some();
@@ -1086,7 +1087,10 @@ impl SlideEditor {
             && panel.modeless_forms.is_empty()
             && debugging::needs_modal_window(&panel.modules, index, name.trim())
         {
-            if panel.loaded.is_some() {
+            if panel.loaded.is_some() || live_sources.as_ref().is_some_and(|sources| {
+                sources.iter().map(|(name, source, constants)| (name.as_str(), source.as_str(), constants.as_ref()))
+                    .eq(panel.modules.iter().map(|m| (m.name.as_str(), module_source(m), m.compiler_constants.as_ref())))
+            }) {
                 self.run_loaded_modal(window, cx);
             } else {
                 self.run_isolated_and_apply(window, cx);
@@ -5040,6 +5044,9 @@ fn load_sheet_events(
         .collect::<Result<Vec<_>, _>>()?;
     let mut runtime = WorkbookEventRuntime::with_standard_modules(standards, &classes, automation)
         .map_err(|error| error.to_string())?;
+    runtime.dialog_sources = modules.iter()
+        .map(|m| (m.name.clone(), module_source(m).to_owned(), m.compiler_constants.clone()))
+        .collect();
     runtime.reference_constants = reference_longs;
     runtime.set_form_designs(project_form_designs(modules));
     Ok(WorkbookEvents {

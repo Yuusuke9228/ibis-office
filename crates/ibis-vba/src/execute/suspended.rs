@@ -7,7 +7,11 @@ use crate::VbaArray;
 use std::collections::BTreeMap;
 
 type RestoreValue = Box<dyn FnOnce() -> Value + Send>;
-type Variables = BTreeMap<String, (Type, bool, bool, RestoreValue)>;
+enum SavedValue {
+    Plain(RestoreValue),
+    Form(usize),
+}
+type Variables = BTreeMap<String, (Type, bool, bool, SavedValue)>;
 
 fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreValue> {
     if depth > 32 {
@@ -84,7 +88,7 @@ fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreVal
     })
 }
 
-fn save(slots: &Slots, budget: &mut usize) -> Option<Variables> {
+fn save(slots: &Slots, budget: &mut usize, forms: &[super::ClassObject]) -> Option<Variables> {
     slots
         .iter()
         .map(|(name, binding)| {
@@ -105,18 +109,28 @@ fn save(slots: &Slots, budget: &mut usize) -> Option<Variables> {
                     slot.kind.clone(),
                     slot.read_only,
                     slot.auto_new,
-                    capture(&slot.value, 0, budget)?,
+                    match &slot.value {
+                        Value::Instance(form) if form.1.is_none() => {
+                            let index = forms.iter().position(|candidate| form == candidate)?;
+                            SavedValue::Form(index)
+                        }
+                        value => SavedValue::Plain(capture(value, 0, budget)?),
+                    },
                 ),
             ))
         })
         .collect()
 }
 
-fn restore(saved: Variables) -> Slots {
+fn restore(saved: Variables, forms: &[super::ClassObject]) -> Slots {
     saved
         .into_iter()
         .map(|(name, (kind, read_only, auto_new, read))| {
-            let slot = new_slot(kind, read());
+            let value = match read {
+                SavedValue::Plain(read) => read(),
+                SavedValue::Form(index) => Value::Instance(forms[index].clone()),
+            };
+            let slot = new_slot(kind, value);
             slot.borrow_mut().read_only = read_only;
             slot.borrow_mut().auto_new = auto_new;
             (name, Binding::from(slot))
@@ -129,31 +143,114 @@ impl Session {
     /// source. Callers must compare source revisions before applying the copy.
     /// Open resources and object graphs remain bound to their owning thread.
     pub fn suspended_variables(&self) -> Option<impl FnOnce(&mut Self) + Send + use<>> {
+        if !self.open_forms.is_empty() {
+            return None;
+        }
+        self.suspended_dialog_variables()
+    }
+
+    /// Transfer a dormant project along with its loaded UserForm instances.
+    /// The host must separately retain the matching designer state and verify
+    /// the project sources before restoring the instance fields.
+    pub fn suspended_dialog_variables(&self) -> Option<impl FnOnce(&mut Self) + Send + use<>> {
+        use super::{ClassInstance, ClassObject, user_forms::State};
+        use std::{cell::RefCell, rc::Rc};
         if !self.input_files.is_empty()
             || !self.output_files.is_empty()
             || self.directory_search.is_some()
-            || !self.open_forms.is_empty()
             || !self.finalizers.is_empty()
             || self.default_instances.values().any(|binding| {
-                !matches!(binding.slot.borrow().value, Value::Nothing | Value::Empty)
+                binding
+                    .slot
+                    .try_borrow()
+                    .map_or(true, |slot| match &slot.value {
+                        Value::Nothing | Value::Empty => false,
+                        Value::Instance(object) => !self.open_forms.contains(object),
+                        _ => true,
+                    })
             })
         {
             return None;
         }
         let mut budget = 65_536;
-        let globals = save(&self.globals, &mut budget)?;
+        let mut forms = Vec::new();
+        for form in &self.open_forms {
+            let instance = &form.0;
+            let name = instance.class_name.clone();
+            let default = self.default_instances.get(&name)?.slot.try_borrow().ok()?;
+            let is_default = matches!(&default.value, Value::Instance(current) if current == form);
+            if instance.form_state.as_ref()?.get() != State::Loaded {
+                return None;
+            }
+            let lifetime = instance.form_host_lifetime.try_borrow().ok()?.clone()?;
+            let fields = save(&*instance.fields.try_borrow().ok()?, &mut budget, &[])?;
+            let statics = instance
+                .statics
+                .try_borrow()
+                .ok()?
+                .iter()
+                .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &[])?)))
+                .collect::<Option<Vec<_>>>()?;
+            forms.push((
+                name,
+                is_default,
+                instance.form_load_order.get(),
+                lifetime,
+                fields,
+                statics,
+            ));
+        }
+        let globals = save(&self.globals, &mut budget, &self.open_forms)?;
         let statics = self
             .statics
             .iter()
-            .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget)?)))
+            .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &self.open_forms)?)))
             .collect::<Option<Vec<_>>>()?;
         let seed = self.random_seed;
         let calendar = self.hijri_calendar;
         Some(move |session: &mut Self| {
-            session.globals = restore(globals);
+            session.open_forms.clear();
+            session.default_instances.values().for_each(|binding| {
+                binding.slot.borrow_mut().value = Value::Nothing;
+            });
+            session.objects.retain(|object| object.strong_count() != 0);
+            for (name, is_default, order, lifetime, fields, properties) in forms {
+                let class = &session.classes[&name];
+                let object = ClassObject(
+                    Rc::new(ClassInstance {
+                        class_name: name.clone(),
+                        type_name: class.name.clone(),
+                        module: class.module.clone(),
+                        fields: RefCell::new(restore(fields, &[])),
+                        collection: None,
+                        dictionary: None,
+                        regexp: None,
+                        user_forms_collection: false,
+                        err_object: false,
+                        form_state: Some(State::Loaded.into()),
+                        form_load_order: order.into(),
+                        form_host_lifetime: RefCell::new(Some(lifetime)),
+                        statics: RefCell::new(
+                            properties
+                                .into_iter()
+                                .map(|(key, state)| (key, restore(state, &[])))
+                                .collect(),
+                        ),
+                        owner: session.identity.clone(),
+                    }),
+                    None,
+                );
+                session.objects.push(Rc::downgrade(&object.0));
+                if is_default {
+                    session.default_instances[&name].slot.borrow_mut().value =
+                        Value::Instance(object.clone());
+                }
+                session.open_forms.push(object);
+            }
+            session.globals = restore(globals, &session.open_forms);
             session.statics = statics
                 .into_iter()
-                .map(|(k, vars)| (k, restore(vars)))
+                .map(|(k, vars)| (k, restore(vars, &session.open_forms)))
                 .collect();
             session.random_seed = seed;
             session.hijri_calendar = calendar;

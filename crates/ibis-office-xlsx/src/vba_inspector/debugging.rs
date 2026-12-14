@@ -2719,6 +2719,101 @@ End Sub
     }
 
     #[test]
+    fn vba_cold_modal_hide_keeps_default_instance_fields_and_designer_state_until_unload() {
+        assert_hidden_modal("", "UserForm1", "");
+    }
+
+    #[test]
+    fn vba_cold_modal_keeps_explicit_alias_identity_separate_from_the_default_instance() {
+        assert_hidden_modal(
+            "Private dlg As UserForm1\nPrivate other As Object",
+            "dlg",
+            r#"
+    If dlg Is Nothing Then
+        Set dlg = New UserForm1
+        Set other = dlg
+    End If
+    If Not (dlg Is other) Then Debug.Print "alias lost"
+    If dlg Is UserForm1 Then Debug.Print "default replaced"
+"#,
+        );
+    }
+
+    fn assert_hidden_modal(declarations: &str, receiver: &str, initialize: &str) {
+        use super::super::{build_workbook_events, inspect_project, writer, form::{ControlEdit, NewControl}};
+        use super::super::live_form::{ControlAction, ModalFormAction};
+        let bytes = writer::create_workbook_project(&format!(r#"
+{declarations}
+Private calls As Long
+Sub Main()
+    calls = calls + 1
+    {initialize}
+    {receiver}.Show vbModal
+    Debug.Print calls, {receiver}.Caption
+    If calls = 2 Then
+        Unload {receiver}
+        {cleanup}
+    End If
+End Sub
+"#, cleanup = if declarations.is_empty() { "" } else { "Set dlg = Nothing\nSet other = Nothing" }), "ThisWorkbook", &[]).and_then(writer::append_blank_form)
+            .and_then(|project| writer::edit_form_controls(
+                project, "UserForm1", &ControlEdit::Append(NewControl::CommandButton),
+            )).unwrap();
+        let mut modules = inspect_project(bytes).unwrap();
+        let index = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+        let form = modules.iter().position(|m| m.kind == ModuleKind::Form).unwrap();
+        modules[form].draft = Some(r#"
+Private visits As Long
+Private Sub UserForm_Initialize()
+    Caption = "new"
+End Sub
+Private Sub CommandButton1_Click()
+    visits = visits + 1
+    Caption = Caption & CStr(visits)
+    Hide
+End Sub
+"#.into());
+        let build = |modules: &[super::Module]| build_workbook_events(modules, &[], None, &[], Default::default()).unwrap();
+        let mut live = build(&modules);
+        for expected in ["1\tnew1", "2\tnew12", "3\tnew1"] {
+            let state = live.runtime.dialog_variables(&live.sheets, live.workbook.as_ref(), live.enabled).unwrap();
+            let loader = super::project_loader(&modules, index, Vec::new(), Default::default());
+            let drafts = super::project_drafts(&modules);
+            let (send, receive) = std::sync::mpsc::channel();
+            let (_run, messages) = debugger::start_run(
+                debugger::DebugSettings::default(), debugger::Launch::Continue,
+                move |debugger, dialogs| {
+                    let mut project = loader()?;
+                    let mut events = build(&drafts());
+                    let mut doc = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+                    let sheet = doc.presentation().slides[0].id;
+                    assert!(state.matches(&events.runtime, &events.sheets, events.workbook.as_ref()));
+                    state.restore(&events.runtime, &mut events.sheets, events.workbook.as_mut());
+                    let (output, _) = super::run_isolated_procedure(
+                        &mut doc, sheet, &mut project, &mut events, "Main", debugger, dialogs,
+                    )?;
+                    send.send(events.runtime.dialog_variables(&events.sheets, events.workbook.as_ref(), events.enabled)
+                        .ok_or("Unable to suspend hidden form")?).unwrap();
+                    Ok(output)
+                },
+            ).unwrap();
+            let next = || messages.recv_timeout(Duration::from_secs(5)).unwrap();
+            let first = next();
+            let DebugMessage::UserForm { response, .. } = first else { panic!("{first:?}") };
+            response.send(ModalFormAction::Control(0, ControlAction::Click)).unwrap();
+            let done = next();
+            assert!(matches!(&done, DebugMessage::Finished(Ok(output)) if output == expected), "{done:?}");
+            let state = receive.try_recv().unwrap();
+            assert!(state.matches(&live.runtime, &live.sheets, live.workbook.as_ref()));
+            state.restore(&live.runtime, &mut live.sheets, live.workbook.as_mut());
+        }
+        modules[form].draft = Some("Private Sub UserForm_Click()\nEnd Sub".into());
+        let changed = build(&modules);
+        let state = live.runtime.dialog_variables(&live.sheets, live.workbook.as_ref(), live.enabled).unwrap();
+        assert!(!state.matches(&changed.runtime, &changed.sheets, changed.workbook.as_ref()));
+    }
+
+    #[test]
     fn vba_isolated_modal_run_commits_before_action_and_after_hide_as_one_edit() {
         use super::super::{inspect_project, writer, form::{ControlEdit, NewControl}};
         use super::super::live_form::{ControlAction, ModalFormAction};

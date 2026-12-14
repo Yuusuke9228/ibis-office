@@ -1689,10 +1689,13 @@ pub(crate) enum BoundFormInput {
     Toggle(Option<bool>),
 }
 
+type DialogSources = Arc<[(String, String, Arc<[(String, i16)]>)]>;
+
 #[derive(Clone, Default)]
 pub(crate) struct WorkbookEventRuntime {
     // A recompiled project can reuse range handles but must reject old worker results.
     generation: Rc<()>,
+    pub(crate) dialog_sources: DialogSources,
     dispatch_epoch: Rc<std::cell::Cell<u64>>,
     pub(crate) reference_constants: ReferenceConstants,
     ranges: Rc<RefCell<RangeObjects>>,
@@ -1709,6 +1712,8 @@ type RestoreVariables = Box<dyn FnOnce(&mut Session) + Send>;
 type ModuleState = ((String, Arc<str>), RestoreVariables);
 
 pub(crate) struct DialogVariables {
+    sources: DialogSources,
+    forms: program_forms::DormantForms,
     standards: BTreeMap<String, (Arc<str>, RestoreVariables)>,
     sheets: BTreeMap<SlideId, ModuleState>,
     workbook: Option<ModuleState>,
@@ -1719,7 +1724,7 @@ impl DialogVariables {
     pub(crate) fn matches(&self, runtime: &WorkbookEventRuntime, sheets: &BTreeMap<SlideId, WorkbookMacro>, workbook: Option<&WorkbookMacro>) -> bool {
         let Some(shared) = &runtime.standards else { return false };
         let modules = shared.borrow();
-        self.standards.len() == modules.sessions.len()
+        self.sources == runtime.dialog_sources && self.standards.len() == modules.sessions.len()
             && self.standards.iter().all(|(name, (src, _))| modules.sources.get(name) == Some(src) && modules.sessions.contains_key(name))
             && self.sheets.len() == sheets.len()
             && self.sheets.iter().all(|(id, (src, _))| sheets.get(id).and_then(|runner| runner.document_source.as_ref()) == Some(src))
@@ -1741,6 +1746,7 @@ impl DialogVariables {
         if let (Some((_, restore)), Some(runner)) = (self.workbook, workbook) {
             restore(&mut runner.session);
         }
+        runtime.ranges.borrow_mut().program_forms.restore_dormant(self.forms);
         runtime.dispatch_epoch.set(runtime.dispatch_epoch.get().wrapping_add(1));
     }
 }
@@ -1755,15 +1761,16 @@ impl WorkbookEventRuntime {
     ) -> Option<DialogVariables> {
         let state = self.standards.as_ref()?.try_borrow().ok()?;
         let standards = state.sessions.iter().map(|(name, session)| {
-            let restore: RestoreVariables = Box::new(session.suspended_variables()?);
+            let restore: RestoreVariables = Box::new(session.suspended_dialog_variables()?);
             Some((name.clone(), (state.sources.get(name)?.clone(), restore)))
         }).collect::<Option<_>>()?;
         let capture = |runner: &WorkbookMacro| -> Option<ModuleState> {
-            Some((runner.document_source.clone()?, Box::new(runner.session.suspended_variables()?)))
+            Some((runner.document_source.clone()?, Box::new(runner.session.suspended_dialog_variables()?)))
         };
         let sheets = sheets.iter().map(|(&id, runner)| Some((id, capture(runner)?))).collect::<Option<_>>()?;
         let workbook = match workbook { Some(runner) => Some(capture(runner)?), None => None };
-        Some(DialogVariables { standards, sheets, workbook, enabled })
+        let forms = self.ranges.try_borrow().ok()?.program_forms.dormant()?;
+        Some(DialogVariables { sources: self.dialog_sources.clone(), forms, standards, sheets, workbook, enabled })
     }
 
     // Pending UI work must not keep a closed project alive or inherit a later grant.
@@ -1775,6 +1782,7 @@ impl WorkbookEventRuntime {
     pub(crate) fn for_runner(runner: &WorkbookMacro) -> Self {
         Self {
             generation: Rc::default(),
+            dialog_sources: Default::default(),
             dispatch_epoch: Rc::default(),
             ranges: Rc::clone(&runner.ranges),
             reference_constants: runner.reference_constants.clone(),

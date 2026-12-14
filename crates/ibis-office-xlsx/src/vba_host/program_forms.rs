@@ -189,7 +189,43 @@ pub(super) struct Registry {
     key_input_results: BTreeMap<u64, KeyInputResult>,
 }
 
+pub(super) struct DormantForms {
+    instances: BTreeMap<u64, Box<RuntimeForm>>,
+    lifetimes: BTreeMap<u64, Weak<()>>,
+}
+
 impl Registry {
+    pub(super) fn dormant(&self) -> Option<DormantForms> {
+        if !self.updating_focus.is_empty() || !self.entering.is_empty() || !self.key_input_results.is_empty() {
+            return None;
+        }
+        let mut saved = DormantForms { instances: BTreeMap::new(), lifetimes: BTreeMap::new() };
+        for (&id, form) in &self.instances {
+            let lifetime = self.lifetimes.get(&id)?;
+            if lifetime.strong_count() == 0 { continue; }
+            if form.visibility.visible() || form.close_requested || form.return_integer.is_some() {
+                return None;
+            }
+            let mut copy = form.clone();
+            for control in &mut copy.controls {
+                if let Some(picture) = &mut control.picture {
+                    // Numeric picture handles belong to the old host.
+                    picture.empty_handle = None;
+                }
+            }
+            saved.instances.insert(id, copy);
+            saved.lifetimes.insert(id, lifetime.clone());
+        }
+        Some(saved)
+    }
+
+    pub(super) fn restore_dormant(&mut self, saved: DormantForms) {
+        self.clear_instances();
+        self.instances = saved.instances;
+        self.lifetimes = saved.lifetimes;
+        self.retain_loaded();
+    }
+
     pub(super) fn load(
         &mut self,
         instance: u64,
