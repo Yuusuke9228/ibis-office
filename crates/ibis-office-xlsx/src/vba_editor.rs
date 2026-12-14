@@ -183,7 +183,7 @@ pub(crate) struct VbaEditor {
     docked: bool,
     wrap_lines: bool,
     source: Entity<EditorState>,
-    completions: Rc<EditorCompletions>,
+    pub(crate) completions: Rc<EditorCompletions>,
     source_history: SourceHistory,
     _source_subscription: Subscription,
     procedure: Entity<InputState>,
@@ -687,7 +687,7 @@ impl SlideEditor {
             .source
             .update(cx, |editor, cx| editor.focus(window, cx));
         let completions = panel.completions.clone();
-        completions.set_sql_schema(self.presentation());
+        completions.set_workbook_schema(self.presentation(), self.current_slide);
         self.sidebar_open = true;
         cx.notify();
     }
@@ -1512,7 +1512,7 @@ impl SlideEditor {
                             .on_click(cx.listener({
                                 let source = source.clone();
                                 move |this, _, window, cx| {
-                                    completions.set_sql_schema(this.presentation());
+                                    completions.set_workbook_schema(this.presentation(), this.current_slide);
                                     source.update(cx, |editor, cx| {
                                         completions.present(editor, window, cx)
                                     })

@@ -270,7 +270,7 @@ impl SlideEditor {
                 panel.code.update(cx, |editor, cx| editor.focus(window, cx));
             }
             let completions = panel.completions.clone();
-            completions.set_sql_schema(self.presentation());
+            completions.set_workbook_schema(self.presentation(), self.current_slide);
             self.sidebar_open = true;
             cx.notify();
             return;
@@ -302,7 +302,7 @@ impl SlideEditor {
                 Some(format("xlsx.vba-inspect-error", &[("error", &error)]).into()),
             ),
         };
-        completions.set_sql_schema(self.presentation());
+        completions.set_workbook_schema(self.presentation(), self.current_slide);
         let wrap_lines = crate::vba_editor::saved_source_wrap(PROJECT_WRAP, true);
         let code = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -727,7 +727,7 @@ impl SlideEditor {
         let Some(panel) = self.wb().panels.vba_inspector.as_ref() else {
             return;
         };
-        panel.completions.set_sql_schema(self.presentation());
+        panel.completions.set_workbook_schema(self.presentation(), self.current_slide);
         panel.code.update(cx, |editor, cx| {
             panel.completions.present(editor, window, cx);
         });
@@ -1759,6 +1759,16 @@ impl SlideEditor {
         activated: bool,
         cx: &mut Context<Self>,
     ) {
+        // Editor metadata follows selection even when macro events are disabled.
+        if activated {
+            let panels = &self.wb().panels;
+            if let Some(panel) = panels.vba.as_ref().filter(|panel| panel.open) {
+                panel.completions.set_active_sheet_tables(self.presentation(), worksheet);
+            }
+            if let Some(panel) = panels.vba_inspector.as_ref().filter(|panel| panel.open) {
+                panel.completions.set_active_sheet_tables(self.presentation(), worksheet);
+            }
+        }
         if self.is_read_only() || self.presentation().slide(worksheet).is_none() {
             return;
         }

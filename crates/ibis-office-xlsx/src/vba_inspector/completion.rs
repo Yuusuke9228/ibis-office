@@ -2784,7 +2784,7 @@ struct ModuleContext {
     controls: BTreeMap<String, (String, Kind)>,
     form_control_keys: BTreeSet<String>,
     sql_tables: super::embedded_sql::TableSchema,
-    workbook_tables: std::sync::Arc<super::embedded_sql::TableSchema>,
+    active_sheet_tables: std::sync::Arc<super::embedded_sql::TableSchema>,
     project: std::sync::Arc<[ProjectDefinitions]>,
     references: std::sync::Arc<[CatalogType]>,
     automation: std::sync::Arc<[ibis_vba::AutomationClass]>,
@@ -2795,6 +2795,7 @@ pub(crate) struct EditorCompletions {
     context: RefCell<ModuleContext>,
     paused_hover: RefCell<Weak<RefCell<PausedHover>>>,
     reference_bindings: RefCell<super::references::ReferenceBindings>,
+    workbook_sql_schema: RefCell<super::embedded_sql::TableSchema>,
     external_sql_schema: RefCell<super::embedded_sql::TableSchema>,
 }
 
@@ -2906,10 +2907,31 @@ impl EditorCompletions {
         *self.reference_bindings.borrow_mut() = reference_binding_snapshot(&context);
     }
 
-    pub(crate) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
-        let tables = super::embedded_sql::workbook_table_schema(presentation);
-        self.context.borrow_mut().workbook_tables = tables.into();
+    pub(crate) fn set_workbook_schema(
+        &self,
+        presentation: &ibis_doc_model::Presentation,
+        active: ibis_doc_model::SlideId,
+    ) {
+        self.set_active_sheet_tables(presentation, active);
+        *self.workbook_sql_schema.borrow_mut() = super::embedded_sql::workbook_table_schema(presentation);
         self.refresh_sql_schema();
+    }
+
+    pub(crate) fn set_active_sheet_tables(
+        &self,
+        presentation: &ibis_doc_model::Presentation,
+        active: ibis_doc_model::SlideId,
+    ) {
+        let mut tables = super::embedded_sql::TableSchema::new();
+        if let Some(sheet) = presentation.slide(active)
+            .and_then(ibis_doc_model::sheet_calc::sheet_of_slide)
+        {
+            for table in &sheet.tables {
+                let name = table.object_name();
+                tables.insert(name.to_lowercase(), (name.to_owned(), table.columns.clone()));
+            }
+        }
+        self.context.borrow_mut().active_sheet_tables = tables.into();
     }
 
     pub(super) fn set_external_sql_schema(&self, tables: super::embedded_sql::TableSchema) {
@@ -2924,7 +2946,7 @@ impl EditorCompletions {
     fn refresh_sql_schema(&self) {
         let mut tables = self.external_sql_schema.borrow().clone();
         let mut context = self.context.borrow_mut();
-        tables.extend(context.workbook_tables.iter().map(|(name, table)| (name.clone(), table.clone())));
+        tables.extend(self.workbook_sql_schema.borrow().iter().map(|(name, table)| (name.clone(), table.clone())));
         context.sql_tables = tables;
     }
 
@@ -2987,7 +3009,7 @@ impl EditorCompletions {
         }
         let mut old = self.context.borrow_mut();
         context.sql_tables = std::mem::take(&mut old.sql_tables);
-        context.workbook_tables = old.workbook_tables.clone();
+        context.active_sheet_tables = old.active_sheet_tables.clone();
         context.project = std::mem::take(&mut old.project);
         context.references = std::mem::take(&mut old.references);
         context.automation = std::mem::take(&mut old.automation);
@@ -5014,7 +5036,7 @@ fn table_index_edits(
     offset: usize,
     context: &ModuleContext,
 ) -> Option<(std::ops::Range<usize>, Vec<Candidate>)> {
-    let tables = &context.workbook_tables;
+    let tables = &context.active_sheet_tables;
     if tables.is_empty() {
         return None;
     }
@@ -5863,7 +5885,8 @@ End Sub
         let catalog = super::super::embedded_sql::imported_table_schema(sql);
         assert_eq!(catalog.len(), 2);
         editor.set_external_sql_schema(catalog);
-        editor.set_sql_schema(&ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let book = ibis_formats::blank(ibis_formats::Kind::Workbook);
+        editor.set_workbook_schema(&book, book.slides[0].id);
         let inspect = |query: &str, field: &str| {
             let source = format!("q = \"SELECT o. FROM {query} AS o\"");
             let caret = source.find("o.").unwrap() + 2;
@@ -5882,7 +5905,7 @@ End Sub
     #[test]
     fn vba_table_index_completion_respects_workbook_scope_and_escapes_captions() {
         let mut context = ModuleContext::default();
-        context.workbook_tables = std::sync::Arc::new(std::collections::BTreeMap::from([
+        context.active_sheet_tables = std::sync::Arc::new(std::collections::BTreeMap::from([
             ("orders".into(), ("Orders".into(), vec!["Unit \"Price\"".into(), "Quantity".into()])),
         ]));
         let text = r#"v = ActiveSheet.ListObjects("Orders").ListColumns("unrelated")"#;
@@ -5942,7 +5965,17 @@ End Sub
                     cells: Vec::new(),
                 })])
                 .unwrap();
-            completions.set_sql_schema(workbook.presentation());
+            let other = ibis_formats::blank(ibis_formats::Kind::Workbook);
+            let mut two_sheets = workbook.presentation().clone();
+            let mut inactive = other.slides[0].clone();
+            inactive.id = ibis_doc_model::SlideId(sheet.0 + 1);
+            let second = inactive.id;
+            two_sheets.slides.push(inactive);
+            let code = r#"Set t = ActiveSheet.ListObjects("Or"#;
+            completions.set_workbook_schema(&two_sheets, sheet);
+            assert!(super::table_index_edits(code, code.len(), &completions.context.borrow()).is_some());
+            completions.set_workbook_schema(&two_sheets, second);
+            assert!(super::table_index_edits(code, code.len(), &completions.context.borrow()).is_none());
             let (_, suggestions) = items_at(&rope, caret, &completions.context.borrow()).unwrap();
             assert_eq!(suggestions.len(), 1);
             assert_eq!(suggestions[0].label, column);
