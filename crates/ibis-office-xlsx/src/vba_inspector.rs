@@ -2385,12 +2385,28 @@ impl SlideEditor {
                         )
                         .when(panel.modules[panel.selected].kind == ModuleKind::Document, |row| {
                             row.child(
-                                crate::shell::chrome::action_button("vba-debug-change-on-copy")
-                                    .label(text("xlsx.vba-debug-change-on-copy"))
+                                crate::shell::chrome::action_button("vba-debug-event-on-copy")
+                                    .label(text("xlsx.vba-debug-event-on-copy"))
                                     .disabled(self.is_read_only() || panel.debug_run.is_some() || panel.live.is_some())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.debug_inspected_change_on_copy(window, cx);
-                                    })),
+                                    .dropdown_menu({
+                                        let owner = cx.entity().downgrade();
+                                        move |menu, window, cx| {
+                                            use debugging::ReplayEvent;
+                                            let items: Vec<_> = [
+                                                ("xlsx.vba-debug-change-on-copy", ReplayEvent::Change),
+                                                ("xlsx.vba-debug-selection-on-copy", ReplayEvent::SelectionChange),
+                                                ("xlsx.vba-debug-calculate-on-copy", ReplayEvent::Calculate),
+                                                ("xlsx.vba-debug-activate-on-copy", ReplayEvent::Activate),
+                                                ("xlsx.vba-debug-deactivate-on-copy", ReplayEvent::Deactivate),
+                                            ].into_iter().map(|(key, event)| {
+                                                crate::shell::chrome::MenuItem::tr(key)
+                                                    .on(move |this, window, cx| {
+                                                        this.debug_inspected_event_on_copy(event, window, cx);
+                                                    }).into()
+                                            }).collect();
+                                            crate::shell::chrome::fill_menu(menu.min_w(px(230.)), &items, &owner, window, cx)
+                                        }
+                                    }),
                             )
                             .child(
                                 crate::shell::chrome::action_button("vba-debug-change-and-apply")
@@ -2399,14 +2415,6 @@ impl SlideEditor {
                                         || panel.live.is_some() || self.wb().panels.vba_events.is_none())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.debug_inspected_change_and_apply(window, cx);
-                                    })),
-                            )
-                            .child(
-                                crate::shell::chrome::action_button("vba-debug-selection-on-copy")
-                                    .label(text("xlsx.vba-debug-selection-on-copy"))
-                                    .disabled(self.is_read_only() || panel.debug_run.is_some() || panel.live.is_some())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.debug_inspected_selection_on_copy(window, cx);
                                     })),
                             )
                             .child(

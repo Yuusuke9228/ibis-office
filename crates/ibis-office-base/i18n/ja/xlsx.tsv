@@ -3296,6 +3296,13 @@ xlsx.vba-live-change-trace-cancel	Changeの記録を取り消す
 xlsx.vba-live-change-trace-armed	次にシートを編集したとき、実際に動くChangeハンドラーを記録します。
 xlsx.vba-live-change-trace-cancelled	Changeの記録を取り消しました。
 xlsx.vba-live-change-trace	実編集時のChangeトレース
+xlsx.vba-debug-event-on-copy	コピーでイベントをデバッグ
+xlsx.vba-debug-calculate-on-copy	コピーでCalculateイベントをデバッグ
+xlsx.vba-debug-no-calculate-handler	選択したシートにCalculateイベントハンドラーがありません。
+xlsx.vba-debug-activate-on-copy	コピーでActivateイベントをデバッグ
+xlsx.vba-debug-no-activate-handler	選択したシートにActivateイベントハンドラーがありません。
+xlsx.vba-debug-deactivate-on-copy	コピーでDeactivateイベントをデバッグ
+xlsx.vba-debug-no-deactivate-handler	選択したシートにDeactivateイベントハンドラーがありません。
 xlsx.vba-debug-selection-on-copy	コピーでSelectionChangeイベントをデバッグ
 xlsx.vba-debug-no-selection-handler	選択したシートにSelectionChangeイベントハンドラーがありません。
 xlsx.vba-debug-selection-target	SelectionChangeを再現する前に、対象のシートでセルを選択してください。

@@ -3299,6 +3299,13 @@ xlsx.vba-live-change-trace-cancel	Cancel live Change trace
 xlsx.vba-live-change-trace-armed	The next worksheet edit with a Change handler will be traced as it runs.
 xlsx.vba-live-change-trace-cancelled	Live Change tracing canceled.
 xlsx.vba-live-change-trace	Live Change trace
+xlsx.vba-debug-event-on-copy	Debug event on copy
+xlsx.vba-debug-calculate-on-copy	Debug Calculate event on copy
+xlsx.vba-debug-no-calculate-handler	The selected sheet has no Calculate handler.
+xlsx.vba-debug-activate-on-copy	Debug Activate event on copy
+xlsx.vba-debug-no-activate-handler	The selected sheet has no Activate handler.
+xlsx.vba-debug-deactivate-on-copy	Debug Deactivate event on copy
+xlsx.vba-debug-no-deactivate-handler	The selected sheet has no Deactivate handler.
 xlsx.vba-debug-selection-on-copy	Debug SelectionChange event on copy
 xlsx.vba-debug-no-selection-handler	The selected sheet has no SelectionChange handler.
 xlsx.vba-debug-selection-target	Select cells on the worksheet before replaying SelectionChange.

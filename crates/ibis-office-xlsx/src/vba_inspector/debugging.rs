@@ -271,9 +271,12 @@ fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + '
 }
 
 #[derive(Clone, Copy)]
-enum ReplayEvent {
+pub(crate) enum ReplayEvent {
     Change,
     SelectionChange,
+    Calculate,
+    Activate,
+    Deactivate,
 }
 
 fn debug_event(
@@ -289,6 +292,15 @@ fn debug_event(
         ReplayEvent::Change => (
             "Worksheet_Change", "Workbook_SheetChange", "xlsx.vba-debug-no-change-handler",
         ),
+        ReplayEvent::Calculate => (
+            "Worksheet_Calculate", "Workbook_SheetCalculate", "xlsx.vba-debug-no-calculate-handler",
+        ),
+        ReplayEvent::Activate => (
+            "Worksheet_Activate", "Workbook_SheetActivate", "xlsx.vba-debug-no-activate-handler",
+        ),
+        ReplayEvent::Deactivate => (
+            "Worksheet_Deactivate", "Workbook_SheetDeactivate", "xlsx.vba-debug-no-deactivate-handler",
+        ),
         ReplayEvent::SelectionChange => (
             "Worksheet_SelectionChange", "Workbook_SheetSelectionChange",
             "xlsx.vba-debug-no-selection-handler",
@@ -303,7 +315,11 @@ fn debug_event(
         document, target_sheet,
         crate::vba_host::WorkbookExecution::Event {
             procedures: (sheet_handler, book_handler),
-            target: regions, amend: false,
+            target: match event {
+                ReplayEvent::SelectionChange | ReplayEvent::Change => regions,
+                ReplayEvent::Calculate | ReplayEvent::Activate | ReplayEvent::Deactivate => Vec::new(),
+            },
+            amend: false,
         },
         &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
         Some(debugger), Some(dialogs),
@@ -340,16 +356,14 @@ impl SlideEditor {
         self.start_inspected_debugger_entry(launch, None, false, window, cx);
     }
 
-    pub(crate) fn debug_inspected_change_on_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(ReplayEvent::Change), false, window, cx);
+    pub(crate) fn debug_inspected_event_on_copy(
+        &mut self, event: ReplayEvent, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(event), false, window, cx);
     }
 
     pub(crate) fn debug_inspected_change_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_inspected_debugger_entry(debugger::Launch::Step, Some(ReplayEvent::Change), true, window, cx);
-    }
-
-    pub(crate) fn debug_inspected_selection_on_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(ReplayEvent::SelectionChange), false, window, cx);
     }
 
     fn start_inspected_debugger_entry(
@@ -1316,8 +1330,33 @@ End Sub
 
     #[test]
     fn vba_debugger_replays_selection_event_and_breaks_in_both_document_modules() {
-        use ibis_doc_model::CellRange;
 
+        assert_sheet_replay(
+            super::ReplayEvent::SelectionChange,
+            "Private Sub Worksheet_SelectionChange(ByVal Target As Range)\nDebug.Print \"sheet:\" & Target.Address\nRange(\"Z1\").Value2 = Target.Areas.Count\nEnd Sub",
+            "Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)\nDebug.Print \"book:\" & Sh.Range(\"Z1\").Value2 & \":\" & Target.Address\nEnd Sub",
+            "sheet:$C$2:$C$4,$E$6\nbook:2:$C$2:$C$4,$E$6",
+        );
+    }
+
+    #[test]
+    fn vba_debugger_replays_targetless_handlers_without_passing_the_selection() {
+        for (event, suffix) in [
+            (super::ReplayEvent::Calculate, "Calculate"),
+            (super::ReplayEvent::Activate, "Activate"),
+            (super::ReplayEvent::Deactivate, "Deactivate"),
+        ] {
+            assert_sheet_replay(
+                event,
+                &format!("Private Sub Worksheet_{suffix}()\nDebug.Print \"sheet\"\nRange(\"Z1\").Value2 = 42\nEnd Sub"),
+                &format!("Private Sub Workbook_Sheet{suffix}(ByVal Sh As Object)\nDebug.Print Sh.Range(\"Z1\").Value2\nEnd Sub"),
+                "sheet\n42",
+            );
+        }
+    }
+
+    fn assert_sheet_replay(event: super::ReplayEvent, sheet_code: &str, book_code: &str, expected: &str) {
+        use ibis_doc_model::CellRange;
         let original = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let mut copy = Document::new(original.presentation().clone());
         let sheet = copy.presentation().slides[0].id;
@@ -1332,10 +1371,7 @@ End Sub
             design: None,
             form_objects: None,
         };
-        let modules = [
-            module("Sheet1", "Private Sub Worksheet_SelectionChange(ByVal Target As Range)\nDebug.Print \"sheet:\" & Target.Address\nRange(\"Z1\").Value2 = Target.Areas.Count\nEnd Sub"),
-            module("ThisWorkbook", "Private Sub Workbook_SheetSelectionChange(ByVal Sh As Object, ByVal Target As Range)\nDebug.Print \"book:\" & Sh.Range(\"Z1\").Value2 & \":\" & Target.Address\nEnd Sub"),
-        ];
+        let modules = [module("Sheet1", sheet_code), module("ThisWorkbook", book_code)];
         let breakpoints = debugger::DebugSettings::default();
         for module in &modules {
             breakpoints.lock().unwrap().insert(module.name.to_lowercase(), [2].into());
@@ -1352,7 +1388,7 @@ End Sub
                     CellRange { first_row: 5, last_row: 5, first_column: 4, last_column: 4 },
                 ];
                 super::debug_event(
-                    super::ReplayEvent::SelectionChange,
+                    event,
                     &mut copy, &mut events, sheet, regions, debugger, dialogs,
                 )
             },
@@ -1367,7 +1403,7 @@ End Sub
         }
         let message = next();
         assert!(matches!(&message, DebugMessage::Finished(Ok(output))
-            if output == "sheet:$C$2:$C$4,$E$6\nbook:2:$C$2:$C$4,$E$6"), "{message:?}");
+            if output == expected), "{message:?}");
         let original = ibis_doc_model::sheet_calc::sheet_of_slide(&original.presentation().slides[0]).unwrap();
         assert!(original.cell(0, 25).is_none());
     }
