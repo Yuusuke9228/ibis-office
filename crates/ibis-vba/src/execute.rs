@@ -5172,17 +5172,22 @@ impl Run<'_> {
             }
             return Ok(Value::Empty);
         }
+        if member == "calculaterowmajororder" && arguments.is_empty()
+            && self.calculate_project_cells(Some(object), true)?
+        {
+            return Ok(Value::Empty);
+        }
         let value = self.host
             .member(object, member, arguments)
             .map_err(|error| self.host_error(error))?
             .ok_or_else(|| self.fail(438, format!("Object does not support member {member}")))?;
-        if matches!(member, "calculate" | "calculaterowmajororder" | "calculatefull" | "calculatefullrebuild") && arguments.is_empty() {
-            self.calculate_project_cells(Some(object))?;
+        if matches!(member, "calculate" | "calculatefull" | "calculatefullrebuild") && arguments.is_empty() {
+            self.calculate_project_cells(Some(object), false)?;
         }
         Ok(value)
     }
 
-    fn calculate_project_cells(&mut self, object: Option<ObjectHandle>) -> Result<(), RuntimeError> {
+    fn calculate_project_cells(&mut self, object: Option<ObjectHandle>, row_major: bool) -> Result<bool, RuntimeError> {
         let names = self.sessions.iter()
             .filter(|session| session.host_project_entries && !session.module.code.private_module)
             .flat_map(|session| session.module.code.procedures.iter())
@@ -5190,10 +5195,14 @@ impl Run<'_> {
             .map(|p| p.name.as_str())
             .collect::<Vec<_>>();
         if names.is_empty() && object.is_some() {
-            return Ok(());
+            return Ok(false);
         }
-        let mut cells = self.host.project_calculation(object, &names)
+        let mut cells = match (row_major, object) {
+            (true, Some(range)) => self.host.row_major_project_calculation(range, &names),
+            _ => self.host.project_calculation(object, &names),
+        }
             .map_err(|error| self.host_error(error))?;
+        let handled = !cells.is_empty();
         while !cells.is_empty() {
             let results = cells.into_iter().map(|(sheet, formula)| {
                 self.tick()?;
@@ -5210,7 +5219,7 @@ impl Run<'_> {
                 }
             };
         }
-        Ok(())
+        Ok(handled)
     }
 
     fn invoke_named_project_call(&mut self, name: &str, values: &[Value], search_addins: bool) -> Result<Value, RuntimeError> {
@@ -11560,7 +11569,7 @@ impl Run<'_> {
     fn dispatch_host_events(&mut self) -> Result<(), RuntimeError> {
         loop {
             if self.host.pending_project_calculation() {
-                self.calculate_project_cells(None)?;
+                self.calculate_project_cells(None, false)?;
             }
             let events = self.host.take_pending_events();
             if events.is_empty() {

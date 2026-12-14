@@ -146,6 +146,7 @@ struct Pass {
 
 pub(super) struct Calculation {
     remaining: std::collections::VecDeque<Pass>,
+    native: std::collections::VecDeque<(u32, u32)>,
     refresh_dependents: bool,
     cells: Vec<(SlideId, u32, u32)>,
 }
@@ -154,7 +155,7 @@ impl WorksheetHost<'_> {
     // Only a running project can request calculation. Never discover or
     // invoke VBA while opening a file, rendering cells or restoring Undo.
     pub(super) fn begin_calculated_cells(
-        &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str],
+        &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str], row_major: bool,
     ) -> Result<Vec<(super::ObjectHandle, String)>, HostError> {
         let dirty = if receiver.is_none() {
             let edits = std::mem::take(&mut self.project_edits);
@@ -187,6 +188,7 @@ impl WorksheetHost<'_> {
         let names: std::collections::BTreeSet<_> = functions.iter().map(|s| s.to_lowercase()).collect();
         let mut tasks = Vec::new();
         let mut cells = Vec::new();
+        let mut native = Vec::new();
         let mut checks = 0_u64;
         for sheet in sheets {
             let handle = self.worksheet_object(sheet);
@@ -203,19 +205,17 @@ impl WorksheetHost<'_> {
             for cell in candidates {
                 let Some(formula) = cell.formula.as_deref() else { continue };
                 let (row, column) = (cell.row, cell.column);
-                if areas.is_some() {
-                    checks += areas.as_ref().map_or(0, |ranges| ranges.len() as u64);
-                }
+                checks += areas.as_ref().map_or(0, |ranges| ranges.len() as u64);
                 if checks > MAX_RANGE_INSPECT_CELLS {
                     return Err(HostError::new(7, "Project formula inspection limit exceeded"));
                 }
                 if areas.as_ref().is_some_and(|ranges| !ranges.iter().any(|area| area.contains_cell(row, column))) {
                     continue;
                 }
-                if data.legacy_array_regions.contains_key(&(row, column)) || data.spills.get(&(row, column)).is_some_and(|&area| super::active_spill(data, (row, column), area)) {
+                if !contains_project_call(formula, &names) || data.legacy_array_regions.contains_key(&(row, column)) || data.spills.get(&(row, column)).is_some_and(|&area| super::active_spill(data, (row, column), area)) {
+                    if row_major { native.push((row, column)); }
                     continue;
                 }
-                if !contains_project_call(formula, &names) { continue }
                 if tasks.len() >= super::MAX_CELL_WRITES - self.writes {
                     return Err(HostError::new(7, "Project formula calculation limit exceeded"));
                 }
@@ -224,15 +224,27 @@ impl WorksheetHost<'_> {
             }
         }
         if !cells.is_empty() {
-            let refresh_dependents = receiver == super::APPLICATION_OBJECT || dirty.is_some()
-                || !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == super::CalcMode::Manual);
+            let refresh_dependents = !row_major && (receiver == super::APPLICATION_OBJECT || dirty.is_some()
+                || !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == super::CalcMode::Manual));
             let view = BookView::new(self.staged.presentation());
             let coords = cells.iter().map(|&(sheet, row, col)| {
                 view.index_of_slide(sheet).map(|index| (index, row, col))
                     .ok_or_else(|| HostError::new(1004, "Missing project calculation worksheet"))
             }).collect::<Result<Vec<_>, _>>()?;
-            let levels = view.external_formula_passes(&coords, refresh_dependents)
-                .ok_or_else(|| HostError::new(1004, "Circular project calculation requires iteration"))?;
+            let levels = if row_major {
+                // CalculateRowMajorOrder reads the old value of a later cell
+                // but sees edits to earlier cells in the very same pass.
+                let mut order: Vec<_> = (0..coords.len()).collect();
+                order.sort_unstable_by_key(|&index| coords[index]);
+                let mut ranks = vec![0; order.len()];
+                for (rank, index) in order.into_iter().enumerate() {
+                    ranks[index] = rank;
+                }
+                ranks
+            } else {
+                view.external_formula_passes(&coords, refresh_dependents)
+                    .ok_or_else(|| HostError::new(1004, "Circular project calculation requires iteration"))?
+            };
             let mut groups = std::collections::BTreeMap::<usize, Pass>::new();
             for ((cell, request), level) in cells.into_iter().zip(tasks).zip(levels) {
                 let group = groups.entry(level).or_default();
@@ -241,10 +253,29 @@ impl WorksheetHost<'_> {
             }
             let mut remaining: std::collections::VecDeque<_> = groups.into_values().collect();
             let first = remaining.pop_front().expect("nonempty project calculation");
-            self.calculating_project = Some(Calculation { cells: first.cells, remaining, refresh_dependents });
+            native.sort_unstable();
+            let mut calculation = Calculation { cells: first.cells, remaining, refresh_dependents, native: native.into() };
+            self.calculate_native_prefix(&mut calculation, false)?;
+            self.calculating_project = Some(calculation);
             tasks = first.requests;
         }
         Ok(tasks)
+    }
+
+    // Leave later formula caches untouched until their turn, even when
+    // a project function reads forward through a cell reference.
+    fn calculate_native_prefix(&mut self, plan: &mut Calculation, tail: bool) -> Result<(), HostError> {
+        let (sheet, row, column) = plan.cells[0];
+        let mut cells = Vec::new();
+        while plan.native.front().is_some_and(|&pos| tail || pos < (row, column)) {
+            cells.push(plan.native.pop_front().expect("native formula"));
+        }
+        if !cells.is_empty() {
+            self.execute_recalculating(super::SheetCommand::CalculateRange {
+                sheet, ranges: ibis_doc_model::sheet::ranges_from_cells(cells), row_major: true,
+            })?;
+        }
+        Ok(())
     }
 
     pub(super) fn commit_calculated_cells(&mut self, results: Vec<Option<Value>>) -> Result<FormulaRequests, HostError> {
@@ -255,17 +286,19 @@ impl WorksheetHost<'_> {
         if results.len() != calculation.cells.len() {
             return Err(HostError::new(1004, "Incomplete project calculation"));
         }
-        self.apply_calculation_pass(calculation.cells, calculation.refresh_dependents, results)?;
+        self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results)?;
         if let Some(next) = calculation.remaining.pop_front() {
             calculation.cells = next.cells;
+            self.calculate_native_prefix(&mut calculation, false)?;
             self.calculating_project = Some(calculation);
             return Ok(next.requests);
         }
+        self.calculate_native_prefix(&mut calculation, true)?;
         Ok(Vec::new())
     }
 
     fn apply_calculation_pass(
-        &mut self, cells: Vec<(SlideId, u32, u32)>, refresh_dependents: bool, results: Vec<Option<Value>>,
+        &mut self, cells: &[(SlideId, u32, u32)], refresh_dependents: bool, results: Vec<Option<Value>>,
     ) -> Result<(), HostError> {
         use ibis_doc_model::{
             CellInput, Command, SheetCommand, sheet::CellKind,
@@ -275,7 +308,7 @@ impl WorksheetHost<'_> {
         let mut patches = Vec::<SheetPatch>::new();
         let mut bytes = self.text_bytes;
         let mut count = 0;
-        for ((sheet, row, column), result) in cells.into_iter().zip(results) {
+        for ((sheet, row, column), result) in cells.iter().copied().zip(results) {
             let Some(result) = result else { continue };
             let data = self.sheet(sheet)?;
             let mut cell = data.cell(row, column).cloned()
@@ -330,12 +363,7 @@ impl WorksheetHost<'_> {
         // functions run. Deliver a single notification after both caches.
         calculated.extend(downstream);
         for sheet in calculated {
-            if !self.pending_events.iter().any(|event| {
-                event.context == Some(sheet.0) && matches!(event.procedure.as_str(),
-                    "Worksheet_Calculate" | "Workbook_SheetCalculate" | "Application_SheetCalculate")
-            }) {
-                self.queue_calculation(sheet)?;
-            }
+            self.queue_calculation(sheet)?;
         }
         Ok(())
     }
@@ -669,6 +697,60 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_calculate_project_cells_row_major_interleaves_native_segments() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function StepUp(ByVal n As Long) As Long
+    StepUp = n + 1
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 3
+    Range("B1").Formula = "=A1*2"
+    Range("C1").Formula = "=StepUp(B1)"
+    Range("D1").Formula = "=C1*2"
+    Range("E1").Formula = "=StepUp(D1)"
+    Range("F1").Formula = "=E1*2"
+    Range("B1:F1").CalculateRowMajorOrder
+    Debug.Print Range("C1").Value2, Range("E1").Value2, Range("F1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["7\t15\t30"]);
+    }
+
+    #[test]
+    fn vba_calculate_project_cells_row_major_uses_prior_values_for_forward_references() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private calls As String
+Function StepUp(ByVal n As Long) As Long
+    calls = calls & CStr(n)
+    StepUp = n + 1
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Range("A1").Value2 = 1
+    Range("B1").Formula = "=StepUp(A1)"
+    Range("C1").Formula = "=StepUp(B1)"
+    Range("D1").Formula = "=StepUp(E1)"
+    Range("E1").Formula = "=StepUp(A1)"
+    Application.CalculateFull
+    Range("A1").Value2 = 4
+    calls = ""
+    Range("B1:E1").CalculateRowMajorOrder
+    Debug.Print calls, Range("C1").Value2, Range("D1").Value2
+    Range("B1:E1").Calculate
+    Debug.Print Range("C1").Value2, Range("D1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["4524\t6\t3", "6\t6"]);
     }
 
     #[test]

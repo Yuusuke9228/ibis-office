@@ -4295,6 +4295,12 @@ impl WorksheetHost<'_> {
     }
 
     fn queue_calculation(&mut self, worksheet: SlideId) -> Result<(), HostError> {
+        if self.pending_events.iter().any(|event| {
+            event.context == Some(worksheet.0) && matches!(event.procedure.as_str(),
+                "Worksheet_Calculate" | "Workbook_SheetCalculate" | "Application_SheetCalculate")
+        }) {
+            return Ok(());
+        }
         self.queue_sheet_event(
             worksheet,
             self.calculate_routes.get(&worksheet).copied(),
@@ -8693,10 +8699,22 @@ impl Host for WorksheetHost<'_> {
         !self.project_edits.is_empty() && self.calculating_project.is_none()
     }
 
+    fn row_major_project_calculation(
+        &mut self, receiver: ObjectHandle, functions: &[&str],
+    ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
+        if self.calculating_project.is_some() {
+            return Err(HostError::new(1004, "Cannot recalculate from a worksheet function"));
+        }
+        if self.range(receiver).is_ok_and(|range| range.view != RangeView::Areas) {
+            return self.begin_calculated_cells(Some(receiver), functions, true);
+        }
+        Ok(Vec::new())
+    }
+
     fn project_calculation(
         &mut self, receiver: Option<ObjectHandle>, functions: &[&str],
     ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
-        self.begin_calculated_cells(receiver, functions)
+        self.begin_calculated_cells(receiver, functions, false)
     }
 
     fn finish_project_calculation(&mut self, results: Vec<Option<Value>>) -> Result<Vec<(ObjectHandle, String)>, HostError> {

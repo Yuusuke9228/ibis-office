@@ -335,6 +335,16 @@ pub trait Host {
         false
     }
 
+    /// Row-major execution must interleave native and project formulas.
+    /// An empty list delegates the whole range to the ordinary host method.
+    fn row_major_project_calculation(
+        &mut self,
+        _receiver: ObjectHandle,
+        _functions: &[&str],
+    ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
+        Ok(Vec::new())
+    }
+
     /// None identifies an automatic request from the current macro.
     /// The host identifies candidate formulas,
     /// retaining ownership of the sheet and cell coordinates.
