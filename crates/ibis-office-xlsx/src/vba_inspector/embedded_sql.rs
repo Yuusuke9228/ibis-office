@@ -1499,6 +1499,57 @@ fn dropped_relations(mut tokens: &[&str], dialect: Dialect) -> Option<Vec<String
     }
 }
 
+// A partial ALTER can leave the completion catalog in an impossible state.
+// Keep the original columns if any action is incomplete or unsupported.
+fn alter_column_list(columns: &[String], actions: &[&str], dialect: Dialect) -> Option<Vec<String>> {
+    if !matches!(dialect, Dialect::Generic | Dialect::SqlServer | Dialect::PostgreSql | Dialect::MySql) {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut start = 0;
+    let mut result = columns.to_vec();
+    let mut inherited = None;
+    for (index, token) in actions.iter().copied().chain(std::iter::once(",")).enumerate() {
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.checked_sub(1)?,
+            "," if depth == 0 => {
+                let part = &actions[start..index];
+                let (&first, tail) = part.split_first()?;
+                start = index + 1;
+                let (add, mut field) = if matches_any(first, &["ADD", "DROP"]) {
+                    if inherited.is_some() && dialect == Dialect::SqlServer { return None }
+                    (first.eq_ignore_ascii_case("ADD"), tail)
+                } else if matches!(dialect, Dialect::Generic | Dialect::SqlServer) {
+                    (inherited?, part)
+                } else {
+                    return None;
+                };
+                if let [word, rest @ ..] = field && word.eq_ignore_ascii_case("COLUMN") {
+                    field = rest;
+                }
+                inherited = Some(add);
+                let (&column, tail) = field.split_first()?;
+                if !is_source_name(column) || matches_any(column, &[
+                    "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "KEY", "INDEX",
+                    "PARTITION", "IF", "ALTER", "RENAME", "MODIFY", "CHANGE",
+                ]) { return None }
+                let name = identifier_text(column);
+                let found = result.iter().position(|value| value.eq_ignore_ascii_case(&name));
+                if add {
+                    if found.is_some() || !is_source_name(tail.first()?) { return None }
+                    result.push(name.into_owned());
+                } else {
+                    if !tail.is_empty() { return None }
+                    result.remove(found?);
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then_some(result)
+}
+
 fn alter_table_schema(
     tables: &mut Cow<'_, TableSchema>,
     key: &str,
@@ -1507,6 +1558,12 @@ fn alter_table_schema(
 ) {
     let Some((name, columns)) = tables.get(key) else { return };
     let Some((&verb, mut fields)) = action.split_first() else { return };
+    if top_level_tokens(action.iter().copied()).any(|token| token == ",") {
+        let Some(next) = alter_column_list(columns, action, dialect) else { return };
+        let updated = (name.clone(), next);
+        tables.to_mut().insert(key.to_owned(), updated);
+        return;
+    }
     let explicit_column = fields.first().is_some_and(|token| token.eq_ignore_ascii_case("COLUMN"));
     if explicit_column {
         fields = &fields[1..];
@@ -4085,6 +4142,33 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
         let incomplete = format!("{statements} DROP VIEW reports.one,;");
         let result = batch_table_schema(&incomplete, &catalog, Dialect::PostgreSql);
         assert!(result.contains_key("reports.one"));
+    }
+
+    #[test]
+    fn vba_sql_multi_column_changes_are_atomic_and_follow_the_connection_dialect() {
+        use super::{Dialect, TableSchema, batch_table_schema};
+        let catalog = super::imported_table_schema("CREATE TABLE items (id INT, stale INT);");
+        let edits = "ALTER TABLE items ADD [unit price] DECIMAL(12,2), qty INT DEFAULT COALESCE(1,2);";
+        let apply = |sql: &str, dialect| -> TableSchema {
+            batch_table_schema(sql, &catalog, dialect).into_owned()
+        };
+        assert_eq!(apply(edits, Dialect::SqlServer)["items"].1, ["id", "stale", "unit price", "qty"]);
+        assert_eq!(apply(edits, Dialect::PostgreSql), catalog);
+        assert_eq!(apply(edits, Dialect::Sqlite), catalog);
+        let mixed = "ALTER TABLE items DROP COLUMN stale, ADD COLUMN amount NUMERIC(10,2);";
+        assert_eq!(apply(mixed, Dialect::PostgreSql)["items"].1, ["id", "amount"]);
+        assert_eq!(apply(mixed, Dialect::SqlServer), catalog);
+        for sql in [
+            "ALTER TABLE items ADD price INT, id INT;",
+            "ALTER TABLE items DROP COLUMN stale, missing;",
+            "ALTER TABLE items ADD price INT, other DECIMAL(8,2;",
+            "ALTER TABLE items ADD price INT,;",
+        ] {
+            assert_eq!(apply(sql, Dialect::SqlServer), catalog);
+        }
+        let source = format!("cn = \"Provider=MSOLEDBSQL;\"\nq = \"{edits} SELECT i.q FROM items i\"");
+        let caret = source.find("i.q ").unwrap() + 3;
+        assert_eq!(super::complete_with_schema(&source, caret, &catalog).unwrap().1, [("qty".into(), SuggestionKind::Column)]);
     }
 
     #[test]
