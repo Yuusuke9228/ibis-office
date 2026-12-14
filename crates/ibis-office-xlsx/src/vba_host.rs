@@ -1473,6 +1473,7 @@ impl WorkbookMacro {
             me: None,
             form: form.map(program_forms::Access::Borrowed),
             debugger,
+            observer: None,
             dialogs,
             pending_events: Vec::new(),
             form_scroll_callbacks: BTreeMap::new(),
@@ -1610,6 +1611,16 @@ fn boolean_control_value(value: Value) -> Result<Option<bool>, HostError> {
         Value::Null => None,
         _ => return Err(HostError::new(13, "Invalid Boolean control value")),
     })
+}
+
+// Live tracing observes an already-enabled event. Only an isolated debug run
+// uses the copy-specific restrictions and the worker's dialog channel.
+pub(crate) enum ExecutionMonitor<'a> {
+    Live(&'a mut (dyn ibis_vba::Debugger + 'static)),
+    Copy {
+        debugger: &'a mut (dyn ibis_vba::Debugger + 'static),
+        dialogs: &'a mut (dyn DebugDialogs + 'static),
+    },
 }
 
 pub(crate) enum WorkbookExecution<'a> {
@@ -1902,7 +1913,7 @@ impl WorkbookEventRuntime {
         workbook: Option<&mut WorkbookMacro>,
         enabled: &mut bool,
     ) -> Result<Evaluation, WorkbookMacroError> {
-        self.dispatch_inner(document, worksheet, execution, sheets, workbook, enabled, None, None)
+        self.dispatch_inner(document, worksheet, execution, sheets, workbook, enabled, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1914,9 +1925,13 @@ impl WorkbookEventRuntime {
         sheets: &mut BTreeMap<SlideId, WorkbookMacro>,
         workbook: Option<&mut WorkbookMacro>,
         enabled: &mut bool,
-        debugger: Option<&mut (dyn ibis_vba::Debugger + 'static)>,
-        dialogs: Option<&mut (dyn DebugDialogs + 'static)>,
+        monitor: Option<ExecutionMonitor<'_>>,
     ) -> Result<Evaluation, WorkbookMacroError> {
+        let (debugger, dialogs, observer) = match monitor {
+            None => (None, None, None),
+            Some(ExecutionMonitor::Live(trace)) => (None, None, Some(trace)),
+            Some(ExecutionMonitor::Copy { debugger, dialogs }) => (Some(debugger), Some(dialogs), None),
+        };
         let record_output = matches!(&execution, WorkbookExecution::Event { .. }
             | WorkbookExecution::CancellableEvent { .. } | WorkbookExecution::WorkbookCallback { .. }
             | WorkbookExecution::ConfirmedSheetDelete | WorkbookExecution::PivotUpdates(_)
@@ -2056,6 +2071,7 @@ impl WorkbookEventRuntime {
             saved_override: None,
             me: None,
             form: None,
+            observer,
             debugger,
             dialogs,
             pending_events: Vec::new(),
@@ -2605,6 +2621,7 @@ struct WorksheetHost<'a> {
     me: Option<ObjectHandle>,
     form: Option<program_forms::Access<'a>>,
     debugger: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
+    observer: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
     dialogs: Option<&'a mut (dyn DebugDialogs + 'static)>,
     pending_events: Vec<HostEvent>,
     form_scroll_callbacks: BTreeMap<u64, form_viewport::ScrollCallback>,
@@ -8556,6 +8573,7 @@ impl Host for WorksheetHost<'_> {
     fn debugger(&mut self) -> Option<&mut dyn ibis_vba::Debugger> {
         self.debugger
             .as_mut()
+            .or(self.observer.as_mut())
             .map(|debugger| &mut **debugger as &mut dyn ibis_vba::Debugger)
     }
 

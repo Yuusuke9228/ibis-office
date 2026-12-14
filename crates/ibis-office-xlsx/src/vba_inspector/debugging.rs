@@ -82,7 +82,7 @@ impl Observation {
             crate::vba_host::WorkbookExecution::Event {
                 procedures: self.event.procedures(), target, amend: self.event != LiveEvent::Selection,
             },
-            &mut events.sheets, events.workbook.as_mut(), &mut events.enabled, Some(&mut self.trace), None,
+            &mut events.sheets, events.workbook.as_mut(), &mut events.enabled, Some(crate::vba_host::ExecutionMonitor::Live(&mut self.trace)),
         ).map(|_| ()).map_err(|error| error.to_string())
     }
 
@@ -401,7 +401,7 @@ fn debug_event(
     events.runtime.dispatch_inner(
         document, target_sheet, entry,
         &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
-        Some(debugger), Some(dialogs),
+        Some(crate::vba_host::ExecutionMonitor::Copy { debugger, dialogs }),
     ).map(|evaluation| evaluation.immediate_output.join("\n")).map_err(|error| error.to_string())
 }
 
@@ -559,7 +559,7 @@ impl SlideEditor {
                             runner: &mut project, procedure: &procedure, form: None, arguments: &mut [],
                         },
                         &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
-                        Some(debugger), Some(dialogs),
+                        Some(crate::vba_host::ExecutionMonitor::Copy { debugger, dialogs }),
                     ).map_err(|error| error.to_string())?;
                     let _ = edits_sender.send(DebugEdits {
                         commands: events.runtime.take_debug_edits(),
@@ -1264,8 +1264,12 @@ mod tests {
             code_page: 1252, compiler_constants: Arc::default(), name: name.into(), kind: ModuleKind::Document,
             source: source.into(), draft: None, read_only: false, design: None, form_objects: None,
         };
+        let dir = tempfile::tempdir().unwrap();
         let modules = [module("Sheet1", r#"
 Private Sub Worksheet_SelectionChange(ByVal Target As Range)
+    Open "observed.txt" For Output As #1
+    Print #1, Target.Address
+    Close #1
     Debug.Print Target.Address
 End Sub
 Private Sub Worksheet_Calculate()
@@ -1281,6 +1285,7 @@ End Sub
 "#)];
         app.update(|cx| {
             home.update(cx, |editor, window, cx| {
+                editor.document.set_file(Some(dir.path().join("Live.xlsm").to_str().unwrap().into()));
                 editor.open_vba_inspector(window, cx);
                 let sheet = editor.current_slide;
                 editor.wb_mut().panels.vba_events = Some(super::super::build_workbook_events(
@@ -1296,6 +1301,7 @@ End Sub
             }).unwrap();
         });
         app.run_until_parked();
+        assert_eq!(std::fs::read_to_string(dir.path().join("observed.txt")).unwrap().trim(), "$C$3");
         app.update(|cx| {
             home.update(cx, |editor, window, cx| {
                 let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
@@ -1537,10 +1543,22 @@ End Sub
         }
     }
 
+    #[test]
+    fn vba_debugger_event_copy_still_rejects_file_output() {
+        assert_sheet_replay(
+            super::ReplayEvent::Calculate,
+            "Private Sub Worksheet_Calculate()\nOn Error Resume Next\nOpen \"observed.txt\" For Output As #1\nDebug.Print Err.Number\nEnd Sub",
+            "Private Sub Workbook_SheetCalculate(ByVal Sh As Object)\nDebug.Print \"book\"\nEnd Sub",
+            "70\nbook",
+        );
+    }
+
     fn assert_sheet_replay(event: super::ReplayEvent, sheet_code: &str, book_code: &str, expected: &str) {
         use ibis_doc_model::CellRange;
         let original = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let mut copy = Document::new(original.presentation().clone());
+        let dir = tempfile::tempdir().unwrap();
+        copy.set_file(Some(dir.path().join("Copy.xlsm").to_str().unwrap().into()));
         let sheet = copy.presentation().slides[0].id;
         let module = |name: &str, source: &str| Module {
             code_page: 1252,
@@ -1590,6 +1608,7 @@ End Sub
         let message = next();
         assert!(matches!(&message, DebugMessage::Finished(Ok(output))
             if output == expected), "{message:?}");
+        assert!(!dir.path().join("observed.txt").exists());
         let original = ibis_doc_model::sheet_calc::sheet_of_slide(&original.presentation().slides[0]).unwrap();
         assert!(original.cell(0, 25).is_none());
     }
