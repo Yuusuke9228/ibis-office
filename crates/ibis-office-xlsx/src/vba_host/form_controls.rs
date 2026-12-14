@@ -31,6 +31,7 @@ impl WorksheetHost<'_> {
             "forms.label.1" | "msforms.label.1" => (ControlKind::Label, "Label", 72., 18.),
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
             "forms.textbox.1" | "msforms.textbox.1" => (ControlKind::TextBox, "TextBox", 72., 18.),
+            "refedit.ctrl" => (ControlKind::RefEdit, "RefEdit", 108., 18.),
             "forms.image.1" | "msforms.image.1" => (ControlKind::Image, "Image", 72., 72.),
             "forms.tabstrip.1" | "msforms.tabstrip.1" => {
                 (ControlKind::TabStrip, "TabStrip", 144., 90.)
@@ -128,7 +129,7 @@ impl WorksheetHost<'_> {
             .collect::<Vec<_>>();
         let tab_stop = matches!(
             kind,
-            ControlKind::Button(_) | ControlKind::TextBox | ControlKind::Numeric(_)
+            ControlKind::Button(_) | ControlKind::TextBox | ControlKind::RefEdit | ControlKind::Numeric(_)
         ) || kind.toggles()
             || list.is_some()
             || tabs.is_some();

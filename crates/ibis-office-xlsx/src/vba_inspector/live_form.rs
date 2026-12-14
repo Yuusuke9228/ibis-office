@@ -7112,6 +7112,15 @@ End Sub
 Private Sub ChoiceCombo_Change()
     Range("C5") = Me.Controls("ChoiceCombo").Text
 End Sub
+Private Sub InjectRefEdit()
+    Dim picker As Object
+    Set picker = Me.Controls.Add("RefEdit.Ctrl", "RangePicker")
+    Range("A6") = TypeName(picker)
+    picker.Value = "$A$1"
+End Sub
+Private Sub RangePicker_Change()
+    Range("B6") = Me.Controls("RangePicker").Text
+End Sub
 "#,
         )
         .unwrap();
@@ -7339,6 +7348,21 @@ End Sub
                 CellValue::Text(value.into())
             );
         }
+        form.event(&mut document, "InjectRefEdit", &mut None).unwrap();
+        let picker = form.tab_target(Some(combo), false).unwrap();
+        let control = &form.model.controls[picker];
+        assert!(control.kind == ControlKind::RefEdit);
+        assert_eq!(control.input_text().as_deref(), Some("$A$1"));
+        form.control_action(
+            &mut document,
+            picker,
+            ControlAction::Text("$B$2:$C$3".into()),
+            &mut None,
+        )
+        .unwrap();
+        let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(5, 0).unwrap().text, "RefEdit");
+        assert_eq!(sheet.cell(5, 1).unwrap().text, "$B$2:$C$3");
     }
 
     #[test]
