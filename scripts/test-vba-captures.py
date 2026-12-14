@@ -23,6 +23,11 @@ def fixtures(root, windows):
         "MULTIPAGE_NATIVE_FIXTURE": forms / "ExcelDesignerFixture",
         "WINDOWS_RESAVE": forms / "DesignRoundTrip",
         "FORM_TEXT_COERCION_RESULT": geometry / f"FormText{short}",
+        "CLOSE_LIFETIME_EXCEL_RESULT": geometry / "CloseDispatchWin/CloseDriver",
+        "CLOSE_CANCEL_EXCEL_RESULT": geometry / "CloseCancelWin/CloseDriver",
+        "EXTERNAL_ADDRESS_EXCEL_RESULT": root / "range2/isolated/Sheet's Address",
+        "DEDUP_EVENTS_EXCEL_RESULT": geometry / f"DedupTarget{short}",
+        "OFFICE_ENUM_EXCEL_RESULT": geometry / f"OfficeEnums{short}",
         "CURRENT_REGION_EXCEL_RESULT": root / "range/RegionNativeWin",
         "RANGE_END_EXCEL_RESULT": root / "range/RangeEndNativeWin",
         "TYPE_OF_EXCEL_RESULT": root / "range/TypeOfNativeWin",
@@ -52,6 +57,12 @@ def fixtures(root, windows):
         "FORMAT_LENGTH_EXCEL_RESULT": geometry / f"LongMasks2{short}",
         "NAMED_COMPOUND_EXCEL_RESULT": geometry / f"CompoundNames2{short}",
     }
+    # The Windows scalar capture stops on index zero. Its separate nonzero
+    # probe has 16 results, while the Mac probe covers all 24 conversions.
+    if windows:
+        paths["DEDUP_NONZERO_EXCEL_RESULT"] = geometry / "DedupNonZeroWin"
+    else:
+        paths["DEDUP_COLUMNS_EXCEL_RESULT"] = geometry / "DedupKeys2Mac"
     return {"IBIS_VBA_" + key: path.with_suffix(".xlsm") for key, path in paths.items()}
 
 
