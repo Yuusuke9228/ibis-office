@@ -4977,9 +4977,9 @@ impl Run<'_> {
         receiver: Option<ObjectHandle>,
         arguments: &[Value],
     ) -> Result<Option<Value>, RuntimeError> {
-        let mut target = None;
+        let mut targets = Vec::new();
         let sessions = &self.sessions;
-        let mut accept = |name: &str| {
+        let mut resolve = |name: &str| {
             let key = name.to_lowercase();
             let mut matches = sessions.iter().enumerate().filter_map(|(index, session)| {
                 if !session.host_project_entries || session.module.code.private_module {
@@ -4991,18 +4991,42 @@ impl Run<'_> {
                 })?;
                 Some((index, entry))
             });
-            target = matches.next().filter(|_| matches.next().is_none());
-            target.is_some()
+            let target = matches.next().filter(|_| matches.next().is_none())?;
+            targets.push(target);
+            Some(targets.len() - 1)
         };
-        let values = self.host.evaluated_function_arguments(receiver, arguments, &mut accept)
-            .map_err(|error| self.host_error(error))?;
-        let (Some((index, entry)), Some(values)) = (target, values) else {
-            return Ok(None);
-        };
+        let mut calls = Vec::new();
+        self.host.evaluated_function_calls(receiver, arguments, &mut resolve, &mut |slot, values| {
+            calls.push((slot, values));
+        }).map_err(|error| self.host_error(error))?;
+        let mut results = Vec::new();
+        for (slot, mut values) in calls {
+            let &(index, entry) = targets.get(slot)
+                .ok_or_else(|| self.fail(1004, "Invalid worksheet function binding"))?;
+            for value in values.iter_mut().rev() {
+                if value.is_none() {
+                    *value = Some(results.pop().ok_or_else(|| self.fail(1004, "Missing nested function result"))?);
+                }
+            }
+            let result = self.invoke_evaluated_function(index, entry, values.into_iter().flatten())?;
+            results.push(result);
+        }
+        if results.len() > 1 {
+            return Err(self.fail(1004, "Unconsumed worksheet function result"));
+        }
+        Ok(results.pop())
+    }
+
+    fn invoke_evaluated_function(
+        &mut self,
+        index: usize,
+        entry: usize,
+        values: impl Iterator<Item = Value>,
+    ) -> Result<Value, RuntimeError> {
         let code = Rc::clone(&self.sessions[index].module.code);
         let procedure = &code.procedures[entry];
-        let mut args = Vec::with_capacity(values.len());
-        for (position, value) in values.into_iter().enumerate() {
+        let mut args = Vec::new();
+        for (position, value) in values.enumerate() {
             // A worksheet reference can bind as a Range or supply its default value.
             let scalar = procedure.parameters.get(position).is_some_and(|parameter| {
                 !matches!(parameter.declaration.kind, Type::Variant | Type::Object | Type::Class(_))
@@ -5013,7 +5037,7 @@ impl Run<'_> {
                 _ => Argument::Value(value),
             });
         }
-        self.with_project_module(index, procedure, args).map(Some)
+        self.with_project_module(index, procedure, args)
     }
 
     fn call_host_member(

@@ -73,39 +73,55 @@ impl WorksheetHost<'_> {
 
     // Only explicit VBA Evaluate requests can enter this path. Merely opening,
     // displaying or recalculating a workbook must never activate a VBA project.
-    pub(super) fn project_formula_arguments(
+    pub(super) fn project_formula_calls(
         &mut self,
         worksheet: SlideId,
         arguments: &[Value],
-        accept: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<Option<Vec<Value>>, HostError> {
+        resolve: &mut dyn FnMut(&str) -> Option<usize>,
+        emit: &mut dyn FnMut(usize, Vec<Option<Value>>),
+    ) -> Result<(), HostError> {
         if !matches!(arguments, [Value::Text(source)] if source.contains('(')) {
-            return Ok(None);
+            return Ok(());
         }
-        let Some(Expr::Call { name, args }) = evaluate_expression(arguments)? else {
-            return Ok(None);
-        };
+        if let Some(expr) = evaluate_expression(arguments)? {
+            self.plan_project_call(worksheet, &expr, resolve, emit)?;
+        }
+        Ok(())
+    }
+
+    fn plan_project_call(
+        &mut self,
+        worksheet: SlideId,
+        expr: &Expr,
+        resolve: &mut dyn FnMut(&str) -> Option<usize>,
+        emit: &mut dyn FnMut(usize, Vec<Option<Value>>),
+    ) -> Result<bool, HostError> {
+        let Expr::Call { name, args } = expr else { return Ok(false) };
+        // Leave built-ins (especially lazy IF branches) entirely to the calculation engine.
         if name.contains(['.', '!', '[', ']'])
-            || ibis_calc::functions::table::function_info(&name).is_some()
-            || ibis_calc::functions::lookup(&name).is_some()
+            || ibis_calc::functions::table::function_info(name).is_some()
+            || ibis_calc::functions::lookup(name).is_some()
             || self.staged.presentation().workbook.as_ref().is_some_and(|book| {
-                book.names.iter().any(|entry| entry.name.eq_ignore_ascii_case(&name))
+                book.names.iter().any(|entry| entry.name.eq_ignore_ascii_case(name))
             })
-            || !accept(&name)
         {
-            return Ok(None);
+            return Ok(false);
         }
+        let Some(slot) = resolve(name) else { return Ok(false) };
         let mut values = Vec::with_capacity(args.len());
-        for arg in &args {
+        for arg in args {
             values.push(if matches!(arg, Expr::Missing) {
-                Value::Missing
+                Some(Value::Missing)
+            } else if self.plan_project_call(worksheet, arg, resolve, emit)? {
+                None
             } else {
-                self.evaluate_parsed(worksheet, arg)?.ok_or_else(|| {
+                Some(self.evaluate_parsed(worksheet, arg)?.ok_or_else(|| {
                     HostError::new(1004, "Cannot resolve worksheet function argument")
-                })?
+                })?)
             });
         }
-        Ok(Some(values))
+        emit(slot, values);
+        Ok(true)
     }
 
     fn evaluate_parsed(&mut self, worksheet: SlideId, expr: &Expr) -> Result<Option<Value>, HostError> {
@@ -207,6 +223,30 @@ End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(run.immediate_output, ["15\t24", "$A$1:$B$2\t6", "True\tTrue", "3\t3", "15\t$B$1\tRange"]);
+    }
+
+    #[test]
+    fn vba_evaluate_nested_calls_preserve_argument_order_and_skip_inactive_if_branches() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private history As String
+Function Tag(ByVal n As Long) As Long
+    history = history & CStr(n)
+    Tag = n
+End Function
+Function JoinDigits(ByVal a As Long, ByVal b As Long) As Long
+    JoinDigits = a * 10 + b
+End Function
+Sub Probe()
+    Range("B1").Value2 = 2
+    Debug.Print Evaluate("JoinDigits(Tag(1),JoinDigits(Tag(B1),Tag(3)))"), history
+    Debug.Print [JoinDigits(Tag(4),Tag(5))], history
+    Debug.Print Worksheets(1).Evaluate("Tag(IF(TRUE,6,Tag(9)))"), history
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["33\t123", "45\t12345", "6\t123456"]);
     }
 
     #[test]

@@ -295,15 +295,17 @@ pub trait Host {
         Ok(None)
     }
 
-    /// Offer a top-level Evaluate call to the running project's public functions.
-    /// Hosts resolve sheet arguments only after the runtime accepts the name.
-    fn evaluated_function_arguments(
+    /// Plan explicit Evaluate calls in postorder, without running a project
+    /// while the host is borrowed. Only emit slots returned by resolve.
+    /// None consumes a nested result, Some(Value::Missing) omits a parameter.
+    fn evaluated_function_calls(
         &mut self,
         _receiver: Option<ObjectHandle>,
         _arguments: &[Value],
-        _accept: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<Option<Vec<Value>>, HostError> {
-        Ok(None)
+        _resolve: &mut dyn FnMut(&str) -> Option<usize>,
+        _emit: &mut dyn FnMut(usize, Vec<Option<Value>>),
+    ) -> Result<(), HostError> {
+        Ok(())
     }
 
     /// Receiver for an unqualified Excel Run call.

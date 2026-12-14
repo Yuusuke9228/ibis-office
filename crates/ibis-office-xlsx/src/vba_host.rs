@@ -8657,21 +8657,22 @@ impl Host for WorksheetHost<'_> {
         std::mem::take(&mut self.pending_events)
     }
 
-    fn evaluated_function_arguments(
+    fn evaluated_function_calls(
         &mut self,
         receiver: Option<ObjectHandle>,
         arguments: &[Value],
-        accept: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<Option<Vec<Value>>, HostError> {
+        resolve: &mut dyn FnMut(&str) -> Option<usize>,
+        emit: &mut dyn FnMut(usize, Vec<Option<Value>>),
+    ) -> Result<(), HostError> {
         let sheet = match receiver {
             None => self.worksheet,
             Some(APPLICATION_OBJECT) => self.active_worksheet,
             Some(object) => {
-                let Some(sheet) = self.bound_worksheet(object) else { return Ok(None) };
+                let Some(sheet) = self.bound_worksheet(object) else { return Ok(()) };
                 sheet
             }
         };
-        self.project_formula_arguments(sheet, arguments, accept)
+        self.project_formula_calls(sheet, arguments, resolve, emit)
     }
 
     fn application_run_receiver(&self) -> Option<ObjectHandle> {
