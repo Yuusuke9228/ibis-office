@@ -23,6 +23,37 @@ use windows::{
 
 use super::{ClockConventions, DateOrder, DigitGrouping, LocaleConventions, Separators};
 
+pub(super) fn boolean_picture(enabled: bool, style: &str) -> Option<String> {
+    use windows::{
+        Win32::System::{
+            Ole::{VarFormat, VARFORMAT_FIRST_DAY_SYSTEMDEFAULT, VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT,
+                VAR_FORMAT_NOSUBSTITUTE},
+            Variant::{VARIANT, VT_I4},
+        },
+        core::w,
+    };
+    let picture = match style {
+        "yes/no" => w!("Yes/No"),
+        "true/false" => w!("True/False"),
+        "on/off" => w!("On/Off"),
+        _ => return None,
+    };
+    let mut value = VARIANT::default();
+    // A scalar Long uses the VBA Boolean numeric representation and has
+    // no owned pointers. Pass only the three fixed Automation pictures.
+    let rendered = unsafe {
+        let data = &mut *value.Anonymous.Anonymous;
+        data.vt = VT_I4;
+        data.Anonymous.lVal = if enabled { -1 } else { 0 };
+        VarFormat(
+            &value, picture, VARFORMAT_FIRST_DAY_SYSTEMDEFAULT,
+            VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT, VAR_FORMAT_NOSUBSTITUTE,
+        )
+    }.ok()?;
+    let result = String::from_utf16(&rendered).ok()?;
+    (!result.is_empty() && !result.eq_ignore_ascii_case(style)).then_some(result)
+}
+
 pub(super) fn medium_date(serial: f64, hijri: bool) -> Option<String> {
     use windows::{
         Win32::System::{
@@ -311,6 +342,22 @@ mod tests {
         ] {
             assert_eq!(parse_hijri_adjustment(value), offset);
         }
+    }
+
+    #[test]
+    fn boolean_pictures_respect_the_profile_boundary() {
+        let explicit = "es-ES".parse().unwrap();
+        let regional = super::super::Regional::from_locale(Some(&explicit));
+        let system = super::super::Regional::from_system_locale(None);
+        for style in ["yes/no", "true/false", "on/off"] {
+            assert_eq!(regional.system_boolean_picture(true, style), None);
+            let yes = super::boolean_picture(true, style).unwrap();
+            let no = super::boolean_picture(false, style).unwrap();
+            assert_ne!(yes, no);
+            assert_eq!(system.system_boolean_picture(true, style), Some(yes));
+            assert_eq!(system.system_boolean_picture(false, style), Some(no));
+        }
+        assert_eq!(system.system_boolean_picture(false, "custom"), None);
     }
 
     #[test]

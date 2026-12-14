@@ -736,6 +736,14 @@ impl Regional {
     }
 
     #[cfg(windows)]
+    pub(crate) fn system_boolean_picture(&self, enabled: bool, style: &str) -> Option<String> {
+        if !self.overrides.as_ref()?.system_profile {
+            return None;
+        }
+        windows::boolean_picture(enabled, style)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn system_medium_date(&self, serial: f64) -> Option<String> {
         // OleAut32 always uses the user's locale. Never apply it to an
         // explicitly selected workbook locale or captured test profile.

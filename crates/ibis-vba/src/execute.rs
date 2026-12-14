@@ -8721,6 +8721,12 @@ impl Run<'_> {
                     .regional
                     .boolean(value)
                     .map_err(|fault| self.fault(fault))?;
+                #[cfg(windows)]
+                if self.host.windows_format_conventions()
+                    && let Some(rendered) = self.regional.system_boolean_picture(enabled, style)
+                {
+                    return Ok(Value::Text(rendered));
+                }
                 let (off, on) = match style {
                     "yes/no" => ("No", "Yes"),
                     "true/false" => ("False", "True"),
