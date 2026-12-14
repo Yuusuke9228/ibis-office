@@ -337,6 +337,30 @@ impl OpenWorkbooks {
         })
     }
 
+    pub(super) fn function_range(
+        &self,
+        handle: ObjectHandle,
+    ) -> Result<Option<super::worksheet_functions::FunctionRange<'_>>, HostError> {
+        let Some((book, ObjectKind::Range(index, areas, view))) = self.object(handle) else {
+            return Ok(None);
+        };
+        let opened = self.book(*book)?;
+        let sheet = sheet(opened, *index)?;
+        let model = opened.model.workbook.as_deref().expect("validated at open");
+        Ok(Some(super::worksheet_functions::FunctionRange {
+            source: super::RangeSheet::OpenWorkbook { book: *book, index: *index },
+            sheet,
+            reference: ibis_calc::formula::SheetRef {
+                first: model.sheets[*index].name.clone(),
+                last: None,
+                book: Some(opened.name.clone()),
+                path: None,
+            },
+            areas: Arc::clone(areas),
+            view: *view,
+        }))
+    }
+
     pub(super) fn range_operand(
         &self,
         handle: ObjectHandle,
@@ -1485,6 +1509,46 @@ End Sub"#, "Seed", &[]).unwrap();
 End Sub"#, "Query", &[]).unwrap();
         assert_eq!(output.immediate_output, [
             "True\tFalse", "True\tTrue\tFalse\t1", "True\tTrue\tFalse", "450", "91",
+        ]);
+        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_pass_qualified_external_ranges_to_worksheet_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut report = Document::new(source.presentation);
+        let sheet = report.presentation().slides[0].id;
+        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+    Range("A1") = 5
+    Range("A2") = 7
+    Range("B1") = 3
+    Range("B2") = 2
+End Sub"#, "Seed", &[]).unwrap();
+        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
+        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
+        let mut local = Document::new(blank(Kind::Workbook));
+        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
+        let id = local.presentation().slides[0].id;
+        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
+    Dim book As Workbook, data As Worksheet
+    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
+    Set data = book.Worksheets(1)
+    Range("A1:A2") = 100
+    Debug.Print WorksheetFunction.Sum(data.Range("A1:A2"), Range("A1"))
+    Debug.Print Application.Sum(data.Range("B1,A2"))
+    Debug.Print WorksheetFunction.SumProduct(data.Range("A1:A2"), data.Range("B1:B2"))
+    Debug.Print Application.Index(data.Range("A1:B2"), 2, 1)
+    Dim hit As Range
+    Set hit = Application.Index(data.Range("A1:A2,B1:B2"), 2, 1, 2)
+    Debug.Print hit.Address, hit.Value2, hit.Parent.Parent.Name
+    book.Close False
+    On Error Resume Next
+    Debug.Print Application.Sum(hit)
+    Debug.Print Err.Number
+End Sub"#, "Query", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "112", "10", "29", "7", "$B$2\t2\tData.xlsx", "91",
         ]);
         assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
     }
