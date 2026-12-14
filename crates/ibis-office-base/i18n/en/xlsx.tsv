@@ -3293,7 +3293,10 @@ xlsx.vba-form-disable-caption-wrap	Disable caption wrapping in copy
 xlsx.vba-form-focus-on-click-in-copy	Focus button on click in copy
 xlsx.vba-form-keep-focus-in-copy	Keep current focus on click in copy
 xlsx.vba-debug-change-on-copy	Debug Change event on copy
+xlsx.vba-debug-event-and-apply	Replay event and apply workbook edits
 xlsx.vba-debug-change-and-apply	Replay Change and apply workbook edits
+xlsx.vba-debug-selection-and-apply	Replay SelectionChange and apply workbook edits
+xlsx.vba-debug-calculate-and-apply	Replay Calculate and apply workbook edits
 xlsx.vba-debug-no-change-handler	The selected sheet has no Change handler.
 xlsx.vba-live-event-trace	Live event trace
 xlsx.vba-live-activate-next	Trace next Activate

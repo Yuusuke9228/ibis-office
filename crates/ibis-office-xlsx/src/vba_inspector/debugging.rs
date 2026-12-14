@@ -567,8 +567,8 @@ impl SlideEditor {
         self.start_inspected_debugger_entry(debugger::Launch::Continue, None, true, window, cx);
     }
 
-    pub(crate) fn debug_inspected_change_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(LiveEvent::Change), true, window, cx);
+    pub(crate) fn debug_inspected_event_and_apply(&mut self, event: LiveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(event), true, window, cx);
     }
 
     fn start_inspected_debugger_entry(
@@ -630,7 +630,7 @@ impl SlideEditor {
                     });
                     return;
                 }
-                None if matches!(event, LiveEvent::SelectionChange) => {
+                None if matches!(event, LiveEvent::SelectionChange) || (apply_edits && event == LiveEvent::Change) => {
                     panel.output.update(cx, |output, cx| {
                         output.set_value(text("xlsx.vba-debug-selection-target"), window, cx);
                     });
@@ -1921,6 +1921,61 @@ End Sub
         assert!(!dir.path().join("observed.txt").exists());
         let original = ibis_doc_model::sheet_calc::sheet_of_slide(&original.presentation().slides[0]).unwrap();
         assert!(original.cell(0, 25).is_none());
+    }
+
+    #[test]
+    fn vba_debug_replay_applies_selection_and_calculation_writes_as_one_undo() {
+        use super::LiveEvent;
+        for (event, argument, expression) in [
+            (LiveEvent::SelectionChange, "ByVal Target As Range", "Target.Row"),
+            (LiveEvent::Calculate, "", "2"),
+        ] {
+            let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+            let baseline = (document.presentation().clone(), None);
+            let mut copy = Document::new(baseline.0.clone());
+            let sheet = copy.presentation().slides[0].id;
+            let module = Module {
+                code_page: 1252, compiler_constants: Arc::default(), name: "Sheet1".into(),
+                kind: ModuleKind::Document,
+                source: format!(
+                    "Private Sub {}({argument})\nRange(\"A1\").Value2 = {expression}\nRange(\"B1\").Value2 = 3\nEnd Sub",
+                    event.procedures().0,
+                ),
+                draft: None, read_only: false, design: None, form_objects: None,
+            };
+            let (send, receive) = std::sync::mpsc::channel();
+            let (_run, messages) = debugger::start_run(
+                Default::default(), debugger::Launch::Continue,
+                move |debugger, dialogs| {
+                    let mut events = super::super::build_workbook_events(
+                        &[module], &[(sheet, "Sheet1".into())], None, &[], Default::default(),
+                    )?;
+                    events.runtime.capture_debug_edits();
+                    let target = ibis_doc_model::CellRange {
+                        first_row: 1, last_row: 1, first_column: 2, last_column: 2,
+                    };
+                    let output = super::debug_event(
+                        event, &mut copy, &mut events, sheet, vec![target], debugger, dialogs,
+                    )?;
+                    send.send(super::DebugEdits {
+                        commands: events.runtime.take_debug_edits(),
+                        result: copy.presentation().clone(),
+                        selection: events.runtime.selection(),
+                    }).unwrap();
+                    Ok(output)
+                },
+            ).unwrap();
+            let done = messages.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(matches!(done, DebugMessage::Finished(Ok(_))), "{done:?}");
+            assert_eq!(document.presentation(), &baseline.0);
+            super::apply_debug_edits(&mut document, &baseline, receive.try_recv().unwrap()).unwrap();
+            let cells = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+            assert_eq!(cells.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(2.));
+            assert_eq!(cells.cell(0, 1).unwrap().value, ibis_doc_model::CellValue::Number(3.));
+            assert_eq!(document.undo_len(), 1);
+            document.undo();
+            assert_eq!(document.presentation(), &baseline.0);
+        }
     }
 
     #[test]

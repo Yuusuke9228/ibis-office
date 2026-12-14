@@ -2475,13 +2475,27 @@ impl SlideEditor {
                                     }),
                             )
                             .child(
-                                crate::shell::chrome::action_button("vba-debug-change-and-apply")
-                                    .label(text("xlsx.vba-debug-change-and-apply"))
+                                crate::shell::chrome::action_button("vba-debug-event-and-apply")
+                                    .label(text("xlsx.vba-debug-event-and-apply"))
                                     .disabled(self.is_read_only() || panel.debug_run.is_some()
                                         || panel.live.is_some() || self.wb().panels.vba_events.is_none())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.debug_inspected_change_and_apply(window, cx);
-                                    })),
+                                    .dropdown_menu({
+                                        let owner = cx.entity().downgrade();
+                                        move |menu, window, cx| {
+                                            use debugging::LiveEvent;
+                                            let items: Vec<_> = [
+                                                ("xlsx.vba-debug-change-and-apply", LiveEvent::Change),
+                                                ("xlsx.vba-debug-selection-and-apply", LiveEvent::SelectionChange),
+                                                ("xlsx.vba-debug-calculate-and-apply", LiveEvent::Calculate),
+                                            ].into_iter().map(|(key, event)| {
+                                                crate::shell::chrome::MenuItem::tr(key)
+                                                    .on(move |this, window, cx| {
+                                                        this.debug_inspected_event_and_apply(event, window, cx);
+                                                    }).into()
+                                            }).collect();
+                                            crate::shell::chrome::fill_menu(menu.min_w(px(230.)), &items, &owner, window, cx)
+                                        }
+                                    }),
                             )
                             .child(
                                 crate::shell::chrome::action_button("vba-trace-live-change")

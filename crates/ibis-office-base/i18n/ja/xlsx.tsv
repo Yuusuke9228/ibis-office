@@ -3290,7 +3290,10 @@ xlsx.vba-form-disable-caption-wrap	コピーでキャプションの折り返し
 xlsx.vba-form-focus-on-click-in-copy	コピーではクリック時にボタンにフォーカス
 xlsx.vba-form-keep-focus-in-copy	コピーではクリック時にフォーカスを維持
 xlsx.vba-debug-change-on-copy	コピーでChangeイベントをデバッグ
+xlsx.vba-debug-event-and-apply	イベントを再現してブックに反映
 xlsx.vba-debug-change-and-apply	Changeを再現してブックに反映
+xlsx.vba-debug-selection-and-apply	SelectionChangeを再現してブックに反映
+xlsx.vba-debug-calculate-and-apply	Calculateを再現してブックに反映
 xlsx.vba-debug-no-change-handler	選択したシートにChangeイベントハンドラーがありません。
 xlsx.vba-live-event-trace	実行時のイベントトレース
 xlsx.vba-live-activate-next	次のActivateを記録
