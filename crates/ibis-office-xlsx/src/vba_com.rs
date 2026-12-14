@@ -759,7 +759,7 @@ fn automation_value_kind(owner: Option<&ITypeInfo>, ty: &TYPEDESC, depth: usize)
         let element = unsafe { ty.Anonymous.lptdesc.as_ref() }
             .ok_or_else(|| HostError::new(440, "Missing COM array element type"))?;
         let kind = automation_value_kind(owner, element, depth + 1)?;
-        automation_element_size(kind)
+        incoming_array_element(kind)
             .ok_or_else(|| HostError::new(13, "Unsupported writable COM array element"))?;
         return Ok(VARENUM(VT_ARRAY.0 | kind.0));
     }
@@ -1078,6 +1078,13 @@ unsafe fn supplied_writable_parameters(
         let ty = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
             .ok_or_else(|| HostError::new(440, "Missing COM output type"))?;
         let resolved = automation_value_kind(owner, ty, 0)?;
+        // Widen incoming-only wire types after Invoke. In/out arrays also
+        // require an exact encoder for the original element width.
+        if resolved.0 & VT_ARRAY.0 != 0 && flags & PARAMFLAG_FIN.0 != 0
+            && automation_element_size(VARENUM(resolved.0 & !VT_ARRAY.0)).is_none()
+        {
+            return Err(HostError::new(13, "Unsupported COM input array element"));
+        }
         let kind = if resolved.0 & VT_ARRAY.0 != 0 || matches!(
             resolved,
             VT_I1
@@ -2104,6 +2111,22 @@ mod tests {
                 Some(vec![(0, (VT_ARRAY.0 | VT_I4.0) as i16, true)])
             );
         }
+        let mut unsigned = TYPEDESC { vt: VT_UI4, ..Default::default() };
+        let mut unsigned_array = TYPEDESC {
+            vt: VT_SAFEARRAY, Anonymous: TYPEDESC_0 { lptdesc: &mut unsigned },
+        };
+        parameters[0].tdesc.Anonymous = TYPEDESC_0 { lptdesc: &mut unsigned_array };
+        function.lprgelemdescParam = parameters.as_mut_ptr();
+        assert_eq!(
+            unsafe { supplied_writable_parameters(None, &function, 1) }.unwrap(),
+            Some(vec![(0, (VT_ARRAY.0 | VT_UI4.0) as i16, true)])
+        );
+        parameters[0].Anonymous = ELEMDESC_0 { paramdesc: PARAMDESC {
+            wParamFlags: PARAMFLAG_FIN | PARAMFLAG_FOUT,
+            ..Default::default()
+        }};
+        function.lprgelemdescParam = parameters.as_mut_ptr();
+        assert_eq!(unsafe { supplied_writable_parameters(None, &function, 1) }.unwrap_err().number, 13);
         for count in [0, 3] {
             assert_eq!(
                 unsafe { supplied_writable_parameters(None, &function, count) }.unwrap(),

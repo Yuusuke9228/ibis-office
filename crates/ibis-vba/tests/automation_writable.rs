@@ -15,6 +15,7 @@ impl Host for Outputs {
         _: usize,
     ) -> Result<Vec<(usize, i16, bool)>, HostError> {
         Ok(match name {
+            "u32s" | "invalidu32s" => vec![(0, 8192 | 19, true)],
             "alias" => vec![(0, 3, false), (1, 3, true)],
             "outputs" | "failure" | "invalid" => vec![(0, 3, false), (1, 12, true)],
             "locked" => vec![(0, 3, false)],
@@ -42,6 +43,17 @@ impl Host for Outputs {
         references: &[Option<usize>],
         inputs: &[&Value],
     ) -> Result<(Value, Vec<Value>), HostError> {
+        if name == "u32s" || name == "invalidu32s" {
+            let (kind, item) = if name == "u32s" {
+                (20, Value::LongLong(4_294_967_295))
+            } else {
+                (3, Value::Long(-1))
+            };
+            let array = ibis_vba::VbaArray::from_typed_automation_values(
+                kind, vec![(-2, -2)], vec![item],
+            ).unwrap();
+            return Ok((Value::Empty, vec![Value::Array(Box::new(array))]));
+        }
         if name == "alias" {
             assert_eq!(references, [Some(0), Some(0)]);
             assert_eq!(inputs, [&Value::Long(5)]);
@@ -259,4 +271,24 @@ End Sub
         .invoke_with_host("Main", &[], &mut NoActivation)
         .unwrap();
     assert_eq!(result.immediate_output, ["429", "429"]);
+}
+
+#[test]
+fn unsigned_output_arrays_preserve_bounds_and_validate_before_writeback() {
+    let module = parse_module(r#"
+Sub Run()
+    Dim results As Variant
+    Probe.U32s results
+    Debug.Print VarType(results), LBound(results), results(-2)
+    On Error Resume Next
+    Probe.InvalidU32s results
+    Debug.Print Err.Number, results(-2)
+    Err.Clear
+    Dim wrong() As Long
+    Probe.U32s wrong
+    Debug.Print Err.Number
+End Sub
+"#).unwrap();
+    let result = module.load().unwrap().invoke_with_host("Run", &[], &mut Outputs).unwrap();
+    assert_eq!(result.immediate_output, ["8212\t-2\t4294967295", "13\t4294967295", "13"]);
 }

@@ -46,6 +46,19 @@ struct HostArguments<'a> {
 fn automation_reference_matches(value: &Value, kind: i16, output_only: bool) -> bool {
     // Automation's interface and native integer tags retain their pointer
     // types at the host boundary while mapping to the equivalent VBA type.
+    if kind & 8192 != 0 {
+        // SAFEARRAY wire types without a native VBA element subtype are
+        // decoded by the host into a wider typed array or a Variant array.
+        let element = match kind & !8192 {
+            13 => 9,
+            16 => 2,
+            18 | 22 => 3,
+            19 | 23 => 20,
+            10 | 14 | 21 => 12,
+            other => other,
+        };
+        return value.type_code() == (8192 | element) || (output_only && *value == Value::Empty);
+    }
     let kind = match kind {
         13 => 9, // IUnknown and IDispatch are both Object.
         16 => 2, // VT_I1 widens to Integer.
