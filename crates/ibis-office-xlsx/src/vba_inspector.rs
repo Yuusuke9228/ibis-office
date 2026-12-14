@@ -217,7 +217,7 @@ pub(crate) struct VbaInspector {
     breakpoints: crate::vba_editor::debugger::DebugSettings,
     debug_marks: debugging::InspectorMarks,
     workbook_module: Option<usize>,
-    loaded: Option<(usize, WorkbookMacro, references::ReferenceEnumNames)>,
+    loaded: Option<(usize, WorkbookMacro, references::ReferenceBindings)>,
     event_runtime: WorkbookEventRuntime,
     automation: Vec<ibis_vba::AutomationClass>,
     form_site: usize,
@@ -533,8 +533,8 @@ impl SlideEditor {
             .get(panel.selected)
             .map(|module| Arc::clone(&module.compiler_constants))
             .unwrap_or_default();
-        let types = project_types(&panel.modules, &panel.automation);
         let references = panel.completions.reference_bindings();
+        let types = project_types(&panel.modules, &references.with_interfaces(&panel.automation));
         let enum_sources: Vec<_> = panel
             .modules
             .iter()
@@ -1094,13 +1094,13 @@ impl SlideEditor {
         event_runtime.set_workbook_source(source);
         event_runtime.set_selection(selection.clone());
         let references = panel.completions.reference_bindings();
-        let reference_enums = references.enums.clone();
+        let reference_snapshot = references.clone();
         let runner = panel
             .loaded
             .take()
-            .filter(|(prior, runner, enums)| {
+            .filter(|(prior, runner, bindings)| {
                 *prior == index
-                    && enums == &reference_enums
+                    && bindings == &reference_snapshot
                     && runner.uses_reference_constants(&references.longs)
             })
             .map(|(_, runner, _)| Ok(runner))
@@ -1154,7 +1154,7 @@ impl SlideEditor {
                     panel.live.take();
                     panel.hidden_forms.clear();
                 }
-                panel.loaded = Some((index, runner, reference_enums));
+                panel.loaded = Some((index, runner, reference_snapshot));
             }
             result.map_err(|error| error.to_string())
         });
@@ -4293,7 +4293,7 @@ fn project_diagnostic_report(
     bindings: &[ibis_vba::AutomationClass],
     references: references::ReferenceBindings,
 ) -> ProjectDiagnosticReport {
-    let types = project_types(modules, bindings);
+    let types = project_types(modules, &references.with_interfaces(bindings));
     let (enums, messages) = project_enum_catalog(modules);
     let constants = project_constant_catalog_with_references(modules, &enums, &types, references);
     let mut report = ProjectDiagnosticReport {
@@ -4399,6 +4399,8 @@ fn compile_workbook_module_with_references(
     if let Some(issue) = issues.into_iter().next() {
         return Err(issue);
     }
+    let interfaces = references.with_interfaces(automation);
+    let automation = interfaces.as_ref();
     let reference_longs = references.longs.clone();
     let constants = project_constant_catalog_with_references(
         modules,
@@ -4931,6 +4933,8 @@ fn load_sheet_events(
     if let Some(issue) = issues.into_iter().next() {
         return Err(issue);
     }
+    let interfaces = references.with_interfaces(automation);
+    let automation = interfaces.as_ref();
     let reference_longs = references.longs.clone();
     let constants = project_constant_catalog_with_references(
         modules, &enums, &project_types(modules, automation), references,

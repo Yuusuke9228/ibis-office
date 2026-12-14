@@ -5561,6 +5561,9 @@ impl Run<'_> {
         } else if collection {
             (Rc::from("Collection"), Self::builtin_instance_module())
         } else if let Some(binding) = session.automation.get(name) {
+            if binding.program_id.is_empty() {
+                return Err(self.fail(429, "This Automation type does not support creation"));
+            }
             let program_id = Value::Text(binding.program_id.clone());
             let value = self.create_automation_object(&[program_id])?;
             return self.coerce(value, &Type::Class(name.into()));

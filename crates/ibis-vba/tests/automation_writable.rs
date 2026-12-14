@@ -223,3 +223,40 @@ End Sub
         .unwrap();
     assert_eq!(run.immediate_output, ["9\t1", "9\t3"]);
 }
+
+#[test]
+fn metadata_only_classes_never_request_host_activation() {
+    struct NoActivation;
+    impl Host for NoActivation {
+        fn global(&mut self, name: &str, _: &[Value]) -> Result<Option<Value>, HostError> {
+            assert_ne!(name, "createobject", "metadata cannot authorize activation");
+            Ok(None)
+        }
+    }
+
+    let class = ibis_vba::AutomationClass {
+        name: "Vendor.Widget".into(),
+        object_type: "Vendor.Widget".into(),
+        program_id: String::new(),
+    };
+    let module = parse_module(
+        r#"
+Sub Main()
+    Dim item As Vendor.Widget, lazy As New Vendor.Widget
+    On Error Resume Next
+    Set item = New Vendor.Widget
+    Debug.Print Err.Number
+    Err.Clear
+    Set item = lazy
+    Debug.Print Err.Number
+End Sub
+"#,
+    )
+    .unwrap();
+    let result = module
+        .load_with_bindings(&[], &[class])
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut NoActivation)
+        .unwrap();
+    assert_eq!(result.immediate_output, ["429", "429"]);
+}

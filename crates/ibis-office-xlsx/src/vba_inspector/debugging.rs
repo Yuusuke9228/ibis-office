@@ -2829,6 +2829,7 @@ End Sub
                 ReferenceBindings {
                     longs: constants,
                     enums: Arc::new(["vendormodes.mode".into(), "mode".into()].into()),
+                    ..Default::default()
                 },
             ),
         )

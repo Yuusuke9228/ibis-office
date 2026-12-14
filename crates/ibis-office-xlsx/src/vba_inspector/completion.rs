@@ -3999,9 +3999,20 @@ fn reference_binding_snapshot(context: &ModuleContext) -> super::references::Ref
             }
         }
     }
+    let mut objects = BTreeMap::new();
+    for catalog in context.references.iter().filter(|item| item.object_type) {
+        let name = catalog.name.to_lowercase();
+        let qualified = format!("{}.{}", catalog.library.to_lowercase(), name);
+        for key in [name, qualified.clone()] {
+            if reference_type(context, &key).is_some_and(|entry| std::ptr::eq(entry, catalog)) {
+                objects.insert(key, qualified.clone());
+            }
+        }
+    }
     super::references::ReferenceBindings {
         longs: values.into(),
         enums: enums.into(),
+        objects: objects.into(),
     }
 }
 
@@ -6935,6 +6946,7 @@ End Sub
             name: name.into(),
             priority,
             enumeration: false,
+            object_type: true,
             members: vec![CatalogMember {
                 name: member.into(),
                 detail: "Method (Code As Long) As String".into(),
@@ -7010,6 +7022,7 @@ End Sub
             name: "CompareMethod".into(),
             priority,
             enumeration: true,
+            object_type: false,
             library_id: CatalogLibraryId {
                 guid: priority as u128,
                 major: 1,
@@ -7078,6 +7091,7 @@ End Sub
                     lcid: 0,
                 },
                 enumeration: true,
+                object_type: false,
                 members: vec![CatalogMember {
                     name: "ModeText".into(),
                     detail: format!("Const As Long = {value}"),
@@ -7211,6 +7225,7 @@ End Sub
                 },
                 priority,
                 enumeration,
+                object_type: !enumeration,
                 members: vec![],
             });
         }
@@ -7229,6 +7244,36 @@ End Sub
             code_page: 1252,
             compiler_constants: Default::default(),
         };
+        let metadata_only = [module(
+            "Runner",
+            ModuleKind::Standard,
+            r#"
+Sub Check()
+    Dim first As ShadowedMode, qualified As Legacy.ShadowedMode
+    Set first = Nothing
+    Set qualified = first
+    Debug.Print first Is Nothing, qualified Is Nothing
+    On Error Resume Next
+    Set first = New Legacy.ShadowedMode
+    Debug.Print Err.Number
+End Sub
+"#,
+        )];
+        assert!(project_diagnostics_with_references(&metadata_only, &[], references.clone()).is_empty());
+        let mut bound = compile_workbook_module_with_references(
+            &metadata_only, 0, &[], references.clone(),
+        ).unwrap();
+        let mut book = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = book.presentation().slides[0].id;
+        let output = bound.invoke(&mut book, sheet, "Check", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["True\tTrue", "429"]);
+        let approved = [ibis_vba::AutomationClass {
+            name: "ShadowedMode".into(), object_type: "Trusted".into(), program_id: "Trusted.Mode".into(),
+        }];
+        let merged = references.with_interfaces(&approved);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].program_id, "Trusted.Mode");
+        assert!(merged[1].program_id.is_empty());
         let modules = [
             module(
                 "Runner",
@@ -7301,6 +7346,7 @@ End Function
             name: name.into(),
             priority,
             enumeration: false,
+            object_type: true,
             members: vec![CatalogMember {
                 name: member,
                 detail: "Property Get".into(),

@@ -77,6 +77,7 @@ pub(super) fn inspect_matching(
                         name,
                         priority,
                         enumeration: kind == TKIND_ENUM,
+                        object_type: matches!(kind, TKIND_COCLASS | TKIND_DISPATCH | TKIND_INTERFACE),
                         members,
                     }),
                 }));
@@ -168,6 +169,7 @@ pub(super) fn enum_catalog(
                 members,
                 priority: 0,
                 enumeration: true,
+                object_type: false,
             });
         }
         if cache.len() >= 16 {

@@ -10,10 +10,29 @@ mod ado;
 
 pub(super) type ReferenceEnumNames = Arc<BTreeSet<String>>;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct ReferenceBindings {
     pub longs: crate::vba_host::ReferenceConstants,
     pub enums: ReferenceEnumNames,
+    pub objects: Arc<std::collections::BTreeMap<String, String>>,
+}
+
+impl ReferenceBindings {
+    /// A browsed interface permits a typed declaration, never activation.
+    /// Preserve the host's explicit bindings and their creation policies.
+    pub(super) fn with_interfaces<'a>(
+        &self, approved: &'a [ibis_vba::AutomationClass],
+    ) -> std::borrow::Cow<'a, [ibis_vba::AutomationClass]> {
+        let mut result = std::borrow::Cow::Borrowed(approved);
+        for (name, object_type) in self.objects.iter() {
+            if !approved.iter().any(|class| class.name.eq_ignore_ascii_case(name)) {
+                result.to_mut().push(ibis_vba::AutomationClass {
+                    name: name.clone(), object_type: object_type.clone(), program_id: String::new(),
+                });
+            }
+        }
+        result
+    }
 }
 
 #[cfg(windows)]
@@ -26,6 +45,7 @@ pub(super) struct CatalogType {
     pub name: String,
     pub priority: usize,
     pub enumeration: bool,
+    pub object_type: bool,
     pub members: Vec<CatalogMember>,
 }
 
@@ -436,6 +456,7 @@ fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
                 name: name.into(),
                 priority,
                 enumeration: true,
+                object_type: false,
                 members: entries.iter().map(|&(name, value)| CatalogMember {
                     name: name.into(),
                     detail: format!("Const {name} As Long = {value}"),
@@ -1891,6 +1912,7 @@ End Sub"#;
                 name: "CompareMethod".into(),
                 priority: 1,
                 enumeration: true,
+                object_type: false,
                 library_id: CatalogLibraryId {
                     guid: 1,
                     major: 1,
