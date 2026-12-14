@@ -3300,6 +3300,7 @@ xlsx.vba-live-activate-next	次のActivateを記録
 xlsx.vba-live-deactivate-next	次のDeactivateを記録
 xlsx.vba-live-double-next	次のダブルクリックを記録
 xlsx.vba-live-right-next	次の右クリックを記録
+xlsx.vba-modal-resource	使用中のオブジェクトや開いているファイルをモーダル実行に引き継げません。ブックへの変更は適用していません。
 xlsx.vba-live-break-next	次のイベントで中断
 xlsx.vba-live-break-step	ステップ実行…
 xlsx.vba-live-into	ステップ イン

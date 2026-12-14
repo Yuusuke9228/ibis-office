@@ -3303,6 +3303,7 @@ xlsx.vba-live-activate-next	Trace next Activate
 xlsx.vba-live-deactivate-next	Trace next Deactivate
 xlsx.vba-live-double-next	Trace next double-click
 xlsx.vba-live-right-next	Trace next right-click
+xlsx.vba-modal-resource	This modal run cannot transfer live objects or open resources. No workbook edits were applied.
 xlsx.vba-live-break-next	Break on next event
 xlsx.vba-live-break-step	Step…
 xlsx.vba-live-into	Step Into

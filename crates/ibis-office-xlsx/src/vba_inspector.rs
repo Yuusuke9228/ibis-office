@@ -1083,10 +1083,14 @@ impl SlideEditor {
         // Retrying after Show fails could repeat writes or external actions.
         if dialogs_available
             && panel.live.is_none()
-            && panel.loaded.is_none()
+            && panel.modeless_forms.is_empty()
             && debugging::needs_modal_window(&panel.modules, index, name.trim())
         {
-            self.run_isolated_and_apply(window, cx);
+            if panel.loaded.is_some() {
+                self.run_loaded_modal(window, cx);
+            } else {
+                self.run_isolated_and_apply(window, cx);
+            }
             return;
         }
         let output = panel.output.clone();
@@ -4471,7 +4475,7 @@ fn compile_workbook_module_with_references(
             )
             .map_err(|error| format!("{}: {error}", module.name))?;
     } else {
-        runner.set_debug_module_name(&module.name);
+        runner.set_document_source(&module.name, module_source(module));
     }
     Ok(runner)
 }

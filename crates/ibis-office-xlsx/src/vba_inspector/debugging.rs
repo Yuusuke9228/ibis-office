@@ -824,25 +824,30 @@ impl SlideEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_inspected_debugger_entry(launch, None, false, window, cx);
+        self.start_inspected_debugger_entry(launch, None, false, false, window, cx);
     }
 
     pub(crate) fn debug_inspected_event_on_copy(
         &mut self, event: LiveEvent, window: &mut Window, cx: &mut Context<Self>,
     ) {
-        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(event), false, window, cx);
+        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(event), false, false, window, cx);
     }
 
     pub(crate) fn run_isolated_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_inspected_debugger_entry(debugger::Launch::Continue, None, true, window, cx);
+        self.start_inspected_debugger_entry(debugger::Launch::Continue, None, true, false, window, cx);
     }
 
     pub(crate) fn debug_inspected_event_and_apply(&mut self, event: LiveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(event), true, window, cx);
+        self.start_inspected_debugger_entry(debugger::Launch::Step, Some(event), true, false, window, cx);
+    }
+
+    pub(crate) fn run_loaded_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_inspected_debugger_entry(debugger::Launch::Continue, None, true, true, window, cx);
     }
 
     fn start_inspected_debugger_entry(
         &mut self, launch: debugger::Launch, event: Option<LiveEvent>, apply_edits: bool,
+        resume_loaded: bool,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if cfg!(target_family = "wasm") || self.is_read_only() {
@@ -861,6 +866,19 @@ impl SlideEditor {
         let baseline = apply_edits.then(|| {
             (document.presentation().clone(), document.file_path().map(str::to_owned))
         });
+        let mut resume_epoch = None;
+        let (variables_sender, variables_receiver) = std::sync::mpsc::channel();
+        let variables = if resume_loaded {
+            let Some(events) = self.wb().panels.vba_events.as_ref() else { return };
+            let Some(state) = events.runtime.dialog_variables(&events.sheets, events.workbook.as_ref(), events.enabled) else {
+                if let Some(panel) = self.wb().panels.vba_inspector.as_ref() {
+                    panel.output.update(cx, |output, cx| output.set_value(text("xlsx.vba-modal-resource"), window, cx));
+                }
+                return;
+            };
+            resume_epoch = Some(events.runtime.dispatch_epoch());
+            Some(state)
+        } else { None };
         let (edits_sender, edits_receiver) = std::sync::mpsc::channel();
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return;
@@ -947,9 +965,20 @@ impl SlideEditor {
                     events.runtime.set_code_names(workbook_name, names);
                     events.runtime.set_workbook_source(source);
                     events.runtime.set_selection(selection);
+                    if let Some(state) = variables {
+                        if !state.matches(&events.runtime, &events.sheets, events.workbook.as_ref()) {
+                            return Err(text("xlsx.vba-debug-apply-disabled").to_string());
+                        }
+                        state.restore(&events.runtime, &mut events.sheets, events.workbook.as_mut());
+                    }
                     let (output, edits) = run_isolated_procedure(
                         &mut document, sheet, &mut project, &mut events, &procedure, debugger, dialogs,
                     )?;
+                    if resume_loaded {
+                        let state = events.runtime.dialog_variables(&events.sheets, events.workbook.as_ref(), events.enabled)
+                            .ok_or_else(|| text("xlsx.vba-modal-resource").to_string())?;
+                        variables_sender.send(state).map_err(|_| text("xlsx.vba-debug-ended").to_string())?;
+                    }
                     let _ = edits_sender.send(edits);
                     Ok(output)
                 })
@@ -1010,7 +1039,25 @@ impl SlideEditor {
                             } else {
                                 edits_receiver.try_recv()
                                     .map_err(|_| text("xlsx.vba-debug-ended").to_string())
-                                    .and_then(|edits| apply_debug_edits(&mut this.document, baseline, edits))
+                                    .and_then(|edits| {
+                                        let variables = if let Some(epoch) = resume_epoch {
+                                            let state = variables_receiver.try_recv().map_err(|_| text("xlsx.vba-debug-ended").to_string())?;
+                                            let events = this.wb().panels.vba_events.as_ref().expect("checked project");
+                                            if events.runtime.dispatch_epoch() != epoch || events.enabled != live_events_enabled
+                                                || !state.matches(&events.runtime, &events.sheets, events.workbook.as_ref())
+                                            {
+                                                return Err(text("xlsx.vba-debug-apply-disabled").to_string());
+                                            }
+                                            Some(state)
+                                        } else { None };
+                                        let selected = apply_debug_edits(&mut this.document, baseline, edits)?;
+                                        if let Some(state) = variables {
+                                            let events = this.wb_mut().panels.vba_events.as_mut().expect("checked project");
+                                            events.enabled = state.enabled;
+                                            state.restore(&events.runtime, &mut events.sheets, events.workbook.as_mut());
+                                        }
+                                        Ok(selected)
+                                    })
                             };
                             match applied {
                                 Ok(selection) => {
@@ -1617,7 +1664,7 @@ pub(super) fn toolbar(
                         return;
                     }
                     this.start_inspected_debugger_entry(
-                        debugger::Launch::Step, None, true, window, cx,
+                        debugger::Launch::Step, None, true, false, window, cx,
                     );
                 })),
         );
@@ -2456,6 +2503,80 @@ End Sub
         assert!(super::needs_modal_window(&modules, main, "Main"));
         modules[main].draft = Some("Sub Main()\nRunDialog\nEnd Sub\nPrivate Sub RunDialog()\nEnd Sub".into());
         assert!(!super::needs_modal_window(&modules, main, "Main"));
+    }
+
+    #[test]
+    fn vba_loaded_modal_round_trips_shared_counter_static_and_enabled_state() {
+        use super::super::{inspect_project, writer, build_workbook_events, live_form::ModalFormAction};
+        use crate::vba_host::WorkbookExecution;
+        let bytes = writer::create_workbook_project(r#"
+Private counter As Long
+Sub Bump()
+    Static count As Long
+    count = count + 1
+    counter = counter + 5
+    Debug.Print counter, count
+End Sub
+Sub Main()
+    Bump
+    UserForm1.Show vbModal
+    Application.EnableEvents = False
+    Bump
+End Sub
+"#, "ThisWorkbook", &[]).and_then(writer::append_blank_form).unwrap();
+        let modules = inspect_project(bytes).unwrap();
+        let current = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+        let mut live = build_workbook_events(&modules, &[], None, &[], Default::default()).unwrap();
+        let mut runner = super::project_loader(&modules, current, Vec::new(), Default::default())().unwrap();
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let mut bump = |events: &mut super::super::WorkbookEvents| {
+            events.runtime.bind(&mut runner);
+            events.runtime.dispatch(
+                &mut document, sheet, WorkbookExecution::Procedure {
+                    runner: &mut runner, procedure: "Bump", form: None, arguments: &mut [],
+                }, &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
+            ).unwrap().immediate_output
+        };
+        assert_eq!(bump(&mut live), ["5\t1"]);
+        let epoch = live.runtime.dispatch_epoch();
+        let state = live.runtime.dialog_variables(&live.sheets, live.workbook.as_ref(), live.enabled).unwrap();
+        let drafts = super::project_drafts(&modules);
+        let loader = super::project_loader(&modules, current, Vec::new(), Default::default());
+        let (send, receive) = std::sync::mpsc::channel();
+        let (_run, messages) = debugger::start_run(
+            debugger::DebugSettings::default(), debugger::Launch::Continue,
+            move |debugger, dialogs| {
+                let mut copy = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+                let mut project = loader()?;
+                let mut events = build_workbook_events(&drafts(), &[], None, &[], Default::default())?;
+                assert!(state.matches(&events.runtime, &events.sheets, events.workbook.as_ref()));
+                state.restore(&events.runtime, &mut events.sheets, events.workbook.as_mut());
+                let (output, _) = super::run_isolated_procedure(
+                    &mut copy, sheet, &mut project, &mut events, "Main", debugger, dialogs,
+                )?;
+                send.send(events.runtime.dialog_variables(&events.sheets, events.workbook.as_ref(), events.enabled).unwrap()).unwrap();
+                Ok(output)
+            },
+        ).unwrap();
+        let next = || messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        let message = next();
+        let DebugMessage::UserForm { response, .. } = message else { panic!("{message:?}") };
+        response.send(ModalFormAction::Close).unwrap();
+        let result = next();
+        assert!(matches!(&result, DebugMessage::Finished(Ok(s)) if s == "10\t2\n15\t3"), "{result:?}");
+        let updated = receive.try_recv().unwrap();
+        assert!(updated.matches(&live.runtime, &live.sheets, live.workbook.as_ref()));
+        assert_eq!(live.runtime.dispatch_epoch(), epoch);
+        assert!(!updated.enabled);
+        updated.restore(&live.runtime, &mut live.sheets, live.workbook.as_mut());
+        assert_ne!(live.runtime.dispatch_epoch(), epoch);
+        assert_eq!(bump(&mut live), ["20\t4"]);
+        let mut changed = modules;
+        changed[current].draft = Some("Sub Bump()\nEnd Sub".into());
+        let changed = build_workbook_events(&changed, &[], None, &[], Default::default()).unwrap();
+        let saved = live.runtime.dialog_variables(&live.sheets, live.workbook.as_ref(), live.enabled).unwrap();
+        assert!(!saved.matches(&changed.runtime, &changed.sheets, changed.workbook.as_ref()));
     }
 
     #[test]

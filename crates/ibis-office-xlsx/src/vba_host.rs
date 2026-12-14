@@ -1183,6 +1183,7 @@ pub(crate) struct WorkbookMacro {
     project: BTreeMap<String, Session>,
     ranges: Rc<RefCell<RangeObjects>>,
     entry_source: Option<(String, Arc<str>)>,
+    document_source: Option<(String, Arc<str>)>,
     tracing: bool,
     project_trace: Option<ibis_vba::ExecutionTrace>,
     reference_constants: ReferenceConstants,
@@ -1273,13 +1274,15 @@ impl WorkbookMacro {
             project: BTreeMap::new(),
             ranges: Rc::default(),
             entry_source: None,
+            document_source: None,
             tracing: false,
             project_trace: None,
             reference_constants: Default::default(),
         })
     }
 
-    pub(crate) fn set_debug_module_name(&mut self, name: &str) {
+    pub(crate) fn set_document_source(&mut self, name: &str, source: &str) {
+        self.document_source = Some((name.to_lowercase(), Arc::from(source)));
         self.session.set_project_name(name);
     }
 
@@ -1690,6 +1693,7 @@ pub(crate) enum BoundFormInput {
 pub(crate) struct WorkbookEventRuntime {
     // A recompiled project can reuse range handles but must reject old worker results.
     generation: Rc<()>,
+    dispatch_epoch: Rc<std::cell::Cell<u64>>,
     pub(crate) reference_constants: ReferenceConstants,
     ranges: Rc<RefCell<RangeObjects>>,
     standards: Option<Rc<RefCell<StandardModules>>>,
@@ -1701,7 +1705,67 @@ struct StandardModules {
     sources: BTreeMap<String, Arc<str>>,
 }
 
+type RestoreVariables = Box<dyn FnOnce(&mut Session) + Send>;
+type ModuleState = ((String, Arc<str>), RestoreVariables);
+
+pub(crate) struct DialogVariables {
+    standards: BTreeMap<String, (Arc<str>, RestoreVariables)>,
+    sheets: BTreeMap<SlideId, ModuleState>,
+    workbook: Option<ModuleState>,
+    pub(crate) enabled: bool,
+}
+
+impl DialogVariables {
+    pub(crate) fn matches(&self, runtime: &WorkbookEventRuntime, sheets: &BTreeMap<SlideId, WorkbookMacro>, workbook: Option<&WorkbookMacro>) -> bool {
+        let Some(shared) = &runtime.standards else { return false };
+        let modules = shared.borrow();
+        self.standards.len() == modules.sessions.len()
+            && self.standards.iter().all(|(name, (src, _))| modules.sources.get(name) == Some(src) && modules.sessions.contains_key(name))
+            && self.sheets.len() == sheets.len()
+            && self.sheets.iter().all(|(id, (src, _))| sheets.get(id).and_then(|runner| runner.document_source.as_ref()) == Some(src))
+            && match (&self.workbook, workbook) {
+                (None, None) => true,
+                (Some((src, _)), Some(runner)) => runner.document_source.as_ref() == Some(src),
+                _ => false,
+            }
+    }
+
+    pub(crate) fn restore(self, runtime: &WorkbookEventRuntime, sheets: &mut BTreeMap<SlideId, WorkbookMacro>, workbook: Option<&mut WorkbookMacro>) {
+        let mut modules = runtime.standards.as_ref().expect("validated project").borrow_mut();
+        for (name, (_, restore)) in self.standards {
+            restore(modules.sessions.get_mut(&name).expect("validated module"));
+        }
+        for (id, (_, restore)) in self.sheets {
+            restore(&mut sheets.get_mut(&id).expect("validated worksheet").session);
+        }
+        if let (Some((_, restore)), Some(runner)) = (self.workbook, workbook) {
+            restore(&mut runner.session);
+        }
+        runtime.dispatch_epoch.set(runtime.dispatch_epoch.get().wrapping_add(1));
+    }
+}
+
 impl WorkbookEventRuntime {
+    pub(crate) fn dispatch_epoch(&self) -> u64 {
+        self.dispatch_epoch.get()
+    }
+
+    pub(crate) fn dialog_variables(
+        &self, sheets: &BTreeMap<SlideId, WorkbookMacro>, workbook: Option<&WorkbookMacro>, enabled: bool,
+    ) -> Option<DialogVariables> {
+        let state = self.standards.as_ref()?.try_borrow().ok()?;
+        let standards = state.sessions.iter().map(|(name, session)| {
+            let restore: RestoreVariables = Box::new(session.suspended_variables()?);
+            Some((name.clone(), (state.sources.get(name)?.clone(), restore)))
+        }).collect::<Option<_>>()?;
+        let capture = |runner: &WorkbookMacro| -> Option<ModuleState> {
+            Some((runner.document_source.clone()?, Box::new(runner.session.suspended_variables()?)))
+        };
+        let sheets = sheets.iter().map(|(&id, runner)| Some((id, capture(runner)?))).collect::<Option<_>>()?;
+        let workbook = match workbook { Some(runner) => Some(capture(runner)?), None => None };
+        Some(DialogVariables { standards, sheets, workbook, enabled })
+    }
+
     // Pending UI work must not keep a closed project alive or inherit a later grant.
     pub(crate) fn project_guard(&self) -> impl Fn(&Self) -> bool + use<> {
         let original = Rc::downgrade(&self.generation);
@@ -1711,6 +1775,7 @@ impl WorkbookEventRuntime {
     pub(crate) fn for_runner(runner: &WorkbookMacro) -> Self {
         Self {
             generation: Rc::default(),
+            dispatch_epoch: Rc::default(),
             ranges: Rc::clone(&runner.ranges),
             reference_constants: runner.reference_constants.clone(),
             standards: None,
@@ -1950,6 +2015,7 @@ impl WorkbookEventRuntime {
         enabled: &mut bool,
         monitor: Option<ExecutionMonitor<'_>>,
     ) -> Result<Evaluation, WorkbookMacroError> {
+        self.dispatch_epoch.set(self.dispatch_epoch.get().wrapping_add(1));
         let (debugger, dialogs, observer) = match monitor {
             None => (None, None, None),
             Some(ExecutionMonitor::Live(trace)) => (None, None, Some(trace)),
