@@ -3471,6 +3471,9 @@ fn assigned_object_kind(
 pub(super) struct FormConstants {
     names: BTreeMap<String, String>,
     modes: BTreeMap<String, bool>,
+    locals: BTreeMap<String, bool>,
+    assigned: BTreeMap<String, String>,
+    assigned_modes: BTreeMap<String, bool>,
 }
 
 impl FormConstants {
@@ -3517,18 +3520,70 @@ impl FormConstants {
         }
     }
 
+    // Track only explicitly typed procedure locals. A call can change a
+    // ByRef argument, so discard mutable facts at unknown statements.
+    pub(super) fn advance(&mut self, statement: &[TokenKind<'_>]) {
+        use TokenKind::{Number, Operator, Punctuation, Word};
+        let statement = match statement {
+            [] => return,
+            [Word(w), ..] if w.eq_ignore_ascii_case("Const") => return,
+            [Word(w), rest @ ..] if w.eq_ignore_ascii_case("Dim") => {
+                for declaration in rest.split(|token| matches!(token, Punctuation(','))) {
+                    if let [Word(name), Word(as_word), Word(ty)] = declaration
+                        && as_word.eq_ignore_ascii_case("As")
+                        && ["String", "Integer", "Long"].iter().any(|t| ty.eq_ignore_ascii_case(t))
+                    {
+                        self.locals.insert(name.to_lowercase(), ty.eq_ignore_ascii_case("String"));
+                    }
+                }
+                return;
+            }
+            [Word(w), rest @ ..] if w.eq_ignore_ascii_case("Let") => rest,
+            rest => rest,
+        };
+        if let [Word(name), Operator("="), expr @ ..] = statement {
+            let key = name.to_lowercase();
+            match self.locals.get(&key) {
+                Some(true) => {
+                    if let Some(text) = self.constant_text(expr) {
+                        self.assigned.insert(key, text);
+                        return;
+                    }
+                }
+                Some(false) => {
+                    let mode = match expr {
+                        [Number("0")] => Some(false),
+                        [Number("1")] => Some(true),
+                        [Word(word)] => self.modal(word),
+                        _ => None,
+                    };
+                    if let Some(mode) = mode {
+                        self.assigned_modes.insert(key, mode);
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
+        self.assigned.clear();
+        self.assigned_modes.clear();
+    }
+
     pub(super) fn modal(&self, word: &str) -> Option<bool> {
         match word.to_lowercase().as_str() {
             "vbmodal" => Some(true),
             "vbmodeless" => Some(false),
-            key => self.modes.get(key).copied(),
+            key => self.modes.get(key).or_else(|| self.assigned_modes.get(key)).copied(),
         }
     }
 
     pub(super) fn literal<'a>(&'a self, arg: &'a TokenKind<'_>) -> Option<&'a str> {
         match arg {
             TokenKind::Text(name) => Some(name),
-            TokenKind::Word(name) => self.names.get(&name.to_lowercase()).map(String::as_str),
+            TokenKind::Word(name) => {
+                let key = name.to_lowercase();
+                self.names.get(&key).or_else(|| self.assigned.get(&key)).map(String::as_str)
+            }
             _ => None,
         }
     }
@@ -3633,7 +3688,10 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
             if procedure.is_some() && start + first.range.start < cursor {
                 if label > 0 {
                     constructed.clear();
-                } else if is_word(first, "Set") || is_word(first, "Const") || !constructed.is_empty() {
+                    constants.assigned.clear();
+                    constants.assigned_modes.clear();
+                } else if is_word(first, "Set") || is_word(first, "Const") || is_word(first, "Dim")
+                    || !constants.locals.is_empty() || !constructed.is_empty() {
                     let statement: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
                     let shadowed = locals.contains_key("userforms")
                         || result.globals.contains_key("userforms") || result.procedures.contains_key("userforms");
@@ -3650,6 +3708,7 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
                             _ => None,
                         }
                     });
+                    constants.advance(&statement);
                 }
                 if label > 0 || ["If", "ElseIf", "Else", "End", "Select", "Case", "For", "Next",
                     "Do", "Loop", "While", "Wend", "GoTo", "GoSub", "Resume", "Return"]
@@ -6958,6 +7017,11 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
             ["Text", "TextAlign", "TextLength"]);
         assert!(suggest(&format!("Sub Main()\nConst prefix = \"User\"\n{computed}")).is_empty());
         let with_name = factory.replace("\"UserForm1\"", "formName");
+        let local = "Dim formName As String\nformName = \"User\"\nLet formName = formName & \"Form1\"";
+        assert_eq!(suggest(&format!("Sub Main()\n{local}\n{with_name}")), ["Text", "TextAlign", "TextLength"]);
+        for change in ["Mutate formName", "If flag Then formName = other", "formName = ReadName()"] {
+            assert!(suggest(&format!("Sub Main()\n{local}\n{change}\n{with_name}")).is_empty());
+        }
         assert_eq!(suggest(&format!("Sub Main()\nConst FormName As String = \"UserForm1\"\n{with_name}")), ["Text", "TextAlign", "TextLength"]);
         assert!(suggest(&format!("Sub A()\nConst FormName = \"UserForm1\"\nEnd Sub\nSub B()\n{with_name}")).is_empty());
         let alias = "Dim f As Object\nSet f = UserForm1\nf.DataCell.Val";

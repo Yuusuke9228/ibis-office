@@ -619,17 +619,17 @@ fn modal_calls(
     for statement in kinds.split(|kind| matches!(kind, EndLine | EndFile | Punctuation(':'))) {
         constants.record(statement);
     }
-    let created = |expr| {
-        if shadowed { return None; }
-        let name = constants.added_form(expr)?;
-        modules.iter().find(|m| m.kind == ModuleKind::Form && m.name.eq_ignore_ascii_case(&name))
-            .map(|m| m.name.as_str())
-    };
     let mut modal = false;
     let mut scopes = Vec::new();
     let mut constructed = std::collections::BTreeMap::new();
     let mut start = 0;
     for (pos, kind) in kinds.iter().enumerate() {
+        let created = |expr| {
+            if shadowed { return None; }
+            let name = constants.added_form(expr)?;
+            modules.iter().find(|m| m.kind == ModuleKind::Form && m.name.eq_ignore_ascii_case(&name))
+                .map(|m| m.name.as_str())
+        };
         if matches!(kind, EndLine | EndFile | Punctuation(':')) {
             let statement = &kinds[start..pos];
             super::completion::track_new_receiver(&mut constructed, statement, shadowed, &constants, |key| {
@@ -687,6 +687,7 @@ fn modal_calls(
                 }
                 _ => {}
             }
+            constants.advance(statement);
             start = pos + 1;
             continue;
         }
@@ -2548,6 +2549,11 @@ End Sub
                 ("Const which As String = \"UserForm1\", style As Long = vbModal\nUserForms.Add(which).Show style", true),
                 ("Const which = \"UserForm1\", aliasName = which, style = 1\nDim dlg As Object\nSet dlg = UserForms.Add(aliasName)\ndlg.Show style", true),
                 ("Const which = \"UserForm1\", style = vbModeless\nWith UserForms.Add(which)\n.Show style\nEnd With", false),
+                ("Dim key As String\nkey = \"User\" & \"Form1\"\nUserForms.Add(key).Show vbModal", true),
+                ("Dim key As String\nkey = \"UserForm1\"\nMutate key\nUserForms.Add(key).Show vbModal", false),
+                ("Dim style As Integer\nstyle = vbModal\nUserForm1.Show style", true),
+                ("Dim style As Long\nstyle = 1\nstyle = 0\nUserForm1.Show style", false),
+                ("Dim entry As String\nentry = \"O\" & \"ther\"\nApplication.Run entry", true),
                 ("UserForms.Add(dynamicName).Show vbModal", false),
                 ("Dim dlg As Object\nSet dlg = UserForm1\ndlg.Show", default),
                 ("Dim UserForm1 As Object, dlg As Object\nSet dlg = UserForm1\ndlg.Show vbModal", false),
