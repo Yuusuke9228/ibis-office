@@ -426,20 +426,36 @@ impl WorksheetHost<'_> {
             // zero if a formula has no previous numeric value.
             let mut seeds = Vec::new();
             let mut values = Vec::new();
-            for &(sheet, row, col) in pass.cells.iter().chain(pass.peers.values().flatten()) {
+            let mut budget = super::MAX_CELL_WRITES - self.writes;
+            for &key @ (sheet, row, col) in pass.cells.iter().chain(pass.peers.values().flatten()) {
                 let data = self.sheet(sheet)?;
-                if data.legacy_array_regions.contains_key(&(row, col))
-                    || data.spills.get(&(row, col)).is_some_and(|area| super::range_count(*area) > 1)
-                {
-                    return Err(HostError::new(1004, "Cannot iterate an array formula"));
+                let area = self.iteration_area(key)?;
+                let count = super::range_count(area) as usize;
+                budget = budget.checked_sub(count)
+                    .ok_or_else(|| HostError::new(7, "Iteration seed limit exceeded"))?;
+                let mut seed = Vec::with_capacity(count);
+                let mut needed = false;
+                for (r, c) in super::range_cells(&[area]) {
+                    let number = if let Some(CellValue::Number(n)) = data.cell(r, c).map(|cell| &cell.value) {
+                        *n
+                    } else {
+                        needed = true;
+                        self.iteration_seeds.get(&(sheet, r, c))
+                            .filter(|(formula, _)| data.cell(row, col).and_then(|cell| cell.formula.as_deref()) == Some(formula.as_str()))
+                            .map_or(0.0, |(_, value)| *value)
+                    };
+                    seed.push(Value::Double(number));
                 }
-                if !matches!(data.cell(row, col).map(|c| &c.value), Some(CellValue::Number(_))) {
-                    let key = (sheet, row, col);
-                    let previous = self.iteration_seeds.get(&key)
-                        .filter(|(formula, _)| data.cell(row, col).and_then(|c| c.formula.as_deref()) == Some(formula.as_str()))
-                        .map_or(0.0, |(_, value)| *value);
+                if needed {
                     seeds.push(key);
-                    values.push(Some(Value::Double(previous)));
+                    values.push(Some(if count == 1 {
+                        seed.pop().expect("one seed")
+                    } else {
+                        let rows = (area.last_row - area.first_row + 1) as i32;
+                        let cols = (area.last_column - area.first_column + 1) as i32;
+                        Value::Array(Box::new(super::VbaArray::matrix(rows, cols, seed)
+                            .ok_or_else(|| HostError::new(7, "Invalid iteration seed dimensions"))?))
+                    }));
                 }
             }
             if !seeds.is_empty() {
@@ -477,6 +493,18 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
+    fn iteration_area(&self, (sheet, row, col): (SlideId, u32, u32)) -> Result<ibis_doc_model::CellRange, HostError> {
+        let data = self.sheet(sheet)?;
+        let anchor = (row, col);
+        let area = data.legacy_array_regions.get(&anchor).copied()
+            .or_else(|| data.spills.get(&anchor).copied().filter(|&area| super::active_spill(data, anchor, area)))
+            .unwrap_or_else(|| corners(row, col, row, col));
+        if super::range_count(area) > super::MAX_CELL_WRITES as u64 {
+            return Err(HostError::new(7, "Iteration output limit exceeded"));
+        }
+        Ok(area)
+    }
+
     fn iteration_number(&self, (sheet, row, column): (SlideId, u32, u32)) -> Result<Option<f64>, HostError> {
         Ok(match self.sheet(sheet)?.cell(row, column).map(|cell| &cell.value) {
             Some(CellValue::Number(n)) => Some(*n),
@@ -493,15 +521,25 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(1004, "Incomplete project calculation"));
         }
         if let Some(mut cycle) = calculation.iteration.take() {
-            if matches!(results[0], None | Some(Value::Array(_))) {
-                return Err(HostError::new(1004, "Iteration requires a scalar formula result"));
+            if results[0].is_none() {
+                return Err(HostError::new(1004, "Missing iterative formula result"));
             }
             let cell = calculation.cells[0];
-            let old = self.iteration_number(cell)?;
-            // Gauss-Seidel order: each subsequent UDF sees this result.
+            let area = self.iteration_area(cell)?;
+            let previous = super::range_cells(&[area])
+                .map(|(r, c)| self.iteration_number((cell.0, r, c)))
+                .collect::<Result<Vec<_>, _>>()?;
+            // The anchor can converge while the rest of the array changes.
+            // Publish the entire region before the next formula reads it.
             self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results, &cycle.pass.cells)?;
-            let new = self.iteration_number(cell)?;
-            cycle.max_delta = cycle.max_delta.max(Iteration::delta(old, new));
+            if self.iteration_area(cell)? != area {
+                cycle.max_delta = f64::INFINITY;
+            } else {
+                for ((r, c), old) in super::range_cells(&[area]).zip(previous) {
+                    let new = self.iteration_number((cell.0, r, c))?;
+                    cycle.max_delta = cycle.max_delta.max(Iteration::delta(old, new));
+                }
+            }
             cycle.index += 1;
             self.calculate_iteration_peers(&mut cycle)?;
             if cycle.index == cycle.pass.cells.len() {
@@ -1038,6 +1076,33 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_project_iteration_observes_array_children_after_the_anchor_converges() {
+        for assignment in [r#"Range("A1:B1").FormulaArray"#, r#"Range("A1").Formula2"#] {
+            let mut document = Document::new(blank(Kind::Workbook));
+            let sheet = document.presentation().slides[0].id;
+            let source = r#"
+Private calls As Long
+Function AdvancingPair(ByVal n As Double) As Variant
+    calls = calls + 1
+    AdvancingPair = Array(n * 0, calls)
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Application.Iteration = True
+    Application.MaxIterations = 3
+    TARGET = "=AdvancingPair(A1)"
+    Application.CalculateFull
+    Debug.Print Range("A1").Value2, Range("B1").Value2, calls
+End Sub
+"#.replace("TARGET", assignment);
+            let run = run_workbook_macro(&mut document, sheet, &source, "Probe", &[]).unwrap();
+            assert_eq!(run.immediate_output, ["0\t3\t3"], "{assignment}");
+            assert!(document.undo());
+            assert!(document.redo());
+        }
     }
 
     #[test]
