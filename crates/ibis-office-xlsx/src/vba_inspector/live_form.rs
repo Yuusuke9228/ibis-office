@@ -399,15 +399,15 @@ fn forms_character(key: &Keystroke) -> Option<i16> {
     match key.key.as_str() {
         "backspace" => return Some(8),
         "escape" => return Some(27),
-        "tab" | "enter" | "delete" => return None,
+        "tab" | "enter" | "numpadenter" | "delete" | "left" | "right" | "up" | "down" => return None,
         _ => {}
     }
-    if key.modifiers.control
-        && !key.modifiers.alt
-        && let [byte] = key.key.as_bytes()
-        && byte.is_ascii_alphabetic()
-    {
-        return Some(i16::from(byte.to_ascii_uppercase() - b'@'));
+    if key.modifiers.control && !key.modifiers.alt {
+        return match key.key.as_bytes() {
+            [byte] if byte.is_ascii_alphabetic() => Some(i16::from(byte.to_ascii_uppercase() - b'@')),
+            [byte @ b'['..=b'_'] => Some(i16::from(byte - b'@')),
+            _ => None,
+        };
     }
     let [byte] = key.key_char.as_deref()?.as_bytes() else {
         return None;
@@ -3005,10 +3005,10 @@ impl SlideEditor {
     ) -> bool {
         use gpui_kit::EntityInputHandler as _;
 
-        if key.modifiers.alt || key.modifiers.control || key.modifiers.platform {
+        if key.modifiers.alt || key.modifiers.platform {
             return false;
         }
-        let Some(code) = forms_character(key).filter(|&code| form_text_key_code(code)) else {
+        let Some(code) = forms_character(key).filter(|&code| form_text_key_code(code) || key.modifiers.control || code == 27) else {
             return false;
         };
         let Some(form) = self.wb().panels.vba_inspector.as_ref()
@@ -4863,6 +4863,21 @@ pub(super) fn panel(form: &LiveForm, cx: &mut Context<SlideEditor>) -> SidebarPa
 #[cfg(test)]
 mod tests {
     #[test]
+    fn vba_form_key_press_maps_control_characters_and_excludes_navigation() {
+        let mut key = super::Keystroke { key: String::new(), key_char: Some("x".into()), modifiers: Default::default() };
+        key.modifiers.control = true;
+        for (name, expected) in [("a", 1), ("Z", 26), ("[", 27), ("\\", 28), ("]", 29), ("^", 30), ("_", 31)] {
+            key.key = name.into();
+            assert_eq!(super::forms_character(&key), Some(expected));
+        }
+        key.modifiers.control = false;
+        for name in ["tab", "enter", "numpadenter", "left", "right", "up", "down", "delete"] {
+            key.key = name.into();
+            assert_eq!(super::forms_character(&key), None);
+        }
+    }
+
+    #[test]
     fn vba_form_key_down_codes_match_vba_keyboard_constants() {
         let mappings = [
             ("shift", "Shift"), ("alt", "Menu"), ("control", "Control"),
@@ -5145,6 +5160,7 @@ Private Sub UserForm_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift A
 End Sub
 Private Sub MaskedEntry_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
     Range("L1").Value2 = Range("L1").Value2 & KeyAscii.Value & ";"
+    If KeyAscii.Value = 24 Then KeyAscii.Value = 0
     If KeyAscii.Value = 120 Then KeyAscii.Value = 0
     If KeyAscii.Value = 97 Then KeyAscii.Value = 90
     If KeyAscii.Value = 101 Then Err.Raise 5
@@ -5486,6 +5502,13 @@ End Sub
                     key: letter.into(), key_char: Some(letter.into()), modifiers: Modifiers::default(),
                 };
                 input.update(cx, |state, cx| state.set_selected_range(1..2, cx));
+                let mut cut = key("x");
+                cut.modifiers.control = true;
+                assert!(editor.modeless_form_key_press(&cut, window, cx));
+                let mut copy = key("c");
+                copy.modifiers.control = true;
+                assert!(!editor.modeless_form_key_press(&copy, window, cx));
+                assert_eq!(input.read(cx).selected_range(), 1..2);
                 assert!(editor.modeless_form_key_press(&key("x"), window, cx));
                 assert_eq!(input.read(cx).value().as_str(), "accept");
                 assert_eq!(input.read(cx).selected_range(), 1..2);
@@ -5517,7 +5540,7 @@ End Sub
                 assert!(previous_focus.is_focused(window));
                 let (_, sheet) = editor.current_sheet().unwrap();
                 // The failed event rolls its worksheet write back.
-                assert_eq!(sheet.cell(0, 11).unwrap().value, CellValue::Text("120;97;113;".into()));
+                assert_eq!(sheet.cell(0, 11).unwrap().value, CellValue::Text("24;3;120;97;113;".into()));
                 assert_eq!(sheet.cell(0, 12).unwrap().value, CellValue::Text("66:0;9:0;9:1;".into()));
             });
         }).unwrap();
