@@ -268,8 +268,10 @@ pub(super) fn render(
             let handled = if is_view_code(&event.keystroke) {
                 editor.show_selected_form_code(window, cx);
                 true
+            } else if event.keystroke.key == "escape" {
+                editor.cancel_form_design_drag(cx)
             } else {
-                event.keystroke.key == "escape" && editor.cancel_form_design_drag(cx)
+                editor.nudge_form_control(&event.keystroke, window, cx)
             };
             if handled {
                 window.prevent_default();
@@ -451,6 +453,43 @@ impl SlideEditor {
         }
         panel.form_canvas.in_front = true;
         panel.workspace.focus_designer(&panel.form_canvas.focus, window, cx);
+        cx.notify();
+        true
+    }
+
+    fn nudge_form_control(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_read_only() || !key.modifiers.control || key.modifiers.number_of_modifiers() != 1 {
+            return false;
+        }
+        let (dx, dy) = match key.key.as_str() {
+            "left" => (-1., 0.),
+            "right" => (1., 0.),
+            "up" => (0., -1.),
+            "down" => (0., 1.),
+            _ => return false,
+        };
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return false };
+        if panel.form_canvas.drag.is_some() || !panel.form_canvas.focus.is_focused(window) {
+            return false;
+        }
+        let Some(module) = panel.modules.get_mut(panel.selected).filter(|module| !module.read_only) else {
+            return false;
+        };
+        let Some(Ok(design)) = module.design.as_mut() else { return false };
+        let site = panel.form_site;
+        if design.sites.get(site).is_none_or(|site| site.depth != 0) {
+            return false;
+        }
+        let Some((left, top)) = design.position(site) else { return false };
+        match design.move_site(site, left + dx, top + dy) {
+            Ok(()) => panel.select_site(site, window, cx),
+            Err(error) => panel.output.update(cx, |output, cx| output.set_value(error, window, cx)),
+        }
         cx.notify();
         true
     }
@@ -641,6 +680,20 @@ mod tests {
                 panel.selected = 0;
                 assert!(panel.select_module(index, window, cx));
                 panel.code.update(cx, |code, cx| code.set_value("' unsaved", window, cx));
+                let before = panel.modules[index].design.as_ref().unwrap().as_ref().unwrap().bytes.clone();
+                let right = gpui_kit::Keystroke::parse("ctrl-right").unwrap();
+                let left = gpui_kit::Keystroke::parse("ctrl-left").unwrap();
+                assert!(!editor.nudge_form_control(&right, window, cx));
+                let start = point(px(20.), px(30.));
+                editor.begin_form_design_drag(0, 1., true, start, window, cx);
+                assert!(!editor.nudge_form_control(&right, window, cx));
+                assert!(editor.cancel_form_design_drag(cx));
+                assert!(editor.nudge_form_control(&right, window, cx));
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                assert_ne!(panel.modules[index].design.as_ref().unwrap().as_ref().unwrap().bytes, before);
+                assert!(editor.nudge_form_control(&left, window, cx));
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                assert_eq!(panel.modules[index].design.as_ref().unwrap().as_ref().unwrap().bytes, before);
                 editor.open_form_default_handler(0, window, cx);
                 let panel = editor.wb_mut().panels.vba_inspector.as_mut().unwrap();
                 let draft = panel.modules[index].draft.clone().unwrap();
