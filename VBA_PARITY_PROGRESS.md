@@ -20,7 +20,7 @@ They read results saved by Excel, and do not launch Excel.
 
 ### Current local regression baseline
 
-Code through `c12e55fe` has the following local regression evidence.
+Code through `b61fc079` has the following local regression evidence.
 
 - `8bdf2241`, `9beb0276`, `582a8e97` route direct modal Show, typed receivers and nested With scopes to the isolated dialog runner before executing a fresh macro. `1adcbc0b` follows local and unambiguous standard-module helper calls. Loaded sessions, dynamic dispatch and modeless combinations still need coverage. Do not retry a failed macro after side effects.
 - `0dcd7f83` covers localized Japanese and Dutch AMPM fallback and parsing.
@@ -46,16 +46,24 @@ Code through `c12e55fe` has the following local regression evidence.
 - a66b3d45 returns the fixed array range as Caller, respecting lower bounds, singleton axes and padding. 6d0be1f3 and 8f2a950c publish Formula2 results through the native spill path and preserve blockers and Undo. 55f0dcb3 writes and reopens an XLSM with project source and both array formula types, recompiles it and checks the returned values and regions in ibisOffice.
 - 9c853fe3 refreshes spill dependents after publication, excluding blocked cells while preserving references to cleared children after a shrink. c12e55fe bounds the external call planner before dispatch. The depth guard is a runtime resource limit, not a measured Excel limit.
 
+- 916d880e and a739b2fc resolve typed parameters and unshadowed default UserForms through Set aliases for member completion and fresh modal runs. The added tests include local shadowing, parenthesized aliases and explicit modeless calls. Keeping a preloaded project's live state across a modal interaction still requires work.
+- 2b17e9f5 applies abbreviated genitive months to the Medium Date fallback. Tests convert the result back into the same date with both punctuation conventions. 8613b7c8 accepts VT_I8 and VT_UI8 enum constants only within signed Long bounds. The new Windows test was cross-checked by the compiler only.
+- 010990cb applies [Chart.ApplyDataLabels](https://learn.microsoft.com/en-us/office/vba/api/excel.chart.applydatalabels) to the chart in a single undoable edit and supports pie leader lines. 12f824f9 adds [ShowLegendKey](https://learn.microsoft.com/en-us/office/vba/api/excel.datalabel.showlegendkey) with per-point overrides, marker colors and OOXML round trips. The first test had no data points. It failed with 1004 until the fixture supplied A1 and A2. The unchanged assertions passed in parity-keys-retry.log.
+- b61fc079 implements [DataLabels.AutoText](https://learn.microsoft.com/en-us/office/vba/api/excel.datalabels.autotext) and the ApplyDataLabels argument. The VBA regression checks a mixture of custom and generated text, freezes the captions, changes the source, saves, reopens and restores automatic captions. Native Excel comparison of these chart operations and visual label placement is pending.
+- Additional render suite (parity-legend-render.log) had 110 passes, two failures and no ignored tests. The Korean line break at 10.07 em in rich_text.rs differed from the test, and tasks/doc/m54-marked/word-p3-4-all-chars.tsv required by vertical_text.rs was absent in all three local checkouts. Neither file was modified. The marker test passed. Restore the original TSV from the Word PDF comparison dataset for issue 54 before rerunning the full render suite.
+
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
-| ibis-vba | 410 | 0 | 0 | parity-caller-test.log |
+| ibis-vba | 410 | 0 | 0 | parity-medium-fallback-test.log |
 | Document model dirty_calculation | 10 | 0 | 0 | parity-block-model.log |
-| XLSX vba_ filter | 987 | 0 | 48 | parity-blocked-filter.log |
-| XLSX full default | 1,146 | 0 | 48 | parity-blocked-xlsx.log |
-| XLSX including opt-ins, saved Mac profile | 1,194 | 0 | 0 | parity-blocked.log |
-| XLSX including opt-ins, saved Windows profile | 1,194 | 0 | 0 | parity-blocked.log |
+| Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
+| Render full suite | 110 | 2 | 0 | parity-legend-render.log |
+| XLSX vba_ filter | 990 | 0 | 48 | parity-chart-labels-filter.log |
+| XLSX full default | 1,149 | 0 | 48 | parity-chart-labels-xlsx.log |
+| XLSX including opt-ins, saved Mac profile | 1,197 | 0 | 0 | parity-chart-labels.log |
+| XLSX including opt-ins, saved Windows profile | 1,197 | 0 | 0 | parity-chart-labels.log |
 
-The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-caller-lint.log`, `parity-blocked-arm.log`, `parity-blocked-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-medium-fallback-lint.log`, `parity-chart-labels-arm.log`, `parity-chart-labels-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
@@ -260,7 +268,7 @@ with the alias; its former qualifier was rejected. See `forms4/reference-alias.l
   - IconSetCondition now creates real rules, exposes built-in icon sets, reads and edits thresholds and icon choices, and supports reversed order and icon-only display. New and edited paired icon rules store their extended settings in the worksheet x14 extension with a legacy fallback. The regression source covers a customized extended set and replacing it after reopening. Imported x14-only rules, default criteria and native Excel behavior remain open. See [IconSetCondition](https://learn.microsoft.com/en-us/office/vba/api/excel.iconsetcondition) and [MS-XLSX Worksheet](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/07d607af-5618-4ca2-b683-6a78dc0d9627).
   - Shapes.AddPicture inserts an embedded image with its original dimensions or named sizing arguments and saves the actual media and drawing. The model applies insertion and media creation together for Undo. File access uses the existing workbook permission and rejects unsupported linked pictures. See [Shapes.AddPicture](https://learn.microsoft.com/en-us/office/vba/api/excel.shapes.addpicture).
   - `Series.Points` returns individual points and an enumerable collection. `Point.Format.Fill` supports solid colors and transparency on ordinary worksheet charts. The XLSX writer updates only the selected point fills and keeps other point metadata. Additional point formatting and native Excel comparisons remain open. See [Series.Points](https://learn.microsoft.com/en-us/office/vba/api/excel.series.points).
-  - Series.ApplyDataLabels creates chart labels in the existing model and XLSX writer. VBA can edit the collection's value, category, series and percentage flags, separator, number format, source linkage and position, and can remove all labels. Regression sources cover save/reopen. Individual data labels and bubble-size labels have since been added. Leader lines, legend keys and native comparison remain open.
+  - Series.ApplyDataLabels creates chart labels in the existing model and XLSX writer. VBA can edit the collection's value, category, series and percentage flags, separator, number format, source linkage and position, and can remove all labels. Regression sources cover save/reopen. Individual data labels and bubble-size labels have since been added. See the later pie leader-line and legend-key work above. Native comparison remains open.
   - The Names manager and VBA Name.Name use a same-scope rename transaction. Formula rewriting respects sheet-local names and LET/LAMBDA bindings. XLSX edits the original name record to retain its metadata. Rename requests that would introduce binding collisions are rejected. Macro recording captures supported name creates, deletes and renames and single-cell hyperlinks, retaining name visibility and hyperlink tooltips. Native validation and recorder coverage for scope changes remain open. See [Name.Name](https://learn.microsoft.com/en-us/office/vba/api/excel.name.name).
   - Workbook-local Application.Run resolves public macros in the active project. Application.OnTime can schedule and cancel trusted local procedures and defers callbacks during modal dialogs, cell edits and debugging. Cross-workbook calls and Excel comparisons remain open.
   - VBA row AutoFit shares the grid’s height rules and uses estimated font line heights and wrapping without the UI text system. In-workbook Worksheet.Copy supports explicit placement and independent copies of standard shapes, lines, text boxes and embedded pictures. It preserves supported drawing properties and creates distinct shape identities. Drawing groups with unsupported native metadata, worksheet VBA modules and copies into another workbook remain open. Typography, wrapped text and native copy comparisons remain pending.
