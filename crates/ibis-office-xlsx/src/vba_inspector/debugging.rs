@@ -611,11 +611,10 @@ fn modal_calls(
     modules: &[Module], source: &str, offset: usize, follow: &mut dyn FnMut(Option<&str>, &str),
 ) -> Option<bool> {
     use ibis_vba::TokenKind::{EndFile, EndLine, Number, Operator, Punctuation, Word};
-    let (body, bindings) = super::completion::procedure_receivers(source, offset)?;
+    let (body, bindings, mut constants) = super::completion::procedure_receivers(source, offset)?;
     let tokens = ibis_vba::tokenize(&source[body]).ok()?;
     let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
     let shadowed = bindings.contains_key("userforms");
-    let mut constants = super::completion::FormConstants::default();
     for statement in kinds.split(|kind| matches!(kind, EndLine | EndFile | Punctuation(':'))) {
         constants.record(statement);
     }
@@ -2516,6 +2515,21 @@ End Sub
         use super::super::{inspect_project, writer};
         let bytes = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[])
             .and_then(writer::append_blank_form).unwrap();
+        let mut project = inspect_project(bytes.clone()).unwrap();
+        let owner = project.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+        for (parameter, expected) in [("", true), ("key As String", false), ("mode As Long", false)] {
+            let source = format!("Private Const key = \"UserForm1\"\nPublic Const mode = vbModal\nSub Main({parameter})\nUserForms.Add(key).Show mode\nEnd Sub");
+            project[owner].draft = Some(source.clone());
+            let found = super::modal_calls(&project, &source, source.find("UserForms.Add").unwrap(), &mut |_, _| {});
+            // An unknown mode has no static answer, while an unknown
+            // receiver contributes no confirmed modal call.
+            if parameter == "mode As Long" {
+                assert_eq!(found, None);
+            } else {
+                assert_eq!(found, Some(expected), "{parameter}");
+            }
+            assert_eq!(super::needs_modal_window(&project, owner, "Main"), expected, "{parameter}");
+        }
         for default in [true, false] {
             let mut modules = inspect_project(
                 writer::set_form_show_modal(bytes.clone(), "UserForm1", default).unwrap(),

@@ -3167,6 +3167,7 @@ impl Symbol {
 
 #[derive(Default)]
 struct Symbols {
+    module_constants: FormConstants,
     globals: BTreeMap<String, Symbol>,
     procedures: BTreeMap<String, Symbol>,
     property_writers: PropertyWriters,
@@ -3250,8 +3251,12 @@ pub(super) fn procedure_body_at(source: &str, cursor: usize) -> Option<Range<usi
 pub(super) fn procedure_receivers(
     source: &str,
     cursor: usize,
-) -> Option<(Range<usize>, BTreeMap<String, Option<String>>)> {
-    let scope = symbols(source, cursor);
+) -> Option<(Range<usize>, BTreeMap<String, Option<String>>, FormConstants)> {
+    let mut scope = symbols(source, cursor);
+    for key in scope.locals.keys() {
+        scope.module_constants.names.remove(key);
+        scope.module_constants.modes.remove(key);
+    }
     let bindings = scope.globals.into_iter().chain(scope.locals).map(|(key, symbol)| {
         let class = match symbol.kind {
             Some(ReceiverType::Class(name)) => Some(name),
@@ -3259,7 +3264,7 @@ pub(super) fn procedure_receivers(
         };
         (key, class)
     }).collect();
-    Some((scope.procedure_body?, bindings))
+    Some((scope.procedure_body?, bindings, scope.module_constants))
 }
 
 fn kind_after_as(tokens: &[&Token<'_>], index: usize) -> Option<ReceiverType> {
@@ -3467,7 +3472,7 @@ fn assigned_object_kind(
 
 // Keep constant substitution local to a procedure. Reading arbitrary
 // expressions here would execute user code while the editor is typing.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct FormConstants {
     names: BTreeMap<String, String>,
     modes: BTreeMap<String, bool>,
@@ -3855,7 +3860,7 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
                     if start + first.range.start < cursor {
                         inferred.clear();
                         constructed.clear();
-                        constants = FormConstants::default();
+                        constants = result.module_constants.clone();
                     }
                     locals.clear();
                 }
@@ -3879,6 +3884,10 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
             }
             let dim = declaration.is_some_and(|token| is_word(token, "Dim"));
             let constant = declaration.is_some_and(|token| is_word(token, "Const"));
+            if procedure.is_none() && constant {
+                let declaration = tokens[head..].iter().map(|t| t.kind.clone()).collect::<Vec<_>>();
+                result.module_constants.record(&declaration);
+            }
             if head == 0 && !is_procedure && !dim && !constant {
                 continue;
             }
@@ -3908,6 +3917,11 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
                         })
                     });
                 if let Some(mut symbol) = Symbol::from_token(name, start, kind) {
+                    if procedure.is_some() && !constant && start + first.range.start < cursor {
+                        let key = symbol.name.to_lowercase();
+                        constants.names.remove(&key);
+                        constants.modes.remove(&key);
+                    }
                     symbol.public = public_field;
                     if symbol.kind.is_some() {
                         target.insert(symbol.name.to_lowercase(), symbol);
@@ -5951,8 +5965,9 @@ fn callback_literal(source: &str, offset: usize) -> Option<(Range<usize>, String
     }
     let mut constants = FormConstants::default();
     if tokens[from..end].iter().any(|t| matches!(t.kind, Word(_)))
-        && let Some(body) = procedure_body_at(source, offset)
+        && let Some((body, _, module_constants)) = procedure_receivers(source, offset)
     {
+        constants = module_constants;
         let body_start = body.start;
         let input = tokenize(&source[body]).ok()?;
         let separators = |token: &ibis_vba::Token<'_>| matches!(
@@ -7047,6 +7062,10 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
         let numeric = factory.replace("\"UserForm1\"", "\"UserForm\" + 1");
         assert!(suggest(&format!("Sub Main()\n{numeric}")).is_empty());
         let with_name = factory.replace("\"UserForm1\"", "formName");
+        let module_key = "Private Const formName As String = \"UserForm1\"\nSub Main()";
+        assert_eq!(suggest(&format!("{module_key}\n{with_name}")), ["Text", "TextAlign", "TextLength"]);
+        assert!(suggest(&format!("{module_key}\nDim formName As String\n{with_name}")).is_empty());
+        assert!(suggest(&format!("Public Const formName = \"UserForm1\"\nSub Main(formName As String)\n{with_name}")).is_empty());
         let local = "Dim formName As String\nformName = \"User\"\nLet formName = formName & \"Form1\"";
         assert_eq!(suggest(&format!("Sub Main()\n{local}\n{with_name}")), ["Text", "TextAlign", "TextLength"]);
         for change in ["Mutate formName", "If flag Then formName = other", "formName = ReadName()"] {
