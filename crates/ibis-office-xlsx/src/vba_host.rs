@@ -2639,6 +2639,11 @@ impl SelectionHistory {
     }
 
     fn push_origin(&mut self, origin: SelectionOrigin) {
+        // Expired snapshots must not evict valid local entries from the
+        // four most recent destinations.
+        self.0.retain(|entry| !matches!(entry,
+            SelectionOrigin::External(_, owner) if owner.strong_count() == 0
+        ));
         self.0.push_front(origin);
         self.0.truncate(PREVIOUS_SELECTION_LIMIT);
     }
@@ -4378,7 +4383,14 @@ impl WorksheetHost<'_> {
         use ibis_calc::formula::{Expr, parse, r1c1_reference_to_a1};
         let worksheet = self.active_worksheet;
         let active = self.ranges.opened_workbooks.active;
-        let reference = if active.is_none() { self.defined_range_on(worksheet, address)? } else { None };
+        let reference = if let Some(book) = active {
+            if let Some(handle) = self.ranges.opened_workbooks.goto_name(book, address)? {
+                return Ok(handle);
+            }
+            None
+        } else {
+            self.defined_range_on(worksheet, address)?
+        };
         let (worksheet, areas) = if let Some(reference) = reference {
             reference
         } else {
@@ -5175,7 +5187,8 @@ impl WorksheetHost<'_> {
             .retain(|entry| !matches!(entry, SelectionOrigin::Local(range) if range.worksheet == sheet));
         if self
             .last_goto
-            .is_some_and(|handle| self.range(handle).is_err())
+            .is_some_and(|handle| self.range(handle).is_err()
+                && self.ranges.opened_workbooks.range_owner(handle).is_none())
         {
             self.last_goto = None;
         }

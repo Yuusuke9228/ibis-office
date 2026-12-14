@@ -450,6 +450,26 @@ impl OpenWorkbooks {
         Some(Arc::downgrade(&self.book(*book).ok()?.model))
     }
 
+    pub(super) fn goto_name(
+        &mut self, book: ObjectHandle, name: &str,
+    ) -> Result<Option<ObjectHandle>, HostError> {
+        let state = self.book(book)?;
+        let model = state.model.workbook.as_deref().expect("validated at open");
+        let active = state.active_tab.unwrap_or(model.active_tab);
+        let Some(entry) = range_name_in_scope(model, Some(active), name) else {
+            return Ok(None);
+        };
+        let context = model.sheets.get(active).and_then(|tab| tab.worksheet_id())
+            .ok_or_else(chart_sheet_unavailable)?;
+        let (owner, areas) = resolve_name_range(model, entry, context)?;
+        let index = model.sheets.iter().position(|tab| tab.worksheet_id() == Some(owner))
+            .ok_or_else(unknown_name)?;
+        let Value::Object(handle) = self.register(book, cell_range(index, areas.into()))? else {
+            unreachable!("registered range")
+        };
+        Ok(Some(handle))
+    }
+
     pub(super) fn goto_address(
         &mut self, book: ObjectHandle, name: Option<&str>, area: CellRange,
     ) -> Result<ObjectHandle, HostError> {
@@ -1952,6 +1972,52 @@ End Sub"#);
         let output = run_workbook_macro(&mut local, id, &code, "Query", &[]).unwrap();
         assert_eq!(output.immediate_output, expected);
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_open_workbooks_goto_resolves_local_names_before_cross_sheet_names() {
+        assert_external_query(
+            r#"
+    Worksheets(1).Name = "Input"
+    Worksheets.Add After:=Worksheets(1)
+    ActiveSheet.Name = "Report"
+    ThisWorkbook.Names.Add Name:="JumpTo", RefersTo:="=Report!$D$4"
+    Worksheets(1).Names.Add Name:="JumpTo", RefersTo:="=Input!$B$2"
+    ThisWorkbook.Names.Add Name:="OutputCell", RefersTo:="=Report!$C$3"
+    ThisWorkbook.Names.Add Name:="NoRange", RefersTo:="=42"
+"#,
+            r#"
+    data.Activate
+    Application.Goto "JumpTo"
+    Debug.Print ActiveSheet.Name, ActiveCell.Address
+    Application.Goto "OutputCell"
+    Debug.Print ActiveSheet.Name, ActiveCell.Address
+    Application.Goto "JumpTo"
+    Debug.Print ActiveSheet.Name, ActiveCell.Address
+    On Error Resume Next
+    Application.Goto "NoRange"
+    Debug.Print Err.Number, ActiveCell.Address, Application.PreviousSelections(1).Address
+"#,
+            &["Input\t$B$2", "Report\t$C$3", "Report\t$D$4", "1004\t$D$4\t$C$3"],
+        );
+    }
+
+    #[test]
+    fn vba_open_workbooks_closed_snapshots_do_not_consume_history_capacity() {
+        assert_external_query(
+            "",
+            r#"
+    Range("C5").Select
+    Application.Goto data.Range("A1")
+    Application.Goto data.Range("B2")
+    Application.Goto ThisWorkbook.Worksheets(1).Range("D4")
+    book.Close False
+    Application.Goto Range("E5")
+    Application.Goto Range("F6")
+    Debug.Print Application.PreviousSelections(3).Address
+"#,
+            &["$C$5"],
+        );
     }
 
     #[test]
