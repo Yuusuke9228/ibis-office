@@ -11,8 +11,8 @@ They read results saved by Excel, and do not launch Excel.
 | --- | --- | --- |
 | [Format](#phase-1--language-runtime) | Native percentage affixes, compound month names, weekday and Gregorian era fields, four macOS hour cycles | Additional picture grammar, medium date profiles and Hijri comparison |
 | [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes, same-library return graphs and inherited Automation names and aliases | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Iterative scalar UDFs, large sparse edits, overlapping spill replacement and external Goto and spill queries | Full calculation cycle ordering, iterative arrays and writable external workbooks |
-| [Forms](#phase-4--forms-projects-and-editor) | Designer navigation, instance-owned repeat, hidden modal instances, module aliases and first-run session transfer | Computed targets, live object state, native focus and picture behavior |
+| [Workbook](#phase-3--workbook-host-and-automation) | Iterative scalar, CSE and dynamic UDFs, large sparse edits, overlapping spill replacement and external Goto and spill queries | Full calculation cycle ordering, variable spill dependencies and writable external workbooks |
+| [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases and first-run session transfer | Computed targets, live object state, native focus and picture behavior |
 | [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains and concatenated constant targets | Additional symbol coverage and native interaction including live step prompts |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
@@ -20,8 +20,14 @@ They read results saved by Excel, and do not launch Excel.
 
 ### Current local regression baseline
 
-Code through `f92ad8ef` has the following full XLSX regression evidence. Later focused results are labelled separately.
+The saved-profile regressions and ARM64 test-target check cover `9db4bb26`. The working tree includes the pre-existing unstaged ibis-vba/src/lib.rs changes. These were excluded from all commits.
 
+- 9db4bb26 restores loaded form references in fields and Static locals after all receiving instances exist. Both cold modal cases in parity-edges15.log retain Me through Hide and release the form after Unload.
+- b23a1fc0 applies MySQL RENAME TABLE swaps only after validating all pairs. The embedded SQL suite passed 60 tests in parity-rename15.log, including incomplete input and dialect isolation.
+- 421934db reads the MSForms Locked flag on lists and choice controls. Four tests in parity-lock15b.log check decoding, programmatic editing, ignored user edits and event delivery after unlocking.
+- ebdfce55 seeds fixed and spilled project arrays from numeric values and compares every returned cell between iterations. The four tests in parity-array15.log check a stable anchor with a changing child in both FormulaArray and Formula2, manual mixed cycles, convergence and Undo/Redo.
+- 168a788e uses the VBA caller's scalar conversions when assigning TextBox text. The form transaction test checks numeric and Boolean input and a Null clear. a99d499b navigates literal callbacks in OnTime, OnKey, OnUndo and OnRepeat. This is editor navigation only. The test in parity-onlink15.log rejects key sequences, dynamic targets, other receivers and shadowed names.
+- b624b617 restricts dictionary cleanup to private objects and removes running-object aliases from the private set. The Windows ARM64 test target in parity-private15.log compiled a two-registry test. The native test has not run. The Windows ARM64 test executable linked in parity-link15.log through b624b617. Rebuild it before testing newer commits. Parallels reported Windows 11 suspended on 15 December.
 - 4160a65c interleaves native and VBA scalar cells in a mixed manual Range.Calculate cycle. The three iteration tests in parity-mixed15c.log include a pre-calculated outside cell, retained at 42, and Undo/Redo. An earlier test assumed a formula cell would be empty before explicit recalculation. The revised fixture stages a known value before changing the precedent.
 - 5af95694 supports Hijri Medium Date patterns with compatible macOS settings and falls back for Gregorian-only patterns. Rust checks date adjustments of -2, 0 and 2.
 - f92ad8ef resolves an active external workbook's sheet-local and workbook-defined names for Goto. Closing a snapshot releases its PreviousSelections slots. All 18 open workbook tests passed in parity-expire15.log.
@@ -79,16 +85,16 @@ Code through `f92ad8ef` has the following full XLSX regression evidence. Later f
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
 | ibis-calc external cycle groups (4a1e4323, one unrelated test filtered) | 1 | 0 | 0 | parity-two-cycles.log |
-| ibis-vba | 419 | 0 | 0 | parity-hijri15-test.log |
+| ibis-vba | 419 | 0 | 0 | parity-self15-test.log |
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 1,010 | 0 | 48 | parity-scope15-filter.log |
-| XLSX full default | 1,169 | 0 | 48 | parity-scope15-xlsx.log |
-| XLSX including opt-ins, saved Mac profile | 1,217 | 0 | 0 | parity-scope15.log |
-| XLSX including opt-ins, saved Windows profile | 1,217 | 0 | 0 | parity-scope15.log |
+| XLSX vba_ filter | 1,013 | 0 | 48 | parity-cohort15-filter.log |
+| XLSX full default | 1,172 | 0 | 48 | parity-cohort15-xlsx.log |
+| XLSX including opt-ins, saved Mac profile | 1,220 | 0 | 0 | parity-afteredges15.log |
+| XLSX including opt-ins, saved Windows profile | 1,220 | 0 | 0 | parity-afteredges15.log |
 
-The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-hijri15-lint.log`, `parity-scope15-arm.log`, `parity-draftguard-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-self15-lint.log`, `parity-afteredges15-arm.log`, `parity-draftguard-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
