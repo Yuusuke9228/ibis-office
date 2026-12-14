@@ -3333,7 +3333,11 @@ xlsx.vba-form-input-multiline	Multiple lines
 xlsx.vba-form-input-word-wrap	Wrap text
 xlsx.vba-form-input-enter-key	Enter inserts a new line
 xlsx.vba-form-input-tab-key	Tab inserts a tab character
+xlsx.vba-debug-new-sheet	Debug NewSheet on copy
+xlsx.vba-debug-before-delete	Debug SheetBeforeDelete on copy
 xlsx.vba-debug-before-close	Debug BeforeClose on copy
+xlsx.vba-live-new-sheet	Trace next NewSheet
+xlsx.vba-live-before-delete	Trace next SheetBeforeDelete
 xlsx.vba-live-before-close	Trace next BeforeClose
 xlsx.vba-debug-before-print	Debug BeforePrint on copy
 xlsx.vba-live-before-print	Trace next BeforePrint
@@ -3345,3 +3349,4 @@ xlsx.vba-debug-no-book-handler	The workbook has no handler for this event.
 xlsx.vba-debug-before-save-as	Debug BeforeSave (SaveAsUI=True) on copy
 xlsx.vba-debug-after-save-failed	Debug AfterSave (Success=False) on copy
 xlsx.vba-run-isolated	Run in fresh session and apply edits
+xlsx.vba-debug-no-delete-handler	No BeforeDelete or SheetBeforeDelete handler was found.

@@ -1817,7 +1817,13 @@ impl SlideEditor {
             return;
         };
         events.runtime.set_selection(self.vba_current_selection());
-        let result = events.new_sheet(&mut self.document, worksheet, amend);
+        let mut observer = debugging::Observation::take(
+            self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Workbook(debugging::BookEvent::NewSheet),
+        );
+        let result = events.new_sheet(&mut self.document, worksheet, amend, observer.as_mut());
+        if let Some(trace) = observer {
+            trace.publish(result.as_ref().err().map(String::as_str), cx);
+        }
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         if let Err(error) = result {
@@ -1856,7 +1862,13 @@ impl SlideEditor {
         }
         super::sheet_view::release_layouts();
         events.runtime.set_selection(self.vba_current_selection());
-        let result = events.confirmed_sheet_delete(&mut self.document, worksheet);
+        let mut observer = debugging::Observation::take(
+            self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::BeforeDelete,
+        );
+        let result = events.confirmed_sheet_delete(&mut self.document, worksheet, observer.as_mut());
+        if let Some(trace) = observer {
+            trace.publish(result.as_ref().err().map(String::as_str), cx);
+        }
         self.apply_vba_selection(events.runtime.selection());
         self.wb_mut().panels.vba_events = Some(events);
         match result {
@@ -2441,6 +2453,8 @@ impl SlideEditor {
                                                 ("xlsx.vba-debug-calculate-on-copy", LiveEvent::Calculate),
                                                 ("xlsx.vba-debug-activate-on-copy", LiveEvent::Activate),
                                                 ("xlsx.vba-debug-deactivate-on-copy", LiveEvent::Deactivate),
+                                                ("xlsx.vba-debug-new-sheet", LiveEvent::Workbook(debugging::BookEvent::NewSheet)),
+                                                ("xlsx.vba-debug-before-delete", LiveEvent::BeforeDelete),
                                                 ("xlsx.vba-debug-before-close", LiveEvent::Workbook(debugging::BookEvent::BeforeClose)),
                                                 ("xlsx.vba-debug-before-print", LiveEvent::Workbook(debugging::BookEvent::BeforePrint)),
                                                 ("xlsx.vba-debug-before-save", LiveEvent::Workbook(debugging::BookEvent::BeforeSave)),
@@ -2484,6 +2498,8 @@ impl SlideEditor {
                                                 ("xlsx.vba-live-calculate-next", Some(LiveEvent::Calculate)),
                                                 ("xlsx.vba-live-activate-next", Some(LiveEvent::Activate)),
                                                 ("xlsx.vba-live-deactivate-next", Some(LiveEvent::Deactivate)),
+                                                ("xlsx.vba-live-new-sheet", Some(LiveEvent::Workbook(debugging::BookEvent::NewSheet))),
+                                                ("xlsx.vba-live-before-delete", Some(LiveEvent::BeforeDelete)),
                                                 ("xlsx.vba-live-before-close", Some(LiveEvent::Workbook(debugging::BookEvent::BeforeClose))),
                                                 ("xlsx.vba-live-before-print", Some(LiveEvent::Workbook(debugging::BookEvent::BeforePrint))),
                                                 ("xlsx.vba-live-before-save", Some(LiveEvent::Workbook(debugging::BookEvent::BeforeSave))),
@@ -4616,30 +4632,42 @@ impl WorkbookEvents {
         document: &mut ibis_doc_model::Document,
         worksheet: ibis_doc_model::SlideId,
         amend: bool,
+        mut observer: Option<&mut debugging::Observation>,
     ) -> Result<(), String> {
-        self.dispatch(
-            document,
-            worksheet,
-            "",
-            "Workbook_NewSheet",
-            Vec::new(),
-            amend,
-        )
+        if let Some(trace) = &mut observer {
+            trace.record(document, worksheet, &[]);
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        self.runtime.dispatch_inner(
+            document, worksheet,
+            WorkbookExecution::Event {
+                procedures: ("", "Workbook_NewSheet"), target: Vec::new(), amend,
+            },
+            &mut self.sheets, self.workbook.as_mut(), &mut self.enabled,
+            observer.map(debugging::Observation::monitor),
+        ).map(|_| ()).map_err(|error| error.to_string())
     }
 
     fn confirmed_sheet_delete(
         &mut self,
         document: &mut ibis_doc_model::Document,
         worksheet: ibis_doc_model::SlideId,
+        mut observer: Option<&mut debugging::Observation>,
     ) -> Result<(), String> {
+        if let Some(trace) = &mut observer {
+            trace.record(document, worksheet, &[]);
+        }
         self.runtime
-            .dispatch(
+            .dispatch_inner(
                 document,
                 worksheet,
                 WorkbookExecution::ConfirmedSheetDelete,
                 &mut self.sheets,
                 self.workbook.as_mut(),
                 &mut self.enabled,
+                observer.map(debugging::Observation::monitor),
             )
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -8057,7 +8085,7 @@ End Sub
         .unwrap();
         let baseline = document.undo_len();
         events
-            .confirmed_sheet_delete(&mut document, deleted)
+            .confirmed_sheet_delete(&mut document, deleted, None)
             .unwrap();
         assert_eq!(document.undo_len(), baseline + 1);
         assert!(document.presentation().slide(deleted).is_none());
@@ -8075,13 +8103,13 @@ End Sub
 
         events.enabled = false;
         events
-            .confirmed_sheet_delete(&mut document, deleted)
+            .confirmed_sheet_delete(&mut document, deleted, None)
             .unwrap();
         let sheet = sheet_of_slide(document.presentation().slide(retained).unwrap()).unwrap();
         assert!(sheet.cell(0, 0).is_none());
         assert!(
             events
-                .confirmed_sheet_delete(&mut document, retained)
+                .confirmed_sheet_delete(&mut document, retained, None)
                 .is_err()
         );
         assert_eq!(document.undo_len(), baseline + 1);
@@ -8295,7 +8323,7 @@ End Sub
                 shape,
             })])
             .unwrap();
-        events.new_sheet(&mut document, sheet, true).unwrap();
+        events.new_sheet(&mut document, sheet, true, None).unwrap();
         let new_sheet = sheet_of_slide(document.presentation().slide(sheet).unwrap()).unwrap();
         assert_eq!(
             new_sheet.cell(0, 0).unwrap().value,
@@ -8876,8 +8904,8 @@ End Sub
         ).unwrap();
         standalone.invoke(&mut document, anchor, "InsertPage", &[]).unwrap();
         let ledger = document.presentation().slides[1].id;
-        events.new_sheet(&mut document, ledger, true).unwrap();
-        events.confirmed_sheet_delete(&mut document, ledger).unwrap();
+        events.new_sheet(&mut document, ledger, true, None).unwrap();
+        events.confirmed_sheet_delete(&mut document, ledger, None).unwrap();
         assert_eq!(
             events.runtime.event_output(), "created\tBook1\tLedger\ndeleting\tLedger\t12\n1004",
         );

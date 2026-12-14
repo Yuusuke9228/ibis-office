@@ -3330,7 +3330,11 @@ xlsx.vba-form-input-multiline	複数行を入力
 xlsx.vba-form-input-word-wrap	文字列を折り返す
 xlsx.vba-form-input-enter-key	Enter キーで改行を挿入
 xlsx.vba-form-input-tab-key	Tab キーでタブ文字を挿入
+xlsx.vba-debug-new-sheet	コピーで NewSheet をデバッグ
+xlsx.vba-debug-before-delete	コピーで SheetBeforeDelete をデバッグ
 xlsx.vba-debug-before-close	コピーで BeforeClose をデバッグ
+xlsx.vba-live-new-sheet	次の NewSheet をトレース
+xlsx.vba-live-before-delete	次の SheetBeforeDelete をトレース
 xlsx.vba-live-before-close	次の BeforeClose をトレース
 xlsx.vba-debug-before-print	コピーで BeforePrint をデバッグ
 xlsx.vba-live-before-print	次の BeforePrint をトレース
@@ -3342,3 +3346,4 @@ xlsx.vba-debug-no-book-handler	このイベントに対応するブックの処�
 xlsx.vba-debug-before-save-as	コピーで BeforeSave (SaveAsUI=True) をデバッグ
 xlsx.vba-debug-after-save-failed	コピーで AfterSave (Success=False) をデバッグ
 xlsx.vba-run-isolated	別セッションで実行して編集を反映
+xlsx.vba-debug-no-delete-handler	削除前のイベント ハンドラーがありません。

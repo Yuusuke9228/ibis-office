@@ -45,12 +45,14 @@ pub(crate) enum LiveEvent {
     Calculate,
     Activate,
     Deactivate,
+    BeforeDelete,
     Click(super::SheetClickEvent),
     Workbook(BookEvent),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BookEvent {
+    NewSheet,
     BeforeClose,
     BeforePrint,
     BeforeSave,
@@ -68,6 +70,7 @@ impl BookEvent {
 
     fn name(self) -> &'static str {
         match self {
+            Self::NewSheet => "Workbook_NewSheet",
             Self::BeforeClose => "Workbook_BeforeClose",
             Self::BeforePrint => "Workbook_BeforePrint",
             Self::BeforeSave | Self::BeforeSaveAs => "Workbook_BeforeSave",
@@ -79,6 +82,7 @@ impl BookEvent {
 impl LiveEvent {
     pub(super) fn procedures(self) -> (&'static str, &'static str) {
         match self {
+            Self::BeforeDelete => crate::vba_host::BEFORE_DELETE,
             Self::Workbook(event) => ("", event.name()),
             Self::Activate => ("Worksheet_Activate", "Workbook_SheetActivate"),
             Self::Deactivate => ("Worksheet_Deactivate", "Workbook_SheetDeactivate"),
@@ -182,7 +186,7 @@ impl LiveEventTrace {
     pub(super) fn into_output(mut self, event: LiveEvent, error: Option<&str>) -> String {
         self.trace.truncated |= self.truncated.get();
         let mut output = text(match event {
-            LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::Click(_) | LiveEvent::Workbook(_) => "xlsx.vba-live-event-trace",
+            LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::BeforeDelete | LiveEvent::Click(_) | LiveEvent::Workbook(_) => "xlsx.vba-live-event-trace",
             LiveEvent::Change => "xlsx.vba-live-change-trace",
             LiveEvent::SelectionChange => "xlsx.vba-live-selection-trace",
             LiveEvent::Calculate => "xlsx.vba-live-calculate-trace",
@@ -455,6 +459,7 @@ fn debug_event(
         LiveEvent::Calculate => "xlsx.vba-debug-no-calculate-handler",
         LiveEvent::Activate => "xlsx.vba-debug-no-activate-handler",
         LiveEvent::Deactivate => "xlsx.vba-debug-no-deactivate-handler",
+        LiveEvent::BeforeDelete => "xlsx.vba-debug-no-delete-handler",
         LiveEvent::Click(_) => "xlsx.vba-debug-no-click-handler",
         LiveEvent::Workbook(_) => "xlsx.vba-debug-no-book-handler",
     };
@@ -467,6 +472,10 @@ fn debug_event(
     let procedures = (sheet_handler, book_handler);
     let mut cancel = false;
     let entry = match event {
+        // Supply the selected sheet as Sh without creating or deleting a real sheet.
+        LiveEvent::BeforeDelete | LiveEvent::Workbook(BookEvent::NewSheet) => WorkbookExecution::Event {
+            procedures, target: Vec::new(), amend: false,
+        },
         LiveEvent::Workbook(callback) => WorkbookExecution::WorkbookCallback {
             procedure: callback.name(),
             arguments: match callback {
@@ -512,7 +521,7 @@ impl SlideEditor {
         panel.live_event_trace = event.map(|kind| (kind, window.window_handle()));
         let message = match event {
             None => "xlsx.vba-live-event-cancelled",
-            Some(LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::Click(_) | LiveEvent::Workbook(_)) => "xlsx.vba-live-event-pending",
+            Some(LiveEvent::Activate | LiveEvent::Deactivate | LiveEvent::BeforeDelete | LiveEvent::Click(_) | LiveEvent::Workbook(_)) => "xlsx.vba-live-event-pending",
             Some(LiveEvent::Change) => "xlsx.vba-live-change-trace-armed",
             Some(LiveEvent::SelectionChange) => "xlsx.vba-live-selection-armed",
             Some(LiveEvent::Calculate) => "xlsx.vba-live-calculate-armed",
@@ -1389,6 +1398,12 @@ Private Sub Worksheet_Calculate()
     Debug.Print "calculated"
 End Sub
 "#), module("ThisWorkbook", r#"
+Private Sub Workbook_NewSheet(ByVal Sh As Object)
+    Debug.Print "added " & Sh.Name
+End Sub
+Private Sub Workbook_SheetBeforeDelete(ByVal Sh As Object)
+    Debug.Print "removed " & Sh.Name
+End Sub
 Private Sub Workbook_BeforeClose(Cancel As Boolean)
     Cancel = True
 End Sub
@@ -1517,6 +1532,42 @@ End Sub
                 }).unwrap();
             });
         }
+        let added = app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                use ibis_doc_model::{Command, SheetCommand};
+                let sheet = editor.document.ids().new_slide_id();
+                let shape = editor.document.ids().new_shape_id();
+                editor.document.execute(vec![Command::Sheet(SheetCommand::AddSheet {
+                    index: 1, name: "TraceSheet".into(), sheet, shape,
+                })]).unwrap();
+                editor.set_live_event_trace(Some(LiveEvent::Workbook(BookEvent::NewSheet)), window, cx);
+                editor.dispatch_vba_new_sheet(sheet, true, cx);
+                sheet
+            }).unwrap()
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                let output = panel.output.read(cx).value().to_ascii_lowercase();
+                assert!(output.contains("workbook_newsheet") && output.contains("tracesheet"), "{output}");
+                editor.set_live_event_trace(Some(LiveEvent::BeforeDelete), window, cx);
+                let undo = editor.document.undo_len();
+                assert!(editor.dispatch_confirmed_vba_sheet_delete(added, cx));
+                assert_eq!(editor.document.undo_len(), undo + 1);
+                assert!(editor.document.presentation().slide(added).is_none());
+            }).unwrap();
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            home.update(cx, |editor, _, cx| {
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                let output = panel.output.read(cx).value().to_ascii_lowercase();
+                assert!(output.contains("workbook_sheetbeforedelete") && output.contains("tracesheet"), "{output}");
+                let events = editor.wb().panels.vba_events.as_ref().unwrap();
+                assert!(events.runtime.event_output().ends_with("added TraceSheet\nremoved TraceSheet"));
+            }).unwrap();
+        });
     }
 
     #[test]
@@ -1737,6 +1788,7 @@ End Sub
             (super::LiveEvent::Calculate, "Calculate"),
             (super::LiveEvent::Activate, "Activate"),
             (super::LiveEvent::Deactivate, "Deactivate"),
+            (super::LiveEvent::BeforeDelete, "BeforeDelete"),
         ] {
             assert_sheet_replay(
                 event,
@@ -1767,6 +1819,7 @@ End Sub
     fn vba_workbook_copy_breaks_before_close_print_and_save_without_performing_the_action() {
         use super::BookEvent;
         for (callback, args, body, expected) in [
+            (BookEvent::NewSheet, "ByVal Sh As Object", "Debug.Print Sh.Range(\"A1\").Address", "$A$1"),
             (BookEvent::BeforeClose, "Cancel As Boolean", "Cancel = True\nDebug.Print Cancel", "True"),
             (BookEvent::BeforePrint, "Cancel As Boolean", "Debug.Print Cancel", "False"),
             (BookEvent::BeforeSave, "ByVal SaveAsUI As Boolean, Cancel As Boolean", "Debug.Print SaveAsUI, Cancel", "False\tFalse"),
