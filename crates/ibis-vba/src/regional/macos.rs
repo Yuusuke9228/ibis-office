@@ -88,8 +88,7 @@ fn profile_picture(picture: &str, clock: bool) -> Option<String> {
                 (false, 'M' | 'L') => (ch, width.min(4)),
                 (false, 'd') => ('d', width.min(2)),
                 (false, 'E') => ('d', if width < 4 { 3 } else { 4 }),
-                (true, 'h' | 'K') => ('h', width.min(2)),
-                (true, 'H' | 'k') => ('H', width.min(2)),
+                (true, 'h' | 'K' | 'H' | 'k') => (ch, width.min(2)),
                 (true, 'm' | 's') => (ch, width.min(2)),
                 (true, 'a' | 'b' | 'B') => ('t', 2),
                 _ => return None,
@@ -288,8 +287,8 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
                 .then_some((weekday as u32 - 1, days as u32))
         });
     let clock = ClockConventions {
-        twenty_four_hour: time_picture.contains('H'),
-        leading_zero: time_picture.contains("HH") || time_picture.contains("hh"),
+        twenty_four_hour: time_picture.contains(['H', 'k']),
+        leading_zero: ["HH", "hh", "KK", "kk"].iter().any(|pattern| time_picture.contains(pattern)),
         marker_first: time_picture.starts_with("tt"),
         picture: time_picture,
         designators: designators.map(|key| {
@@ -340,6 +339,30 @@ mod tests {
     impl Host for LocaleHost {
         fn comparison_locale(&self) -> Option<&str> {
             Some(self.0)
+        }
+    }
+
+    #[test]
+    fn native_hour_cycles_round_trip_midnight_and_noon() {
+        for (pattern, midnight, noon, invalid) in [
+            ("KK:mm a", "00:15 AM", "00:15 PM", "12:15 PM"),
+            ("kk:mm", "24:15", "12:15", "00:15"),
+            ("hh:mm a", "12:15 AM", "12:15 PM", "00:15 AM"),
+            ("HH:mm", "00:15", "12:15", "24:15"),
+        ] {
+            let clock = super::ClockConventions {
+                picture: super::profile_picture(pattern, true).unwrap(),
+                twenty_four_hour: !pattern.contains('a'),
+                leading_zero: true,
+                marker_first: false,
+                designators: ["AM".into(), "PM".into()],
+            };
+            for (hour, expected) in [(0, midnight), (12, noon)] {
+                let time = chrono::NaiveTime::from_hms_opt(hour, 15, 0).unwrap();
+                assert_eq!(clock.format_picture(time).as_deref(), Some(expected));
+                assert_eq!(clock.parse_picture(expected), Some(time));
+            }
+            assert_eq!(clock.parse_picture(invalid), None);
         }
     }
 

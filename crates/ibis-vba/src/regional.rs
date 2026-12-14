@@ -171,6 +171,10 @@ struct ClockConventions {
 }
 
 impl ClockConventions {
+    // Core Foundation distinguishes the two possible starts of each
+    // hour cycle. Windows treats K and k as literal characters.
+    const FIELDS: &'static str = if cfg!(target_os = "macos") { "hHKkmst" } else { "hHmst" };
+
     fn marker(&self, afternoon: bool, abbreviated: bool) -> &str {
         let marker = &self.designators[usize::from(afternoon)];
         if abbreviated && let Some((end, _)) = marker.char_indices().nth(1) {
@@ -183,11 +187,13 @@ impl ClockConventions {
     fn format_picture(&self, time: NaiveTime) -> Option<String> {
         use std::fmt::Write as _;
 
-        format_profile_picture(&self.picture, "hHmst", |text, token, width| {
+        format_profile_picture(&self.picture, Self::FIELDS, |text, token, width| {
             let width = width.min(2);
             let number = match token {
                 'h' => time.hour12().1,
                 'H' => time.hour(),
+                'K' => time.hour() % 12,
+                'k' => if time.hour() == 0 { 24 } else { time.hour() },
                 'm' => time.minute(),
                 's' => time.second(),
                 't' => {
@@ -221,9 +227,9 @@ impl ClockConventions {
         let mut rest = input;
         let mut components = [None; 3];
         let mut field_bit = 1;
-        let mut twelve_hour = false;
+        let mut hour_field = 'H';
         let mut afternoon = None;
-        visit_profile_picture(&self.picture, "hHmst", |part| {
+        visit_profile_picture(&self.picture, Self::FIELDS, |part| {
             match part {
                 ProfilePicturePart::Literal(ch) => {
                     for ch in ch.to_lowercase() {
@@ -249,8 +255,8 @@ impl ClockConventions {
                 }
                 ProfilePicturePart::Field(field, width) => {
                     let index = match field {
-                        'h' | 'H' => {
-                            twelve_hour = field == 'h';
+                        'h' | 'H' | 'k' | 'K' => {
+                            hour_field = field;
                             0
                         }
                         'm' => 1,
@@ -280,14 +286,18 @@ impl ClockConventions {
         })?;
         let [hour, minute, second] = components;
         let mut hour = hour?;
-        if !rest.is_empty()
-            || twelve_hour && !(1..=12).contains(&hour)
-            || minute.is_none() && second.is_none() && afternoon.is_none()
-        {
+        if !rest.is_empty() || minute.is_none() && second.is_none() && afternoon.is_none() {
             return None;
         }
+        match hour_field {
+            'h' if !(1..=12).contains(&hour) => return None,
+            'K' if hour > 11 => return None,
+            'k' if !(1..=24).contains(&hour) => return None,
+            'k' => hour %= 24,
+            _ => {}
+        }
         if let Some(afternoon) = afternoon {
-            if twelve_hour {
+            if matches!(hour_field, 'h' | 'K') {
                 hour = hour % 12 + if afternoon { 12 } else { 0 };
             } else if afternoon != (hour >= 12) {
                 return None;
