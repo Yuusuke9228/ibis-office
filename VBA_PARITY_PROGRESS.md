@@ -18,6 +18,20 @@ They read results saved by Excel, and do not launch Excel.
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
+### Current local regression baseline
+
+Code through `d7c2b7fe` includes Evaluate lookup, criteria, statistics and string operations with nested public project functions. Regression cases check both cell results and invocation counts. This is still explicit Evaluate, not automatic formula recalculation.
+
+| Check | Passed | Failed | Ignored | Local evidence under target/ |
+| --- | ---: | ---: | ---: | --- |
+| ibis-vba | 408 | 0 | 0 | parity-hours-test.log |
+| XLSX vba_ filter | 962 | 0 | 48 | parity-lookup-vba-xlsx.log |
+| XLSX full default | 1,121 | 0 | 48 | parity-lookup-xlsx.log |
+| XLSX including opt-ins, saved Mac profile | 1,169 | 0 | 0 | parity-lookup_udf.log |
+| XLSX including opt-ins, saved Windows profile | 1,169 | 0 | 0 | parity-lookup_udf.log |
+
+The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-hours-lint.log`, `parity-lookup-arm.log`, `parity-lookup-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+
 ## Windows Excel acceptance evidence (28 November)
 
 Module Properties now renames standard and class modules in saved copies, including
