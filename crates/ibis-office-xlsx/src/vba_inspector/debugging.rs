@@ -54,7 +54,9 @@ pub(crate) enum BookEvent {
     BeforeClose,
     BeforePrint,
     BeforeSave,
+    BeforeSaveAs,
     AfterSave,
+    AfterFailedSave,
 }
 
 impl BookEvent {
@@ -68,8 +70,8 @@ impl BookEvent {
         match self {
             Self::BeforeClose => "Workbook_BeforeClose",
             Self::BeforePrint => "Workbook_BeforePrint",
-            Self::BeforeSave => "Workbook_BeforeSave",
-            Self::AfterSave => "Workbook_AfterSave",
+            Self::BeforeSave | Self::BeforeSaveAs => "Workbook_BeforeSave",
+            Self::AfterSave | Self::AfterFailedSave => "Workbook_AfterSave",
         }
     }
 }
@@ -441,11 +443,11 @@ fn debug_event(
         LiveEvent::Workbook(callback) => WorkbookExecution::WorkbookCallback {
             procedure: callback.name(),
             arguments: match callback {
-                BookEvent::BeforeSave => vec![ibis_vba::Value::Boolean(false)],
-                BookEvent::AfterSave => vec![ibis_vba::Value::Boolean(true)],
+                BookEvent::BeforeSave | BookEvent::AfterFailedSave => vec![ibis_vba::Value::Boolean(false)],
+                BookEvent::BeforeSaveAs | BookEvent::AfterSave => vec![ibis_vba::Value::Boolean(true)],
                 _ => Vec::new(),
             },
-            cancel: (callback != BookEvent::AfterSave).then_some(&mut cancel),
+            cancel: (!matches!(callback, BookEvent::AfterSave | BookEvent::AfterFailedSave)).then_some(&mut cancel),
         },
         LiveEvent::Click(_) => {
             let [cell] = regions.as_slice() else {
@@ -1729,6 +1731,8 @@ End Sub
             (BookEvent::BeforeClose, "Cancel As Boolean", "Cancel = True\nDebug.Print Cancel", "True"),
             (BookEvent::BeforePrint, "Cancel As Boolean", "Debug.Print Cancel", "False"),
             (BookEvent::BeforeSave, "ByVal SaveAsUI As Boolean, Cancel As Boolean", "Debug.Print SaveAsUI, Cancel", "False\tFalse"),
+            (BookEvent::BeforeSaveAs, "ByVal SaveAsUI As Boolean, Cancel As Boolean", "Cancel = SaveAsUI\nDebug.Print SaveAsUI, Cancel", "True\tTrue"),
+            (BookEvent::AfterFailedSave, "ByVal Success As Boolean", "Debug.Print Success", "False"),
             (BookEvent::AfterSave, "ByVal Success As Boolean", "Debug.Print Success", "True"),
         ] {
             assert_sheet_replay(

@@ -2444,7 +2444,9 @@ impl SlideEditor {
                                                 ("xlsx.vba-debug-before-close", LiveEvent::Workbook(debugging::BookEvent::BeforeClose)),
                                                 ("xlsx.vba-debug-before-print", LiveEvent::Workbook(debugging::BookEvent::BeforePrint)),
                                                 ("xlsx.vba-debug-before-save", LiveEvent::Workbook(debugging::BookEvent::BeforeSave)),
+                                                ("xlsx.vba-debug-before-save-as", LiveEvent::Workbook(debugging::BookEvent::BeforeSaveAs)),
                                                 ("xlsx.vba-debug-after-save", LiveEvent::Workbook(debugging::BookEvent::AfterSave)),
+                                                ("xlsx.vba-debug-after-save-failed", LiveEvent::Workbook(debugging::BookEvent::AfterFailedSave)),
                                             ].into_iter().map(|(key, event)| {
                                                 crate::shell::chrome::MenuItem::tr(key)
                                                     .on(move |this, window, cx| {
