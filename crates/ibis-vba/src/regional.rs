@@ -776,6 +776,7 @@ impl Regional {
             });
         }
         let pattern = match (self.language, self.date_order, long) {
+            (Language::Japanese, _, true) if windows_formats => "%Y年%-m月%-d日",
             (Language::Japanese, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 return Ok(format!("{} {weekday}", date.format("%Y年%-m月%-d日")));
@@ -2384,11 +2385,12 @@ mod tests {
     }
 
     #[test]
-    fn japanese_long_date_has_the_full_weekday() {
+    fn japanese_long_date_weekday_follows_the_excel_profile() {
         let mut settings = Regional::from_locale(Some(&"ja-JP".parse().unwrap()));
         settings.overrides = None;
         let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 9).unwrap();
-        assert_eq!(settings.format_date(day, true).unwrap(), "2024年1月9日 火曜日");
+        assert_eq!(settings.format_date_for_host(day, true, false).unwrap(), "2024年1月9日 火曜日");
+        assert_eq!(settings.format_date_for_host(day, true, true).unwrap(), "2024年1月9日");
         assert_eq!(settings.format_date(day, false).unwrap(), "2024/01/09");
     }
 

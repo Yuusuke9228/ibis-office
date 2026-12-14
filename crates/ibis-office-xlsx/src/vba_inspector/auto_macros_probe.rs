@@ -4108,6 +4108,11 @@ End Sub
             read,
         );
         assert!(values.iter().all(|value| matches!(value, CellValue::Text(_))));
+        let [windows, mac] = compare_saved_profiles::<7>(
+            source, "ProbeDateStyles", "IBIS_VBA_FORMAT_DATE_STYLES",
+        );
+        assert_eq!(windows[3], CellValue::Text("[2024年1月9日]".into()));
+        assert_eq!(mac[3], CellValue::Text("[2024年1月9日 火曜日]".into()));
     }
 
     #[test]

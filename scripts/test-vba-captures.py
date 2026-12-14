@@ -22,6 +22,8 @@ def fixtures(root, windows):
         "CHOICE_FORM_FIXTURE": forms / "ExcelDesignerFixture",
         "MULTIPAGE_NATIVE_FIXTURE": forms / "ExcelDesignerFixture",
         "WINDOWS_RESAVE": forms / "DesignRoundTrip",
+        "FORMAT_DATE_STYLES_WIN_RESULT": geometry / "CloseDateStylesWin",
+        "FORMAT_DATE_STYLES_MAC_RESULT": root.parent / "vba-auto-matrix-1128/DateStylesV2",
         "TEXT_CASE_WIN_RESULT": geometry / "MaskCaseWin",
         "TEXT_CASE_MAC_RESULT": geometry / "MaskCaseMac",
         "HIJRI_NAMED_WIN_RESULT": geometry / "HijriNamedWin",
