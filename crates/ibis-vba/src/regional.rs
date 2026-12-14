@@ -202,8 +202,25 @@ impl ClockConventions {
 
     fn parse_picture(&self, input: &str) -> Option<NaiveTime> {
         let input = input.to_lowercase();
-        let mut rest = input.as_str();
+        // Compact profiles such as Hmmss can place a one-digit hour
+        // directly before a two-digit minute. Prefer the longest valid
+        // match, retrying only fields with an ambiguous digit boundary.
+        let mut alternatives = 0;
+        if let Some(time) = self.parse_widths(&input, 0, &mut alternatives) {
+            return Some(time);
+        }
+        (1..8).find_map(|short| {
+            if short & !alternatives != 0 {
+                return None;
+            }
+            self.parse_widths(&input, short, &mut alternatives)
+        })
+    }
+
+    fn parse_widths(&self, input: &str, short: u8, alternatives: &mut u8) -> Option<NaiveTime> {
+        let mut rest = input;
         let mut components = [None; 3];
+        let mut field_bit = 1;
         let mut twelve_hour = false;
         let mut afternoon = None;
         visit_profile_picture(&self.picture, "hHmst", |part| {
@@ -231,17 +248,28 @@ impl ClockConventions {
                     rest = remaining;
                 }
                 ProfilePicturePart::Field(field, width) => {
-                    let slot = match field {
+                    let index = match field {
                         'h' | 'H' => {
                             twelve_hour = field == 'h';
-                            &mut components[0]
+                            0
                         }
-                        'm' => &mut components[1],
-                        's' => &mut components[2],
+                        'm' => 1,
+                        's' => 2,
                         _ => unreachable!("validated clock picture"),
                     };
-                    let digits = rest.bytes().take(2).take_while(u8::is_ascii_digit).count();
-                    if digits < width.min(2) || slot.is_some() {
+                    let slot = &mut components[index];
+                    if slot.is_some() {
+                        return None;
+                    }
+                    let mut digits = rest.bytes().take(2).take_while(u8::is_ascii_digit).count();
+                    if width == 1 && digits == 2 {
+                        *alternatives |= field_bit;
+                        if short & field_bit != 0 {
+                            digits = 1;
+                        }
+                    }
+                    field_bit <<= 1;
+                    if digits < width.min(2) {
                         return None;
                     }
                     *slot = Some(rest[..digits].parse::<u32>().ok()?);
@@ -2120,7 +2148,7 @@ impl Regional {
 
 #[cfg(test)]
 mod tests {
-    use chrono::NaiveDate;
+    use chrono::{NaiveDate, NaiveTime};
 
     use crate::{syntax::Type, value::Value};
 
@@ -2128,6 +2156,28 @@ mod tests {
         ClockConventions, DateOrder, DigitGrouping, LocaleConventions, NumberStyle, Regional,
         Separators, write_number_magnitude,
     };
+
+    #[test]
+    fn compact_clock_pictures_round_trip_without_stealing_the_next_field() {
+        let mut clock = ClockConventions {
+            picture: "Hmmss".into(),
+            twenty_four_hour: true,
+            leading_zero: false,
+            marker_first: false,
+            designators: ["AM".into(), "PM".into()],
+        };
+        for hour in [0, 1, 9, 12, 23] {
+            let time = NaiveTime::from_hms_opt(hour, 23, 45).unwrap();
+            let text = clock.format_picture(time).unwrap();
+            assert_eq!(clock.parse_picture(&text), Some(time));
+        }
+        assert_eq!(clock.parse_picture("97545"), None);
+        assert_eq!(clock.parse_picture("240000"), None);
+        clock.picture = "tt hmmss".into();
+        assert_eq!(clock.parse_picture("PM 91234"), NaiveTime::from_hms_opt(21, 12, 34));
+        clock.picture = "HHmmss".into();
+        assert_eq!(clock.parse_picture("91234"), None);
+    }
 
     #[test]
     fn arabic_hijri_pictures_and_time_input_use_local_day_periods() {
