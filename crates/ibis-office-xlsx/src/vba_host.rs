@@ -1476,6 +1476,7 @@ impl WorkbookMacro {
             observer: None,
             dialogs,
             pending_events: Vec::new(),
+            calculating_project: None,
             form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events: self.may_handle_application_events(),
@@ -2083,6 +2084,7 @@ impl WorkbookEventRuntime {
             debugger,
             dialogs,
             pending_events: Vec::new(),
+            calculating_project: None,
             form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events,
@@ -2632,6 +2634,7 @@ struct WorksheetHost<'a> {
     observer: Option<&'a mut (dyn ibis_vba::Debugger + 'static)>,
     dialogs: Option<&'a mut (dyn DebugDialogs + 'static)>,
     pending_events: Vec<HostEvent>,
+    calculating_project: Option<evaluate::Calculation>,
     form_scroll_callbacks: BTreeMap<u64, form_viewport::ScrollCallback>,
     application_cancel: Option<bool>,
     application_events: bool,
@@ -8672,7 +8675,20 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn take_pending_events(&mut self) -> Vec<HostEvent> {
+        if self.calculating_project.is_some() {
+            return Vec::new();
+        }
         std::mem::take(&mut self.pending_events)
+    }
+
+    fn project_calculation(
+        &mut self, receiver: ObjectHandle, functions: &[&str],
+    ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
+        self.begin_calculated_cells(receiver, functions)
+    }
+
+    fn finish_project_calculation(&mut self, results: Vec<Option<Value>>) -> Result<(), HostError> {
+        self.commit_calculated_cells(results)
     }
 
     fn plan_evaluated_expression(
@@ -9190,6 +9206,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if self.calculating_project.is_some() && !matches!(name, "range" | "cells" | "rows" | "columns" | "application" | "worksheetfunction" | "worksheets" | "activesheet" | "thisworkbook") {
+            return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
+        }
         if arguments.is_empty()
             && let Some(value) = workbook_library_constant(name)
                 .or_else(|| self.reference_constants.get(name).copied().map(Value::Long))
@@ -10091,6 +10110,9 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if self.calculating_project.is_some() && !matches!(name, "range" | "cells" | "rows" | "columns" | "value" | "value2" | "text" | "row" | "column" | "count" | "countlarge" | "item" | "address" | "name" | "worksheets" | "activesheet" | "worksheetfunction") {
+            return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
+        }
         if let Some(owner) = self.form_font_owner(object) {
             return match owner.font(self.form.as_ref().expect("font parent form")) {
                 Some(font) => font.member(name, arguments),
@@ -11455,6 +11477,9 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if self.calculating_project.is_some() {
+            return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
+        }
         if is_form_event_value(object) && arguments.is_empty() {
             return self.set_member(object, "value", arguments, value);
         }
@@ -11528,6 +11553,9 @@ impl Host for WorksheetHost<'_> {
         arguments: &[Value],
         value: Value,
     ) -> Result<(), HostError> {
+        if self.calculating_project.is_some() {
+            return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
+        }
         if let Some(owner) = self.form_font_owner(object) {
             let target = owner.font_mut(self.form.as_deref_mut().expect("font parent form"));
             let mut font = target.clone().unwrap_or_default();

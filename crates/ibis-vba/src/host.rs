@@ -330,6 +330,25 @@ pub trait Host {
         Err(HostError::new(438, "Unknown worksheet expression operation"))
     }
 
+    /// Explicit calculation only. The host identifies candidate formulas,
+    /// retaining ownership of the sheet and cell coordinates.
+    fn project_calculation(
+        &mut self,
+        _receiver: ObjectHandle,
+        _functions: &[&str],
+    ) -> Result<Vec<(ObjectHandle, String)>, HostError> {
+        Ok(Vec::new())
+    }
+
+    /// One result per candidate, including unresolved formulas. An empty
+    /// batch cancels the outstanding calculation after an interpreter fault.
+    fn finish_project_calculation(
+        &mut self,
+        _results: Vec<Option<Value>>,
+    ) -> Result<(), HostError> {
+        Ok(())
+    }
+
     /// Receiver for an unqualified Excel Run call.
     fn application_run_receiver(&self) -> Option<ObjectHandle> {
         None

@@ -107,7 +107,126 @@ const BINARY: &[(BinaryOp, &str)] = &[
     (BinaryOp::Ge, ">="), (BinaryOp::Lt, "<"), (BinaryOp::Le, "<="),
 ];
 
+pub(super) struct Calculation {
+    cells: Vec<(SlideId, u32, u32)>,
+}
+
 impl WorksheetHost<'_> {
+    // Only a running project can request calculation. Never discover or
+    // invoke VBA while opening a file, rendering cells or restoring Undo.
+    pub(super) fn begin_calculated_cells(
+        &mut self, receiver: super::ObjectHandle, functions: &[&str],
+    ) -> Result<Vec<(super::ObjectHandle, String)>, HostError> {
+        let (sheets, areas) = if receiver == super::APPLICATION_OBJECT {
+            (ibis_doc_model::sheet_calc::worksheet_tabs(self.staged.presentation())
+                .filter_map(|(id, _)| id).collect::<Vec<_>>(), None)
+        } else if let Some(sheet) = self.bound_worksheet(receiver) {
+            (vec![sheet], None)
+        } else if let Ok(range) = self.range(receiver) {
+            (vec![range.worksheet], Some(range.areas))
+        } else {
+            return Ok(Vec::new());
+        };
+        let names: std::collections::BTreeSet<_> = functions.iter().map(|s| s.to_lowercase()).collect();
+        let mut tasks = Vec::new();
+        let mut cells = Vec::new();
+        let mut checks = 0_u64;
+        for sheet in sheets {
+            let handle = self.worksheet_object(sheet);
+            let data = self.sheet(sheet)?;
+            for cell in data.cells.iter() {
+                let Some(formula) = cell.formula.as_deref() else { continue };
+                let Some((name, _)) = formula.split_once('(') else { continue };
+                if !names.contains(&name.trim().to_lowercase()) {
+                    continue;
+                }
+                let (row, column) = (cell.row, cell.column);
+                checks += areas.as_ref().map_or(1, |ranges| ranges.len() as u64);
+                if checks > MAX_RANGE_INSPECT_CELLS {
+                    return Err(HostError::new(7, "Project formula inspection limit exceeded"));
+                }
+                if areas.as_ref().is_some_and(|ranges| !ranges.iter().any(|area| area.contains_cell(row, column))) {
+                    continue;
+                }
+                if data.legacy_array_regions.contains_key(&(row, column)) || data.spills.get(&(row, column)).is_some_and(|&area| super::active_spill(data, (row, column), area)) {
+                    continue;
+                }
+                if tasks.len() >= super::MAX_CELL_WRITES - self.writes {
+                    return Err(HostError::new(7, "Project formula calculation limit exceeded"));
+                }
+                if formula.encode_utf16().count() > 255 {
+                    return Err(HostError::new(1004, "Project formula exceeds the Evaluate limit"));
+                }
+                tasks.push((handle, formula.to_owned()));
+                cells.push((sheet, row, column));
+            }
+        }
+        if !cells.is_empty() {
+            self.calculating_project = Some(Calculation { cells });
+        }
+        Ok(tasks)
+    }
+
+    pub(super) fn commit_calculated_cells(&mut self, results: Vec<Option<Value>>) -> Result<(), HostError> {
+        use ibis_doc_model::{
+            CellInput, Command, SheetCommand, sheet::CellKind,
+            sheet_command::{CellSlot, SheetPatch, display_text},
+        };
+        let Some(Calculation { cells }) = self.calculating_project.take() else {
+            return Err(HostError::new(1004, "No project calculation in progress"));
+        };
+        if results.is_empty() { return Ok(()) }
+        if results.len() != cells.len() {
+            return Err(HostError::new(1004, "Incomplete project calculation"));
+        }
+        let date1904 = self.staged.presentation().workbook.as_ref().is_some_and(|book| book.date1904);
+        let mut patches = Vec::<SheetPatch>::new();
+        let mut bytes = self.text_bytes;
+        let mut count = 0;
+        for ((sheet, row, column), result) in cells.into_iter().zip(results) {
+            let Some(result) = result else { continue };
+            let data = self.sheet(sheet)?;
+            let mut cell = data.cell(row, column).cloned()
+                .ok_or_else(|| HostError::new(1004, "Missing project formula cell"))?;
+            let value = match super::cell_input(result, "value2", date1904, (row, column))? {
+                CellInput::Value(value) => value,
+                CellInput::Clear => CellValue::Number(0.0),
+                CellInput::Formula(_) => return Err(HostError::new(1004, "Invalid formula cache result")),
+            };
+            if let CellValue::Text(text) = &value {
+                bytes = bytes.saturating_add(text.len());
+                if bytes > super::MAX_CELL_TEXT_BYTES {
+                    return Err(HostError::new(14, "VBA cell text budget exceeded"));
+                }
+            }
+            let style = data.styles.get(cell.style as usize)
+                .ok_or_else(|| HostError::new(1004, "Missing project formula style"))?;
+            cell.kind = CellKind::of(&value);
+            cell.text = display_text(&value, style, date1904);
+            cell.value = value;
+            if patches.last().is_none_or(|patch| patch.slide != sheet) {
+                patches.push(SheetPatch {
+                    slide: sheet, cells: Vec::new(), styles: None, images: Vec::new(),
+                    pending_formula_calculations: None,
+                });
+            }
+            let patch = patches.last_mut().expect("current worksheet patch");
+            patch.cells.push(CellSlot { row, column, cell: Some(cell) });
+            if data.formula_calculation_is_pending(row, column) {
+                let pending = patch.pending_formula_calculations.get_or_insert_with(|| data.pending_formula_calculations.clone());
+                std::sync::Arc::make_mut(pending).remove(&(row, column));
+            }
+            count += 1;
+        }
+        if patches.is_empty() { return Ok(()) }
+        let command = Command::Sheet(SheetCommand::Restore(patches));
+        self.staged.execute(vec![command.clone()]).map_err(|e| HostError::new(1004, e.to_string()))?;
+        self.writes += count;
+        self.text_bytes = bytes;
+        self.commands.push(command);
+        Ok(())
+    }
+
     pub(super) fn evaluate(
         &mut self,
         worksheet: SlideId,
@@ -431,6 +550,72 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_calculate_project_cells_rejects_writes_and_releases_the_guard_on_failure() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Function Mutate()
+    Range("A1").Value2 = 88
+    Mutate = 10
+End Function
+Private Function Hidden()
+    Range("A1").Value2 = 99
+End Function
+Function SafeText()
+    SafeText = "=1+2"
+End Function
+Sub Probe()
+    Range("A1").Value2 = 7
+    Range("B1").Formula = "=Mutate()"
+    Range("B2").Formula = "=Hidden()"
+    Range("B3").Formula = "=SafeText()"
+    On Error Resume Next
+    Range("B1").Calculate
+    Debug.Print Err.Number, Range("A1").Value2
+    On Error GoTo 0
+    Range("A1").Value2 = 8
+    Range("B2:B3").Calculate
+    Debug.Print Range("A1").Value2, Range("B3").Value2, Range("B3").Formula
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["1004\t7", "8\t=1+2\t=SafeText()"]);
+    }
+
+    #[test]
+    fn vba_calculate_project_cells_preserves_formula_scope_state_and_undo() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private hits As Long
+Function Twice(ByVal n As Long) As Long
+    hits = hits + 1
+    Twice = n * 2
+End Function
+Sub Probe()
+    Range("A1").Value2 = 9
+    Range("B1").Formula = "=Twice(A1)"
+    Range("B2").Formula = "=Twice(7)"
+    Range("B1").Calculate
+    Debug.Print hits, Range("B1").Value2, Range("B1").Formula
+    Range("A1").Value2 = 11
+    ActiveSheet.Calculate
+    Debug.Print hits, Range("B1").Value2, Range("B2").Value2
+    Range("A1").Value2 = 12
+    Application.CalculateFull
+    Debug.Print hits, Range("B1").Value2
+    Calculate
+    Debug.Print hits, Range("B2").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["1\t18\t=Twice(A1)", "3\t22\t14", "5\t24", "7\t14"]);
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        assert!(ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap().cell(0, 1).is_none());
     }
 
     #[test]

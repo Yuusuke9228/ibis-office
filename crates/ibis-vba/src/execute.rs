@@ -4889,10 +4889,10 @@ impl Run<'_> {
         {
             return Ok(result);
         }
-        if name == "run"
+        if (name == "run" || (values.is_empty() && matches!(name, "calculate" | "calculatefull" | "calculatefullrebuild")))
             && let Some(application) = self.host.application_run_receiver()
         {
-            return self.call_host_member(application, "run", &values);
+            return self.call_host_member(application, name, &values);
         }
         if matches!(name, "load" | "unload")
             && let [Value::Instance(instance)] = values.as_slice()
@@ -5172,10 +5172,45 @@ impl Run<'_> {
             }
             return Ok(Value::Empty);
         }
-        self.host
+        let value = self.host
             .member(object, member, arguments)
             .map_err(|error| self.host_error(error))?
-            .ok_or_else(|| self.fail(438, format!("Object does not support member {member}")))
+            .ok_or_else(|| self.fail(438, format!("Object does not support member {member}")))?;
+        if matches!(member, "calculate" | "calculaterowmajororder" | "calculatefull" | "calculatefullrebuild") && arguments.is_empty() {
+            self.calculate_project_cells(object)?;
+        }
+        Ok(value)
+    }
+
+    fn calculate_project_cells(&mut self, object: ObjectHandle) -> Result<(), RuntimeError> {
+        let names = self.sessions.iter()
+            .filter(|session| session.host_project_entries && !session.module.code.private_module)
+            .flat_map(|session| session.module.code.procedures.iter())
+            .filter(|p| !p.private && p.external.is_none() && p.property.is_none() && p.returns.is_some())
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let cells = self.host.project_calculation(object, &names)
+            .map_err(|error| self.host_error(error))?;
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let results = cells.into_iter().map(|(sheet, formula)| {
+            self.tick()?;
+            self.evaluate_project_function(Some(sheet), &[Value::Text(formula)])?
+                .map(|value| self.scalar(value)).transpose()
+        }).collect::<Result<Vec<_>, RuntimeError>>();
+        match results {
+            Ok(values) => self.host.finish_project_calculation(values)
+                .map_err(|error| self.host_error(error)),
+            Err(error) => {
+                self.host.finish_project_calculation(Vec::new())
+                    .map_err(|cleanup| self.host_error(cleanup))?;
+                Err(error)
+            }
+        }
     }
 
     fn invoke_named_project_call(&mut self, name: &str, values: &[Value], search_addins: bool) -> Result<Value, RuntimeError> {
