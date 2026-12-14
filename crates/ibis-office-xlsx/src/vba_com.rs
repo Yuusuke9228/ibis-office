@@ -9,14 +9,15 @@ use windows::{
     Win32::{
         Foundation::{
             DECIMAL, DECIMAL_0, DECIMAL_0_0, DECIMAL_1, DISP_E_PARAMNOTFOUND, RPC_E_CHANGED_MODE,
-            SysAllocStringByteLen, SysStringByteLen, VARIANT_BOOL,
+            E_INVALIDARG, SysAllocStringByteLen, SysStringByteLen, VARIANT_BOOL,
         },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CY, CoCreateInstance,
                 CoInitializeEx, CoUninitialize, DISPATCH_FLAGS, DISPATCH_METHOD,
                 DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUTREF, DISPPARAMS,
-                ELEMDESC, EXCEPINFO, FUNCDESC, IDispatch, ITypeInfo, INVOKEKIND, SAFEARRAY,
+                ELEMDESC, EXCEPINFO, FADF_AUTO, FADF_EMBEDDED, FADF_FIXEDSIZE, FADF_STATIC,
+                FUNCDESC, IDispatch, ITypeInfo, INVOKEKIND, SAFEARRAY,
                 SAFEARRAYBOUND, TKIND_DISPATCH, TKIND_INTERFACE, TYPEDESC,
             },
             Ole::{
@@ -74,6 +75,17 @@ fn incoming_array_element(kind: VARENUM) -> Option<(usize, VARENUM)> {
         VT_DECIMAL => (std::mem::size_of::<DECIMAL>(), VT_VARIANT),
         _ => (automation_element_size(kind)?, kind),
     })
+}
+
+fn plain_array_element(kind: VARENUM, features: u16) -> bool {
+    const LAYOUT_FLAGS: u16 = FADF_AUTO.0 | FADF_STATIC.0 | FADF_EMBEDDED.0 | FADF_FIXEDSIZE.0;
+    features & !LAYOUT_FLAGS == 0
+        && matches!(
+            kind,
+            VT_BOOL | VT_I1 | VT_I2 | VT_I4 | VT_I8 | VT_INT
+                | VT_UI1 | VT_UI2 | VT_UI4 | VT_UI8 | VT_UINT
+                | VT_R4 | VT_R8 | VT_CY | VT_DATE | VT_DECIMAL | VT_ERROR
+        )
 }
 
 fn decode_decimal(decimal: DECIMAL) -> Result<Value, HostError> {
@@ -1711,7 +1723,13 @@ impl Variant {
         };
         let (expected_size, vba_kind) = incoming_array_element(kind)
             .ok_or_else(|| HostError::new(13, "Unsupported COM array element type"))?;
-        if element_type.ok() != Some(kind)
+        let compatible_type = match element_type {
+            Ok(actual) if actual != VT_EMPTY => actual == kind,
+            Ok(_) => plain_array_element(kind, unsafe { (*pointer).fFeatures.0 }),
+            Err(error) => error.code() == E_INVALIDARG
+                && plain_array_element(kind, unsafe { (*pointer).fFeatures.0 }),
+        };
+        if !compatible_type
             || element_size as usize != expected_size
             || !(1..=MAX_ARRAY_DIMENSIONS as u32).contains(&rank)
         {
@@ -1730,6 +1748,9 @@ impl Variant {
             .collect::<windows::core::Result<Vec<_>>>()
             .map_err(|error| HostError::new(13, error.to_string()))?;
         let count = budget.enter(&bounds, depth)?;
+        if count > 0 && unsafe { (*pointer).pvData.is_null() } {
+            return Err(HostError::new(13, "COM returned an array without element storage"));
+        }
         let mut values = Vec::with_capacity(count);
         for indexes in array_indices(&bounds) {
             let read_element = |data| {
@@ -3491,6 +3512,44 @@ End Sub
                 expected
             );
         }
+    }
+
+    #[test]
+    fn reads_plain_numeric_array_using_outer_variant_type() {
+        use windows::Win32::System::{
+            Com::{FADF_BSTR, FADF_HAVEVARTYPE},
+            Ole::{SafeArrayAllocData, SafeArrayAllocDescriptor},
+        };
+
+        let pointer = unsafe { SafeArrayAllocDescriptor(1) }.unwrap();
+        let array = Variant::from_parts(
+            VARENUM(VT_ARRAY.0 | VT_I4.0),
+            VARIANT_0_0_0 { parray: pointer },
+        );
+        unsafe {
+            (*pointer).cbElements = std::mem::size_of::<i32>() as u32;
+            (*pointer).rgsabound[0] = SAFEARRAYBOUND { cElements: 2, lLbound: -2 };
+            let mut budget = ArrayBudget::default();
+            let error = Variant::read_array(pointer, VT_I4, 0, &mut budget).unwrap_err();
+            assert_eq!(error.number, 13);
+            SafeArrayAllocData(pointer).unwrap();
+            for (index, value) in [(-2, 17_i32), (-1, -42)] {
+                SafeArrayPutElement(pointer, &index, (&raw const value).cast()).unwrap();
+            }
+            let mut budget = ArrayBudget::default();
+            let error = Variant::read_array(pointer, VT_R8, 0, &mut budget).unwrap_err();
+            assert_eq!(error.number, 13);
+        }
+        let Value::Array(values) = array.into_value().unwrap() else {
+            panic!("expected a typed Automation array");
+        };
+        assert_eq!(values.bounds(), &[(-2, -1)]);
+        assert_eq!(values.element_type_code(), VT_I4.0 as i16);
+        assert_eq!(values.value_at(&[-2]), Some(Value::Long(17)));
+        assert_eq!(values.value_at(&[-1]), Some(Value::Long(-42)));
+        assert!(!plain_array_element(VT_BSTR, 0));
+        assert!(!plain_array_element(VT_I4, FADF_BSTR.0));
+        assert!(!plain_array_element(VT_I4, FADF_HAVEVARTYPE.0));
     }
 
     #[test]
