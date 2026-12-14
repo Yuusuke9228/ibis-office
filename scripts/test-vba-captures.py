@@ -17,7 +17,15 @@ def fixtures(root, windows):
     short, long = ("Win", "Windows") if windows else ("Mac", "Mac")
     earlier = root.parent / "vba-five-1128"
     manual = root.parent / "vba-parity-manual-1128"
+    matrix = root.parent / "vba-auto-matrix-1128"
+    integrated = manual / "WindowsIntegrated"
     paths = {
+        "INTEGRATED_CELL_EXCEL_RESULT": matrix / "CellParity",
+        "INTEGRATED_LANGUAGE_EXCEL_RESULT": matrix / "ExcelLanguageParity",
+        "INTEGRATED_EXCEL_RESULT": integrated,
+        "WINDOWS_INTEGRATED_EXCEL_RESULT": integrated,
+        "COLD_AUTO_MACRO_EXCEL_RESULT": matrix / "ColdAutoMacros",
+        "AUTO_MACRO_SIGNATURE_EXCEL_RESULT": matrix / "AutoMacroSignatures",
         "WORKSHEET_DATES_EXCEL_RESULT": earlier / ("windows/WorksheetDatesWindows" if windows else "mac/WorksheetDatesMac"),
         "JAPANESE_ERRORS_EXCEL_RESULT": root / "errors/JapaneseErrors",
         "BLANK_FORM_SHOW_EXCEL_RESULT": earlier / f"form-grafts/BlankDirect{long}",
@@ -54,11 +62,11 @@ def fixtures(root, windows):
         "MULTI_AREA_ARRAY_EXCEL_RESULT": root / "range2/isolated/ArrayAreasWindows",
         "FIND_AREAS_EXCEL_RESULT": root / "range2/isolated/FindAreasWindows",
         "GENERAL_NUMBER_WIN_RESULT": root / "range/GeneralNumberNativeWin",
-        "GENERAL_NUMBER_MAC_RESULT": root.parent / "vba-auto-matrix-1128/GeneralNumberV2",
+        "GENERAL_NUMBER_MAC_RESULT": matrix / "GeneralNumberV2",
         "GENERAL_EXPONENT_WIN_RESULT": root / "range/ExponentEdgesWindows",
         "HIDDEN_TEXT_EXCEL_RESULT": geometry / f"HiddenGeneral{short}",
         "FORMAT_DATE_STYLES_WIN_RESULT": geometry / "CloseDateStylesWin",
-        "FORMAT_DATE_STYLES_MAC_RESULT": root.parent / "vba-auto-matrix-1128/DateStylesV2",
+        "FORMAT_DATE_STYLES_MAC_RESULT": matrix / "DateStylesV2",
         "TEXT_CASE_WIN_RESULT": geometry / "MaskCaseWin",
         "TEXT_CASE_MAC_RESULT": geometry / "MaskCaseMac",
         "HIJRI_NAMED_WIN_RESULT": geometry / "HijriNamedWin",
