@@ -3491,6 +3491,10 @@ pub(super) fn track_new_receiver(
 }
 
 fn symbols(source: &str, cursor: usize) -> Symbols {
+    project_symbols(source, cursor, &[])
+}
+
+fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) -> Symbols {
     let mut result = Symbols::default();
     let mut inferred = BTreeMap::new();
     let mut constructed = BTreeMap::new();
@@ -3517,7 +3521,12 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                 } else if is_word(first, "Set") || !constructed.is_empty() {
                     let statement: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
                     track_new_receiver(&mut constructed, &statement, |key| {
-                        let symbol: &Symbol = locals.get(key).or_else(|| result.globals.get(key))?;
+                        let Some(symbol) = locals.get(key).or_else(|| result.globals.get(key)) else {
+                            // The default form instance is implicit only when unshadowed.
+                            return project.iter().find(|module| module.kind == ModuleKind::Form
+                                && module.name == key && !result.procedures.contains_key(key))
+                                .map(|module| module.name.clone());
+                        };
                         match &symbol.kind {
                             Some(ReceiverType::Class(ty)) => Some(ty.clone()),
                             _ => None,
@@ -4482,7 +4491,7 @@ fn candidates(
         }
     };
 
-    let symbols = symbols(source, offset);
+    let symbols = project_symbols(source, offset, &context.project);
     let tokens = tokenize(before.get(line_start..start)?).ok()?;
     if let Some((resume, on_error)) = branch_target(&tokens[..tokens.len().checked_sub(1)?])
         && let Some(body) = symbols.procedure_body.clone()
@@ -5504,7 +5513,7 @@ fn definition_use(source: &str, offset: usize) -> Option<DefinitionUse<'_>> {
 
 fn reference_definition(source: &str, offset: usize, context: &ModuleContext) -> Option<String> {
     let lookup = definition_use(source, offset)?;
-    let symbols = symbols(source, offset);
+    let symbols = project_symbols(source, offset, &context.project);
     if lookup.type_name {
         let name = if let Some(receiver) = &lookup.receiver {
             format!("{}.{}", receiver.explicit_name()?.to_lowercase(), lookup.name)
@@ -5675,7 +5684,7 @@ fn definition_link(
         });
     }
     let lookup = definition_use(&text, offset)?;
-    let symbols = symbols(&text, offset);
+    let symbols = project_symbols(&text, offset, &context.project);
     let current = |symbol: &Symbol| {
         (
             "vba://current-module".to_owned(),
@@ -6681,6 +6690,9 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
         provider.set_project(&modules, current, None);
         let suggest = |source: &str| super::candidates(source, source.len(), &provider.context.borrow())
             .map_or_else(Vec::new, |(_, items)| items.into_iter().map(|(label, _, _)| label).collect::<Vec<_>>());
+        let alias = "Dim f As Object\nSet f = UserForm1\nf.DataCell.Val";
+        assert_eq!(suggest(&format!("Sub Main()\n{alias}")), ["Validation", "Value", "Value2"]);
+        assert!(suggest(&format!("Sub Main()\nDim UserForm1 As Object\n{alias}")).is_empty());
         assert_eq!(suggest("Sub Main()\nDim f As New UserFo"), ["UserForm1"]);
         assert_eq!(suggest("Sub Main()\nUserForm1.TextBox1.Tex"), ["Text", "TextAlign", "TextLength"]);
         assert_eq!(suggest("Sub Main()\nDim f As UserForm1\nf.DataCell.Val"), ["Validation", "Value", "Value2"]);
