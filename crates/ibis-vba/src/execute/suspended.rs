@@ -7,7 +7,14 @@ use crate::VbaArray;
 use std::collections::BTreeMap;
 
 type RestoreValue = Box<dyn FnOnce(&[super::ClassObject], &Session) -> Value + Send>;
-type Variables = BTreeMap<String, (Type, bool, bool, RestoreValue)>;
+struct SavedSlot {
+    kind: Type,
+    read_only: bool,
+    auto_new: bool,
+    event_connection: Option<u64>,
+    read: RestoreValue,
+}
+type Variables = BTreeMap<String, SavedSlot>;
 type Identities = BTreeMap<*const super::ClassInstance, usize>;
 
 enum Container {
@@ -117,7 +124,6 @@ fn save(slots: &Slots, budget: &mut usize, ids: &Identities) -> Option<Variables
         .map(|(name, binding)| {
             let slot = binding.slot.try_borrow().ok()?;
             if binding.variant_reference
-                || slot.event_connection.is_some()
                 || slot.param_entries.is_some()
                 || slot.element.is_some()
                 || slot.record_field.is_some()
@@ -128,12 +134,16 @@ fn save(slots: &Slots, budget: &mut usize, ids: &Identities) -> Option<Variables
             }
             Some((
                 name.clone(),
-                (
-                    slot.kind.clone(),
-                    slot.read_only,
-                    slot.auto_new,
-                    capture(&slot.value, 0, budget, ids)?,
-                ),
+                SavedSlot {
+                    kind: slot.kind.clone(),
+                    read_only: slot.read_only,
+                    auto_new: slot.auto_new,
+                    // VBA events use a process-wide sequence number. Preserve
+                    // the original attach order, including disconnected slots.
+                    // capture rejects foreign sources and host object handles.
+                    event_connection: slot.event_connection,
+                    read: capture(&slot.value, 0, budget, ids)?,
+                },
             ))
         })
         .collect()
@@ -142,19 +152,31 @@ fn save(slots: &Slots, budget: &mut usize, ids: &Identities) -> Option<Variables
 fn restore(saved: Variables, objects: &[super::ClassObject], session: &Session) -> Slots {
     saved
         .into_iter()
-        .map(|(name, (kind, read_only, auto_new, read))| {
-            let slot = new_slot(kind, read(objects, session));
-            slot.borrow_mut().read_only = read_only;
-            slot.borrow_mut().auto_new = auto_new;
-            (name, Binding::from(slot))
-        })
+        .map(
+            |(
+                name,
+                SavedSlot {
+                    kind,
+                    read_only,
+                    auto_new,
+                    event_connection,
+                    read,
+                },
+            )| {
+                let slot = new_slot(kind, read(objects, session));
+                slot.borrow_mut().read_only = read_only;
+                slot.borrow_mut().auto_new = auto_new;
+                slot.borrow_mut().event_connection = event_connection;
+                (name, Binding::from(slot))
+            },
+        )
         .collect()
 }
 
 impl Session {
     /// Copy dormant state into an independently compiled instance of the same
     /// source. Callers must compare source revisions before applying the copy.
-    /// Host resources and connected event sinks stay on their owning thread.
+    /// Host resources and external event sources stay on their owning thread.
     pub fn suspended_variables(&self) -> Option<impl FnOnce(&mut Self) + Send + use<>> {
         if !self.open_forms.is_empty() {
             return None;
@@ -695,6 +717,83 @@ End Sub
         assert_eq!(
             worker.invoke("Inspect", &[]).unwrap().immediate_output,
             ["42", "True\tTrue\t0"]
+        );
+    }
+
+    #[test]
+    fn dialog_keeps_local_event_order_detach_and_reconnection() {
+        fn load() -> super::Session {
+            let publisher = parse_module(
+                r#"
+Public Event Ready(ByRef n As Long)
+Public Sub Fire()
+    Dim n As Long
+    RaiseEvent Ready(n)
+End Sub
+"#,
+            )
+            .unwrap();
+            let listener = parse_module(
+                r#"
+Private WithEvents emitter As Publisher
+Private label As String
+Public Sub Attach(ByVal p As Publisher, ByVal text As String)
+    Set emitter = p
+    label = text
+End Sub
+Private Sub emitter_Ready(ByRef n As Long)
+    Debug.Print label, n
+    n = n + 1
+    If label = "B" Then Set emitter = Nothing
+End Sub
+"#,
+            )
+            .unwrap();
+            parse_module(
+                r#"
+Private p As Publisher, a As Listener, b As Listener
+Sub Init()
+    Set p = New Publisher
+    Set a = New Listener
+    Set b = New Listener
+    b.Attach p, "B"
+    a.Attach p, "A"
+End Sub
+Sub Emit()
+    p.Fire
+End Sub
+Sub Reconnect()
+    b.Attach p, "C"
+    p.Fire
+End Sub
+"#,
+            )
+            .unwrap()
+            .load_with_classes(&[("Publisher", publisher), ("Listener", listener)])
+            .unwrap()
+        }
+        let mut original = load();
+        original.invoke("Init", &[]).unwrap();
+        let saved = original.suspended_dialog_variables().unwrap();
+        let back = std::thread::spawn(move || {
+            let mut worker = load();
+            saved(&mut worker);
+            assert_eq!(
+                worker.invoke("Emit", &[]).unwrap().immediate_output,
+                ["B\t0", "A\t1"]
+            );
+            worker.suspended_dialog_variables().unwrap()
+        })
+        .join()
+        .unwrap();
+        back(&mut original);
+        assert_eq!(
+            original.invoke("Emit", &[]).unwrap().immediate_output,
+            ["A\t0"]
+        );
+        assert_eq!(
+            original.invoke("Reconnect", &[]).unwrap().immediate_output,
+            ["A\t0", "C\t1"]
         );
     }
 
