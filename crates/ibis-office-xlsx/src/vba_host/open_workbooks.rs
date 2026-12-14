@@ -87,6 +87,8 @@ enum ObjectKind {
     PrintPage(usize, super::page_setup::PrintedPage, Option<(bool, usize)>),
     Hyperlinks(usize, ObjectHandle),
     Hyperlink(usize, CellRange),
+    ListObjects(usize),
+    ListObject(usize, usize),
     Comments(usize),
     Comment(usize, NoteKey),
     Validation(ObjectHandle),
@@ -113,6 +115,8 @@ impl ObjectKind {
             Self::PrintPage(_, _, Some(_)) => "HeaderFooter",
             Self::Hyperlinks(..) => "Hyperlinks",
             Self::Hyperlink(..) => "Hyperlink",
+            Self::ListObjects(_) => "ListObjects",
+            Self::ListObject(..) => "ListObject",
             Self::Comments(_) => "Comments",
             Self::Comment(..) => "Comment",
             Self::Validation(_) => "Validation",
@@ -535,6 +539,36 @@ impl OpenWorkbooks {
                     sheet(self.book(book)?, index)?, area, range, name, args,
                 );
             }
+            ObjectKind::ListObjects(index) => match (name, args) {
+                ("count", []) => Value::Long(sheet(state, index)?.tables.len() as i32),
+                ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
+                ("item", _) => self.table_item(book, index, args)?,
+                ("add", _) => return Err(self.read_only(handle)),
+                ("count" | "parent", _) => return Err(HostError::new(450, "Invalid ListObjects arguments")),
+                _ => return Ok(None),
+            },
+            ObjectKind::ListObject(index, position) => {
+                let table = &sheet(state, index)?.tables[position];
+                match (name, args) {
+                    ("name", []) => Value::Text(table.object_name().to_owned()),
+                    ("displayname", []) => Value::Text(table.name.clone()),
+                    ("showheaders", []) => Value::Boolean(table.header_rows != 0),
+                    ("showtotals", []) => Value::Boolean(table.totals_rows != 0),
+                    ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
+                    ("range" | "headerrowrange" | "databodyrange" | "totalsrowrange", []) => {
+                        match super::list_objects::table_member_range(table, name)? {
+                            Some(area) => self.register(book, cell_range(index, Arc::from([area])))?,
+                            None => Value::Nothing,
+                        }
+                    }
+                    ("delete" | "unlist" | "resize", _) => return Err(self.read_only(handle)),
+                    ("name" | "displayname" | "showheaders" | "showtotals" | "parent" | "range"
+                        | "headerrowrange" | "databodyrange" | "totalsrowrange", _) => {
+                        return Err(HostError::new(450, "ListObject properties take no arguments"));
+                    }
+                    _ => return Ok(None),
+                }
+            }
             ObjectKind::Comments(index) => match (name, args) {
                 ("count", []) => Value::Long(range_notes::legacy_notes(sheet(state, index)?).count() as i32),
                 ("parent", []) => self.register(book, ObjectKind::Worksheet(index))?,
@@ -693,6 +727,8 @@ impl OpenWorkbooks {
                 }
                 ("hyperlinks", []) => self.register(book, ObjectKind::Hyperlinks(index, handle))?,
                 ("hyperlinks", _) => self.link_item(book, index, handle, args)?,
+                ("listobjects", []) => self.register(book, ObjectKind::ListObjects(index))?,
+                ("listobjects", _) => self.table_item(book, index, args)?,
                 ("comments", []) => self.register(book, ObjectKind::Comments(index))?,
                 ("comments", _) => self.comment_item(book, index, args)?,
                 ("names", args) => return self.names(book, Some(index), "names", args),
@@ -799,6 +835,11 @@ impl OpenWorkbooks {
                     }
                     ("hyperlinks", []) => self.register(book, ObjectKind::Hyperlinks(index, handle))?,
                     ("hyperlinks", _) => self.link_item(book, index, handle, args)?,
+                    ("listobject", []) => match super::list_objects::intersecting_table(&sheet.tables, &areas)? {
+                        Some(position) => self.register(book, ObjectKind::ListObject(index, position))?,
+                        None => Value::Nothing,
+                    },
+                    ("listobject", _) => return Err(HostError::new(450, "ListObject takes no arguments")),
                     ("comment", []) | ("notetext", _) => {
                         let worksheet = model.sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
                         let key = NoteKey::at(worksheet, area);
@@ -1043,6 +1084,11 @@ impl OpenWorkbooks {
         self.register(book, ObjectKind::Hyperlink(index, *area))
     }
 
+    fn table_item(&mut self, book: ObjectHandle, index: usize, args: &[Value]) -> Result<Value, HostError> {
+        let position = super::list_objects::table_index(&sheet(self.book(book)?, index)?.tables, args)?;
+        self.register(book, ObjectKind::ListObject(index, position))
+    }
+
     fn comment_item(&mut self, book: ObjectHandle, index: usize, args: &[Value]) -> Result<Value, HostError> {
         let position = match args {
             [] | [Value::Missing] => return Err(HostError::new(449, "Comments.Item requires Index")),
@@ -1150,7 +1196,7 @@ impl OpenWorkbooks {
         let member = match (self.class(handle), args) {
             (Some("Range"), []) => "value",
             (Some("Name"), []) => "value",
-            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders" | "Comments" | "Hyperlinks"), _) => "item",
+            (Some("Worksheets" | "Sheets" | "Range" | "Names" | "Areas" | "Borders" | "Comments" | "Hyperlinks" | "ListObjects"), _) => "item",
             _ => return Ok(None),
         };
         self.member(handle, member, args, ReadSettings::default())
@@ -1172,6 +1218,8 @@ impl OpenWorkbooks {
         let kinds: Vec<_> = match kind {
             ObjectKind::Hyperlinks(index, parent) => self.link_areas(book, index, parent)?
                 .into_iter().map(|area| ObjectKind::Hyperlink(index, area)).collect(),
+            ObjectKind::ListObjects(index) => (0..sheet(self.book(book)?, index)?.tables.len())
+                .map(|position| ObjectKind::ListObject(index, position)).collect(),
             ObjectKind::Comments(index) => {
                 let worksheet = model.sheets[index].worksheet_id().ok_or_else(chart_sheet_unavailable)?;
                 range_notes::sorted_note_keys(sheet(self.book(book)?, index)?, worksheet)?
@@ -1809,6 +1857,40 @@ End Sub"#);
     Debug.Print Err.Number
 "#,
             &["True\tTrue\tTrue", "$B$2:$C$4\t$1:$2\t300\t600", "regular\tcover\teven", "1004\tcover", "91"],
+        );
+    }
+
+    #[test]
+    fn vba_external_tables_retain_source_identity_and_reject_edits() {
+        assert_external_query(
+            r#"
+    Dim t As ListObject
+    Range("B2").Value = "Code"
+    Range("B3").Value = 42
+    Set t = ActiveSheet.ListObjects.Add(xlSrcRange, Range("B2:B4"), , xlYes)
+    t.Name = "Sales"
+"#,
+            r#"
+    Dim t As ListObject, tables As ListObjects
+    Set tables = data.ListObjects
+    Debug.Print tables.Count, tables(1).Name, data.ListObjects("sales").Range.Address
+    For Each t In tables
+        Debug.Print t.HeaderRowRange.Address, t.DataBodyRange.Address, t.DataBodyRange.Cells(1, 1).Value2
+        Debug.Print t Is data.Range("B3").ListObject, t.Parent Is data
+    Next
+    Set t = tables.Item(Index:=1)
+    On Error Resume Next
+    t.Unlist
+    Debug.Print Err.Number, tables.Count
+    Err.Clear
+    Debug.Print tables("unknown").Name
+    Debug.Print Err.Number
+    Err.Clear
+    book.Close False
+    Debug.Print t.Name
+    Debug.Print Err.Number
+"#,
+            &["1\tSales\t$B$2:$B$4", "$B$2\t$B$3:$B$4\t42", "True\tTrue", "1004\t1", "9", "91"],
         );
     }
 

@@ -88,34 +88,11 @@ impl WorksheetHost<'_> {
             ("application", []) => Ok(Some(Value::Object(APPLICATION_OBJECT))),
             ("creator", []) => Ok(Some(Value::Long(XL_CREATOR_CODE))),
             ("add", arguments) => self.add_list_object(worksheet, arguments),
-            ("item", [] | [Value::Missing]) => {
-                Err(HostError::new(449, "ListObjects.Item requires Index"))
-            }
-            ("item", [index]) => {
-                let table = match index {
-                    Value::Text(name) => {
-                        let name = name.to_lowercase();
-                        tables
-                            .iter()
-                            .find(|table| table.object_name().to_lowercase() == name)
-                            .or_else(|| tables.iter().find(|table| table.name.to_lowercase() == name))
-                    }
-                    value => {
-                        let index = excel_index(value, i32::MAX as u32).map_err(|error| {
-                            if error.number == 1004 {
-                                missing_table()
-                            } else {
-                                error
-                            }
-                        })?;
-                        tables.get(index as usize)
-                    }
-                }
-                .ok_or_else(missing_table)?;
-                let name = table.name.clone();
+            ("item", args) => {
+                let name = tables[table_index(tables, args)?].name.clone();
                 self.ranges.tables.object(worksheet, name).map(Some)
             }
-            ("item" | "count" | "parent" | "application" | "creator", _) => {
+            ("count" | "parent" | "application" | "creator", _) => {
                 Err(HostError::new(450, "Wrong number of ListObjects arguments"))
             }
             _ => Ok(None),
@@ -146,25 +123,10 @@ impl WorksheetHost<'_> {
         range: &RangeObject,
     ) -> Result<Option<Value>, HostError> {
         let tables = &self.sheet(range.worksheet)?.tables;
-        if tables.len().saturating_mul(range.areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
-            return Err(HostError::new(28, "VBA table range search limit exceeded"));
-        }
-        let mut matches = tables.iter().filter(|table| {
-            range
-                .areas
-                .iter()
-                .any(|area| area.intersection(table.range).is_some())
-        });
-        let Some(table) = matches.next() else {
+        let Some(index) = intersecting_table(tables, &range.areas)? else {
             return Ok(Some(Value::Nothing));
         };
-        if matches.next().is_some() {
-            return Err(HostError::new(
-                1004,
-                "Range.ListObject intersects multiple tables",
-            ));
-        }
-        let name = table.name.clone();
+        let name = tables[index].name.clone();
         self.ranges.tables.object(range.worksheet, name).map(Some)
     }
 
@@ -389,7 +351,40 @@ fn missing_table() -> HostError {
     HostError::new(9, "Worksheet table was not found")
 }
 
-fn table_member_range(table: &SheetTable, member: &str) -> Result<Option<CellRange>, HostError> {
+pub(super) fn table_index(tables: &[SheetTable], args: &[Value]) -> Result<usize, HostError> {
+    match args {
+        [] | [Value::Missing] => Err(HostError::new(449, "ListObjects.Item requires Index")),
+        [Value::Text(name)] => {
+            let name = name.to_lowercase();
+            tables.iter().position(|table| table.object_name().to_lowercase() == name)
+                .or_else(|| tables.iter().position(|table| table.name.to_lowercase() == name))
+                .ok_or_else(missing_table)
+        }
+        [value] => {
+            let index = excel_index(value, i32::MAX as u32)
+                .map_err(|error| if error.number == 1004 { missing_table() } else { error })?
+                as usize;
+            (index < tables.len()).then_some(index).ok_or_else(missing_table)
+        }
+        _ => Err(HostError::new(450, "Wrong number of ListObjects arguments")),
+    }
+}
+
+pub(super) fn intersecting_table(tables: &[SheetTable], areas: &[CellRange]) -> Result<Option<usize>, HostError> {
+    if tables.len().saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
+        return Err(HostError::new(28, "VBA table range search limit exceeded"));
+    }
+    let mut matches = tables.iter().enumerate().filter(|(_, table)| {
+        areas.iter().any(|area| area.intersection(table.range).is_some())
+    });
+    let index = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        return Err(HostError::new(1004, "Range.ListObject intersects multiple tables"));
+    }
+    Ok(index)
+}
+
+pub(super) fn table_member_range(table: &SheetTable, member: &str) -> Result<Option<CellRange>, HostError> {
     let area = table.range;
     let end = area
         .last_row
