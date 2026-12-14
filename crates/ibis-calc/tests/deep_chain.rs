@@ -84,3 +84,22 @@ fn external_formula_cycles_keep_distinct_convergence_groups_across_native_bridge
     }
     assert_eq!(index.external_schedule(&[], true), Some(Vec::new()));
 }
+
+#[test]
+fn external_schedule_reports_only_native_members_of_the_same_cycle() {
+    use ibis_calc::recalc::DependencyIndex;
+    let book = Running {
+        formulas: ["Custom(A4)", "A2+1", "A3+1", "A4*2", "Custom(A5)"].map(String::from).to_vec(),
+    };
+    let cells = (1..=5).map(|row| (0, row, 0)).collect::<Vec<_>>();
+    let index = DependencyIndex::build(&book, &cells);
+    let mut peers = Vec::new();
+    let plan = index.external_schedule_with_peers(&[cells[0], cells[4]], true, |cell, level, id| {
+        peers.push((cell, level, Some(id)));
+    }).unwrap();
+    peers.sort();
+    let id = plan[0].1;
+    assert!(id.is_some());
+    assert_eq!(peers, [(cells[1], 0, id), (cells[2], 0, id)]);
+    assert_eq!(plan[1], (1, None));
+}

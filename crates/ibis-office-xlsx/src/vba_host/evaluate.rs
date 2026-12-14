@@ -192,6 +192,7 @@ struct Iteration {
     remaining: u32,
     tolerance: f64,
     max_delta: f64,
+    protected: Vec<(SlideId, u32, u32)>,
 }
 
 impl Iteration {
@@ -347,6 +348,7 @@ impl WorksheetHost<'_> {
                 }
                 coords.extend(native.iter().map(|&(row, col)| (index, row, col)));
             }
+            let mut peers = Vec::new();
             let levels = if row_major {
                 let mut order: Vec<_> = (0..coords.len()).collect();
                 order.sort_unstable_by_key(|&index| coords[index]);
@@ -356,7 +358,19 @@ impl WorksheetHost<'_> {
                 }
                 ranks.into_iter().map(|rank| (rank, None)).collect()
             } else {
-                view.external_formula_schedule(&coords, refresh_dependents)
+                let schedule = if refresh_dependents {
+                    view.external_formula_schedule_with_peers(&coords, |cell, level, id| {
+                        if peers.len() <= super::MAX_CELL_WRITES {
+                            peers.push((cell, level, id));
+                        }
+                    })
+                } else {
+                    view.external_formula_schedule(&coords, false)
+                };
+                if peers.len() > super::MAX_CELL_WRITES {
+                    return Err(HostError::new(7, "Native iteration peer limit exceeded"));
+                }
+                schedule
                     .ok_or_else(|| HostError::new(1004, "Incomplete project calculation graph"))?
             };
             if levels.iter().any(|(_, cycle)| cycle.is_some()) {
@@ -372,6 +386,17 @@ impl WorksheetHost<'_> {
                 group.cyclic = cycle.is_some();
                 group.cells.push(cell);
                 group.requests.push(request);
+            }
+            peers.sort_unstable();
+            for ((tab, row, col), level, id) in peers {
+                let sheet = view.worksheet_id(tab)
+                    .ok_or_else(|| HostError::new(1004, "Missing iteration worksheet"))?;
+                let group = groups.get_mut(&(level, Some(id)))
+                    .ok_or_else(|| HostError::new(1004, "Missing iteration component"))?;
+                let slot = group.cells.partition_point(|&(sheet, r, c)| {
+                    (view.index_of_slide(sheet), r, c) < (Some(tab), row, col)
+                });
+                group.peers.entry(slot).or_default().push((sheet, row, col));
             }
             let mut pending = Vec::new();
             for ((row, col), &(level, cycle)) in native.into_iter().zip(native_levels) {
@@ -463,7 +488,14 @@ impl WorksheetHost<'_> {
             }
             plan.cells.truncate(1);
             let requests = vec![pass.requests[0].clone()];
-            let mut cycle = Iteration { pass, index: 0, remaining, tolerance, max_delta: 0.0 };
+            // A dependent refresh must not re-enter any member of this
+            // component until its own turn, including native intermediates.
+            let protected = if plan.refresh_dependents {
+                pass.cells.iter().chain(pass.peers.values().flatten()).copied().collect()
+            } else {
+                Vec::new()
+            };
+            let mut cycle = Iteration { pass, index: 0, remaining, tolerance, max_delta: 0.0, protected };
             self.calculate_iteration_peers(&mut cycle)?;
             plan.iteration = Some(cycle);
             requests
@@ -487,7 +519,7 @@ impl WorksheetHost<'_> {
                 .filter(|r| !r.unsupported && r.image.is_none() && r.spill.is_none())
                 .ok_or_else(|| HostError::new(1004, "Iteration requires a scalar native formula"))?;
             let value = cell_result(result.value, "Calculate", false)?;
-            self.apply_calculation_pass(&[cell], false, vec![Some(value)], &[])?;
+            self.apply_calculation_pass(&[cell], !cycle.protected.is_empty(), vec![Some(value)], &cycle.protected)?;
             cycle.max_delta = cycle.max_delta.max(Iteration::delta(old, self.iteration_number(cell)?));
         }
         Ok(())
@@ -531,7 +563,7 @@ impl WorksheetHost<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             // The anchor can converge while the rest of the array changes.
             // Publish the entire region before the next formula reads it.
-            self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results, &cycle.pass.cells)?;
+            self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results, &cycle.protected)?;
             if self.iteration_area(cell)? != area {
                 cycle.max_delta = f64::INFINITY;
             } else {
@@ -1103,6 +1135,38 @@ End Sub
             assert!(document.undo());
             assert!(document.redo());
         }
+    }
+
+    #[test]
+    fn vba_project_iteration_full_calculation_orders_native_peers_and_propagates_the_last_value() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private reads As Long
+Function AdvanceOne(ByVal n As Double) As Double
+    AdvanceOne = n + 1
+End Function
+Function ReadFinal(ByVal n As Double) As Double
+    reads = reads + 1
+    ReadFinal = n
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Application.Iteration = True
+    Application.MaxIterations = 3
+    Range("A1").Formula = "=C1+1"
+    Range("B1").Formula = "=AdvanceOne(A1)"
+    Range("C1").Formula = "=B1+1"
+    Range("D1").Formula = "=C1*2"
+    Range("E1").Formula = "=ReadFinal(D1)"
+    Application.CalculateFull
+    Debug.Print Range("A1").Value2, Range("B1").Value2, Range("C1").Value2, Range("D1").Value2, Range("E1").Value2, reads
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["7\t8\t9\t18\t18\t1"]);
+        assert!(document.undo());
+        assert!(document.redo());
     }
 
     #[test]

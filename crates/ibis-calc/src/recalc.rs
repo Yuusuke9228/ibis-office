@@ -781,6 +781,15 @@ impl DependencyIndex {
     /// Return the dependency level and the identity of each cyclic component.
     /// Independent components at the same depth must converge independently.
     pub fn external_schedule(&self, inputs: &[CellId], include_dependents: bool) -> Option<Vec<(usize, Option<usize>)>> {
+        self.external_schedule_with_peers(inputs, include_dependents, |_, _, _| {})
+    }
+
+    /// Report native cells in the same strongly connected component as a
+    /// supplied formula. Native bridges outside a cycle stay engine-owned.
+    pub fn external_schedule_with_peers(
+        &self, inputs: &[CellId], include_dependents: bool,
+        mut peer: impl FnMut(CellId, usize, usize),
+    ) -> Option<Vec<(usize, Option<usize>)>> {
         let external: HashSet<_> = inputs.iter().copied().collect();
         let mut ordered: std::collections::BTreeSet<_> = external.iter().copied().collect();
         if include_dependents {
@@ -798,6 +807,13 @@ impl DependencyIndex {
                 .flat_map(|cell| adj[cell].iter())
                 .filter_map(|dep| passes.get(dep).copied())
                 .max().unwrap_or(0_usize);
+            if supplied && include_dependents && group.len() > 1 {
+                for &cell in &group {
+                    if !external.contains(&cell) {
+                        peer(cell, level, id);
+                    }
+                }
+            }
             for cell in group {
                 passes.insert(cell, level + usize::from(supplied));
             }

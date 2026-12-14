@@ -277,6 +277,13 @@ impl<'a> BookView<'a> {
         self.with_dependency_index(|index| index.external_schedule(cells, include_dependents))
     }
 
+    /// Report native cycle members for interleaving with external functions.
+    pub fn external_formula_schedule_with_peers(
+        &self, cells: &[CellId], peer: impl FnMut(CellId, usize, usize),
+    ) -> Option<Vec<(usize, Option<usize>)>> {
+        self.with_dependency_index(|index| index.external_schedule_with_peers(cells, true, peer))
+    }
+
     /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
     pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
         self.with_dependency_index(|index| index.calculate_only(self, cells))
