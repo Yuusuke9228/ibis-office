@@ -272,6 +272,11 @@ impl<'a> BookView<'a> {
         self.with_dependency_index(|index| index.external_passes(cells, include_dependents))
     }
 
+    /// Keep cyclic components separate for a caller that supports iteration.
+    pub fn external_formula_schedule(&self, cells: &[CellId], include_dependents: bool) -> Option<Vec<(usize, Option<usize>)>> {
+        self.with_dependency_index(|index| index.external_schedule(cells, include_dependents))
+    }
+
     /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
     pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
         self.with_dependency_index(|index| index.calculate_only(self, cells))

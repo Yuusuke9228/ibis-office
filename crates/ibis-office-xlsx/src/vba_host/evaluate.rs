@@ -178,11 +178,21 @@ type FormulaRequests = Vec<(super::ObjectHandle, String)>;
 #[derive(Default)]
 struct Pass {
     level: usize,
+    cyclic: bool,
     requests: FormulaRequests,
     cells: Vec<(SlideId, u32, u32)>,
 }
 
+struct Iteration {
+    pass: Pass,
+    index: usize,
+    remaining: u32,
+    tolerance: f64,
+    max_delta: f64,
+}
+
 pub(super) struct Calculation {
+    iteration: Option<Iteration>,
     pub(super) current: usize,
     volatility: std::collections::BTreeMap<(SlideId, u32, u32), bool>,
     remaining: std::collections::VecDeque<Pass>,
@@ -331,27 +341,37 @@ impl WorksheetHost<'_> {
                 for (rank, index) in order.into_iter().enumerate() {
                     ranks[index] = rank;
                 }
-                ranks
+                ranks.into_iter().map(|rank| (rank, None)).collect()
             } else {
-                view.external_formula_passes(&coords, refresh_dependents)
-                    .ok_or_else(|| HostError::new(1004, "Circular project calculation requires iteration"))?
+                view.external_formula_schedule(&coords, refresh_dependents)
+                    .ok_or_else(|| HostError::new(1004, "Incomplete project calculation graph"))?
             };
+            if levels.iter().any(|(_, cycle)| cycle.is_some()) {
+                if !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.iterate) {
+                    return Err(HostError::new(1004, "Circular project calculation requires iteration"));
+                }
+                if levels[project_count..].iter().any(|(_, cycle)| cycle.is_some()) {
+                    return Err(HostError::new(1004, "Mixed circular range requires workbook calculation"));
+                }
+            }
             let mut native = native.into_iter().zip(&levels[project_count..])
-                .map(|((row, col), &level)| (level, row, col)).collect::<Vec<_>>();
-            let mut groups = std::collections::BTreeMap::<usize, Pass>::new();
-            for ((cell, request), level) in cells.into_iter().zip(tasks).zip(levels) {
-                let group = groups.entry(level).or_default();
+                .map(|((row, col), &(level, _))| (level, row, col)).collect::<Vec<_>>();
+            let mut groups = std::collections::BTreeMap::new();
+            for ((cell, request), (level, cycle)) in cells.into_iter().zip(tasks).zip(levels) {
+                let group = groups.entry((level, cycle)).or_insert_with(Pass::default);
                 group.level = level;
+                group.cyclic = cycle.is_some();
                 group.cells.push(cell);
                 group.requests.push(request);
             }
             let mut remaining: std::collections::VecDeque<_> = groups.into_values().collect();
             let first = remaining.pop_front().expect("nonempty project calculation");
             native.sort_unstable();
-            let mut calculation = Calculation { current: 0, volatility: Default::default(), cells: first.cells, remaining, refresh_dependents, row_major, native: native.into() };
-            self.calculate_native_prefix(&mut calculation, Some(first.level))?;
-            self.calculating_project = Some(calculation);
-            tasks = first.requests;
+            let calculation = Calculation {
+                current: 0, volatility: Default::default(), cells: Vec::new(), remaining,
+                refresh_dependents, row_major, native: native.into(), iteration: None,
+            };
+            tasks = self.start_project_pass(calculation, first)?;
         }
         Ok(tasks)
     }
@@ -375,6 +395,56 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
+    fn start_project_pass(&mut self, mut plan: Calculation, pass: Pass) -> Result<FormulaRequests, HostError> {
+        plan.current = 0;
+        plan.cells = pass.cells.clone();
+        self.calculate_native_prefix(&mut plan, Some(pass.level))?;
+        let requests = if pass.cyclic {
+            let book = self.staged.presentation().workbook.as_ref()
+                .ok_or_else(|| HostError::new(1004, "Missing iteration settings"))?;
+            let remaining = book.max_iterations.max(1);
+            let tolerance = book.max_change.0;
+            // The native evaluator starts a cycle from numeric caches, or
+            // zero if a formula has no previous numeric value.
+            let mut seeds = Vec::new();
+            let mut values = Vec::new();
+            for &(sheet, row, col) in &pass.cells {
+                let data = self.sheet(sheet)?;
+                if data.legacy_array_regions.contains_key(&(row, col))
+                    || data.spills.get(&(row, col)).is_some_and(|area| super::range_count(*area) > 1)
+                {
+                    return Err(HostError::new(1004, "Cannot iterate an array formula"));
+                }
+                if !matches!(data.cell(row, col).map(|c| &c.value), Some(CellValue::Number(_))) {
+                    let key = (sheet, row, col);
+                    let previous = self.iteration_seeds.get(&key)
+                        .filter(|(formula, _)| data.cell(row, col).and_then(|c| c.formula.as_deref()) == Some(formula.as_str()))
+                        .map_or(0.0, |(_, value)| *value);
+                    seeds.push(key);
+                    values.push(Some(Value::Double(previous)));
+                }
+            }
+            if !seeds.is_empty() {
+                self.apply_calculation_pass(&seeds, false, values, &[])?;
+            }
+            plan.cells.truncate(1);
+            let requests = vec![pass.requests[0].clone()];
+            plan.iteration = Some(Iteration { pass, index: 0, remaining, tolerance, max_delta: 0.0 });
+            requests
+        } else {
+            pass.requests
+        };
+        self.calculating_project = Some(plan);
+        Ok(requests)
+    }
+
+    fn iteration_number(&self, (sheet, row, column): (SlideId, u32, u32)) -> Result<Option<f64>, HostError> {
+        Ok(match self.sheet(sheet)?.cell(row, column).map(|cell| &cell.value) {
+            Some(CellValue::Number(n)) => Some(*n),
+            _ => None,
+        })
+    }
+
     pub(super) fn commit_calculated_cells(&mut self, results: Vec<Option<Value>>) -> Result<FormulaRequests, HostError> {
         let Some(mut calculation) = self.calculating_project.take() else {
             return Err(HostError::new(1004, "No project calculation in progress"));
@@ -383,13 +453,42 @@ impl WorksheetHost<'_> {
         if results.len() != calculation.cells.len() {
             return Err(HostError::new(1004, "Incomplete project calculation"));
         }
-        self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results)?;
+        if let Some(mut cycle) = calculation.iteration.take() {
+            if matches!(results[0], None | Some(Value::Array(_))) {
+                return Err(HostError::new(1004, "Iteration requires a scalar formula result"));
+            }
+            let cell = calculation.cells[0];
+            let old = self.iteration_number(cell)?;
+            // Gauss-Seidel order: each subsequent UDF sees this result.
+            self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results, &cycle.pass.cells)?;
+            let new = self.iteration_number(cell)?;
+            let delta = match (old, new) {
+                (Some(a), Some(b)) => (a - b).abs(),
+                (None, None) => 0.0,
+                _ => f64::INFINITY,
+            };
+            cycle.max_delta = cycle.max_delta.max(delta);
+            cycle.index += 1;
+            if cycle.index == cycle.pass.cells.len() {
+                cycle.remaining -= 1;
+                if cycle.remaining > 0 && cycle.max_delta > cycle.tolerance {
+                    cycle.index = 0;
+                    cycle.max_delta = 0.0;
+                }
+            }
+            if cycle.index < cycle.pass.cells.len() {
+                calculation.current = 0;
+                calculation.cells[0] = cycle.pass.cells[cycle.index];
+                let request = cycle.pass.requests[cycle.index].clone();
+                calculation.iteration = Some(cycle);
+                self.calculating_project = Some(calculation);
+                return Ok(vec![request]);
+            }
+        } else {
+            self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results, &[])?;
+        }
         if let Some(next) = calculation.remaining.pop_front() {
-            calculation.cells = next.cells;
-            calculation.current = 0;
-            self.calculate_native_prefix(&mut calculation, Some(next.level))?;
-            self.calculating_project = Some(calculation);
-            return Ok(next.requests);
+            return self.start_project_pass(calculation, next);
         }
         self.calculate_native_prefix(&mut calculation, None)?;
         // Only publish volatility after every pass succeeded. A replacement
@@ -430,6 +529,7 @@ impl WorksheetHost<'_> {
 
     fn apply_calculation_pass(
         &mut self, cells: &[(SlideId, u32, u32)], refresh_dependents: bool, results: Vec<Option<Value>>,
+        external_inputs: &[(SlideId, u32, u32)],
     ) -> Result<(), HostError> {
         use ibis_doc_model::{
             CellInput, Command, SheetCommand, sheet::CellKind,
@@ -541,6 +641,9 @@ impl WorksheetHost<'_> {
             commands.push(Command::Sheet(SheetCommand::Restore(patches)));
         }
         if refresh_dependents {
+            // Preserve the other project cells in this cycle when refreshing
+            // native dependencies between two successive VBA evaluations.
+            spill_inputs.extend_from_slice(external_inputs);
             commands.push(Command::Sheet(SheetCommand::CalculateDependents {
                 inputs: spill_inputs, spill_anchors,
             }));
@@ -899,6 +1002,68 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_project_iteration_uses_the_latest_peer_and_keeps_independent_cycles_separate() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private hits As Long
+Function AdvanceByOne(ByVal n As Double) As Double
+    AdvanceByOne = n + 1
+End Function
+Function AtRest(ByVal n As Double) As Double
+    hits = hits + 1
+    AtRest = n
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Application.Iteration = True
+    Application.MaxIterations = 3
+    Range("A1").Formula = "=AdvanceByOne(B1)"
+    Range("B1").Formula = "=AdvanceByOne(A1)"
+    Range("C1").Formula = "=AtRest(C1)"
+    Range("D1").Formula = "=B1*2"
+    Application.CalculateFull
+    Debug.Print Range("A1").Value2, Range("B1").Value2, Range("D1").Value2, hits
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["5\t6\t12\t1"]);
+    }
+
+    #[test]
+    fn vba_project_iteration_limits_each_cycle_and_runs_dependents_once() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private calls As Long
+Function Halfway(ByVal x As Double) As Double
+    Halfway = (x + 10) / 2
+End Function
+Function Counted(ByVal x As Double) As Double
+    calls = calls + 1
+    Counted = x + 1
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Application.Iteration = True
+    Application.MaxIterations = 3
+    Application.MaxChange = 0.01
+    Range("A1").Formula = "=Halfway(A1)"
+    Range("B1").Formula = "=Counted(A1)"
+    Application.CalculateFull
+    Debug.Print Range("A1").Value2, Range("B1").Value2, calls
+    Application.MaxChange = 1
+    Application.CalculateFull
+    Debug.Print Range("A1").Value2, Range("B1").Value2, calls
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["8.75\t9.75\t1", "9.375\t10.375\t2"]);
+        assert!(document.undo());
+        assert!(document.redo());
     }
 
     #[test]

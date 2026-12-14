@@ -774,6 +774,13 @@ impl DependencyIndex {
     /// to later callers. Ordinary formulas between them do not add a pass.
     /// An external cycle cannot be resolved by a single evaluation per cell.
     pub fn external_passes(&self, inputs: &[CellId], include_dependents: bool) -> Option<Vec<usize>> {
+        self.external_schedule(inputs, include_dependents)?.into_iter()
+            .map(|(level, cycle)| cycle.is_none().then_some(level)).collect()
+    }
+
+    /// Return the dependency level and the identity of each cyclic component.
+    /// Independent components at the same depth must converge independently.
+    pub fn external_schedule(&self, inputs: &[CellId], include_dependents: bool) -> Option<Vec<(usize, Option<usize>)>> {
         let external: HashSet<_> = inputs.iter().copied().collect();
         let mut ordered: std::collections::BTreeSet<_> = external.iter().copied().collect();
         if include_dependents {
@@ -781,10 +788,11 @@ impl DependencyIndex {
         }
         let adj = self.precedents(&ordered, inputs.to_vec(), true);
         let mut passes = HashMap::new();
-        for group in find_sccs(inputs, &adj) {
+        let mut cycles = HashMap::new();
+        for (id, group) in find_sccs(inputs, &adj).into_iter().enumerate() {
             let supplied = group.iter().any(|cell| external.contains(cell));
             if supplied && (group.len() > 1 || adj[&group[0]].contains(&group[0])) {
-                return None;
+                cycles.extend(group.iter().map(|&cell| (cell, id)));
             }
             let level = group.iter()
                 .flat_map(|cell| adj[cell].iter())
@@ -794,7 +802,7 @@ impl DependencyIndex {
                 passes.insert(cell, level + usize::from(supplied));
             }
         }
-        inputs.iter().map(|cell| passes.get(cell)?.checked_sub(1)).collect()
+        inputs.iter().map(|cell| Some((passes.get(cell)?.checked_sub(1)?, cycles.get(cell).copied()))).collect()
     }
 
     fn recalculate_set(

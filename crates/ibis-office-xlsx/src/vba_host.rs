@@ -1478,6 +1478,7 @@ impl WorkbookMacro {
             pending_events: Vec::new(),
             calculating_project: None,
             project_edits: Vec::new(),
+            iteration_seeds: BTreeMap::new(),
             deferred_calculations: None,
             auto_macro_context: false,
             form_scroll_callbacks: BTreeMap::new(),
@@ -2100,6 +2101,7 @@ impl WorkbookEventRuntime {
             pending_events: Vec::new(),
             calculating_project: None,
             project_edits: Vec::new(),
+            iteration_seeds: BTreeMap::new(),
             deferred_calculations: None,
             auto_macro_context: false,
             form_scroll_callbacks: BTreeMap::new(),
@@ -2674,6 +2676,7 @@ struct WorksheetHost<'a> {
     pending_events: Vec<HostEvent>,
     calculating_project: Option<evaluate::Calculation>,
     project_edits: Vec<(SlideId, u32, u32)>,
+    iteration_seeds: BTreeMap<(SlideId, u32, u32), (String, f64)>,
     deferred_calculations: Option<Vec<SlideId>>,
     auto_macro_context: bool,
     form_scroll_callbacks: BTreeMap<u64, form_viewport::ScrollCallback>,
@@ -4355,6 +4358,30 @@ impl WorksheetHost<'_> {
     }
 
     fn execute_recalculating(&mut self, calculation: SheetCommand) -> Result<(), HostError> {
+        // Native recalculation does not know project functions and can
+        // replace their numeric cache with #NAME? before VBA gets the pass.
+        // Preserve only numeric formula inputs within this macro invocation.
+        if self.staged.presentation().workbook.as_ref().is_some_and(|book| book.iterate)
+            || matches!(calculation, SheetCommand::SetIterativeCalculation { iterate: true, .. })
+        {
+            let document = self.staged.presentation();
+            let mut bytes = self.iteration_seeds.values().map(|(f, _)| f.len()).sum::<usize>();
+            for (sheet, _) in ibis_doc_model::sheet_calc::worksheet_tabs(document) {
+                let Some(sheet) = sheet else { continue };
+                let Some(data) = ibis_doc_model::sheet_calc::worksheet_by_id(document, sheet) else { continue };
+                for cell in data.cells.iter() {
+                    let (Some(formula), CellValue::Number(value)) = (&cell.formula, &cell.value) else { continue };
+                    let key = (sheet, cell.row, cell.column);
+                    if let Some((previous, _)) = self.iteration_seeds.remove(&key) {
+                        bytes -= previous.len();
+                    }
+                    if self.iteration_seeds.len() < MAX_CELL_WRITES && bytes + formula.len() <= MAX_CELL_TEXT_BYTES {
+                        bytes += formula.len();
+                        self.iteration_seeds.insert(key, (formula.to_string(), *value));
+                    }
+                }
+            }
+        }
         let command = Command::Sheet(calculation);
         let execute = || self.staged.execute(vec![command.clone()]);
         let (result, observed) = ibis_doc_model::sheet_command::observe_sheet_calculations(execute);
@@ -6955,6 +6982,15 @@ impl WorksheetHost<'_> {
             (execute(), Vec::new())
         };
         result.map_err(|error| HostError::new(1004, error.to_string()))?;
+        if !self.iteration_seeds.is_empty() {
+            for command in &commands {
+                if let Command::Sheet(SheetCommand::SetCells { sheet, edits }) = command {
+                    for edit in edits {
+                        self.iteration_seeds.remove(&(*sheet, edit.row, edit.column));
+                    }
+                }
+            }
+        }
         if !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == CalcMode::Manual)
         {
             match commands.first() {

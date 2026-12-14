@@ -384,6 +384,9 @@ fn external_passes_follow_precedents_across_native_formulas_and_detect_cycles() 
     set_last(&mut doc, "D1+1");
     let view = ibis_doc_model::sheet_calc::BookView::new(doc.presentation());
     assert_eq!(view.external_formula_passes(&cells, true), None);
+    let schedule = view.external_formula_schedule(&cells, true).unwrap();
+    assert!(schedule[0].1.is_some());
+    assert_eq!(schedule[1], (0, None));
 }
 
 #[test]
