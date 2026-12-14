@@ -3625,6 +3625,24 @@ impl SlideEditor {
                         })),
                     )
                     .action(
+                        ActionDefinition::new("vba-run-isolated", "", ActionButtonKind::Normal)
+                            .label(text("xlsx.vba-run-isolated"))
+                            .no_submit()
+                            .disabled(
+                                cfg!(target_family = "wasm")
+                                    || self.is_read_only()
+                                    || panel.debug_run.is_some()
+                                    || panel.live.is_some()
+                                    || !panel.modeless_forms.is_empty()
+                                    || self.wb().panels.vba_events.is_none()
+                                    || panel.modules.get(panel.selected)
+                                        .is_none_or(|module| module.kind != ModuleKind::Standard),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_isolated_and_apply(window, cx)
+                            })),
+                    )
+                    .action(
                         ActionDefinition::new("vba-trace", "", ActionButtonKind::Normal)
                             .label(text("xlsx.vba-trace"))
                             .no_submit()

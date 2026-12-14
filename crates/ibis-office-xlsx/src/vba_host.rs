@@ -1679,6 +1679,8 @@ pub(crate) enum BoundFormInput {
 
 #[derive(Clone, Default)]
 pub(crate) struct WorkbookEventRuntime {
+    // A recompiled project can reuse range handles but must reject old worker results.
+    generation: Rc<()>,
     pub(crate) reference_constants: ReferenceConstants,
     ranges: Rc<RefCell<RangeObjects>>,
     standards: Option<Rc<RefCell<StandardModules>>>,
@@ -1691,8 +1693,15 @@ struct StandardModules {
 }
 
 impl WorkbookEventRuntime {
+    // Pending UI work must not keep a closed project alive or inherit a later grant.
+    pub(crate) fn project_guard(&self) -> impl Fn(&Self) -> bool + use<> {
+        let original = Rc::downgrade(&self.generation);
+        move |current| original.ptr_eq(&Rc::downgrade(&current.generation))
+    }
+
     pub(crate) fn for_runner(runner: &WorkbookMacro) -> Self {
         Self {
+            generation: Rc::default(),
             ranges: Rc::clone(&runner.ranges),
             reference_constants: runner.reference_constants.clone(),
             standards: None,
@@ -1743,9 +1752,8 @@ impl WorkbookEventRuntime {
             standards.sources.insert(name, Arc::from(source));
         }
         Ok(Self {
-            ranges: Rc::default(),
             standards: Some(Rc::new(RefCell::new(standards))),
-            reference_constants: Default::default(),
+            ..Self::default()
         })
     }
 

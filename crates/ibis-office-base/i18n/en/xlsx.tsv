@@ -3344,3 +3344,4 @@ xlsx.vba-live-after-save	Trace next AfterSave
 xlsx.vba-debug-no-book-handler	The workbook has no handler for this event.
 xlsx.vba-debug-before-save-as	Debug BeforeSave (SaveAsUI=True) on copy
 xlsx.vba-debug-after-save-failed	Debug AfterSave (Success=False) on copy
+xlsx.vba-run-isolated	Run in fresh session and apply edits

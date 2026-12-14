@@ -3341,3 +3341,4 @@ xlsx.vba-live-after-save	次の AfterSave をトレース
 xlsx.vba-debug-no-book-handler	このイベントに対応するブックの処理がありません。
 xlsx.vba-debug-before-save-as	コピーで BeforeSave (SaveAsUI=True) をデバッグ
 xlsx.vba-debug-after-save-failed	コピーで AfterSave (Success=False) をデバッグ
+xlsx.vba-run-isolated	別セッションで実行して編集を反映

@@ -412,6 +412,33 @@ fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + '
     move || drafts
 }
 
+fn run_isolated_procedure(
+    document: &mut Document,
+    sheet: SlideId,
+    project: &mut crate::vba_host::WorkbookMacro,
+    events: &mut super::WorkbookEvents,
+    procedure: &str,
+    debugger: &mut (dyn ibis_vba::Debugger + 'static),
+    dialogs: &mut (dyn crate::vba_host::DebugDialogs + 'static),
+) -> Result<(String, DebugEdits), String> {
+    events.runtime.bind(project);
+    events.runtime.capture_debug_edits();
+    let evaluation = events.runtime.dispatch_inner(
+        document, sheet,
+        crate::vba_host::WorkbookExecution::Procedure {
+            runner: project, procedure, form: None, arguments: &mut [],
+        },
+        &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
+        Some(crate::vba_host::ExecutionMonitor::Copy { debugger, dialogs }),
+    ).map_err(|error| error.to_string())?;
+    let edits = DebugEdits {
+        commands: events.runtime.take_debug_edits(),
+        result: document.presentation().clone(),
+        selection: events.runtime.selection(),
+    };
+    Ok((evaluation.immediate_output.join("\n"), edits))
+}
+
 fn debug_event(
     event: LiveEvent,
     document: &mut Document,
@@ -518,6 +545,10 @@ impl SlideEditor {
         self.start_inspected_debugger_entry(debugger::Launch::Step, Some(event), false, window, cx);
     }
 
+    pub(crate) fn run_isolated_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_inspected_debugger_entry(debugger::Launch::Continue, None, true, window, cx);
+    }
+
     pub(crate) fn debug_inspected_change_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_inspected_debugger_entry(debugger::Launch::Step, Some(LiveEvent::Change), true, window, cx);
     }
@@ -529,7 +560,8 @@ impl SlideEditor {
         if cfg!(target_family = "wasm") || self.is_read_only() {
             return;
         }
-        if apply_edits && self.wb().panels.vba_events.is_none() {
+        let project_guard = self.wb().panels.vba_events.as_ref().map(|events| events.runtime.project_guard());
+        if apply_edits && project_guard.is_none() {
             return;
         }
         let sheet = self.current_slide;
@@ -627,22 +659,11 @@ impl SlideEditor {
                     events.runtime.set_code_names(workbook_name, names);
                     events.runtime.set_workbook_source(source);
                     events.runtime.set_selection(selection);
-                    events.runtime.bind(&mut project);
-                    events.runtime.capture_debug_edits();
-                    let evaluation = events.runtime.dispatch_inner(
-                        &mut document, sheet,
-                        crate::vba_host::WorkbookExecution::Procedure {
-                            runner: &mut project, procedure: &procedure, form: None, arguments: &mut [],
-                        },
-                        &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
-                        Some(crate::vba_host::ExecutionMonitor::Copy { debugger, dialogs }),
-                    ).map_err(|error| error.to_string())?;
-                    let _ = edits_sender.send(DebugEdits {
-                        commands: events.runtime.take_debug_edits(),
-                        result: document.presentation().clone(),
-                        selection: events.runtime.selection(),
-                    });
-                    Ok(evaluation.immediate_output.join("\n"))
+                    let (output, edits) = run_isolated_procedure(
+                        &mut document, sheet, &mut project, &mut events, &procedure, debugger, dialogs,
+                    )?;
+                    let _ = edits_sender.send(edits);
+                    Ok(output)
                 })
             } else {
                 debugger::start_project(document, sheet, selection, procedure, breakpoints, launch, loader)
@@ -692,7 +713,11 @@ impl SlideEditor {
                         {
                             let applied = if stopped {
                                 Err(text("xlsx.vba-debug-ended").to_string())
-                            } else if this.is_read_only() || this.wb().panels.vba_events.is_none() {
+                            } else if this.is_read_only()
+                                || !this.wb().panels.vba_events.as_ref().is_some_and(|events| {
+                                    project_guard.as_ref().is_some_and(|same| same(&events.runtime))
+                                })
+                            {
                                 Err(text("xlsx.vba-debug-apply-disabled").to_string())
                             } else {
                                 edits_receiver.try_recv()
@@ -1603,6 +1628,20 @@ End Sub
     }
 
     #[test]
+    fn vba_pending_edits_do_not_inherit_a_reopened_projects_permission() {
+        use crate::vba_host::WorkbookEventRuntime;
+        let runtime = WorkbookEventRuntime::default();
+        let same = runtime.project_guard();
+        assert!(same(&runtime.clone()));
+        let mut replacement = WorkbookEventRuntime::default();
+        assert!(!same(&replacement));
+        replacement.share_objects_from(&runtime);
+        assert!(!same(&replacement));
+        drop(runtime);
+        assert!(!same(&replacement));
+    }
+
+    #[test]
     fn vba_debug_edits_replay_once_and_reject_a_changed_workbook() {
         let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let baseline = (document.presentation().clone(), None);
@@ -1891,6 +1930,62 @@ End Sub
         assert!(matches!(
             &message, DebugMessage::Finished(Err(error)) if error.contains("VBA error 28")
         ), "{message:?}");
+    }
+
+    #[test]
+    fn vba_isolated_modal_run_commits_before_action_and_after_hide_as_one_edit() {
+        use super::super::{inspect_project, writer, form::{ControlEdit, NewControl}};
+        use super::super::live_form::{ControlAction, ModalFormAction};
+        let bytes = writer::create_workbook_project(r#"
+Sub Main()
+    Range("A1").Value2 = 40
+    UserForm1.Show vbModal
+    Range("A3").Value2 = Range("A2").Value2 + 1
+End Sub
+"#, "ThisWorkbook", &[])
+            .and_then(writer::append_blank_form)
+            .and_then(|project| writer::edit_form_controls(
+                project, "UserForm1", &ControlEdit::Append(NewControl::CommandButton),
+            )).unwrap();
+        let mut modules = inspect_project(bytes).unwrap();
+        modules.iter_mut().find(|m| m.kind == ModuleKind::Form).unwrap().draft = Some(
+            "Private Sub CommandButton1_Click()\nRange(\"A2\").Value2 = Range(\"A1\").Value2 + 1\nHide\nEnd Sub".into()
+        );
+        let current = modules.iter().position(|module| module.kind == ModuleKind::Standard).unwrap();
+        let mut original = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let baseline = (original.presentation().clone(), None);
+        let sheet = original.presentation().slides[0].id;
+        let mut copy = Document::new(baseline.0.clone());
+        let drafts = super::project_drafts(&modules);
+        let loader = super::project_loader(&modules, current, Vec::new(), Default::default());
+        let (send, receive) = std::sync::mpsc::channel();
+        let (_run, messages) = debugger::start_run(
+            debugger::DebugSettings::default(), debugger::Launch::Continue,
+            move |debugger, dialogs| {
+                let mut project = loader()?;
+                let mut events = super::super::build_workbook_events(&drafts(), &[], None, &[], Default::default())?;
+                let (output, edits) = super::run_isolated_procedure(
+                    &mut copy, sheet, &mut project, &mut events, "Main", debugger, dialogs,
+                )?;
+                send.send(edits).unwrap();
+                Ok(output)
+            },
+        ).unwrap();
+        let next = || messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        let first = next();
+        let DebugMessage::UserForm { response, .. } = first else { panic!("{first:?}") };
+        assert_eq!(original.presentation(), &baseline.0);
+        response.send(ModalFormAction::Control(0, ControlAction::Click)).unwrap();
+        let done = next();
+        assert!(matches!(done, DebugMessage::Finished(Ok(_))), "{done:?}");
+        super::apply_debug_edits(&mut original, &baseline, receive.try_recv().unwrap()).unwrap();
+        let cells = ibis_doc_model::sheet_calc::sheet_of_slide(&original.presentation().slides[0]).unwrap();
+        for row in 0..3 {
+            assert_eq!(cells.cell(row, 0).unwrap().value, ibis_doc_model::CellValue::Number(40. + f64::from(row)));
+        }
+        assert_eq!(original.undo_len(), 1);
+        original.undo();
+        assert_eq!(original.presentation(), &baseline.0);
     }
 
     #[test]
