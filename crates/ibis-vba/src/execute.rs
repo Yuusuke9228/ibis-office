@@ -4884,6 +4884,11 @@ impl Run<'_> {
                 .map(|argument| self.read_argument(argument))
                 .collect::<Result<Vec<_>, _>>()?
         };
+        if name == "evaluate"
+            && let Some(result) = self.evaluate_project_function(None, &values)?
+        {
+            return Ok(result);
+        }
         if name == "run"
             && let Some(application) = self.host.application_run_receiver()
         {
@@ -4967,12 +4972,52 @@ impl Run<'_> {
         }
     }
 
+    fn evaluate_project_function(
+        &mut self,
+        receiver: Option<ObjectHandle>,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, RuntimeError> {
+        let mut target = None;
+        let sessions = &self.sessions;
+        let mut accept = |name: &str| {
+            let key = name.to_lowercase();
+            let mut matches = sessions.iter().enumerate().filter_map(|(index, session)| {
+                if !session.host_project_entries || session.module.code.private_module {
+                    return None;
+                }
+                let entry = session.module.code.procedures.iter().position(|procedure| {
+                    !procedure.private && procedure.external.is_none() && procedure.property.is_none()
+                        && procedure.returns.is_some() && procedure.matches_name(&key)
+                })?;
+                Some((index, entry))
+            });
+            target = matches.next().filter(|_| matches.next().is_none());
+            target.is_some()
+        };
+        let values = self.host.evaluated_function_arguments(receiver, arguments, &mut accept)
+            .map_err(|error| self.host_error(error))?;
+        let (Some((index, entry)), Some(values)) = (target, values) else {
+            return Ok(None);
+        };
+        let code = Rc::clone(&self.sessions[index].module.code);
+        let args = values.into_iter().map(|value| match value {
+            Value::Missing => Argument::Omitted,
+            _ => Argument::Value(value),
+        }).collect();
+        self.with_project_module(index, &code.procedures[entry], args).map(Some)
+    }
+
     fn call_host_member(
         &mut self,
         object: ObjectHandle,
         member: &str,
         arguments: &[Value],
     ) -> Result<Value, RuntimeError> {
+        if member == "evaluate"
+            && let Some(result) = self.evaluate_project_function(Some(object), arguments)?
+        {
+            return Ok(result);
+        }
         if let Some((name, arguments_start)) = self.host.named_project_call(object, member, arguments)
             .map_err(|error| self.host_error(error))?
         {

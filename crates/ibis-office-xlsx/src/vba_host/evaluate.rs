@@ -68,6 +68,47 @@ impl WorksheetHost<'_> {
         let Some(expr) = evaluate_expression(arguments)? else {
             return evaluate_error(CellError::Value);
         };
+        self.evaluate_parsed(worksheet, &expr)
+    }
+
+    // Only explicit VBA Evaluate requests can enter this path. Merely opening,
+    // displaying or recalculating a workbook must never activate a VBA project.
+    pub(super) fn project_formula_arguments(
+        &mut self,
+        worksheet: SlideId,
+        arguments: &[Value],
+        accept: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        if !matches!(arguments, [Value::Text(source)] if source.contains('(')) {
+            return Ok(None);
+        }
+        let Some(Expr::Call { name, args }) = evaluate_expression(arguments)? else {
+            return Ok(None);
+        };
+        if name.contains(['.', '!', '[', ']'])
+            || ibis_calc::functions::table::function_info(&name).is_some()
+            || ibis_calc::functions::lookup(&name).is_some()
+            || self.staged.presentation().workbook.as_ref().is_some_and(|book| {
+                book.names.iter().any(|entry| entry.name.eq_ignore_ascii_case(&name))
+            })
+            || !accept(&name)
+        {
+            return Ok(None);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for arg in &args {
+            values.push(if matches!(arg, Expr::Missing) {
+                Value::Missing
+            } else {
+                self.evaluate_parsed(worksheet, arg)?.ok_or_else(|| {
+                    HostError::new(1004, "Cannot resolve worksheet function argument")
+                })?
+            });
+        }
+        Ok(Some(values))
+    }
+
+    fn evaluate_parsed(&mut self, worksheet: SlideId, expr: &Expr) -> Result<Option<Value>, HostError> {
         let mut book = BookView::new(self.staged.presentation());
         self.ranges.opened_workbooks.attach_open_workbooks(&mut book);
         let sheet = book
@@ -79,7 +120,7 @@ impl WorksheetHost<'_> {
             .filter(|selection| selection.worksheet == worksheet)
             .map_or((0, 0), |selection| (selection.row, selection.column));
         let mut context = Ctx::new(&book, &Stored, sheet, row, column);
-        let result = context.eval(&expr);
+        let result = context.eval(expr);
         if context.unsupported || context.image.is_some() {
             return evaluate_error(CellError::Name);
         }
@@ -128,6 +169,74 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_evaluate_calls_only_public_project_functions_in_the_running_session() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Private calls As Long
+Public Function Scaled(ByVal inputValue As Long, Optional ByVal factor As Long = 3) As Long
+    calls = calls + 1
+    Scaled = inputValue * factor
+End Function
+Public Function RangeLabel(ByVal inputRange As Range) As String
+    RangeLabel = inputRange.Address
+End Function
+Private Function HiddenValue() As Long
+    calls = 99
+End Function
+Public Sub SideEffect()
+    calls = 98
+End Sub
+Public Function Sum(ByVal ignored As Long) As Long
+    calls = 97
+End Function
+Sub Probe()
+    Range("B1").Value2 = 5
+    Debug.Print Evaluate("Scaled(2+3)"), Application.Evaluate(Name:="=Scaled(B1+1, 4)")
+    Debug.Print Worksheets(1).Evaluate("RangeLabel(A1:B2)"), [Scaled(2)]
+    Debug.Print IsError(Evaluate("HiddenValue()")), IsError(Evaluate("SideEffect()"))
+    Debug.Print Evaluate("SUM(1,2)"), calls
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["15\t24", "$A$1:$B$2\t6", "True\tTrue", "3\t3"]);
+    }
+
+    #[test]
+    fn vba_evaluate_preserves_module_state_and_rejects_ambiguous_or_private_entries() {
+        use super::super::WorkbookMacro;
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Debug.Print Evaluate("NextCount()"), IsError(Evaluate("Duplicated()"))
+    Debug.Print IsError(Evaluate("ModuleOnly()")), IsError(Evaluate("MissingFunction()"))
+End Sub
+"#;
+        let counter = ibis_vba::parse_module(r#"
+Public Function NextCount() As Long
+    Static n As Long
+    n = n + 1
+    NextCount = n
+End Function
+Public Function Duplicated() As Long
+    Duplicated = 99
+End Function
+"#).unwrap();
+        let other = ibis_vba::parse_module("Public Function Duplicated() As Long\nDuplicated = 98\nEnd Function").unwrap();
+        let private = ibis_vba::parse_module("Option Private Module\nPublic Function ModuleOnly() As Long\nModuleOnly = 97\nEnd Function").unwrap();
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        runner.attach_standard_modules(
+            "Main", source, vec![("Counter", counter), ("Other", other), ("Internal", private)], &[], &[],
+        ).unwrap();
+        for expected in ["1\tTrue", "2\tTrue"] {
+            let run = runner.invoke(&mut document, sheet, "Probe", &[]).unwrap();
+            assert_eq!(run.immediate_output, [expected, "True\tTrue"]);
+        }
+    }
 
     #[test]
     fn vba_evaluate_brackets_pass_raw_excel_expressions_and_support_assignment() {

@@ -8657,6 +8657,23 @@ impl Host for WorksheetHost<'_> {
         std::mem::take(&mut self.pending_events)
     }
 
+    fn evaluated_function_arguments(
+        &mut self,
+        receiver: Option<ObjectHandle>,
+        arguments: &[Value],
+        accept: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<Option<Vec<Value>>, HostError> {
+        let sheet = match receiver {
+            None => self.worksheet,
+            Some(APPLICATION_OBJECT) => self.active_worksheet,
+            Some(object) => {
+                let Some(sheet) = self.bound_worksheet(object) else { return Ok(None) };
+                sheet
+            }
+        };
+        self.project_formula_arguments(sheet, arguments, accept)
+    }
+
     fn application_run_receiver(&self) -> Option<ObjectHandle> {
         Some(APPLICATION_OBJECT)
     }
