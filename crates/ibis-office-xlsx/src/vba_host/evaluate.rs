@@ -59,6 +59,27 @@ pub(super) fn evaluate_scalar(value: CalcValue) -> Result<Option<Value>, HostErr
     }
 }
 
+// Check the tree before emitting any VBA calls. A long chain of binary
+// operators can be deep even when the formula has no nested parentheses.
+fn check_project_depth(root: &Expr) -> Result<(), HostError> {
+    let mut pending = vec![(root, 0)];
+    while let Some((expr, depth)) = pending.pop() {
+        if depth > 128 {
+            return Err(HostError::new(28, "Project formula exceeds the expression stack limit"));
+        }
+        match expr {
+            Expr::Call { args, .. } => pending.extend(args.iter().map(|arg| (arg, depth + 1))),
+            Expr::Neg(child) | Expr::Plus(child) | Expr::Percent(child) => pending.push((child, depth + 1)),
+            Expr::Binary(_, left, right) => {
+                pending.push((left, depth + 1));
+                pending.push((right, depth + 1));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // A selector may be evaluated again by the calculation engine if the chosen
 // branch has no project function. Do not probe volatile calls, arrays or names.
 fn stable_selector(expr: &Expr) -> bool {
@@ -568,6 +589,7 @@ impl WorksheetHost<'_> {
             _ => evaluate_expression(arguments)?,
         };
         if let Some(expr) = expr {
+            check_project_depth(&expr)?;
             self.plan_project_call(worksheet, &expr, resolve, emit, operation)?;
         }
         Ok(())
@@ -795,6 +817,14 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_project_formula_depth_counts_operators_and_independent_arguments() {
+        let check = |text: &str| super::check_project_depth(&super::parse(text).unwrap());
+        check(&format!("Custom(){}", "+1".repeat(128))).unwrap();
+        assert!(check(&format!("Custom(){}", "+1".repeat(129))).is_err());
+        check(&format!("SUM({}Custom())", "1,".repeat(150))).unwrap();
+    }
 
     #[test]
     fn vba_evaluate_calls_only_public_project_functions_in_the_running_session() {
