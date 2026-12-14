@@ -8566,7 +8566,13 @@ impl Run<'_> {
             unreachable!()
         };
         picture
-            .format_units(serial, &self.regional, first_day, min_days)
+            .format_units(
+                serial,
+                &self.regional,
+                first_day,
+                min_days,
+                self.host.windows_format_conventions(),
+            )
             .map_err(|fault| self.fault(fault))
     }
 

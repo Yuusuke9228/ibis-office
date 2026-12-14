@@ -909,7 +909,7 @@ impl DatePicture {
         first_day: u32,
         min_days: u32,
     ) -> Result<String, Fault> {
-        let Value::Text(text) = self.format_units(serial, regional, first_day, min_days)? else {
+        let Value::Text(text) = self.format_units(serial, regional, first_day, min_days, cfg!(windows))? else {
             return Err(MISMATCH);
         };
         Ok(text)
@@ -921,6 +921,7 @@ impl DatePicture {
         regional: &Regional,
         first_day: u32,
         min_days: u32,
+        windows_formats: bool,
     ) -> Result<Value, Fault> {
         let date = calendar_day(serial)?;
         let (year, month, day) = if let Some(adjustment) = regional.hijri {
@@ -943,7 +944,7 @@ impl DatePicture {
         } else {
             time.hour()
         };
-        let japanese_windows_picture = cfg!(windows) && regional.uses_japanese_era_pictures();
+        let japanese_windows_picture = windows_formats && regional.uses_japanese_era_pictures();
         let mut after_hour = false;
         let mut text = Vec::new();
         for item in &self.0 {
@@ -1085,6 +1086,37 @@ End Sub
                 "6:00:00 AM",
             ]
         );
+    }
+
+    #[test]
+    fn japanese_custom_dates_follow_the_host_profile_on_either_target() {
+        struct Japanese(bool);
+        impl crate::Host for Japanese {
+            fn comparison_locale(&self) -> Option<&str> {
+                Some("ja-JP")
+            }
+
+            fn windows_format_conventions(&self) -> bool {
+                self.0
+            }
+        }
+        let source = r#"
+Sub Main()
+    Debug.Print Format$(#2/29/2024#, "dddd mmmm"), Format(#2/29/2024#, "aaa")
+End Sub
+"#;
+        for (windows, expected) in [
+            (true, "Thursday February\t木"),
+            (false, "木曜日 2月\t木"),
+        ] {
+            let output = crate::parse_module(source)
+                .unwrap()
+                .load()
+                .unwrap()
+                .invoke_with_host("Main", &[], &mut Japanese(windows))
+                .unwrap();
+            assert_eq!(output.immediate_output, [expected]);
+        }
     }
 
     #[test]
