@@ -236,6 +236,7 @@ pub(crate) enum ModalFormAction {
 }
 
 pub(crate) struct ModalTextKey {
+    pub(crate) down: Option<(i16, i16)>,
     pub(crate) index: usize,
     pub(crate) code: i16,
     pub(crate) previous: String,
@@ -1423,7 +1424,7 @@ impl ModalFormPrompt {
         while let Some(mut action) = self.pending.pop_front() {
             if let ModalFormAction::TextKey(key) = &mut action {
                 let Some(current) = self.text_key(key.code, window, cx) else { continue };
-                *key = current;
+                *key = ModalTextKey { down: key.down, ..current };
             }
             self.respond(action);
             break;
@@ -1446,7 +1447,7 @@ impl ModalFormPrompt {
             input.as_input()?.update(cx, |state, cx| state.marked_text_range(window, cx).is_none()
                 .then(|| (state.value().to_string(), state.selected_range())))?
         };
-        Some(ModalTextKey { index, code, previous, selection })
+        Some(ModalTextKey { index, code, previous, selection, down: None })
     }
 
     fn update_row_sources(&mut self, workbook: &ibis_doc_model::Presentation) -> bool {
@@ -3155,8 +3156,9 @@ impl SlideEditor {
             return false;
         }
         let Some(form) = &mut panel.debug_form else { return false };
-        let Some(key) = form.text_key(code, window, cx) else { return false };
-        form.respond(ModalFormAction::TextKey(key));
+        let Some(mut input) = form.text_key(code, window, cx) else { return false };
+        input.down = forms_key_code(&key.key).map(|vk| (vk, forms_shift_state(key.modifiers)));
+        form.respond(ModalFormAction::TextKey(input));
         true
     }
 

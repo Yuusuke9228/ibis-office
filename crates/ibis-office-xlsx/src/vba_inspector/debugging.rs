@@ -2823,6 +2823,10 @@ Private Sub UserForm_Activate()
     Me.TextBox1.SetFocus
     ready = True
 End Sub
+Private Sub TextBox1_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    Debug.Print "down", KeyCode.Value, Shift
+    If KeyCode.Value = 66 Then KeyCode.Value = 0
+End Sub
 Private Sub TextBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
     Debug.Print "key", KeyAscii.Value
     If KeyAscii.Value = 120 Then KeyAscii.Value = 0
@@ -2862,6 +2866,11 @@ End Sub
         };
         let (mut form, mut response) = prompt();
         assert_eq!(form.take_requested_focus(), Some(0));
+        response.send(ModalFormAction::TextKey(ModalTextKey {
+            index: 0, code: 66, down: Some((66, 1)), previous: form.controls[0].value.clone(), selection: 0..6,
+        })).unwrap();
+        (form, response) = prompt();
+        assert_eq!(form.controls[0].value, "東京AB");
         for (code, selection, expected, caret) in [
             (120, 6..7, "東京AB", None),
             (97, 6..7, "東京ZB", Some(7)),
@@ -2877,7 +2886,7 @@ End Sub
             (8, 0..0, "A", None),
         ] {
             response.send(ModalFormAction::TextKey(ModalTextKey {
-                index: 0, code, previous: form.controls[0].value.clone(), selection,
+                index: 0, code, down: (code == 97).then_some((65, 0)), previous: form.controls[0].value.clone(), selection,
             })).unwrap();
             (form, response) = prompt();
             assert_eq!(form.controls[0].value, expected);
@@ -2893,7 +2902,7 @@ End Sub
             (97, "Alpha", Some((1, Some(FormFocusSelection::EditRange { start: 1, end: 5 })))),
         ] {
             response.send(ModalFormAction::TextKey(ModalTextKey {
-                index: 1, code, previous: String::new(), selection: 0..0,
+                index: 1, code, down: None, previous: String::new(), selection: 0..0,
             })).unwrap();
             (form, response) = prompt();
             assert_eq!(form.controls[1].input_text().as_deref(), Some(expected));
@@ -2902,7 +2911,7 @@ End Sub
         response.send(ModalFormAction::Close).unwrap();
         let message = next();
         assert!(matches!(&message, DebugMessage::Finished(Ok(output))
-            if output == concat!("key\t120\nkey\t97\nchange\t東京ZB\nkey\t113\nchange\t東京ZqB\nkey\t33\nkey\t115\nchange\tVBA\n",
+            if output == concat!("down\t66\t1\nkey\t120\ndown\t65\t0\nkey\t97\nchange\t東京ZB\nkey\t113\nchange\t東京ZqB\nkey\t33\nkey\t115\nchange\tVBA\n",
                 "key\t8\nkey\t8\nchange\tVZA\nkey\t98\nchange\tVA\nkey\t109\nchange\tA葛󠄀😀\n",
                 "key\t8\nchange\tA葛󠄀\nkey\t8\nchange\tA\nkey\t8\n",
                 "combo key\t120\ncombo key\t97\ncombo change\tAlpha\t0\nafter")),

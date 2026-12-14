@@ -173,6 +173,7 @@ enum KeyInputResult {
     SelectionDown(usize, ControlAction),
     ListPress(usize, ControlAction),
     Tab { origin: Option<usize>, backwards: bool },
+    TextDown(ModalTextKey),
     Text(ModalTextKey),
 }
 
@@ -499,7 +500,10 @@ impl WorksheetHost<'_> {
                 let result = KeyInputResult::Tab { origin, backwards: shift & 1 != 0 };
                 return self.queue_form_key_input(instance, origin, 9, Some(shift), result);
             }
-            ModalFormAction::TextKey(key) => {
+            ModalFormAction::TextKey(mut key) => {
+                if let Some((code, shift)) = key.down.take() {
+                    return self.queue_form_key_input(instance, Some(key.index), code, Some(shift), KeyInputResult::TextDown(key));
+                }
                 return self.queue_form_key_input(instance, Some(key.index), key.code, None, KeyInputResult::Text(key));
             }
             ModalFormAction::FocusedControl { index, action, focus: Some(target) } => {
@@ -743,6 +747,15 @@ impl WorksheetHost<'_> {
                     && Some(target) != origin
                 {
                     self.change_program_form_focus(instance, target, None, Some(FormFocusSelection::Tab))?;
+                }
+            }
+            KeyInputResult::TextDown(key) if code != 0 => {
+                let form = &self.ranges.program_forms.instances[&instance];
+                if !form.focus.active.is_some_and(|active| active != key.index)
+                    && form.control_enabled(key.index)
+                    && form.controls[key.index].kind.supports_text_key_press()
+                {
+                    self.queue_form_key_input(instance, Some(key.index), key.code, None, KeyInputResult::Text(key))?;
                 }
             }
             KeyInputResult::Text(key) if code != 0 => self.edit_program_form_key(instance, key, code)?,
