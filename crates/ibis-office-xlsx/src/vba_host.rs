@@ -1478,6 +1478,7 @@ impl WorkbookMacro {
             pending_events: Vec::new(),
             calculating_project: None,
             project_edits: Vec::new(),
+            deferred_calculations: None,
             form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events: self.may_handle_application_events(),
@@ -1626,6 +1627,10 @@ pub(crate) enum ExecutionMonitor<'a> {
 }
 
 pub(crate) enum WorkbookExecution<'a> {
+    GridCalculation {
+        edits: Vec<(SlideId, u32, u32)>,
+        calculated: &'a mut Vec<SlideId>,
+    },
     ConfirmedSheetDelete,
     PivotUpdates(Vec<(SlideId, String)>),
     UnloadProject { manual_runner: Option<&'a mut WorkbookMacro> },
@@ -1729,6 +1734,12 @@ impl WorkbookEventRuntime {
 
     pub(crate) fn set_workbook_source(&self, source: Option<Arc<ibis_formats::Source>>) {
         self.ranges.borrow_mut().set_workbook_source(source);
+    }
+
+    pub(crate) fn has_worksheet_functions(&self) -> bool {
+        self.standards.as_ref().is_some_and(|modules| {
+            modules.borrow().sessions.values().any(|session| session.worksheet_functions().next().is_some())
+        })
     }
 
     pub(crate) fn with_standard_modules(
@@ -1963,6 +1974,7 @@ impl WorkbookEventRuntime {
             WorkbookExecution::WorkbookCallback { procedure, .. } => ("", *procedure),
             WorkbookExecution::ConfirmedSheetDelete
             | WorkbookExecution::PivotUpdates(_)
+            | WorkbookExecution::GridCalculation { .. }
             | WorkbookExecution::UnloadProject { .. }
             | WorkbookExecution::StandardEntry { .. }
             | WorkbookExecution::Procedure { .. }
@@ -2087,6 +2099,7 @@ impl WorkbookEventRuntime {
             pending_events: Vec::new(),
             calculating_project: None,
             project_edits: Vec::new(),
+            deferred_calculations: None,
             form_scroll_callbacks: BTreeMap::new(),
             application_cancel: None,
             application_events,
@@ -2164,7 +2177,17 @@ impl WorkbookEventRuntime {
         }
         let amend_event = matches!(execution, WorkbookExecution::Event { amend: true, .. }
             | WorkbookExecution::PivotUpdates(_));
+        let mut grid_notifications = None;
         let (evaluation, amend) = match execution {
+            WorkbookExecution::GridCalculation { edits, calculated } => {
+                let Some(state) = standards.as_deref_mut() else {
+                    return Err(WorkbookMacroError::Runtime(RuntimeError::new(35, None, "Missing VBA project")));
+                };
+                grid_notifications = Some(calculated);
+                host.deferred_calculations = Some(Vec::new());
+                host.project_edits = edits;
+                (Session::dispatch_routed_with_project(routes, None, &mut state.sessions, &mut host), true)
+            }
             WorkbookExecution::StandardEntry { module, procedure, mut arguments, .. } => {
                 let project = standards.as_deref_mut().ok_or_else(|| {
                     WorkbookMacroError::Runtime(RuntimeError::new(35, None, "Missing VBA project"))
@@ -2363,7 +2386,15 @@ impl WorkbookEventRuntime {
                 append_event_line(&mut host.ranges.event_output, line);
             }
         }
+        let notifications = host.deferred_calculations.take();
         host.commit(amend)?;
+        if let (Some(calculated), Some(extra)) = (grid_notifications, notifications) {
+            for sheet in extra {
+                if !calculated.contains(&sheet) {
+                    calculated.push(sheet);
+                }
+            }
+        }
         Ok(evaluation)
     }
 }
@@ -2638,6 +2669,7 @@ struct WorksheetHost<'a> {
     pending_events: Vec<HostEvent>,
     calculating_project: Option<evaluate::Calculation>,
     project_edits: Vec<(SlideId, u32, u32)>,
+    deferred_calculations: Option<Vec<SlideId>>,
     form_scroll_callbacks: BTreeMap<u64, form_viewport::ScrollCallback>,
     application_cancel: Option<bool>,
     application_events: bool,
@@ -4295,6 +4327,12 @@ impl WorksheetHost<'_> {
     }
 
     fn queue_calculation(&mut self, worksheet: SlideId) -> Result<(), HostError> {
+        if let Some(deferred) = &mut self.deferred_calculations {
+            if !deferred.contains(&worksheet) {
+                deferred.push(worksheet);
+            }
+            return Ok(());
+        }
         if self.pending_events.iter().any(|event| {
             event.context == Some(worksheet.0) && matches!(event.procedure.as_str(),
                 "Worksheet_Calculate" | "Workbook_SheetCalculate" | "Application_SheetCalculate")

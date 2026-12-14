@@ -1486,15 +1486,32 @@ impl SlideEditor {
     pub(crate) fn vba_sheet_events_active(&self) -> bool {
         self.sheet_state()
             .and_then(|state| state.panels.vba_events.as_ref())
-            .is_some_and(WorkbookEvents::has_change_handler)
+            .is_some_and(|events| events.has_change_handler() || events.runtime.has_worksheet_functions())
     }
 
     pub(crate) fn dispatch_vba_edit_events(
         &mut self,
-        calculated: Vec<ibis_doc_model::SlideId>,
-        changed: Option<SheetChangeTargets>,
+        mut calculated: Vec<ibis_doc_model::SlideId>,
+        mut changed: Option<SheetChangeTargets>,
+        changes_first: bool,
         cx: &mut Context<Self>,
     ) {
+        // Only an explicitly loaded project can supply worksheet functions.
+        // Publish all caches before Calculate and Change observe the edit.
+        if let Some(targets) = changed.as_ref()
+            && let Some(mut events) = self.wb_mut().panels.vba_events.take()
+        {
+            events.runtime.set_selection(self.vba_current_selection());
+            let result = events.calculate_grid_edits(&mut self.document, targets, &mut calculated);
+            self.wb_mut().panels.vba_events = Some(events);
+            if let Err(error) = result {
+                self.status = Some(error.into());
+                return;
+            }
+        }
+        if changes_first && let Some(targets) = changed.take() {
+            self.dispatch_vba_sheet_changes(targets, cx);
+        }
         if !calculated.is_empty() {
             self.dispatch_vba_calculation(calculated, cx);
         }
@@ -1508,7 +1525,7 @@ impl SlideEditor {
         targets: SheetChangeTargets,
         cx: &mut Context<Self>,
     ) {
-        if !self.vba_sheet_events_active() {
+        if !self.wb().panels.vba_events.as_ref().is_some_and(WorkbookEvents::has_change_handler) {
             return;
         }
         let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
@@ -4773,6 +4790,49 @@ impl WorkbookEvents {
             || self.sheets.values().any(WorkbookMacro::may_handle_application_events)
     }
 
+    fn calculate_grid_edits(
+        &mut self,
+        document: &mut ibis_doc_model::Document,
+        targets: &SheetChangeTargets,
+        calculated: &mut Vec<ibis_doc_model::SlideId>,
+    ) -> Result<(), String> {
+        if !self.runtime.has_worksheet_functions()
+            || document.presentation().workbook.as_ref()
+                .is_some_and(|book| book.calc_mode == ibis_doc_model::CalcMode::Manual)
+        {
+            return Ok(());
+        }
+        let view = ibis_doc_model::sheet_calc::BookView::new(document.presentation());
+        let mut edits = Vec::new();
+        for (sheet, areas) in targets {
+            let Some(index) = view.index_of_slide(*sheet) else { continue };
+            for &area in areas {
+                let rows = u64::from(area.last_row) + 1 - u64::from(area.first_row);
+                let columns = u64::from(area.last_column) + 1 - u64::from(area.first_column);
+                if rows * columns > crate::vba_host::MAX_CELL_WRITES as u64 {
+                    edits.extend(view.formula_roots_in_edit(index, area).into_iter().filter_map(|(tab, row, col)| {
+                        Some((view.worksheet_id(tab)?, row, col))
+                    }));
+                } else {
+                    for row in area.first_row..=area.last_row {
+                        for column in area.first_column..=area.last_column {
+                            edits.push((*sheet, row, column));
+                        }
+                    }
+                }
+                if edits.len() > crate::vba_host::MAX_CELL_WRITES {
+                    return Err("Project formula grid edit exceeds the VBA cell limit".into());
+                }
+            }
+        }
+        drop(view);
+        let Some(&(sheet, _, _)) = edits.first() else { return Ok(()) };
+        self.runtime.dispatch(
+            document, sheet, WorkbookExecution::GridCalculation { edits, calculated },
+            &mut self.sheets, self.workbook.as_mut(), &mut self.enabled,
+        ).map(|_| ()).map_err(|error| error.to_string())
+    }
+
     fn has_change_handler(&self) -> bool {
         self.enabled
             && (self.sheets.values().any(|sheet| sheet.has_procedure("Worksheet_Change"))
@@ -7762,6 +7822,56 @@ End Sub
             read(&document, 5),
             Some(CellValue::Text("$B$3:True".into()))
         );
+    }
+
+    #[test]
+    fn vba_grid_calculation_runs_enabled_functions_even_with_events_off_and_amends_undo() {
+        use ibis_doc_model::{CellEdit, CellInput, CellRange, CellValue, Command, Document, SheetCommand, sheet_calc::sheet_of_slide};
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let module = super::Module {
+            code_page: 1252, compiler_constants: Default::default(), name: "Module1".into(),
+            kind: super::ModuleKind::Standard,
+            source: "Function Triple(ByVal n As Long) As Long\nTriple = n * 3\nEnd Function".into(),
+            draft: None, read_only: false, design: None, form_objects: None,
+        };
+        let mut events = super::load_sheet_events(&[module], &[(sheet, "Sheet1".into())], &[], Default::default()).unwrap();
+        events.enabled = false;
+        let edit = |column, input| vec![Command::Sheet(SheetCommand::SetCells {
+            sheet, edits: vec![CellEdit { row: 0, column, input }],
+        })];
+        document.execute(edit(1, CellInput::Formula("Triple(A1)".into()))).unwrap();
+        document.execute(edit(2, CellInput::Formula("B1+2".into()))).unwrap();
+        let before = document.undo_len();
+        document.execute(edit(0, CellInput::Value(CellValue::Number(4.0)))).unwrap();
+        let mut calculated = vec![sheet];
+        let targets = vec![(sheet, vec![CellRange { first_row: 0, last_row: 0, first_column: 0, last_column: 0 }])];
+        events.calculate_grid_edits(&mut document, &targets, &mut calculated).unwrap();
+        assert_eq!(calculated, [sheet]);
+        assert!(!events.enabled);
+        let value = |doc: &Document, column| sheet_of_slide(doc.presentation().slide(sheet).unwrap()).unwrap()
+            .cell(0, column).map(|cell| cell.value.clone());
+        assert_eq!(value(&document, 1), Some(CellValue::Number(12.0)));
+        assert_eq!(value(&document, 2), Some(CellValue::Number(14.0)));
+        assert_eq!(document.undo_len(), before + 1);
+        document.undo();
+        assert_eq!(value(&document, 0), None);
+        document.redo();
+        assert_eq!(value(&document, 2), Some(CellValue::Number(14.0)));
+        let whole_column = vec![(sheet, vec![CellRange { first_row: 0, last_row: 1_048_575, first_column: 0, last_column: 0 }])];
+        document.execute(edit(0, CellInput::Value(CellValue::Number(5.0)))).unwrap();
+        calculated.clear();
+        events.calculate_grid_edits(&mut document, &whole_column, &mut calculated).unwrap();
+        assert_eq!(calculated, [sheet]);
+        assert_eq!(value(&document, 2), Some(CellValue::Number(17.0)));
+        document.execute(vec![Command::Sheet(SheetCommand::SetCalculationMode {
+            mode: ibis_doc_model::CalcMode::Manual,
+        })]).unwrap();
+        document.execute(edit(0, CellInput::Value(CellValue::Number(7.0)))).unwrap();
+        calculated.clear();
+        events.calculate_grid_edits(&mut document, &targets, &mut calculated).unwrap();
+        assert!(calculated.is_empty());
+        assert_eq!(value(&document, 2), Some(CellValue::Number(17.0)));
     }
 
     #[test]

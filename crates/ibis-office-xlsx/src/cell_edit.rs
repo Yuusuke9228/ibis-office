@@ -881,7 +881,7 @@ impl SlideEditor {
                 self.after_table_entry(edit.slide, edit.row, edit.column, &input, cx);
                 #[cfg(not(target_family = "wasm"))]
                 if self.document.undo_len() > undo_before {
-                    self.dispatch_vba_edit_events(_calculated, changes, cx);
+                    self.dispatch_vba_edit_events(_calculated, changes, false, cx);
                 }
                 self.sync_shape_formulas(cx);
             }

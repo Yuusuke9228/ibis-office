@@ -1131,6 +1131,14 @@ impl Session {
         self.trace.take()
     }
 
+    /// Names exposed to worksheet formulas by an enabled standard module.
+    pub fn worksheet_functions(&self) -> impl Iterator<Item = &str> {
+        self.module.code.procedures.iter()
+            .filter(|p| self.host_project_entries && !self.module.code.private_module
+                && !p.private && p.external.is_none() && p.property.is_none() && p.returns.is_some())
+            .map(|p| p.name.as_str())
+    }
+
     pub fn has_procedure(&self, name: &str) -> bool {
         self.module
             .code
@@ -5189,10 +5197,7 @@ impl Run<'_> {
 
     fn calculate_project_cells(&mut self, object: Option<ObjectHandle>, row_major: bool) -> Result<bool, RuntimeError> {
         let names = self.sessions.iter()
-            .filter(|session| session.host_project_entries && !session.module.code.private_module)
-            .flat_map(|session| session.module.code.procedures.iter())
-            .filter(|p| !p.private && p.external.is_none() && p.property.is_none() && p.returns.is_some())
-            .map(|p| p.name.as_str())
+            .flat_map(|session| session.worksheet_functions())
             .collect::<Vec<_>>();
         if names.is_empty() && object.is_some() {
             return Ok(false);
