@@ -6,7 +6,7 @@ use super::{Binding, Session, Slots, Type, Value, new_slot};
 use crate::VbaArray;
 use std::collections::BTreeMap;
 
-type RestoreValue = Box<dyn Fn() -> Value + Send>;
+type RestoreValue = Box<dyn FnOnce() -> Value + Send>;
 type Variables = BTreeMap<String, (Type, bool, bool, RestoreValue)>;
 
 fn transferable(ty: &Type) -> bool {
@@ -21,11 +21,19 @@ fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreVal
     if depth > 32 {
         return None;
     }
-    *budget = budget.checked_sub(1)?;
+    // Shared VBA arrays may contain the same large text buffer many
+    // times. Charge for the materialized copy, including nested elements.
+    let extra = match value {
+        Value::Text(s) => s.len(),
+        Value::Utf16(s) => s.len().checked_mul(2)?,
+        Value::ByteString(s) => s.len(),
+        _ => 0,
+    };
+    *budget = budget.checked_sub(1 + extra.div_ceil(128))?;
     macro_rules! scalar {
         ($kind:ident, $v:expr) => {{
             let v = $v.clone();
-            Box::new(move || Value::$kind(v.clone()))
+            Box::new(move || Value::$kind(v))
         }};
     }
     Some(match value {
@@ -55,10 +63,10 @@ fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreVal
                 .map(|(indices, value)| Some((indices.clone(), capture(value, depth + 1, budget)?)))
                 .collect::<Option<Vec<_>>>()?;
             Box::new(move || {
-                let mut array = VbaArray::new(element.clone(), bounds.clone());
-                for (indices, read) in &entries {
+                let mut array = VbaArray::new(element, bounds);
+                for (indices, read) in entries {
                     array
-                        .insert(indices.clone(), read())
+                        .insert(indices, read())
                         .expect("stored array index within original bounds");
                 }
                 Value::Array(Box::new(array))
@@ -97,14 +105,14 @@ fn save(slots: &Slots, budget: &mut usize) -> Option<Variables> {
         .collect()
 }
 
-fn restore(saved: &Variables) -> Slots {
+fn restore(saved: Variables) -> Slots {
     saved
-        .iter()
+        .into_iter()
         .map(|(name, (kind, read_only, auto_new, read))| {
-            let slot = new_slot(kind.clone(), read());
-            slot.borrow_mut().read_only = *read_only;
-            slot.borrow_mut().auto_new = *auto_new;
-            (name.clone(), Binding::from(slot))
+            let slot = new_slot(kind, read());
+            slot.borrow_mut().read_only = read_only;
+            slot.borrow_mut().auto_new = auto_new;
+            (name, Binding::from(slot))
         })
         .collect()
 }
@@ -135,10 +143,10 @@ impl Session {
         let seed = self.random_seed;
         let calendar = self.hijri_calendar;
         Some(move |session: &mut Self| {
-            session.globals = restore(&globals);
+            session.globals = restore(globals);
             session.statics = statics
                 .into_iter()
-                .map(|(k, vars)| (k, restore(&vars)))
+                .map(|(k, vars)| (k, restore(vars)))
                 .collect();
             session.random_seed = seed;
             session.hijri_calendar = calendar;
@@ -183,6 +191,13 @@ End Sub
             original.invoke("NextValue", &[]).unwrap().immediate_output,
             ["3\t5\t9"]
         );
+    }
+
+    #[test]
+    fn transfer_charges_nested_text_before_cloning_it() {
+        let text = crate::Value::Text("x".repeat(256));
+        assert!(super::capture(&text, 0, &mut 2).is_none());
+        assert!(super::capture(&text, 0, &mut 3).is_some());
     }
 
     #[test]
