@@ -13,14 +13,21 @@ They read results saved by Excel, and do not launch Excel.
 | [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes and inspected object declarations | General type-library resolution, COM lifetimes and native dispatch |
 | [Workbook](#phase-3--workbook-host-and-automation) | Lazy Evaluate, chained UDFs, manual and row-major calculation, fixed and spilling arrays | Large edit batches, overlapping spills and iterative UDFs, additional cross-book operations |
 | [Forms](#phase-4--forms-projects-and-editor) | Designer navigation, instance-owned repeat, modal selection through local aliases | Dynamic calls and loaded sessions, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay, SQL schema changes, XML chains and inferred project receivers | Live suspension and stepping, symbol coverage, native interaction |
+| [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay, SQL schema changes, XML chains and inferred project receivers | Additional symbol coverage and native interaction including live step prompts |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
 ### Current local regression baseline
 
-Code through `b61fc079` has the following local regression evidence.
+Code through `aea20695` has the following full XLSX regression evidence. Later focused results are labelled separately.
+
+- e893821d enables one-shot interactive breaks on real worksheet callbacks. 9e33afcd extends the same choice to every traced callback and adds Step Over and Step Out. The four tests in parity-liveall3.log use injected decisions and verify cancellation, event ordering and a single edit history entry. A recursive test attribute in the initial build was corrected. Native dialog and focus checks remain open.
+- fd687ddb follows registered object results within the same library identity. a1a18919 follows object aliases while the OLE type descriptor is still valid. Windows ARM64 compilation passed in parity-aliasarm2.log. These operations inspect metadata without granting activation rights.
+- d40c7f60 reads spill parents and mixed spill status across workbook boundaries. 860d3987 publishes array results in one transaction to release stale spill children before assigning overlapping ranges. The exchange test in parity-swap.log covers recalculation and Undo/Redo. All 11 model tests passed in parity-swapmodel.log.
+- 910bc5fc and 73924a9b retain Finnish weekday profiles and distinguish contextual and stand-alone month names for Polish and Russian VBA pictures on macOS. Native regional settings were read locally. Excel comparisons remain separate.
+- aea20695 and 00d5b7a4 resolve UserForms.Add using literal names and local constants in editor completion and modal dispatch. The inspector filter passed 456 tests with 48 opt-ins excluded in parity-formconst.log.
+
 
 - `8bdf2241`, `9beb0276`, `582a8e97` route direct modal Show, typed receivers and nested With scopes to the isolated dialog runner before executing a fresh macro. `1adcbc0b` follows local and unambiguous standard-module helper calls. Loaded sessions, dynamic dispatch and modeless combinations still need coverage. Do not retry a failed macro after side effects.
 - `0dcd7f83` covers localized Japanese and Dutch AMPM fallback and parsing.
@@ -54,16 +61,16 @@ Code through `b61fc079` has the following local regression evidence.
 
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
-| ibis-vba | 410 | 0 | 0 | parity-medium-fallback-test.log |
-| Document model dirty_calculation | 10 | 0 | 0 | parity-block-model.log |
+| ibis-vba | 412 | 0 | 0 | parity-grammatical-test.log |
+| Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 990 | 0 | 48 | parity-chart-labels-filter.log |
-| XLSX full default | 1,149 | 0 | 48 | parity-chart-labels-xlsx.log |
-| XLSX including opt-ins, saved Mac profile | 1,197 | 0 | 0 | parity-chart-labels.log |
-| XLSX including opt-ins, saved Windows profile | 1,197 | 0 | 0 | parity-chart-labels.log |
+| XLSX vba_ filter | 992 | 0 | 48 | parity-livegraph-filter.log |
+| XLSX full default | 1,151 | 0 | 48 | parity-livegraph-xlsx.log |
+| XLSX including opt-ins, saved Mac profile | 1,199 | 0 | 0 | parity-livegraph.log |
+| XLSX including opt-ins, saved Windows profile | 1,199 | 0 | 0 | parity-livegraph.log |
 
-The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-medium-fallback-lint.log`, `parity-chart-labels-arm.log`, `parity-chart-labels-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-grammatical-lint.log`, `parity-livegraph-arm.log`, `parity-livegraph-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
@@ -1496,7 +1503,7 @@ The original checkpoint at `a2b2ecfd` groups the implementation changes made aft
 | 3-1 Project and references | Finish external type/member resolution, general native declarations and COM coverage. Compare add-in startup, stale references, workbook close and caller event ordering. | `crates/ibis-office-xlsx/src/vba_inspector/references.rs`, `vba_com.rs`, `vba_host/addins.rs` |
 | 3-2 Workbook APIs | Extend cross-workbook dispatch, worksheet UDFs, remaining Excel members, additional graphic DPI cases and native brightness/contrast fidelity. Compare Range, charts, PivotTables, ListObjects and print output. | `crates/ibis-office-xlsx/src/vba_host.rs`, `vba_host/page_setup.rs`, `vba_host/pivot_tables.rs` |
 | 4-1 UserForm | Complete ordinary Run modal presentation, remaining focus/key events, and Excel comparison for independent modeless windows and form resave. | `crates/ibis-vba/src/execute/user_forms.rs`, `crates/ibis-office-xlsx/src/vba_inspector/live_form.rs` |
-| 4-3 Editor and debugger | Break directly on live worksheet events, finish reference-aware navigation and verify editor/debugger operations on macOS and Windows. | `crates/ibis-office-xlsx/src/vba_inspector/debugging.rs`, `completion.rs` |
+| 4-3 Editor and debugger | Compare live event stops and stepping, finish reference-aware navigation and verify editor/debugger operations on macOS and Windows. | `crates/ibis-office-xlsx/src/vba_inspector/debugging.rs`, `completion.rs` |
 | C-2 and 5-3 final gates | Run the final full suites and strict lint, include the optional fixtures, build both desktop targets, and run Excel comparison and XLSM round trips. | Existing fixture environment variables and probe commands in this file |
 
 #### Historical verification at `a2b2ecfd`
