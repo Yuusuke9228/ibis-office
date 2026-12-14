@@ -504,6 +504,13 @@ providers within one procedure retain generic completions.
 
 - The first project guard build missed a constructor. The corrected `target/parity-generation*` run passed both saved profiles (1,161 each, no ignored tests), the default filtered and full library suites (954 and 1,113, each with 48 opt-ins ignored), the Windows ARM64 test-target check and macOS app build. The new tests verify three edits across modal Show/Click/Hide undo together and that recompiled projects cannot receive stale edits even when they share object handles.
 
+### Workbook edit replay and expanded saved Excel comparisons
+
+- `d899cc42` enables step-through SelectionChange and Calculate with explicit application of resulting edits in one undo operation. Change with apply now rejects a missing selection instead of silently substituting A1. The isolated copy remains separate from live event suspension.
+- `3de82f0d` and `63d5762e` bind 23 additional result inputs. The 38 Windows integrated cells are checked in J1:J5, L1:L7, M1:M7 and N1:N19 after verifying P1. Blank and MultiPage show/unload results and the VBE-edited DesignerEditTarget are included. The two runs share single-platform results where only one reference file exists.
+- `target/parity-integrated_full.log`: 1,167 passed per saved profile, zero failed and zero ignored. Default `target/parity-replayall-{vba-xlsx,xlsx}.log`: 960 and 1,119 passed respectively with 48 ignored each. macOS application build and Windows ARM64 test-target check passed (`target/parity-replayall-{app,arm}.log`). These runs did not start native Excel.
+- Initial input audit (`target/parity-extra_inputs.log`) found seven missing result sets in candidate files. Four had completed captures under other names. The generated WorkbookChartApiParityV2, WorkbookObjectModelParityV3 and JapaneseDatePicturesV2 workbooks have no stored result cells. For these, run the macros on disposable copies in native Excel, save and close the copies, then supply their paths via IBIS_VBA_CHART_API_V2_EXCEL_RESULT, IBIS_VBA_OBJECT_MODEL_EXCEL_RESULT and IBIS_VBA_JAPANESE_PICTURES_EXCEL_RESULT to the matching cargo tests. Their native comparison is pending.
+
 ### Clock profiles, workbook callbacks and embedded SQL
 
 - `19163c23` bounds compact clock parsing to eight width combinations. `78f1cbbd` preserves the [Unicode hour cycles](https://unicode.org/reports/tr35/tr35-dates.html#Date_Field_Symbol_Table) of Core Foundation profiles. Native Rust tests exercise midnight, noon, invalid hours and adjacent fields. `target/parity-hours-test.log` has 408 passes with no failures or skips. Strict VBA Clippy passed.
