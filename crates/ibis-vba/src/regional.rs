@@ -1386,6 +1386,15 @@ impl Regional {
         self.overrides.as_ref().is_none_or(|settings| settings.number_leading_zero)
     }
 
+    pub(crate) fn number_negative_sign(&self) -> &str {
+        if let Some(settings) = &self.overrides
+            && !settings.negative_sign.is_empty()
+        {
+            return &settings.negative_sign;
+        }
+        if self.language == Language::Swedish { "−" } else { "-" }
+    }
+
     pub(crate) fn number_decimal_separator(&self) -> &str {
         &self.separators(false).decimal
     }
@@ -2565,6 +2574,16 @@ mod tests {
         conventions.months[0][0] = "enero".into();
         conventions.months[1][0] = "ene.".into();
         conventions.weekdays[0][0] = "domingo".into();
+        for (picture, expected) in [("#,##0", "−12,34,567"), ("0;-0", "-1234567")] {
+            assert_eq!(
+                crate::format_picture::NumericPicture::parse(picture)
+                    .unwrap()
+                    .format(&Value::Long(-1_234_567), &settings)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected),
+            );
+        }
         assert_eq!(settings.month_name(1, false), "enero");
         assert_eq!(settings.localized_month("ENE."), Some(1));
         assert_eq!(

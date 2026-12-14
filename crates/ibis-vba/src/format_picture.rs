@@ -314,7 +314,7 @@ impl NumericPicture {
             .max(min_fraction);
         let mut result = Vec::new();
         if number < 0. && !dedicated {
-            result.push(b'-' as u16);
+            result.extend(regional.number_negative_sign().encode_utf16());
         }
         result.extend(literal_section(prefix, regional)?);
         render_digit_side(
@@ -905,6 +905,8 @@ End Sub
     #[test]
     fn integer_digit_placeholders_keep_their_positions_without_literals() {
         for (locale, value, picture, expected) in [
+            ("sv-SE", -7., "0#", "−07"),
+            ("sv-SE", -7., "0#;-0#", "-07"),
             ("en-US", 7., "0#", "07"),
             ("en-US", 7., r##"0""#"##, "07"),
             ("en-US", 123., "0#00", "0123"),
