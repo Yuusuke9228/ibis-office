@@ -10921,15 +10921,16 @@ impl Host for WorksheetHost<'_> {
                 let standard = matches!(name, "usestandardheight" | "usestandardwidth");
                 return self.axis_size(worksheet, &areas, axis, standard).map(Some);
             }
-            "hidden" if range.view != RangeView::Areas => {
-                return self
-                    .axis_visibility(worksheet, range.view, &areas)
-                    .map(Some);
-            }
-            "outlinelevel" if range.view != RangeView::Areas => {
-                return self
-                    .outline_level(&RangeObject { areas, ..range })
-                    .map(Some);
+            "hidden" | "outlinelevel" if range.view != RangeView::Areas => {
+                if !arguments.is_empty() {
+                    return Err(HostError::new(450, "Range property takes no arguments"));
+                }
+                let sheet = self.sheet(worksheet)?;
+                return if name == "hidden" {
+                    axis_visibility::axis_visibility(sheet, range.view, &areas)
+                } else {
+                    outline::outline_level(sheet, range.view, &areas)
+                }.map(Some);
             }
             "showdetail" if range.view != RangeView::Areas => {
                 if !arguments.is_empty() {

@@ -24,6 +24,27 @@ pub(super) enum Change {
     Ungroup,
 }
 
+pub(super) fn outline_level(
+    sheet: &Sheet,
+    view: RangeView,
+    areas: &[CellRange],
+) -> Result<Value, HostError> {
+    let axis = whole_axis(view, areas, "Range.OutlineLevel")?;
+    let levels = outline_levels(sheet, axis);
+    let intervals = axis_intervals(areas, axis);
+    let level = levels.get(&intervals[0].0).copied().unwrap_or_default();
+    Ok(
+        if intervals
+            .into_iter()
+            .all(|(first, last)| uniform_level(levels, first, last, level))
+        {
+            Value::Long(i32::from(level) + 1)
+        } else {
+            Value::Null
+        },
+    )
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn worksheet_outline(&mut self, sheet: SlideId) -> Value {
         let index = self.worksheet_object(sheet).0 ^ WORKSHEET_HANDLE_MASK;
@@ -174,24 +195,6 @@ impl WorksheetHost<'_> {
             self.queue_calculation(sheet)?;
         }
         Ok(Value::Empty)
-    }
-
-    pub(super) fn outline_level(&self, range: &RangeObject) -> Result<Value, HostError> {
-        let axis = whole_axis(range.view, &range.areas, "Range.OutlineLevel")?;
-        let sheet = self.sheet(range.worksheet)?;
-        let levels = outline_levels(sheet, axis);
-        let intervals = axis_intervals(&range.areas, axis);
-        let level = levels.get(&intervals[0].0).copied().unwrap_or_default();
-        Ok(
-            if intervals
-                .into_iter()
-                .all(|(first, last)| uniform_level(levels, first, last, level))
-            {
-                Value::Long(i32::from(level) + 1)
-            } else {
-                Value::Null
-            },
-        )
     }
 
     pub(super) fn outline_detail(

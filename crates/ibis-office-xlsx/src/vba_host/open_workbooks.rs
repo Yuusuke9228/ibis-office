@@ -664,6 +664,11 @@ impl OpenWorkbooks {
                             LegacyRead::Scalar(value) => value,
                         }
                     }
+                    ("hidden", []) => super::axis_visibility::axis_visibility(sheet, view, &areas)?,
+                    ("outlinelevel", []) => super::outline::outline_level(sheet, view, &areas)?,
+                    ("hidden" | "outlinelevel", _) => {
+                        return Err(HostError::new(450, "Range property takes no arguments"));
+                    }
                     ("hasformula", []) => super::formula_state(sheet, &areas)?,
                     ("mergecells", []) => super::merged_cell_state(sheet, &areas)?,
                     ("mergearea", []) => {
@@ -1426,6 +1431,45 @@ End Sub
         );
         assert_eq!(std::fs::read(data_path).unwrap(), bytes);
         assert_eq!(caller.undo_len(), 0);
+    }
+
+    #[test]
+    fn vba_open_workbooks_read_outline_levels_and_hidden_axes_from_the_external_sheet() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut report = Document::new(source.presentation);
+        let sheet = report.presentation().slides[0].id;
+        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+    Rows(2).Group
+    Rows(2).Hidden = True
+    Columns(3).Group
+    Columns(3).Hidden = True
+End Sub"#, "Seed", &[]).unwrap();
+        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
+        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
+        let mut local = Document::new(blank(Kind::Workbook));
+        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
+        let id = local.presentation().slides[0].id;
+        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
+    Dim book As Workbook, data As Worksheet
+    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
+    Set data = book.Worksheets(1)
+    Debug.Print data.Rows(2).Hidden, data.Rows(2).OutlineLevel, data.Rows(1).OutlineLevel
+    Debug.Print data.Columns(3).Hidden, data.Columns(3).OutlineLevel, data.Columns(2).Hidden
+    Debug.Print IsNull(data.Range("A1:A2").EntireRow.Hidden), IsNull(data.Range("B1:C1").EntireColumn.OutlineLevel)
+    On Error Resume Next
+    Debug.Print data.Range("A1").Hidden
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print data.Range("A1").OutlineLevel
+    Debug.Print Err.Number
+    On Error GoTo 0
+    book.Close False
+End Sub"#, "Query", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "True\t2\t1", "True\t2\tFalse", "True\tTrue", "1004", "1004",
+        ]);
+        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
     }
 
     #[test]

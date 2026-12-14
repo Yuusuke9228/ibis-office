@@ -207,6 +207,36 @@ pub(super) fn measure_axis_size(
     ))
 }
 
+pub(super) fn axis_visibility(
+    sheet: &Sheet,
+    view: RangeView,
+    areas: &[CellRange],
+) -> Result<Value, HostError> {
+    let axis = whole_axis(view, areas, "Range.Hidden")?;
+    let intervals = axis_intervals(areas, axis);
+    if intervals
+        .iter()
+        .map(|&(first, last)| u64::from(last - first + 1))
+        .sum::<u64>()
+        > MAX_RANGE_INSPECT_CELLS
+    {
+        return Err(HostError::new(
+            28,
+            "VBA row or column inspection limit exceeded",
+        ));
+    }
+    let first_hidden = index_is_hidden(sheet, axis, intervals[0].0);
+    let uniform = intervals
+        .into_iter()
+        .flat_map(|(first, last)| first..=last)
+        .all(|index| index_is_hidden(sheet, axis, index) == first_hidden);
+    Ok(if uniform {
+        Value::Boolean(first_hidden)
+    } else {
+        Value::Null
+    })
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn geometry_points(
         &mut self,
@@ -396,38 +426,6 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(1004, "Invalid default column width"));
         }
         self.execute_recalculating(SheetCommand::SetDefaultColumnWidth { sheet, width })
-    }
-
-    pub(super) fn axis_visibility(
-        &self,
-        sheet: SlideId,
-        view: RangeView,
-        areas: &[CellRange],
-    ) -> Result<Value, HostError> {
-        let axis = whole_axis(view, areas, "Range.Hidden")?;
-        let sheet = self.sheet(sheet)?;
-        let intervals = axis_intervals(areas, axis);
-        if intervals
-            .iter()
-            .map(|&(first, last)| u64::from(last - first + 1))
-            .sum::<u64>()
-            > MAX_RANGE_INSPECT_CELLS
-        {
-            return Err(HostError::new(
-                28,
-                "VBA row or column inspection limit exceeded",
-            ));
-        }
-        let first_hidden = index_is_hidden(sheet, axis, intervals[0].0);
-        let uniform = intervals
-            .into_iter()
-            .flat_map(|(first, last)| first..=last)
-            .all(|index| index_is_hidden(sheet, axis, index) == first_hidden);
-        Ok(if uniform {
-            Value::Boolean(first_hidden)
-        } else {
-            Value::Null
-        })
     }
 
     pub(super) fn set_axis_visibility(
