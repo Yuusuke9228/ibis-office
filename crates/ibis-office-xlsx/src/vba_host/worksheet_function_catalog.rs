@@ -31,6 +31,34 @@ impl ResultKind {
     }
 }
 
+pub(super) fn automation_max_arity(info: &FunctionInfo) -> usize {
+    // Excel exposes seven Automation parameters for the worksheet's eight-argument formula.
+    if info.name == "ACCRINT" {
+        7
+    } else {
+        usize::from(info.max_args).min(super::RANGE_COMBINATION_PARAMETERS.len())
+    }
+}
+
+pub(crate) fn method_signature(formula: &str, result: ResultKind) -> Option<String> {
+    let info = function_info(formula)?;
+    let maximum = automation_max_arity(info);
+    let shown = maximum.min(7);
+    let mut arguments = (1..=shown)
+        .map(|index| {
+            if index <= usize::from(info.min_args) {
+                format!("Arg{index}")
+            } else {
+                format!("[Arg{index}]")
+            }
+        })
+        .collect::<Vec<_>>();
+    if maximum > shown {
+        arguments.push("…".into());
+    }
+    Some(format!("({}) As {}", arguments.join(", "), result.label()))
+}
+
 /// Additional methods exposed by Excel.WorksheetFunction and implemented by the calculator.
 /// The VBA name and worksheet formula name differ for methods such as Norm_S_Dist.
 pub(crate) const METHODS: &[(&str, &str, ResultKind)] = &[

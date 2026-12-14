@@ -4152,16 +4152,9 @@ fn candidates(
                     }
                     if kind == Kind::WorksheetFunction {
                         for &(name, formula, result) in crate::vba_host::worksheet_function_catalog::METHODS {
-                            let Some(info) = ibis_calc::functions::table::function_info(formula) else { continue; };
-                            let shown = usize::from(info.max_args.min(7));
-                            let mut arguments = (1..=shown).map(|index| {
-                                if index <= usize::from(info.min_args) { format!("Arg{index}") }
-                                else { format!("[Arg{index}]") }
-                            }).collect::<Vec<_>>();
-                            if usize::from(info.max_args) > shown {
-                                arguments.push("…".into());
+                            if let Some(signature) = crate::vba_host::worksheet_function_catalog::method_signature(formula, result) {
+                                insert(name, &signature, CompletionItemKind::METHOD);
                             }
-                            insert(name, &format!("({}) As {}", arguments.join(", "), result.label()), CompletionItemKind::METHOD);
                         }
                     }
                     match kind {
@@ -4866,9 +4859,10 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
                 return Some(format!("{kind:?}.{}", host_member_signature(member)));
             }
             if kind == Kind::WorksheetFunction {
-                let (name, _, kind) = crate::vba_host::worksheet_function_catalog::METHODS.iter()
+                let &(name, formula, result) = crate::vba_host::worksheet_function_catalog::METHODS.iter()
                     .find(|(name, ..)| name.eq_ignore_ascii_case(&lookup.name))?;
-                return Some(format!("WorksheetFunction.{name} As {}", kind.label()));
+                let signature = crate::vba_host::worksheet_function_catalog::method_signature(formula, result)?;
+                return Some(format!("WorksheetFunction.{name}{signature}"));
             }
             None
         }
@@ -5911,7 +5905,11 @@ End Sub
         );
         assert_eq!(
             lookup("Sub Main()\nDebug.Print WorksheetFunction.BahtText(21)", "BahtText").as_deref(),
-            Some("WorksheetFunction.BahtText As String")
+            Some("WorksheetFunction.BahtText(Arg1) As String")
+        );
+        assert_eq!(
+            lookup("Sub Main()\nDebug.Print WorksheetFunction.AccrInt(1, 2, 3, 4, 5, 6)", "AccrInt").as_deref(),
+            Some("WorksheetFunction.AccrInt(Arg1, Arg2, Arg3, Arg4, Arg5, Arg6, [Arg7]) As Double")
         );
         let definition = lookup("Sub Main()\nDim cell As Excel.Range", "Range").unwrap();
         assert!(definition.starts_with("Range\n"));

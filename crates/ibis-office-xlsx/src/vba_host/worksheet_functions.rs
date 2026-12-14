@@ -129,11 +129,8 @@ pub(super) fn function_parameters(function: &str) -> &'static [&'static str] {
         "WORKDAY" | "NETWORKDAYS" => &RANGE_COMBINATION_PARAMETERS[..3],
         "WORKDAY.INTL" | "NETWORKDAYS.INTL" => &RANGE_COMBINATION_PARAMETERS[..4],
         "XLOOKUP" => &RANGE_COMBINATION_PARAMETERS[..6],
-        // The Automation member omits the worksheet formula's calculation method argument.
-        "ACCRINT" => &RANGE_COMBINATION_PARAMETERS[..7],
         _ if let Some((info, _)) = catalog::function(function) => {
-            &RANGE_COMBINATION_PARAMETERS
-                [..usize::from(info.max_args).min(RANGE_COMBINATION_PARAMETERS.len())]
+            &RANGE_COMBINATION_PARAMETERS[..catalog::automation_max_arity(info)]
         }
         _ => &RANGE_COMBINATION_PARAMETERS,
     }
