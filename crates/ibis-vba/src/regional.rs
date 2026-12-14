@@ -695,7 +695,8 @@ impl Regional {
         windows_formats: bool,
     ) -> String {
         #[cfg(target_os = "macos")]
-        if self.hijri.is_none()
+        if !windows_formats
+            && self.hijri.is_none()
             && let Some(picture) = self
                 .overrides
                 .as_ref()
@@ -2588,6 +2589,13 @@ mod tests {
         conventions.months[0][0] = "enero".into();
         conventions.months[1][0] = "ene.".into();
         conventions.weekdays[0][0] = "domingo".into();
+        #[cfg(target_os = "macos")]
+        {
+            conventions.medium_date_pattern = Some(String::from("yyyy MMM dd").into());
+            assert_eq!(settings.format_medium_date_parts(2024, 1, 19, false), "2024 ene. 19");
+            assert_eq!(settings.format_medium_date_parts(2024, 1, 19, true), "19-ene.-24");
+            settings.overrides.as_mut().unwrap().medium_date_pattern = None;
+        }
         for (picture, expected) in [("#,##0", "−12,34,567"), ("0;-0", "-1234567")] {
             assert_eq!(
                 crate::format_picture::NumericPicture::parse(picture)
