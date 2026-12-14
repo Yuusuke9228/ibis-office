@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use ibis_doc_model::{
-    CellRange, Command, ConsolidateFunction, SheetCommand, SlideId, sheet::SubtotalParams,
-    sheet_command::subtotal_summary_rows,
+    CellRange, Command, ConsolidateFunction, SheetCommand, SlideId,
+    sheet::SubtotalParams,
+    sheet_command::{subtotal_insertion_count, subtotal_summary_rows},
 };
 use ibis_vba::{HostError, Value};
 
@@ -61,7 +62,7 @@ impl WorksheetHost<'_> {
         }
         let summaries = subtotal_summary_rows(sheet, range);
         let existing = summaries.len() as u32;
-        let (inserted, command) = if remove {
+        let (inserted, removed, command) = if remove {
             if !args.is_empty() {
                 return Err(HostError::new(450, "RemoveSubtotal takes no arguments"));
             }
@@ -70,6 +71,7 @@ impl WorksheetHost<'_> {
             }
             (
                 0,
+                existing,
                 SheetCommand::RemoveSubtotal {
                     sheet: worksheet,
                     range,
@@ -77,30 +79,12 @@ impl WorksheetHost<'_> {
             )
         } else {
             let params = subtotal_parameters(range, args)?;
-            if existing > 0 && !params.replace_existing {
-                return Err(HostError::new(
-                    1004,
-                    "Creating additional levels in a subtotaled list is unavailable",
-                ));
-            }
-            let mut labels = (range.first_row + 1..=range.last_row)
-                .filter(|row| summaries.binary_search(row).is_err())
-                .map(|row| {
-                    sheet
-                        .cell(row, params.group_by_column)
-                        .map_or("", |cell| cell.text.as_str())
-                });
-            let Some(mut previous) = labels.next() else {
-                return Err(HostError::new(1004, "Subtotal requires data rows"));
-            };
-            let mut additions = 2;
-            for label in labels {
-                additions += u32::from(label != previous);
-                previous = label;
-            }
+            let additions = subtotal_insertion_count(sheet, &params, &summaries)
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            let removed = if params.replace_existing { existing } else { 0 };
             if range
                 .last_row
-                .saturating_sub(existing)
+                .saturating_sub(removed)
                 .saturating_add(additions)
                 > MAX_ROW
             {
@@ -111,13 +95,14 @@ impl WorksheetHost<'_> {
             }
             (
                 additions,
+                removed,
                 SheetCommand::ApplySubtotal {
                     sheet: worksheet,
                     params,
                 },
             )
         };
-        let changed = inserted + existing;
+        let changed = inserted + removed;
         let budget = MAX_CELL_WRITES.checked_sub(self.writes).ok_or_else(limit)?;
         let moved = sheet.cells_in_rows(range.first_row + 1, MAX_ROW).len();
         let cost = moved.saturating_add(changed as usize * columns(range) as usize);
@@ -128,7 +113,7 @@ impl WorksheetHost<'_> {
         }
         let target = CellRange {
             first_row: range.first_row + 1,
-            last_row: range.last_row.max(range.last_row - existing + inserted),
+            last_row: range.last_row.max(range.last_row - removed + inserted),
             ..range
         };
         self.apply_cell_edits(
@@ -235,6 +220,56 @@ mod tests {
     use super::super::run_workbook_macro;
 
     #[test]
+    fn vba_range_subtotal_nests_groups_without_duplicating_the_grand_total() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Stack()
+    Range("A1:C1").Value2 = Array("Region", "Sport", "Sales")
+    Range("A2:A3").Value2 = "North"
+    Range("A4:A5").Value2 = "South"
+    Range("B2").Value2 = "Tennis"
+    Range("B3:B4").Value2 = "Golf"
+    Range("B5").Value2 = "Ski"
+    Range("C2").Value2 = 1
+    Range("C3").Value2 = 2
+    Range("C4").Value2 = 3
+    Range("C5").Value2 = 4
+    Range("A1:C5").Subtotal 1, xlSum, Array(3)
+    Range("A1:C8").Subtotal 2, xlSum, Array(3), Replace:=False
+    Debug.Print Range("C3").Value2, Range("C5").Value2, Range("C6").Value2
+    Debug.Print Range("C8").Value2, Range("C10").Value2, Range("C11").Value2, Range("C12").Value2
+    Debug.Print IsEmpty(Range("C13").Value2)
+End Sub
+
+Sub Remove()
+    Range("A1:C12").RemoveSubtotal
+    Debug.Print Range("C2").Value2, Range("C3").Value2, Range("C4").Value2, Range("C5").Value2
+    Debug.Print IsEmpty(Range("C6").Value2)
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "Stack", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\t2\t3", "3\t4\t7\t10", "True"]);
+        let model = sheet_of_slide(&workbook.presentation().slides[0]).unwrap();
+        assert_eq!(model.outline_rows.get(&1), Some(&3));
+        assert_eq!(model.outline_rows.get(&2), Some(&2));
+        assert_eq!(model.outline_rows.get(&5), Some(&1));
+        for (row, value) in [(1, "1"), (3, "2"), (6, "3"), (8, "4"), (11, "10")] {
+            assert_eq!(model.cell(row, 2).unwrap().text, value);
+        }
+        let saved = opened
+            .source
+            .save(workbook.presentation(), Default::default())
+            .unwrap();
+        let reopened = open(saved).unwrap();
+        let mut workbook = Document::new(reopened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "Remove", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["1\t2\t3\t4", "True"]);
+    }
+
+    #[test]
     fn vba_range_subtotal_creates_replaces_and_removes_outlined_totals() {
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut workbook = Document::new(opened.presentation);
@@ -305,6 +340,38 @@ End Sub
                 .unwrap()
                 .text,
             "4"
+        );
+    }
+
+    #[test]
+    fn vba_range_subtotal_keeps_nested_totals_above_data() {
+        let mut workbook = Document::new(ibis_formats::blank(Kind::Workbook));
+        let sheet = workbook.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Range("A1:C1").Value2 = Array("Region", "Sport", "Sales")
+    Range("A2:A3").Value2 = "North"
+    Range("A4:A5").Value2 = "South"
+    Range("B2").Value2 = "Tennis"
+    Range("B3:B4").Value2 = "Golf"
+    Range("B5").Value2 = "Ski"
+    Range("C2").Value2 = 1
+    Range("C3").Value2 = 2
+    Range("C4").Value2 = 3
+    Range("C5").Value2 = 4
+    Range("A1:C5").Subtotal 1, xlSum, Array(3), SummaryBelowData:=xlSummaryAbove
+    Range("A1:C8").Subtotal 2, xlSum, Array(3), Replace:=False, SummaryBelowData:=xlSummaryAbove
+    Debug.Print Range("C2").Value2, Range("C3").Value2, Range("C4").Value2
+    Debug.Print Range("C8").Value2, Range("C9").Value2, Range("C11").Value2
+    Range("A1:C12").RemoveSubtotal
+    Debug.Print Range("C2").Value2, Range("C3").Value2, Range("C4").Value2, Range("C5").Value2
+    Debug.Print IsEmpty(Range("C6").Value2)
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(
+            result.immediate_output,
+            ["10\t3\t1", "7\t3\t4", "1\t2\t3\t4", "True"]
         );
     }
 }

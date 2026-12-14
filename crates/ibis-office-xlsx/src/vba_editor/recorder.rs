@@ -15,7 +15,7 @@ use ibis_calc::{
 use ibis_doc_model::{
     CellAlign, CellInput, CellRange, CellUnderline, CellVerticalAlign, Command, EMU_PER_POINT,
     Presentation, Rgb, SheetCommand, SlideId, StyleChange,
-    sheet::{CalcMode, SheetPrint, SheetState},
+    sheet::{CalcMode, SheetPrint, SheetState, SubtotalParams},
     sheet_command::{Axis, SortBy},
 };
 
@@ -417,6 +417,22 @@ impl Recording {
                                 return capture;
                             }
                         }
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::ApplySubtotal { sheet, params }) => {
+                    capture.record_subtotal(book, *sheet, params);
+                    if capture.overflowed {
+                        return capture;
+                    }
+                    continue;
+                }
+                Command::Sheet(SheetCommand::RemoveSubtotal { sheet, range }) => {
+                    if capture.select_sheet(book, *sheet) {
+                        capture.write_range_action(*sheet, *range, "RemoveSubtotal");
+                    }
+                    if capture.overflowed {
+                        return capture;
                     }
                     continue;
                 }
@@ -1344,6 +1360,41 @@ impl Recording {
         self.write_statement(&format!(
             "{receiver}.Move {relation}:=ThisWorkbook.Worksheets(recordedText)"
         ));
+    }
+
+    fn record_subtotal(&mut self, book: &Presentation, sheet: SlideId, params: &SubtotalParams) {
+        const FUNCTIONS: [&str; 11] = [
+            "xlAverage", "xlCountNums", "xlCount", "xlMax", "xlMin", "xlProduct",
+            "xlStDev", "xlStDevP", "xlSum", "xlVar", "xlVarP",
+        ];
+        let Some(function) = params.function_code.checked_sub(1)
+            .and_then(|code| FUNCTIONS.get(code as usize))
+        else {
+            self.skipped += 1;
+            return;
+        };
+        let range = params.range;
+        let offset = |column| (range.first_column..=range.last_column).contains(&column)
+            .then(|| column - range.first_column + 1);
+        let Some(group_by) = offset(params.group_by_column) else {
+            self.skipped += 1;
+            return;
+        };
+        let Some(total_list) = params.subtotal_columns.iter()
+            .map(|&column| offset(column).map(|field| field.to_string()))
+            .collect::<Option<Vec<_>>>()
+            .filter(|fields| !fields.is_empty())
+        else {
+            self.skipped += 1;
+            return;
+        };
+        let summary = if params.summary_below { "xlSummaryBelow" } else { "xlSummaryAbove" };
+        if self.select_sheet(book, sheet) {
+            self.write_range_action(sheet, range, &format!(
+                "Subtotal GroupBy:={group_by}, Function:={function}, TotalList:=Array({}), Replace:={}, PageBreaks:={}, SummaryBelowData:={summary}",
+                total_list.join(", "), boolean(params.replace_existing), boolean(params.page_breaks),
+            ));
+        }
     }
 
     fn record_sort(
@@ -2715,6 +2766,59 @@ End Sub"#;
         assert!(source.contains(".ClearHyperlinks"));
         assert!(source.contains(".EntireRow.Ungroup"));
         assert!(source.contains(".EntireColumn.OutlineLevel = 3"));
+        crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
+            .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
+        assert_eq!(actual.presentation(), expected.presentation());
+        assert_eq!(actual.undo_len(), 1);
+        assert!(actual.undo());
+        assert_eq!(actual.presentation(), &original);
+    }
+
+    #[test]
+    fn vba_recorder_replays_subtotals_and_removes_them_as_one_macro() {
+        let mut expected = Document::new(blank(Kind::Workbook));
+        let sheet = expected.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut expected, sheet, r#"
+Sub Seed()
+    Range("B2:C2").Value2 = Array("Group", "Amount")
+    Range("B3:B4").Value2 = "North"
+    Range("B5").Value2 = "South"
+    Range("C3").Value2 = 2
+    Range("C4").Value2 = 3
+    Range("C5").Value2 = 4
+End Sub
+"#, "Seed", &[]).unwrap();
+        let original = expected.presentation().clone();
+        let mut actual = Document::new(original.clone());
+        let range = CellRange { first_row: 1, last_row: 4, first_column: 1, last_column: 2 };
+        let commands = [
+            SheetCommand::ApplySubtotal {
+                sheet,
+                params: ibis_doc_model::sheet::SubtotalParams {
+                    range,
+                    group_by_column: 1,
+                    function_code: 9,
+                    subtotal_columns: vec![2],
+                    replace_existing: true,
+                    summary_below: true,
+                    page_breaks: false,
+                },
+            },
+            SheetCommand::RemoveSubtotal {
+                sheet,
+                range: CellRange { last_row: 7, ..range },
+            },
+        ];
+        let mut recording = Recording::default();
+        for command in commands {
+            let commands = vec![Command::Sheet(command)];
+            recording.append(recording.capture(&commands, expected.presentation()));
+            expected.execute(commands).unwrap();
+        }
+        assert_eq!(recording.skipped(), 0);
+        let (procedure, source) = recording.draft("").unwrap();
+        assert!(source.contains(".Subtotal GroupBy:=1, Function:=xlSum, TotalList:=Array(2)"));
+        assert!(source.contains(".RemoveSubtotal"));
         crate::vba_host::run_workbook_macro(&mut actual, sheet, &source, &procedure, &[])
             .unwrap_or_else(|error| panic!("{error:?}\n{source}"));
         assert_eq!(actual.presentation(), expected.presentation());

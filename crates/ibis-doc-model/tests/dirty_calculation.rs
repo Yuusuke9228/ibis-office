@@ -90,6 +90,38 @@ fn workbook_with_stale_formula_caches() -> (Document, SlideId) {
 }
 
 #[test]
+fn edited_workbook_copy_keeps_its_formula_index_separate() {
+    let (mut original, sheet) = workbook();
+    let set = |document: &mut Document, column, input| {
+        document
+            .execute(vec![Command::Sheet(SheetCommand::SetCells {
+                sheet,
+                edits: vec![CellEdit {
+                    row: 0,
+                    column,
+                    input,
+                }],
+            })])
+            .unwrap();
+    };
+    set(&mut original, 0, CellInput::Value(CellValue::Number(2.0)));
+    set(&mut original, 1, CellInput::Value(CellValue::Number(7.0)));
+    let mut staged = Document::new(original.presentation().clone());
+    set(&mut staged, 1, CellInput::Formula("A1*2".into()));
+
+    set(&mut original, 0, CellInput::Value(CellValue::Number(3.0)));
+    let retained = cell(&original, sheet, 0, 1).unwrap();
+    assert_eq!(retained.value, CellValue::Number(7.0));
+    assert!(retained.formula.is_none());
+
+    set(&mut staged, 0, CellInput::Value(CellValue::Number(5.0)));
+    assert_eq!(
+        cell(&staged, sheet, 0, 1).unwrap().value,
+        CellValue::Number(10.0)
+    );
+}
+
+#[test]
 fn dirty_range_recalculates_selected_roots_and_dependents_in_auto_mode() {
     let (mut doc, sheet) = workbook_with_stale_formula_caches();
     let range = CellRange {

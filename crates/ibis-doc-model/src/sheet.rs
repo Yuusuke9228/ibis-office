@@ -431,7 +431,13 @@ impl CalcIndex {
     /// Invalidate the cached dependency index. The formulas it had parsed
     /// are kept for the next one (a row inserted changes few of the formulas'
     /// texts: parsing them all again took seconds in a big workbook).
-    pub fn invalidate(&self) {
+    pub fn invalidate(&mut self) {
+        // A cloned workbook can still use the old formula coordinates.
+        // Detach the index before the edited workbook builds a new one.
+        if std::sync::Arc::strong_count(&self.0) > 1 {
+            self.0 = Default::default();
+            return;
+        }
         if let Ok(mut guard) = self.0.lock() {
             if let Some(mut old) = guard.take()
                 && let Ok(mut kept) = self.1.lock()

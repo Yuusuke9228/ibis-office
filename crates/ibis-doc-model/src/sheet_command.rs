@@ -1867,9 +1867,9 @@ fn calc_mode(presentation: &Presentation) -> CalcMode {
     presentation.workbook.as_ref().map(|w| w.calc_mode).unwrap_or_default()
 }
 
-fn invalidate_calc_index(presentation: &Presentation) {
-    if let Some(w) = presentation.workbook.as_ref() {
-        w.calc_index.invalidate();
+fn invalidate_calc_index(presentation: &mut Presentation) {
+    if let Some(w) = presentation.workbook.as_mut() {
+        Arc::make_mut(w).calc_index.invalidate();
     }
 }
 
@@ -2633,7 +2633,6 @@ fn restore_all(presentation: &mut Presentation, slides: Vec<Slide>, workbook: Op
     let inverse = snapshot(presentation);
     presentation.slides = slides;
     presentation.workbook = workbook;
-    invalidate_calc_index(presentation);
     Ok(inverse)
 }
 
@@ -5894,38 +5893,110 @@ fn apply_clear_sparklines(presentation: &mut Presentation, slide: SlideId, range
     Ok(inverse)
 }
 
+fn subtotal_formula(sheet: &Sheet, row: u32, column: u32) -> Option<(u32, u32, u32)> {
+    use ibis_calc::formula::{Expr, parse};
+    let formula = sheet.cell(row, column)?.formula.as_deref()?.trim().trim_start_matches('=');
+    let (prefix, _) = formula.split_once('(')?;
+    if !prefix.eq_ignore_ascii_case("SUBTOTAL") {
+        return None;
+    }
+    let Expr::Call { name, args } = parse(formula).ok()? else { return None };
+    let [Expr::Number(function), Expr::Ref(reference)] = args.as_slice() else { return None };
+    if name == "SUBTOTAL" && reference.sheet.is_none()
+        && reference.start.column == column && reference.end.column == column
+    {
+        Some((*function as u32, reference.start.row, reference.end.row))
+    } else {
+        None
+    }
+}
+
 /// Summary rows in an outlined list. A SUBTOTAL used as an ordinary
 /// worksheet calculation does not identify a removable summary row on its own.
 pub fn subtotal_summary_rows(sheet: &Sheet, range: CellRange) -> Vec<u32> {
-    use ibis_calc::formula::{Expr, parse};
     let level = |row| sheet.outline_rows.get(&row).copied().unwrap_or_default();
     ((range.first_row + 1)..=range.last_row).filter(|&row| {
         let before = row > range.first_row + 1 && level(row - 1) > level(row);
         let after = row < range.last_row && level(row + 1) > level(row);
-        if !before && !after {
+        let grand_label = level(row) == 0 && (range.first_column..=range.last_column).any(|column| {
+            sheet.cell(row, column).is_some_and(|cell| {
+                cell.text == "総計" || cell.text.eq_ignore_ascii_case("Grand Total")
+            })
+        });
+        if !before && !after && !grand_label {
             return false;
         }
         (range.first_column..=range.last_column).any(|column| {
-            let Some(formula) = sheet.cell(row, column).and_then(|cell| cell.formula.as_deref()) else {
-                return false;
-            };
-            let Some(prefix) = formula.trim().trim_start_matches('=').split_once('(').map(|(name, _)| name) else {
-                return false;
-            };
-            if !prefix.eq_ignore_ascii_case("SUBTOTAL") {
-                return false;
-            }
-            let Ok(Expr::Call { name, args }) = parse(formula.trim().trim_start_matches('=')) else {
-                return false;
-            };
-            name == "SUBTOTAL" && args.get(1).is_some_and(|arg| {
-                matches!(arg, Expr::Ref(reference) if reference.sheet.is_none()
-                    && reference.start.column == column && reference.end.column == column
-                    && ((before && reference.end.row + 1 == row)
-                        || (after && reference.start.row == row + 1)))
+            subtotal_formula(sheet, row, column).is_some_and(|(_, start, end)| {
+                let before = before && start <= end && end < row && start > range.first_row
+                    && (end + 1..row).all(|between| level(between) > level(row)
+                        && subtotal_formula(sheet, between, column).is_some());
+                let after = after && row < start && start <= end && end <= range.last_row
+                    && (row + 1..start).all(|between| level(between) > level(row)
+                        && subtotal_formula(sheet, between, column).is_some());
+                before || after || grand_label && start <= end && start > range.first_row
+                    && end <= range.last_row && (end < row || row < start)
+                    && sheet.outline_rows.range(start..=end).any(|(_, &level)| level > 0)
             })
         })
     }).collect()
+}
+
+struct SubtotalGroup {
+    orig_start: u32,
+    orig_end: u32,
+    label: String,
+    level: u8,
+}
+
+fn plan_subtotal_groups(
+    sheet: &Sheet, params: &SubtotalParams, summaries: &[u32],
+) -> Result<(Vec<SubtotalGroup>, bool), EditError> {
+    let retain = !params.replace_existing && !summaries.is_empty();
+    if retain && sheet.outline_summary_below != params.summary_below {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let range = params.range;
+    let mut groups: Vec<SubtotalGroup> = Vec::new();
+    let mut boundary = true;
+    for row in range.first_row + 1..=range.last_row {
+        if summaries.binary_search(&row).is_ok() {
+            boundary |= retain;
+            continue;
+        }
+        let label = sheet.cell(row, params.group_by_column).map_or("", |cell| cell.text.as_str());
+        let level = if retain { sheet.outline_rows.get(&row).copied().unwrap_or(1).max(1) } else { 1 };
+        if level >= 7 {
+            return Err(EditError::IndexOutOfRange);
+        }
+        if let Some(group) = groups.last_mut() && !boundary && group.label == label && group.level == level {
+            group.orig_end = row;
+        } else {
+            groups.push(SubtotalGroup {
+                orig_start: row, orig_end: row, label: label.to_owned(), level,
+            });
+        }
+        boundary = false;
+    }
+    let (Some(first), Some(last)) = (groups.first(), groups.last()) else {
+        return Err(EditError::IndexOutOfRange);
+    };
+    let same_grand_total = retain && summaries.iter().any(|&row| {
+        sheet.outline_rows.get(&row).copied().unwrap_or_default() == 0
+            && params.subtotal_columns.iter().all(|&column| {
+            subtotal_formula(sheet, row, column).is_some_and(|(function, start, end)| {
+                function == params.function_code && start <= first.orig_start && end >= last.orig_end
+            })
+        })
+    });
+    Ok((groups, !same_grand_total))
+}
+
+pub fn subtotal_insertion_count(
+    sheet: &Sheet, params: &SubtotalParams, summaries: &[u32],
+) -> Result<u32, EditError> {
+    let (groups, grand) = plan_subtotal_groups(sheet, params, summaries)?;
+    Ok(groups.len() as u32 + u32::from(grand))
 }
 
 fn apply_remove_subtotal(presentation: &mut Presentation, slide: SlideId, range: CellRange) -> Result<Command, EditError> {
@@ -5959,31 +6030,35 @@ fn apply_remove_subtotal(presentation: &mut Presentation, slide: SlideId, range:
 }
 
 fn apply_subtotal(presentation: &mut Presentation, slide: SlideId, params: SubtotalParams) -> Result<Command, EditError> {
-    if params.range.last_row <= params.range.first_row || params.subtotal_columns.is_empty() {
+    let mut range = params.range;
+    if range.last_row <= range.first_row || params.subtotal_columns.is_empty() {
         return Err(EditError::IndexOutOfRange);
     }
-    let inverse = snapshot(presentation);
     let sheet_idx = workbook_index(presentation, slide)?;
-
-    let mut range = params.range;
-
-    // 1. If replace_existing: remove previous subtotals first
+    let sheet = sheet_mut(presentation, slide)?;
+    let summaries = subtotal_summary_rows(sheet, range);
+    let (mut groups, insert_grand) = plan_subtotal_groups(sheet, &params, &summaries)?;
+    let num_groups = groups.len() as u32;
     if params.replace_existing {
+        range.last_row -= summaries.len() as u32;
+    }
+    check_bounds(sheet, range.last_row.saturating_add(num_groups + u32::from(insert_grand)), range.last_column)?;
+
+    let inverse = snapshot(presentation);
+    if params.replace_existing && !summaries.is_empty() {
+        let compact = |row| row - summaries.partition_point(|&summary| summary < row) as u32;
+        for group in &mut groups {
+            group.orig_start = compact(group.orig_start);
+            group.orig_end = compact(group.orig_end);
+        }
+        for row in summaries.into_iter().rev() {
+            let edit = StructureEdit::Delete { sheet: sheet_idx, axis: Axis::Rows, at: row, count: 1 };
+            apply_structure(presentation, &edit);
+            Arc::make_mut(presentation.workbook.as_mut().unwrap()).structure.push(edit);
+        }
         let sheet = sheet_mut(presentation, slide)?;
-        let mut subtotal_rows = subtotal_summary_rows(sheet, range);
-        if !subtotal_rows.is_empty() {
-            let removed_count = subtotal_rows.len() as u32;
-            subtotal_rows.sort_unstable_by(|a, b| b.cmp(a));
-            for r in subtotal_rows {
-                let edit = StructureEdit::Delete { sheet: sheet_idx, axis: Axis::Rows, at: r, count: 1 };
-                apply_structure(presentation, &edit);
-                Arc::make_mut(presentation.workbook.as_mut().unwrap()).structure.push(edit);
-            }
-            range.last_row = range.last_row.saturating_sub(removed_count);
-            let sheet = sheet_mut(presentation, slide)?;
-            for r in range.first_row..=range.last_row {
-                sheet.outline_rows.remove(&r);
-            }
+        for row in range.first_row..=range.last_row {
+            sheet.outline_rows.remove(&row);
         }
     }
 
@@ -5991,53 +6066,14 @@ fn apply_subtotal(presentation: &mut Presentation, slide: SlideId, params: Subto
     sheet.outline_summary_below = params.summary_below;
     let first_data_row = range.first_row + 1;
     let last_data_row = range.last_row;
-    if last_data_row < first_data_row {
-        return Ok(inverse);
-    }
-
-    // 2. Identify contiguous groups by value in group_by_column
-    struct Group {
-        orig_start: u32,
-        orig_end: u32,
-        label: String,
-    }
-    let mut groups: Vec<Group> = Vec::new();
-    let mut cur_start = first_data_row;
-    let mut cur_val = sheet.cell(first_data_row, params.group_by_column)
-        .map(|c| c.text.clone())
-        .unwrap_or_default();
-
-    for r in (first_data_row + 1)..=last_data_row {
-        let val = sheet.cell(r, params.group_by_column)
-            .map(|c| c.text.clone())
-            .unwrap_or_default();
-        if val != cur_val {
-            groups.push(Group {
-                orig_start: cur_start,
-                orig_end: r - 1,
-                label: cur_val,
-            });
-            cur_start = r;
-            cur_val = val;
-        }
-    }
-    groups.push(Group {
-        orig_start: cur_start,
-        orig_end: last_data_row,
-        label: cur_val,
-    });
-
-    let num_groups = groups.len() as u32;
-    if num_groups == 0 {
-        return Ok(inverse);
-    }
 
     // 3. Insert rows & populate cells
     if params.summary_below {
-        // Insert Grand Total row at bottom
-        let edit = StructureEdit::Insert { sheet: sheet_idx, axis: Axis::Rows, at: last_data_row + 1, count: 1 };
-        apply_structure(presentation, &edit);
-        Arc::make_mut(presentation.workbook.as_mut().unwrap()).structure.push(edit);
+        if insert_grand {
+            let edit = StructureEdit::Insert { sheet: sheet_idx, axis: Axis::Rows, at: last_data_row + 1, count: 1 };
+            apply_structure(presentation, &edit);
+            Arc::make_mut(presentation.workbook.as_mut().unwrap()).structure.push(edit);
+        }
 
         // Insert group subtotal rows from bottom to top
         for k in (0..groups.len()).rev() {
@@ -6094,9 +6130,9 @@ fn apply_subtotal(presentation: &mut Presentation, slide: SlideId, params: Subto
             }
 
             for r in new_data_start..=new_data_end {
-                sheet.outline_rows.insert(r, 2);
+                sheet.outline_rows.insert(r, group.level + 1);
             }
-            sheet.outline_rows.insert(subtotal_row, 1);
+            sheet.outline_rows.insert(subtotal_row, group.level);
 
             if params.page_breaks && (k as usize) + 1 < groups.len() {
                 if !sheet.print.row_breaks.contains(&subtotal_row) {
@@ -6105,42 +6141,44 @@ fn apply_subtotal(presentation: &mut Presentation, slide: SlideId, params: Subto
             }
         }
 
-        // Grand Total row
-        let grand_total_row = last_data_row + num_groups + 1;
-        let gt_label = "総計".to_string();
-        let style = sheet.cell(grand_total_row - 1, params.group_by_column).map(|c| c.style).unwrap_or(0);
-        let cell = SheetCell {
-            row: grand_total_row,
-            column: params.group_by_column,
-            value: CellValue::Text(gt_label.clone()),
-            text: gt_label,
-            kind: CellKind::Text,
-            formula: None,
-            style,
-            runs: None,
-            phonetic: None,
-        };
-        sheet.put_cell(grand_total_row, params.group_by_column, Some(cell));
-
-        for &col in &params.subtotal_columns {
-            let col_name = crate::sheet::cell_name(col, 0);
-            let col_letters = col_name.trim_end_matches('1');
-            let r1 = first_data_row + 1;
-            let r2 = grand_total_row;
-            let formula = format!("SUBTOTAL({},{}{}:{}{})", params.function_code, col_letters, r1, col_letters, r2);
-            let style = sheet.cell(grand_total_row - 1, col).map(|c| c.style).unwrap_or(0);
+        if insert_grand {
+            // Grand Total row
+            let grand_total_row = last_data_row + num_groups + 1;
+            let gt_label = "総計".to_string();
+            let style = sheet.cell(grand_total_row - 1, params.group_by_column).map(|c| c.style).unwrap_or(0);
             let cell = SheetCell {
                 row: grand_total_row,
-                column: col,
-                value: CellValue::Empty,
-                text: String::new(),
-                kind: CellKind::Empty,
-                formula: Some(formula),
+                column: params.group_by_column,
+                value: CellValue::Text(gt_label.clone()),
+                text: gt_label,
+                kind: CellKind::Text,
+                formula: None,
                 style,
                 runs: None,
                 phonetic: None,
             };
-            sheet.put_cell(grand_total_row, col, Some(cell));
+            sheet.put_cell(grand_total_row, params.group_by_column, Some(cell));
+
+            for &col in &params.subtotal_columns {
+                let col_name = crate::sheet::cell_name(col, 0);
+                let col_letters = col_name.trim_end_matches('1');
+                let r1 = first_data_row + 1;
+                let r2 = grand_total_row;
+                let formula = format!("SUBTOTAL({},{}{}:{}{})", params.function_code, col_letters, r1, col_letters, r2);
+                let style = sheet.cell(grand_total_row - 1, col).map(|c| c.style).unwrap_or(0);
+                let cell = SheetCell {
+                    row: grand_total_row,
+                    column: col,
+                    value: CellValue::Empty,
+                    text: String::new(),
+                    kind: CellKind::Empty,
+                    formula: Some(formula),
+                    style,
+                    runs: None,
+                    phonetic: None,
+                };
+                sheet.put_cell(grand_total_row, col, Some(cell));
+            }
         }
     } else {
         // summary_below == false
@@ -6149,53 +6187,58 @@ fn apply_subtotal(presentation: &mut Presentation, slide: SlideId, params: Subto
             apply_structure(presentation, &edit);
             Arc::make_mut(presentation.workbook.as_mut().unwrap()).structure.push(edit);
         }
-        let edit = StructureEdit::Insert { sheet: sheet_idx, axis: Axis::Rows, at: first_data_row, count: 1 };
-        apply_structure(presentation, &edit);
-        Arc::make_mut(presentation.workbook.as_mut().unwrap()).structure.push(edit);
+        if insert_grand {
+            let edit = StructureEdit::Insert { sheet: sheet_idx, axis: Axis::Rows, at: first_data_row, count: 1 };
+            apply_structure(presentation, &edit);
+            Arc::make_mut(presentation.workbook.as_mut().unwrap()).structure.push(edit);
+        }
 
         let sheet = sheet_mut(presentation, slide)?;
-        let gt_label = "総計".to_string();
-        let style = sheet.cell(first_data_row + 1, params.group_by_column).map(|c| c.style).unwrap_or(0);
-        let cell = SheetCell {
-            row: first_data_row,
-            column: params.group_by_column,
-            value: CellValue::Text(gt_label.clone()),
-            text: gt_label,
-            kind: CellKind::Text,
-            formula: None,
-            style,
-            runs: None,
-            phonetic: None,
-        };
-        sheet.put_cell(first_data_row, params.group_by_column, Some(cell));
-
-        let last_row_below = last_data_row + num_groups + 1;
-        for &col in &params.subtotal_columns {
-            let col_name = crate::sheet::cell_name(col, 0);
-            let col_letters = col_name.trim_end_matches('1');
-            let r1 = first_data_row + 2;
-            let r2 = last_row_below + 1;
-            let formula = format!("SUBTOTAL({},{}{}:{}{})", params.function_code, col_letters, r1, col_letters, r2);
-            let style = sheet.cell(first_data_row + 1, col).map(|c| c.style).unwrap_or(0);
+        if insert_grand {
+            let gt_label = "総計".to_string();
+            let style = sheet.cell(first_data_row + 1, params.group_by_column).map(|c| c.style).unwrap_or(0);
             let cell = SheetCell {
                 row: first_data_row,
-                column: col,
-                value: CellValue::Empty,
-                text: String::new(),
-                kind: CellKind::Empty,
-                formula: Some(formula),
+                column: params.group_by_column,
+                value: CellValue::Text(gt_label.clone()),
+                text: gt_label,
+                kind: CellKind::Text,
+                formula: None,
                 style,
                 runs: None,
                 phonetic: None,
             };
-            sheet.put_cell(first_data_row, col, Some(cell));
+            sheet.put_cell(first_data_row, params.group_by_column, Some(cell));
+
+            let last_row_below = last_data_row + num_groups + 1;
+            for &col in &params.subtotal_columns {
+                let col_name = crate::sheet::cell_name(col, 0);
+                let col_letters = col_name.trim_end_matches('1');
+                let r1 = first_data_row + 2;
+                let r2 = last_row_below + 1;
+                let formula = format!("SUBTOTAL({},{}{}:{}{})", params.function_code, col_letters, r1, col_letters, r2);
+                let style = sheet.cell(first_data_row + 1, col).map(|c| c.style).unwrap_or(0);
+                let cell = SheetCell {
+                    row: first_data_row,
+                    column: col,
+                    value: CellValue::Empty,
+                    text: String::new(),
+                    kind: CellKind::Empty,
+                    formula: Some(formula),
+                    style,
+                    runs: None,
+                    phonetic: None,
+                };
+                sheet.put_cell(first_data_row, col, Some(cell));
+            }
+
         }
 
         for (k, group) in groups.iter().enumerate() {
             let k = k as u32;
-            let subtotal_row = group.orig_start + k + 1;
+            let subtotal_row = group.orig_start + k + u32::from(insert_grand);
             let new_data_start = subtotal_row + 1;
-            let new_data_end = group.orig_end + k + 2;
+            let new_data_end = group.orig_end + k + 1 + u32::from(insert_grand);
 
             let label_text = if group.label.is_empty() {
                 "集計".to_string()
@@ -6238,9 +6281,9 @@ fn apply_subtotal(presentation: &mut Presentation, slide: SlideId, params: Subto
             }
 
             for r in new_data_start..=new_data_end {
-                sheet.outline_rows.insert(r, 2);
+                sheet.outline_rows.insert(r, group.level + 1);
             }
-            sheet.outline_rows.insert(subtotal_row, 1);
+            sheet.outline_rows.insert(subtotal_row, group.level);
         }
     }
 
