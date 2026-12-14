@@ -761,6 +761,11 @@ fn modal_calls(
             [Word(key), Operator(":="), args @ ..] if key.eq_ignore_ascii_case("modal") => args,
             args => args,
         };
+        let mut args = args;
+        while let [Punctuation('('), inner @ .., Punctuation(')')] = args {
+            if inner.is_empty() { return None; }
+            args = inner;
+        }
         match args {
             [] if !design.modeless_by_default => modal = true,
             [Word(mode)] if constants.modal(mode) == Some(true) => modal = true,
@@ -2554,6 +2559,9 @@ End Sub
                 ("Dim style As Integer\nstyle = vbModal\nUserForm1.Show style", true),
                 ("Dim style As Long\nstyle = 1\nstyle = 0\nUserForm1.Show style", false),
                 ("Dim entry As String\nentry = \"O\" & \"ther\"\nApplication.Run entry", true),
+                ("UserForms.Add(\"UserForm\" & 1).Show Modal:=((vbModal))", true),
+                ("UserForms.Add(\"UserForm\" + 1).Show vbModal", false),
+                ("UserForms.Add(\"User\" + \"Form1\").Show ((vbModeless))", false),
                 ("UserForms.Add(dynamicName).Show vbModal", false),
                 ("Dim dlg As Object\nSet dlg = UserForm1\ndlg.Show", default),
                 ("Dim UserForm1 As Object, dlg As Object\nSet dlg = UserForm1\ndlg.Show vbModal", false),

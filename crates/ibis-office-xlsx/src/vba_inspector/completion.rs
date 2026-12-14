@@ -3592,6 +3592,10 @@ impl FormConstants {
     // exponentially growing declarations from exhausting the editor.
     pub(super) fn constant_text(&self, tokens: &[TokenKind<'_>]) -> Option<String> {
         use TokenKind::{Operator, Punctuation};
+        // An unadorned decimal integer is locale independent when joined
+        // with &. Never treat a numeric + expression as concatenation.
+        let concatenates = tokens.iter().any(|t| matches!(t, Operator("&")));
+        let plus = tokens.iter().any(|t| matches!(t, Operator("+")));
         let mut value = String::new();
         let mut depth = 0usize;
         let mut operand = true;
@@ -3599,7 +3603,15 @@ impl FormConstants {
             match token {
                 Punctuation('(') if operand && depth < 32 => depth += 1,
                 Punctuation(')') if !operand && depth > 0 => depth -= 1,
-                Operator("&") if !operand => operand = true,
+                Operator("&" | "+") if !operand => operand = true,
+                TokenKind::Number(digits) if operand && concatenates && !plus
+                    && digits.bytes().all(|c| c.is_ascii_digit()) =>
+                {
+                    let part = digits.parse::<i32>().ok()?.to_string();
+                    if part.len() > 512 - value.len() { return None; }
+                    value.push_str(&part);
+                    operand = false;
+                }
                 _ if operand => {
                     let part = self.literal(token)?;
                     if part.len() > 512 - value.len() { return None; }
@@ -7028,6 +7040,12 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
         assert_eq!(suggest(&format!("Sub Main()\nConst prefix = \"Us\" & \"er\", suffix = \"1\"\n{computed}")),
             ["Text", "TextAlign", "TextLength"]);
         assert!(suggest(&format!("Sub Main()\nConst prefix = \"User\"\n{computed}")).is_empty());
+        for expression in ["\"UserForm\" & 01", "\"User\" + \"Form1\""] {
+            let joined = factory.replace("\"UserForm1\"", expression);
+            assert_eq!(suggest(&format!("Sub Main()\n{joined}")), ["Text", "TextAlign", "TextLength"]);
+        }
+        let numeric = factory.replace("\"UserForm1\"", "\"UserForm\" + 1");
+        assert!(suggest(&format!("Sub Main()\n{numeric}")).is_empty());
         let with_name = factory.replace("\"UserForm1\"", "formName");
         let local = "Dim formName As String\nformName = \"User\"\nLet formName = formName & \"Form1\"";
         assert_eq!(suggest(&format!("Sub Main()\n{local}\n{with_name}")), ["Text", "TextAlign", "TextLength"]);
