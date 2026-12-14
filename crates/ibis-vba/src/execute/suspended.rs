@@ -6,14 +6,16 @@ use super::{Binding, Session, Slots, Type, Value, new_slot};
 use crate::VbaArray;
 use std::collections::BTreeMap;
 
-type RestoreValue = Box<dyn FnOnce() -> Value + Send>;
-enum SavedValue {
-    Plain(RestoreValue),
-    Form(usize),
-}
-type Variables = BTreeMap<String, (Type, bool, bool, SavedValue)>;
+type RestoreValue = Box<dyn FnOnce(&[super::ClassObject], &Session) -> Value + Send>;
+type Variables = BTreeMap<String, (Type, bool, bool, RestoreValue)>;
+type Identities = BTreeMap<*const super::ClassInstance, usize>;
 
-fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreValue> {
+fn capture(
+    value: &Value,
+    depth: usize,
+    budget: &mut usize,
+    ids: &Identities,
+) -> Option<RestoreValue> {
     if depth > 32 {
         return None;
     }
@@ -29,14 +31,14 @@ fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreVal
     macro_rules! scalar {
         ($kind:ident, $v:expr) => {{
             let v = $v.clone();
-            Box::new(move || Value::$kind(v))
+            Box::new(move |_, _| Value::$kind(v))
         }};
     }
     Some(match value {
-        Value::Empty => Box::new(|| Value::Empty),
-        Value::Null => Box::new(|| Value::Null),
-        Value::Missing => Box::new(|| Value::Missing),
-        Value::Nothing => Box::new(|| Value::Nothing),
+        Value::Empty => Box::new(|_, _| Value::Empty),
+        Value::Null => Box::new(|_, _| Value::Null),
+        Value::Missing => Box::new(|_, _| Value::Missing),
+        Value::Nothing => Box::new(|_, _| Value::Nothing),
         Value::Error(n) => scalar!(Error, n),
         Value::Byte(n) => scalar!(Byte, n),
         Value::Integer(n) => scalar!(Integer, n),
@@ -55,14 +57,14 @@ fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreVal
             let ty = Type::Record(record.layout.clone());
             let fields = record
                 .stored_fields()
-                .map(|(index, value)| Some((index, capture(value, depth + 1, budget)?)))
+                .map(|(index, value)| Some((index, capture(value, depth + 1, budget, ids)?)))
                 .collect::<Option<Vec<_>>>()?;
-            Box::new(move || {
+            Box::new(move |objects, session| {
                 let Value::Record(mut result) = Value::default_for(&ty) else {
                     unreachable!("record default")
                 };
                 for (index, read) in fields {
-                    result.write(index, read());
+                    result.write(index, read(objects, session));
                 }
                 Value::Record(result)
             })
@@ -72,23 +74,37 @@ fn capture(value: &Value, depth: usize, budget: &mut usize) -> Option<RestoreVal
             let bounds = array.bounds.clone();
             let entries = array
                 .stored_entries()
-                .map(|(indices, value)| Some((indices.clone(), capture(value, depth + 1, budget)?)))
+                .map(|(indices, value)| {
+                    Some((indices.clone(), capture(value, depth + 1, budget, ids)?))
+                })
                 .collect::<Option<Vec<_>>>()?;
-            Box::new(move || {
+            Box::new(move |objects, session| {
                 let mut array = VbaArray::new(element, bounds);
                 for (indices, read) in entries {
                     array
-                        .insert(indices, read())
+                        .insert(indices, read(objects, session))
                         .expect("stored array index within original bounds");
                 }
                 Value::Array(Box::new(array))
             })
         }
-        Value::Object(_) | Value::Instance(_) => return None,
+        Value::Instance(instance) => {
+            let index = *ids.get(&std::rc::Rc::as_ptr(&instance.0))?;
+            let contract = instance.1.as_ref().map(|view| view.name.clone());
+            Box::new(move |objects, session| {
+                let mut object = objects[index].clone();
+                object.1 = contract.map(|name| super::InterfaceView {
+                    module: session.classes[&name].module.code.clone(),
+                    name,
+                });
+                Value::Instance(object)
+            })
+        }
+        Value::Object(_) => return None,
     })
 }
 
-fn save(slots: &Slots, budget: &mut usize, forms: &[super::ClassObject]) -> Option<Variables> {
+fn save(slots: &Slots, budget: &mut usize, ids: &Identities) -> Option<Variables> {
     slots
         .iter()
         .map(|(name, binding)| {
@@ -109,28 +125,18 @@ fn save(slots: &Slots, budget: &mut usize, forms: &[super::ClassObject]) -> Opti
                     slot.kind.clone(),
                     slot.read_only,
                     slot.auto_new,
-                    match &slot.value {
-                        Value::Instance(form) if form.1.is_none() => {
-                            let index = forms.iter().position(|candidate| form == candidate)?;
-                            SavedValue::Form(index)
-                        }
-                        value => SavedValue::Plain(capture(value, 0, budget)?),
-                    },
+                    capture(&slot.value, 0, budget, ids)?,
                 ),
             ))
         })
         .collect()
 }
 
-fn restore(saved: Variables, forms: &[super::ClassObject]) -> Slots {
+fn restore(saved: Variables, objects: &[super::ClassObject], session: &Session) -> Slots {
     saved
         .into_iter()
         .map(|(name, (kind, read_only, auto_new, read))| {
-            let value = match read {
-                SavedValue::Plain(read) => read(),
-                SavedValue::Form(index) => Value::Instance(forms[index].clone()),
-            };
-            let slot = new_slot(kind, value);
+            let slot = new_slot(kind, read(objects, session));
             slot.borrow_mut().read_only = read_only;
             slot.borrow_mut().auto_new = auto_new;
             (name, Binding::from(slot))
@@ -141,7 +147,7 @@ fn restore(saved: Variables, forms: &[super::ClassObject]) -> Slots {
 impl Session {
     /// Copy dormant state into an independently compiled instance of the same
     /// source. Callers must compare source revisions before applying the copy.
-    /// Open resources and object graphs remain bound to their owning thread.
+    /// Host resources and connected event sinks stay on their owning thread.
     pub fn suspended_variables(&self) -> Option<impl FnOnce(&mut Self) + Send + use<>> {
         if !self.open_forms.is_empty() {
             return None;
@@ -158,7 +164,6 @@ impl Session {
         if !self.input_files.is_empty()
             || !self.output_files.is_empty()
             || self.directory_search.is_some()
-            || !self.finalizers.is_empty()
             || self.default_instances.values().any(|binding| {
                 binding
                     .slot
@@ -173,25 +178,49 @@ impl Session {
             return None;
         }
         let mut budget = 65_536;
-        let mut forms = Vec::new();
-        for form in &self.open_forms {
-            let instance = &form.0;
-            let name = instance.class_name.clone();
-            let default = self.default_instances.get(&name)?.slot.try_borrow().ok()?;
-            let is_default = matches!(&default.value, Value::Instance(current) if current == form);
-            if instance.form_state.as_ref()?.get() != State::Loaded {
-                return None;
+        // Only numeric object indexes cross the thread boundary. Include
+        // objects reachable through records, arrays, cycles and Static slots.
+        let mut instances = self.open_forms.clone();
+        for instance in self.objects.iter().filter_map(std::rc::Weak::upgrade) {
+            if instance.form_state.is_none() && self.classes.contains_key(&instance.class_name) {
+                instances.push(ClassObject(instance, None));
             }
-            let lifetime = instance.form_host_lifetime.try_borrow().ok()?.clone()?;
-            let fields = save(&*instance.fields.try_borrow().ok()?, &mut budget, &self.open_forms)?;
+        }
+        let ids = instances
+            .iter()
+            .enumerate()
+            .map(|(index, object)| (Rc::as_ptr(&object.0), index))
+            .collect::<Identities>();
+        let finalizers = self
+            .finalizers
+            .iter()
+            .map(|object| ids.get(&Rc::as_ptr(&object.0)).copied())
+            .collect::<Option<Vec<_>>>()?;
+        let mut snapshots = Vec::new();
+        for object in &instances {
+            let instance = &object.0;
+            let name = instance.class_name.clone();
+            let mut is_default = false;
+            let lifetime = if let Some(state) = &instance.form_state {
+                let default = self.default_instances.get(&name)?.slot.try_borrow().ok()?;
+                is_default =
+                    matches!(&default.value, Value::Instance(current) if current == object);
+                if state.get() != State::Loaded {
+                    return None;
+                }
+                Some(instance.form_host_lifetime.try_borrow().ok()?.clone()?)
+            } else {
+                None
+            };
+            let fields = save(&*instance.fields.try_borrow().ok()?, &mut budget, &ids)?;
             let statics = instance
                 .statics
                 .try_borrow()
                 .ok()?
                 .iter()
-                .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &self.open_forms)?)))
+                .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &ids)?)))
                 .collect::<Option<Vec<_>>>()?;
-            forms.push((
+            snapshots.push((
                 name,
                 is_default,
                 instance.form_load_order.get(),
@@ -200,24 +229,21 @@ impl Session {
                 statics,
             ));
         }
-        let globals = save(&self.globals, &mut budget, &self.open_forms)?;
+        let globals = save(&self.globals, &mut budget, &ids)?;
         let statics = self
             .statics
             .iter()
-            .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &self.open_forms)?)))
+            .map(|(key, slots)| Some((key.clone(), save(slots, &mut budget, &ids)?)))
             .collect::<Option<Vec<_>>>()?;
         let seed = self.random_seed;
         let calendar = self.hijri_calendar;
         Some(move |session: &mut Self| {
-            session.open_forms.clear();
-            session.default_instances.values().for_each(|binding| {
-                binding.slot.borrow_mut().value = Value::Nothing;
-            });
-            session.objects.retain(|object| object.strong_count() != 0);
+            session.clear_objects();
+            let mut objects = Vec::with_capacity(snapshots.len());
             // Fields and Static locals can point to Me or a later instance.
             // Allocate all identities on this thread before binding any edges.
-            let mut contents = Vec::with_capacity(forms.len());
-            for (name, is_default, order, lifetime, fields, properties) in forms {
+            let mut contents = Vec::with_capacity(snapshots.len());
+            for (name, is_default, order, lifetime, fields, properties) in snapshots {
                 let class = &session.classes[&name];
                 let object = ClassObject(
                     Rc::new(ClassInstance {
@@ -230,9 +256,9 @@ impl Session {
                         regexp: None,
                         user_forms_collection: false,
                         err_object: false,
-                        form_state: Some(State::Loaded.into()),
+                        form_state: lifetime.as_ref().map(|_| State::Loaded.into()),
                         form_load_order: order.into(),
-                        form_host_lifetime: RefCell::new(Some(lifetime)),
+                        form_host_lifetime: RefCell::new(lifetime),
                         statics: RefCell::default(),
                         owner: session.identity.clone(),
                     }),
@@ -243,20 +269,24 @@ impl Session {
                     session.default_instances[&name].slot.borrow_mut().value =
                         Value::Instance(object.clone());
                 }
-                session.open_forms.push(object);
+                if object.0.form_state.is_some() {
+                    session.open_forms.push(object.clone());
+                }
+                objects.push(object);
                 contents.push((fields, properties));
             }
-            for (form, (fields, properties)) in session.open_forms.iter().zip(contents) {
-                *form.0.fields.borrow_mut() = restore(fields, &session.open_forms);
+            session.finalizers = finalizers.into_iter().map(|i| objects[i].clone()).collect();
+            for (form, (fields, properties)) in objects.iter().zip(contents) {
+                *form.0.fields.borrow_mut() = restore(fields, &objects, session);
                 *form.0.statics.borrow_mut() = properties
                     .into_iter()
-                    .map(|(key, state)| (key, restore(state, &session.open_forms)))
+                    .map(|(key, state)| (key, restore(state, &objects, session)))
                     .collect();
             }
-            session.globals = restore(globals, &session.open_forms);
+            session.globals = restore(globals, &objects, session);
             session.statics = statics
                 .into_iter()
-                .map(|(k, vars)| (k, restore(vars, &session.open_forms)))
+                .map(|(k, vars)| (k, restore(vars, &objects, session)))
                 .collect();
             session.random_seed = seed;
             session.hijri_calendar = calendar;
@@ -346,8 +376,117 @@ End Sub
     #[test]
     fn transfer_charges_nested_text_before_cloning_it() {
         let text = crate::Value::Text("x".repeat(256));
-        assert!(super::capture(&text, 0, &mut 2).is_none());
-        assert!(super::capture(&text, 0, &mut 3).is_some());
+        assert!(super::capture(&text, 0, &mut 2, &Default::default()).is_none());
+        assert!(super::capture(&text, 0, &mut 3, &Default::default()).is_some());
+    }
+
+    #[test]
+    fn transfers_class_cycles_array_aliases_and_termination_order() {
+        fn load() -> super::Session {
+            let class = parse_module(
+                r#"
+Public Name As String
+Public Peer As Node
+Private Sub Class_Initialize()
+    Debug.Print "init"
+End Sub
+Private Sub Class_Terminate()
+    Debug.Print "release", Name
+End Sub
+"#,
+            )
+            .unwrap();
+            parse_module(
+                r#"
+Dim root As Node
+Dim saved As Variant
+Sub Prepare()
+    Set root = New Node
+    root.Name = "parent"
+    Set root.Peer = New Node
+    root.Peer.Name = "child"
+    Set root.Peer.Peer = root
+    saved = Array(root.Peer)
+End Sub
+Sub Verify()
+    Debug.Print (saved(0) Is root.Peer), (root.Peer.Peer Is root)
+    Set root.Peer.Peer = Nothing
+    saved = Empty
+    Set root.Peer = Nothing
+    Set root = Nothing
+End Sub
+"#,
+            )
+            .unwrap()
+            .load_with_classes(&[("Node", class)])
+            .unwrap()
+        }
+        let mut original = load();
+        assert_eq!(
+            original.invoke("Prepare", &[]).unwrap().immediate_output,
+            ["init", "init"]
+        );
+        let state = original.suspended_variables().unwrap();
+        let output = std::thread::spawn(move || {
+            let mut worker = load();
+            state(&mut worker);
+            worker.invoke("Verify", &[]).unwrap().immediate_output
+        })
+        .join()
+        .unwrap();
+        assert_eq!(output, ["True\tTrue", "release\tchild", "release\tparent"]);
+        assert_eq!(
+            original.invoke("Verify", &[]).unwrap().immediate_output,
+            output
+        );
+    }
+
+    #[test]
+    fn interface_aliases_keep_private_dispatch_on_the_receiving_thread() {
+        fn load() -> super::Session {
+            let contract = parse_module("Public Function Title() As String\nEnd Function").unwrap();
+            let class = parse_module(
+                r#"
+Implements ILabel
+Private Function ILabel_Title() As String
+    ILabel_Title = "interface"
+End Function
+Public Function Title() As String
+    Title = "concrete"
+End Function
+"#,
+            )
+            .unwrap();
+            parse_module(
+                r#"
+Private real As LabelItem
+Private via As ILabel
+Sub Prepare()
+    Set real = New LabelItem
+    Set via = real
+End Sub
+Sub Verify()
+    Debug.Print (via Is real), via.Title(), real.Title()
+End Sub
+"#,
+            )
+            .unwrap()
+            .load_with_classes(&[("ILabel", contract), ("LabelItem", class)])
+            .unwrap()
+        }
+        let mut original = load();
+        original.invoke("Prepare", &[]).unwrap();
+        let state = original.suspended_variables().unwrap();
+        std::thread::spawn(move || {
+            let mut session = load();
+            state(&mut session);
+            assert_eq!(
+                session.invoke("Verify", &[]).unwrap().immediate_output,
+                ["True\tinterface\tconcrete"]
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
