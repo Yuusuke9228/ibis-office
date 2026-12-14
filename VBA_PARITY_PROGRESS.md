@@ -11,7 +11,7 @@ They read results saved by Excel, and do not launch Excel.
 | --- | --- | --- |
 | [Format](#phase-1--language-runtime) | Native percentage affixes, genitive month names, compact clocks and four macOS hour cycles | Additional picture grammar, medium date profiles and Hijri comparison |
 | [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes and inspected object declarations | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Lazy Evaluate, chained scalar UDFs on macro and grid edits, manual and row-major calculation | Large edit batches, spill and iterative UDFs, additional cross-book operations |
+| [Workbook](#phase-3--workbook-host-and-automation) | Lazy Evaluate, chained UDFs, manual and row-major calculation, fixed and spilling arrays | Large edit batches, overlapping spills and iterative UDFs, additional cross-book operations |
 | [Forms](#phase-4--forms-projects-and-editor) | Designer navigation, instance-owned repeat, modal selection through local aliases | Dynamic calls and loaded sessions, native focus and picture behavior |
 | [Editor](#phase-4--forms-projects-and-editor) | Sheet lifecycle tracing, workbook callback replay, SQL schema changes, XML chains and inferred project receivers | Live suspension and stepping, symbol coverage, native interaction |
 
@@ -20,13 +20,13 @@ They read results saved by Excel, and do not launch Excel.
 
 ### Current local regression baseline
 
-Code through `780cf0af` has the following local regression evidence.
+Code through `c12e55fe` has the following local regression evidence.
 
 - `8bdf2241`, `9beb0276`, `582a8e97` route direct modal Show, typed receivers and nested With scopes to the isolated dialog runner before executing a fresh macro. `1adcbc0b` follows local and unambiguous standard-module helper calls. Loaded sessions, dynamic dispatch and modeless combinations still need coverage. Do not retry a failed macro after side effects.
 - `0dcd7f83` covers localized Japanese and Dutch AMPM fallback and parsing.
 - `c9dd2f42`, `b42f7c96` bind eleven MSXML interfaces without activation rights, validate DOM node kinds and follow attribute and character data chains in the editor. The Windows dispatch tests compiled but have not run on Windows in this batch.
 - `e589acbc` evaluates nested project selectors and only the selected VBA calls in IF, CHOOSE, IFNA and IFERROR. Tests check order, errors and skipped calls. Evaluation requires a running macro or a loaded workbook project.
-- `c037feec`, `bf3e908a`, `bae797e9` and `f0d0cc1e` support direct scalar project formulas on Range, Worksheet and Application calculation and automatic recalculation after VBA cell edits. Tests cover event ordering, rejection of writes, guard cleanup, hidden-sheet caches and Undo/Redo. The active session supplies public functions. Opening an untrusted document never starts a calculation session. Spill formulas and error conversion still require work.
+- `c037feec`, `bf3e908a`, `bae797e9` and `f0d0cc1e` support direct scalar project formulas on Range, Worksheet and Application calculation and automatic recalculation after VBA cell edits. Tests cover event ordering, rejection of writes, guard cleanup, hidden-sheet caches and Undo/Redo. The active session supplies public functions. Opening an untrusted document never starts a calculation session. Further error conversion cases still require work.
 - 26d9bc75, d0d31ed5, 31ea840a and d34ad111 distinguish stored formulas from short Evaluate expressions and schedule chained calls using the calculation dependency index. Range.CalculateRowMajorOrder preserves later caches and interleaves native cells. Manual Range.Calculate updates selected native dependencies without refreshing out-of-range formulas. The 10 focused tests in parity-manualudf.log include reverse references, mixed chains and guarded writes.
 - 532b7e85 and 854b5f37 select genitive forms for numeric days in both regional and custom date pictures. Quoted day letters and day-of-week names do not trigger the change.
 - e6ac0cdf admits inspected COM declarations while retaining the activation restriction. f89ee4d4 models grouped SQL ALTER TABLE changes atomically. 354eba9b follows New assignments to Object and Variant locals and simple aliases for both completion and modal routing. The two regression tests in parity-newreceiver.log also check invalidation on reassignment and conditional paths.
@@ -36,16 +36,26 @@ Code through `780cf0af` has the following local regression evidence.
 - a75f3d9c and 780cf0af connect enabled standard modules to grid edits and whole-column dependencies. The grid regression verifies manual mode, disabled events, coalesced notifications and Undo/Redo. Automatic execution requires a loaded workbook project and uses the existing calculation budget.
 - f3e74e1f supplies the Excel comparison module in crates/ibis-vba/tests/fixtures/project_row_major.bas. Run ProjectRowMajorParity in a separate disposable workbook. Compare both Immediate lines and the order of calls. The local Rust baseline is 4524, 6, 3 followed by 6, 6. Native capture pending.
 
+- d3d880bf snapshots up to four nearest callers at live event breakpoint and watch hits. The headless event test enters a nested helper and checks the caller's count and the original Undo history.
+- 000da772 adds typed MSXML processing instructions and document child operations. The registered COM execution test was compiled for Windows ARM64. It has not run on the guest in this batch.
+- 94b69017 follows CREATE TABLE LIKE in [MySQL](https://dev.mysql.com/doc/refman/8.4/en/create-table-like.html) and [PostgreSQL](https://www.postgresql.org/docs/current/sql-createtable.html) completion, with dialect and collision checks.
+- 16edff51 returns the scalar formula cell or automatic macro workbook name through [Application.Caller](https://learn.microsoft.com/en-us/office/vba/api/excel.application.caller). The macro dialog fallback is xlErrRef. See a66b3d45 for fixed-array callers. Shape callbacks remain a separate case.
+- ed386f25 implements [Application.Volatile](https://learn.microsoft.com/en-us/office/vba/api/excel.application.volatile) for active project cells. The test enables and disables recalculation on unrelated edits and replaces a formula at the same address. Cross-workbook calculation and moving volatile cells require native coverage.
+
+- 14ca54c0 handles ANSI KeyPress input and replacement through the selected code page. Tests cover Windows-932 single-byte kana and Western and Cyrillic input. Multibyte IME composition needs native checks.
+- a66b3d45 returns the fixed array range as Caller, respecting lower bounds, singleton axes and padding. 6d0be1f3 and 8f2a950c publish Formula2 results through the native spill path and preserve blockers and Undo. 55f0dcb3 writes and reopens an XLSM with project source and both array formula types, recompiles it and checks the returned values and regions in ibisOffice.
+- 9c853fe3 refreshes spill dependents after publication, excluding blocked cells while preserving references to cleared children after a shrink. c12e55fe bounds the external call planner before dispatch. The depth guard is a runtime resource limit, not a measured Excel limit.
+
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
-| ibis-vba | 410 | 0 | 0 | parity-grid-test.log |
-| Document model dirty_calculation | 8 | 0 | 0 | parity-grid-model.log |
-| XLSX vba_ filter | 978 | 0 | 48 | parity-grid-filter.log |
-| XLSX full default | 1,137 | 0 | 48 | parity-grid-xlsx.log |
-| XLSX including opt-ins, saved Mac profile | 1,185 | 0 | 0 | parity-grid.log |
-| XLSX including opt-ins, saved Windows profile | 1,185 | 0 | 0 | parity-grid.log |
+| ibis-vba | 410 | 0 | 0 | parity-caller-test.log |
+| Document model dirty_calculation | 10 | 0 | 0 | parity-block-model.log |
+| XLSX vba_ filter | 987 | 0 | 48 | parity-blocked-filter.log |
+| XLSX full default | 1,146 | 0 | 48 | parity-blocked-xlsx.log |
+| XLSX including opt-ins, saved Mac profile | 1,194 | 0 | 0 | parity-blocked.log |
+| XLSX including opt-ins, saved Windows profile | 1,194 | 0 | 0 | parity-blocked.log |
 
-The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-grid-lint.log`, `parity-grid-arm.log`, `parity-grid-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`parity-caller-lint.log`, `parity-blocked-arm.log`, `parity-blocked-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
