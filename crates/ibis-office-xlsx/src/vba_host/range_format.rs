@@ -19,6 +19,58 @@ const INTERIOR_BASE: u64 = 1 << 56;
 const DISPLAY_OFFSET: u64 = MAX_RANGE_OBJECTS as u64;
 const DISPLAY_OBJECT_BASE: u64 = FONT_BASE + 2 * DISPLAY_OFFSET;
 
+pub(super) fn effective_format(sheet: &ibis_doc_model::Sheet) -> Result<Option<(ibis_doc_model::Sheet, crate::conditional::Overlay)>, HostError> {
+    let mut remaining = MAX_RANGE_INSPECT_CELLS;
+    let grid = CellRange {
+        first_row: 0,
+        first_column: 0,
+        last_row: sheet.rows.len().saturating_sub(1) as u32,
+        last_column: sheet.columns.len().saturating_sub(1) as u32,
+    };
+    for format in sheet.conditional.iter().chain(&sheet.conditional_x14) {
+        let work = format.ranges.iter()
+            .filter_map(|area| area.intersection(grid))
+            .map(range_count)
+            .sum::<u64>()
+            .saturating_mul(format.rules.len() as u64);
+        remaining = remaining.checked_sub(work)
+            .ok_or_else(|| HostError::new(28, "VBA display format inspection limit exceeded"))?;
+    }
+    Ok(crate::conditional::apply(sheet))
+}
+
+pub(super) fn read_display_property(
+    base: &ibis_doc_model::Sheet,
+    workbook: Option<&ibis_doc_model::Workbook>,
+    areas: &[CellRange],
+    name: &str,
+) -> Result<Option<Value>, HostError> {
+    let style_property = RangeStyleProperty::from_member(name);
+    if style_property.is_none() && !matches!(name, "numberformat" | "formulahidden" | "locked" | "mergecells") {
+        return Ok(None);
+    }
+    if areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
+        return Err(HostError::new(28, "VBA display format inspection limit exceeded"));
+    }
+    let display = effective_format(base)?;
+    let sheet = display.as_ref().map_or(base, |(sheet, _)| sheet);
+    let builtin = CellStyle::default();
+    let default = workbook.and_then(|book| book.default_style.as_ref()).unwrap_or(&builtin);
+    let mut values = range_cells(areas).map(|(row, column)| {
+        let style = sheet.cell(row, column).and_then(|cell| sheet.styles.get(cell.style as usize)).unwrap_or(default);
+        match (name, &style_property) {
+            ("numberformat", _) => Value::Text(style.number_format.clone()),
+            ("formulahidden", _) => Value::Boolean(style.formula_hidden),
+            ("locked", _) => Value::Boolean(!style.unlocked),
+            ("mergecells", _) => Value::Boolean(sheet.merge_at(row, column).is_some()),
+            (_, Some(property)) => property.value(style),
+            _ => unreachable!(),
+        }
+    });
+    let first = values.next();
+    Ok(if values.any(|next| first.as_ref() != Some(&next)) { Some(Value::Null) } else { first })
+}
+
 pub(super) fn display_format_object(range: ObjectHandle) -> Value {
     Value::Object(ObjectHandle(DISPLAY_OBJECT_BASE + range.0))
 }
@@ -487,26 +539,6 @@ impl WorksheetHost<'_> {
         self.write_formats(commands, count)
     }
 
-    pub(super) fn effective_format(&self, sheet: &ibis_doc_model::Sheet) -> Result<Option<(ibis_doc_model::Sheet, crate::conditional::Overlay)>, HostError> {
-        let mut remaining = MAX_RANGE_INSPECT_CELLS;
-        let grid = CellRange {
-            first_row: 0,
-            first_column: 0,
-            last_row: sheet.rows.len().saturating_sub(1) as u32,
-            last_column: sheet.columns.len().saturating_sub(1) as u32,
-        };
-        for format in sheet.conditional.iter().chain(&sheet.conditional_x14) {
-            let work = format.ranges.iter()
-                .filter_map(|area| area.intersection(grid))
-                .map(range_count)
-                .sum::<u64>()
-                .saturating_mul(format.rules.len() as u64);
-            remaining = remaining.checked_sub(work)
-                .ok_or_else(|| HostError::new(28, "VBA display format inspection limit exceeded"))?;
-        }
-        Ok(crate::conditional::apply(sheet))
-    }
-
     pub(super) fn display_format_member(
         &self,
         handle: ObjectHandle,
@@ -531,31 +563,10 @@ impl WorksheetHost<'_> {
         if found.is_some() {
             return Ok(found);
         }
-        let style_property = RangeStyleProperty::from_member(name);
-        if style_property.is_none() && !matches!(name, "numberformat" | "formulahidden" | "locked" | "mergecells") {
-            return Ok(None);
-        }
-        if range.areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
-            return Err(HostError::new(28, "VBA display format inspection limit exceeded"));
-        }
-        let base = self.sheet(range.worksheet)?;
-        let display = self.effective_format(base)?;
-        let sheet = display.as_ref().map_or(base, |(sheet, _)| sheet);
-        let builtin = CellStyle::default();
-        let default = self.staged.presentation().workbook.as_ref().and_then(|book| book.default_style.as_ref()).unwrap_or(&builtin);
-        let mut values = range_cells(&range.areas).map(|(row, column)| {
-            let style = sheet.cell(row, column).and_then(|cell| sheet.styles.get(cell.style as usize)).unwrap_or(default);
-            match (name, &style_property) {
-                ("numberformat", _) => Value::Text(style.number_format.clone()),
-                ("formulahidden", _) => Value::Boolean(style.formula_hidden),
-                ("locked", _) => Value::Boolean(!style.unlocked),
-                ("mergecells", _) => Value::Boolean(sheet.merge_at(row, column).is_some()),
-                (_, Some(property)) => property.value(style),
-                _ => unreachable!(),
-            }
-        });
-        let first = values.next();
-        Ok(if values.any(|next| first.as_ref() != Some(&next)) { Some(Value::Null) } else { first })
+        read_display_property(
+            self.sheet(range.worksheet)?, self.staged.presentation().workbook.as_deref(),
+            &range.areas, name,
+        )
     }
 
     pub(super) fn range_format_member(
@@ -583,7 +594,7 @@ impl WorksheetHost<'_> {
             return Err(HostError::new(28, "VBA range inspection limit exceeded"));
         }
         let base = self.sheet(range.worksheet)?;
-        let applied = if display { self.effective_format(base)? } else { None };
+        let applied = if display { effective_format(base)? } else { None };
         let sheet = applied.as_ref().map_or(base, |(sheet, _)| sheet);
         read_range_format(sheet, self.staged.presentation().workbook.as_deref(), &range.areas, kind, name)
     }

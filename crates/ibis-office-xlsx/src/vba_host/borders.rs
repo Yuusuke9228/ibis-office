@@ -562,7 +562,7 @@ impl WorksheetHost<'_> {
         }
         let base = self.sheet(range.worksheet)?;
         let formatted = if borders.display {
-            self.effective_format(base)?
+            super::range_format::effective_format(base)?
         } else {
             None
         };

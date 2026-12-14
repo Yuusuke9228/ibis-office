@@ -81,6 +81,7 @@ enum ObjectKind {
     Worksheets,
     Worksheet(usize),
     Protection(usize),
+    DisplayFormat(ObjectHandle),
     Format(ObjectHandle, RangeFormat),
     Borders(super::Borders),
     Names(Option<usize>),
@@ -97,6 +98,7 @@ impl ObjectKind {
             Self::Worksheets => "Worksheets",
             Self::Worksheet(_) => "Worksheet",
             Self::Protection(_) => "Protection",
+            Self::DisplayFormat(_) => "DisplayFormat",
             Self::Format(_, kind) => kind.name(),
             Self::Borders(borders) => borders.name(),
             Self::Names(_) => "Names",
@@ -497,6 +499,22 @@ impl OpenWorkbooks {
                 }
                 _ => return Ok(None),
             },
+            ObjectKind::DisplayFormat(parent) => match (name, args) {
+                ("parent", []) => Value::Object(parent),
+                ("borders", _) => {
+                    let borders = super::Borders::new(handle).selection(args)?;
+                    self.register(book, ObjectKind::Borders(borders))?
+                }
+                ("font" | "interior", []) => {
+                    let kind = if name == "font" { RangeFormat::Font } else { RangeFormat::Interior };
+                    self.register(book, ObjectKind::Format(handle, kind))?
+                }
+                (_, []) => {
+                    let (index, areas) = self.areas_parent(parent)?;
+                    return super::range_format::read_display_property(sheet(state, index)?, Some(model), &areas, name);
+                }
+                _ => return Err(HostError::new(450, "DisplayFormat properties take no arguments")),
+            },
             ObjectKind::Borders(borders) => match (name, args) {
                 ("count", []) if borders.is_collection() => Value::Long(4),
                 ("item", []) if borders.is_collection() => {
@@ -507,8 +525,9 @@ impl OpenWorkbooks {
                 }
                 ("parent", []) => Value::Object(borders.range),
                 (_, []) => {
-                    let (index, areas) = self.areas_parent(borders.range)?;
-                    return borders.read_external(sheet(state, index)?, model, &areas, name);
+                    return self.with_style_source(state, borders.range, |sheet, areas| {
+                        borders.read_external(sheet, model, areas, name)
+                    });
                 }
                 _ => return Err(HostError::new(450, "Invalid Borders arguments")),
             },
@@ -519,8 +538,9 @@ impl OpenWorkbooks {
                 if name == "parent" {
                     return Ok(Some(Value::Object(parent)));
                 }
-                let (index, areas) = self.areas_parent(parent)?;
-                return read_range_format(sheet(state, index)?, Some(model), &areas, kind, name);
+                return self.with_style_source(state, parent, |sheet, areas| {
+                    read_range_format(sheet, Some(model), areas, kind, name)
+                });
             }
             ObjectKind::Protection(index) => {
                 return super::protection::read_option(sheet(state, index)?, name, args);
@@ -663,6 +683,8 @@ impl OpenWorkbooks {
                             settings.numeric,
                         )?
                     }
+                    ("displayformat", []) => self.register(book, ObjectKind::DisplayFormat(handle))?,
+                    ("displayformat", _) => return Err(HostError::new(450, "DisplayFormat takes no arguments")),
                     ("borders", _) => {
                         let borders = super::Borders::new(handle).selection(args)?;
                         self.register(book, ObjectKind::Borders(borders))?
@@ -836,6 +858,23 @@ impl OpenWorkbooks {
             }
         };
         Ok(Some(value))
+    }
+
+    fn with_style_source(
+        &self,
+        state: &OpenBook,
+        parent: ObjectHandle,
+        read: impl FnOnce(&Sheet, &[CellRange]) -> Result<Option<Value>, HostError>,
+    ) -> Result<Option<Value>, HostError> {
+        if let Some((_, ObjectKind::DisplayFormat(range))) = self.object(parent) {
+            let (index, areas) = self.areas_parent(*range)?;
+            let base = sheet(state, index)?;
+            let applied = super::range_format::effective_format(base)?;
+            read(applied.as_ref().map_or(base, |(sheet, _)| sheet), &areas)
+        } else {
+            let (index, areas) = self.areas_parent(parent)?;
+            read(sheet(state, index)?, &areas)
+        }
     }
 
     fn areas_parent(&self, parent: ObjectHandle) -> Result<(usize, Arc<[CellRange]>), HostError> {
@@ -1554,6 +1593,36 @@ End Sub"#);
     Debug.Print Err.Number
 "#,
             &["4\t$A$1:$B$1\tData.xlsx", "True\tTrue", "True", "1004\tTrue", "1004", "91"],
+        );
+    }
+
+    #[test]
+    fn vba_external_display_format_resolves_rules_against_the_source_sheet() {
+        assert_external_query(
+            r#"
+    Dim rule As FormatCondition
+    Range("A1").Value2 = 5
+    Range("A2").Value2 = 7
+    Set rule = Range("A1:A2").FormatConditions.Add(Type:=xlExpression, Formula1:="=A1=5")
+    rule.Font.Bold = True
+    rule.Interior.Color = RGB(255, 0, 0)
+    Range("A1").Borders(xlEdgeBottom).LineStyle = xlContinuous
+"#,
+            r#"
+    Dim df As DisplayFormat
+    Set df = data.Range("A1").DisplayFormat
+    Debug.Print df.Font.Bold, df.Interior.Color, data.Range("A1").Font.Bold
+    Debug.Print df.Font.Parent.Parent.Address, df.Borders(xlEdgeBottom).LineStyle = xlContinuous
+    Debug.Print IsNull(data.Range("A1:A2").DisplayFormat.Font.Bold), df.Locked
+    On Error Resume Next
+    df.Font.Bold = False
+    Debug.Print Err.Number, df.Font.Bold
+    Err.Clear
+    book.Close False
+    Debug.Print df.Locked
+    Debug.Print Err.Number
+"#,
+            &["True\t255\tFalse", "$A$1\tTrue", "True\tTrue", "1004\tTrue", "91"],
         );
     }
 
