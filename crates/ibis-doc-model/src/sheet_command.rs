@@ -298,6 +298,9 @@ pub enum SheetCommand {
     CalculateSheet { sheet: SlideId },
     /// Calculate the selected formulas in manual mode, and the workbook's volatile chain in automatic mode.
     CalculateRange { sheet: SlideId, ranges: Vec<CellRange>, row_major: bool },
+    /// Recalculate downstream formulas using the supplied cells' existing
+    /// cached values. Do not replace results supplied by another evaluator.
+    CalculateDependents { inputs: Vec<(SlideId, u32, u32)> },
     /// Mark formulas in the ranges for the next calculation in manual mode.
     /// Otherwise recalculate them and their dependents immediately.
     DirtyRange { sheet: SlideId, ranges: Vec<CellRange> },
@@ -1041,6 +1044,26 @@ fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Resu
             recalculate_cells_force(presentation, &formula_cells)?;
             let mut undo = Undo::default();
             refresh_data_tables(presentation, slide, &mut undo)?;
+            Ok(inverse)
+        }
+        SheetCommand::CalculateDependents { inputs } => {
+            let view = BookView::new(presentation);
+            let mut changed = Vec::with_capacity(inputs.len());
+            for (slide, row, column) in inputs {
+                let index = view.index_of_slide(slide).ok_or(EditError::NoSuchSlide(slide))?;
+                changed.push((index, row, column));
+            }
+            let mut dirty = view.dirty_formula_cells(&changed);
+            for input in changed {
+                dirty.remove(&input);
+            }
+            if dirty.is_empty() {
+                return Ok(Command::Batch(Vec::new()));
+            }
+            let inverse = snapshot(presentation);
+            let mut cells: Vec<_> = dirty.into_iter().collect();
+            cells.sort_unstable();
+            recalculate_cells_deep(presentation, &cells, 0, CalculationScope::Selected)?;
             Ok(inverse)
         }
         SheetCommand::CalculateRange { sheet: slide, ranges, row_major } => {

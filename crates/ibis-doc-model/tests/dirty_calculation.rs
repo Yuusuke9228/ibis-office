@@ -338,3 +338,26 @@ fn mixed_manual_edits_use_dirty_precedents_without_publishing_their_caches() {
     );
     assert!(!sheet_of(doc.presentation(), sheet).has_pending_calculation());
 }
+
+#[test]
+fn calculated_inputs_keep_external_values_and_refresh_only_dependents() {
+    let (doc, sheet) = workbook_with_stale_formula_caches();
+    let mut presentation = doc.presentation().clone();
+    let target = sheet_mut(&mut presentation, sheet).unwrap();
+    let mut cached = target.cell(0, 1).unwrap().clone();
+    cached.value = CellValue::Number(77.0);
+    cached.text = "77".into();
+    target.put_cell(0, 1, Some(cached));
+    let mut doc = Document::new(presentation);
+    doc.execute(vec![Command::Sheet(SheetCommand::CalculateDependents {
+        inputs: vec![(sheet, 0, 1)],
+    })])
+    .unwrap();
+    assert_eq!(cell(&doc, sheet, 0, 1).unwrap().value, CellValue::Number(77.0));
+    assert_eq!(cell(&doc, sheet, 0, 2).unwrap().value, CellValue::Number(770.0));
+    assert_eq!(cell(&doc, sheet, 0, 3).unwrap().value, CellValue::Number(2.0));
+    assert!(doc.undo());
+    assert_eq!(cell(&doc, sheet, 0, 2).unwrap().value, CellValue::Number(20.0));
+    assert!(doc.redo());
+    assert_eq!(cell(&doc, sheet, 0, 2).unwrap().value, CellValue::Number(770.0));
+}

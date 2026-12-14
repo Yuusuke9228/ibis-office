@@ -108,6 +108,7 @@ const BINARY: &[(BinaryOp, &str)] = &[
 ];
 
 pub(super) struct Calculation {
+    refresh_dependents: bool,
     cells: Vec<(SlideId, u32, u32)>,
 }
 
@@ -189,7 +190,9 @@ impl WorksheetHost<'_> {
             }
         }
         if !cells.is_empty() {
-            self.calculating_project = Some(Calculation { cells });
+            let refresh_dependents = receiver == super::APPLICATION_OBJECT || dirty.is_some()
+                || !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == super::CalcMode::Manual);
+            self.calculating_project = Some(Calculation { cells, refresh_dependents });
         }
         Ok(tasks)
     }
@@ -199,7 +202,7 @@ impl WorksheetHost<'_> {
             CellInput, Command, SheetCommand, sheet::CellKind,
             sheet_command::{CellSlot, SheetPatch, display_text},
         };
-        let Some(Calculation { cells }) = self.calculating_project.take() else {
+        let Some(Calculation { cells, refresh_dependents }) = self.calculating_project.take() else {
             return Err(HostError::new(1004, "No project calculation in progress"));
         };
         if results.is_empty() { return Ok(()) }
@@ -246,11 +249,32 @@ impl WorksheetHost<'_> {
             count += 1;
         }
         if patches.is_empty() { return Ok(()) }
-        let command = Command::Sheet(SheetCommand::Restore(patches));
-        self.staged.execute(vec![command.clone()]).map_err(|e| HostError::new(1004, e.to_string()))?;
+        let inputs = refresh_dependents.then(|| patches.iter().flat_map(|patch| {
+            patch.cells.iter().map(|slot| (patch.slide, slot.row, slot.column))
+        }).collect());
+        let mut calculated = patches.iter().map(|patch| patch.slide).collect::<Vec<_>>();
+        let mut commands = vec![Command::Sheet(SheetCommand::Restore(patches))];
+        if let Some(inputs) = inputs {
+            commands.push(Command::Sheet(SheetCommand::CalculateDependents { inputs }));
+        }
+        let (result, downstream) = ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
+            self.staged.execute(commands.clone())
+        });
+        result.map_err(|e| HostError::new(1004, e.to_string()))?;
         self.writes += count;
         self.text_bytes = bytes;
-        self.commands.push(command);
+        self.commands.extend(commands);
+        // Native formulas can queue the same sheet before its project
+        // functions run. Deliver a single notification after both caches.
+        calculated.extend(downstream);
+        for sheet in calculated {
+            if !self.pending_events.iter().any(|event| {
+                event.context == Some(sheet.0) && matches!(event.procedure.as_str(),
+                    "Worksheet_Calculate" | "Workbook_SheetCalculate" | "Application_SheetCalculate")
+            }) {
+                self.queue_calculation(sheet)?;
+            }
+        }
         Ok(())
     }
 
@@ -580,6 +604,40 @@ End Sub
     }
 
     #[test]
+    fn vba_calculate_project_cells_publish_before_sheet_and_workbook_notifications() {
+        use super::super::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(r#"
+Function Triple(ByVal n As Long) As Long
+    Triple = n * 3
+End Function
+Sub Probe()
+    Range("A1").Value2 = 2
+    Range("B1").Formula = "=Triple(A1)"
+    Range("A1").Value2 = 3
+    ActiveSheet.Calculate
+End Sub
+"#).unwrap();
+        let mut handlers = std::collections::BTreeMap::from([(sheet, WorkbookMacro::load(
+            "Sub Worksheet_Calculate()\nDebug.Print \"sheet\", Range(\"B1\").Value2\nEnd Sub"
+        ).unwrap())]);
+        let mut workbook = WorkbookMacro::load(
+            "Sub Workbook_SheetCalculate(ByVal Sh As Object)\nDebug.Print \"book\", Sh.Range(\"B1\").Value2\nEnd Sub"
+        ).unwrap();
+        let run = WorkbookEventRuntime::default().dispatch(
+            &mut document, sheet,
+            WorkbookExecution::Procedure {
+                runner: &mut runner, procedure: "Probe", form: None, arguments: &mut [],
+            },
+            &mut handlers, Some(&mut workbook), &mut true,
+        ).unwrap();
+        assert_eq!(run.immediate_output, [
+            "sheet\t6", "book\t6", "sheet\t9", "book\t9", "sheet\t9", "book\t9",
+        ]);
+    }
+
+    #[test]
     fn vba_calculate_project_cells_updates_automatic_dependents_without_event_permission() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
@@ -592,21 +650,22 @@ End Function
 Sub Probe()
     Application.EnableEvents = False
     Range("A1").Value2 = 3
+    Range("C1").Formula = "=B1+1"
     Range("B1").Formula = "=DoubleInput(A1)"
-    Debug.Print hits, Range("B1").Value2
+    Debug.Print hits, Range("B1").Value2, Range("C1").Value2
     Range("A2").Value2 = 99
     Debug.Print hits
     Range("A1").Value2 = 5
-    Debug.Print hits, Range("B1").Value2
+    Debug.Print hits, Range("B1").Value2, Range("C1").Value2
     Application.Calculation = xlCalculationManual
     Range("A1").Value2 = 6
-    Debug.Print hits, Range("B1").Value2
+    Debug.Print hits, Range("B1").Value2, Range("C1").Value2
     Range("B1").Calculate
-    Debug.Print hits, Range("B1").Value2
+    Debug.Print hits, Range("B1").Value2, Range("C1").Value2
 End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
-        assert_eq!(run.immediate_output, ["1\t6", "1", "2\t10", "2\t10", "3\t12"]);
+        assert_eq!(run.immediate_output, ["1\t6\t7", "1", "2\t10\t11", "2\t10\t11", "3\t12\t11"]);
     }
 
     #[test]
