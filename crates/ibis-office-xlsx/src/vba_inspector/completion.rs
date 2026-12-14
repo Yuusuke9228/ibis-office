@@ -2784,6 +2784,7 @@ struct ModuleContext {
     controls: BTreeMap<String, (String, Kind)>,
     form_control_keys: BTreeSet<String>,
     sql_tables: super::embedded_sql::TableSchema,
+    workbook_tables: std::sync::Arc<super::embedded_sql::TableSchema>,
     project: std::sync::Arc<[ProjectDefinitions]>,
     references: std::sync::Arc<[CatalogType]>,
     automation: std::sync::Arc<[ibis_vba::AutomationClass]>,
@@ -2794,7 +2795,6 @@ pub(crate) struct EditorCompletions {
     context: RefCell<ModuleContext>,
     paused_hover: RefCell<Weak<RefCell<PausedHover>>>,
     reference_bindings: RefCell<super::references::ReferenceBindings>,
-    workbook_sql_schema: RefCell<super::embedded_sql::TableSchema>,
     external_sql_schema: RefCell<super::embedded_sql::TableSchema>,
 }
 
@@ -2908,7 +2908,7 @@ impl EditorCompletions {
 
     pub(crate) fn set_sql_schema(&self, presentation: &ibis_doc_model::Presentation) {
         let tables = super::embedded_sql::workbook_table_schema(presentation);
-        *self.workbook_sql_schema.borrow_mut() = tables;
+        self.context.borrow_mut().workbook_tables = tables.into();
         self.refresh_sql_schema();
     }
 
@@ -2923,8 +2923,9 @@ impl EditorCompletions {
 
     fn refresh_sql_schema(&self) {
         let mut tables = self.external_sql_schema.borrow().clone();
-        tables.extend(self.workbook_sql_schema.borrow().iter().map(|(name, table)| (name.clone(), table.clone())));
-        self.context.borrow_mut().sql_tables = tables;
+        let mut context = self.context.borrow_mut();
+        tables.extend(context.workbook_tables.iter().map(|(name, table)| (name.clone(), table.clone())));
+        context.sql_tables = tables;
     }
 
     pub(super) fn set_project(&self, modules: &[Module], current: usize, workbook: Option<usize>) {
@@ -2986,6 +2987,7 @@ impl EditorCompletions {
         }
         let mut old = self.context.borrow_mut();
         context.sql_tables = std::mem::take(&mut old.sql_tables);
+        context.workbook_tables = old.workbook_tables.clone();
         context.project = std::mem::take(&mut old.project);
         context.references = std::mem::take(&mut old.references);
         context.automation = std::mem::take(&mut old.automation);
@@ -5005,6 +5007,87 @@ fn candidates(
     Some((start, result.into_values().take(80).collect()))
 }
 
+// Only offer workbook names in a ListObjects/Columns index. Imported SQL
+// tables do not necessarily exist in the open workbook.
+fn table_index_edits(
+    source: &str,
+    offset: usize,
+    context: &ModuleContext,
+) -> Option<(std::ops::Range<usize>, Vec<Candidate>)> {
+    let tables = &context.workbook_tables;
+    if tables.is_empty() {
+        return None;
+    }
+    let (line_start, _) = logical_line_at(source, offset)?;
+    let before = source.get(line_start..offset)?;
+    let quote = before.rfind('"')?;
+    let tokens = tokenize(&before[..quote]).ok()?;
+    let mut code = tokens.iter().rev().filter(|t| t.kind != TokenKind::EndFile);
+    let open = code.next()?;
+    if open.kind != TokenKind::Punctuation('(') || !before[open.range.end..quote].trim().is_empty()
+    {
+        return None;
+    }
+    let method = code.next()?;
+    if code.next()?.kind != TokenKind::Punctuation('.') {
+        return None;
+    }
+    let (names, kind, detail) = if is_word(method, "ListColumns") {
+        if code.next()?.kind != TokenKind::Punctuation(')') {
+            return None;
+        }
+        let TokenKind::Text(table) = &code.next()?.kind else {
+            return None;
+        };
+        if code.next()?.kind != TokenKind::Punctuation('(') || !is_word(code.next()?, "ListObjects")
+        {
+            return None;
+        }
+        if code.next()?.kind != TokenKind::Punctuation('.') {
+            return None;
+        }
+        let columns = &tables.get(&table.to_lowercase())?.1;
+        (
+            columns.iter().collect::<Vec<_>>(),
+            CompletionItemKind::FIELD,
+            "ListColumn",
+        )
+    } else if is_word(method, "ListObjects") {
+        (
+            tables.values().map(|(name, _)| name).collect(),
+            CompletionItemKind::REFERENCE,
+            "ListObject",
+        )
+    } else {
+        return None;
+    };
+    let receiver = code.next()?;
+    if !is_word(receiver, "ActiveSheet")
+        || code
+            .next()
+            .is_some_and(|t| t.kind == TokenKind::Punctuation('.'))
+    {
+        return None;
+    }
+    let prefix = before[quote + 1..].to_lowercase();
+    let mut items = Vec::new();
+    for name in names {
+        if name.to_lowercase().starts_with(&prefix) && !name.contains(['\r', '\n']) {
+            items.push((name.clone(), detail.to_owned(), kind));
+        }
+    }
+    let suffix = source.get(offset..)?.split(['\n', '\r']).next()?;
+    let mut quotes = suffix.match_indices('"').peekable();
+    let mut end = offset;
+    while let Some((index, _)) = quotes.next() {
+        if quotes.next_if(|(next, _)| *next == index + 1).is_none() {
+            end += index;
+            break;
+        }
+    }
+    (!items.is_empty()).then_some((line_start + quote + 1..end, items))
+}
+
 fn items_at(
     rope: &ropey::Rope,
     offset: usize,
@@ -5032,6 +5115,7 @@ fn items_at(
                         .collect(),
                 )
             })
+            .or_else(|| table_index_edits(&text, offset, context))
             .or_else(|| {
                 let (start, items) = candidates(&text, offset, context)?;
                 let suffix = text.get(offset..)?;
@@ -5051,7 +5135,11 @@ fn items_at(
         .map(|(label, detail, kind)| CompletionItem {
             text_edit: Some(CompletionTextEdit::Edit(TextEdit {
                 range,
-                new_text: label.clone(),
+                new_text: if matches!(detail.as_str(), "ListColumn" | "ListObject") && text[..edit.start].ends_with('"') {
+                    label.replace('"', "\"\"")
+                } else {
+                    label.clone()
+                },
             })),
             label,
             kind: Some(kind),
@@ -5136,6 +5224,7 @@ impl CompletionProvider for EditorCompletions {
     fn is_completion_trigger(&self, _: usize, text: &str, _: &mut App) -> bool {
         text.chars().next().is_some_and(|ch| {
             (ch == '.'
+                || ch == '"'
                 || ch == '_'
                 || ch.is_alphanumeric()
                 || ch == '!' && self.context.borrow().me == Some(Kind::Form))
@@ -5788,6 +5877,35 @@ End Sub
         assert!(inspect("audit.Orders", "actor"));
         editor.set_external_sql_schema(Default::default());
         assert!(!inspect("sales.Orders", "price"));
+    }
+
+    #[test]
+    fn vba_table_index_completion_respects_workbook_scope_and_escapes_captions() {
+        let mut context = ModuleContext::default();
+        context.workbook_tables = std::sync::Arc::new(std::collections::BTreeMap::from([
+            ("orders".into(), ("Orders".into(), vec!["Unit \"Price\"".into(), "Quantity".into()])),
+        ]));
+        let text = r#"v = ActiveSheet.ListObjects("Orders").ListColumns("unrelated")"#;
+        let start = text.find("unrelated").unwrap();
+        let (at, items) = items_at(&ropey::Rope::from_str(text), start + 2, &context).unwrap();
+        assert_eq!(at, start);
+        assert_eq!(items.len(), 1);
+        let Some(CompletionTextEdit::Edit(edit)) = &items[0].text_edit else { panic!() };
+        assert_eq!(edit.new_text, r#"Unit ""Price"""#);
+        assert_eq!(edit.range.end.character as usize, start + "unrelated".len());
+        let escaped = text.replace("unrelated", r#"unit ""Cost"""#);
+        let (_, items) = items_at(&ropey::Rope::from_str(&escaped), start + 2, &context).unwrap();
+        let Some(CompletionTextEdit::Edit(edit)) = &items[0].text_edit else { panic!() };
+        assert_eq!(edit.range.end.character as usize, escaped.len() - 2);
+        let prefix = r#"Set t = ActiveSheet.ListObjects("or"#;
+        assert_eq!(items_at(&ropey::Rope::from_str(prefix), prefix.len(), &context).unwrap().1[0].label, "Orders");
+        for line in [
+            r#"' ActiveSheet.ListObjects("or"#,
+            r#"Set t = other.ActiveSheet.ListObjects("or"#,
+            r#"Set c = ActiveSheet.ListObjects("Missing").ListColumns("u"#,
+        ] {
+            assert!(super::table_index_edits(line, line.len(), &context).is_none());
+        }
     }
 
     #[test]
