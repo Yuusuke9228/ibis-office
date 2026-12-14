@@ -395,12 +395,47 @@ fn translate_escapes(pattern: &str) -> String {
 
     let mut result = String::with_capacity(pattern.len());
     let mut characters = pattern.chars();
+    let mut in_class = false;
     while let Some(ch) = characters.next() {
         if ch != '\\' {
+            match ch {
+                '[' => in_class = true,
+                ']' => in_class = false,
+                _ => {}
+            }
             result.push(ch);
             continue;
         }
         let next = characters.next();
+        // VBScript uses ASCII word and digit classes even for BSTR input.
+        // Keep escaped backslashes literal and never add capturing groups.
+        let expansion = match next {
+            Some('d') => Some("[0-9]"),
+            Some('D') => Some("[^0-9]"),
+            Some('w') => Some("[A-Za-z0-9_]"),
+            Some('W') => Some("[^A-Za-z0-9_]"),
+            Some('b') if in_class => Some(r"\x08"),
+            Some('b') => {
+                Some(r"(?:(?<=[A-Za-z0-9_])(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]))")
+            }
+            Some('B') if !in_class => {
+                Some(r"(?:(?<=[A-Za-z0-9_])(?=[A-Za-z0-9_])|(?<![A-Za-z0-9_])(?![A-Za-z0-9_]))")
+            }
+            _ => None,
+        };
+        if let Some(expansion) = expansion {
+            result.push_str(expansion);
+            continue;
+        }
+        if next == Some('c') {
+            if let Some(letter) = characters.clone().next().filter(char::is_ascii_alphabetic) {
+                characters.next();
+                write!(result, "\\x{:02x}", letter as u8 & 31).expect("writing to String");
+            } else {
+                result.push('c');
+            }
+            continue;
+        }
         if next == Some('u')
             && let Some(digits) = characters.as_str().get(..4)
             && let Ok(unit) = u16::from_str_radix(digits, 16)
