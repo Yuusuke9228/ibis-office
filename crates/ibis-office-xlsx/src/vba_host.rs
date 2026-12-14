@@ -11843,6 +11843,18 @@ impl Host for WorksheetHost<'_> {
         Err(HostError::new(438, "Object has no writable indexed default member"))
     }
 
+    fn coerce_member_to_string(&self, object: ObjectHandle, name: &str, value: &Value) -> bool {
+        if matches!(name, "text" | "value") && !matches!(value, Value::Null) {
+            if let Ok(Some(target)) = self.ranges.program_forms.target(object) {
+                return self.ranges.program_forms.is_text_box(target);
+            }
+            if let Some(index) = self.form_control_index(object) {
+                return self.form.as_ref().is_some_and(|form| form.controls[index].kind == ControlKind::TextBox);
+            }
+        }
+        self.member_takes_string(object, name)
+    }
+
     fn member_takes_string(&self, object: ObjectHandle, name: &str) -> bool {
         if self.point_object_type(object) == Some("DataLabel") && matches!(name, "text" | "caption") {
             return true;

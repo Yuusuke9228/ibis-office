@@ -4660,6 +4660,15 @@ End Sub
         let mut form = load(&document, "TextCell").unwrap();
         let mut runner = WorkbookMacro::load(
             r#"
+Sub AssignScalars()
+    TextBox1.Value = 37
+    Debug.Print TypeName(TextBox1.Value), Range("A1").Value2
+    TextBox1.Text = True
+    Debug.Print TypeName(TextBox1.Text), TextBox1.Text
+    TextBox1.Value = Null
+    Debug.Print IsEmpty(Range("A1").Value2)
+End Sub
+
 Sub Run()
     Debug.Print TextBox1.ControlSource
     Debug.Print TextBox1.Value
@@ -4699,6 +4708,12 @@ End Sub
 "#,
         )
         .unwrap();
+        let mut scratch = Document::new(document.presentation().clone());
+        let scalar = runner
+            .invoke_form(&mut scratch, sheet, "AssignScalars", &mut form.clone(), &mut true)
+            .unwrap();
+        assert_eq!(scalar.immediate_output, ["String\t37", "String\tTrue", "True"]);
+
         let result = runner
             .invoke_form(&mut document, sheet, "Run", &mut form, &mut true)
             .unwrap();

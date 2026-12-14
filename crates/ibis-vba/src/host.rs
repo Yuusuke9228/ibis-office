@@ -638,6 +638,12 @@ pub trait Host {
         false
     }
 
+    /// Variant-backed properties can accept Null while still converting
+    /// non-null scalar inputs using the caller's VBA locale.
+    fn coerce_member_to_string(&self, object: ObjectHandle, name: &str, _value: &Value) -> bool {
+        self.member_takes_string(object, name)
+    }
+
     fn set_member(
         &mut self,
         _object: ObjectHandle,

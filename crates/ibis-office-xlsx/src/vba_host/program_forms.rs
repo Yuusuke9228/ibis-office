@@ -422,6 +422,10 @@ impl Registry {
         form.contains_control(index).then(|| &form.controls[index])
     }
 
+    pub(super) fn is_text_box(&self, target: Target) -> bool {
+        self.control(target).is_some_and(|control| control.kind == ControlKind::TextBox)
+    }
+
     pub(super) fn takes_string(&self, target: Target, member: &str) -> bool {
         if target.local == FORM_OBJECT {
             return matches!(member, "caption" | "tag");

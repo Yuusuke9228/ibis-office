@@ -4987,7 +4987,7 @@ impl Run<'_> {
     }
 
     fn coerce_host_property_value(&self, receiver: ObjectHandle, name: &str, value: Value) -> Result<Value, RuntimeError> {
-        if self.host.member_takes_string(receiver, name) {
+        if self.host.coerce_member_to_string(receiver, name, &value) {
             self.coerce(value, &Type::String)
         } else {
             Ok(value)
