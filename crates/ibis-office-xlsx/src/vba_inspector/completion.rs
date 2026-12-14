@@ -179,6 +179,7 @@ enum Kind {
     Folders,
     TextStream,
     RegExp,
+    Stream,
     Connection,
     Command,
     Recordset,
@@ -248,6 +249,16 @@ fn members(kind: Kind) -> &'static [Member] {
             property("Bold", "Boolean"), property("Italic", "Boolean"),
             property("Underline", "Boolean"), property("Strikethrough", "Boolean"),
             property("Weight", "Integer"), property("Charset", "Integer"),
+        ] },
+        Stream => const { &[
+            property("Charset", "String"), property("EOS", "Boolean"),
+            property("LineSeparator", "LineSeparatorsEnum"), property("Mode", "ConnectModeEnum"),
+            property("Position", "LongLong"), property("Size", "LongLong"),
+            property("State", "ObjectStateEnum"), property("Type", "StreamTypeEnum"),
+            property("Open", ""), property("Close", ""), property("Read", "Variant"),
+            property("ReadText", "String"), property("Write", ""), property("WriteText", ""),
+            property("SetEOS", ""), property("SkipLine", ""), property("Flush", ""),
+            property("Cancel", ""),
         ] },
         Connection => const { &[
             member("Errors", Errors),
@@ -3283,6 +3294,7 @@ fn literal_automation_kind(tokens: &[&Token<'_>]) -> Option<Kind> {
         _ => {
             let class = id.strip_prefix("adodb.")?;
             match class.strip_suffix(".2.8").or_else(|| class.strip_suffix(".6.0")).unwrap_or(class) {
+                "stream" => Kind::Stream,
                 "connection" => Kind::Connection,
                 "command" => Kind::Command,
                 "recordset" => Kind::Recordset,
@@ -3942,6 +3954,7 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
     // Match the runtime's recorded names, including aliases from the project dir.
     if let Some(binding) = context.automation.iter().find(|class| class.name.to_lowercase() == *name) {
         let bound = match binding.object_type.as_str() {
+            "Stream" => Kind::Stream,
             "Connection" => Kind::Connection,
             "Command" => Kind::Command,
             "Recordset" => Kind::Recordset,
@@ -6535,6 +6548,9 @@ End Sub
 
     #[test]
     fn vba_late_bound_completion_tracks_literal_automation_assignments_only_in_scope() {
+        let stream = "Sub Main()\nDim buf As Object\nSet buf = CreateObject(\"ADODB.Stream\")\n";
+        assert_eq!(labels(&format!("{stream}buf.ReadT")), ["ReadText"]);
+        assert!(labels(&format!("{stream}buf.SaveTo")).is_empty());
         let prefix = "Sub Main()\nDim cmd As Object\nSet cmd = CreateObject(\"ADODB.Command.2.8\")\n";
         assert_eq!(labels(&format!("{prefix}cmd.Execute().Fields(0).Val")), ["Value"]);
         assert_eq!(labels(&format!("{prefix}cmd.Parameters(0).Dire")), ["Direction"]);

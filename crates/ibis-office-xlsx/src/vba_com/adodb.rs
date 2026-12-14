@@ -7,6 +7,7 @@ use windows::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
+    Stream,
     Connection,
     Command,
     Recordset,
@@ -28,6 +29,7 @@ pub(super) fn class(prog_id: &str) -> Option<(Kind, GUID)> {
         .or_else(|| name.strip_suffix(".2.8"))
         .unwrap_or(name);
     let (kind, clsid) = match name {
+        "stream" => (Kind::Stream, 0x00000566_0000_0010_8000_00aa006d2ea4),
         "connection" => (Kind::Connection, 0x00000514_0000_0010_8000_00aa006d2ea4),
         "command" => (Kind::Command, 0x00000507_0000_0010_8000_00aa006d2ea4),
         "recordset" => (Kind::Recordset, 0x00000535_0000_0010_8000_00aa006d2ea4),
@@ -40,6 +42,7 @@ pub(super) fn class(prog_id: &str) -> Option<(Kind, GUID)> {
 impl Kind {
     pub(super) fn name(self) -> &'static str {
         match self {
+            Self::Stream => "Stream",
             Self::Connection => "Connection",
             Self::Command => "Command",
             Self::Recordset => "Recordset",
@@ -56,6 +59,18 @@ impl Kind {
 
     pub(super) fn flags(self, name: &str) -> Option<DISPATCH_FLAGS> {
         let methods = match self {
+            Self::Stream => &[
+                "open",
+                "close",
+                "read",
+                "readtext",
+                "write",
+                "writetext",
+                "seteos",
+                "skipline",
+                "flush",
+                "cancel",
+            ][..],
             Self::Connection => &[
                 "open",
                 "close",
@@ -105,6 +120,16 @@ impl Kind {
             return Some(DISPATCH_METHOD);
         }
         let properties = match self {
+            Self::Stream => &[
+                "charset",
+                "eos",
+                "lineseparator",
+                "mode",
+                "position",
+                "size",
+                "state",
+                "type",
+            ][..],
             Self::Connection => &[
                 "attributes",
                 "connectionstring",
@@ -203,6 +228,10 @@ impl Kind {
 
     pub(super) fn writable(self, name: &str) -> bool {
         match self {
+            Self::Stream => matches!(
+                name,
+                "charset" | "lineseparator" | "mode" | "position" | "type"
+            ),
             Self::Connection => matches!(
                 name,
                 "attributes"

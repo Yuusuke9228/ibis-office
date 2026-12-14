@@ -508,6 +508,19 @@ impl Objects {
         .map(Option::unwrap_or_default)
     }
 
+    fn validate_call(&self, object: ObjectHandle, name: &str, arguments: &[Value]) -> Result<(), HostError> {
+        match self.kind(object) {
+            Some(ObjectKind::Xml(kind)) => kind.validate_call(name, arguments),
+            // Stream.Open also accepts URLs and external records. Only allow a fresh memory stream.
+            Some(ObjectKind::Ado(adodb::Kind::Stream)) if name == "open"
+                && arguments.iter().any(|value| !matches!(value, Value::Missing)) =>
+            {
+                Err(HostError::new(70, "Only in-memory ADO streams are available"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn member_with_array_references(
         &mut self,
         object: ObjectHandle,
@@ -520,9 +533,7 @@ impl Objects {
             .get(object)
             .zip(self.member_flags(object, name))
             .ok_or_else(|| HostError::new(438, "COM member is unavailable"))?;
-        if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
-            kind.validate_call(name, arguments)?;
-        }
+        self.validate_call(object, name, arguments)?;
         let member = resolve_member(dispatch, name)?;
         let (parameters, fixed, defaults) = inspect_object_member(dispatch, member, flags, |function| {
             let parameters = unsafe { supplied_writable_parameters(function, arguments.len()) }?;
@@ -579,9 +590,7 @@ impl Objects {
         else {
             return Ok(None);
         };
-        if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
-            kind.validate_call(name, arguments)?;
-        }
+        self.validate_call(object, name, arguments)?;
         let member = resolve_member(dictionary, name)?;
         let mut defaults = Vec::new();
         let fixed = self.cached_variadic_prefix(object, member, flags, || {

@@ -25,6 +25,25 @@ pub(super) fn library_guid(id: &LibraryId<'_>) -> Option<u128> {
 // The ADO types used when declaring a command, binding its parameters, or
 // reading a disconnected recordset. Source: Microsoft ADO enumerations.
 pub(super) const ENUMS: Enumerations = &[
+    ("StreamTypeEnum", &[("adTypeBinary", 1), ("adTypeText", 2)]),
+    ("StreamReadEnum", &[("adReadAll", -1), ("adReadLine", -2)]),
+    ("StreamWriteEnum", &[("adWriteChar", 0), ("adWriteLine", 1)]),
+    (
+        "LineSeparatorsEnum",
+        &[("adCRLF", -1), ("adCR", 13), ("adLF", 10)],
+    ),
+    (
+        "SaveOptionsEnum",
+        &[("adSaveCreateNotExist", 1), ("adSaveCreateOverWrite", 2)],
+    ),
+    (
+        "StreamOpenOptionsEnum",
+        &[
+            ("adOpenStreamAsync", 1),
+            ("adOpenStreamFromRecord", 4),
+            ("adOpenStreamUnspecified", -1),
+        ],
+    ),
     (
         "DataTypeEnum",
         &[

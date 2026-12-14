@@ -912,8 +912,8 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
         }
         if ado::library_guid(&id).is_some() {
             let library = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("ADODB");
-            for class in ["Connection", "Command", "Recordset", "Parameter", "Parameters", "Field", "Fields", "Error", "Errors", "Property", "Properties"] {
-                let program_id = if matches!(class, "Connection" | "Command" | "Recordset" | "Parameter") {
+            for class in ["Stream", "Connection", "Command", "Recordset", "Parameter", "Parameters", "Field", "Fields", "Error", "Errors", "Property", "Properties"] {
+                let program_id = if matches!(class, "Stream" | "Connection" | "Command" | "Recordset" | "Parameter") {
                     format!("ADODB.{class}")
                 } else {
                     String::new()
@@ -2834,10 +2834,31 @@ Public Sub Auto_Open()
     Range("M2").Value2 = Db.FilterGroupEnum.adFilterConflictingRecords
     Range("N2").Value2 = Db.AffectEnum.adAffectAllChapters
     Range("O2").Value2 = Db.MarshalOptionsEnum.adMarshalModifiedOnly
+    Dim buffer As Db.Stream, content As Db.StreamTypeEnum
+    content = Db.adTypeText
+    Range("P2").Value2 = content
+    Range("Q2").Value2 = Db.StreamReadEnum.adReadLine
+    Range("R2").Value2 = adWriteLine
+    Range("S2").Value2 = Db.LineSeparatorsEnum.adLF
+    Range("T2").Value2 = adSaveCreateOverWrite
+    Range("U2").Value2 = Db.StreamOpenOptionsEnum.adOpenStreamUnspecified
 End Sub
 "#;
         #[cfg(windows)]
         const RECORDSET: &str = r#"
+    Set buffer = New Db.Stream
+    buffer.Type = content
+    buffer.Open
+    buffer.WriteText "first", adWriteLine
+    buffer.WriteText "second"
+    buffer.Position = 0
+    Range("V2").Value2 = buffer.ReadText(adReadLine)
+    Range("W2").Value2 = buffer.ReadText(adReadAll)
+    buffer.Close
+    On Error Resume Next
+    buffer.Open "invalid:blocked"
+    Range("X2").Value2 = Err.Number
+    On Error GoTo 0
     Set Cursor = New Db.Recordset
     Cursor.CursorLocation = Location
     Cursor.Fields.Append "Quantity", FieldType
@@ -2886,6 +2907,15 @@ End Sub
             assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(3.0));
             assert_eq!(sheet.cell(1, 4).unwrap().value, CellValue::Number(3.0));
             assert_eq!(sheet.cell(1, 5).unwrap().value, CellValue::Number(202.0));
+            #[cfg(windows)]
+            {
+                assert_eq!(sheet.cell(1, 21).unwrap().value, CellValue::Text("first".into()));
+                assert_eq!(sheet.cell(1, 22).unwrap().value, CellValue::Text("second".into()));
+                assert_eq!(sheet.cell(1, 23).unwrap().value, CellValue::Number(70.0));
+            }
+            for (column, expected) in (15..=20).zip([2., -2., 1., 10., 2., -1.]) {
+                assert_eq!(sheet.cell(1, column).unwrap().value, CellValue::Number(expected));
+            }
             for (column, expected) in (6..=14).zip([11., 4096., 144., -3., 2., -1., 5., 4., 1.]) {
                 assert_eq!(sheet.cell(1, column).unwrap().value, CellValue::Number(expected));
             }
@@ -2911,7 +2941,7 @@ End Sub
         let parsed = ReferenceDirectory::read(&directory).unwrap();
         let catalog = super::portable_reference_enums(&parsed);
         assert!(!catalog.iter().any(|kind| kind.library == "UnknownVersion"));
-        assert_eq!(catalog.iter().filter(|kind| kind.library == "ModernDb").count(), 20);
+        assert_eq!(catalog.iter().filter(|kind| kind.library == "ModernDb").count(), 26);
         let priority = |directory: &[u8], alias: &str| {
             let parsed = ReferenceDirectory::read(directory).unwrap();
             super::portable_reference_enums(&parsed).into_iter().find(|kind| {
