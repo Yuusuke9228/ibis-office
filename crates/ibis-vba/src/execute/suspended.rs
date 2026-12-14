@@ -194,7 +194,9 @@ impl Session {
             if instance.form_state.is_none()
                 && (self.classes.contains_key(&instance.class_name)
                     || containers
-                        && (instance.collection.is_some() || instance.dictionary.is_some()))
+                        && (instance.collection.is_some()
+                            || instance.dictionary.is_some()
+                            || instance.regexp.is_some()))
             {
                 instances.push(ClassObject(instance, None));
             }
@@ -209,6 +211,8 @@ impl Session {
             .iter()
             .map(|object| ids.get(&Rc::as_ptr(&object.0)).copied())
             .collect::<Option<Vec<_>>>()?;
+        let mut match_ids = BTreeMap::new();
+        let mut match_data = Vec::new();
         let mut snapshots = Vec::new();
         for object in &instances {
             let instance = &object.0;
@@ -256,7 +260,14 @@ impl Session {
             } else {
                 None
             };
+            let regexp = match &instance.regexp {
+                Some(regex) => {
+                    Some(regex.snapshot(&mut match_ids, &mut match_data, &mut budget)?)
+                }
+                None => None,
+            };
             snapshots.push((
+                regexp,
                 container,
                 instance.type_name.to_string(),
                 name,
@@ -281,10 +292,23 @@ impl Session {
             // Fields and Static locals can point to Me or a later instance.
             // Allocate all identities on this thread before binding any edges.
             let mut contents = Vec::with_capacity(snapshots.len());
-            for (container, type_name, name, is_default, order, lifetime, fields, properties) in
-                snapshots
+            let data = match_data
+                .into_iter()
+                .map(super::regexp::SavedMatch::restore)
+                .collect::<Vec<_>>();
+            for (
+                regexp,
+                container,
+                type_name,
+                name,
+                is_default,
+                order,
+                lifetime,
+                fields,
+                properties,
+            ) in snapshots
             {
-                let module = if container.is_some() {
+                let module = if container.is_some() || regexp.is_some() {
                     super::Run::builtin_instance_module()
                 } else {
                     session.classes[&name].module.clone()
@@ -299,7 +323,7 @@ impl Session {
                             .then(RefCell::default),
                         dictionary: matches!(container, Some(Container::Dictionary(..)))
                             .then(RefCell::default),
-                        regexp: None,
+                        regexp: regexp.map(|snapshot| snapshot.restore(&data)),
                         user_forms_collection: false,
                         err_object: false,
                         form_state: lifetime.as_ref().map(|_| State::Loaded.into()),
@@ -310,6 +334,9 @@ impl Session {
                     }),
                     None,
                 );
+                if let Some(regex) = &object.0.regexp {
+                    regex.reconnect(&object.0);
+                }
                 session.objects.push(Rc::downgrade(&object.0));
                 if is_default {
                     session.default_instances[&name].slot.borrow_mut().value =
@@ -593,6 +620,43 @@ End Sub
             original.invoke("Inspect", &[]).unwrap().immediate_output,
             ["True\tTrue\t11\t1"]
         );
+    }
+
+    #[test]
+    fn dialog_reconnects_match_objects_without_sharing_regex_caches() {
+        let source = r#"
+Private re As Object, results As Object, hit As Object, groups As Object
+Sub Init()
+    Set re = CreateObject("VBScript.RegExp")
+    re.Pattern = "^a(.)"
+    re.IgnoreCase = True
+    re.MultiLine = True
+    re.Global = True
+    Set results = re.Execute("Ax" & vbLf & "ay")
+    Set hit = results(1)
+    Set groups = hit.SubMatches
+End Sub
+Sub Inspect()
+    Dim a As Object, b As Object, c As Object
+    Set a = results(1)
+    Set b = a.SubMatches
+    Set c = re.Execute("Az" & vbLf & "aw")
+    Debug.Print a Is hit, b Is groups, groups(0), c.Count
+End Sub
+"#;
+        let mut original = parse_module(source).unwrap().load().unwrap();
+        original.invoke("Init", &[]).unwrap();
+        let saved = original.suspended_dialog_variables().unwrap();
+        std::thread::spawn(move || {
+            let mut worker = parse_module(source).unwrap().load().unwrap();
+            saved(&mut worker);
+            assert_eq!(
+                worker.invoke("Inspect", &[]).unwrap().immediate_output,
+                ["True\tTrue\ty\t2"]
+            );
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

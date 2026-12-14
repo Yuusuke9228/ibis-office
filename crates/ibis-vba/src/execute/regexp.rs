@@ -39,7 +39,109 @@ pub(super) struct MatchData {
     submatches: RefCell<Weak<ClassInstance>>,
 }
 
+// Preserve shared Match/SubMatches identity without transferring thread-local
+// weak references or the compiled regex cache to another interpreter.
+pub(super) struct SavedMatch {
+    first: i32,
+    length: i32,
+    value: String,
+    groups: Vec<Option<String>>,
+}
+
+impl SavedMatch {
+    pub(super) fn restore(self) -> Rc<MatchData> {
+        Rc::new(MatchData {
+            first: self.first,
+            length: self.length,
+            value: self.value,
+            groups: self.groups,
+            object: RefCell::default(),
+            submatches: RefCell::default(),
+        })
+    }
+}
+
+pub(super) enum Snapshot {
+    Settings(String, bool, bool, bool),
+    Matches(Vec<usize>),
+    Match(usize),
+    SubMatches(usize),
+}
+
+impl Snapshot {
+    pub(super) fn restore(self, data: &[Rc<MatchData>]) -> Object {
+        match self {
+            Self::Settings(pattern, global, ignore_case, multiline) => {
+                Object::RegExp(RefCell::new(Settings {
+                    pattern,
+                    global,
+                    ignore_case,
+                    multiline,
+                    compiled: None,
+                }))
+            }
+            Self::Matches(ids) => {
+                Object::Matches(ids.into_iter().map(|i| data[i].clone()).collect())
+            }
+            Self::Match(id) => Object::Match(data[id].clone()),
+            Self::SubMatches(id) => Object::SubMatches(data[id].clone()),
+        }
+    }
+}
+
 impl Object {
+    pub(super) fn reconnect(&self, instance: &Rc<ClassInstance>) {
+        match self {
+            Self::Match(data) => *data.object.borrow_mut() = Rc::downgrade(instance),
+            Self::SubMatches(data) => *data.submatches.borrow_mut() = Rc::downgrade(instance),
+            _ => {}
+        }
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        ids: &mut std::collections::BTreeMap<*const MatchData, usize>,
+        data: &mut Vec<SavedMatch>,
+        budget: &mut usize,
+    ) -> Option<Snapshot> {
+        let mut save = |item: &Rc<MatchData>| {
+            let key = Rc::as_ptr(item);
+            if let Some(&id) = ids.get(&key) {
+                return Some(id);
+            }
+            *budget = budget.checked_sub(1 + item.groups.len() + item.value.len().div_ceil(128))?;
+            for text in item.groups.iter().flatten() {
+                *budget = budget.checked_sub(text.len().div_ceil(128))?;
+            }
+            let id = data.len();
+            data.push(SavedMatch {
+                first: item.first,
+                length: item.length,
+                value: item.value.clone(),
+                groups: item.groups.clone(),
+            });
+            ids.insert(key, id);
+            Some(id)
+        };
+        Some(match self {
+            Self::RegExp(settings) => {
+                let settings = settings.try_borrow().ok()?;
+                *budget = budget.checked_sub(1 + settings.pattern.len().div_ceil(128))?;
+                Snapshot::Settings(
+                    settings.pattern.clone(),
+                    settings.global,
+                    settings.ignore_case,
+                    settings.multiline,
+                )
+            }
+            Self::Matches(items) => {
+                Snapshot::Matches(items.iter().map(save).collect::<Option<_>>()?)
+            }
+            Self::Match(item) => Snapshot::Match(save(item)?),
+            Self::SubMatches(item) => Snapshot::SubMatches(save(item)?),
+        })
+    }
+
     pub(super) fn regexp() -> Self {
         Self::RegExp(RefCell::default())
     }
