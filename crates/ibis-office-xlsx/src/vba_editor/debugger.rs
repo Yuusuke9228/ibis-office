@@ -82,9 +82,21 @@ struct WatchDefinitions {
 impl DebugSettings {
     /// Snapshot before the synchronous sheet edit. Never hold the settings lock
     /// while evaluating expressions in a workbook event.
-    pub(crate) fn trace_watches(&self) -> BTreeSet<WatchKey> {
-        let watches = self.watches.lock().unwrap_or_else(|err| err.into_inner());
-        watches.expressions.iter().chain(watches.breaks.keys()).cloned().collect()
+    pub(crate) fn trace_settings(&self) -> TraceSettings {
+        let watches = self.watches.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        let lines = self.lines.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        TraceSettings {
+            lines,
+            expressions: watches.expressions.iter().chain(watches.breaks.keys()).cloned().collect(),
+            conditions: compile_watches(watches.breaks),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_trace_condition(&self, module: &str, procedure: &str, source: &str, changed: bool) {
+        self.watches.lock().unwrap().breaks.insert(
+            (Some(module.into()), procedure.into(), source.into()), changed,
+        );
     }
 
     #[cfg(test)]
@@ -286,6 +298,70 @@ impl BreakWatch {
         let changed = previous.get(&frame).is_some_and(|prior| DebugCondition::value_changed(prior, &value));
         previous.insert(frame, value);
         Ok(changed)
+    }
+}
+
+fn compile_watches(definitions: BTreeMap<WatchKey, bool>) -> BTreeMap<WatchKey, BreakWatch> {
+    definitions.into_iter().filter_map(|(key, changed)| {
+        let condition = DebugCondition::compile(&key.2).ok()?;
+        Some((key, BreakWatch { condition, previous: changed.then(BTreeMap::new) }))
+    }).collect()
+}
+
+#[derive(Default)]
+pub(crate) struct TraceSettings {
+    lines: BreakpointLines,
+    expressions: BTreeSet<WatchKey>,
+    conditions: BTreeMap<WatchKey, BreakWatch>,
+}
+
+impl TraceSettings {
+    pub(crate) fn marked(&self, location: DebugLocation<'_>) -> bool {
+        let line = location.range.line;
+        self.lines.get("").is_some_and(|lines| lines.contains(&line))
+            || location.module.is_some_and(|name| self.lines.get(name).is_some_and(|lines| lines.contains(&line)))
+    }
+
+    fn in_scope(owner: Option<&str>, procedure: &str, location: DebugLocation<'_>) -> bool {
+        procedure.eq_ignore_ascii_case(location.procedure)
+            && match (owner, location.module) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    pub(crate) fn watches_at<'a>(
+        &'a self, location: DebugLocation<'a>, hit: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a str> {
+        self.expressions.iter().filter_map(move |(owner, procedure, source)| {
+            (Some(source.as_str()) != hit && Self::in_scope(owner.as_deref(), procedure, location))
+                .then_some(source.as_str())
+        })
+    }
+
+    pub(crate) fn evaluate(
+        &mut self,
+        location: DebugLocation<'_>,
+        evaluate: &mut dyn FnMut(&DebugCondition) -> Result<Value, String>,
+    ) -> Option<(String, Result<(), String>)> {
+        for ((owner, procedure, source), watch) in &mut self.conditions {
+            if Self::in_scope(owner.as_deref(), procedure, location)
+                && let result @ (Ok(true) | Err(_)) = evaluate(&watch.condition)
+                    .and_then(|value| watch.test(value, location.frame_id))
+            {
+                return Some((source.clone(), result.map(|_| ())));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn frame_exited(&mut self, frame_id: u64) {
+        for watch in self.conditions.values_mut() {
+            if let Some(previous) = &mut watch.previous {
+                previous.remove(&frame_id);
+            }
+        }
     }
 }
 
@@ -830,10 +906,7 @@ pub(crate) fn start_run(
             // Only sources and modes cross runs. Each worker owns its parsed conditions and
             // starts with fresh per-frame baselines, including any automation values.
             let definitions = breakpoints.watches.lock().map(|watches| watches.clone()).unwrap_or_default();
-            let break_watches = definitions.breaks.into_iter().filter_map(|(key, changed)| {
-                let condition = DebugCondition::compile(&key.2).ok()?;
-                Some((key, BreakWatch { condition, previous: changed.then(BTreeMap::new) }))
-            }).collect();
+            let break_watches = compile_watches(definitions.breaks);
             let mut debugger = WorkerDebugger {
                 stop: worker_stop,
                 break_requested: worker_break,

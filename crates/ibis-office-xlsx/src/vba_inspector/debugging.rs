@@ -113,14 +113,15 @@ impl Observation {
 #[derive(Default)]
 pub(super) struct LiveEventTrace {
     targets: Vec<String>,
-    watches: std::collections::BTreeSet<(Option<String>, String, String)>,
+    settings: debugger::TraceSettings,
+    condition: Option<String>,
     trace: ExecutionTrace,
     truncated: Cell<bool>,
 }
 
 impl LiveEventTrace {
     pub(super) fn new(settings: &debugger::DebugSettings) -> Self {
-        Self { watches: settings.trace_watches(), ..Self::default() }
+        Self { settings: settings.trace_settings(), ..Self::default() }
     }
 
     pub(super) fn record_target(&mut self, document: &Document, worksheet: SlideId, target: &[CellRange]) {
@@ -170,25 +171,42 @@ impl LiveEventTrace {
 }
 
 impl Debugger for LiveEventTrace {
-    fn has_breakpoint(&self, _: DebugLocation<'_>) -> bool {
-        let has_capacity = self.trace.events.len() < 128;
-        if !has_capacity {
-            self.truncated.set(true);
+    fn has_breakpoint(&self, location: DebugLocation<'_>) -> bool {
+        if self.trace.events.len() < 128 {
+            return true;
         }
-        has_capacity
+        // Keep a bounded reserve for hits after a long loop. Synchronous editing
+        // must not wait for the UI thread to resume its own event handler.
+        self.truncated.set(true);
+        self.trace.events.len() < 160 && self.settings.marked(location)
+    }
+
+    fn check_break_conditions(
+        &mut self,
+        location: DebugLocation<'_>,
+        evaluate: &mut dyn FnMut(&ibis_vba::DebugCondition) -> Result<ibis_vba::Value, String>,
+    ) -> Option<Result<(), String>> {
+        if self.trace.events.len() >= 160 {
+            return None;
+        }
+        let (source, result) = self.settings.evaluate(location, evaluate)?;
+        self.condition = Some(source);
+        Some(result)
+    }
+
+    fn frame_exited(&mut self, frame_id: u64) {
+        self.settings.frame_exited(frame_id);
     }
 
     fn stopped(&mut self, stop: DebugStop<'_>) -> DebugAction {
+        if self.trace.events.len() >= 160 {
+            self.truncated.set(true);
+            return DebugAction::Continue;
+        }
         let location = stop.location;
-        let mut watches = self.watches.iter().filter(|(owner, procedure, _)| {
-            procedure.eq_ignore_ascii_case(location.procedure)
-                && match (owner.as_deref(), location.module) {
-                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                    (None, None) => true,
-                    _ => false,
-                }
-        });
-        let mut locals: Vec<_> = watches.by_ref().take(8).map(|(_, _, source)| {
+        let hit = self.condition.take();
+        let mut watches = self.settings.watches_at(location, hit.as_deref());
+        let mut locals: Vec<_> = watches.by_ref().take(8).map(|source| {
             let value = stop.evaluate_expression(source).unwrap_or_else(|error| format!("<{error}>"));
             ibis_vba::TraceLocal {
                 name: format!("? {source}"),
@@ -196,6 +214,24 @@ impl Debugger for LiveEventTrace {
                 watchable: false,
             }
         }).collect();
+        if let Some(source) = hit.as_deref() {
+            let result = match &stop.conditional_stop {
+                Some(Err(error)) => format!("<{error}>"),
+                _ => stop.evaluate_expression(source).unwrap_or_else(|error| format!("<{error}>")),
+            };
+            locals.insert(0, ibis_vba::TraceLocal {
+                name: format!("◆ {source}"),
+                value: result.chars().take(256).collect(),
+                watchable: false,
+            });
+        }
+        if self.settings.marked(location) {
+            locals.insert(0, ibis_vba::TraceLocal {
+                name: "●".into(),
+                value: location.range.line.to_string(),
+                watchable: false,
+            });
+        }
         let locals_truncated = stop.locals_truncated || stop.locals.len() > 12 || watches.next().is_some();
         locals.extend(stop.locals.into_iter().take(12));
         self.trace.events.push(TraceEvent {
@@ -1416,6 +1452,11 @@ End Sub
 "#), module("ThisWorkbook", r#"
 Private Sub Workbook_SheetChange(ByVal Sh As Object, ByVal Target As Range)
     Debug.Print "book:" & Target.Address & ":" & Sh.Range("E1").Value2
+    Dim i As Long, last As Long
+    For i = 1 To 180
+        last = i
+    Next
+    last = 0
 End Sub
 "#)];
         let edit = |editor: &mut SlideEditor, column, row, value, cx: &mut Context<SlideEditor>| {
@@ -1435,6 +1476,10 @@ End Sub
                 edit(editor, 0, 0, "10", cx);
                 let settings = &editor.wb().panels.vba_inspector.as_ref().unwrap().breakpoints;
                 settings.add_trace_watch("Sheet1", "Worksheet_Change", "count + 17");
+                settings.add_trace_condition("Sheet1", "Worksheet_Change", "count", true);
+                settings.add_trace_condition("ThisWorkbook", "Workbook_SheetChange", "i = 180", false);
+                settings.lock().unwrap().entry("thisworkbook".into()).or_default().insert(8);
+                settings.lock().unwrap().entry("sheet1".into()).or_default().insert(7);
                 settings.add_trace_watch("Sheet2", "Worksheet_Change", "count + 99");
                 editor.set_live_event_trace(Some(super::LiveEvent::Change), window, cx);
                 editor.wb_mut().panels.vba_events.as_mut().unwrap().enabled = false;
@@ -1460,6 +1505,10 @@ End Sub
                 assert!(recorded.contains("!C3"), "{recorded}");
                 assert!(recorded.contains("count = 2"), "{recorded}");
                 assert!(recorded.contains("? count + 17 = 19"), "{recorded}");
+                assert!(recorded.contains("◆ count = 2"), "{recorded}");
+                assert!(recorded.contains("● = 7"), "{recorded}");
+                assert!(recorded.contains("◆ i = 180 = True"), "{recorded}");
+                assert!(recorded.contains("● = 8"), "{recorded}");
                 assert!(!recorded.contains("count + 99"));
                 let lower = recorded.to_ascii_lowercase();
                 assert!(lower.find("worksheet_change").unwrap() < lower.find("workbook_sheetchange").unwrap());
