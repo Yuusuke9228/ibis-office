@@ -641,6 +641,15 @@ impl OpenWorkbooks {
                             "Range display properties take no arguments",
                         ));
                     }
+                    ("hasarray" | "currentarray" | "formulaarray", _) => {
+                        use super::legacy_arrays::{LegacyRead, read_property};
+                        match read_property(sheet, &areas, name, args)? {
+                            LegacyRead::Area(array) => {
+                                self.register(book, cell_range(index, Arc::from([array])))?
+                            }
+                            LegacyRead::Scalar(value) => value,
+                        }
+                    }
                     ("hasformula", []) => super::formula_state(sheet, &areas)?,
                     ("mergecells", []) => super::merged_cell_state(sheet, &areas)?,
                     ("mergearea", []) => {
@@ -1403,6 +1412,43 @@ End Sub
         );
         assert_eq!(std::fs::read(data_path).unwrap(), bytes);
         assert_eq!(caller.undo_len(), 0);
+    }
+
+    #[test]
+    fn vba_open_workbooks_read_legacy_arrays_and_merges_from_the_external_sheet() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut report = Document::new(source.presentation);
+        let sheet = report.presentation().slides[0].id;
+        run_workbook_macro(&mut report, sheet, r#"Sub Seed()
+    Range("B1:C2").FormulaArray = "=3"
+    Range("D2:E3").Merge
+End Sub"#, "Seed", &[]).unwrap();
+        let bytes = source.source.save(report.presentation(), Default::default()).unwrap();
+        fs::write(dir.path().join("Data.xlsx"), &bytes).unwrap();
+        let mut local = Document::new(blank(Kind::Workbook));
+        local.set_file(Some(dir.path().join("Local.xlsm").to_str().unwrap().into()));
+        let id = local.presentation().slides[0].id;
+        let output = run_workbook_macro(&mut local, id, r#"Sub Query()
+    Dim book As Workbook, data As Worksheet
+    Set book = Workbooks.Open("Data.xlsx", ReadOnly:=True)
+    Set data = book.Worksheets(1)
+    Debug.Print data.Range("C2").CurrentArray.Address, data.Range("C2").FormulaArray
+    Debug.Print data.Range("C2").HasArray, IsNull(data.Range("A1:C2").HasArray)
+    Debug.Print data.Range("E3").MergeArea.Address, IsNull(data.Range("D2:F3").MergeCells)
+    On Error Resume Next
+    Debug.Print data.Range("A1").CurrentArray.Address
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print data.Range("D2:E3").MergeArea.Address
+    Debug.Print Err.Number
+    On Error GoTo 0
+    book.Close False
+End Sub"#, "Query", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "$B$1:$C$2\t=3", "True\tTrue", "$D$2:$E$3\tTrue", "1004", "1004",
+        ]);
+        assert_eq!(fs::read(dir.path().join("Data.xlsx")).unwrap(), bytes);
     }
 
     #[test]

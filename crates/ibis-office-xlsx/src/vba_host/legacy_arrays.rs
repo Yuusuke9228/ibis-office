@@ -82,55 +82,72 @@ impl WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if !arguments.is_empty() {
-            return Err(HostError::new(
-                450,
-                "Array formula properties take no arguments",
-            ));
-        }
-        let sheet = self.sheet(range.worksheet)?;
-        let first = range.areas[0];
-        let group = legacy_group_at(sheet, first.first_row, first.first_column);
-        if name == "hasarray" {
-            if group.is_some() {
-                return Ok(Some(Value::Boolean(true)));
+        match read_property(self.sheet(range.worksheet)?, &range.areas, name, arguments)? {
+            LegacyRead::Area(array) => {
+                self.register_range(range.worksheet, Arc::from([array]), RangeView::Cells)
             }
-            check_array_inspection_budget(sheet, range.areas.len())?;
-            return Ok(Some(
-                if sheet.legacy_array_regions.values().any(|&array| {
-                    range
-                        .areas
-                        .iter()
-                        .any(|area| area.intersection(array).is_some())
-                }) {
-                    Value::Null
-                } else {
-                    Value::Boolean(false)
-                },
-            ));
+            LegacyRead::Scalar(value) => Ok(Some(value)),
         }
-        let Some(((row, column), array)) = group else {
-            return if name == "formulaarray" {
-                Ok(Some(Value::Null))
-            } else {
-                Err(HostError::new(
-                    1004,
-                    "The first cell is outside a legacy array formula",
-                ))
-            };
-        };
-        if name == "currentarray" {
-            return self.register_range(range.worksheet, Arc::from([array]), RangeView::Cells);
-        }
-        let formula = sheet
-            .cell(row, column)
-            .and_then(|cell| cell.formula.as_deref())
-            .ok_or_else(|| HostError::new(1004, "The legacy array formula is unavailable"))?;
-        Ok(Some(Value::Text(format!(
-            "={}",
-            formula.trim_start_matches('=')
-        ))))
     }
+}
+
+pub(super) enum LegacyRead {
+    Area(CellRange),
+    Scalar(Value),
+}
+
+pub(super) fn read_property(
+    sheet: &Sheet,
+    areas: &[CellRange],
+    name: &str,
+    arguments: &[Value],
+) -> Result<LegacyRead, HostError> {
+    if !arguments.is_empty() {
+        return Err(HostError::new(
+            450,
+            "Array formula properties take no arguments",
+        ));
+    }
+    let first = areas[0];
+    let group = legacy_group_at(sheet, first.first_row, first.first_column);
+    if name == "hasarray" {
+        if group.is_some() {
+            return Ok(LegacyRead::Scalar(Value::Boolean(true)));
+        }
+        check_array_inspection_budget(sheet, areas.len())?;
+        return Ok(LegacyRead::Scalar(
+            if sheet.legacy_array_regions.values().any(|&array| {
+                areas
+                    .iter()
+                    .any(|area| area.intersection(array).is_some())
+            }) {
+                Value::Null
+            } else {
+                Value::Boolean(false)
+            },
+        ));
+    }
+    let Some(((row, column), array)) = group else {
+        return if name == "formulaarray" {
+            Ok(LegacyRead::Scalar(Value::Null))
+        } else {
+            Err(HostError::new(
+                1004,
+                "The first cell is outside a legacy array formula",
+            ))
+        };
+    };
+    if name == "currentarray" {
+        return Ok(LegacyRead::Area(array));
+    }
+    let formula = sheet
+        .cell(row, column)
+        .and_then(|cell| cell.formula.as_deref())
+        .ok_or_else(|| HostError::new(1004, "The legacy array formula is unavailable"))?;
+    Ok(LegacyRead::Scalar(Value::Text(format!(
+        "={}",
+        formula.trim_start_matches('=')
+    ))))
 }
 
 pub(super) fn legacy_group_at(
