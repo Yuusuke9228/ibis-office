@@ -592,6 +592,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     method("Workbooks", Workbooks, "([Index]) As Object"),
                     method("AddIns", AddIns, "([Index]) As Object"),
                     property("Caller", "([Index As Variant]) As Variant"),
+                    property("Volatile", "([Volatile As Variant])"),
                     property("Run", "(Macro, [Arg1], …, [Arg30]) As Variant"),
                     property("OnTime", "(EarliestTime, Procedure, [LatestTime], [Schedule])"),
                     member("ActiveWorkbook", Workbook),

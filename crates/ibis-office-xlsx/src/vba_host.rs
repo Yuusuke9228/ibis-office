@@ -2405,6 +2405,7 @@ impl WorkbookEventRuntime {
 
 #[derive(Default)]
 struct RangeObjects {
+    volatile_formulas: BTreeMap<(SlideId, u32, u32), String>,
     file_system_objects: file_system_object::Objects,
     opened_workbooks: open_workbooks::OpenWorkbooks,
     addin_caller_lifetime: Rc<()>,
@@ -8721,6 +8722,7 @@ impl Host for WorksheetHost<'_> {
 
     fn end_project(&mut self) {
         self.pending_events.clear();
+        self.ranges.volatile_formulas.clear();
         self.form_scroll_callbacks.clear();
         self.ranges.program_forms.clear_instances();
         self.ranges.pictures.clear();
@@ -9284,12 +9286,13 @@ impl Host for WorksheetHost<'_> {
             "intersect" | "union" => &RANGE_COMBINATION_PARAMETERS,
             "goto" => &["reference", "scroll"],
             "previousselections" | "caller" => &["index"],
+            "volatile" => &["volatile"],
             _ => &[],
         }
     }
 
     fn global(&mut self, name: &str, arguments: &[Value]) -> Result<Option<Value>, HostError> {
-        if self.calculating_project.is_some() && !matches!(name, "caller" | "range" | "cells" | "rows" | "columns" | "application" | "worksheetfunction" | "worksheets" | "activesheet" | "thisworkbook") {
+        if self.calculating_project.is_some() && !matches!(name, "volatile" | "caller" | "range" | "cells" | "rows" | "columns" | "application" | "worksheetfunction" | "worksheets" | "activesheet" | "thisworkbook") {
             return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
         }
         if arguments.is_empty()
@@ -9358,6 +9361,7 @@ impl Host for WorksheetHost<'_> {
             ("intersect", arguments) => self.intersect(arguments),
             ("union", arguments) => self.union(arguments),
             ("goto", arguments) => self.goto_selection(arguments),
+            ("volatile", _) => self.application_volatile(arguments),
             ("caller", _) => self.application_caller(arguments),
             ("previousselections", arguments) => self.previous_selections(arguments),
             ("me", []) if self.me.is_some() => Ok(self.me.map(Value::Object)),
@@ -9959,7 +9963,7 @@ impl Host for WorksheetHost<'_> {
             ("range", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
             | ("evaluate", Some("Worksheet" | "Application" | "Chart"))
-            | ("intersect" | "union" | "goto" | "previousselections" | "caller", Some("Application"))
+            | ("intersect" | "union" | "goto" | "previousselections" | "caller" | "volatile", Some("Application"))
             | ("inchestopoints" | "centimeterstopoints", Some("Application"))
             | ("worksheets", Some("Workbook" | "Application"))
             | ("names", Some("Workbook" | "Worksheet" | "Application")) => {
@@ -10194,7 +10198,7 @@ impl Host for WorksheetHost<'_> {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        if self.calculating_project.is_some() && !matches!(name, "caller" | "range" | "cells" | "rows" | "columns" | "value" | "value2" | "text" | "row" | "column" | "count" | "countlarge" | "item" | "address" | "name" | "worksheets" | "activesheet" | "worksheetfunction") {
+        if self.calculating_project.is_some() && !matches!(name, "volatile" | "caller" | "range" | "cells" | "rows" | "columns" | "value" | "value2" | "text" | "row" | "column" | "count" | "countlarge" | "item" | "address" | "name" | "worksheets" | "activesheet" | "worksheetfunction") {
             return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
         }
         if let Some(owner) = self.form_font_owner(object) {
@@ -10440,6 +10444,7 @@ impl Host for WorksheetHost<'_> {
                 ("goto", _) => self.goto_selection(arguments),
                 ("ontime", _) => self.schedule_macro(arguments),
                 ("inputbox", _) => self.application_input_box(arguments),
+                ("volatile", _) => self.application_volatile(arguments),
                 ("caller", _) => self.application_caller(arguments),
                 ("previousselections", _) => self.previous_selections(arguments),
                 ("range" | "cells" | "rows" | "columns", _) => {

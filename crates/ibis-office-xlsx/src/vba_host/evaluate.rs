@@ -147,6 +147,7 @@ struct Pass {
 
 pub(super) struct Calculation {
     pub(super) current: usize,
+    volatility: std::collections::BTreeMap<(SlideId, u32, u32), bool>,
     remaining: std::collections::VecDeque<Pass>,
     native: std::collections::VecDeque<(usize, u32, u32)>,
     row_major: bool,
@@ -155,6 +156,20 @@ pub(super) struct Calculation {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn application_volatile(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        if arguments.len() > 1 {
+            return Err(HostError::new(450, "Volatile takes at most one argument"));
+        }
+        if let Some(plan) = self.calculating_project.as_mut() {
+            let &cell = plan.cells.get(plan.current)
+                .ok_or_else(|| HostError::new(1004, "Missing worksheet caller"))?;
+            let enabled = super::address_flag(arguments.first(), true)
+                .map_err(|err| HostError::new(err.number, "Expected a Boolean Volatile argument"))?;
+            plan.volatility.insert(cell, enabled);
+        }
+        Ok(Some(Value::Empty))
+    }
+
     pub(super) fn application_caller(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
         if !matches!(arguments, [] | [Value::Missing]) {
             return Err(HostError::new(450, "Caller index requires an array caller"));
@@ -180,7 +195,17 @@ impl WorksheetHost<'_> {
             if functions.is_empty() || edits.is_empty() {
                 return Ok(Vec::new());
             }
-            let view = BookView::new(self.staged.presentation());
+            let document = self.staged.presentation();
+            let view = BookView::new(document);
+            let mut edits = edits;
+            self.ranges.volatile_formulas.retain(|&(sheet, row, column), formula| {
+                let current = ibis_doc_model::sheet_calc::worksheet_by_id(document, sheet)
+                    .and_then(|data| data.cell(row, column))
+                    .and_then(|cell| cell.formula.as_deref());
+                if current != Some(formula.as_str()) { return false }
+                edits.push((sheet, row, column));
+                true
+            });
             let changed = edits.into_iter().filter_map(|(sheet, row, col)| {
                 Some((view.index_of_slide(sheet)?, row, col))
             }).collect::<Vec<_>>();
@@ -284,7 +309,7 @@ impl WorksheetHost<'_> {
             let mut remaining: std::collections::VecDeque<_> = groups.into_values().collect();
             let first = remaining.pop_front().expect("nonempty project calculation");
             native.sort_unstable();
-            let mut calculation = Calculation { current: 0, cells: first.cells, remaining, refresh_dependents, row_major, native: native.into() };
+            let mut calculation = Calculation { current: 0, volatility: Default::default(), cells: first.cells, remaining, refresh_dependents, row_major, native: native.into() };
             self.calculate_native_prefix(&mut calculation, Some(first.level))?;
             self.calculating_project = Some(calculation);
             tasks = first.requests;
@@ -328,6 +353,39 @@ impl WorksheetHost<'_> {
             return Ok(next.requests);
         }
         self.calculate_native_prefix(&mut calculation, None)?;
+        // Only publish volatility after every pass succeeded. A replacement
+        // formula at the same address must not inherit the previous flag.
+        if !calculation.volatility.is_empty() {
+            let mut updates = Vec::new();
+            let mut count = self.ranges.volatile_formulas.len();
+            let mut bytes: usize = self.ranges.volatile_formulas.values().map(String::len).sum();
+            for (cell @ (sheet, row, col), enabled) in calculation.volatility {
+                if let Some(previous) = self.ranges.volatile_formulas.get(&cell) {
+                    count -= 1;
+                    bytes -= previous.len();
+                }
+                let formula = if enabled {
+                    let text = self.sheet(sheet)?.cell(row, col).and_then(|cell| cell.formula.as_deref())
+                        .ok_or_else(|| HostError::new(1004, "Missing volatile formula"))?;
+                    count += 1;
+                    bytes += text.len();
+                    Some(text.to_owned())
+                } else {
+                    None
+                };
+                updates.push((cell, formula));
+            }
+            if count > super::MAX_CELL_WRITES || bytes > super::MAX_CELL_TEXT_BYTES {
+                return Err(HostError::new(7, "Volatile formula budget exceeded"));
+            }
+            for (cell, formula) in updates {
+                if let Some(text) = formula {
+                    self.ranges.volatile_formulas.insert(cell, text);
+                } else {
+                    self.ranges.volatile_formulas.remove(&cell);
+                }
+            }
+        }
         Ok(Vec::new())
     }
 
@@ -731,6 +789,44 @@ End Sub
             "7\t1234567", "8\t123456788", "9\t1234567889",
             "False\t1234567889", "True\t1234567889",
         ]);
+    }
+
+    #[test]
+    fn vba_application_volatile_refreshes_on_unrelated_changes_until_disabled_or_replaced() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private hits As Long
+Function Tick(ByVal enabled As Long) As Long
+    hits = hits + 1
+    If enabled = 0 Then
+        Application.Volatile Volatile:=False
+    Else
+        Application.Volatile
+    End If
+    Tick = hits
+End Function
+Function Stable() As Long
+    hits = hits + 1
+    Stable = hits
+End Function
+Sub Probe()
+    Application.Volatile
+    Range("A1").Value2 = 1
+    Range("B1").Formula = "=Tick(A1)"
+    Range("D1").Value2 = 10
+    Debug.Print hits, Range("B1").Value2
+    Range("A1").Value2 = 0
+    Range("D1").Value2 = 20
+    Debug.Print hits, Range("B1").Value2
+    Range("A1").Value2 = 1
+    Range("B1").Formula = "=Stable()"
+    Range("D1").Value2 = 30
+    Debug.Print hits, Range("B1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["2\t2", "3\t3", "5\t5"]);
     }
 
     #[test]
