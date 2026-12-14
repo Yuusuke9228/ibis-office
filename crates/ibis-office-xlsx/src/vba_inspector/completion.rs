@@ -3294,15 +3294,25 @@ fn literal_automation_kind(tokens: &[&Token<'_>]) -> Option<Kind> {
     })
 }
 
-fn assigned_automation_kind(
+fn assigned_object_kind(
     rhs: &[&Token<'_>],
     inferred: &BTreeMap<String, Kind>,
+    locals: &BTreeMap<String, Symbol>,
 ) -> Option<Kind> {
-    if let Some(created) = literal_automation_kind(rhs) {
-        return Some(created);
-    }
-    let (root, mut rest) = rhs.split_first()?;
-    let mut kind = *inferred.get(&word(root)?.to_lowercase())?;
+    let (root, tail) = rhs.split_first()?;
+    let key = word(root)?.to_lowercase();
+    let (mut kind, mut rest) = if let Some(created) = rhs.get(..4).and_then(literal_automation_kind) {
+        (created, &rhs[4..])
+    } else {
+        let declared = locals.get(&key).and_then(|symbol| symbol.kind.as_ref());
+        let kind = match declared {
+            Some(ReceiverType::Class(name)) if name.starts_with("excel.") => declared_kind(name)?,
+            None => *inferred.get(&key)?,
+            Some(ReceiverType::Class(name)) if name == "object" || name == "variant" => *inferred.get(&key)?,
+            _ => return None,
+        };
+        (kind, tail)
+    };
     while let [dot, field, tail @ ..] = rest {
         if dot.kind != TokenKind::Punctuation('.') {
             return None;
@@ -3361,7 +3371,7 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                     && let Some(variable) = word(variable)
                 {
                     let key = variable.to_lowercase();
-                    if let Some(kind) = assigned_automation_kind(rhs, &inferred) {
+                    if let Some(kind) = assigned_object_kind(rhs, &inferred, &locals) {
                         inferred.insert(key, kind);
                     } else {
                         inferred.remove(&key);
@@ -6550,6 +6560,17 @@ End Sub
         assert!(labels(&format!("{typed}cmd.Parame")).is_empty());
         let shadow = format!("Function CreateObject(x)\nEnd Function\n{prefix}cmd.Parame");
         assert!(labels(&shadow).is_empty());
+    }
+
+    #[test]
+    fn vba_completion_follows_explicit_excel_receivers_and_inline_factories() {
+        let sheet = "Sub Main(ByVal ws As Excel.Worksheet)\nDim area As Object\nSet area = ws.Range(\"A1\")\n";
+        assert_eq!(labels(&format!("{sheet}area.MergeAr")), ["MergeArea"]);
+        let inline = "Sub Main()\nDim rs As Object\nSet rs = CreateObject(\"ADODB.Connection\").Execute(sql)\n";
+        assert_eq!(labels(&format!("{inline}rs.RecordC")), ["RecordCount"]);
+        let conflict = "Sub Main()\nDim area As Object, ws As Custom.Worksheet\nSet ws = CreateObject(\"ADODB.Connection\")\nSet area = ws.Execute(sql)\n";
+        assert!(labels(&format!("{conflict}area.RecordC")).is_empty());
+        assert!(labels(&format!("{sheet}Set area = ws.Range(\"A1\").Value2\narea.MergeAr")).is_empty());
     }
 
     #[test]
