@@ -3299,6 +3299,10 @@ xlsx.vba-live-change-trace	実編集時のChangeトレース
 xlsx.vba-debug-event-on-copy	コピーでイベントをデバッグ
 xlsx.vba-debug-calculate-on-copy	コピーでCalculateイベントをデバッグ
 xlsx.vba-debug-no-calculate-handler	選択したシートにCalculateイベントハンドラーがありません。
+xlsx.vba-debug-double-on-copy	コピーでダブルクリックをデバッグ
+xlsx.vba-debug-right-on-copy	コピーで右クリックをデバッグ
+xlsx.vba-debug-no-click-handler	対象のクリックイベントのハンドラーがありません。
+xlsx.vba-debug-click-target	対象シートのセルを選択してください。
 xlsx.vba-debug-activate-on-copy	コピーでActivateイベントをデバッグ
 xlsx.vba-debug-no-activate-handler	選択したシートにActivateイベントハンドラーがありません。
 xlsx.vba-debug-deactivate-on-copy	コピーでDeactivateイベントをデバッグ

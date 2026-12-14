@@ -2395,6 +2395,8 @@ impl SlideEditor {
                                             let items: Vec<_> = [
                                                 ("xlsx.vba-debug-change-on-copy", ReplayEvent::Change),
                                                 ("xlsx.vba-debug-selection-on-copy", ReplayEvent::SelectionChange),
+                                                ("xlsx.vba-debug-double-on-copy", ReplayEvent::Click(SheetClickEvent::Double)),
+                                                ("xlsx.vba-debug-right-on-copy", ReplayEvent::Click(SheetClickEvent::Right)),
                                                 ("xlsx.vba-debug-calculate-on-copy", ReplayEvent::Calculate),
                                                 ("xlsx.vba-debug-activate-on-copy", ReplayEvent::Activate),
                                                 ("xlsx.vba-debug-deactivate-on-copy", ReplayEvent::Deactivate),
@@ -4320,6 +4322,21 @@ pub(crate) enum SheetClickEvent {
     Right,
 }
 
+impl SheetClickEvent {
+    fn procedures(self) -> (&'static str, &'static str) {
+        match self {
+            SheetClickEvent::Double => (
+                "Worksheet_BeforeDoubleClick",
+                "Workbook_SheetBeforeDoubleClick",
+            ),
+            SheetClickEvent::Right => (
+                "Worksheet_BeforeRightClick",
+                "Workbook_SheetBeforeRightClick",
+            ),
+        }
+    }
+}
+
 impl Drop for WorkbookEvents {
     fn drop(&mut self) {
         if self.scheduler.is_some() {
@@ -4564,16 +4581,7 @@ impl WorkbookEvents {
         row: u32,
         column: u32,
     ) -> Result<bool, String> {
-        let procedures = match action {
-            SheetClickEvent::Double => (
-                "Worksheet_BeforeDoubleClick",
-                "Workbook_SheetBeforeDoubleClick",
-            ),
-            SheetClickEvent::Right => (
-                "Worksheet_BeforeRightClick",
-                "Workbook_SheetBeforeRightClick",
-            ),
-        };
+        let procedures = action.procedures();
         if !self.enabled
             || !self
                 .sheets

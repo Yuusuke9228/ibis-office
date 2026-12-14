@@ -3302,6 +3302,10 @@ xlsx.vba-live-change-trace	Live Change trace
 xlsx.vba-debug-event-on-copy	Debug event on copy
 xlsx.vba-debug-calculate-on-copy	Debug Calculate event on copy
 xlsx.vba-debug-no-calculate-handler	The selected sheet has no Calculate handler.
+xlsx.vba-debug-double-on-copy	Debug double-click on copy
+xlsx.vba-debug-right-on-copy	Debug right-click on copy
+xlsx.vba-debug-no-click-handler	No handler for this click event.
+xlsx.vba-debug-click-target	Select a cell on the target worksheet.
 xlsx.vba-debug-activate-on-copy	Debug Activate event on copy
 xlsx.vba-debug-no-activate-handler	The selected sheet has no Activate handler.
 xlsx.vba-debug-deactivate-on-copy	Debug Deactivate event on copy

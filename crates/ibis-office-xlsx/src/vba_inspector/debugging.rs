@@ -274,6 +274,7 @@ fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + '
 pub(crate) enum ReplayEvent {
     Change,
     SelectionChange,
+    Click(super::SheetClickEvent),
     Calculate,
     Activate,
     Deactivate,
@@ -292,6 +293,10 @@ fn debug_event(
         ReplayEvent::Change => (
             "Worksheet_Change", "Workbook_SheetChange", "xlsx.vba-debug-no-change-handler",
         ),
+        ReplayEvent::Click(action) => {
+            let (sheet, book) = action.procedures();
+            (sheet, book, "xlsx.vba-debug-no-click-handler")
+        }
         ReplayEvent::Calculate => (
             "Worksheet_Calculate", "Workbook_SheetCalculate", "xlsx.vba-debug-no-calculate-handler",
         ),
@@ -311,16 +316,28 @@ fn debug_event(
     {
         return Err(text(missing_handler).to_string());
     }
-    events.runtime.dispatch_inner(
-        document, target_sheet,
-        crate::vba_host::WorkbookExecution::Event {
-            procedures: (sheet_handler, book_handler),
-            target: match event {
-                ReplayEvent::SelectionChange | ReplayEvent::Change => regions,
-                ReplayEvent::Calculate | ReplayEvent::Activate | ReplayEvent::Deactivate => Vec::new(),
-            },
-            amend: false,
+    use crate::vba_host::WorkbookExecution;
+    let procedures = (sheet_handler, book_handler);
+    let mut cancel = false;
+    let entry = match event {
+        ReplayEvent::Click(_) => {
+            let [cell] = regions.as_slice() else {
+                return Err(text("xlsx.vba-debug-click-target").to_string());
+            };
+            if cell.first_row != cell.last_row || cell.first_column != cell.last_column {
+                return Err(text("xlsx.vba-debug-click-target").to_string());
+            }
+            WorkbookExecution::CancellableEvent { procedures, target: regions, cancel: &mut cancel }
+        }
+        ReplayEvent::SelectionChange | ReplayEvent::Change => WorkbookExecution::Event {
+            procedures, target: regions, amend: false,
         },
+        ReplayEvent::Calculate | ReplayEvent::Activate | ReplayEvent::Deactivate => WorkbookExecution::Event {
+            procedures, target: Vec::new(), amend: false,
+        },
+    };
+    events.runtime.dispatch_inner(
+        document, target_sheet, entry,
         &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
         Some(debugger), Some(dialogs),
     ).map(|evaluation| evaluation.immediate_output.join("\n")).map_err(|error| error.to_string())
@@ -413,7 +430,17 @@ impl SlideEditor {
             let regions = match selection.as_ref()
                 .filter(|selection| selection.worksheet == target_sheet && !selection.areas.is_empty())
             {
+                Some(selection) if matches!(event, ReplayEvent::Click(_)) => vec![ibis_doc_model::CellRange {
+                    first_row: selection.row, last_row: selection.row,
+                    first_column: selection.column, last_column: selection.column,
+                }],
                 Some(selection) => selection.areas.clone(),
+                None if matches!(event, ReplayEvent::Click(_)) => {
+                    panel.output.update(cx, |output, cx| {
+                        output.set_value(text("xlsx.vba-debug-click-target"), window, cx);
+                    });
+                    return;
+                }
                 None if matches!(event, ReplayEvent::SelectionChange) => {
                     panel.output.update(cx, |output, cx| {
                         output.set_value(text("xlsx.vba-debug-selection-target"), window, cx);
@@ -1355,6 +1382,22 @@ End Sub
         }
     }
 
+    #[test]
+    fn vba_debugger_click_replay_shares_cancel_across_document_modules() {
+        use super::super::SheetClickEvent;
+        for (action, suffix) in [
+            (SheetClickEvent::Double, "BeforeDoubleClick"),
+            (SheetClickEvent::Right, "BeforeRightClick"),
+        ] {
+            assert_sheet_replay(
+                super::ReplayEvent::Click(action),
+                &format!("Private Sub Worksheet_{suffix}(ByVal Target As Range, Cancel As Boolean)\nDebug.Print Target.Address\nCancel = True\nEnd Sub"),
+                &format!("Private Sub Workbook_Sheet{suffix}(ByVal Sh As Object, ByVal Target As Range, Cancel As Boolean)\nDebug.Print Target.Address & CStr(Cancel)\nCancel = False\nEnd Sub"),
+                "$C$2\n$C$2True",
+            );
+        }
+    }
+
     fn assert_sheet_replay(event: super::ReplayEvent, sheet_code: &str, book_code: &str, expected: &str) {
         use ibis_doc_model::CellRange;
         let original = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
@@ -1383,10 +1426,14 @@ End Sub
                 let mut events = super::super::build_workbook_events(
                     &modules, &[(sheet, "Sheet1".into())], Some(1), &[], Default::default(),
                 )?;
-                let regions = vec![
-                    CellRange { first_row: 1, last_row: 3, first_column: 2, last_column: 2 },
-                    CellRange { first_row: 5, last_row: 5, first_column: 4, last_column: 4 },
-                ];
+                let regions = if matches!(event, super::ReplayEvent::Click(_)) {
+                    vec![CellRange { first_row: 1, last_row: 1, first_column: 2, last_column: 2 }]
+                } else {
+                    vec![
+                        CellRange { first_row: 1, last_row: 3, first_column: 2, last_column: 2 },
+                        CellRange { first_row: 5, last_row: 5, first_column: 4, last_column: 4 },
+                    ]
+                };
                 super::debug_event(
                     event,
                     &mut copy, &mut events, sheet, regions, debugger, dialogs,
