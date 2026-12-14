@@ -641,6 +641,22 @@ impl OpenWorkbooks {
                             "Range display properties take no arguments",
                         ));
                     }
+                    ("hasformula", []) => super::formula_state(sheet, &areas)?,
+                    ("mergecells", []) => super::merged_cell_state(sheet, &areas)?,
+                    ("mergearea", []) => {
+                        if areas.len() != 1 || range_count(area) != 1 {
+                            return Err(HostError::new(1004, "MergeArea requires a single cell"));
+                        }
+                        let merged = sheet.merge_at(area.first_row, area.first_column).unwrap_or(area);
+                        self.register(book, cell_range(index, Arc::from([merged])))?
+                    }
+                    ("entirerow" | "entirecolumn", []) => {
+                        let expanded = super::entire_axes(&areas, name == "entirerow");
+                        self.register(book, cell_range(index, expanded.into()))?
+                    }
+                    ("hasformula" | "mergecells" | "mergearea" | "entirerow" | "entirecolumn", _) => {
+                        return Err(HostError::new(450, "Range property takes no arguments"));
+                    }
                     ("row", []) => Value::Long(area.first_row as i32 + 1),
                     ("column", []) => Value::Long(area.first_column as i32 + 1),
                     ("count" | "countlarge", []) => {
@@ -1439,6 +1455,9 @@ End Sub"#,
         Debug.Print found.Name
     Next found
     Set data = external.Worksheets("data")
+    Debug.Print data.Range("B1").HasFormula, data.Range("A1").HasFormula, IsNull(data.Range("A1:B1").HasFormula)
+    Debug.Print data.Range("A1").MergeCells, data.Range("B1").MergeArea.Address
+    Debug.Print data.Range("A1:B1").EntireColumn.Address, data.Range("A1").EntireRow.Address
     values = data.Range("A1:B1").Value2
     Debug.Print data.Cells(1, "A").Value, data.Range("B1").Formula, data.Range("A1:B1").Address
     Debug.Print external.CodeName, data.CodeName, external.Worksheets("Private Data").Visible
@@ -1477,6 +1496,9 @@ End Sub"#,
                 "True",
                 "Dashboard.xlsm",
                 "Report.xlsm",
+                "True\tFalse\tTrue",
+                "False\t$B$1",
+                "$A:$B\t$1:$1",
                 "12\t=A1*2\t$A$1:$B$1",
                 "ThisWorkbook\tSheet1\t2",
                 "hidden data",

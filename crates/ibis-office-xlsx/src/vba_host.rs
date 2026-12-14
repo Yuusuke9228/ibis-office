@@ -6579,34 +6579,6 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
-    fn merged_cell_state(
-        &self,
-        worksheet: SlideId,
-        areas: &[CellRange],
-    ) -> Result<Value, HostError> {
-        let sheet = self.sheet(worksheet)?;
-        if areas.len().saturating_mul(sheet.merges.len()) > MAX_RANGE_COMBINATION_CHECKS {
-            return Err(HostError::new(28, "VBA merge inspection limit exceeded"));
-        }
-        let merged: u64 = areas
-            .iter()
-            .flat_map(|area| {
-                sheet
-                    .merges
-                    .iter()
-                    .filter_map(|merged| area.intersection(*merged))
-            })
-            .map(range_count)
-            .sum();
-        Ok(if merged == 0 {
-            Value::Boolean(false)
-        } else if merged == areas.iter().copied().map(range_count).sum::<u64>() {
-            Value::Boolean(true)
-        } else {
-            Value::Null
-        })
-    }
-
     fn clear_range_metadata(
         &self,
         worksheet: SlideId,
@@ -6964,6 +6936,88 @@ fn range_cells(areas: &[CellRange]) -> impl Iterator<Item = (u32, u32)> {
             (area.first_column..=area.last_column).map(move |column| (row, column))
         })
     })
+}
+
+fn merged_cell_state(sheet: &ibis_doc_model::Sheet, areas: &[CellRange]) -> Result<Value, HostError> {
+    if areas.len().saturating_mul(sheet.merges.len()) > MAX_RANGE_COMBINATION_CHECKS {
+        return Err(HostError::new(28, "VBA merge inspection limit exceeded"));
+    }
+    let merged: u64 = areas
+        .iter()
+        .flat_map(|area| {
+            sheet
+                .merges
+                .iter()
+                .filter_map(|merged| area.intersection(*merged))
+        })
+        .map(range_count)
+        .sum();
+    Ok(if merged == 0 {
+        Value::Boolean(false)
+    } else if merged == areas.iter().copied().map(range_count).sum::<u64>() {
+        Value::Boolean(true)
+    } else {
+        Value::Null
+    })
+}
+
+fn formula_state(sheet: &ibis_doc_model::Sheet, areas: &[CellRange]) -> Result<Value, HostError> {
+    let (row, column) = (areas[0].first_row, areas[0].first_column);
+    legacy_arrays::check_array_inspection_budget(sheet, areas.len())?;
+    let first_array = legacy_arrays::legacy_group_at(sheet, row, column);
+    let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
+    let mut has_formula = false;
+    let mut has_non_formula = false;
+    for area in areas.iter().copied() {
+        let cells = sheet.cells_in_rows(area.first_row, area.last_row);
+        remaining = remaining.checked_sub(cells.len()).ok_or_else(|| {
+            HostError::new(28, "VBA formula inspection limit exceeded")
+        })?;
+        let formulas = cells
+            .iter()
+            .filter(|cell| {
+                area.contains_cell(cell.row, cell.column)
+                    && cell.formula.is_some()
+                    && !sheet.legacy_array_regions.contains_key(&(cell.row, cell.column))
+            })
+            .count() as u64;
+        let legacy_cells: u64 = sheet
+            .legacy_array_regions
+            .values()
+            .filter_map(|&region| region.intersection(area))
+            .map(range_count)
+            .sum();
+        has_formula |= formulas + legacy_cells != 0;
+        // Excel does not count the empty trailing cells of a range whose first cell
+        // is a member of the CSE group as literals in HasFormula.
+        has_non_formula |= if let Some((_, array)) = first_array {
+            cells.iter().any(|cell| {
+                area.contains_cell(cell.row, cell.column)
+                    && !array.contains_cell(cell.row, cell.column)
+                    && cell.formula.is_none()
+                    && !cell.value.is_empty()
+            })
+        } else {
+            formulas + legacy_cells < range_count(area)
+        };
+        if has_formula && has_non_formula {
+            return Ok(Value::Null);
+        }
+    }
+    Ok(Value::Boolean(has_formula))
+}
+
+fn entire_axes(areas: &[CellRange], rows: bool) -> Vec<CellRange> {
+    areas
+        .iter()
+        .map(|area| {
+            if rows {
+                corners(area.first_row, 0, area.last_row, MAX_COLUMN)
+            } else {
+                corners(0, area.first_column, MAX_ROW, area.last_column)
+            }
+        })
+        .collect()
 }
 
 fn r1c1_formula_property(property: &str) -> bool {
@@ -10759,7 +10813,7 @@ impl Host for WorksheetHost<'_> {
                 return self.register_range(worksheet, Arc::from([merged]), RangeView::Cells);
             }
             "mergecells" if range.view != RangeView::Areas => {
-                return self.merged_cell_state(worksheet, &areas).map(Some);
+                return merged_cell_state(self.sheet(worksheet)?, &areas).map(Some);
             }
             "currentregion" if range.view != RangeView::Areas => {
                 let sheet = self.sheet(worksheet)?;
@@ -10826,17 +10880,7 @@ impl Host for WorksheetHost<'_> {
             "row" => return Ok(Some(Value::Long(row as i32 + 1))),
             "column" => return Ok(Some(Value::Long(column as i32 + 1))),
             "entirerow" | "entirecolumn" if range.view != RangeView::Areas => {
-                let rows = name == "entirerow";
-                let expanded: Vec<_> = areas
-                    .iter()
-                    .map(|area| {
-                        if rows {
-                            corners(area.first_row, 0, area.last_row, MAX_COLUMN)
-                        } else {
-                            corners(0, area.first_column, MAX_ROW, area.last_column)
-                        }
-                    })
-                    .collect();
+                let expanded = entire_axes(&areas, name == "entirerow");
                 return self.register_range(worksheet, expanded.into(), RangeView::Cells);
             }
             "rowheight" | "columnwidth" | "usestandardheight" | "usestandardwidth"
@@ -10950,51 +10994,7 @@ impl Host for WorksheetHost<'_> {
             "font" => return Ok(Some(RangeFormat::Font.object(object))),
             "interior" => return Ok(Some(RangeFormat::Interior.object(object))),
             "validation" => return Ok(Some(validation::object(object))),
-            "hasformula" => {
-                let sheet = self.sheet(worksheet)?;
-                legacy_arrays::check_array_inspection_budget(sheet, areas.len())?;
-                let first_array = legacy_arrays::legacy_group_at(sheet, row, column);
-                let mut remaining = MAX_SPARSE_RANGE_INSPECT_CELLS;
-                let mut has_formula = false;
-                let mut has_non_formula = false;
-                for area in areas.iter().copied() {
-                    let cells = sheet.cells_in_rows(area.first_row, area.last_row);
-                    remaining = remaining.checked_sub(cells.len()).ok_or_else(|| {
-                        HostError::new(28, "VBA formula inspection limit exceeded")
-                    })?;
-                    let formulas = cells
-                        .iter()
-                        .filter(|cell| {
-                            area.contains_cell(cell.row, cell.column)
-                                && cell.formula.is_some()
-                                && !sheet.legacy_array_regions.contains_key(&(cell.row, cell.column))
-                        })
-                        .count() as u64;
-                    let legacy_cells: u64 = sheet
-                        .legacy_array_regions
-                        .values()
-                        .filter_map(|&region| region.intersection(area))
-                        .map(range_count)
-                        .sum();
-                    has_formula |= formulas + legacy_cells != 0;
-                    // Excel does not count the empty trailing cells of a range whose first cell
-                    // is a member of the CSE group as literals in HasFormula.
-                    has_non_formula |= if let Some((_, array)) = first_array {
-                        cells.iter().any(|cell| {
-                            area.contains_cell(cell.row, cell.column)
-                                && !array.contains_cell(cell.row, cell.column)
-                                && cell.formula.is_none()
-                                && !cell.value.is_empty()
-                        })
-                    } else {
-                        formulas + legacy_cells < range_count(area)
-                    };
-                    if has_formula && has_non_formula {
-                        return Ok(Some(Value::Null));
-                    }
-                }
-                return Ok(Some(Value::Boolean(has_formula)));
-            }
+            "hasformula" => return formula_state(self.sheet(worksheet)?, &areas).map(Some),
             "numberformat" | "numberformatlocal" | "text" | "locked" | "formulahidden" => {
                 let sheet = self.sheet(worksheet)?;
                 if areas.iter().copied().map(range_count).sum::<u64>() > MAX_RANGE_INSPECT_CELLS {
