@@ -846,6 +846,7 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("PrecisionAsDisplayed", "Boolean"),
                     property("RunAutoMacros", "(Which As XlRunAutoMacro)"),
                     property("SaveCopyAs", "(FileName As String)"),
+                    property("SaveAs", "(FileName, [FileFormat])"),
                     property("Close", "([SaveChanges], [FileName], [RouteWorkbook])"),
                     property("ReadOnly", "Boolean"),
                     property("LinkSources", "([Type]) As Variant"),

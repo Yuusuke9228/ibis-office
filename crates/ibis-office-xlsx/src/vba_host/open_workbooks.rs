@@ -1715,6 +1715,50 @@ fn worksheet_index(
 }
 
 impl super::WorksheetHost<'_> {
+    pub(super) fn save_added_workbook(
+        &mut self, book: ObjectHandle, args: &[Value], copy: bool,
+    ) -> Result<Option<Value>, HostError> {
+        let state = self.ranges.opened_workbooks.book(book)?;
+        if !state.temporary { return Err(self.ranges.opened_workbooks.read_only(book)); }
+        if self.debugger.is_some() || self.calculating_project.is_some() || self.ranges.isolated_addin || self.caller.is_some() {
+            return Err(HostError::new(70, "Workbook output is unavailable in this execution context"));
+        }
+        if args.len() > if copy { 1 } else { 2 } {
+            return Err(HostError::new(450, "Unsupported workbook save options"));
+        }
+        let filename = match args.first() {
+            Some(Value::Text(filename)) => filename,
+            None | Some(Value::Missing) => return Err(HostError::new(449, "FileName is required")),
+            _ => return Err(HostError::new(13, "FileName must be a string")),
+        };
+        if !Path::new(filename).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xlsx"))
+            || !matches!(range_geometry_argument(args.get(1))?, None | Some(51))
+        {
+            return Err(HostError::new(1004, "An added workbook requires an XLSX destination"));
+        }
+        let target = workbook_input::prepare_copy_target(self.book_path.as_deref(), filename)?;
+        let name = target.file_name().and_then(|n| n.to_str()).ok_or_else(closed)?.to_owned();
+        if self.ranges.opened_workbooks.named(&name).is_some_and(|other| other != book) {
+            return Err(HostError::new(1004, "Another workbook already uses that name"));
+        }
+        // Generate a clean package. Never use the caller's source, macros or
+        // unrelated OOXML parts for a newly added workbook.
+        let blank = ibis_formats::blank_file(ibis_formats::Kind::Workbook)
+            .map_err(|e| HostError::new(1004, e.to_string()))?;
+        let template = ibis_formats::open(blank).map_err(|e| HostError::new(1004, e.to_string()))?;
+        let bytes = template.source.save(&state.model, Default::default())
+            .map_err(|e| HostError::new(1004, e.to_string()))?;
+        workbook_input::publish_copy(target.clone(), &bytes)?;
+        if !copy {
+            let (_, state) = self.ranges.opened_workbooks.books.iter_mut()
+                .find(|(handle, _)| *handle == book).ok_or_else(closed)?;
+            state.name = name;
+            state.path = target;
+            state.modified = false;
+        }
+        Ok(Some(Value::Empty))
+    }
+
     pub(super) fn set_added_range(&mut self, object: ObjectHandle, name: &str, args: &[Value], value: Value) -> Result<(), HostError> {
         use super::{CellEdit, CellInput, Command, SheetCommand};
         let books = &self.ranges.opened_workbooks;
@@ -1847,6 +1891,48 @@ End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(run.immediate_output, ["True\t3\t22", "1004\t3", "0\t2\t22", "1004\t1"]);
+    }
+
+    #[test]
+    fn vba_added_workbook_saves_a_new_package_without_overwriting_or_copying_the_caller() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Source.xlsx");
+        let bytes = blank_file(Kind::Workbook).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut document = Document::new(open(bytes.clone()).unwrap().presentation);
+        document.set_file(Some(path.to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook
+    Range("A1").Value2 = 789
+    Set book = Workbooks.Add
+    book.Worksheets(1).Range("A1:B1") = Array(3, 4)
+    book.Worksheets(1).Range("C1").Formula = "=A1*B1"
+    book.SaveAs FileFormat:=xlOpenXMLWorkbook, FileName:="New.xlsx"
+    Debug.Print book.Saved, book.Name
+    book.Worksheets(1).Cells(1, 2) = 7
+    book.SaveCopyAs "Copy.xlsx"
+    Debug.Print book.Saved, book.Name
+    On Error Resume Next
+    book.SaveAs "New.xlsx"
+    Debug.Print Err.Number
+    book.SaveCopyAs "../Escape.xlsx"
+    Debug.Print Err.Number
+    book.SaveAs "Source.xlsx"
+    Debug.Print Err.Number
+    book.Close False
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["True\tNew.xlsx", "False\tNew.xlsx", "58", "70", "70"]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        for (filename, expected) in [("New.xlsx", 12.), ("Copy.xlsx", 21.)] {
+            let opened = open(fs::read(folder.path().join(filename)).unwrap()).unwrap();
+            let data = sheet_of_slide(&opened.presentation.slides[0]).unwrap();
+            assert_eq!(data.cell(0, 2).unwrap().value, ibis_doc_model::CellValue::Number(expected));
+            assert!(data.cell(0, 2).unwrap().formula.is_some());
+        }
     }
 
     #[test]

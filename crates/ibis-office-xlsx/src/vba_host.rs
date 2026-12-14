@@ -10261,6 +10261,7 @@ impl Host for WorksheetHost<'_> {
             ("exportasfixedformat", Some("Workbook" | "Worksheet" | "Range")) => fixed_format::PARAMETERS,
             ("applydatalabels", Some("Series" | "Chart")) => charts::labels::APPLY_PARAMETERS,
             ("datalabels", Some("Series")) | ("item", Some("DataLabels")) => &["index"],
+            ("saveas", Some("Workbook")) => &["filename", "fileformat"],
             ("savecopyas", Some("Workbook")) => &["filename"],
             ("linksources", Some("Workbook")) => &["type"],
             ("updatelink", Some("Workbook")) => &["name", "type"],
@@ -10531,6 +10532,9 @@ impl Host for WorksheetHost<'_> {
             }
             if class == "Range" && matches!(name, "rowdifferences" | "columndifferences") {
                 return self.range_differences(object, arguments, name == "rowdifferences");
+            }
+            if class == "Workbook" && matches!(name, "saveas" | "savecopyas") {
+                return self.save_added_workbook(object, arguments, name == "savecopyas");
             }
             if class == "Range" && name == "copy" {
                 return self.copy_open_workbook_range(object, arguments);
