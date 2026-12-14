@@ -467,11 +467,13 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("tagName", "String"),
                 property("getAttribute", "(name As String) As Variant"),
                 method("getAttributeNode", IXMLDOMNode, "(name As String) As IXMLDOMAttribute"),
+                method("setAttributeNode", IXMLDOMNode, "(DOMAttribute As IXMLDOMAttribute) As IXMLDOMAttribute"),
+                method("removeAttributeNode", IXMLDOMNode, "(DOMAttribute As IXMLDOMAttribute) As IXMLDOMAttribute"),
                 property("setAttribute", "(name As String, value As Variant)"),
                 property("removeAttribute", "(name As String)"),
                 collection_method("getElementsByTagName", IXMLDOMNodeList, "(tagName As String) As IXMLDOMNodeList"),
             ];
-            if matches!(kind, IXMLDOMElement) { NODE } else { &NODE[..NODE.len() - 6] }
+            if matches!(kind, IXMLDOMElement) { NODE } else { &NODE[..NODE.len() - 8] }
         }
         IXMLDOMNodeList | IXMLDOMNamedNodeMap => {
             const LIST: &[Member] = &[
@@ -479,11 +481,12 @@ fn members(kind: Kind) -> &'static [Member] {
                 method("item", IXMLDOMNode, "(index As Long) As IXMLDOMNode"),
                 member("nextNode", IXMLDOMNode), property("reset", "()"),
                 method("getNamedItem", IXMLDOMNode, "(name As String) As IXMLDOMNode"),
+                method("setNamedItem", IXMLDOMNode, "(newItem As IXMLDOMNode) As IXMLDOMNode"),
                 method("removeNamedItem", IXMLDOMNode, "(name As String) As IXMLDOMNode"),
                 method("getQualifiedItem", IXMLDOMNode, "(baseName As String, namespaceURI As String) As IXMLDOMNode"),
                 method("removeQualifiedItem", IXMLDOMNode, "(baseName As String, namespaceURI As String) As IXMLDOMNode"),
             ];
-            if matches!(kind, IXMLDOMNamedNodeMap) { LIST } else { &LIST[..LIST.len() - 4] }
+            if matches!(kind, IXMLDOMNamedNodeMap) { LIST } else { &LIST[..LIST.len() - 5] }
         }
         IXMLDOMParseError => const { &[
             property("errorCode", "Long"), property("reason", "String"),
@@ -6795,6 +6798,9 @@ End Sub
             ("parseError.reason", "IXMLDOMParseError.reason As String"),
             ("documentElement.tagName", "IXMLDOMElement.tagName As String"),
             ("documentElement.getAttributeNode(\"id\").nodeName", "IXMLDOMNode.nodeName As String"),
+            ("documentElement.setAttributeNode(attr).nodeName", "IXMLDOMNode.nodeName As String"),
+            ("documentElement.removeAttributeNode(attr).nodeValue", "IXMLDOMNode.nodeValue As Variant"),
+            ("documentElement.attributes.setNamedItem(attr).nodeName", "IXMLDOMNode.nodeName As String"),
             ("documentElement.attributes.getQualifiedItem(\"id\", \"urn:test\").nodeValue", "IXMLDOMNode.nodeValue As Variant"),
             ("documentElement.attributes.getNamedItem(\"id\").nodeValue", "IXMLDOMNode.nodeValue As Variant"),
             ("selectNodes(\"//row\").item(0).nodeName", "IXMLDOMNode.nodeName As String"),
@@ -6805,6 +6811,8 @@ End Sub
         assert!(lookup("firstChild.tagName").is_none());
         assert!(lookup("firstChild.getAttributeNode").is_none());
         assert!(lookup("childNodes.getQualifiedItem").is_none());
+        assert!(lookup("childNodes.setNamedItem").is_none());
+        assert!(lookup("firstChild.removeAttributeNode").is_none());
         provider.set_automation_classes(&[]);
         assert!(lookup("parseError.reason").is_none());
     }

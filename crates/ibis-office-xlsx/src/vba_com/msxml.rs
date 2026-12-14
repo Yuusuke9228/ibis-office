@@ -81,6 +81,8 @@ impl Kind {
                     "clonenode",
                     "getattribute",
                     "getattributenode",
+                    "setattributenode",
+                    "removeattributenode",
                     "setattribute",
                     "removeattribute",
                 ],
@@ -107,7 +109,7 @@ impl Kind {
             ),
             Self::NodeList => (&["nextnode", "reset"], &["length", "item"]),
             Self::Attributes => (
-                &["getnameditem", "getqualifieditem", "removenameditem", "removequalifieditem", "nextnode", "reset"],
+                &["getnameditem", "setnameditem", "getqualifieditem", "removenameditem", "removequalifieditem", "nextnode", "reset"],
                 &["length", "item"],
             ),
             Self::ParseError => (
@@ -145,6 +147,7 @@ impl Kind {
                 | "selectsinglenode" | "createtextnode" | "createattribute" | "appendchild"
                 | "createcomment" | "createcdatasection" | "createdocumentfragment"
                 | "removechild" | "insertbefore" | "replacechild" | "clonenode" | "getnameditem"
+                | "setattributenode" | "removeattributenode" | "setnameditem"
                 | "getattributenode" | "getqualifieditem" | "removenameditem" | "removequalifieditem"
                 | "nextnode",
             )
@@ -239,6 +242,18 @@ Sub Main()
     Debug.Print node.Attributes.removeQualifiedItem("key", "urn:test").nodeName
     Debug.Print node.Attributes.removeNamedItem("code").nodeValue
     Debug.Print node.getAttributeNode("code") Is Nothing
+    Dim attr As Object, replacement As Object, oldAttr As Object
+    Set attr = xml.createAttribute("code")
+    attr.nodeValue = "first"
+    node.setAttributeNode attr
+    Set replacement = xml.createAttribute("code")
+    replacement.nodeValue = "second"
+    Set oldAttr = node.attributes.setNamedItem(replacement)
+    Debug.Print oldAttr.nodeValue, node.getAttribute("code")
+    Set oldAttr = node.setAttributeNode(attr)
+    Debug.Print oldAttr.nodeValue, node.getAttribute("code")
+    Debug.Print node.removeAttributeNode(attr).nodeValue
+    Debug.Print node.getAttributeNode("code") Is Nothing
     On Error Resume Next
     xml.ResolveExternals = True
     Debug.Print Err.Number
@@ -269,6 +284,10 @@ End Sub
                 "9",
                 "q:key",
                 "B",
+                "True",
+                "first\tsecond",
+                "second\tfirst",
+                "first",
                 "True",
                 "70",
                 "70",
