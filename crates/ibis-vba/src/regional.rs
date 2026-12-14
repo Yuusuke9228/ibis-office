@@ -101,6 +101,7 @@ const PROFILE_DATE_FIELDS: &str = "dMyg";
 #[derive(Default)]
 struct RegionalDatePicture {
     source: String,
+    gregorian_only: bool,
     parser: OnceCell<Option<fancy_regex::Regex>>,
 }
 
@@ -108,6 +109,7 @@ impl From<String> for RegionalDatePicture {
     fn from(source: String) -> Self {
         Self {
             source,
+            gregorian_only: false,
             parser: OnceCell::new(),
         }
     }
@@ -794,7 +796,11 @@ impl Regional {
             return Ok(formatted);
         }
         if let Some(formatted) = self.overrides.as_ref().and_then(|profile| {
-            self.format_profile_date(date, &profile.date_patterns[usize::from(long)].source)
+            let picture = &profile.date_patterns[usize::from(long)];
+            if self.hijri.is_some() && picture.gregorian_only {
+                return None;
+            }
+            self.format_profile_date(date, &picture.source)
         }) {
             return Ok(formatted);
         }
@@ -959,6 +965,9 @@ impl Regional {
         let pictures = pictures.chain(settings.medium_date_pattern.iter());
         let mut pictures = pictures;
         pictures.find_map(|picture| {
+            if self.hijri.is_some() && picture.gregorian_only {
+                return None;
+            }
             let matches = picture.parser(self.date_order)?.captures(input).ok()??;
             let day = matches.name("day")?.as_str().parse().ok()?;
             let year = matches.name("year")?.as_str().parse().ok()?;

@@ -68,6 +68,14 @@ fn date_property(formatter: &CFType, key: CFStringRef) -> Option<CFType> {
 
 // Translate Foundation's Unicode date fields into the profile fields used by the runtime.
 fn profile_picture(picture: &str, clock: bool) -> Option<String> {
+    translate_picture(picture, clock, |_| None)
+}
+
+fn translate_picture(
+    picture: &str,
+    clock: bool,
+    mut era_symbol: impl FnMut(usize) -> Option<String>,
+) -> Option<String> {
     let mut result = String::new();
     let mut quoted = false;
     let mut chars = picture.chars().peekable();
@@ -84,6 +92,13 @@ fn profile_picture(picture: &str, clock: bool) -> Option<String> {
         } else {
             let width = 1 + std::iter::from_fn(|| chars.next_if_eq(&ch)).count();
             let (field, width) = match (clock, ch) {
+                (false, 'G') if width <= 4 => {
+                    let era = era_symbol(width).filter(|name| !name.is_empty())?;
+                    result.push('\'');
+                    result.push_str(&era.replace('\'', "''"));
+                    result.push('\'');
+                    continue;
+                }
                 (false, 'y') => ('y', if width == 2 { 2 } else { 4 }),
                 (false, 'M' | 'L') => (ch, width.min(4)),
                 (false, 'd') => ('d', width.min(2)),
@@ -99,6 +114,29 @@ fn profile_picture(picture: &str, clock: bool) -> Option<String> {
         }
     }
     (!quoted).then_some(result)
+}
+
+// The entire VBA Date domain is in the second Gregorian era. Resolve
+// the localized label once and quote it for both parsing and rendering.
+fn native_date_picture(formatter: &CFType) -> Option<super::RegionalDatePicture> {
+    let mut gregorian_only = false;
+    let source = translate_picture(&picture(formatter)?, false, |width| {
+        let property = unsafe {
+            if width == 4 {
+                kCFDateFormatterLongEraSymbols
+            } else {
+                kCFDateFormatterEraSymbols
+            }
+        };
+        let [_, current] = symbols(date_property(formatter, property)?)?;
+        gregorian_only = true;
+        Some(current)
+    })?;
+    Some(super::RegionalDatePicture {
+        source,
+        gregorian_only,
+        ..Default::default()
+    })
 }
 
 fn date_order(picture: &str) -> DateOrder {
@@ -191,12 +229,12 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
     let medium = date_formatter(handle, kCFDateFormatterMediumStyle, kCFDateFormatterNoStyle)?;
     let full = date_formatter(handle, kCFDateFormatterFullStyle, kCFDateFormatterNoStyle)?;
     let time = date_formatter(handle, kCFDateFormatterNoStyle, kCFDateFormatterMediumStyle)?;
-    let short_picture = profile_picture(&picture(&short)?, false)?;
-    let medium_date_pattern = profile_picture(&picture(&medium)?, false);
-    let long_picture = profile_picture(&picture(&full)?, false)?;
+    let short_picture = native_date_picture(&short)?;
+    let medium_date_pattern = native_date_picture(&medium);
+    let long_picture = native_date_picture(&full)?;
     let time_picture = profile_picture(&picture(&time)?, true)?;
-    let date_order = date_order(&short_picture);
-    let date_separator = separator(&short_picture, &['/', '.', '-'], '/');
+    let date_order = date_order(&short_picture.source);
+    let date_separator = separator(&short_picture.source, &['/', '.', '-'], '/');
     let time_separator = separator(&time_picture, &[':', '.'], ':');
 
     let decimal = NumberFormatter::new(handle, kCFNumberFormatterDecimalStyle)?;
@@ -316,8 +354,8 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         currency_suffix,
         currency_space,
         date_order,
-        date_patterns: [short_picture.into(), long_picture.into()],
-        medium_date_pattern: medium_date_pattern.map(Into::into),
+        date_patterns: [short_picture, long_picture],
+        medium_date_pattern,
         two_digit_year_max: None,
         date_separator: date_separator.to_string(),
         time_separator: time_separator.to_string(),
@@ -495,6 +533,27 @@ End Sub
             let text = regional.format_date(date, false).unwrap();
             assert_eq!(text, format!("9 day of {standalone} 2024"));
             assert_eq!(crate::date::parse_localized(&text, &regional), Ok(serial));
+        }
+    }
+
+    #[test]
+    fn gregorian_era_profiles_keep_the_native_long_date_and_other_fields() {
+        let program = parse_module(
+            r#"
+Sub Main()
+    Debug.Print Format$(#2/9/2024#, "Long Date")
+    Debug.Print CDate(Format$(#2/9/2024#, "Medium Date")) = #2/9/2024#
+End Sub
+"#,
+        ).unwrap();
+        for (id, expected) in [
+            ("th-TH", "วันศุกร์ที่ 9 กุมภาพันธ์ ค.ศ. 2024"),
+            ("tig-ER", "ጅምዓት፡ 09 ፌብሩወሪ ዮም 2024 ዓ/ም"),
+            ("byn-ER", "ኣርብ፡ 09 ካብኽብቲ ግርጋ 2024 ኣድ"),
+        ] {
+            let result = program.load().unwrap()
+                .invoke_with_host("Main", &[], &mut LocaleHost(id)).unwrap();
+            assert_eq!(result.immediate_output, [expected, "True"], "{id}");
         }
     }
 
