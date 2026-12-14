@@ -146,11 +146,35 @@ impl Dialect {
 
     fn connection_dialect(source: &str, fragments: &[Fragment]) -> Option<Self> {
         let mut dialect = Self::Generic;
-        for fragment in fragments.iter().filter(|fragment| !fragment.sql) {
-            let raw = &source[fragment.contents.clone()];
-            if !raw.contains('=') {
+        // Only join literal concatenations. Looking across a variable,
+        // call or statement boundary could invent a provider or mistake
+        // a quoted property value for a driver declaration.
+        for group in fragments.chunk_by(|left, right| {
+            if left.sql || right.sql {
+                return false;
+            }
+            let Some(gap) = source.get(left.contents.end + 1..right.contents.start - 1) else {
+                return false;
+            };
+            let gap = gap.trim_matches([' ', '\t']);
+            let Some(rest) = gap.strip_prefix('&').or_else(|| gap.strip_prefix('+')) else {
+                return false;
+            };
+            let rest = rest.trim_start_matches([' ', '\t']);
+            rest.is_empty() || rest.strip_prefix('_').is_some_and(|tail| {
+                tail.contains(['\n', '\r']) && tail.trim().is_empty()
+            })
+        }) {
+            if group[0].sql || !group.iter().any(|part| source[part.contents.clone()].contains('=')) {
                 continue;
             }
+            let joined;
+            let raw = if group.len() == 1 {
+                &source[group[0].contents.clone()]
+            } else {
+                joined = group.iter().map(|part| &source[part.contents.clone()]).collect::<String>();
+                &joined
+            };
             let decoded;
             let text = if raw.contains("\"\"") {
                 decoded = raw.replace("\"\"", "\"");
@@ -176,7 +200,7 @@ impl Dialect {
                     Self::PostgreSql
                 } else if value.starts_with("mysql odbc") || value.starts_with("mariadb odbc") {
                     Self::MySql
-                } else if key.eq_ignore_ascii_case("provider") && value == "oraoledb.oracle"
+                } else if key.eq_ignore_ascii_case("provider") && matches!(value.as_str(), "oraoledb.oracle" | "oraoledb.oracle.1" | "msdaora" | "msdaora.1")
                     || key.eq_ignore_ascii_case("driver") && value.starts_with("oracle in ")
                 {
                     Self::Oracle
@@ -186,7 +210,8 @@ impl Dialect {
                     && (value.starts_with("microsoft.ace.oledb.")
                         || value == "microsoft.jet.oledb.4.0"))
                     || (key.eq_ignore_ascii_case("driver")
-                        && value.starts_with("microsoft access driver ("))
+                        && (value.starts_with("microsoft access driver (")
+                            || value.starts_with("microsoft excel driver (")))
                 {
                     Self::Access
                 } else {
@@ -4303,6 +4328,7 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             "Provider=Microsoft.ACE.OLEDB.16.0;Data Source=report.xlsx",
             "provider=Microsoft.Jet.OLEDB.4.0",
             "Driver={Microsoft Access Driver (*.mdb, *.accdb)}",
+            "Driver={Microsoft Excel Driver (*.xls, *.xlsx, *.xlsm, *.xlsb)}",
         ] {
             assert_eq!(
                 complete_query(connection, "PAR"),
@@ -4382,7 +4408,12 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             let source = format!("cn = \"{connection}\"\nq = \"{query}");
             complete(&source, source.len()).unwrap().1
         };
-        for connection in ["Provider=OraOLEDB.Oracle;Data Source=Example", "Driver={Oracle in OraClient19Home1}"] {
+        for connection in [
+            "Provider=OraOLEDB.Oracle;Data Source=Example",
+            "Driver={Oracle in OraClient19Home1}",
+            "Provider=OraOLEDB.Oracle.1",
+            "Provider=MSDAORA.1",
+        ] {
             assert!(candidates(connection, "SELECT NV").contains(&("NVL".into(), SuggestionKind::Function)));
             assert!(candidates(connection, "SELECT * FROM Employee CONN").contains(&("CONNECT BY".into(), SuggestionKind::Keyword)));
             assert!(candidates(connection, "SELECT * FROM Employee ORDER SIB").contains(&("SIBLINGS BY".into(), SuggestionKind::Keyword)));
@@ -4399,6 +4430,22 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
             complete_with_schema(source, offset, &tables).unwrap().1,
             [(r#"""Order Date"""#.into(), SuggestionKind::Column)],
         );
+    }
+
+    #[test]
+    fn vba_sql_completion_joins_static_provider_fragments_only() {
+        for (connection, sql_server) in [
+            (r#""Provi" & "der=SQLOLEDB""#, true),
+            ("\"Driver={ODBC Driver 18\" & _\r\n   \" for SQL Server}\"", true),
+            (r#""Provider=SQL" + "NCLI11""#, true),
+            (r#""Provider=SQL" & version & "NCLI11""#, false),
+            (r#""Provi": other = "der=SQLOLEDB""#, false),
+            (r#""Description={note;" & "Driver=SQL Server;}""#, false),
+        ] {
+            let source = format!("c = {connection}\nq = \"SELECT LE");
+            let items = complete(&source, source.len()).unwrap().1;
+            assert_eq!(items.contains(&("LEN".into(), SuggestionKind::Function)), sql_server, "{connection}");
+        }
     }
 
     #[test]
