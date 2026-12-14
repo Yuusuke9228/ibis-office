@@ -156,6 +156,7 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         number_digits: text(LOCALE_IDIGITS).and_then(|digits| digits.parse::<u32>().ok()).unwrap_or(2).min(99),
         number_leading_zero: text(LOCALE_ILZERO).as_deref() != Some("0"),
         number_negative: text(LOCALE_INEGNUMBER).and_then(|pattern| pattern.parse().ok()),
+        percent_affixes: None,
         percent_positive: text(LOCALE_IPOSITIVEPERCENT).and_then(|pattern| pattern.parse().ok()),
         percent_negative: text(LOCALE_INEGATIVEPERCENT).and_then(|pattern| pattern.parse().ok()),
         percent_symbol: text(LOCALE_SPERCENT).filter(|symbol| !symbol.is_empty()).unwrap_or_else(|| "%".into()),

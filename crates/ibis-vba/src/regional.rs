@@ -64,6 +64,7 @@ struct LocaleConventions {
     number_leading_zero: bool,
     number_negative: Option<usize>,
     currency_negative: Option<usize>,
+    percent_affixes: Option<[(String, String); 2]>,
     percent_positive: Option<usize>,
     percent_negative: Option<usize>,
     percent_symbol: String,
@@ -1555,6 +1556,22 @@ impl Regional {
         let separators = self.separators(currency);
         if let Some(settings) = &self.overrides {
             let signed = negative && parentheses != Some(true);
+            if matches!(style, NumberStyle::Percent)
+                && let Some(affixes) = &settings.percent_affixes
+            {
+                let (prefix, suffix) = &affixes[usize::from(signed)];
+                let mut output = String::with_capacity(rendered.len() + prefix.len() + suffix.len() + 2);
+                if negative && !signed {
+                    output.push('(');
+                }
+                output.push_str(prefix);
+                write_number_magnitude(&mut output, whole, fraction, separators, leading, grouping);
+                output.push_str(suffix);
+                if negative && !signed {
+                    output.push(')');
+                }
+                return output;
+            }
             let pattern = match style {
                 NumberStyle::Percent if signed => settings.percent_negative.and_then(|index| {
                     ["-n %", "-n%", "-%n", "%-n", "%n-", "n-%", "n%-", "-% n",
@@ -2599,6 +2616,7 @@ mod tests {
             number_leading_zero: false,
             number_negative: Some(4),
             currency_negative: Some(12),
+            percent_affixes: None,
             percent_positive: None,
             percent_negative: None,
             percent_symbol: "%".into(),
@@ -2685,6 +2703,21 @@ mod tests {
             assert_eq!(settings.normalize_number(&amount, false).unwrap(), "-12.50", "{layout}: {amount}");
             assert!(settings.normalize_number(&format!("+{amount}"), false).is_err());
         }
+        settings.overrides.as_mut().unwrap().percent_affixes = Some([
+            ("".into(), "\u{a0}٪".into()),
+            ("−".into(), "\u{a0}٪".into()),
+        ]);
+        for (value, parentheses, expected) in [
+            ("12", None, "12\u{a0}٪"),
+            ("-12", None, "−12\u{a0}٪"),
+            ("-12", Some(true), "(12\u{a0}٪)"),
+        ] {
+            assert_eq!(
+                settings.format_number_with_sign(value, NumberStyle::Percent, true, parentheses, false),
+                expected
+            );
+        }
+        settings.overrides.as_mut().unwrap().percent_affixes = None;
         settings.overrides.as_mut().unwrap().percent_symbol = "％".into();
         for (index, expected) in ["12 ％", "12％", "％12", "％ 12"].iter().enumerate() {
             settings.overrides.as_mut().unwrap().percent_positive = Some(index);

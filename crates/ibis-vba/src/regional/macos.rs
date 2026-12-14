@@ -200,6 +200,21 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
 
     let decimal = NumberFormatter::new(handle, kCFNumberFormatterDecimalStyle)?;
     let currency = NumberFormatter::new(handle, kCFNumberFormatterCurrencyStyle)?;
+    // Preserve non-breaking spaces and directional marks in native percent patterns.
+    let percent_affixes = NumberFormatter::new(handle, kCFNumberFormatterPercentStyle)
+        .and_then(|percent| unsafe {
+            let symbol = percent.text(kCFNumberFormatterPercentSymbol)?;
+            let pair = |prefix, suffix| {
+                let prefix = percent.text(prefix)?;
+                let suffix = percent.text(suffix)?;
+                (!symbol.is_empty() && (prefix.contains(&symbol) || suffix.contains(&symbol)))
+                    .then_some((prefix, suffix))
+            };
+            Some([
+                pair(kCFNumberFormatterPositivePrefix, kCFNumberFormatterPositiveSuffix)?,
+                pair(kCFNumberFormatterNegativePrefix, kCFNumberFormatterNegativeSuffix)?,
+            ])
+        });
     let number = decimal.separators(false)?;
     let money = currency.separators(true).unwrap_or_else(|| number.clone());
     // The global keys below are immutable CFString constants with process lifetime.
@@ -289,6 +304,7 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         number_leading_zero: true,
         number_negative: None,
         currency_negative: None,
+        percent_affixes,
         percent_positive: None,
         percent_negative: None,
         percent_symbol: "%".into(),
