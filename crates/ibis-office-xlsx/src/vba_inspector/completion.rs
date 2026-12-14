@@ -3264,8 +3264,39 @@ fn logical_line_at(source: &str, offset: usize) -> Option<(usize, &str)> {
     }).or(Some((offset, "")))
 }
 
+// Infer only a literal ProgID on a straight-line Set assignment. Never resolve
+// registry entries or instantiate a COM object while inspecting an editor draft.
+fn literal_automation_kind(tokens: &[&Token<'_>]) -> Option<Kind> {
+    let [function, open, argument, close] = tokens else { return None };
+    if !is_word(function, "CreateObject")
+        || open.kind != TokenKind::Punctuation('(')
+        || close.kind != TokenKind::Punctuation(')')
+    {
+        return None;
+    }
+    let TokenKind::Text(id) = &argument.kind else { return None };
+    let id = id.to_ascii_lowercase();
+    Some(match id.as_str() {
+        "scripting.dictionary" => Kind::Dictionary,
+        "scripting.filesystemobject" => Kind::FileSystemObject,
+        "vbscript.regexp" | "vbscript.regexp.55" => Kind::RegExp,
+        "msxml2.domdocument.6.0" => Kind::DOMDocument60,
+        _ => {
+            let class = id.strip_prefix("adodb.")?;
+            match class.strip_suffix(".2.8").or_else(|| class.strip_suffix(".6.0")).unwrap_or(class) {
+                "connection" => Kind::Connection,
+                "command" => Kind::Command,
+                "recordset" => Kind::Recordset,
+                "parameter" => Kind::Parameter,
+                _ => return None,
+            }
+        }
+    })
+}
+
 fn symbols(source: &str, cursor: usize) -> Symbols {
     let mut result = Symbols::default();
+    let mut inferred = BTreeMap::new();
     let mut procedure: Option<(usize, Option<String>)> = None;
     let mut locals = BTreeMap::new();
     let mut record: Option<RecordDeclaration> = None;
@@ -3283,6 +3314,23 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
             let Some(first) = tokens.first() else {
                 continue;
             };
+            if procedure.is_some() && start + first.range.start < cursor {
+                if label > 0 || ["If", "ElseIf", "Else", "End", "Select", "Case", "For", "Next",
+                    "Do", "Loop", "While", "Wend", "GoTo", "GoSub", "Resume", "Return"]
+                    .iter().any(|keyword| is_word(first, keyword))
+                {
+                    inferred.clear();
+                } else if let [set, variable, equals, rhs @ ..] = tokens
+                    && is_word(set, "Set") && equals.kind == TokenKind::Operator("=")
+                    && let Some(variable) = word(variable)
+                {
+                    let key = variable.to_lowercase();
+                    inferred.remove(&key);
+                    if let Some(kind) = literal_automation_kind(rhs) {
+                        inferred.insert(key, kind);
+                    }
+                }
+            }
             let mut head = 0;
             while tokens.get(head).is_some_and(|token| {
                 ["Public", "Private", "Friend", "Static", "Global"]
@@ -3396,6 +3444,9 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
                         continue;
                     }
                     procedure = Some((start + first.range.start, sub));
+                    if start + first.range.start < cursor {
+                        inferred.clear();
+                    }
                     locals.clear();
                 }
             }
@@ -3463,6 +3514,16 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
         result.locals = locals;
         result.active_sub = sub;
         result.procedure_body = Some(begin..source.len());
+    }
+    if !result.procedures.contains_key("createobject") && result.declaration("createobject").is_none() {
+        for (name, kind) in inferred {
+            if let Some(local) = result.locals.get_mut(&name)
+                && (local.kind.is_none() || matches!(&local.kind, Some(ReceiverType::Class(ty))
+                    if ty == "object" || ty == "variant"))
+            {
+                local.kind = Some(ReceiverType::Host(kind));
+            }
+        }
     }
     result
 }
@@ -6424,6 +6485,27 @@ End Sub
         let reset = find(&format!("{report}\nSub Edit()\nMe.Reset"), "Reset").unwrap();
         assert_eq!(reset.target_uri.as_str(), "vba://current-module");
         assert_eq!(reset.target_range.start.line, 6);
+    }
+
+    #[test]
+    fn vba_late_bound_completion_tracks_literal_automation_assignments_only_in_scope() {
+        let prefix = "Sub Main()\nDim cmd As Object\nSet cmd = CreateObject(\"ADODB.Command.2.8\")\n";
+        assert_eq!(labels(&format!("{prefix}cmd.Execute().Fields(0).Val")), ["Value"]);
+        assert_eq!(labels(&format!("{prefix}cmd.Parameters(0).Dire")), ["Direction"]);
+        assert_eq!(labels(&format!("{prefix}Set cmd = CreateObject(\"Scripting.Dictionary\") : cmd.Exi")), ["Exists"]);
+        for transition in [
+            "Set cmd = Nothing",
+            "Set cmd = CreateObject(provider)",
+            "Set cmd = CreateObject(\"Unregistered.Command\")",
+            "If flag Then Set cmd = Nothing",
+            "End Sub\nSub Other()\nDim cmd As Object",
+        ] {
+            assert!(labels(&format!("{prefix}{transition}\ncmd.Parame")).is_empty(), "{transition}");
+        }
+        let typed = prefix.replace("As Object", "As Range");
+        assert!(labels(&format!("{typed}cmd.Parame")).is_empty());
+        let shadow = format!("Function CreateObject(x)\nEnd Function\n{prefix}cmd.Parame");
+        assert!(labels(&shadow).is_empty());
     }
 
     #[test]
