@@ -27,12 +27,35 @@ pub(crate) enum VbaSaveRequest {
 
 /// Shared between the editor and the macro projects it runs.
 #[derive(Clone, Default)]
-pub(crate) struct VbaSaveRequests(Rc<RefCell<(bool, Option<VbaSaveRequest>)>>);
+pub(crate) struct VbaSaveRequests(
+    Rc<RefCell<(bool, Option<VbaSaveRequest>)>>,
+    Rc<RefCell<Option<super::print_out::VbaPrintRequest>>>,
+);
 
 impl VbaSaveRequests {
     /// A macro the user started begins: requests are accepted until `finish`.
     pub(crate) fn begin(&self) {
         *self.0.borrow_mut() = (true, None);
+        self.1.borrow_mut().take();
+    }
+
+    /// The print the macro asked for (taken after `finish`).
+    pub(crate) fn take_print(&self) -> Option<super::print_out::VbaPrintRequest> {
+        self.1.borrow_mut().take()
+    }
+
+    pub(super) fn request_print(&self, request: super::print_out::VbaPrintRequest) -> Result<(), HostError> {
+        if !self.0.borrow().0 {
+            return Err(HostError::new(1004, "PrintOut is available only in a macro run from the editor"));
+        }
+        let mut print = self.1.borrow_mut();
+        // One editor dialog can represent just one job. Never expand the
+        // requested sheets to the entire workbook or discard a second job.
+        if print.is_some() {
+            return Err(HostError::new(1004, "A print dialog is already pending"));
+        }
+        *print = Some(request);
+        Ok(())
     }
 
     /// The macro returned: the request it left, if any.

@@ -224,6 +224,8 @@ mod application_environment;
 pub(crate) mod workbook_save;
 #[path = "vba_host/file_dialog.rs"]
 pub(crate) mod file_dialog;
+#[path = "vba_host/print_out.rs"]
+pub(crate) mod print_out;
 #[cfg(test)]
 #[path = "vba_host/everyday_macro_tests.rs"]
 mod everyday_macro_tests;
@@ -5409,6 +5411,8 @@ impl WorksheetHost<'_> {
         match (name, arguments) {
             #[cfg(not(target_family = "wasm"))]
             ("exportasfixedformat", _) => self.export_as_fixed_format(Some(sheet), None, arguments),
+            ("printout", _) => self.print_out(Some(sheet), arguments),
+            ("printpreview", _) => self.print_preview(Some(sheet), arguments),
             ("autofiltermode", []) => Ok(Some(Value::Boolean(
                 self.sheet(sheet)?.auto_filter.is_some(),
             ))),
@@ -10407,6 +10411,8 @@ impl Host for WorksheetHost<'_> {
         }
         match (name, object_type) {
             ("runautomacros", Some("Workbook")) => &["which"],
+            ("printout", Some("Workbook" | "Worksheet")) => print_out::PARAMETERS,
+            ("printpreview", Some("Workbook" | "Worksheet")) => &["enablechanges"],
             #[cfg(not(target_family = "wasm"))]
             ("exportasfixedformat", Some("Workbook" | "Worksheet" | "Range")) => fixed_format::PARAMETERS,
             ("applydatalabels", Some("Series" | "Chart")) => charts::labels::APPLY_PARAMETERS,
@@ -11067,6 +11073,8 @@ impl Host for WorksheetHost<'_> {
                 ("saveas", arguments) => self.workbook_save_as(arguments),
                 #[cfg(not(target_family = "wasm"))]
                 ("exportasfixedformat", _) => self.export_as_fixed_format(None, None, arguments),
+                ("printout", _) => self.print_out(None, arguments),
+                ("printpreview", _) => self.print_preview(None, arguments),
                 ("pivotcaches", arguments) => self.workbook_pivot_caches(arguments),
                 ("iconsets", []) => Ok(Some(ConditionObject::IconSets.value())),
                 ("iconsets", arguments) => self.condition_member(ConditionObject::IconSets, "item", arguments),
