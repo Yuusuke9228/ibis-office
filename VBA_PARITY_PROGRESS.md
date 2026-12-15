@@ -18,6 +18,23 @@ They read results saved by Excel, and do not launch Excel.
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
+### Excel sort regression and repeatable checks through 97a184fd
+
+The dependency invalidation from a60a0cd5 was applied in b340e2d3 with a VBA regression. Generate a disposable file with IBIS_VBA_SORT_MOVED_PROBE_PATH set when running vba_range_sort_rebuilds_moved_formula_dependencies. Run CheckMovedFormula in a copy in Windows Excel, then save. The fresh Windows capture target/native-fd37/MovedExcel.xlsm has =$B$1 in A1 and values 9, 3, 2, 1 in A1:A4. The test compares formulas and cell values after reimport, and verifies one-step undo in ibisOffice. SortExcel.log and movedcompare.log record the comparison.
+
+To repeat the full profile runs use `python3 scripts/test-vba-captures.py --sort-moved target/native-fd37/MovedExcel.xlsm`. Optionally pass `--test-binary` with the freshly built local XLSX lib test executable from Cargo. Missing oracle paths stop the run before starting tests.
+
+| Suite in target/native-fd37 | Passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| Windows ARM64 VBA library (lang8.log) | 378 | 0 | 0 |
+| Windows ARM64 XLSX including opt-ins (full8.log) | 1,331 | 0 | 0 |
+| macOS VBA including integration (mac8-vba.log) | 432 | 0 | 0 |
+| macOS XLSX default (mac8-all.log) | 1,227 | 0 | 48 |
+| macOS XLSX with saved profiles (mac8-both.log, per profile) | 1,275 | 0 | 0 |
+| macOS Shell (mac8-shell.log) | 178 | 0 | 1 |
+
+The Windows reference subset passed 47 tests included above. The Shell ignore is the pre-existing chrome colour contrast decision. Strict VBA Clippy and the macOS desktop build passed (status8, mac8-build.log). These are Rust tests, with fresh native Excel comparisons limited to the noted probes. The historical captures have not all been regenerated.
+
 ### Mac Office fixtures and follow-up verification
 
 - mac7-both.log passed both Excel saved profiles with 1,274 tests each and no skips. The desktop build passed (mac7-build.log). This includes historical captures and is not a fresh run of every Excel macro.
