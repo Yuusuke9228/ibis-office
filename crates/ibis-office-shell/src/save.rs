@@ -259,6 +259,25 @@ impl SlideEditor {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        self.save_destination(path, save_as_ui, false, window, cx, then);
+    }
+
+    /// Publish a macro-selected new file without granting overwrite permission.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn save_new_user_path(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_destination(path, false, true, window, cx, |_, _, _| {});
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn save_destination(
+        &mut self,
+        path: std::path::PathBuf,
+        save_as_ui: bool,
+        create_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         match crate::format::with_format!(self, before_user_save(self, save_as_ui, cx)) {
             Ok(true) => {}
             Ok(false) => return,
@@ -277,14 +296,14 @@ impl SlideEditor {
             cx,
             move |this, window, cx| {
                 if let Some(then) = after_confirmation.borrow_mut().take() {
-                    this.finish_user_save(after_path.clone(), save_as_ui, window, cx, then);
+                    this.finish_user_save(after_path.clone(), save_as_ui, create_only, window, cx, then);
                 }
             },
         ) {
             return;
         }
         if let Some(then) = then.borrow_mut().take() {
-            self.finish_user_save(path, save_as_ui, window, cx, then);
+            self.finish_user_save(path, save_as_ui, create_only, window, cx, then);
         }
     }
 
@@ -293,12 +312,13 @@ impl SlideEditor {
         &mut self,
         path: std::path::PathBuf,
         save_as_ui: bool,
+        create_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
     ) {
         let remembered = save_as_ui.then(|| path.clone());
-        let result = self.save_to(path, window);
+        let result = self.save_to_destination(path, window, create_only);
         let saved = result.is_ok();
         if saved && let Some(path) = remembered {
             crate::save_location::remember_save_folder(&path);
@@ -314,6 +334,11 @@ impl SlideEditor {
     /// Save to `path`, and make it the file's path.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_to(&mut self, path: std::path::PathBuf, window: &mut Window) -> Result<(), String> {
+        self.save_to_destination(path, window, false)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn save_to_destination(&mut self, path: std::path::PathBuf, window: &mut Window, create_only: bool) -> Result<(), String> {
         // The format may refuse for now (a presentation's master view is closed first: what is saved is the file, with what was made in it).
         if let Some(why) = crate::format::with_format!(self, save_refused(self)) {
             return Err(why);
@@ -339,10 +364,13 @@ impl SlideEditor {
         let other_kind = self.path.as_deref().and_then(|own| own.extension()).map(|e| e.to_ascii_lowercase()) != path.extension().map(|e| e.to_ascii_lowercase());
         let (bytes, signatures_removed) = self.without_signatures(bytes, other_kind);
         // 常にバックアップ コピーを作成する: what the file is now is kept, where the format has the option.
-        crate::format::with_format!(self, backup_before_write(self, &path));
+        if !create_only {
+            crate::format::with_format!(self, backup_before_write(self, &path));
+        }
         // Protected with the password the file has (パスワードを使用して暗号化).
         let bytes = if let (Some(password), true) = (&self.protection_password, may_protect) { protect(&bytes, password)? } else { bytes };
-        write_replacing(&path, &bytes).map_err(|e| crate::i18n::format("file.cannot-write", &[("path", &path.display()), ("error", &e)]))?;
+        let write = if create_only { write_new } else { write_replacing };
+        write(&path, &bytes).map_err(|e| crate::i18n::format("file.cannot-write", &[("path", &path.display()), ("error", &e)]))?;
         let name: SharedString = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into();
         window.set_window_title(&format!("{name} - ibisOffice"));
         self.file_name = Some(name);
@@ -394,6 +422,20 @@ pub(crate) fn protect(package: &[u8], password: &str) -> Result<Vec<u8>, String>
         return Err(crate::i18n::text("_shell.passwords-cannot-be-set-in-this-environment").to_string());
     }
     Ok(encrypted)
+}
+
+/// BeforeSave and signature dialogs can run after a macro checked the path.
+/// Publish the completed file only if the destination is still vacant.
+#[cfg(not(target_family = "wasm"))]
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let temporary = path.with_file_name(format!(".ibis-new-{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&temporary)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| std::fs::hard_link(&temporary, path));
+    let _ = std::fs::remove_file(&temporary);
+    result
 }
 
 /// Write `bytes` to a new file next to `path`, then move it over `path`.
@@ -470,6 +512,17 @@ mod write_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn macro_save_never_replaces_a_file_created_after_destination_selection() {
+        let dir = folder("macro-create-only");
+        let path = dir.join("output.xlsx");
+        super::write_new(&path, b"other writer").unwrap();
+        assert!(super::write_new(&path, b"macro").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other writer");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

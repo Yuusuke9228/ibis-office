@@ -220,6 +220,8 @@ pub(crate) const CELL_ERRORS: [(&str, u16, CellError); 8] = [
 
 #[path = "vba_host/application_environment.rs"]
 mod application_environment;
+#[path = "vba_host/workbook_save.rs"]
+pub(crate) mod workbook_save;
 #[cfg(test)]
 #[path = "vba_host/everyday_macro_tests.rs"]
 mod everyday_macro_tests;
@@ -1245,6 +1247,10 @@ impl WorkbookMacro {
         self.ranges.borrow_mut().status_bar = status_bar;
     }
 
+    pub(crate) fn share_save_requests(&self, requests: workbook_save::VbaSaveRequests) {
+        self.ranges.borrow_mut().save_requests = requests;
+    }
+
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
         self.ranges.borrow_mut().previous_selections = history;
     }
@@ -1918,6 +1924,10 @@ impl WorkbookEventRuntime {
         self.ranges.borrow_mut().status_bar = status_bar;
     }
 
+    pub(crate) fn share_save_requests(&self, requests: workbook_save::VbaSaveRequests) {
+        self.ranges.borrow_mut().save_requests = requests;
+    }
+
     pub(crate) fn share_selection_history(&self, history: Rc<RefCell<SelectionHistory>>) {
         self.ranges.borrow_mut().previous_selections = history;
     }
@@ -2514,6 +2524,7 @@ struct RangeObjects {
     scheduled_macros: BTreeMap<(i64, String), Option<i64>>,
     number_separators: international::NumberSeparators,
     status_bar: VbaStatusBar,
+    save_requests: workbook_save::VbaSaveRequests,
     environment: application_environment::Environment,
     #[cfg(test)]
     regional_test_profile: Option<(&'static str, bool)>,
@@ -10956,6 +10967,8 @@ impl Host for WorksheetHost<'_> {
                 ("changelink", arguments) => self.workbook_change_link(arguments),
                 #[cfg(not(target_family = "wasm"))]
                 ("savecopyas", arguments) => self.save_workbook_copy(arguments).map(Some),
+                ("save", arguments) => self.workbook_save(arguments),
+                ("saveas", arguments) => self.workbook_save_as(arguments),
                 #[cfg(not(target_family = "wasm"))]
                 ("exportasfixedformat", _) => self.export_as_fixed_format(None, None, arguments),
                 ("pivotcaches", arguments) => self.workbook_pivot_caches(arguments),

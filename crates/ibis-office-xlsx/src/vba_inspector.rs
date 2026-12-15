@@ -17,6 +17,8 @@ mod page_transition;
 mod picture_picker;
 mod project_search;
 mod references;
+mod save_requests;
+pub(crate) use save_requests::VbaSaveRequestExtCrate;
 pub(crate) use references::{portable_excel_enum_member, portable_office_enum_constant};
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
 pub(crate) mod scenarios;
@@ -1121,12 +1123,14 @@ impl SlideEditor {
                 )
             });
         let mut trace_text = String::new();
+        let save_requests = self.begin_vba_save_requests();
         let result = runner.and_then(|mut runner| {
             if !runner.has_procedure(name.trim()) {
                 return Err(format!("VBA procedure {} was not found", name.trim()));
             }
             runner.set_tracing(tracing);
             event_runtime.bind(&mut runner);
+            runner.share_save_requests(save_requests.clone());
             runner.allow_modeless_forms(true);
             let mut events = self.wb_mut().panels.vba_events.take();
             let result = match &mut events {
@@ -1166,6 +1170,7 @@ impl SlideEditor {
             }
             result.map_err(|error| error.to_string())
         });
+        self.finish_vba_save_requests(result.is_ok(), window, cx);
         let mut message = match result {
             Ok(result) => {
                 self.sync_shape_formulas(cx);

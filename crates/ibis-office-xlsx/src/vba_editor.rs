@@ -35,7 +35,7 @@ use crate::shell::i18n::text;
 use crate::vba_host::{WorkbookMacro, WorkbookMacroError};
 use crate::vba_inspector::{
     completion::{EditorCompletions, procedure_outline, sub_at_offset},
-    format_execution_trace, formatting,
+    format_execution_trace, formatting, VbaSaveRequestExtCrate as _,
 };
 use debugger::{DebugSettings, DebugMessage, DebugRun};
 
@@ -1362,6 +1362,8 @@ impl SlideEditor {
         let history = self.wb().panels.vba_previous_selections.clone();
         let find_options = self.wb().panels.find_options.clone();
         let status_bar = self.wb().panels.vba_status_bar.clone();
+        let save_requests = self.wb().panels.vba_save_requests.clone();
+        let mut completed = false;
         let Some(panel) = self
             .sheet_state_mut()
             .and_then(|state| state.panels.vba.as_mut())
@@ -1397,6 +1399,8 @@ impl SlideEditor {
                 project.share_selection_history(history);
                 project.share_search_options(find_options);
                 project.share_status_bar(status_bar);
+                save_requests.begin();
+                project.share_save_requests(save_requests);
                 let result = project.invoke(
                     &mut self.document,
                     self.current_slide,
@@ -1422,6 +1426,7 @@ impl SlideEditor {
             });
             match result {
                 Ok(result) => {
+                    completed = true;
                     self.sync_shape_formulas(cx);
                     self.sync_peers(cx);
                     if result.immediate_output.is_empty() {
@@ -1433,6 +1438,7 @@ impl SlideEditor {
                 Err(error) => error.to_string(),
             }
         };
+        self.finish_vba_save_requests(completed, window, cx);
         if !trace_text.is_empty() {
             message.push_str("\n\n");
             message.push_str(&trace_text);
@@ -1887,6 +1893,71 @@ mod tests {
         is_vba_definition_key, is_vba_workspace_key,
     };
     use gpui_kit::component::input::{Rope, RopeExt as _};
+
+    #[test]
+    fn workbook_save_and_save_as_from_a_draft_macro_use_the_editor_save() {
+        use super::VbaEditorExtPrivate as _;
+        use crate::ext::*;
+        use crate::shell::{app_hooks, editor::SlideEditor, format::{Driver, FormatDriver}};
+        use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
+        use ibis_doc_model::CellValue;
+        use ibis_formats::Kind;
+
+        static WORKBOOK: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &WORKBOOK)];
+        app_hooks::register(app_hooks::AppHooks {
+            app_init: gpui_kit::component::init,
+            drivers: &DRIVERS,
+        });
+        let folder = tempfile::tempdir().unwrap();
+        let book = folder.path().join("Book.xlsx");
+        std::fs::write(&book, ibis_formats::blank_file(Kind::Workbook).unwrap()).unwrap();
+        let cell = |path: &std::path::Path| {
+            let loaded = crate::shell::read_file::read_file(path).unwrap();
+            let slide = &loaded.presentation.slides[0];
+            ibis_doc_model::sheet_calc::sheet_of_slide(slide)
+                .and_then(|sheet| sheet.cell(0, 0).map(|cell| cell.value.clone()))
+        };
+        let mut app = HeadlessAppContext::new(std::sync::Arc::new(NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let opened = crate::shell::read_file::read_file(&book).unwrap();
+        let home = app.open_window(size(px(900.), px(600.)), |window, cx| {
+            cx.new(|cx| {
+                let mut editor = SlideEditor::new(opened.presentation, window, cx);
+                editor.source = Some(opened.source);
+                editor.set_file_path(Some(book.clone()));
+                editor
+            })
+        }).unwrap();
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                editor.open_vba_editor(window, cx);
+                let source = editor.wb().panels.vba.as_ref().unwrap().source.clone();
+                source.update(cx, |source, cx| {
+                    source.set_value("Sub Main()\nRange(\"A1\").Value = 42\nThisWorkbook.Save\nEnd Sub", window, cx);
+                });
+                editor.run_vba_draft(false, window, cx);
+                assert!(!editor.is_dirty());
+                source.update(cx, |source, cx| {
+                    source.set_value(
+                        "Sub Main()\nRange(\"A1\").Value = 7\nThisWorkbook.SaveAs \"Report.xlsx\"\nEnd Sub",
+                        window,
+                        cx,
+                    );
+                });
+                editor.run_vba_draft(false, window, cx);
+                assert!(!editor.is_dirty());
+                assert_eq!(editor.path.as_deref(), Some(folder.path().join("Report.xlsx").as_path()));
+                // Save from a failing macro is not carried out.
+                source.update(cx, |source, cx| {
+                    source.set_value("Sub Main()\nRange(\"A1\").Value = 9\nThisWorkbook.Save\nErr.Raise 5\nEnd Sub", window, cx);
+                });
+                editor.run_vba_draft(false, window, cx);
+            }).unwrap();
+        });
+        assert_eq!(cell(&book), Some(CellValue::Number(42.0)));
+        assert_eq!(cell(&folder.path().join("Report.xlsx")), Some(CellValue::Number(7.0)));
+    }
 
     #[test]
     fn vba_status_bar_displays_literal_draft_macro_text_and_preserves_editor_hints() {

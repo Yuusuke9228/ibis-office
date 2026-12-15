@@ -28,6 +28,8 @@ pub struct EditPanels {
     pub(crate) vba_previous_selections:
         std::rc::Rc<std::cell::RefCell<super::vba_host::SelectionHistory>>,
     pub(crate) vba_status_bar: super::vba_host::VbaStatusBar,
+    /// `ThisWorkbook.Save` / `SaveAs` left by a macro the user ran (`vba_inspector::save_requests`).
+    pub(crate) vba_save_requests: super::vba_host::workbook_save::VbaSaveRequests,
     /// データ > テキスト/CSV から…
     pub import_text: Option<super::import_text::ImportTextPanel>,
     /// データ > テーブルまたは範囲から: the クエリ エディター, which takes the place of the sheet.
