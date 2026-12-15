@@ -10541,6 +10541,9 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && matches!(name, "rowdifferences" | "columndifferences") {
                 return self.range_differences(object, arguments, name == "rowdifferences");
             }
+            if class == "Range" && name == "pastespecial" {
+                return self.paste_special_into_added(object, arguments);
+            }
             if class == "Range" && name == "clearcontents" {
                 if !arguments.is_empty() { return Err(HostError::new(450, "ClearContents takes no arguments")); }
                 self.set_added_range(object, "value", &[], Value::Empty)?;

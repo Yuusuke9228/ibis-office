@@ -174,7 +174,7 @@ impl WorksheetHost<'_> {
             }
             let clip = self.capture_clip(range.worksheet, source)?;
             let (plan, bytes) = self.prepare_paste_clip(
-                range.worksheet,
+                (range.worksheet, self.sheet(range.worksheet)?),
                 &[destination],
                 &clip,
                 PasteSpecialOptions::default(),
@@ -263,7 +263,8 @@ impl WorksheetHost<'_> {
             }
             Some(Value::Object(handle)) => {
                 if self.ranges.opened_workbooks.class(*handle).is_some() {
-                    return Err(self.ranges.opened_workbooks.read_only(*handle));
+                    self.paste_into_added(*handle, &clip, PasteSpecialOptions::default(), false)?;
+                    return Ok(Some(Value::Empty));
                 }
                 let target = self.range(*handle)?;
                 if target.view == RangeView::Areas {
@@ -289,6 +290,51 @@ impl WorksheetHost<'_> {
             }
         }
         Ok(Some(Value::Empty))
+    }
+
+    pub(super) fn paste_special_into_added(
+        &mut self, target: ibis_vba::ObjectHandle, args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let Some(RangeClipboard::Copy(clip)) = self.clipboard.clone() else {
+            return Err(HostError::new(1004, "Range.PasteSpecial requires a copied range"));
+        };
+        let (options, merge) = paste_options(args)?;
+        self.paste_into_added(target, &clip, options, merge)?;
+        Ok(Some(Value::Empty))
+    }
+
+    fn paste_into_added(
+        &mut self, target: ibis_vba::ObjectHandle, source: &CopiedRange,
+        options: PasteSpecialOptions, merge: bool,
+    ) -> Result<(), HostError> {
+        let (book, id, sheet, areas) = self.ranges.opened_workbooks.paste_target(target)?;
+        let size = range_count(source.clip.range);
+        let budget = areas.iter().map(|&area| range_count(area).max(size)).sum::<u64>();
+        if budget > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        if merge && !source.conditional.is_empty() {
+            return Err(HostError::new(1004, "Cross-workbook conditional format merging is unavailable"));
+        }
+        if options.paste_type == PasteType::ColumnWidths {
+            let commands = plan_paste_widths(&source.clip, sheet, id, &areas, options.transpose)
+                .ok_or_else(|| HostError::new(1004, "Cannot paste column widths into this range"))?;
+            let count = commands.len();
+            return self.edit_added_workbook(book, commands, count, self.text_bytes);
+        }
+        // Never attach external cache or defined-name commands to the caller.
+        // Without a link owner only workbook-independent formulas are portable.
+        let mut clip = source.clip.clone();
+        clip.foreign = true;
+        let incoming = CopiedRange {
+            clip, hyperlinks: source.hyperlinks.clone(), conditional: Vec::new(), linked_source: None,
+        };
+        let (plan, bytes) = self.prepare_paste_clip(
+            (id, sheet), &areas, &incoming, options, budget, MAX_CELL_TEXT_BYTES - self.text_bytes,
+        )?;
+        if plan.is_empty() { return Ok(()); }
+        let count = plan.cells.len();
+        self.edit_added_workbook(book, plan.into_commands(id), count, self.text_bytes + bytes)
     }
 
     pub(super) fn paste_copied_range(
@@ -650,7 +696,7 @@ impl WorksheetHost<'_> {
             return Ok(());
         }
         let (mut plan, mut text_bytes) = self.prepare_paste_clip(
-            worksheet,
+            (worksheet, self.sheet(worksheet)?),
             areas,
             copied,
             options,
@@ -692,7 +738,7 @@ impl WorksheetHost<'_> {
 
     fn prepare_paste_clip(
         &self,
-        worksheet: SlideId,
+        (worksheet, sheet): (SlideId, &ibis_doc_model::Sheet),
         areas: &[CellRange],
         copied: &CopiedRange,
         options: PasteSpecialOptions,
@@ -715,7 +761,7 @@ impl WorksheetHost<'_> {
                     .is_ok_and(|expr| transferable_formula(&expr, qualify_sheets, &known_name))
             };
             if copying_formulas && clip.cells.iter().filter_map(|source| source.cell.formula.as_ref())
-                .any(|formula| depends_on_workbook(formula, true))
+                .any(|formula| depends_on_workbook(formula, copied.linked_source.is_some()))
             {
                 return Err(HostError::new(1004, "Use PasteSpecial Values for a formula with workbook-specific references"));
             }
@@ -742,7 +788,6 @@ impl WorksheetHost<'_> {
         if source_text.saturating_mul(copies) > available_text {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
-        let sheet = self.sheet(worksheet)?;
         let mut plan = plan_paste_special(clip, sheet, worksheet, areas, options)
             .ok_or_else(|| HostError::new(1004, "The copy cannot be pasted into this range"))?;
         if plan.is_empty() {

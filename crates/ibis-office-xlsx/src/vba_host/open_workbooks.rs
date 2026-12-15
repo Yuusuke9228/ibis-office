@@ -410,6 +410,23 @@ impl OpenWorkbooks {
         self.object(handle).map(|(_, kind)| kind.class())
     }
 
+    pub(super) fn paste_target(&self, handle: ObjectHandle) -> Result<(ObjectHandle, SlideId, &ibis_doc_model::Sheet, Arc<[CellRange]>), HostError> {
+        let (book, kind) = self.object(handle).ok_or_else(closed)?;
+        let ObjectKind::Range(index, areas, view) = kind else {
+            return Err(HostError::new(13, "Expected a Range destination"));
+        };
+        if *view == RangeView::Areas {
+            return Err(HostError::new(13, "Expected a Range destination"));
+        }
+        let state = self.book(*book)?;
+        if !state.temporary {
+            return Err(self.read_only(handle));
+        }
+        let id = state.model.workbook.as_ref().and_then(|w| w.sheets.get(*index))
+            .and_then(|tab| tab.worksheet_id()).ok_or_else(closed)?;
+        Ok((*book, id, sheet(state, *index)?, Arc::clone(areas)))
+    }
+
     pub(super) fn copy_source(&self, handle: ObjectHandle) -> Result<CopySource<'_>, HostError> {
         let (book, kind) = self.object(handle).ok_or_else(closed)?;
         let ObjectKind::Range(index, areas, _) = kind else {
@@ -1870,7 +1887,7 @@ impl super::WorksheetHost<'_> {
         Ok(Some(Value::Object(handle)))
     }
 
-    fn edit_added_workbook(
+    pub(super) fn edit_added_workbook(
         &mut self, book: ObjectHandle, commands: Vec<super::Command>, count: usize, bytes: usize,
     ) -> Result<(), HostError> {
         let (_, state) = self.ranges.opened_workbooks.books.iter_mut()
@@ -1997,6 +2014,35 @@ mod tests {
 
     use super::super::run_workbook_macro;
     use super::*;
+
+    #[test]
+    fn vba_added_workbook_copy_and_paste_special_keep_destinations_isolated() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim src As Worksheet, dst As Worksheet, book As Workbook
+    Set src = ThisWorkbook.Worksheets(1)
+    src.Range("A1:B1").Value2 = Array(6, 7)
+    src.Range("C1").Formula = "=A1*B1"
+    Set book = Workbooks.Add
+    Set dst = book.Worksheets(1)
+    src.Range("A1:C1").Copy Destination:=dst.Range("B2")
+    Debug.Print dst.Range("D2").Value2, dst.Range("D2").Formula
+    src.Range("A1:C1").Copy
+    dst.Range("F1").PasteSpecial Paste:=xlPasteValues, Transpose:=True
+    Debug.Print dst.Range("F1").Value2, dst.Range("F3").Value2, dst.Range("F3").HasFormula
+    dst.Range("B2:D2").Copy Destination:=dst.Range("B3")
+    Debug.Print dst.Range("D3").Value2, dst.Range("D3").Formula
+    book.Close False
+    Debug.Print src.Range("C1").Value2, IsEmpty(src.Range("B2").Value2)
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        let original = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert!(original.cell(1, 1).is_none());
+        assert_eq!(run.immediate_output, ["42\t=B2*C2", "6\t42\tFalse", "42\t=B3*C3", "42\tTrue"]);
+    }
 
     #[test]
     fn vba_added_workbook_inserts_tabs_without_retargeting_existing_ranges() {
