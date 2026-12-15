@@ -5581,10 +5581,6 @@ impl WorksheetHost<'_> {
                 450,
                 "Worksheet standard dimensions take no arguments",
             )),
-            ("activate", []) if self.staged.presentation().slide(sheet).is_none() => {
-                self.sheet(sheet)?;
-                Ok(Some(Value::Empty))
-            }
             ("select", []) if self.staged.presentation().slide(sheet).is_none() => {
                 Err(HostError::new(1004, "A hidden worksheet cannot be selected"))
             }
@@ -14861,7 +14857,7 @@ End Sub"#).unwrap();
         let visibility = |hidden| Command::Sheet(SheetCommand::HideSheet { sheet: id, index: 1, hidden, shape });
         document.execute(vec![visibility(true)]).unwrap();
         assert_eq!(runner.invoke(&mut document, active, "SelectHidden", &[]).unwrap().immediate_output,
-                   ["0\t1", "1004", "1004\t1"]);
+                   ["0\t2", "1004", "0\t2"]);
         assert_eq!(runner.invoke(&mut document, active, "WriteHidden", &[]).unwrap().immediate_output,
                    ["Ledger\t0\t2\t42"]);
         assert!(document.undo());

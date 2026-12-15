@@ -232,6 +232,8 @@ struct OpenBook {
     temporary: bool,
     modified: bool,
     active_tab: Option<usize>,
+    // VBA can activate a hidden sheet while the workbook window stays on a visible tab.
+    window_tab: Option<usize>,
     selections: std::collections::BTreeMap<usize, super::WorkbookSelection>,
     path: PathBuf,
     name: String,
@@ -626,7 +628,7 @@ impl OpenWorkbooks {
                 previous: self.active,
                 temporary: false,
                 modified: false,
-                active_tab: None,
+                active_tab: None, window_tab: None,
                 selections: Default::default(),
                 path,
                 name,
@@ -668,7 +670,7 @@ impl OpenWorkbooks {
         self.books.push((object, OpenBook {
             identity: Arc::new(()),
             previous: self.active,
-            temporary: true, modified: false, active_tab: None, selections: Default::default(),
+            temporary: true, modified: false, active_tab: None, window_tab: None, selections: Default::default(),
             path: PathBuf::from(&name), name, file_format: Ok(51), code_name: Ok(None),
             worksheet_codes: Ok(Default::default()), model: Arc::new(opened.presentation),
         }));
@@ -850,6 +852,7 @@ impl OpenWorkbooks {
         let (_, target) = self.books.iter_mut().find(|(id, _)| *id == book).ok_or_else(closed)?;
         target.selections.insert(index, selection);
         target.active_tab = Some(index);
+        target.window_tab = None;
         self.active = Some(book);
         Ok(())
     }
@@ -907,15 +910,14 @@ impl OpenWorkbooks {
                 return Err(HostError::new(1004, "Cannot activate an add-in window"));
             }
             if let ObjectKind::Worksheet(index) = kind {
-                if model.sheets[index].state != ibis_doc_model::SheetState::Visible {
-                    if name == "select" {
-                        return Err(HostError::new(1004, "A hidden worksheet cannot be selected"));
-                    }
-                    // Excel leaves the current visible tab selected on Activate.
-                    return Ok(Some(Value::Empty));
+                let hidden = model.sheets[index].state != ibis_doc_model::SheetState::Visible;
+                if hidden && name == "select" {
+                    return Err(HostError::new(1004, "A hidden worksheet cannot be selected"));
                 }
-                self.books.iter_mut().find(|(id, _)| *id == book)
-                    .ok_or_else(closed)?.1.active_tab = Some(index);
+                let window = state.window_tab.or(state.active_tab).unwrap_or(model.active_tab);
+                let (_, target) = self.books.iter_mut().find(|(id, _)| *id == book).ok_or_else(closed)?;
+                target.window_tab = hidden.then_some(window);
+                target.active_tab = Some(index);
             }
             self.active = Some(book);
             return Ok(Some(Value::Empty));
@@ -2085,7 +2087,7 @@ impl super::WorksheetHost<'_> {
             .map_err(|e| HostError::new(1004, e.to_string()))?;
         let template = ibis_formats::open(blank).map_err(|e| HostError::new(1004, e.to_string()))?;
         let mut snapshot = (*state.model).clone();
-        if let Some(index) = state.active_tab {
+        if let Some(index) = state.window_tab.or(state.active_tab) {
             let model = Arc::make_mut(snapshot.workbook.as_mut().ok_or_else(closed)?);
             if !model.sheets.get(index).is_some_and(|tab| tab.state == ibis_doc_model::SheetState::Visible) {
                 return Err(HostError::new(1004, "The active worksheet must be visible"));
@@ -2158,6 +2160,7 @@ impl super::WorksheetHost<'_> {
         target.model = Arc::new(document.presentation().clone());
         target.modified = true;
         target.active_tab = Some(at);
+        target.window_tab = None;
         for (i, selection) in target.selections.split_off(&at) {
             target.selections.insert(i + count, selection);
         }
@@ -2313,7 +2316,7 @@ impl super::WorksheetHost<'_> {
                 return Ok(());
             }
             let sheet = tab.worksheet_id().ok_or_else(closed)?;
-            let active = state.active_tab.unwrap_or(model.active_tab);
+            let active = state.window_tab.or(state.active_tab).unwrap_or(model.active_tab);
             let next = if index == active && visibility != SheetState::Visible {
                 (index + 1..model.sheets.len()).chain((0..index).rev())
                     .find(|&candidate| model.sheets[candidate].state == SheetState::Visible)
@@ -2329,7 +2332,12 @@ impl super::WorksheetHost<'_> {
             self.edit_added_workbook(book, vec![command], 1, self.text_bytes)?;
             let (_, target) = self.ranges.opened_workbooks.books.iter_mut()
                 .find(|(handle, _)| *handle == book).ok_or_else(closed)?;
-            target.active_tab = Some(next);
+            if target.window_tab.is_some() && target.active_tab != Some(index) && index != active {
+                target.window_tab = Some(next);
+            } else {
+                target.active_tab = Some(next);
+                target.window_tab = None;
+            }
             return Ok(());
         }
         if let ObjectKind::Worksheet(index) = &kind && name == "name" {
@@ -2663,7 +2671,7 @@ Sub Main()
 End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Main", &[]).unwrap();
-        assert_eq!(run.immediate_output, ["2\t1\t123", "1004\t-1", "0\t1", "1004\t1", "1004\t1", "1004\t2", "-1\t456\t1"]);
+        assert_eq!(run.immediate_output, ["2\t1\t123", "1004\t-1", "0\t2", "1004\t2", "0\t2", "1004\t2", "-1\t456\t1"]);
         let saved = open(fs::read(folder.path().join("Hidden.xlsx")).unwrap()).unwrap();
         let model = saved.presentation.workbook.as_ref().unwrap();
         assert_eq!(model.sheets.len(), 2);
