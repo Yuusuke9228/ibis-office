@@ -92,6 +92,10 @@ struct LocaleConventions {
     weekdays: [[String; 7]; 2],
     #[cfg(target_os = "macos")]
     standalone_weekdays: [[String; 7]; 2],
+    #[cfg(target_os = "macos")]
+    narrow_months: [[String; 12]; 2],
+    #[cfg(target_os = "macos")]
+    narrow_weekdays: [[String; 7]; 2],
     week_rules: Option<(u32, u32)>,
 }
 
@@ -932,6 +936,29 @@ impl Regional {
         format_profile_picture(picture, PROFILE_DATE_FIELDS, |text, token, width| {
             match (token, width) {
                 ('d', 1 | 2) => write!(text, "{:0width$}", day).ok()?,
+                #[cfg(target_os = "macos")]
+                ('c' | 'd', 5) => {
+                    let index = date.weekday().num_days_from_sunday() as usize;
+                    let symbol = &self.overrides.as_ref()?.narrow_weekdays[usize::from(token == 'c')][index];
+                    if symbol.is_empty() {
+                        return None;
+                    }
+                    text.push_str(symbol);
+                }
+                #[cfg(target_os = "macos")]
+                ('M' | 'L', 5) => {
+                    // Gregorian narrow names are not Hijri month names.
+                    if self.hijri.is_some() {
+                        text.push_str(&self.month_name(month, false));
+                    } else {
+                        let index = (month - 1) as usize;
+                        let symbol = &self.overrides.as_ref()?.narrow_months[usize::from(token == 'L')][index];
+                        if symbol.is_empty() {
+                            return None;
+                        }
+                        text.push_str(symbol);
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 ('c', 3 | 4) => {
                     let index = date.weekday().num_days_from_sunday();
@@ -2783,6 +2810,10 @@ mod tests {
             weekdays: [const { [const { String::new() }; 7] }; 2],
             #[cfg(target_os = "macos")]
             standalone_weekdays: Default::default(),
+            #[cfg(target_os = "macos")]
+            narrow_months: Default::default(),
+            #[cfg(target_os = "macos")]
+            narrow_weekdays: Default::default(),
             week_rules: Some((6, 4)),
         });
         let conventions = settings.overrides.as_mut().unwrap();

@@ -100,11 +100,11 @@ fn translate_picture(
                     continue;
                 }
                 (false, 'y') => ('y', if width == 2 { 2 } else { 4 }),
-                (false, 'M' | 'L') => (ch, width.min(4)),
+                (false, 'M' | 'L') if width <= 5 => (ch, width),
                 (false, 'd') => ('d', width.min(2)),
-                (false, 'c') if width >= 3 => ('c', width.min(4)),
-                (false, 'e') if width >= 3 => ('d', width.min(4)),
-                (false, 'E') => ('d', if width < 4 { 3 } else { 4 }),
+                (false, 'c') if (3..=5).contains(&width) => ('c', width),
+                (false, 'e') if (3..=5).contains(&width) => ('d', width),
+                (false, 'E') if width <= 5 => ('d', width.max(3)),
                 (true, 'h' | 'K' | 'H' | 'k') => (ch, width.min(2)),
                 (true, 'm' | 's') => (ch, width.min(2)),
                 (true, 'a' | 'b' | 'B') => ('t', 2),
@@ -365,6 +365,14 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         alternative_months_are_genitive: false,
         // Foundation distinguishes free-standing names (cccc) from
         // inflected weekday names in a date expression (EEEE).
+        narrow_months: unsafe {
+            [kCFDateFormatterVeryShortMonthSymbols, kCFDateFormatterVeryShortStandaloneMonthSymbols]
+        }
+        .map(|key| month_symbols(key).unwrap_or_default()),
+        narrow_weekdays: unsafe {
+            [kCFDateFormatterVeryShortWeekdaySymbols, kCFDateFormatterVeryShortStandaloneWeekdaySymbols]
+        }
+        .map(|key| weekday_symbols(key).unwrap_or_default()),
         standalone_weekdays: unsafe {
             [kCFDateFormatterStandaloneWeekdaySymbols, kCFDateFormatterShortStandaloneWeekdaySymbols]
         }.map(|key| weekday_symbols(key).unwrap_or_default()),
@@ -501,6 +509,21 @@ End Sub
                 .unwrap();
             assert_eq!(result.immediate_output, expected, "{id}");
         }
+    }
+
+    #[test]
+    fn narrow_fields_use_native_symbols_without_abbreviating_hijri_months() {
+        let date = chrono::NaiveDate::from_ymd_opt(2024, 2, 9).unwrap();
+        let locale = "en-US".parse().unwrap();
+        let mut regional = super::super::Regional::from_locale(Some(&locale));
+        regional.overrides = Some(super::conventions(&locale).unwrap());
+        let picture = super::profile_picture("EEEEE MMMMM / ccccc LLLLL", false).unwrap();
+        assert_eq!(picture, "ddddd MMMMM / ccccc LLLLL");
+        assert_eq!(regional.format_profile_date(date, &picture).unwrap(), "F F / F F");
+        regional.hijri = Some(0);
+        let (_, month, _) = crate::hijri::parts(date, 0).unwrap();
+        let name = regional.month_name(month, false);
+        assert_eq!(regional.format_profile_date(date, "MMMMM LLLLL").unwrap(), format!("{name} {name}"));
     }
 
     #[test]
