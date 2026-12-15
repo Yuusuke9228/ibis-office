@@ -834,7 +834,7 @@ pub(crate) fn format_medium_time(serial: f64, regional: &Regional) -> String {
     regional.format_medium_time(time_of_day(serial))
 }
 
-fn format_japanese_era(date: NaiveDate, pattern: &str) -> Result<String, Fault> {
+fn format_japanese_era(date: NaiveDate, pattern: &str, windows_formats: bool) -> Result<String, Fault> {
     // The Japanese era calendar in Windows begins at Meiji 1 on 1868-01-01.
     let eras = [
         ((2019, 5, 1), "R", "令", "令和"),
@@ -850,6 +850,14 @@ fn format_japanese_era(date: NaiveDate, pattern: &str) -> Result<String, Fault> 
     let year = date.year() - start.0 + 1;
     Ok(match pattern {
         "g" => initial.into(),
+        "gg" if !windows_formats => match initial {
+            "M" => "㍾",
+            "T" => "㍽",
+            "S" => "㍼",
+            "H" => "㍻",
+            "R" => "㋿",
+            _ => unreachable!("known Japanese era"),
+        }.into(),
         "gg" => abbreviated.into(),
         "ggg" => name.into(),
         "e" => year.to_string(),
@@ -956,39 +964,25 @@ impl DatePicture {
             (date.year(), date.month(), date.day())
         };
         let time = time_of_day(serial);
-        let clock_12 = self.0.iter().any(|item| {
-            matches!(
-                item,
-                DatePictureItem::Token {
-                    pattern: "am/pm" | "a/p" | "ampm",
-                    ..
-                }
-            )
-        });
-        let hour = if clock_12 {
-            time.hour12().1
-        } else {
-            time.hour()
-        };
-        let japanese_windows_picture = windows_formats && regional.uses_japanese_era_pictures();
+        let mut seen_designator = false;
+        // Both Japanese Excel editions use English Gregorian names for
+        // ddd/mmm. The localized aliases aaa/oooo retain the system names.
+        let japanese_picture = regional.uses_japanese_era_pictures();
         let numeric_day = self.0.iter().any(|item| {
             matches!(item, DatePictureItem::Token { pattern: "d" | "dd", .. })
         });
         let mut after_hour = false;
         let mut text = Vec::new();
-        for item in &self.0 {
+        for (position, item) in self.0.iter().enumerate() {
             let (pattern, original) = match item {
                 DatePictureItem::Literal(literal) => {
                     text.extend_from_slice(literal);
-                    after_hour &= literal.iter().all(|&unit| {
-                        char::from_u32(u32::from(unit))
-                            .is_some_and(|ch| ch == ':' || ch.is_whitespace())
-                    });
+                    // Only a field consumes the preceding hour. Literal
+                    // punctuation and quoted text can separate h from mm.
                     continue;
                 }
                 DatePictureItem::DateSeparator => {
                     text.extend(regional.date_separator().encode_utf16());
-                    after_hour = false;
                     continue;
                 }
                 DatePictureItem::TimeSeparator => {
@@ -1001,7 +995,7 @@ impl DatePicture {
                 "c" => format_datetime(serial, 0, regional)?,
                 "d" => day.to_string(),
                 "dd" => format!("{day:02}"),
-                "ddd" | "dddd" if japanese_windows_picture => {
+                "ddd" | "dddd" if japanese_picture => {
                     date.format(if pattern == "ddd" { "%a" } else { "%A" })
                         .to_string()
                 }
@@ -1019,36 +1013,66 @@ impl DatePicture {
                 "mm" if after_hour => format!("{:02}", time.minute()),
                 "m" => month.to_string(),
                 "mm" => format!("{month:02}"),
-                "mmm" | "mmmm" if japanese_windows_picture => {
+                "mmm" | "mmmm" if japanese_picture => {
                     date.format(if pattern == "mmm" { "%b" } else { "%B" })
                         .to_string()
                 }
                 "mmm" | "mmmm" => regional.picture_month(month, pattern == "mmm", numeric_day),
                 "oooo" => regional.month_name(month, false),
                 "g" | "gg" | "ggg" | "e" | "ee" if regional.uses_japanese_era_pictures() => {
-                    format_japanese_era(date, pattern)?
+                    format_japanese_era(date, pattern, windows_formats)?
                 }
                 "g" | "gg" | "ggg" | "e" | "ee" => {
                     return Err((5, "Japanese era picture requires the Japanese Gregorian locale"));
                 }
-                "h" => hour.to_string(),
-                "hh" => format!("{hour:02}"),
+                "h" | "hh" => {
+                    // A designator changes the nearest preceding hour field and
+                    // puts future fields in 12-hour mode. Each following run
+                    // ends at the next hour, so the lookahead is linear overall.
+                    let following = self.0[position + 1..].iter()
+                        .take_while(|item| !matches!(item, DatePictureItem::Token { pattern: "h" | "hh", .. }))
+                        .filter(|item| matches!(item, DatePictureItem::Token { pattern: "am/pm" | "a/p" | "ampm", .. }))
+                        .count();
+                    let short = pattern == "h";
+                    match following + usize::from(seen_designator) {
+                        0 | 2 if short => time.hour().to_string(),
+                        0 | 2 => format!("{:02}", time.hour()),
+                        1 if short => time.hour12().1.to_string(),
+                        1 => format!("{:02}", time.hour12().1),
+                        // Repeated designators advance into the localized
+                        // weekday, month and era fields in Japanese Excel.
+                        3 if japanese_picture => regional.weekday_name(date.weekday().num_days_from_sunday(), short),
+                        4 if japanese_picture && short && windows_formats => month.to_string(),
+                        4 if japanese_picture => regional.month_name(month, short),
+                        5 if japanese_picture && short => format_japanese_era(date, "g", windows_formats)?,
+                        _ => return Err((5, "Unsupported repeated clock designators")),
+                    }
+                }
                 "n" => time.minute().to_string(),
                 "nn" => format!("{:02}", time.minute()),
                 "s" => time.second().to_string(),
                 "ss" => format!("{:02}", time.second()),
                 "ttttt" => regional.format_time(time, true),
                 "am/pm" | "a/p" => {
-                    let separator = original.len() / 2;
-                    text.extend_from_slice(if time.hour() < 12 {
-                        &original[..separator]
-                    } else {
-                        &original[separator + 1..]
-                    });
+                    seen_designator = true;
+                    let long = pattern == "am/pm";
+                    let label = match (long, time.hour() < 12) {
+                        (true, true) => "AM",
+                        (true, false) => "PM",
+                        (false, true) => "A",
+                        (false, false) => "P",
+                    };
+                    let lower = original[0] == u16::from(b'a');
+                    text.extend(label.bytes().map(|byte| {
+                        u16::from(if lower { byte.to_ascii_lowercase() } else { byte })
+                    }));
                     after_hour = false;
                     continue;
                 }
-                "ampm" => regional.clock_designator(time.hour() >= 12).into(),
+                "ampm" => {
+                    seen_designator = true;
+                    regional.clock_designator(time.hour() >= 12).into()
+                }
                 _ => unreachable!("validated VBA date picture"),
             };
             text.extend(rendered.encode_utf16());
@@ -1077,6 +1101,28 @@ pub(crate) fn text(serial: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_fields_follow_the_nearest_hour_and_first_designator_letter() {
+        let settings = Regional::from_locale(Some(&"ja-JP".parse().unwrap()));
+        for (mask, hour, expected) in [
+            ("h-mm", 0., "0-05"),
+            ("h/mm", 12., "12/05"),
+            ("h:mm aM/Pm", 0., "12:05 am"),
+            ("h:mm Am/pM", 12., "12:05 PM"),
+            ("h h A/P", 16., "16 4 P"),
+            ("h A/P h A/P", 16., "4 P 16 P"),
+            ("h:mm:ss mm", 16., "16:05:00 01"),
+            ("ddd dddd mmm mmmm", 16., "Tue Tuesday Jan January"),
+        ] {
+            let serial = 45300.0 + (hour * 60.0 + 5.0) / 1440.0;
+            let picture = DatePicture::parse(mask).unwrap();
+            for windows in [true, false] {
+                assert_eq!(picture.format_units(serial, &settings, 0, 1, windows).unwrap(),
+                    Value::Text(expected.into()), "{mask}");
+            }
+        }
+    }
 
     #[test]
     fn general_date_pictures_keep_fractional_times_that_display_as_midnight() {
@@ -1137,7 +1183,7 @@ End Sub
 "#;
         for (windows, expected) in [
             (true, "Thursday February\t木"),
-            (false, "木曜日 2月\t木"),
+            (false, "Thursday February\t木"),
         ] {
             let output = crate::parse_module(source)
                 .unwrap()

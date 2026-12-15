@@ -4105,6 +4105,59 @@ End Sub"#).unwrap();
     }
 
     #[test]
+    fn vba_format_clock_context_native_probe() {
+        let source = r#"Public Sub CheckPictures()
+    Dim sample As Date, mask As Variant, i As Long, rendered As String
+    sample = DateSerial(2024, 1, 9) + TimeSerial(16, 5, 6)
+    On Error Resume Next
+    For Each mask In Array("yyyy/mm/dd hh:mm:ss", "yyyy\/mm\/dd hh\:nn\:ss", "h:mm AMPM", "hh:mm AM/PM", "hh:mm am/pm", "h:mm A/P", "h:mm a/p", "h:mm Am/Pm", "h-mm", "h mm", "h.mm", "h""h""mm", "h:mm:ss mm", "hhmmss", "yyyy-mm-dd""T""hh:nn:ss", "d mmm yyyy", "yyyy mmmmm", "ww w q y", "h:mm:ss ttttt", "hh/nn/ss", "d"" ""mmmm", "hh:mm AMPM AM/PM", "hh:mm:ss ampm", "hh:mm:ss a/P")
+        i = i + 1
+        rendered = ""
+        Err.Clear
+        rendered = Format$(sample, mask)
+        Cells(i, 1).Value2 = "[" & rendered & "]|" & CStr(Err.Number)
+    Next
+    For Each mask In Array("h/mm", "h mm mm", "h:mm AM/PM AM/PM", "h:mm A/P A/P A/P", "AMPM h:mm", "AMPM h:mm AMPM", "hh:mm:ss AM/PM h:mm:ss AM/PM", "h:mm aM/Pm", "h:mm A/p", "h:mm a/P", "h:mm Am/pM", "ddd dddd", "mmm mmmm", "mmmmmm", "h:nn:ss mm", "h:mm mm", "h-m-s", "h:m mmm", "h:m m", "hh:mm AMPM ttttt", "h:mm AM/PM AMPM", "yyyy/mm/dd hh:mm:ss AM/PM", "dddddd", "ddddd")
+        i = i + 1
+        rendered = ""
+        Err.Clear
+        rendered = Format$(sample, mask)
+        Cells(i, 1).Value2 = "[" & rendered & "]|" & CStr(Err.Number)
+    Next
+    For Each mask In Array("h h AM/PM", "h AM/PM h", "AM/PM h h", "h AM/PM h AM/PM", "h A/P h A/P h A/P", "h A/P A/P A/P", "hh A/P A/P A/P", "hh A/P A/P A/P A/P", "h A/P A/P A/P A/P", "h A/P A/P A/P A/P A/P", "hh AMPM AMPM AMPM", "AM/PM h AM/PM", "h h h AMPM", "h:mm AM/PM h:mm", "AM/PM h:mm AM/PM hh:mm", "h:mm AM/PM h:mm AM/PM h:mm", "h A/P A/P h", "h h A/P A/P", "hh hh AMPM AMPM", "hh h A/P A/P A/P", "h h h", "h:mm H:MM", "hh:mm A/P hh:mm A/P", "hh:mm aM/pM")
+        i = i + 1
+        rendered = ""
+        Err.Clear
+        rendered = Format$(sample, mask)
+        Cells(i, 1).Value2 = "[" & rendered & "]|" & CStr(Err.Number)
+    Next
+End Sub"#;
+        let values = compare_native_probe("IBIS_VBA_CLOCK_CONTEXT", source, "CheckPictures", None,
+            |sheet| std::array::from_fn::<_, 72, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()));
+        assert!(values.iter().all(|v| matches!(v, CellValue::Text(_))));
+        let [win, mac] = compare_saved_profiles::<72>(source, "CheckPictures", "IBIS_VBA_CLOCK_CONTEXT");
+        // A1:A72 from the same procedure saved by both Excel editions.
+        let captures = include_str!("../../../ibis-vba/tests/fixtures/format_clock_context.tsv");
+        let rows = captures.lines().skip(1);
+        assert_eq!(rows.clone().count(), win.len());
+        for (i, row) in rows.enumerate() {
+            let (windows, macos) = row.split_once('\t').unwrap();
+            assert_eq!(win[i], CellValue::Text(windows.into()), "Windows A{}", i + 1);
+            assert_eq!(mac[i], CellValue::Text(macos.into()), "Mac A{}", i + 1);
+        }
+        for profile in [&win, &mac] {
+            for (row, expected) in [
+                (8, "4:05 PM"), (9, "16-05"), (12, "16h05"), (16, "9 Jan 2024"),
+                (24, "04:05:06 p"), (25, "16/05"), (36, "Tue Tuesday"),
+                (49, "16 4 PM"), (52, "4 PM 16 PM"), (55, "火曜日 P P P"),
+                (72, "04:05 pm"),
+            ] {
+                assert_eq!(profile[row - 1], CellValue::Text(format!("[{expected}]|0")), "A{row}");
+            }
+        }
+    }
+
+    #[test]
     fn vba_format_date_styles_native_probe() {
         let source = r#"
 Public Sub ProbeDateStyles()
@@ -4311,15 +4364,11 @@ End Sub
             [
                 "平成31|令和01",
                 "S64|H1",
-                "大15|昭1",
+                if cfg!(windows) { "大15|昭1" } else { "㍽15|㍼1" },
                 "明治45|大正1",
                 "日 日曜日 4月|R4 (2022)",
                 "g e a o",
-                if cfg!(windows) {
-                    "Sun Sunday Apr April"
-                } else {
-                    "日 日曜日 4月 4月"
-                },
+                "Sun Sunday Apr April",
             ]
             .map(|text| CellValue::Text(text.into()))
         );

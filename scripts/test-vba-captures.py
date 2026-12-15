@@ -133,12 +133,21 @@ def main():
     parser.add_argument("directory", nargs="?", type=Path, default=ROOT / "target/vba-gates-14")
     parser.add_argument("--test-binary", type=Path, help="Reuse a locally built XLSX lib test executable")
     parser.add_argument("--sort-moved", type=Path, help="Workbook saved by Excel after CheckMovedFormula")
+    parser.add_argument("--date-captures", type=Path, help="Directory containing Clock3 and Japan workbooks saved by Excel")
     args = parser.parse_args()
     root = args.directory.resolve()
     profiles = [fixtures(root, windows) for windows in (False, True)]
     if args.sort_moved:
         for profile in profiles:
             profile["IBIS_VBA_SORT_MOVED_EXCEL_RESULT"] = args.sort_moved.resolve()
+    if args.date_captures:
+        folder = args.date_captures.resolve()
+        for profile in profiles:
+            profile["IBIS_VBA_CLOCK_CONTEXT_WIN_RESULT"] = folder / "Clock3Win.xlsm"
+            profile["IBIS_VBA_CLOCK_CONTEXT_MAC_RESULT"] = folder / "Clock3Mac.xlsm"
+            profile["IBIS_VBA_JAPANESE_PICTURES_EXCEL_RESULT"] = folder / (
+                "JapanWin.xlsm" if sys.platform == "win32" else "JapanMac.xlsm"
+            )
     required = {path for profile in profiles for path in profile.values()}
     months = root / "geometry"
     for locale in ("en_US", "de_DE", "fr_FR", "pt_BR"):
