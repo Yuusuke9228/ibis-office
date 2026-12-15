@@ -1698,10 +1698,11 @@ impl FormDesign {
         picture: Option<&[u8]>,
     ) -> Result<ControlObjectChange, String> {
         self.edit_target_object(root_objects, target, |kind, bytes| {
-            if kind != 12 {
-                return Err("The selected UserForm control is not an Image".into());
+            if kind == 12 {
+                image_control::set_picture(bytes, picture)
+            } else {
+                image_control::set_caption_picture(bytes, kind, picture)
             }
-            image_control::set_picture(bytes, picture)
         })
     }
 
@@ -1762,9 +1763,9 @@ impl FormDesign {
         key: u16,
     ) -> Result<ControlObjectChange, String> {
         self.edit_target_object(objects, target, |kind, bytes| match kind {
-            17 => write_caption_accelerator(bytes, &COMMAND_FIELDS, COMMAND_ACCELERATOR, key),
-            21 => write_caption_accelerator(bytes, &LABEL_FIELDS, LABEL_ACCELERATOR, key),
-            26..=28 => write_caption_accelerator(bytes, &MORPH_FIELDS, MORPH_ACCELERATOR, key),
+            17 => write_optional_word(bytes, &COMMAND_FIELDS, COMMAND_ACCELERATOR, key),
+            21 => write_optional_word(bytes, &LABEL_FIELDS, LABEL_ACCELERATOR, key),
+            26..=28 => write_optional_word(bytes, &MORPH_FIELDS, MORPH_ACCELERATOR, key),
             _ => Err("Control does not support a caption accelerator".into()),
         })
     }
@@ -2288,11 +2289,14 @@ impl FormDesign {
     }
 
     pub(super) fn control_picture_state(&self, objects: &[u8], index: usize) -> Option<bool> {
-        if self.sites.get(index)?.kind != 12 {
-            return None;
-        }
+        let class = self.sites.get(index)?.kind;
         let (range, _) = self.stored_object_with_size(objects, index).ok()?;
-        image_control::has_picture(&objects[range]).ok()
+        if class == 12 {
+            return image_control::has_picture(&objects[range]).ok();
+        }
+        let (_, bit) = caption_picture_field(class)?;
+        let mask = Reader::new(&objects[range]).record(0x0200).ok()?.word(4).ok()?;
+        Some(mask & (1 << bit) != 0)
     }
 
     pub(super) fn tab_strip_items(&self, objects: &[u8], index: usize) -> Vec<FormTab> {
@@ -3338,10 +3342,10 @@ const LABEL_FIELDS: [usize; 13] = [4, 4, 4, 4, 4, 0, 1, 4, 2, 2, 2, 2, 2];
 const COMMAND_ACCELERATOR: usize = 8;
 const LABEL_ACCELERATOR: usize = 11;
 
-fn write_caption_accelerator(
+fn write_optional_word(
     bytes: &[u8],
     fields: &[usize],
-    accelerator_field: usize,
+    target: usize,
     key: u16,
 ) -> Result<Vec<u8>, String> {
     let mut record = Reader::new(bytes).record(0x0200)?;
@@ -3350,24 +3354,24 @@ fn write_caption_accelerator(
     if fields.len() > 32 {
         old_mask |= u64::from(record.word(4)?) << 32;
     }
-    if old_mask >> fields.len() != 0 || fields.get(accelerator_field) != Some(&2) {
+    if old_mask >> fields.len() != 0 || fields.get(target) != Some(&2) {
         return Err(invalid());
     }
-    let accelerator_bit = 1_u64 << accelerator_field;
-    let mask = if key == 0 { old_mask & !accelerator_bit } else { old_mask | accelerator_bit };
+    let target_bit = 1_u64 << target;
+    let mask = if key == 0 { old_mask & !target_bit } else { old_mask | target_bit };
     let mut edited = bytes[..4 + record.cursor].to_vec();
     edited[4..].copy_from_slice(&mask.to_le_bytes()[..record.cursor]);
     for (index, &width) in fields.iter().enumerate() {
         if width == 0 {
             continue;
         }
-        let data = if old_mask & (1 << index) != 0 {
-            record.align(width)?;
-            record.take(width)?
+        let (padding, data) = if old_mask & (1 << index) != 0 {
+            let padding = record.take(record.cursor.next_multiple_of(width) - record.cursor)?;
+            (padding, record.take(width)?)
         } else {
-            &[]
+            (&[][..], &[][..])
         };
-        if mask == old_mask && index == accelerator_field {
+        if mask == old_mask && index == target {
             let mut copy = bytes.to_vec();
             if key != 0 {
                 let end = 4 + record.cursor;
@@ -3378,15 +3382,15 @@ fn write_caption_accelerator(
         if mask & (1 << index) == 0 {
             continue;
         }
-        edited.resize(edited.len().next_multiple_of(width), 0);
-        if index == accelerator_field {
+        preserve_field_padding(&mut edited, width, padding);
+        if index == target {
             edited.extend_from_slice(&key.to_le_bytes());
         } else {
             edited.extend_from_slice(data);
         }
     }
-    record.align(4)?;
-    edited.resize(edited.len().next_multiple_of(4), 0);
+    let padding = record.take(record.cursor.next_multiple_of(4) - record.cursor)?;
+    preserve_field_padding(&mut edited, 4, padding);
     let tail = &bytes[4 + record.cursor..];
     let size = u16::try_from(edited.len() - 4 + record.bytes.len() - record.cursor)
         .map_err(|_| invalid())?;
@@ -3909,15 +3913,19 @@ fn picture_position(raw: u32) -> Option<u8> {
     ].iter().position(|&value| value == raw).map(|index| index as u8)
 }
 
+fn caption_picture_field(class: u16) -> Option<(&'static [usize], usize)> {
+    match class {
+        17 => Some((&COMMAND_FIELDS, 7)),
+        21 => Some((&LABEL_FIELDS, 10)),
+        26..=28 => Some((&MORPH_FIELDS, 28)),
+        _ => None,
+    }
+}
+
 fn caption_picture(bytes: &[u8], class: u16, budget: u64) -> Result<Option<Box<crate::vba_host::FormPicture>>, String> {
     let mut stream = Reader::new(bytes);
     let mask = stream.record(0x0200)?.word(4)?;
-    let bit = match class {
-        17 => 7,
-        21 => 10,
-        26..=28 => 28,
-        _ => return Ok(None),
-    };
+    let Some((_, bit)) = caption_picture_field(class) else { return Ok(None) };
     if mask & (1 << bit) == 0 {
         return Ok(None);
     }
@@ -8740,7 +8748,7 @@ End Sub
         framed.extend(&bytes);
         framed.extend([0x12, 0x34]);
         let edit = |data: &[u8], key| {
-            super::write_caption_accelerator(data, &super::MORPH_FIELDS, super::MORPH_ACCELERATOR, key)
+            super::write_optional_word(data, &super::MORPH_FIELDS, super::MORPH_ACCELERATOR, key)
                 .unwrap()
         };
         let edited = edit(&framed, 84);

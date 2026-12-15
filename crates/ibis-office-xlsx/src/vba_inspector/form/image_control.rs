@@ -45,7 +45,7 @@ pub(super) fn has_picture(bytes: &[u8]) -> Result<bool, String> {
     Ok(mask & PICTURE != 0)
 }
 
-pub(super) fn set_picture(bytes: &[u8], picture: Option<&[u8]>) -> Result<Vec<u8>, String> {
+fn validate_import(picture: Option<&[u8]>) -> Result<(), String> {
     if let Some(data) = picture {
         if !is_wmf(data)
             && !matches!(
@@ -60,6 +60,42 @@ pub(super) fn set_picture(bytes: &[u8], picture: Option<&[u8]>) -> Result<Vec<u8
         }
         decode_picture(data, 16 * 1024 * 1024)?;
     }
+    Ok(())
+}
+
+pub(super) fn set_caption_picture(
+    bytes: &[u8], class: u16, picture: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let (fields, bit) = super::caption_picture_field(class).ok_or_else(invalid)?;
+    validate_import(picture)?;
+    let mut stream = Reader::new(bytes);
+    let mut record = stream.record(0x0200)?;
+    let mask = record.word(4)?;
+    // Morph controls store MouseIcon before Picture. Caption controls
+    // store it after Picture, so it is part of the unmodified tail.
+    if bit == 28 && mask & (1 << 27) != 0 {
+        stream.skip_picture()?;
+    }
+    let start = stream.cursor;
+    let original = if mask & (1 << bit) != 0 { Some(stream.picture()?) } else { None };
+    if original == picture {
+        return Ok(bytes.to_vec());
+    }
+    let end = stream.cursor;
+    let key = if picture.is_some() { u16::MAX } else { 0 };
+    let mut edited = super::write_optional_word(&bytes[..start], fields, bit, key)?;
+    if let Some(data) = picture {
+        edited.extend(super::STD_PICTURE);
+        edited.extend(0x746cu32.to_le_bytes());
+        edited.extend((data.len() as u32).to_le_bytes());
+        edited.extend_from_slice(data);
+    }
+    edited.extend_from_slice(&bytes[end..]);
+    Ok(edited)
+}
+
+pub(super) fn set_picture(bytes: &[u8], picture: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    validate_import(picture)?;
     let mut stream = Reader::new(bytes);
     let (mut record, mask, fields) = read_data_block(&mut stream)?;
     record.take(8)?; // Required Size follows the property fields.
@@ -1196,6 +1232,35 @@ End Sub"#;
         assert_eq!(picture_position(0x00070001), Some(7));
         assert_eq!(picture_position(0x00040004), Some(12));
         assert_eq!(picture_position(0xffff_ffff), None);
+    }
+
+    #[test]
+    fn vba_caption_pictures_round_trip_through_the_designer_without_changing_sibling_records() {
+        use super::super::{ControlTarget, FormDesign, NewControl};
+        let mut blank = vec![0, 4, 4, 0];
+        blank.extend([0; 14]);
+        let mut design = FormDesign::read(blank).unwrap();
+        let mut objects = Vec::new();
+        for kind in [NewControl::CommandButton, NewControl::Label, NewControl::CheckBox,
+            NewControl::OptionButton, NewControl::ToggleButton] {
+            let (data, next) = design.append_control(&objects, kind).unwrap();
+            design = FormDesign::read(data).unwrap();
+            objects = next;
+        }
+        for (index, site) in design.sites.iter().enumerate() {
+            let target = ControlTarget::Root(site.name.clone());
+            assert_eq!(design.control_picture_state(&objects, index), Some(false));
+            let changed = design.edit_picture(&objects, &target, Some(&bitmap())).unwrap();
+            let layout = FormDesign::read(changed.design).unwrap();
+            assert_eq!(layout.control_picture_state(&changed.objects, index), Some(true));
+            let form = layout.instantiate("Preview", &changed.objects).unwrap();
+            assert_eq!(form.controls[index].editing.caption_picture.as_ref().unwrap().pixel_size, (3, 2));
+            let same = layout.edit_picture(&changed.objects, &target, Some(&bitmap())).unwrap();
+            assert_eq!(same.objects, changed.objects);
+            let cleared = layout.edit_picture(&changed.objects, &target, None).unwrap();
+            assert_eq!(cleared.objects, objects);
+            assert_eq!(cleared.design, design.bytes);
+        }
     }
 
     fn stored_image() -> Vec<u8> {
