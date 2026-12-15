@@ -902,7 +902,15 @@ impl FormDesign {
                     picture = Some(attributes);
                     rendered
                 }
-                16 => read_numeric_control(&mut record, false)?,
+                16 | 47 => {
+                    if !site.control_source.is_empty() {
+                        editing.source = Some(ControlSource {
+                            address: site.control_source.clone(),
+                            cell: None,
+                        });
+                    }
+                    read_numeric_control(&mut record, site.kind == 47)?
+                }
                 17 => {
                     // MS-OFORMS fTakeFocusOnClick denotes the non-default Boolean.
                     let mask = command_button_mask(bytes)?;
@@ -969,7 +977,6 @@ impl FormDesign {
                     }
                     rendered
                 }
-                47 => read_numeric_control(&mut record, true)?,
                 kind => {
                     return Err(format!(
                         "UserForm control {} has unsupported class {kind}",
@@ -2092,7 +2099,7 @@ impl FormDesign {
         let site = self.sites.get(index)?;
         if site.depth == 0 && site.streamed {
             match site.kind {
-                23 | 26 | 28 if !site.refedit => {
+                16 | 23 | 26 | 28 | 47 if !site.refedit => {
                     return Some((SiteBinding::ControlSource, &site.control_source));
                 }
                 24 | 25 => return Some((SiteBinding::RowSource, &site.row_source)),
@@ -2116,7 +2123,7 @@ impl FormDesign {
         {
             return Err(match binding {
                 SiteBinding::ControlSource => {
-                    "ControlSource is available on TextBox, CheckBox and ToggleButton controls"
+                    "ControlSource is available on TextBox, CheckBox, ToggleButton, SpinButton and ScrollBar controls"
                 }
                 SiteBinding::RowSource => "RowSource is available on ListBox and ComboBox controls",
             }
@@ -4898,6 +4905,73 @@ End Sub
             CellValue::Text("new bound value".into())
         );
         assert_eq!(value(&document, 0), CellValue::Text("from cell".into()));
+    }
+
+    #[test]
+    fn vba_numeric_control_sources_preserve_cell_types_and_event_order() {
+        use crate::vba_host::{BoundFormInput, WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+        use ibis_doc_model::{CellValue, Document, sheet_calc::worksheet_by_id};
+
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let project = super::super::writer::create_workbook_project(
+            "Sub Main()\nEnd Sub", "ThisWorkbook", &[],
+        ).and_then(super::super::writer::append_blank_form).unwrap();
+        let mut design = super::super::inspect_project(project).unwrap().into_iter()
+            .find(|module| module.name == "UserForm1").unwrap().design.unwrap().unwrap();
+        let mut objects = Vec::new();
+        for (index, (kind, cell)) in [(NewControl::SpinButton, "B1"), (NewControl::ScrollBar, "C1")].into_iter().enumerate() {
+            let (updated, new_objects) = design.append_control(&objects, kind).unwrap();
+            objects = new_objects;
+            design = FormDesign::read(updated).unwrap();
+            let site = &design.sites[index];
+            let replacement = super::set_site_string(&design.bytes[site.record.clone()], 13, cell).unwrap();
+            design = FormDesign::read(design.replace_site_record(site, &replacement).unwrap()).unwrap();
+            assert_eq!(design.site_source(index), Some((SiteBinding::ControlSource, cell)));
+        }
+        let mut form = design.instantiate_for_workbook(
+            "UserForm1", &objects, document.presentation(), worksheet,
+        ).unwrap();
+        let source = r#"
+Sub Run()
+    SpinButton1.Value = 5
+    ScrollBar1.Value = 8
+    Debug.Print Range("B1").Value2, Range("C1").Value2, TypeName(SpinButton1.Value)
+    On Error Resume Next
+    SpinButton1.Value = SpinButton1.Max + 1
+    Debug.Print Err.Number, Range("B1").Value2
+    Err.Clear
+    ScrollBar1.ControlSource = "B1:C1"
+    Debug.Print Err.Number, ScrollBar1.ControlSource
+End Sub
+Private Sub SpinButton1_Change()
+    Debug.Print "change", SpinButton1.Value
+End Sub
+Private Sub SpinButton1_SpinUp()
+    Debug.Print "up", SpinButton1.Value
+End Sub
+Private Sub ScrollBar1_Scroll()
+    Debug.Print "scroll", ScrollBar1.Value
+End Sub
+"#;
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        let output = runner.invoke_form(&mut document, worksheet, "Run", &mut form, &mut true).unwrap();
+        assert_eq!(output.immediate_output, ["change\t5", "5\t8\tLong", "380\t5", "380\tC1"]);
+        let mut runtime = WorkbookEventRuntime::for_runner(&runner);
+        for (index, input, expected) in [
+            (0, BoundFormInput::Numeric(6, Some("SpinUp")), vec!["change\t6", "up\t6"]),
+            (1, BoundFormInput::Numeric(9, Some("Scroll")), vec!["scroll\t9"]),
+        ] {
+            let result = runtime.dispatch(
+                &mut document, worksheet,
+                WorkbookExecution::BoundControl { runner: &mut runner, form: &mut form, index, input },
+                &mut Default::default(), None, &mut true,
+            ).unwrap();
+            assert_eq!(result.immediate_output, expected);
+        }
+        let data = worksheet_by_id(document.presentation(), worksheet).unwrap();
+        assert_eq!(data.cell(0, 1).unwrap().value, CellValue::Number(6.));
+        assert_eq!(data.cell(0, 2).unwrap().value, CellValue::Number(9.));
     }
 
     #[test]

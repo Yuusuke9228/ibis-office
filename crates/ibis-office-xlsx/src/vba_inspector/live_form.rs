@@ -161,6 +161,38 @@ pub(crate) enum ControlAction {
 }
 
 impl ControlAction {
+    pub(crate) fn bound_numeric_input(
+        &self,
+        index: usize,
+        control: &crate::vba_host::RuntimeControl,
+        drag: &mut Option<(usize, i32)>,
+    ) -> Option<BoundFormInput> {
+        let ControlKind::Numeric(settings) = control.kind else { return None };
+        let current = control.numeric_value();
+        let (next, event) = match *self {
+            Self::Step { forward, page } => {
+                let amount = if page { settings.large_change.unwrap_or(settings.small_change) }
+                    else { settings.small_change };
+                let event = if settings.large_change.is_none() {
+                    Some(if forward { "SpinUp" } else { "SpinDown" })
+                } else { None };
+                (settings.offset(current, amount, forward), event)
+            }
+            Self::ScrollBoundary { end } if settings.large_change.is_some() => {
+                (if end { settings.max } else { settings.min }, None)
+            }
+            Self::Scroll(fraction) if settings.large_change.is_some() && fraction.is_finite() => {
+                let next = settings.position(fraction);
+                if next != current && !control.editing.locked {
+                    drag.get_or_insert((index, current));
+                }
+                (next, Some("Scroll"))
+            }
+            _ => return None,
+        };
+        Some(BoundFormInput::Numeric(next, event))
+    }
+
     // Resolve after KeyDown so a handler can disable, move or remove
     // an option. TabStop controls entry into a group, not arrow navigation.
     pub(crate) fn option_target(model: &RuntimeForm, index: usize, forward: bool) -> Option<usize> {
@@ -1144,7 +1176,7 @@ impl LiveForm {
                 ControlAction::Click if control.kind.toggles() => {
                     Some(BoundFormInput::Toggle(control.toggle_click_value()))
                 }
-                _ => None,
+                other => other.bound_numeric_input(index, control, &mut self.scroll_drag),
             }
         } else {
             None
@@ -6420,6 +6452,10 @@ Private Sub AddNumericControls()
     scrollNew.Max = 20
     scrollNew.LargeChange = 5
 End Sub
+Private Sub BindLiveControls()
+    Me.Controls("LiveSpin").ControlSource = "F3"
+    Me.Controls("LiveScroll").ControlSource = "G3"
+End Sub
 Private Sub LiveSpin_SpinUp()
     Range("E3") = Me.Controls("LiveSpin").Value
 End Sub
@@ -6604,6 +6640,21 @@ End Sub
                 CellValue::Number(value)
             );
         }
+        form.event(&mut document, "BindLiveControls", &mut None).unwrap();
+        for (index, action) in [
+            (spin, ControlAction::Step { forward: true, page: false }),
+            (scroll, ControlAction::Scroll(0.25)),
+        ] {
+            form.control_action(&mut document, index, action, &mut None).unwrap();
+        }
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        // Scroll changes the cell immediately, but Change waits for release.
+        for (column, value) in [(2, 0.), (3, 5.), (4, 2.), (5, 2.), (6, 5.)] {
+            assert_eq!(sheet.cell(2, column).unwrap().value, CellValue::Number(value));
+        }
+        form.control_action(&mut document, scroll, ControlAction::ReleaseScroll, &mut None).unwrap();
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(2, 2).unwrap().value, CellValue::Number(5.));
     }
 
     #[test]

@@ -591,22 +591,24 @@ impl WorksheetHost<'_> {
                     ControlAction::Click if control.kind.toggles() => {
                         Some(super::BoundFormInput::Toggle(control.toggle_click_value()))
                     }
-                    _ => None,
+                    other => other.bound_numeric_input(index, control, &mut form.visibility.modal_drag),
                 }
             } else {
                 None
             };
             if let Some(input) = input {
-                let is_click = matches!(input, super::BoundFormInput::Toggle(Some(_)));
+                let event = input.action();
                 let name = control.name.clone();
                 if host.set_bound_control(index, input, true)? {
-                    host.queue_form_change(index);
-                    if is_click {
+                    if event != Some("Scroll") {
+                        host.queue_form_change(index);
+                    }
+                    if let Some(suffix) = event {
                         host.pending_events.push(HostEvent {
                             route: None,
                             context: None,
                             arguments: Vec::new(),
-                            procedure: format!("{name}_Click"),
+                            procedure: format!("{name}_{suffix}"),
                         });
                     }
                 }

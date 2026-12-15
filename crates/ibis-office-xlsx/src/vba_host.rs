@@ -332,7 +332,7 @@ impl ControlKind {
     }
 
     pub(crate) fn accepts_control_source(self) -> bool {
-        matches!(self, Self::TextBox | Self::CheckBox | Self::ToggleButton)
+        matches!(self, Self::TextBox | Self::CheckBox | Self::ToggleButton | Self::Numeric(_))
     }
 
     pub(crate) fn can_take_focus(self) -> bool {
@@ -490,6 +490,17 @@ impl ControlSource {
     fn bound_value(control: &RuntimeControl, sheet: &Sheet, row: u32, column: u32) -> String {
         if control.kind == ControlKind::TextBox {
             return Self::text_from(sheet, row, column);
+        }
+        if let ControlKind::Numeric(settings) = control.kind {
+            let value = match sheet.cell(row, column).map(|cell| &cell.value) {
+                Some(CellValue::Number(n)) => *n,
+                Some(CellValue::Bool(true)) => -1.,
+                Some(CellValue::Text(text)) => text.trim().parse().unwrap_or(0.),
+                _ => 0.,
+            };
+            let bounds = settings.bounds();
+            return (value.round_ties_even() as i32)
+                .clamp(*bounds.start(), *bounds.end()).to_string();
         }
         let checked = match sheet.cell(row, column).map(|cell| &cell.value) {
             None | Some(CellValue::Empty) => (!control.triple_state).then_some(false),
@@ -1707,6 +1718,17 @@ pub(crate) enum WorkbookExecution<'a> {
 pub(crate) enum BoundFormInput {
     Text(String),
     Toggle(Option<bool>),
+    Numeric(i32, Option<&'static str>),
+}
+
+impl BoundFormInput {
+    fn action(&self) -> Option<&'static str> {
+        match self {
+            Self::Toggle(Some(_)) => Some("Click"),
+            Self::Numeric(_, event) => *event,
+            _ => None,
+        }
+    }
 }
 
 type DialogSources = Arc<[(String, String, Arc<[(String, i16)]>)]>;
@@ -2359,7 +2381,7 @@ impl WorkbookEventRuntime {
                 input,
             } => {
                 host.form = Some(program_forms::Access::Borrowed(form));
-                let click = matches!(input, BoundFormInput::Toggle(Some(_)));
+                let action = input.action();
                 let changed = host.set_bound_control(index, input, true).map_err(|error| {
                     WorkbookMacroError::Runtime(RuntimeError::new(
                         i32::from(error.number),
@@ -2368,7 +2390,7 @@ impl WorkbookEventRuntime {
                     ))
                 })?;
                 if changed {
-                    for suffix in ["Change", "Click"].into_iter().take(if click { 2 } else { 1 }) {
+                    for suffix in (action != Some("Scroll")).then_some("Change").into_iter().chain(action) {
                         let procedure = format!("{}_{suffix}", host.form.as_ref().unwrap().controls[index].name);
                         if runner.has_procedure(&procedure) {
                             host.pending_events.push(HostEvent {
@@ -3351,6 +3373,9 @@ impl WorksheetHost<'_> {
                 .and_then(|source| source.cell)
         {
             let text = ControlSource::bound_value(control, self.sheet(worksheet)?, row, column);
+            if matches!(control.kind, ControlKind::Numeric(_)) {
+                return Ok((name == "value").then(|| Value::Long(text.parse().expect("numeric binding"))));
+            }
             if control.kind != ControlKind::TextBox {
                 return Ok((name == "value").then(|| match text.as_str() {
                     "0" => Value::Boolean(false),
@@ -3613,6 +3638,13 @@ impl WorksheetHost<'_> {
                 (ControlKind::TextBox, _, Value::Text(text)) => BoundFormInput::Text(text),
                 (ControlKind::TextBox, _, Value::Empty | Value::Null) => BoundFormInput::Text(String::new()),
                 (ControlKind::TextBox, _, _) => return Err(HostError::new(13, "Expected text for a bound TextBox")),
+                (ControlKind::Numeric(settings), "value", value) => {
+                    let number = numeric_control_number(value)?;
+                    if !settings.bounds().contains(&number) {
+                        return Err(HostError::new(380, "Invalid numeric control property value"));
+                    }
+                    BoundFormInput::Numeric(number, None)
+                }
                 (_, "value", value) => BoundFormInput::Toggle(boolean_control_value(value)?),
                 _ => return Err(HostError::new(438, "The bound control does not expose Text")),
             };
@@ -4063,6 +4095,15 @@ impl WorksheetHost<'_> {
             BoundFormInput::Text(text) => {
                 let input = if text.is_empty() { CellInput::Clear } else { CellInput::Value(CellValue::Text(text.clone())) };
                 (text, input)
+            }
+            BoundFormInput::Numeric(number, _) => {
+                let ControlKind::Numeric(settings) = control.kind else {
+                    return Err(HostError::new(380, "Expected a bound numeric control"));
+                };
+                if !settings.bounds().contains(&number) {
+                    return Err(HostError::new(380, "Invalid numeric control property value"));
+                }
+                (number.to_string(), CellInput::Value(CellValue::Number(f64::from(number))))
             }
             BoundFormInput::Toggle(checked) => {
                 let input = checked.map_or(CellInput::Clear, |value| CellInput::Value(CellValue::Bool(value)));
@@ -7585,6 +7626,23 @@ fn read_cell_value(
     })
 }
 
+fn numeric_control_number(value: Value) -> Result<i32, HostError> {
+    let number = value
+        .worksheet_number()
+        .or_else(|| match value {
+            Value::Empty => Some(0.),
+            Value::Boolean(value) => Some(if value { -1. } else { 0. }),
+            Value::Text(text) => text.trim().parse().ok(),
+            _ => None,
+        })
+        .ok_or_else(|| HostError::new(13, "Numeric control property requires a number"))?
+        .round_ties_even();
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number) {
+        return Err(HostError::new(6, "Numeric control property exceeds a Long"));
+    }
+    Ok(number as i32)
+}
+
 fn set_numeric_control(
     control: &mut RuntimeControl,
     mut settings: NumericControl,
@@ -7602,20 +7660,7 @@ fn set_numeric_control(
         "delay" => Some(&mut settings.delay),
         _ => return Err(HostError::new(438, "Unsupported numeric control property")),
     };
-    let number = value
-        .worksheet_number()
-        .or_else(|| match value {
-            Value::Empty => Some(0.),
-            Value::Boolean(value) => Some(if value { -1. } else { 0. }),
-            Value::Text(text) => text.trim().parse().ok(),
-            _ => None,
-        })
-        .ok_or_else(|| HostError::new(13, "Numeric control property requires a number"))?
-        .round_ties_even();
-    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&number) {
-        return Err(HostError::new(6, "Numeric control property exceeds a Long"));
-    }
-    let number = number as i32;
+    let number = numeric_control_number(value)?;
     if property == "orientation" && !(-1..=1).contains(&number)
         || matches!(property, "delay" | "smallchange" | "largechange") && number < 0
         || property == "value" && !bounds.contains(&number)
