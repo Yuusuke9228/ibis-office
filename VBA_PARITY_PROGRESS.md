@@ -18,6 +18,20 @@ They read results saved by Excel, and do not launch Excel.
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
+### Mac Office fixtures and follow-up verification
+
+- mac7-both.log passed both Excel saved profiles with 1,274 tests each and no skips. The desktop build passed (mac7-build.log). This includes historical captures and is not a fresh run of every Excel macro.
+- shell7.log exposed two missing local files. c68d1d51 keeps the sample when available and generates a DOCX through the format writer when absent. It also checks fresh encryption output. 6df7cb12 supplies an actual PowerPoint for Mac pasteboard PDF, captured from an original six-point freeform with a fill and outline. No business document was used. The resulting SVG path is in target/pdfpicture/mac-office-shape.svg. shell9.log passed 178 tests with no failures and one pre-existing ignored chrome contrast case.
+
+### Dialogs, form binding and printing through 215ac7a8
+
+- 90e206a0 binds numeric SpinButton and ScrollBar changes to cells and exercises event order. Real pointer, focus and Excel timing comparisons are separate.
+- c7e54ffc incorporates the file chooser work from 0ae28f93 and 22f92520. Picker3.log and PickerState.log in target/native-fd37 record isolated Windows Excel COM calls. Re-requesting the same dialog preserves the title. Switching kinds changes existing dialog references and clears the filters. A retained filter is readable after insertion and deletion. The folder picker stays single-select. The integrated editor tests supply chooser responses, including cancellation and a platform error. Actual OS mouse interaction, default localized filters and Execute remain open.
+- The initial empty-instance SaveAs dialog query failed with RPC 0x800706BE (Picker.log). The subsequent successful checks used only picker kinds 3 and 4. scripts/test-vba-file-dialog.ps1 captures those assertions. Windows PowerShell parsed the file with zero syntax errors but local execution policy denied -File. The policy was left intact. The direct COM calls above are the native evidence.
+- 215ac7a8 incorporates the print request path from 35e5a1d2. The first test run found a collision with an existing PDF. The regression now checks that both export routes reject the same occupied path with error 58 and preserve its bytes. A second queued job raises 1004 instead of printing unintended sheets. Multiple copies, explicit printer and direct page selection are rejected. No physical job was sent.
+- Windows 11 ARM64 ran 378 VBA library tests and 1,330 XLSX tests (including opt-ins), with zero failures or ignores. All 47 reference tests are included in the XLSX total. Logs under target/native-fd37 are lang7.log, full7.log, exit7.txt and refs7.log.
+- macOS ran 432 VBA tests and 1,226 default XLSX tests. The default run ignored 48 opt-ins. Strict VBA Clippy passed. The unstaged lib.rs changes remain outside the commits.
+
 ### Native Windows 11 ARM64 regression through c39a344f
 
 Logs in target/native-fd37, including failing first runs. Windows executed the ARM64 Rust binaries through Parallels Explorer. The original unstaged ibis-vba/src/lib.rs edits were present and remain excluded from commits.
