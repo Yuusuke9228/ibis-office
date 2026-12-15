@@ -8801,8 +8801,16 @@ impl Run<'_> {
         first_day: u32,
         min_days: u32,
     ) -> Result<Value, RuntimeError> {
-        let picture = crate::date::DatePicture::parse_units(units)
-            .ok_or_else(|| self.fail(5, "Unsupported VBA Format picture"))?;
+        let Some(picture) = crate::date::DatePicture::parse_units(units) else {
+            #[cfg(windows)]
+            if self.host.windows_format_conventions()
+                && let Value::Date(serial) = &value
+                && let Some(rendered) = self.regional.system_date_picture(*serial, units, first_day, min_days)
+            {
+                return Ok(Value::from_utf16(rendered));
+            }
+            return Err(self.fail(5, "Unsupported VBA Format picture"));
+        };
         let Value::Date(serial) = self.coerce(value, &Type::Date)? else {
             unreachable!()
         };

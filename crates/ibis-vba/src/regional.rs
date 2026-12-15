@@ -753,6 +753,16 @@ impl Regional {
     }
 
     #[cfg(windows)]
+    pub(crate) fn system_date_picture(
+        &self, serial: f64, picture: &[u16], first_day: u32, min_days: u32,
+    ) -> Option<Vec<u16>> {
+        if !self.overrides.as_ref()?.system_profile {
+            return None;
+        }
+        windows::date_picture(serial, self.hijri.is_some(), picture, first_day, min_days)
+    }
+
+    #[cfg(windows)]
     pub(crate) fn system_medium_date(&self, serial: f64) -> Option<String> {
         // OleAut32 always uses the user's locale. Never apply it to an
         // explicitly selected workbook locale or captured test profile.

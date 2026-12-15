@@ -54,30 +54,58 @@ pub(super) fn boolean_picture(enabled: bool, style: &str) -> Option<String> {
     (!result.is_empty() && !result.eq_ignore_ascii_case(style)).then_some(result)
 }
 
-pub(super) fn medium_date(serial: f64, hijri: bool) -> Option<String> {
+fn render_date(
+    serial: f64,
+    hijri: bool,
+    picture: &[u16],
+    first_day: i32,
+    first_week: i32,
+) -> Option<Vec<u16>> {
     use windows::{
         Win32::System::{
-            Ole::{VarFormat, VARFORMAT_FIRST_DAY_SYSTEMDEFAULT, VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT,
-                VAR_CALENDAR_HIJRI, VAR_FORMAT_NOSUBSTITUTE},
+            Ole::{VarFormat, VARFORMAT_FIRST_DAY, VARFORMAT_FIRST_WEEK, VAR_CALENDAR_HIJRI,
+                VAR_FORMAT_NOSUBSTITUTE},
             Variant::{VARIANT, VT_DATE},
         },
-        core::w,
+        core::PCWSTR,
     };
+    if picture.is_empty() || picture.len() > 257 || picture.contains(&0) {
+        return None;
+    }
+    let mut terminated = picture.to_vec();
+    terminated.push(0);
     let mut value = VARIANT::default();
-    // The initialized union carries a scalar DATE and owns no pointers.
-    // The format is fixed and the returned BSTR is owned by the caller.
+    // The scalar DATE owns no pointers. The terminated format lives across
+    // the call and the returned BSTR is released after copying its code units.
     let rendered = unsafe {
         let data = &mut *value.Anonymous.Anonymous;
         data.vt = VT_DATE;
         data.Anonymous.date = serial;
         VarFormat(
-            &value, w!("Medium Date"), VARFORMAT_FIRST_DAY_SYSTEMDEFAULT,
-            VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT,
+            &value, PCWSTR(terminated.as_ptr()), VARFORMAT_FIRST_DAY(first_day),
+            VARFORMAT_FIRST_WEEK(first_week),
             VAR_FORMAT_NOSUBSTITUTE | if hijri { VAR_CALENDAR_HIJRI } else { 0 },
         )
     }.ok()?;
+    Some(rendered.to_vec())
+}
+
+pub(super) fn medium_date(serial: f64, hijri: bool) -> Option<String> {
+    let picture = "Medium Date".encode_utf16().collect::<Vec<_>>();
+    let rendered = render_date(serial, hijri, &picture, 0, 0)?;
     let result = String::from_utf16(&rendered).ok()?;
     (!result.is_empty() && !result.eq_ignore_ascii_case("Medium Date")).then_some(result)
+}
+
+pub(super) fn date_picture(
+    serial: f64, hijri: bool, picture: &[u16], first_day: u32, min_days: u32,
+) -> Option<Vec<u16>> {
+    // The interpreter numbers Sunday as zero. Automation numbers Monday as one.
+    let day = match first_day { 0 => 7, 1..=6 => first_day as i32, _ => return None };
+    let week = match min_days { 1 => 1, 4 => 2, 7 => 3, _ => return None };
+    let result = render_date(serial, hijri, picture, day, week)?;
+    // An unchanged unknown format is not evidence of support.
+    (!result.is_empty() && result != picture).then_some(result)
 }
 
 pub(super) fn hijri_adjustment() -> i8 {
@@ -358,6 +386,21 @@ mod tests {
             assert_eq!(system.system_boolean_picture(false, style), Some(no));
         }
         assert_eq!(system.system_boolean_picture(false, "custom"), None);
+    }
+
+    #[test]
+    fn vba_native_date_pictures_reject_truncation_and_foreign_profiles() {
+        let explicit = "es-ES".parse().unwrap();
+        let regional = super::super::Regional::from_locale(Some(&explicit));
+        let picture = "yyyy-mm-dd".encode_utf16().collect::<Vec<_>>();
+        assert_eq!(regional.system_date_picture(45000., &picture, 0, 1), None);
+        let result = super::date_picture(45000., false, &picture, 0, 1).unwrap();
+        assert_eq!(String::from_utf16(&result).unwrap(), "2023-03-15");
+        for bad in [vec![], vec![121, 0, 121], vec![121; 258]] {
+            assert!(super::date_picture(45000., false, &bad, 0, 1).is_none());
+        }
+        assert!(super::date_picture(45000., false, &picture, 7, 1).is_none());
+        assert!(super::date_picture(45000., false, &picture, 0, 6).is_none());
     }
 
     #[test]
