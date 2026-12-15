@@ -2013,6 +2013,14 @@ impl super::WorksheetHost<'_> {
             return Err(HostError::new(438, "Expected a writable range"));
         }
         let (_, id, data, areas) = books.paste_target(object)?;
+        if matches!(name, "rowheight" | "columnwidth" | "usestandardheight" | "usestandardwidth" | "hidden") {
+            if !args.is_empty() { return Err(HostError::new(450, "Axis properties take no arguments")); }
+            let ObjectKind::Range(_, _, view) = kind else { unreachable!() };
+            let range = super::RangeObject { worksheet: id, areas, view, areas_parent: None };
+            let (commands, count) = self.added_axis_commands(&state.model, data, &range, name, &value)?;
+            if commands.is_empty() { return Ok(()); }
+            return self.edit_added_workbook(book, commands, count, self.text_bytes);
+        }
         let property = RangeStyleProperty::from_member(name);
         if property.is_none() && !matches!(name, "value" | "value2" | "formula" | "formular1c1"
             | "numberformat" | "numberformatlocal" | "locked" | "formulahidden") {
@@ -2295,6 +2303,41 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_axis_changes_use_only_the_target_sheet() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, cols As Range, pair As Range
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    Set cols = ws.Columns("B:C")
+    Set pair = ws.Rows("2:3")
+    ThisWorkbook.Activate
+    pair.RowHeight = 30
+    cols.ColumnWidth = 20
+    Debug.Print pair.RowHeight, cols.ColumnWidth > 19, pair.UseStandardHeight
+    cols.Hidden = True
+    Debug.Print cols.Hidden, ThisWorkbook.Worksheets(1).Columns("B:C").Hidden
+    cols.Hidden = False
+    cols.UseStandardWidth = True
+    pair.UseStandardHeight = True
+    Debug.Print cols.Hidden, cols.UseStandardWidth, pair.UseStandardHeight
+    On Error Resume Next
+    pair.RowHeight = 410
+    Debug.Print Err.Number, pair.UseStandardHeight
+    Err.Clear
+    ws.Range("C3").Hidden = True
+    Debug.Print Err.Number, cols.Hidden
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "30	True	False", "True	False", "False	True	True", "1004	True", "1004	False",
+        ]);
     }
 
     #[test]

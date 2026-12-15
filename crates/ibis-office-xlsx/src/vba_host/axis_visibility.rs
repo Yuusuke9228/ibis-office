@@ -277,6 +277,12 @@ impl WorksheetHost<'_> {
         value: &Value,
     ) -> Result<(), HostError> {
         self.require_axis_formatting(range.worksheet, axis)?;
+        let size = Self::axis_size_input(self.staged.presentation(), axis, value)?;
+        let intervals = axis_intervals(&range.areas, axis);
+        self.apply_axis_sizes(range.worksheet, axis, size, intervals, false)
+    }
+
+    fn axis_size_input(model: &Presentation, axis: Axis, value: &Value) -> Result<Emu, HostError> {
         let units = match value {
             Value::Null => return Err(HostError::new(94, "Invalid use of Null")),
             Value::Empty => Some(0.),
@@ -294,10 +300,9 @@ impl WorksheetHost<'_> {
         }
         let size = match axis {
             Axis::Rows => (units * EMU_PER_POINT as f64).round() as Emu,
-            Axis::Columns => column_width_emu(self.staged.presentation(), units),
+            Axis::Columns => column_width_emu(model, units),
         };
-        let intervals = axis_intervals(&range.areas, axis);
-        self.apply_axis_sizes(range.worksheet, axis, size, intervals, false)
+        Ok(size)
     }
 
     fn require_axis_formatting(&self, worksheet: SlideId, axis: Axis) -> Result<(), HostError> {
@@ -325,6 +330,11 @@ impl WorksheetHost<'_> {
     ) -> Result<(), HostError> {
         self.require_axis_formatting(range.worksheet, axis)?;
         let sheet = self.sheet(range.worksheet)?;
+        let (size, intervals) = Self::standard_intervals(sheet, range, axis);
+        self.apply_axis_sizes(range.worksheet, axis, size, intervals, true)
+    }
+
+    fn standard_intervals(sheet: &Sheet, range: &RangeObject, axis: Axis) -> (Emu, Vec<(u32, u32)>) {
         let (size, length) = match axis {
             Axis::Rows => (sheet.default_row, sheet.rows.len() as u32),
             Axis::Columns => (sheet.default_column, sheet.columns.len() as u32),
@@ -334,19 +344,19 @@ impl WorksheetHost<'_> {
             .filter(|&(first, _)| first < length)
             .map(|(first, last)| (first, last.min(length - 1)))
             .collect();
-        self.apply_axis_sizes(range.worksheet, axis, size, intervals, true)
+        (size, intervals)
     }
 
-    fn apply_axis_sizes(
-        &mut self,
+    fn plan_axis_sizes(
+        &self,
         worksheet: SlideId,
         axis: Axis,
         size: Emu,
         intervals: Vec<(u32, u32)>,
         standard: bool,
-    ) -> Result<(), HostError> {
+    ) -> Result<(Vec<Command>, usize), HostError> {
         if intervals.is_empty() {
-            return Ok(());
+            return Ok((Vec::new(), 0));
         }
         let count: usize = intervals
             .iter()
@@ -381,6 +391,21 @@ impl WorksheetHost<'_> {
                 })
             })
             .collect();
+        Ok((commands, count))
+    }
+
+    fn apply_axis_sizes(
+        &mut self,
+        worksheet: SlideId,
+        axis: Axis,
+        size: Emu,
+        intervals: Vec<(u32, u32)>,
+        standard: bool,
+    ) -> Result<(), HostError> {
+        if intervals.is_empty() {
+            return Ok(());
+        }
+        let (commands, count) = self.plan_axis_sizes(worksheet, axis, size, intervals, standard)?;
         let (result, recalculated) =
             ibis_doc_model::sheet_command::observe_sheet_calculations(|| {
                 self.staged.execute(commands.clone())
@@ -442,14 +467,14 @@ impl WorksheetHost<'_> {
         )
     }
 
-    pub(super) fn set_axis_interval_visibility(
-        &mut self,
+    fn plan_axis_visibility(
+        &self,
+        sheet: &Sheet,
         worksheet: SlideId,
         axis: Axis,
         intervals: Vec<(u32, u32)>,
         hidden: bool,
-    ) -> Result<(), HostError> {
-        let sheet = self.sheet(worksheet)?;
+    ) -> Result<(Vec<Command>, usize), HostError> {
         if sheet
             .protection
             .as_ref()
@@ -484,6 +509,51 @@ impl WorksheetHost<'_> {
                 }));
             }
         }
+        Ok((commands, count as usize))
+    }
+
+    pub(super) fn added_axis_commands(
+        &self, model: &Presentation, sheet: &Sheet, range: &RangeObject, name: &str, value: &Value,
+    ) -> Result<(Vec<Command>, usize), HostError> {
+        if name == "hidden" {
+            let axis = whole_axis(range.view, &range.areas, "Range.Hidden")?;
+            return self.plan_axis_visibility(
+                sheet, range.worksheet, axis, axis_intervals(&range.areas, axis),
+                super::address_flag(Some(value), false)?,
+            );
+        }
+        let axis = match name {
+            "rowheight" | "usestandardheight" => Axis::Rows,
+            "columnwidth" | "usestandardwidth" => Axis::Columns,
+            _ => return Err(HostError::new(438, "Unsupported axis property")),
+        };
+        if sheet.protection.as_ref().is_some_and(|p| match axis {
+            Axis::Rows => !p.allowed.format_rows,
+            Axis::Columns => !p.allowed.format_columns,
+        }) {
+            return Err(HostError::new(1004, "Worksheet protection restricts changing row or column sizes"));
+        }
+        if matches!(name, "usestandardheight" | "usestandardwidth") {
+            if !super::address_flag(Some(value), false)? {
+                return Ok((Vec::new(), 0));
+            }
+            let (size, intervals) = Self::standard_intervals(sheet, range, axis);
+            return self.plan_axis_sizes(range.worksheet, axis, size, intervals, true);
+        }
+        let size = Self::axis_size_input(model, axis, value)?;
+        self.plan_axis_sizes(range.worksheet, axis, size, axis_intervals(&range.areas, axis), false)
+    }
+
+    pub(super) fn set_axis_interval_visibility(
+        &mut self,
+        worksheet: SlideId,
+        axis: Axis,
+        intervals: Vec<(u32, u32)>,
+        hidden: bool,
+    ) -> Result<(), HostError> {
+        let (commands, count) = self.plan_axis_visibility(
+            self.sheet(worksheet)?, worksheet, axis, intervals, hidden,
+        )?;
         if commands.is_empty() {
             return Ok(());
         }
@@ -493,7 +563,7 @@ impl WorksheetHost<'_> {
             });
         result.map_err(|error| HostError::new(1004, error.to_string()))?;
         self.commands.extend(commands);
-        self.writes += count as usize;
+        self.writes += count;
         for worksheet in recalculated {
             self.queue_calculation(worksheet)?;
         }
