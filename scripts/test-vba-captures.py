@@ -134,6 +134,10 @@ def main():
     parser.add_argument("--test-binary", type=Path, help="Reuse a locally built XLSX lib test executable")
     parser.add_argument("--sort-moved", type=Path, help="Workbook saved by Excel after CheckMovedFormula")
     parser.add_argument("--date-captures", type=Path, help="Directory containing Clock3 and Japan workbooks saved by Excel")
+    parser.add_argument(
+        "--automation-captures", type=Path,
+        help="Require saved Excel dictionary, RefEdit, Characters, matrix and OpenText results",
+    )
     args = parser.parse_args()
     root = args.directory.resolve()
     profiles = [fixtures(root, windows) for windows in (False, True)]
@@ -148,6 +152,17 @@ def main():
             profile["IBIS_VBA_JAPANESE_PICTURES_EXCEL_RESULT"] = folder / (
                 "JapanWin.xlsm" if sys.platform == "win32" else "JapanMac.xlsm"
             )
+    if args.automation_captures:
+        folder = args.automation_captures.resolve()
+        for profile, rich in zip(profiles, ("Rich2Mac.xlsm", "Rich2Win.xlsm")):
+            for key, filename in {
+                "DICTIONARY_RULES": "NativeDict.xlsm",
+                "REFEDIT": "Picker3.xlsm",
+                "RICH_CELL": rich,
+                "MATRIX": "Mat19.xlsm",
+                "TEXT_IMPORT": "text25/TextProbe.xlsm",
+            }.items():
+                profile[f"IBIS_VBA_{key}_EXCEL_RESULT"] = folder / filename
     required = {path for profile in profiles for path in profile.values()}
     months = root / "geometry"
     for locale in ("en_US", "de_DE", "fr_FR", "pt_BR"):
