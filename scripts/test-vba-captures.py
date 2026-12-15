@@ -131,8 +131,14 @@ def fixtures(root, windows, *, target_platform=sys.platform):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", nargs="?", type=Path, default=ROOT / "target/vba-gates-14")
-    root = parser.parse_args().directory.resolve()
+    parser.add_argument("--test-binary", type=Path, help="Reuse a locally built XLSX lib test executable")
+    parser.add_argument("--sort-moved", type=Path, help="Workbook saved by Excel after CheckMovedFormula")
+    args = parser.parse_args()
+    root = args.directory.resolve()
     profiles = [fixtures(root, windows) for windows in (False, True)]
+    if args.sort_moved:
+        for profile in profiles:
+            profile["IBIS_VBA_SORT_MOVED_EXCEL_RESULT"] = args.sort_moved.resolve()
     required = {path for profile in profiles for path in profile.values()}
     months = root / "geometry"
     for locale in ("en_US", "de_DE", "fr_FR", "pt_BR"):
@@ -143,12 +149,17 @@ def main():
 
     # Do not inherit optional probe generation paths or unrelated oracle settings.
     env = {key: value for key, value in os.environ.items() if not key.startswith("IBIS_VBA_")}
+    command = (
+        [str(args.test_binary.resolve()), "--include-ignored"]
+        if args.test_binary else
+        ["cargo", "--config", "profile.test.package.ibis-office-xlsx.incremental=false",
+         "--config", "profile.test.package.ibis-office-xlsx.debug=0",
+         "test", "--locked", "-p", "ibis-office-xlsx", "--lib", "--", "--include-ignored"]
+    )
     for label, profile in zip(("Mac", "Windows"), profiles):
         print(f"Comparing saved {label} results with the local runtime", flush=True)
         subprocess.run(
-            ["cargo", "--config", "profile.test.package.ibis-office-xlsx.incremental=false",
-             "--config", "profile.test.package.ibis-office-xlsx.debug=0",
-             "test", "--locked", "-p", "ibis-office-xlsx", "--lib", "--", "--include-ignored"],
+            command,
             env={**env, **profile, "IBIS_VBA_MAC_MONTHS_DIR": months},
             cwd=ROOT,
             check=True,
