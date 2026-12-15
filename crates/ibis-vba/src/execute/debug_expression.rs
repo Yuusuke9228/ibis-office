@@ -70,6 +70,19 @@ impl<'a> DebugExpressionContext<'a> {
             Expression::Text(text) => (Value::Text(text.clone()), false),
             Expression::Name(name) => self.name(name)?,
             Expression::Call(name, arguments)
+                if inspection_function(name) && self.binding(name).is_none()
+                    && !self.module.procedures.iter().any(|item| item.name == *name) =>
+            {
+                (self.inspect_function(name, arguments)?, false)
+            }
+            Expression::Member { object, name, arguments }
+                if inspection_function(name)
+                    && matches!(object.as_ref(), Expression::Name(library)
+                        if library == "vba" && self.binding(library).is_none()) =>
+            {
+                (self.inspect_function(name, arguments)?, false)
+            }
+            Expression::Call(name, arguments)
                 if matches!(name.as_str(), "lbound" | "ubound") && self.binding(name).is_none() =>
             {
                 (self.array_bound(arguments, name == "ubound")?, false)
@@ -217,6 +230,39 @@ impl<'a> DebugExpressionContext<'a> {
         Ok((value, variant))
     }
 
+    fn inspect_function(&self, name: &str, arguments: &[Expression]) -> Result<Value, String> {
+        let [argument] = arguments else {
+            return Err(display_fault((450, "Wrong number of arguments")));
+        };
+        let mut operand = argument;
+        while let Expression::Group(inner) = operand {
+            operand = inner;
+        }
+        let value = match operand {
+            Expression::Name(id) if self.binding(Type::identifier_suffix(id).0).is_some() => {
+                let (base, suffix) = Type::identifier_suffix(id);
+                read_binding(self.binding(base).unwrap(), base, suffix, true)?.0
+            }
+            Expression::Member { object, name, arguments } if arguments.is_empty() => {
+                self.stored_member(object, name, true)?.0
+            }
+            _ => self.scalar(operand)?.0,
+        };
+        if matches!(value, Value::Instance(_) | Value::Object(_)) {
+            return Err("Debugger cannot evaluate an object's default member".into());
+        }
+        Ok(match name {
+            "typename" => Value::Text(super::stored_type_name(&value).ok_or("Unknown type")?),
+            "vartype" => Value::Integer(value.type_code()),
+            "isarray" => Value::Boolean(matches!(value, Value::Array(_))),
+            "isempty" => Value::Boolean(value == Value::Empty),
+            "isnull" => Value::Boolean(value == Value::Null),
+            "ismissing" => Value::Boolean(value == Value::Missing),
+            "iserror" => Value::Boolean(matches!(value, Value::Error(_) | Value::Missing)),
+            _ => unreachable!("checked inspection function"),
+        })
+    }
+
     fn array_bound(&self, arguments: &[Expression], upper: bool) -> Result<Value, String> {
         let (array, dimension) = match arguments {
             [array] | [array, Expression::Omitted] => (array, 1),
@@ -314,6 +360,10 @@ fn parse(source: &str) -> Result<Expression, String> {
     let tokens = tokenize(source).map_err(|error| error.to_string())?;
     let (end, tokens) = tokens.split_last().expect("tokenizer always emits EOF");
     standalone_expression(tokens, end).map_err(|error| error.to_string())
+}
+
+fn inspection_function(name: &str) -> bool {
+    matches!(name, "typename" | "vartype" | "isarray" | "isempty" | "isnull" | "ismissing" | "iserror")
 }
 
 fn read_binding(

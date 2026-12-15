@@ -532,6 +532,32 @@ pub trait Debugger {
     }
 }
 
+// Host handles require a callback and cannot be inspected by a paused watch.
+fn stored_type_name(value: &Value) -> Option<String> {
+    let name = match value {
+        Value::Empty => "Empty",
+        Value::Null => "Null",
+        Value::Missing | Value::Error(_) => "Error",
+        Value::Array(array) => return Some(array.type_name()),
+        Value::Nothing => "Nothing",
+        Value::Byte(_) => "Byte",
+        Value::Integer(_) => "Integer",
+        Value::Long(_) => "Long",
+        Value::LongLong(_) => "LongLong",
+        Value::Single(_) => "Single",
+        Value::Double(_) => "Double",
+        Value::Date(_) => "Date",
+        Value::Currency(_) => "Currency",
+        Value::Decimal(_) => "Decimal",
+        Value::Boolean(_) => "Boolean",
+        Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => "String",
+        Value::Instance(instance) => instance.0.type_name.as_ref(),
+        Value::Record(record) => record.name(),
+        Value::Object(_) => return None,
+    };
+    Some(name.to_owned())
+}
+
 fn watched_value_eq(previous: &Value, current: &Value) -> bool {
     match (previous, current) {
         (Value::Single(a), Value::Single(b)) if a.is_nan() && b.is_nan() => a.to_bits() == b.to_bits(),
@@ -7129,27 +7155,10 @@ impl Run<'_> {
             Intrinsic::IsArray => Ok(Value::Boolean(matches!(value, Value::Array(_)))),
             Intrinsic::TypeName => {
                 let name = match &value {
-                    Value::Empty => "Empty",
-                    Value::Null => "Null",
-                    Value::Missing | Value::Error(_) => "Error",
-                    Value::Array(array) => return Ok(Value::Text(array.type_name())),
-                    Value::Nothing => "Nothing",
-                    Value::Byte(_) => "Byte",
-                    Value::Integer(_) => "Integer",
-                    Value::Long(_) => "Long",
-                    Value::LongLong(_) => "LongLong",
-                    Value::Single(_) => "Single",
-                    Value::Double(_) => "Double",
-                    Value::Date(_) => "Date",
-                    Value::Currency(_) => "Currency",
-                    Value::Decimal(_) => "Decimal",
-                    Value::Boolean(_) => "Boolean",
-                    Value::Text(_) | Value::Utf16(_) | Value::ByteString(_) => "String",
-                    Value::Instance(instance) => instance.0.type_name.as_ref(),
-                    Value::Record(record) => record.name(),
-                    Value::Object(handle) => self.host.object_type_name(*handle).unwrap_or("Unknown"),
+                    Value::Object(handle) => self.host.object_type_name(*handle).unwrap_or("Unknown").to_owned(),
+                    _ => stored_type_name(&value).expect("non-host type"),
                 };
-                Ok(Value::Text(name.into()))
+                Ok(Value::Text(name))
             }
             Intrinsic::VarType => {
                 let value = match value {

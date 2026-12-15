@@ -1699,6 +1699,14 @@ End Sub"#;
             ("VBA.UBound(values, 1 + 1)", "6"),
             ("values(LBound(values), UBound(values, 2))", "9"),
             ("UBound(item)", "0"),
+            ("VBA.TypeName(values)", "\"Integer()\""),
+            ("VarType(values)", "8194"),
+            ("IsArray(item)", "True"),
+            ("IsArray(item(0))", "False"),
+            ("IsEmpty(Empty)", "True"),
+            ("IsNull(Null)", "True"),
+            ("IsMissing(Empty)", "False"),
+            ("VBA.IsError(1 + 2)", "False"),
         ] {
             assert!(run.evaluate(expression.into()));
             assert!(
@@ -1710,6 +1718,10 @@ End Sub"#;
             assert!(
                 matches!(next(), DebugMessage::Expression { result: Err(error), .. } if error.starts_with("VBA error 9"))
             );
+        }
+        for expression in ["IsArray(SideEffect())", "TypeName(item(0), 1)", "VarType(Unknown)"] {
+            assert!(run.evaluate(expression.into()));
+            assert!(matches!(next(), DebugMessage::Expression { result: Err(_), .. }));
         }
         assert!(run.evaluate("values(SideEffect(), 6)".into()));
         assert!(matches!(
