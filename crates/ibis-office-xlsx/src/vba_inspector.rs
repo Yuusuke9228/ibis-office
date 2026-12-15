@@ -3170,6 +3170,7 @@ impl SlideEditor {
                             &module.name,
                             form::ControlTarget::Root(site.name.clone()),
                             has_picture,
+                            design.control_picture_position(objects, panel.form_site),
                             cx,
                         ));
                     }

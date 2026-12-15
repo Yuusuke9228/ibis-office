@@ -1255,6 +1255,18 @@ End Sub"#;
             assert_eq!(layout.control_picture_state(&changed.objects, index), Some(true));
             let form = layout.instantiate("Preview", &changed.objects).unwrap();
             assert_eq!(form.controls[index].editing.caption_picture.as_ref().unwrap().pixel_size, (3, 2));
+            assert!(layout.edit_picture_position(&changed.objects, &target, 13).is_err());
+            for position in 0..=12 {
+                let aligned = layout.edit_picture_position(&changed.objects, &target, position).unwrap();
+                let view = FormDesign::read(aligned.design).unwrap();
+                assert_eq!(view.control_picture_position(&aligned.objects, index), Some(position));
+                let preview = view.instantiate("Preview", &aligned.objects).unwrap();
+                let editing = &preview.controls[index].editing;
+                assert_eq!(editing.picture_position.unwrap_or(7), position);
+                assert_eq!(editing.caption_picture.as_ref().unwrap().pixel_size, (3, 2));
+                let reset = view.edit_picture_position(&aligned.objects, &target, 7).unwrap();
+                assert_eq!(reset.objects, changed.objects);
+            }
             let same = layout.edit_picture(&changed.objects, &target, Some(&bitmap())).unwrap();
             assert_eq!(same.objects, changed.objects);
             let cleared = layout.edit_picture(&changed.objects, &target, None).unwrap();

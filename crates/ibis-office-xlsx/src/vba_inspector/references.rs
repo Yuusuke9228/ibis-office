@@ -851,6 +851,16 @@ const EXCEL_ENUMS: Enumerations = &[
     ]),
 ];
 
+pub(super) const PICTURE_POSITIONS: &[(&str, i32)] = &[
+    ("fmPicturePositionLeftTop", 0), ("fmPicturePositionLeftCenter", 1),
+    ("fmPicturePositionLeftBottom", 2), ("fmPicturePositionRightTop", 3),
+    ("fmPicturePositionRightCenter", 4), ("fmPicturePositionRightBottom", 5),
+    ("fmPicturePositionAboveLeft", 6), ("fmPicturePositionAboveCenter", 7),
+    ("fmPicturePositionAboveRight", 8), ("fmPicturePositionBelowLeft", 9),
+    ("fmPicturePositionBelowCenter", 10), ("fmPicturePositionBelowRight", 11),
+    ("fmPicturePositionCenter", 12),
+];
+
 const FORMS_ENUMS: Enumerations = &[
     ("fmBackStyle", &[("fmBackStyleTransparent", 0), ("fmBackStyleOpaque", 1)]),
     ("fmBorderStyle", &[("fmBorderStyleNone", 0), ("fmBorderStyleSingle", 1)]),
@@ -896,15 +906,7 @@ const FORMS_ENUMS: Enumerations = &[
         ("fmIMEModeKatakanaHalf", 6), ("fmIMEModeAlphaFull", 7), ("fmIMEModeAlpha", 8),
         ("fmIMEModeHangulFull", 9), ("fmIMEModeHangul", 10),
     ]),
-    ("fmPicturePosition", &[
-        ("fmPicturePositionLeftTop", 0), ("fmPicturePositionLeftCenter", 1),
-        ("fmPicturePositionLeftBottom", 2), ("fmPicturePositionRightTop", 3),
-        ("fmPicturePositionRightCenter", 4), ("fmPicturePositionRightBottom", 5),
-        ("fmPicturePositionAboveLeft", 6), ("fmPicturePositionAboveCenter", 7),
-        ("fmPicturePositionAboveRight", 8), ("fmPicturePositionBelowLeft", 9),
-        ("fmPicturePositionBelowCenter", 10), ("fmPicturePositionBelowRight", 11),
-        ("fmPicturePositionCenter", 12),
-    ]),
+    ("fmPicturePosition", PICTURE_POSITIONS),
     ("fmTransitionEffect", &[
         ("fmTransitionEffectNone", 0), ("fmTransitionEffectCoverUp", 1),
         ("fmTransitionEffectCoverRightUp", 2), ("fmTransitionEffectCoverRight", 3),

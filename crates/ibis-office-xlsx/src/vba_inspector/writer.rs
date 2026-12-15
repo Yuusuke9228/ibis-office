@@ -1459,6 +1459,9 @@ pub(super) fn edit_form_controls(
         return finish_form_edit(file);
     }
     let object_edit = match edit {
+        super::form::ControlEdit::PicturePosition { target, position } => {
+            Some(original.edit_picture_position(objects, target, *position)?)
+        }
         super::form::ControlEdit::Picture { target, bytes } => {
             Some(original.edit_picture(objects, target, bytes.as_deref())?)
         }
@@ -1665,6 +1668,7 @@ pub(super) fn edit_form_controls(
         super::form::ControlEdit::NestedGeometry { .. }
         | super::form::ControlEdit::RemoveNested { .. }
         | super::form::ControlEdit::NestedText { .. }
+        | super::form::ControlEdit::PicturePosition { .. }
         | super::form::ControlEdit::Picture { .. }
         | super::form::ControlEdit::ColumnHeads { .. }
         | super::form::ControlEdit::CaptionWrap { .. }

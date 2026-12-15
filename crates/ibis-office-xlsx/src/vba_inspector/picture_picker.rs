@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{Disableable as _, h_flex};
 use gpui_kit::*;
 
@@ -12,6 +13,7 @@ pub(super) fn render(
     module: &str,
     target: ControlTarget,
     has_picture: bool,
+    position: Option<u8>,
     cx: &mut Context<SlideEditor>,
 ) -> impl IntoElement {
     let module = module.to_owned();
@@ -82,6 +84,41 @@ pub(super) fn render(
                         .detach();
                     })),
             );
+    }
+    if let Some(current) = position {
+        use crate::shell::chrome::{MenuItem, fill_menu};
+        let owner = cx.entity().downgrade();
+        let module = module.clone();
+        let target = target.clone();
+        actions = actions.child(
+            action_button("vba-form-picture-position")
+                .label(format!("PicturePosition = {current}"))
+                .dropdown_menu(move |menu, window, cx| {
+                    let items: Vec<_> = super::references::PICTURE_POSITIONS
+                        .iter()
+                        .map(|&(name, value)| {
+                            let module = module.clone();
+                            let target = target.clone();
+                            MenuItem::new(name, format!("{value} - {name}"))
+                                .on(move |this, window, cx| {
+                                    this.save_vba_project_copy(
+                                        ProjectCopyEdit::EditFormControls(
+                                            module.clone(),
+                                            ControlEdit::PicturePosition {
+                                                target: target.clone(),
+                                                position: value as u8,
+                                            },
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .into()
+                        })
+                        .collect();
+                    fill_menu(menu, &items, &owner, window, cx)
+                }),
+        );
     }
     actions.child(
         action_button("vba-form-clear-image")

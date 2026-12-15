@@ -310,6 +310,7 @@ pub(super) enum ControlEdit {
         child: String,
         text: String,
     },
+    PicturePosition { target: ControlTarget, position: u8 },
     Picture {
         target: ControlTarget,
         bytes: Option<Vec<u8>>,
@@ -500,6 +501,7 @@ pub(super) struct ChildGeometry<'a> {
     pub text: Option<String>,
     pub text_box: bool,
     pub picture: Option<bool>,
+    pub picture_position: Option<u8>,
     pub site_text: Option<(&'a str, &'a str)>,
     pub source: Option<(SiteBinding, &'a str)>,
     pub visible: Option<bool>,
@@ -1615,6 +1617,7 @@ impl FormDesign {
                     text,
                     text_box: site.kind == 23,
                     picture: design.control_picture_state(objects, index),
+                    picture_position: design.control_picture_position(objects, index),
                     site_text,
                     source: design.site_source(index),
                     visible: design.site_flag(index, SiteFlag::Visible),
@@ -1688,6 +1691,43 @@ impl FormDesign {
             parent_id: parent.id,
             design: (design != layout.bytes).then_some(design),
             objects: (updated_objects != objects).then_some(updated_objects),
+        })
+    }
+
+    pub(super) fn control_picture_position(&self, objects: &[u8], index: usize) -> Option<u8> {
+        let range = self.streamed_object(objects, index).ok()?;
+        let mut record = Reader::new(&objects[range]).record(0x0200).ok()?;
+        let (mask, raw, bit) = match self.sites.get(index)?.kind {
+            17 => {
+                let (mask, values) = record.fields(&COMMAND_FIELDS).ok()?;
+                (mask, values[4], 4)
+            }
+            21 => {
+                let (mask, values) = record.fields(&LABEL_FIELDS).ok()?;
+                (mask, values[4], 4)
+            }
+            26..=28 => {
+                let (mask, _, values) = read_morph_fields(&mut record).ok()?;
+                (mask, values[24], 24)
+            }
+            _ => return None,
+        };
+        if mask & (1 << bit) == 0 { Some(7) } else { picture_position(raw) }
+    }
+
+    pub(super) fn edit_picture_position(
+        &self,
+        objects: &[u8],
+        target: &ControlTarget,
+        position: u8,
+    ) -> Result<ControlObjectChange, String> {
+        let code = PICTURE_POSITIONS.get(usize::from(position)).ok_or_else(invalid)?;
+        let value = (position != 7).then_some(code.to_le_bytes());
+        self.edit_target_object(objects, target, |kind, bytes| match kind {
+            17 => write_optional_field(bytes, &COMMAND_FIELDS, 4, value),
+            21 => write_optional_field(bytes, &LABEL_FIELDS, 4, value),
+            26..=28 => write_optional_field(bytes, &MORPH_FIELDS, 24, value),
+            _ => Err("Control does not support PicturePosition".into()),
         })
     }
 
@@ -3348,17 +3388,26 @@ fn write_optional_word(
     target: usize,
     key: u16,
 ) -> Result<Vec<u8>, String> {
+    write_optional_field(bytes, fields, target, (key != 0).then_some(key.to_le_bytes()))
+}
+
+fn write_optional_field<const N: usize>(
+    bytes: &[u8],
+    fields: &[usize],
+    target: usize,
+    value: Option<[u8; N]>,
+) -> Result<Vec<u8>, String> {
     let mut record = Reader::new(bytes).record(0x0200)?;
     // MorphData has a second mask word, including the GroupName string descriptor.
     let mut old_mask = u64::from(record.word(4)?);
     if fields.len() > 32 {
         old_mask |= u64::from(record.word(4)?) << 32;
     }
-    if old_mask >> fields.len() != 0 || fields.get(target) != Some(&2) {
+    if old_mask >> fields.len() != 0 || fields.get(target) != Some(&N) {
         return Err(invalid());
     }
     let target_bit = 1_u64 << target;
-    let mask = if key == 0 { old_mask & !target_bit } else { old_mask | target_bit };
+    let mask = if value.is_none() { old_mask & !target_bit } else { old_mask | target_bit };
     let mut edited = bytes[..4 + record.cursor].to_vec();
     edited[4..].copy_from_slice(&mask.to_le_bytes()[..record.cursor]);
     for (index, &width) in fields.iter().enumerate() {
@@ -3373,9 +3422,9 @@ fn write_optional_word(
         };
         if mask == old_mask && index == target {
             let mut copy = bytes.to_vec();
-            if key != 0 {
+            if let Some(value) = value {
                 let end = 4 + record.cursor;
-                copy[end - 2..end].copy_from_slice(&key.to_le_bytes());
+                copy[end - N..end].copy_from_slice(&value);
             }
             return Ok(copy);
         }
@@ -3384,7 +3433,7 @@ fn write_optional_word(
         }
         preserve_field_padding(&mut edited, width, padding);
         if index == target {
-            edited.extend_from_slice(&key.to_le_bytes());
+            edited.extend_from_slice(&value.ok_or_else(invalid)?);
         } else {
             edited.extend_from_slice(data);
         }
@@ -3905,12 +3954,14 @@ fn read_morph_control(
 
 // MS-OFORMS 2.5.64.1 stores a pair of alignment points, not the
 // ordinal exposed through the MSForms PicturePosition property.
-fn picture_position(raw: u32) -> Option<u8> {
-    [
+const PICTURE_POSITIONS: [u32; 13] = [
         0x00020000, 0x00050003, 0x00080006, 0x00000002, 0x00030005, 0x00060008,
         0x00060000, 0x00070001, 0x00080002, 0x00000006, 0x00010007, 0x00020008,
         0x00040004,
-    ].iter().position(|&value| value == raw).map(|index| index as u8)
+];
+
+fn picture_position(raw: u32) -> Option<u8> {
+    PICTURE_POSITIONS.iter().position(|&value| value == raw).map(|index| index as u8)
 }
 
 fn caption_picture_field(class: u16) -> Option<(&'static [usize], usize)> {

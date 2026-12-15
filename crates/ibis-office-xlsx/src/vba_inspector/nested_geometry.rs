@@ -342,6 +342,7 @@ pub(super) fn render(
                 child: child.name.to_owned(),
             },
             has_picture,
+            child.picture_position,
             cx,
         ));
     }
