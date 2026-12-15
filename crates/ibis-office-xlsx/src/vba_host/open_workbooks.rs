@@ -50,6 +50,162 @@ pub(super) const OPEN_PARAMETERS: &[&str] = &[
     "corruptload",
 ];
 pub(super) const CLOSE_PARAMETERS: &[&str] = &["savechanges", "filename", "routeworkbook"];
+pub(super) const OPEN_TEXT_PARAMETERS: &[&str] = &[
+    "filename",
+    "origin",
+    "startrow",
+    "datatype",
+    "textqualifier",
+    "consecutivedelimiter",
+    "tab",
+    "semicolon",
+    "comma",
+    "space",
+    "other",
+    "otherchar",
+    "fieldinfo",
+    "textvisuallayout",
+    "decimalseparator",
+    "thousandsseparator",
+    "trailingminusnumbers",
+    "local",
+];
+const XL_CSV: i32 = 6;
+const XL_CURRENT_PLATFORM_TEXT: i32 = -4158;
+
+/// How a text file becomes the sheet of a workbook: its records, read as typed cell input.
+struct TextImport {
+    format: i32,
+    encoding: ibis_formats::csv::TextEncoding,
+    split: crate::text_columns::Split,
+    start: usize,
+    fields: std::collections::BTreeMap<usize, crate::import_text::ColumnType>,
+    numbers: Option<ibis_calc::input::ImportNumberOptions>,
+}
+
+fn text_encoding(origin: Option<&Value>) -> Result<ibis_formats::csv::TextEncoding, HostError> {
+    use ibis_formats::csv::TextEncoding;
+    match range_geometry_argument(origin)? {
+        None | Some(2) => Ok(TextEncoding::Auto),
+        Some(932) => Ok(TextEncoding::ShiftJis),
+        Some(65001) => Ok(TextEncoding::Utf8),
+        Some(1200) => Ok(TextEncoding::Utf16),
+        _ => Err(HostError::new(1004, "Unsupported text Origin or code page")),
+    }
+}
+
+fn text_workbook(bytes: &[u8], path: &Path, import: &TextImport) -> Result<Vec<u8>, HostError> {
+    use crate::{import_text::ColumnType, text_columns::Split};
+    use ibis_calc::input::{Typed, parse_date_in_order, parse_imported, parse_imported_with_numbers};
+    use ibis_doc_model::CellValue;
+    let failed = |error: ibis_formats::Error| HostError::new(1004, error.to_string());
+    let text = ibis_formats::csv::decode_as(bytes, import.encoding).map_err(failed)?;
+    if text.len() > super::MAX_CELL_TEXT_BYTES || text.contains('\0') {
+        return Err(HostError::new(1004, "Invalid or oversized text workbook"));
+    }
+    let mut rows = Vec::new();
+    let mut columns = Vec::new();
+    let mut count = 0usize;
+    let types: Vec<_> = import.fields.values().copied().collect();
+    let mut append = |parts: Vec<String>| -> Result<(), HostError> {
+        count += parts.len();
+        if count > super::MAX_RANGE_INSPECT_CELLS as usize || parts.len() > MAX_COLUMN as usize + 1 {
+            return Err(HostError::new(1004, "Text workbook exceeds import limits"));
+        }
+        let mut row = Vec::new();
+        for (index, part) in parts.into_iter().enumerate() {
+            // OpenText sorts sparse FieldInfo pairs and applies them consecutively.
+            // Range.TextToColumns has a separate positional mapping.
+            let kind = types.get(index).copied().unwrap_or(ColumnType::Standard);
+            if kind == ColumnType::Skip {
+                continue;
+            }
+            if part.encode_utf16().take(32768).count() > 32767 {
+                return Err(HostError::new(1004, "Imported field exceeds the cell text limit"));
+            }
+            if row.len() == columns.len() {
+                columns.push(kind);
+            }
+            row.push(part);
+        }
+        rows.push(row);
+        Ok(())
+    };
+    match &import.split {
+        Split::Fixed(breaks) => {
+            let detected;
+            let breaks = if breaks.is_empty() && import.fields.is_empty() {
+                detected = ibis_formats::csv::detect_fixed_breaks(&text, import.start);
+                &detected
+            } else { breaks };
+            for line in text.lines().skip(import.start - 1) {
+                append(ibis_formats::csv::split_fixed(line, breaks))?;
+            }
+        }
+        Split::Delimited { delimiters, consecutive, quote } => {
+            let mut fields = Vec::new();
+            let mut field = String::new();
+            let mut chars = text.chars().peekable();
+            let mut quoted = false;
+            let mut separator = false;
+            let mut record = 1;
+            let mut pending = false;
+            while let Some(c) = chars.next() {
+                pending = true;
+                if Some(c) == *quote && (quoted || field.is_empty()) {
+                    if quoted && chars.peek() == Some(&c) {
+                        field.push(c);
+                        chars.next();
+                    } else {
+                        quoted = !quoted;
+                    }
+                } else if !quoted && matches!(c, '\n' | '\r') {
+                    if c == '\r' && chars.peek() == Some(&'\n') { chars.next(); }
+                    fields.push(std::mem::take(&mut field));
+                    if record >= import.start { append(std::mem::take(&mut fields))?; }
+                    fields.clear();
+                    record += 1;
+                    pending = false;
+                } else if !quoted && delimiters.contains(&c) {
+                    if !separator || !consecutive {
+                        if fields.len() >= MAX_COLUMN as usize {
+                            return Err(HostError::new(1004, "Too many imported columns"));
+                        }
+                        fields.push(std::mem::take(&mut field));
+                    }
+                    separator = true;
+                    continue;
+                } else {
+                    field.push(c);
+                }
+                separator = false;
+            }
+            if pending && record >= import.start {
+                fields.push(field);
+                append(fields)?;
+            }
+        }
+    }
+    let stem = path.file_stem().and_then(|value| value.to_str()).unwrap_or("Sheet1");
+    let sheet: String = stem.chars().filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')).take(31).collect();
+    ibis_formats::csv::workbook_from_records(&rows, if sheet.is_empty() { "Sheet1" } else { &sheet }, None, |column, field| {
+        match columns[column] {
+            ColumnType::Text => Typed::Value(CellValue::Text(field.into()), Some("@")),
+            ColumnType::Date(order) => parse_date_in_order(field, order, false)
+                .map_or_else(|| Typed::Value(CellValue::Text(field.into()), Some("@")),
+                    |serial| Typed::Value(CellValue::Number(serial), Some("yyyy/m/d"))),
+            _ => import.numbers.map_or_else(|| parse_imported(field, false),
+                |numbers| parse_imported_with_numbers(field, false, numbers)),
+        }
+    }).map_err(failed)
+}
+
+fn text_delimiter(value: &Value) -> Result<char, HostError> {
+    match value {
+        Value::Text(text) => text.chars().next().ok_or_else(|| HostError::new(1004, "The delimiter character is empty")),
+        _ => Err(HostError::new(13, "The delimiter must be a string")),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct OpenWorkbooks {
@@ -266,6 +422,11 @@ impl OpenWorkbooks {
             _ => return Err(HostError::new(13, "FileName must be a string")),
         };
         let extension = Path::new(name).extension().and_then(|value| value.to_str());
+        let text_format = extension.and_then(|value| match value.to_ascii_lowercase().as_str() {
+            "csv" => Some(XL_CSV),
+            "txt" | "prn" | "tsv" => Some(XL_CURRENT_PLATFORM_TEXT),
+            _ => None,
+        });
         let template = extension.is_some_and(|value| {
             value.eq_ignore_ascii_case("xltx") || value.eq_ignore_ascii_case("xltm")
         });
@@ -273,7 +434,7 @@ impl OpenWorkbooks {
             if !address_flag(arguments.get(9), false)? {
                 return Err(HostError::new(1004, "Opening a template requires Editable:=True"));
             }
-        } else if !extension.is_some_and(|value| {
+        } else if text_format.is_none() && !extension.is_some_and(|value| {
             value.eq_ignore_ascii_case("xlsx") || value.eq_ignore_ascii_case("xlsm")
         }) {
             return Err(HostError::new(1004, "Expected an Excel workbook or template package"));
@@ -286,9 +447,29 @@ impl OpenWorkbooks {
                 "Workbooks.Open requires read-only access with no link updates",
             ));
         }
+        // Format: 1 tabs, 2 commas, 3 spaces, 4 semicolons, 5 none, 6 the Delimiter character.
+        let mut delimiter = text_format.map(|format| if format == XL_CSV { ',' } else { '\t' });
         for (index, value) in arguments.iter().enumerate().skip(3) {
             match (index, value) {
                 (_, Value::Missing) => {}
+                (3, _) if text_format.is_some() => {
+                    delimiter = match range_geometry_argument(Some(value))? {
+                        Some(1) => Some('\t'),
+                        Some(2) => Some(','),
+                        Some(3) => Some(' '),
+                        Some(4) => Some(';'),
+                        Some(5) => Some('\0'),
+                        Some(6) => match arguments.get(8) {
+                            Some(delimiter @ Value::Text(_)) => Some(text_delimiter(delimiter)?),
+                            _ => return Err(HostError::new(1004, "Format 6 requires a Delimiter character")),
+                        },
+                        _ => return Err(HostError::new(1004, "Invalid text file Format")),
+                    };
+                }
+                (7, _) if text_format.is_some() => {}
+                (8, _) if text_format.is_some() => {
+                    text_delimiter(value)?;
+                }
                 (6, _) => {
                     address_flag(Some(value), false)?;
                 }
@@ -306,6 +487,85 @@ impl OpenWorkbooks {
                 }
             }
         }
+        let import = if let Some(format) = text_format {
+            Some(TextImport {
+                format,
+                encoding: text_encoding(arguments.get(7))?,
+                split: crate::text_columns::Split::Delimited {
+                    delimiters: delimiter.into_iter().collect(), quote: Some('"'), consecutive: false,
+                },
+                start: 1,
+                fields: Default::default(),
+                numbers: None,
+            })
+        } else { None };
+        self.open_file(workbook_path, name, template, import)
+    }
+
+    /// `Workbooks.OpenText`: a delimited or fixed-width text file as a new read-only workbook of one sheet.
+    pub(super) fn open_text(
+        &mut self,
+        workbook_path: Option<&str>,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        if arguments.len() > OPEN_TEXT_PARAMETERS.len() {
+            return Err(HostError::new(450, "Too many Workbooks.OpenText arguments"));
+        }
+        let present = |index: usize| arguments.get(index).filter(|value| **value != Value::Missing);
+        let name = match present(0) {
+            None => return Err(HostError::new(449, "FileName is required")),
+            Some(Value::Text(name)) => name,
+            _ => return Err(HostError::new(13, "FileName must be a string")),
+        };
+        let start_row = match range_geometry_argument(present(2))? {
+            None => 1,
+            Some(row @ 1..=1_048_576) => row as usize,
+            Some(_) => return Err(HostError::new(1004, "Invalid StartRow")),
+        };
+        let fixed = match range_geometry_argument(present(3))? {
+            None | Some(1) => false,
+            Some(2) => true,
+            Some(_) => return Err(HostError::new(1004, "Invalid DataType")),
+        };
+        use super::range_text_columns;
+        use crate::text_columns::Split;
+        let fields = range_text_columns::field_info(present(12), fixed, false)?;
+        let split = if fixed {
+            if fields.first_key_value().is_some_and(|(&position, _)| position != 0) {
+                return Err(HostError::new(1004, "Fixed-width FieldInfo must start at zero"));
+            }
+            Split::Fixed(fields.keys().skip(1).copied().collect())
+        } else {
+            let mut split = range_text_columns::delimited(arguments.get(2..).unwrap_or_default())?;
+            if let Split::Delimited { delimiters, .. } = &mut split
+                && delimiters.is_empty() && (6..=10).all(|index| present(index).is_none())
+            {
+                delimiters.push('\t');
+            }
+            split
+        };
+        if present(13).is_some() || address_flag(present(17), false)? {
+            return Err(HostError::new(1004, "Unsupported OpenText layout or local settings"));
+        }
+        let numbers = range_text_columns::number_options(arguments.get(3..).unwrap_or_default(), None)?;
+        let encoding = text_encoding(present(1))?;
+        let format = if Path::new(name).extension().is_some_and(|value| value.eq_ignore_ascii_case("csv")) {
+            XL_CSV
+        } else {
+            XL_CURRENT_PLATFORM_TEXT
+        };
+        self.open_file(workbook_path, name, false, Some(TextImport {
+            format, split, fields, start: start_row, numbers, encoding,
+        }))
+    }
+
+    fn open_file(
+        &mut self,
+        workbook_path: Option<&str>,
+        name: &str,
+        template: bool,
+        import: Option<TextImport>,
+    ) -> Result<Value, HostError> {
         let path = workbook_input::qualified_path(workbook_path, name)?;
         if self.books.iter().any(|(_, book)| book.path == path) {
             return Err(HostError::new(1004, "Workbook is already open"));
@@ -332,6 +592,10 @@ impl OpenWorkbooks {
         }
         let (path, bytes) =
             workbook_input::read_sibling(workbook_path, &path.to_string_lossy(), MAX_BOOK_BYTES)?;
+        let bytes = match &import {
+            Some(import) => text_workbook(&bytes, &path, import)?,
+            None => bytes,
+        };
         // Open only OOXML packages here. Text import and legacy converters have distinct options.
         if !bytes.starts_with(b"PK\x03\x04") {
             return Err(HostError::new(
@@ -346,7 +610,10 @@ impl OpenWorkbooks {
         {
             return Err(HostError::new(1004, "The file is not an Excel workbook"));
         }
-        let file_format = workbook_input::file_format(Some(&opened.source));
+        let file_format = match &import {
+            Some(import) => Ok(import.format),
+            None => workbook_input::file_format(Some(&opened.source)),
+        };
         if template && !matches!(&file_format, Ok(53 | 54)) {
             return Err(HostError::new(1004, "The file is not an Excel template"));
         }
@@ -356,7 +623,7 @@ impl OpenWorkbooks {
             object,
             OpenBook {
                 identity: Arc::new(()),
-                previous: None,
+                previous: self.active,
                 temporary: false,
                 modified: false,
                 active_tab: None,
@@ -372,6 +639,9 @@ impl OpenWorkbooks {
                 model: Arc::new(opened.presentation),
             },
         ));
+        if import.is_some() {
+            self.active = Some(object);
+        }
         Ok(Value::Object(object))
     }
 
@@ -3141,6 +3411,152 @@ End Sub"#);
 "#,
             &["$C$5"],
         );
+    }
+
+    #[test]
+    fn vba_text_import_native_probe() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = std::env::var_os("IBIS_VBA_TEXT_IMPORT_PROBE_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| directory.path().join("TextProbe.xlsm"));
+        let root = std::fs::canonicalize(path.parent().unwrap()).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            use std::io::Write;
+            std::fs::File::create_new(root.join(name)).unwrap().write_all(bytes).unwrap();
+        };
+        write("ParityFields.txt", b"skip\r\n001;;'a;b'|omit;1.234,5-\r\n002;;'a''b'|omit;30\r\n");
+        write("ParityFixed.txt", b"007ABC2024/02/29\r\n");
+        write("Parity932.txt", &[0x93, 0xfa, 0x96, 0x7b]);
+        write("ParityCsv.csv", b"name,qty\r\napples,3\r\n");
+        let source = r#"
+Public Sub ReadTextProbe()
+    Dim path As String, results As Worksheet, wb As Workbook
+    On Error GoTo Failed
+    Set results = ThisWorkbook.Worksheets(1)
+    path = ThisWorkbook.Path & Application.PathSeparator
+    Workbooks.OpenText FileName:=path & "ParityFields.txt", StartRow:=2, Origin:=65001, Semicolon:=True, Other:=True, OtherChar:="|", ConsecutiveDelimiter:=True, TextQualifier:=xlTextQualifierSingleQuote, FieldInfo:=Array(Array(1, xlTextFormat), Array(3, xlSkipColumn)), DecimalSeparator:=",", ThousandsSeparator:=".", TrailingMinusNumbers:=True
+    results.Range("A1") = "id:" & ActiveSheet.Range("A1").Value2
+    results.Range("A2") = ActiveSheet.Range("B1").Value2
+    results.Range("A3") = ActiveSheet.Range("B2").Value2
+    results.Range("A4") = ActiveSheet.Range("C1").Value2
+    ActiveWorkbook.Close False
+    Workbooks.OpenText path & "ParityFixed.txt", DataType:=xlFixedWidth, FieldInfo:=Array(Array(0, xlTextFormat), Array(3, xlSkipColumn), Array(6, xlYMDFormat))
+    results.Range("A5") = "id:" & ActiveSheet.Range("A1").Value2
+    results.Range("A6") = ActiveSheet.Range("B1").Value2
+    ActiveWorkbook.Close False
+    Workbooks.OpenText path & "Parity932.txt", Origin:=932
+    results.Range("A7") = ActiveSheet.Range("A1").Value2
+    ActiveWorkbook.Close False
+    Set wb = Workbooks.Open(path & "ParityCsv.csv", ReadOnly:=True)
+    results.Range("A8") = ActiveWorkbook.Name
+    results.Range("A9") = wb.Worksheets(1).Range("B2").Value2
+    wb.Close False
+    Exit Sub
+Failed:
+    results.Range("A10") = Err.Number
+End Sub
+"#;
+        let blank = ibis_formats::open(ibis_formats::blank_file(ibis_formats::Kind::Workbook).unwrap()).unwrap();
+        crate::vba_inspector::save_new_project_copy(&blank.source, &blank.presentation, source, &path).unwrap();
+        let mut document = ibis_doc_model::Document::new(blank.presentation);
+        document.set_file(Some(path.to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        super::super::run_workbook_macro(&mut document, sheet, source, "ReadTextProbe", &[]).unwrap();
+        let read = |book: &ibis_doc_model::Presentation| {
+            let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&book.slides[0]).unwrap();
+            std::array::from_fn::<_, 10, _>(|row| sheet.cell(row as u32, 0)
+                .map_or(ibis_doc_model::CellValue::Empty, |cell| cell.value.clone()))
+        };
+        let result = read(document.presentation());
+        if let Some(path) = std::env::var_os("IBIS_VBA_TEXT_IMPORT_EXCEL_RESULT") {
+            let native = ibis_formats::open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(&native.presentation), result);
+        }
+        use ibis_doc_model::CellValue::{Empty, Number, Text};
+        assert_eq!(result, [
+            Text("id:001".into()), Text("omit".into()), Text("omit".into()), Number(-1234.5),
+            Text("id:007".into()), Number(45351.), Text("日本".into()), Text("ParityCsv.csv".into()),
+            Number(3.), Empty,
+        ]);
+    }
+
+    #[test]
+    fn vba_opentext_preserves_fields_and_rejects_invalid_options_atomically() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(folder.path()).unwrap();
+        std::fs::write(root.join("records.txt"), "skip\r\n001;;'a;b'|omit;1.234,5-\r\n002;;'a''b'|omit;30\r\n").unwrap();
+        std::fs::write(root.join("fixed.txt"), "007ABC2024/02/29\n").unwrap();
+        std::fs::write(root.join("jp.txt"), [0x93, 0xfa, 0x96, 0x7b]).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(root.join("Local.xlsm").to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Dim path As String
+    path = ThisWorkbook.Path & "/"
+    Workbooks.OpenText Filename:=path & "records.txt", StartRow:=2, Origin:=65001, Semicolon:=True, Other:=True, OtherChar:="|", ConsecutiveDelimiter:=True, TextQualifier:=xlTextQualifierSingleQuote, FieldInfo:=Array(Array(1, xlTextFormat), Array(2, xlGeneralFormat), Array(3, xlSkipColumn)), DecimalSeparator:=",", ThousandsSeparator:=".", TrailingMinusNumbers:=True
+    With ActiveSheet
+        Debug.Print .Range("A1").Value2, .Range("B1").Value2, .Range("B2").Value2, .Range("C1").Value2
+    End With
+    ActiveWorkbook.Close False
+    Workbooks.OpenText path & "fixed.txt", DataType:=xlFixedWidth, FieldInfo:=Array(Array(0, xlTextFormat), Array(3, xlSkipColumn), Array(6, xlYMDFormat))
+    Debug.Print ActiveSheet.Range("A1").Value2, TypeName(ActiveSheet.Range("B1").Value)
+    ActiveWorkbook.Close False
+    Workbooks.OpenText path & "jp.txt", Origin:=932
+    Debug.Print ActiveSheet.Range("A1").Value2
+    ActiveWorkbook.Close False
+    On Error Resume Next
+    Workbooks.OpenText path & "jp.txt", Origin:=65001
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    Workbooks.OpenText path & "fixed.txt", DataType:=xlFixedWidth, FieldInfo:=Array(Array(1, xlTextFormat))
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    Workbooks.OpenText path & "records.txt", Other:=True
+    Debug.Print Err.Number, Workbooks.Count
+End Sub
+"#;
+        let output = super::super::run_workbook_macro(&mut document, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(output.immediate_output, [
+            "001\ta;b\ta'b\t-1234.5", "007\tDate", "日本", "1004\t1", "1004\t1", "1004\t1"
+        ]);
+    }
+
+    #[test]
+    fn vba_opens_csv_and_text_files_as_read_only_one_sheet_workbooks() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(folder.path()).unwrap();
+        std::fs::write(root.join("data.csv"), "name,qty,when\nb,2,2020/1/3\n\"a,1\",1.5,\n").unwrap();
+        std::fs::write(root.join("data.txt"), "skip\nname;qty\nb;2\n").unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(root.join("Local.xlsm").to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub Main()
+    Dim wb
+    Set wb = Workbooks.Open(ThisWorkbook.Path & "/data.csv")
+    With wb.Sheets(1)
+        Debug.Print wb.Name, .Name, .Range("B2").Value, .Range("A3").Value, TypeName(.Range("C2").Value), wb.FileFormat, ActiveWorkbook.Name
+    End With
+    On Error Resume Next
+    wb.Sheets(1).Range("A1").Value = "x"
+    Debug.Print Err.Number <> 0
+    On Error GoTo 0
+    wb.Close False
+    Workbooks.OpenText ThisWorkbook.Path & "/data.txt", StartRow:=2, DataType:=xlDelimited, Semicolon:=True
+    Debug.Print ActiveWorkbook.Name, ActiveSheet.Range("A1").Value, ActiveSheet.Range("B2").Value, ActiveWorkbook.FileFormat
+    ActiveWorkbook.Close False
+    Debug.Print ActiveWorkbook.Name
+End Sub
+"#;
+        let result = super::super::run_workbook_macro(&mut document, sheet, code, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, [
+            "data.csv\tdata\t2\ta,1\tDate\t6\tdata.csv",
+            "True",
+            "data.txt\tname\t2\t-4158",
+            "Local.xlsm",
+        ]);
+        assert_eq!(std::fs::read_to_string(root.join("data.csv")).unwrap(), "name,qty,when\nb,2,2020/1/3\n\"a,1\",1.5,\n");
     }
 
     #[test]

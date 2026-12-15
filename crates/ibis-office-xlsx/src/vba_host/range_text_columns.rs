@@ -265,7 +265,7 @@ impl WorksheetHost<'_> {
     }
 }
 
-fn number_options(
+pub(super) fn number_options(
     arguments: &[Value],
     application: Option<ImportNumberOptions>,
 ) -> Result<Option<ImportNumberOptions>, HostError> {
@@ -311,7 +311,7 @@ fn number_options(
     )
 }
 
-fn delimited(arguments: &[Value]) -> Result<Split, HostError> {
+pub(super) fn delimited(arguments: &[Value]) -> Result<Split, HostError> {
     let quote = match range_geometry_argument(arguments.get(2))?.unwrap_or(1) {
         1 => Some('"'),
         2 => Some('\''),
@@ -341,7 +341,7 @@ fn delimited(arguments: &[Value]) -> Result<Split, HostError> {
     })
 }
 
-fn field_info(
+pub(super) fn field_info(
     value: Option<&Value>,
     fixed: bool,
     taiwanese_era: bool,

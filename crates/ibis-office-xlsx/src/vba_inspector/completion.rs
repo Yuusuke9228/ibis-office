@@ -960,6 +960,7 @@ fn members(kind: Kind) -> &'static [Member] {
                 &[
                     method("Add", Workbook, "([Template]) As Workbook"),
                     method("Open", Workbook, "(FileName, [UpdateLinks], [ReadOnly]) As Workbook"),
+                    property("OpenText", "(FileName, [Origin], [StartRow], [DataType], [TextQualifier], [ConsecutiveDelimiter], [Tab], [Semicolon], [Comma], [Space], [Other], [OtherChar], [FieldInfo], [TextVisualLayout], [DecimalSeparator], [ThousandsSeparator], [TrailingMinusNumbers], [Local])"),
                     method("Item", Workbook, "(Index) As Workbook"),
                     property("Count", "Long"),
                     property("Creator", "Long"),

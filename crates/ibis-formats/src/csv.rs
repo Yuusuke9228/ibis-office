@@ -380,6 +380,17 @@ pub fn workbook_from_with_delimiter(text: &str, name: &str, delimiter: char) -> 
 /// As `workbook_from_with_delimiter`, with the default font `font` (None: 游ゴシック 12 pt, the usual).
 pub fn workbook_from_with_font(text: &str, name: &str, delimiter: char, font: Option<&CsvFont>) -> Result<Vec<u8>, Error> {
     let records = parse_with_delimiter(text, delimiter);
+    workbook_from_records(&records, name, font, |_, field| parse_imported(field, false))
+}
+
+/// Build a workbook from previously separated records, allowing the caller to
+/// honor explicit import column types without re-quoting and parsing fields.
+pub fn workbook_from_records(
+    records: &[Vec<String>],
+    name: &str,
+    font: Option<&CsvFont>,
+    parse: impl Fn(usize, &str) -> Typed,
+) -> Result<Vec<u8>, Error> {
     // Number formats the values take (as typing them gives), by code.
     let mut formats: Vec<String> = Vec::new();
     let mut rows = String::new();
@@ -390,7 +401,7 @@ pub fn workbook_from_with_font(text: &str, name: &str, delimiter: char, font: Op
                 continue;
             }
             let at = format!("{}{}", column_name(c as u32), r + 1);
-            match parse_imported(field, false) {
+            match parse(c, field) {
                 Typed::Formula(f) => cells.push_str(&format!(r#"<c r="{at}"><f>{}</f></c>"#, escape(&ibis_calc::formula::to_file(&f)))),
                 Typed::Value(v, format) => {
                     let style = match format {
@@ -406,7 +417,7 @@ pub fn workbook_from_with_font(text: &str, name: &str, delimiter: char, font: Op
                     match v {
                         CellValue::Number(n) => cells.push_str(&format!(r#"<c r="{at}"{style}><v>{}</v></c>"#, ibis_calc::eval::number_to_text(n))),
                         CellValue::Bool(b) => cells.push_str(&format!(r#"<c r="{at}" t="b"><v>{}</v></c>"#, u8::from(b))),
-                        CellValue::Text(t) => cells.push_str(&format!(r#"<c r="{at}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, escape(&t))),
+                        CellValue::Text(t) => cells.push_str(&format!(r#"<c r="{at}"{style} t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, escape(&t))),
                         CellValue::Error(e) => cells.push_str(&format!(r#"<c r="{at}" t="e"><v>{}</v></c>"#, e.as_str())),
                         CellValue::Empty => {}
                     }

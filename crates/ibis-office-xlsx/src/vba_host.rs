@@ -10554,6 +10554,7 @@ impl Host for WorksheetHost<'_> {
             ("workbooks", Some("Application")) | ("item", Some("Workbooks")) => &["index"],
             ("add", Some("Workbooks")) => &["template"],
             ("open", Some("Workbooks")) => open_workbooks::OPEN_PARAMETERS,
+            ("opentext", Some("Workbooks")) => open_workbooks::OPEN_TEXT_PARAMETERS,
             ("close", Some("Workbook")) if self.ranges.opened_workbooks.class(object).is_some() => {
                 open_workbooks::CLOSE_PARAMETERS
             }
@@ -11122,6 +11123,10 @@ impl Host for WorksheetHost<'_> {
                     Err(HostError::new(1004, "Workbooks.Open is unavailable from an isolated add-in"))
                 }
                 ("open", _) => self.ranges.opened_workbooks.open(self.book_path.as_deref(), arguments).map(Some),
+                ("opentext", _) if self.ranges.isolated_addin || self.caller.is_some() || self.calculating_project.is_some() => {
+                    Err(HostError::new(1004, "OpenText is unavailable in this macro context"))
+                }
+                ("opentext", _) => self.ranges.opened_workbooks.open_text(self.book_path.as_deref(), arguments).map(|_| Some(Value::Empty)),
                 ("count", []) => {
                     if let Some(caller) = &mut self.caller {
                         return caller.host.member(WORKBOOKS_OBJECT, "count", &[]);
