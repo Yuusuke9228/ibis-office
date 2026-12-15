@@ -10,14 +10,15 @@ pub struct ObjectHandle(pub u64);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostError {
-    pub number: u16,
+    /// VBA Err.Number also carries signed Automation HRESULTs.
+    pub number: i32,
     pub message: String,
 }
 
 impl HostError {
-    pub fn new(number: u16, message: impl Into<String>) -> Self {
+    pub fn new(number: impl Into<i32>, message: impl Into<String>) -> Self {
         Self {
-            number,
+            number: number.into(),
             message: message.into(),
         }
     }

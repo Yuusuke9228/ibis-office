@@ -3299,7 +3299,7 @@ impl Run<'_> {
     }
 
     fn host_error(&self, error: HostError) -> RuntimeError {
-        self.fail(error.number, error.message)
+        RuntimeError::new(error.number, self.range, error.message)
     }
 
     fn scalar(&mut self, mut value: Value) -> Result<Value, RuntimeError> {
