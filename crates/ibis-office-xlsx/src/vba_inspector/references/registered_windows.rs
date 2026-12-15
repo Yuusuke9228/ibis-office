@@ -9,7 +9,7 @@ use windows::{
                 FUNCDESC, FUNCFLAG_FHIDDEN, FUNCFLAG_FRESTRICTED, IMPLTYPEFLAG_FDEFAULT,
                 IMPLTYPEFLAG_FSOURCE, INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT,
                 INVOKE_PROPERTYPUTREF, ITypeInfo, ITypeLib, SAFEARRAYBOUND, TKIND_ALIAS,
-                TKIND_COCLASS, TKIND_DISPATCH, TKIND_ENUM, TKIND_INTERFACE, TYPEDESC, VAR_CONST,
+                TKIND_COCLASS, TKIND_DISPATCH, TKIND_ENUM, TKIND_INTERFACE, TYPEDESC, TYPEKIND, VAR_CONST,
                 VARFLAG_FHIDDEN, VARFLAG_FREADONLY, VARFLAG_FRESTRICTED,
             },
             Ole::{
@@ -64,11 +64,10 @@ pub(super) fn inspect_matching(
             if name.eq_ignore_ascii_case(type_name) {
                 let info =
                     unsafe { library.GetTypeInfo(index) }.map_err(|error| error.to_string())?;
-                let kind =
-                    unsafe { library.GetTypeInfoType(index) }.map_err(|error| error.to_string())?;
                 result.push_str(&format!("\n\n{name}\n"));
                 let mut members = Vec::new();
-                result.push_str(&inspect_members(&info, 0, &mut members)?.join("\n"));
+                let (description, kind) = inspect_members(&info, 0, &mut members)?;
+                result.push_str(&description.join("\n"));
                 let root = CatalogType {
                     library: library_name, library_id: id, name, priority,
                     enumeration: kind == TKIND_ENUM,
@@ -83,14 +82,10 @@ pub(super) fn inspect_matching(
                 }
                 let related = super::related_types(&root, |name| {
                     let Some(&index) = indexes.get(&name.to_ascii_lowercase()) else { return Ok(None) };
-                    let kind = unsafe { library.GetTypeInfoType(index) }.map_err(|e| e.to_string())?;
-                    if !matches!(kind, TKIND_COCLASS | TKIND_DISPATCH | TKIND_INTERFACE) {
-                        return Ok(None);
-                    }
                     let target = unsafe { library.GetTypeInfo(index) }.map_err(|e| e.to_string())?;
                     let mut members = Vec::new();
-                    inspect_members(&target, 0, &mut members)?;
-                    Ok(Some(members))
+                    let (_, kind) = inspect_members(&target, 0, &mut members)?;
+                    Ok(matches!(kind, TKIND_COCLASS | TKIND_DISPATCH | TKIND_INTERFACE).then_some(members))
                 })?;
                 return Ok(Some(BrowserResult { message: result, catalog_type: Some(root), related }));
             }
@@ -162,7 +157,7 @@ pub(super) fn enum_catalog(
         let library_name = library_documentation_name(&registered, -1)?;
         let mut all = Vec::new();
         for index in 0..unsafe { registered.GetTypeInfoCount() }.min(4096) {
-            if unsafe { registered.GetTypeInfoType(index) }.ok() != Some(TKIND_ENUM) {
+            if !matches!(unsafe { registered.GetTypeInfoType(index) }, Ok(TKIND_ENUM | TKIND_ALIAS)) {
                 continue;
             }
             let Ok(name) = library_documentation_name(&registered, index as i32) else {
@@ -172,7 +167,7 @@ pub(super) fn enum_catalog(
                 continue;
             };
             let mut members = Vec::new();
-            if inspect_members(&info, 0, &mut members).is_err() || members.is_empty() {
+            if !matches!(inspect_members(&info, 0, &mut members), Ok((_, TKIND_ENUM))) || members.is_empty() {
                 continue;
             }
             all.push(CatalogType {
@@ -232,9 +227,9 @@ fn inspect_members(
     info: &ITypeInfo,
     depth: usize,
     members: &mut Vec<CatalogMember>,
-) -> Result<Vec<String>, String> {
+) -> Result<(Vec<String>, TYPEKIND), String> {
     if depth >= 8 {
-        return Ok(vec!["…".into()]);
+        return Ok((vec!["…".into()], TKIND_ALIAS));
     }
     let attributes = unsafe { info.GetTypeAttr() }.map_err(|error| error.to_string())?;
     if attributes.is_null() {
@@ -261,7 +256,11 @@ fn inspect_members(
     if let Some((alias, target)) = alias {
         entries.push(format!("Alias As {alias}"));
         if let Some(target) = target {
-            entries.extend(inspect_members(&target, depth + 1, members)?);
+            // Retain the declared alias name and library in the catalog, but
+            // expose the target's classification for completion and binding.
+            let (description, effective_kind) = inspect_members(&target, depth + 1, members)?;
+            entries.extend(description);
+            return Ok((entries, effective_kind));
         }
     }
     if kind == TKIND_COCLASS {
@@ -287,7 +286,7 @@ fn inspect_members(
             entries.push("…".into());
         }
         if let Some(interface) = default_interface {
-            entries.extend(inspect_members(&interface, depth + 1, members)?);
+            entries.extend(inspect_members(&interface, depth + 1, members)?.0);
         }
     }
     for index in 0..u32::from(functions.min(4096)) {
@@ -410,7 +409,7 @@ fn inspect_members(
         let name = type_name(&base, -1)?;
         if !matches!(name.as_str(), "IDispatch" | "IUnknown") {
             let mut inherited = Vec::new();
-            let inherited_entries = inspect_members(&base, depth + 1, &mut inherited)?;
+            let (inherited_entries, _) = inspect_members(&base, depth + 1, &mut inherited)?;
             let declared = members.iter().map(|entry| entry.name.to_lowercase())
                 .collect::<std::collections::BTreeSet<_>>();
             members.extend(inherited.into_iter().filter(|entry| {
@@ -421,7 +420,7 @@ fn inspect_members(
             entries.extend(inherited_entries.into_iter().filter(|entry| known.insert(entry.clone())));
         }
     }
-    Ok(entries)
+    Ok((entries, kind))
 }
 
 unsafe fn function_result(info: &ITypeInfo, function: &FUNCDESC) -> Option<CatalogReturn> {
@@ -962,7 +961,9 @@ mod tests {
         let handle = unsafe { dispatch.GetRefTypeOfImplType(u32::MAX) }.unwrap();
         let interface = unsafe { dispatch.GetRefTypeInfo(handle) }.unwrap();
         let mut members = Vec::new();
-        let description = super::inspect_members(&interface, 0, &mut members).unwrap();
+        let (description, kind) = super::inspect_members(&interface, 0, &mut members).unwrap();
+        assert_eq!(kind, super::TKIND_INTERFACE);
+        assert_eq!(super::inspect_members(&interface, 8, &mut Vec::new()).unwrap().1, super::TKIND_ALIAS);
         assert!(super::resolve_object(interface.clone(), 8).is_none());
         let resolved = super::resolve_object(interface.clone(), 0).unwrap();
         assert_eq!(resolved.name, super::type_name(&interface, -1).unwrap());
@@ -974,13 +975,17 @@ mod tests {
 
     #[test]
     fn browses_registered_ole_automation_types() {
-        let library = super::LibraryId {
+        let library = || super::LibraryId {
             guid: "{00020430-0000-0000-C000-000000000046}",
             major: 2,
             minor: 0,
             lcid: 0,
         };
-        let types = super::inspect(library, "").unwrap();
+        let types = super::inspect(library(), "").unwrap();
+        let alias = super::inspect_matching(library(), None, "OLE_COLOR", 0).unwrap().unwrap();
+        let scalar = alias.catalog_type.unwrap();
+        assert!(!scalar.enumeration && !scalar.object_type);
+        assert!(alias.message.contains("Alias As"));
         assert!(types.lines().count() > 2, "{types}");
     }
     #[test]
