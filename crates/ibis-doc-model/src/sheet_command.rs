@@ -3810,6 +3810,8 @@ fn sort_range(presentation: &mut Presentation, slide: SlideId, range: CellRange,
             }
         }
     }
+    // Formula cells moved: the cached dependency index still has their old addresses.
+    invalidate_calc_index(presentation);
     let mut changed: Vec<(usize, u32, u32)> = Vec::new();
     for row in range.first_row..=range.last_row {
         for column in range.first_column..=range.last_column {

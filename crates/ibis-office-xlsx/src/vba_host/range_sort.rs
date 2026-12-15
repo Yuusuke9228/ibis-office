@@ -328,6 +328,51 @@ End Sub
     }
 
     #[test]
+    fn vba_range_sort_rebuilds_moved_formula_dependencies() {
+        let source = r#"
+Sub CheckMovedFormula()
+    Range("B1").Value2 = 10
+    Range("A1").Value2 = 1
+    Range("A2").Value2 = 2
+    Range("A3").Value2 = 3
+    Range("A4").Formula = "=$B$1"
+    Range("A1:A4").Sort Key1:=Range("A1"), Order1:=xlDescending, Header:=xlNo
+    Debug.Print Range("A1").Formula, Range("A1").Value2, Range("A4").Value2
+    Range("B1").Value2 = 9
+    Debug.Print Range("A1").Value2, Range("A2").Value2, Range("A3").Value2, Range("A4").Value2
+End Sub
+"#;
+        let workbook = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_SORT_MOVED_PROBE_PATH") {
+            crate::vba_inspector::save_new_project_copy(
+                &workbook.source,
+                &workbook.presentation,
+                source,
+                std::path::Path::new(&path),
+            ).unwrap();
+        }
+        let mut document = Document::new(workbook.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(&mut document, worksheet, source, "CheckMovedFormula", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["=$B$1\t10\t1", "9\t3\t2\t1"]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_SORT_MOVED_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            let cells = |book: &ibis_doc_model::Presentation| {
+                let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&book.slides[0]).unwrap();
+                std::array::from_fn::<_, 4, _>(|row| {
+                    let cell = sheet.cell(row as u32, 0).unwrap();
+                    (cell.formula.clone(), cell.value.clone())
+                })
+            };
+            assert_eq!(cells(document.presentation()), cells(&native.presentation));
+        }
+        assert_eq!(document.undo_len(), 1);
+        assert!(document.undo());
+        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert!(sheet.cell(0, 0).is_none());
+    }
+
+    #[test]
     fn vba_range_sort_returns_a_boolean_variant() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
