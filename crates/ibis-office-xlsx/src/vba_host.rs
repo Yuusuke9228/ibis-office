@@ -6838,11 +6838,29 @@ impl WorksheetHost<'_> {
         areas: &[CellRange],
         across: bool,
     ) -> Result<(), HostError> {
+        let (commands, affected, count) = self.merge_plan(self.sheet(worksheet)?, worksheet, areas, across)?;
+        if commands.is_empty() {
+            return Ok(());
+        }
+        if affected.is_empty() {
+            self.staged
+                .execute(commands.clone())
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            self.commands.extend(commands);
+        } else {
+            self.apply_cell_edits(worksheet, Some(&affected), Vec::new(), 0, commands)?;
+        }
+        self.writes += count;
+        Ok(())
+    }
+
+    fn merge_plan(
+        &self, sheet: &Sheet, worksheet: SlideId, areas: &[CellRange], across: bool,
+    ) -> Result<(Vec<Command>, Vec<CellRange>, usize), HostError> {
         let count: u64 = areas.iter().copied().map(range_count).sum();
         if count > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
-        let sheet = self.sheet(worksheet)?;
         if sheet.protection.is_some() {
             return Err(HostError::new(
                 1004,
@@ -6914,23 +6932,24 @@ impl WorksheetHost<'_> {
                 center: false,
             }));
         }
-        if commands.is_empty() {
-            return Ok(());
-        }
-        if affected.is_empty() {
-            self.staged
-                .execute(commands.clone())
-                .map_err(|error| HostError::new(1004, error.to_string()))?;
-            self.commands.extend(commands);
-        } else {
-            self.apply_cell_edits(worksheet, Some(&affected), Vec::new(), 0, commands)?;
-        }
-        self.writes += count as usize;
-        Ok(())
+        Ok((commands, affected, count as usize))
     }
 
     fn unmerge_cells(&mut self, worksheet: SlideId, areas: &[CellRange]) -> Result<(), HostError> {
-        let sheet = self.sheet(worksheet)?;
+        let commands = self.unmerge_plan(self.sheet(worksheet)?, worksheet, areas)?;
+        if !commands.is_empty() {
+            self.staged
+                .execute(commands.clone())
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            self.writes += commands.len();
+            self.commands.extend(commands);
+        }
+        Ok(())
+    }
+
+    fn unmerge_plan(
+        &self, sheet: &Sheet, worksheet: SlideId, areas: &[CellRange],
+    ) -> Result<Vec<Command>, HostError> {
         if sheet.protection.is_some() {
             return Err(HostError::new(
                 1004,
@@ -6960,14 +6979,7 @@ impl WorksheetHost<'_> {
         if commands.len() > MAX_CELL_WRITES - self.writes {
             return Err(HostError::new(28, "VBA merge edit limit exceeded"));
         }
-        if !commands.is_empty() {
-            self.staged
-                .execute(commands.clone())
-                .map_err(|error| HostError::new(1004, error.to_string()))?;
-            self.writes += commands.len();
-            self.commands.extend(commands);
-        }
-        Ok(())
+        Ok(commands)
     }
 
     fn clear_range_metadata(
@@ -10615,6 +10627,15 @@ impl Host for WorksheetHost<'_> {
             }
             if class == "Range" && name == "pastespecial" {
                 return self.paste_special_into_added(object, arguments);
+            }
+            if class == "Range" && matches!(name, "merge" | "unmerge") {
+                let across = match (name, arguments) {
+                    ("merge", [] | [_]) => Some(address_flag(arguments.first(), false)?),
+                    ("unmerge", []) => None,
+                    _ => return Err(HostError::new(450, "Invalid merge arguments")),
+                };
+                self.merge_added_range(object, across)?;
+                return Ok(Some(Value::Empty));
             }
             if class == "Range" && matches!(name, "autofit" | "insertindent") {
                 self.format_added_range(object, name, arguments)?;

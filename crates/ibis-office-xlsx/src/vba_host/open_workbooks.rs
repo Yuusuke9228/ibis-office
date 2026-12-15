@@ -1905,6 +1905,22 @@ impl super::WorksheetHost<'_> {
         Ok(())
     }
 
+    pub(super) fn merge_added_range(
+        &mut self, object: ObjectHandle, across: Option<bool>,
+    ) -> Result<(), HostError> {
+        let (book, worksheet, data, areas) = self.ranges.opened_workbooks.paste_target(object)?;
+        let (commands, count) = if let Some(across) = across {
+            let (commands, _, count) = self.merge_plan(data, worksheet, &areas, across)?;
+            (commands, count)
+        } else {
+            let commands = self.unmerge_plan(data, worksheet, &areas)?;
+            let count = commands.len();
+            (commands, count)
+        };
+        if commands.is_empty() { return Ok(()); }
+        self.edit_added_workbook(book, commands, count, self.text_bytes)
+    }
+
     pub(super) fn format_added_range(
         &mut self, object: ObjectHandle, name: &str, args: &[Value],
     ) -> Result<(), HostError> {
@@ -2031,6 +2047,10 @@ impl super::WorksheetHost<'_> {
         if !matches!(kind, ObjectKind::Range(..)) {
             return Err(HostError::new(438, "Expected a writable range"));
         }
+        if name == "mergecells" {
+            if !args.is_empty() { return Err(HostError::new(450, "MergeCells takes no arguments")); }
+            return self.merge_added_range(object, address_flag(Some(&value), false)?.then_some(false));
+        }
         let (_, id, data, areas) = books.paste_target(object)?;
         if matches!(name, "rowheight" | "columnwidth" | "usestandardheight" | "usestandardwidth" | "hidden") {
             if !args.is_empty() { return Err(HostError::new(450, "Axis properties take no arguments")); }
@@ -2074,12 +2094,14 @@ impl super::WorksheetHost<'_> {
                 sheet: id, ranges: areas.to_vec(), change,
             })], count as usize, bytes);
         }
+        super::legacy_arrays::guard_legacy_array_replacement(data, &areas)?;
         let mut formats = std::collections::BTreeMap::<_, Vec<_>>::new();
         let numbers = self.ranges.number_separators.input(self);
         let mut bytes = self.text_bytes;
         let mut edits = Vec::with_capacity(count as usize);
         for &area in areas.iter() {
             for (row, column) in super::range_cells(&[area]) {
+                super::ensure_writable_non_array(data, row, column)?;
                 let item = if let Value::Array(array) = &value {
                     let x = (column - area.first_column) as i32;
                     let y = (row - area.first_row) as i32;
@@ -2322,6 +2344,41 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_merge_checks_partial_writes_and_preserves_the_owner() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, r As Range
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    Set r = ws.Range("B2:C3")
+    r.Merge Across:=True
+    Debug.Print ws.Range("C3").MergeArea.Address
+    ws.Range("B2").Value = "header"
+    On Error Resume Next
+    ws.Range("C2").Value = "blocked"
+    Debug.Print Err.Number, ws.Range("B2").Value
+    Err.Clear
+    r.UnMerge
+    ws.Range("C2").Value = "keep"
+    r.MergeCells = True
+    Debug.Print Err.Number, ws.Range("C2").Value
+    Err.Clear
+    Application.DisplayAlerts = False
+    r.MergeCells = True
+    Debug.Print Err.Number, ws.Range("C3").MergeArea.Address
+    r.MergeCells = False
+    Debug.Print r.MergeCells, ws.Range("B2").Value
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "$B$3:$C$3", "1004	header", "1004	keep", "0	$B$2:$C$3", "False	header",
+        ]);
     }
 
     #[test]
