@@ -363,9 +363,19 @@ pub fn tokenize(source: &str) -> Result<Vec<Token<'_>>, SourceError> {
                 TokenKind::Punctuation('#')
             }
             '#' if tokens.last().is_some_and(|token| match token.kind {
-                TokenKind::Word(word) => ["As", "Close", "Input", "Seek"]
-                    .iter()
-                    .any(|name| word.eq_ignore_ascii_case(name)),
+                TokenKind::Word(word) => {
+                    // File statements consume a channel marker even when followed
+                    // by a date literal on the same line. Debug.Print takes a value.
+                    let member = matches!(tokens.as_slice(), [.., qualifier, _]
+                        if qualifier.kind == TokenKind::Punctuation('.'));
+                    !member
+                        && [
+                            "As", "Close", "Input", "Seek", "Print", "Write", "Get", "Put", "Lock",
+                            "Unlock",
+                        ]
+                        .iter()
+                        .any(|name| word.eq_ignore_ascii_case(name))
+                }
                 TokenKind::Punctuation(',') => {
                     closing_files || input_call_parens.last() == Some(&true)
                 }
@@ -525,6 +535,61 @@ mod tests {
         assert!(kinds.contains(&TokenKind::Operator(":=")));
         assert!(kinds.contains(&TokenKind::Number("&H10")));
         assert!(kinds.contains(&TokenKind::Date("1/2/2020")));
+    }
+
+    #[test]
+    fn file_number_markers_on_one_line_are_not_a_date_literal() {
+        for source in [
+            r#"Print #1, "x": Close #1"#,
+            "Write #1, 1: Close #1",
+            "Write #f, 2: Close #f",
+        ] {
+            let kinds: Vec<_> = tokenize(source)
+                .unwrap()
+                .into_iter()
+                .map(|token| token.kind)
+                .collect();
+            assert!(
+                !kinds.iter().any(|kind| matches!(kind, TokenKind::Date(_))),
+                "{source}: {kinds:?}"
+            );
+            assert_eq!(
+                kinds
+                    .iter()
+                    .filter(|kind| **kind == TokenKind::Punctuation('#'))
+                    .count(),
+                2
+            );
+        }
+        for (source, date) in [
+            ("Debug.Print #10:30 AM#", "10:30 AM"),
+            ("x = #10:30 AM#: y = 1", "10:30 AM"),
+            ("x = #January 1, 2024#", "January 1, 2024"),
+            ("If d = #1/2/2020# Then Close #1", "1/2/2020"),
+        ] {
+            let kinds: Vec<_> = tokenize(source)
+                .unwrap()
+                .into_iter()
+                .map(|token| token.kind)
+                .collect();
+            assert!(
+                kinds.contains(&TokenKind::Date(date)),
+                "{source}: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_statements_can_transfer_date_literals() {
+        for source in [
+            "Print #1, #1/2/2020#",
+            "Write #f, #1/2/2020#",
+            "Put #1, , #1/2/2020#",
+        ] {
+            let tokens = tokenize(source).unwrap();
+            assert_eq!(tokens[1].kind, TokenKind::Punctuation('#'));
+            assert!(tokens.iter().any(|t| t.kind == TokenKind::Date("1/2/2020")));
+        }
     }
 
     #[test]
