@@ -2067,11 +2067,15 @@ impl super::WorksheetHost<'_> {
         let name = local.unwrap_or(name);
         let property = RangeStyleProperty::from_member(name);
         if property.is_none() && !matches!(name, "value" | "value2" | "formula" | "formular1c1"
-            | "formula2" | "formula2r1c1"
+            | "formula2" | "formula2r1c1" | "formulaarray"
             | "numberformat" | "numberformatlocal" | "locked" | "formulahidden") {
             return Err(HostError::new(438, "Unsupported range property on an added workbook"));
         }
-        if !args.is_empty() { return Err(HostError::new(450, "Unexpected range property arguments")); }
+        if name == "value" {
+            super::range_value_arguments(args)?;
+        } else if !args.is_empty() {
+            return Err(HostError::new(450, "Unexpected range property arguments"));
+        }
         let count = areas.iter().copied().map(range_count).sum::<u64>();
         if count > (super::MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
@@ -2100,6 +2104,25 @@ impl super::WorksheetHost<'_> {
                 sheet: id, ranges: areas.to_vec(), change,
             })], count as usize, bytes);
         }
+        let date1904 = state.model.workbook.as_ref().is_some_and(|book| book.date1904);
+        let name = if name == "formulaarray" {
+            if let Value::Text(source) = &value
+                && let ibis_calc::input::Typed::Formula(formula) =
+                    ibis_calc::input::parse_input(source, date1904)
+            {
+                let range = super::RangeObject {
+                    worksheet: id, areas, view: RangeView::Cells, areas_parent: None,
+                };
+                let bytes = self.text_bytes.saturating_add(formula.len());
+                let (command, count) = self.legacy_array_command(
+                    data, &range, formula, source.encode_utf16().count(),
+                )?;
+                return self.edit_added_workbook(book, vec![command], count, bytes);
+            }
+            "formula"
+        } else {
+            name
+        };
         super::legacy_arrays::guard_legacy_array_replacement(data, &areas)?;
         let mut formats = std::collections::BTreeMap::<_, Vec<_>>::new();
         let numbers = self.ranges.number_separators.input(self);
@@ -2123,7 +2146,7 @@ impl super::WorksheetHost<'_> {
                         let format = data.cell(row, column).and_then(|cell| data.styles.get(cell.style as usize))
                             .map_or("General", |style| style.number_format.as_str());
                         let (input, style) = super::range_value_text_for_format(&text, format, || {
-                            super::parse_range_value_text(&text, false, 1004, numbers)
+                            super::parse_range_value_text(&text, date1904, 1004, numbers)
                         })?;
                         if let Some(style) = style { formats.entry(style).or_default().push((row, column)); }
                         input
@@ -2132,7 +2155,7 @@ impl super::WorksheetHost<'_> {
                         let value = formula_local::Separators::canonicalize(
                             separators, item, super::r1c1_formula_property(name),
                         );
-                        super::cell_input(value, name, false, (row, column))?
+                        super::cell_input(value, name, date1904, (row, column))?
                     }
                 };
                 if let CellInput::Value(ibis_doc_model::CellValue::Text(text)) | CellInput::Formula(text) = &input {
@@ -2358,6 +2381,40 @@ End Sub
     }
 
     #[test]
+    fn vba_added_workbook_legacy_array_recalculates_and_refuses_partial_updates() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, r As Range
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    Set r = ws.Range("B1:C2")
+    ThisWorkbook.Activate
+    ws.Range("A1").Value(10) = 5
+    r.FormulaArray = "=A1+ROW(B1:C2)*10+COLUMN(B1:C2)"
+    Debug.Print ws.Range("C2").CurrentArray.Address, ws.Range("C2").Value2
+    ws.Range("A1").Value2 = 10
+    On Error Resume Next
+    ws.Range("C2").FormulaArray = "=99"
+    Debug.Print Err.Number, ws.Range("C2").Value2
+    Err.Clear
+    ws.Range("A1").Value(11) = 42
+    Debug.Print Err.Number, ws.Range("A1").Value2
+    Err.Clear
+    r.FormulaArray = "=3"
+    Debug.Print Err.Number, ws.Range("C2").Value2, r.HasArray
+    r.FormulaArray = Array(7, 8)
+    Debug.Print r.HasArray, ws.Range("C2").Value2, IsEmpty(Range("C2").Value2)
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "$B$1:$C$2\t28", "1004\t33", "1004\t10", "0\t3\tTrue", "False\t8\tTrue",
+        ]);
+    }
+
+    #[test]
     fn vba_added_workbook_formula2_spills_and_local_arrays_stay_in_their_workbook() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
@@ -2513,6 +2570,43 @@ End Sub
         assert_eq!(run.immediate_output, [
             "30	True	False", "True	False", "False	True	True", "1004	True", "1004	False",
         ]);
+    }
+
+    #[test]
+    fn vba_added_workbook_array_formula_roundtrip_preserves_groups_and_spill_ownership() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Caller.xlsx");
+        let bytes = blank_file(Kind::Workbook).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut document = Document::new(open(bytes.clone()).unwrap().presentation);
+        document.set_file(Some(path.to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    ws.Range("A1").Value2 = 5
+    ws.Range("B1:C2").FormulaArray = "=A1+ROW(B1:C2)*10+COLUMN(B1:C2)"
+    ws.Range("B1:C2").BorderAround Weight:=xlThick
+    ws.Range("E1").Formula2 = "=SEQUENCE(2,2)"
+    book.SaveAs FileName:="Arrays.xlsx", FileFormat:=xlOpenXMLWorkbook
+    book.Close False
+    Set book = Workbooks.Open(Filename:="Arrays.xlsx", ReadOnly:=True)
+    Set ws = book.Worksheets(1)
+    Debug.Print ws.Range("C2").CurrentArray.Address, ws.Range("C2").Value2
+    Debug.Print ws.Range("B1:C2").Borders(xlEdgeTop).Weight, ws.Range("B1").HasSpill
+    Debug.Print ws.Range("F2").SpillParent.Address, ws.Range("F2").Value2
+    On Error Resume Next
+    ws.Range("B1:C2").FormulaArray = "=7"
+    Debug.Print Err.Number, ws.Range("C2").Value2
+    book.Close False
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["$B$1:$C$2\t28", "4\tFalse", "$E$1\t4", "1004\t28"]);
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

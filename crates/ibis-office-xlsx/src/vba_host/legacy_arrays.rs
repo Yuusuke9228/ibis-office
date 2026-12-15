@@ -17,6 +17,28 @@ impl WorksheetHost<'_> {
         formula: String,
         source_length: usize,
     ) -> Result<(), HostError> {
+        let formula_bytes = formula.len();
+        let (command, count) = self.legacy_array_command(
+            self.sheet(range.worksheet)?, range, formula, source_length,
+        )?;
+        self.apply_cell_edits(
+            range.worksheet,
+            Some(&range.areas),
+            Vec::new(),
+            formula_bytes,
+            vec![command],
+        )?;
+        self.writes += count;
+        Ok(())
+    }
+
+    pub(super) fn legacy_array_command(
+        &self,
+        worksheet: &Sheet,
+        range: &RangeObject,
+        formula: String,
+        source_length: usize,
+    ) -> Result<(Command, usize), HostError> {
         let [area] = range.areas.as_ref() else {
             return Err(HostError::new(
                 1004,
@@ -38,7 +60,7 @@ impl WorksheetHost<'_> {
         if formula.len() > MAX_CELL_TEXT_BYTES - self.text_bytes {
             return Err(HostError::new(14, "VBA cell text budget exceeded"));
         }
-        let worksheet = self.sheet(range.worksheet)?;
+        guard_legacy_array_replacement(worksheet, &range.areas)?;
         if worksheet
             .merges
             .iter()
@@ -59,21 +81,12 @@ impl WorksheetHost<'_> {
         for (row, column) in range_cells(&range.areas) {
             ensure_unlocked(worksheet, row, column)?;
         }
-        let formula_bytes = formula.len();
         let command = Command::Sheet(SheetCommand::SetLegacyArray {
             sheet: range.worksheet,
             range: *area,
             formula,
         });
-        self.apply_cell_edits(
-            range.worksheet,
-            Some(&range.areas),
-            Vec::new(),
-            formula_bytes,
-            vec![command],
-        )?;
-        self.writes += count as usize;
-        Ok(())
+        Ok((command, count as usize))
     }
 
     pub(super) fn legacy_array_member(
