@@ -44,6 +44,23 @@ impl WorksheetHost<'_> {
         }
         let range = if range_count(*area) == 1 {
             sheet.current_region(area.first_row, area.first_column)
+        } else if area.last_row == MAX_ROW || area.last_column == super::MAX_COLUMN {
+            // `Cells.RemoveSubtotal` and whole-column ranges: only the used part of the sheet holds rows to group.
+            let used = sheet.used_range();
+            CellRange {
+                first_row: area.first_row,
+                first_column: area.first_column,
+                last_row: if area.last_row == MAX_ROW {
+                    used.last_row.max(area.first_row)
+                } else {
+                    area.last_row
+                },
+                last_column: if area.last_column == super::MAX_COLUMN {
+                    used.last_column.max(area.first_column)
+                } else {
+                    area.last_column
+                },
+            }
         } else {
             *area
         };
@@ -218,6 +235,26 @@ mod tests {
     use ibis_formats::{Kind, blank_file, open};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn whole_column_subtotal_and_cells_remove_subtotal_use_the_used_rows() {
+        let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let mut workbook = Document::new(opened.presentation);
+        let sheet = workbook.presentation().slides[0].id;
+        let code = r#"
+Sub Main()
+    Range("A1:B1").Value2 = Array("Name", "Qty")
+    Range("A2:B2").Value2 = Array("b", 2)
+    Range("A3:B3").Value2 = Array("a", 1)
+    Columns("A:B").Subtotal 1, xlSum, Array(2)
+    Debug.Print ActiveSheet.UsedRange.Address, Range("B6").Value2
+    ActiveSheet.Cells.RemoveSubtotal
+    Debug.Print ActiveSheet.UsedRange.Address, Range("A3").Value2
+End Sub
+"#;
+        let result = run_workbook_macro(&mut workbook, sheet, code, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["$A$1:$B$6\t3", "$A$1:$B$3\ta"]);
+    }
 
     #[test]
     fn vba_range_subtotal_nests_groups_without_duplicating_the_grand_total() {

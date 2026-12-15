@@ -346,6 +346,13 @@ impl WorksheetHost<'_> {
         if arguments.len() > function_parameters(function).len() {
             return Err(HostError::new(450, "Too many worksheet function arguments"));
         }
+        let mut matrices = None;
+        for (index, value) in arguments.iter().enumerate() {
+            if let Some(matrix) = nested_matrix(value)? {
+                matrices.get_or_insert_with(|| arguments.to_vec())[index] = matrix;
+            }
+        }
+        let arguments = matrices.as_deref().unwrap_or(arguments);
         if function == "INDEX" {
             return self.call_index(arguments, throw_cell_errors).map(Some);
         }
@@ -800,6 +807,37 @@ impl WorksheetHost<'_> {
         }
         Ok(scalar(value))
     }
+}
+
+/// Excel marshals a rectangular array of arrays before calling the worksheet
+/// function. Unequal rows raise type mismatch even for Application.Index.
+fn nested_matrix(value: &Value) -> Result<Option<Value>, HostError> {
+    let Value::Array(outer) = value else { return Ok(None) };
+    let [(first, last)] = *outer.bounds() else { return Ok(None) };
+    if !matches!(outer.value_at(&[first]), Some(Value::Array(_))) {
+        return Ok(None);
+    }
+    let mismatch = || HostError::new(13, "Type mismatch");
+    let height = i64::from(last) - i64::from(first) + 1;
+    let mut columns = None;
+    let mut values = Vec::new();
+    for index in first..=last {
+        let Some(Value::Array(row)) = outer.value_at(&[index]) else { return Err(mismatch()) };
+        let [(low, high)] = *row.bounds() else { return Err(mismatch()) };
+        let width = i64::from(high) - i64::from(low) + 1;
+        if width <= 0 || *columns.get_or_insert(width) != width {
+            return Err(mismatch());
+        }
+        if height > MAX_RANGE_INSPECT_CELLS as i64 / width {
+            return Err(HostError::new(1004, "Worksheet array exceeds the cell limit"));
+        }
+        for column in low..=high {
+            values.push(row.value_at(&[column]).ok_or_else(mismatch)?);
+        }
+    }
+    let matrix = VbaArray::matrix(height as i32, columns.ok_or_else(mismatch)? as i32, values)
+        .ok_or_else(mismatch)?;
+    Ok(Some(Value::Array(Box::new(matrix))))
 }
 
 pub(super) fn array_result(
@@ -1861,6 +1899,29 @@ End Sub
                 "449",
             ]
         );
+    }
+
+    #[test]
+    fn vba_rectangular_nested_arrays_pass_to_worksheet_functions_as_matrices() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = run_workbook_macro(
+            &mut document,
+            sheet,
+            r#"Sub Main()
+    Dim j, t, d
+    j = Array(Array("b", 2, 5), Array("a", 1, "x"))
+    t = Application.Transpose(j)
+    Debug.Print UBound(t, 1), UBound(t, 2), t(1, 2), t(3, 1)
+    d = Application.Transpose(Application.Transpose(j))
+    Debug.Print UBound(d, 1), UBound(d, 2), d(2, 1), d(1, 2)
+    Debug.Print Application.Index(j, 2, 2), Application.WorksheetFunction.Sum(Array(Array(1, 2), Array(3, 4)))
+End Sub"#,
+            "Main",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.immediate_output, ["3\t2\ta\t5", "2\t3\ta\t2", "1\t10"]);
     }
 
     #[test]

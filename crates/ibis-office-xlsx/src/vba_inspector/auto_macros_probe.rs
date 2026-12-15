@@ -1861,6 +1861,49 @@ End Sub"#);
     }
 
     #[test]
+    fn vba_nested_worksheet_array_parity() {
+        let source = r#"
+Public Sub MatrixProbe()
+    Dim j, t, k
+    On Error Resume Next
+    j = Array(Array("b", 2), Array("a", 1, "x"))
+    k = Array(Array(1, 2), Array(3, 4))
+    t = Application.Transpose(j)
+    Range("A1") = Err.Number
+    Range("A2") = TypeName(t)
+    Range("A3") = t
+    Err.Clear
+    t = Application.Transpose(k)
+    Range("A4") = Err.Number
+    Range("A5") = TypeName(t)
+    Range("A6") = t
+    Err.Clear
+    Range("A7") = Application.Index(j, 2, 2)
+    Range("A8") = Err.Number
+    Err.Clear
+    Range("A9") = Application.Index(k, 2, 2)
+    Range("A10") = Err.Number
+    Err.Clear
+    Range("A11") = Application.WorksheetFunction.Sum(k)
+    Range("A12") = Err.Number
+    Err.Clear
+    Range("A13") = Application.Sum(k)
+    Range("A14") = Err.Number
+End Sub
+"#;
+        let result = compare_native_probe("IBIS_VBA_MATRIX", source, "MatrixProbe", None, |sheet| {
+            std::array::from_fn::<_, 14, _>(|row| sheet.cell(row as u32, 0)
+                .map_or(CellValue::Empty, |cell| cell.value.clone()))
+        });
+        use CellValue::{Empty, Number, Text};
+        assert_eq!(result, [
+            Number(13.), Text("Empty".into()), Empty, Number(0.), Text("Variant()".into()),
+            Number(1.), Empty, Number(13.), Number(4.), Number(0.), Number(10.), Number(0.),
+            Number(10.), Number(0.),
+        ]);
+    }
+
+    #[test]
     fn vba_refedit_control_source_parity() {
         use super::super::{persist_vba_copy, writer};
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
