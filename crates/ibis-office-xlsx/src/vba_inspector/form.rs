@@ -934,10 +934,16 @@ impl FormDesign {
                         &mut record, ControlKind::Label, &LABEL_FIELDS, LABEL_ACCELERATOR, &mut editing,
                     )?
                 }
-                _ if site.refedit && site.streamed && site.control_source.is_empty() => {
+                _ if site.refedit && site.streamed => {
                     let (rendered, settings) =
                         read_morph_control(&mut record, ControlKind::RefEdit)?;
                     editing = settings.editing;
+                    if !site.control_source.is_empty() {
+                        editing.source = Some(ControlSource {
+                            address: site.control_source.clone(),
+                            cell: None,
+                        });
+                    }
                     rendered
                 }
                 23..=28 => {
@@ -2099,7 +2105,7 @@ impl FormDesign {
         let site = self.sites.get(index)?;
         if site.depth == 0 && site.streamed {
             match site.kind {
-                16 | 23 | 26 | 28 | 47 if !site.refedit => {
+                _ if site.refedit || matches!(site.kind, 16 | 23 | 26 | 28 | 47) => {
                     return Some((SiteBinding::ControlSource, &site.control_source));
                 }
                 24 | 25 => return Some((SiteBinding::RowSource, &site.row_source)),
@@ -2123,7 +2129,7 @@ impl FormDesign {
         {
             return Err(match binding {
                 SiteBinding::ControlSource => {
-                    "ControlSource is available on TextBox, CheckBox, ToggleButton, SpinButton and ScrollBar controls"
+                    "ControlSource is available on TextBox, RefEdit, CheckBox, ToggleButton, SpinButton and ScrollBar controls"
                 }
                 SiteBinding::RowSource => "RowSource is available on ListBox and ComboBox controls",
             }

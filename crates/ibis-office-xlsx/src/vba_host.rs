@@ -340,7 +340,7 @@ impl ControlKind {
     }
 
     pub(crate) fn accepts_control_source(self) -> bool {
-        matches!(self, Self::TextBox | Self::CheckBox | Self::ToggleButton | Self::Numeric(_))
+        self.has_text_value() || matches!(self, Self::CheckBox | Self::ToggleButton | Self::Numeric(_))
     }
 
     pub(crate) fn can_take_focus(self) -> bool {
@@ -466,6 +466,8 @@ pub(crate) struct TextEditing {
     pub match_required: bool,
     pub max_length: i32,
     pub source: Option<ControlSource>,
+    // A VBA edit to RefEdit changes the picker until the linked cell changes.
+    pub refedit_baseline: Option<String>,
 }
 
 #[derive(Clone)]
@@ -496,7 +498,7 @@ impl ControlSource {
     }
 
     fn bound_value(control: &RuntimeControl, sheet: &Sheet, row: u32, column: u32) -> String {
-        if control.kind == ControlKind::TextBox {
+        if control.kind.has_text_value() {
             return Self::text_from(sheet, row, column);
         }
         if let ControlKind::Numeric(settings) = control.kind {
@@ -936,12 +938,14 @@ impl RuntimeForm {
             let (worksheet, row, column) = control.editing.source.as_ref()?.cell?;
             let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(presentation, worksheet)?;
             let value = ControlSource::bound_value(control, sheet, row, column);
-            (control.value != value).then_some((index, value))
+            let baseline = control.editing.refedit_baseline.as_ref().unwrap_or(&control.value);
+            (*baseline != value).then_some((index, value))
         }).collect()
     }
 
     pub(crate) fn refresh_control_sources(&mut self, presentation: &ibis_doc_model::Presentation) {
         for (index, value) in self.control_source_changes(presentation) {
+            self.controls[index].editing.refedit_baseline = None;
             self.controls[index].value = value;
         }
     }
@@ -3403,6 +3407,12 @@ impl WorksheetHost<'_> {
         if name == "parent" {
             return Self::form_container_value(form, control.parent).map(Some);
         }
+        if control.kind == ControlKind::RefEdit && name == "controlsource"
+            && control.state == FormControlState::Added
+        {
+            // A dynamically added RefEdit exposes the setter but no getter.
+            return Err(HostError::new(-2147352573, "Member not found"));
+        }
         if control.kind.accepts_control_source() && name == "controlsource" {
             return Ok(Some(Value::Text(
                 control
@@ -3419,11 +3429,14 @@ impl WorksheetHost<'_> {
                 .as_ref()
                 .and_then(|source| source.cell)
         {
-            let text = ControlSource::bound_value(control, self.sheet(worksheet)?, row, column);
+            let mut text = ControlSource::bound_value(control, self.sheet(worksheet)?, row, column);
+            if control.editing.refedit_baseline.as_ref() == Some(&text) {
+                text.clone_from(&control.value);
+            }
             if matches!(control.kind, ControlKind::Numeric(_)) {
                 return Ok((name == "value").then(|| Value::Long(text.parse().expect("numeric binding"))));
             }
-            if control.kind != ControlKind::TextBox {
+            if !control.kind.has_text_value() {
                 return Ok((name == "value").then(|| match text.as_str() {
                     "0" => Value::Boolean(false),
                     "1" => Value::Boolean(true),
@@ -3682,9 +3695,9 @@ impl WorksheetHost<'_> {
             && control.editing.source.is_some()
         {
             let input = match (control.kind, name, value) {
-                (ControlKind::TextBox, _, Value::Text(text)) => BoundFormInput::Text(text),
-                (ControlKind::TextBox, _, Value::Empty | Value::Null) => BoundFormInput::Text(String::new()),
-                (ControlKind::TextBox, _, _) => return Err(HostError::new(13, "Expected text for a bound TextBox")),
+                (ControlKind::TextBox | ControlKind::RefEdit, _, Value::Text(text)) => BoundFormInput::Text(text),
+                (ControlKind::TextBox | ControlKind::RefEdit, _, Value::Empty | Value::Null) => BoundFormInput::Text(String::new()),
+                (ControlKind::TextBox | ControlKind::RefEdit, _, _) => return Err(HostError::new(13, "Expected text for a bound text control")),
                 (ControlKind::Numeric(settings), "value", value) => {
                     let number = numeric_control_number(value)?;
                     if !settings.bounds().contains(&number) {
@@ -4093,6 +4106,11 @@ impl WorksheetHost<'_> {
             None => None,
         }
         .unwrap_or_else(|| control.value.clone());
+        let previous = if control.editing.refedit_baseline.as_ref() == Some(&previous) {
+            control.value.clone()
+        } else {
+            previous
+        };
         let (source, next) = if address.is_empty() {
             (None, previous.clone())
         } else {
@@ -4119,6 +4137,7 @@ impl WorksheetHost<'_> {
             .as_mut()
             .expect("A bound control belongs to a form")
             .controls[index];
+        control.editing.refedit_baseline = None;
         control.editing.source = source;
         control.value = next;
         Ok(changed)
@@ -4157,7 +4176,24 @@ impl WorksheetHost<'_> {
                 (RuntimeControl::selected_text(checked).to_owned(), input)
             }
         };
+        if control.kind == ControlKind::RefEdit && !user_edit {
+            let changed = if control.editing.refedit_baseline.as_ref() == Some(&current) {
+                control.value != next
+            } else {
+                current != next
+            };
+            let picker = &mut self.form.as_mut().expect("bound form").controls[index];
+            picker.editing.refedit_baseline = Some(current);
+            picker.value = next;
+            return Ok(changed);
+        }
         if current == next {
+            if control.editing.refedit_baseline.as_ref() == Some(&current) && control.value != next {
+                let picker = &mut self.form.as_mut().expect("bound form").controls[index];
+                picker.editing.refedit_baseline = None;
+                picker.value = next;
+                return Ok(true);
+            }
             return Ok(false);
         }
         let auto_tab = user_edit && control.kind == ControlKind::TextBox

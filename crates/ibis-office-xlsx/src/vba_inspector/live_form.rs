@@ -2088,6 +2088,7 @@ impl SlideEditor {
                 continue;
             }
             for (index, value) in changes {
+                prompt.model.controls[index].editing.refedit_baseline = None;
                 prompt.model.controls[index].value = value;
             }
             if let Some(handle) = prompt.native_window.filter(|&handle| handle != current) {
@@ -5913,7 +5914,7 @@ End Sub
             .workbook_vba_project(MAX_PROJECT_BYTES)
             .unwrap()
             .unwrap();
-        let modules = inspect_project(bytes).unwrap();
+        let modules = inspect_project(bytes.clone()).unwrap();
         let module = modules
             .iter()
             .find(|module| module.name == "UserForm1")
@@ -5942,8 +5943,51 @@ End Sub
         assert!(control.kind == ControlKind::RefEdit);
         assert_eq!(control.input_text().as_deref(), Some(""));
         assert!(control.width > 100. && control.height > 10.);
+        use crate::vba_inspector::form::{ControlEdit, ControlTarget, SiteBinding};
+        let edited = crate::vba_inspector::writer::edit_form_controls(
+            bytes,
+            &module.name,
+            &ControlEdit::SiteSource {
+                target: ControlTarget::Root("RefEdit1".into()),
+                binding: SiteBinding::ControlSource,
+                source: "A2".into(),
+            },
+        ).unwrap();
+        let saved = inspect_project(edited).unwrap();
+        let picker = saved.iter().find(|item| item.name == module.name).unwrap();
+        assert_eq!(picker.form_objects, module.form_objects);
+        let reopened = picker.design.as_ref().unwrap().as_ref().unwrap()
+            .instantiate_for_workbook(
+                &picker.name,
+                picker.form_objects.as_deref().unwrap(),
+                document.presentation(),
+                worksheet,
+            )
+            .unwrap();
+        assert_eq!(reopened.controls.len(), model.controls.len());
+        assert_eq!(reopened.controls[index].input_text().as_deref(), Some("February"));
         let runner = WorkbookMacro::load(
             r#"
+Private Sub BindPicker()
+    Range("D1").Value2 = "A2:A3"
+    RefEdit1.ControlSource = "D1"
+    On Error Resume Next
+    RefEdit1.ControlSource = "D2:D3"
+    Range("D2").Value2 = Err.Number
+    On Error GoTo 0
+    Range("D3").Value2 = RefEdit1.ControlSource
+End Sub
+
+Private Sub UnbindPicker()
+    RefEdit1.Text = "A2:A4"
+    Range("D4").Value2 = RefEdit1.Text
+    Range("D5").Value2 = Range("D1").Value2
+    Range("D1").Value2 = "A2:A7"
+    Range("D6").Value2 = RefEdit1.Value
+    RefEdit1.ControlSource = ""
+    RefEdit1.Value = "A2:A5"
+End Sub
+
 Private Sub RefEdit1_Change()
     Range("B1").Value2 = TypeName(Me.RefEdit1)
     Range("B2").Value2 = Me.RefEdit1.Text
@@ -6000,6 +6044,23 @@ End Sub
             CellValue::Text("February".into())
         );
         assert_eq!(sheet.cell(3, 1).unwrap().value, CellValue::Number(1.));
+
+        form.event(&mut document, "BindPicker", &mut None).unwrap();
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(1, 3).unwrap().value, CellValue::Number(380.));
+        assert_eq!(sheet.cell(2, 3).unwrap().text, "D1");
+        form.control_action(&mut document, index, ControlAction::Text("A2:A6".into()), &mut None).unwrap();
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(0, 3).unwrap().text, "A2:A6");
+        assert_eq!(sheet.cell(1, 1).unwrap().text, "A2:A6");
+        assert_eq!(sheet.cell(3, 1).unwrap().value, CellValue::Number(2.));
+        form.event(&mut document, "UnbindPicker", &mut None).unwrap();
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(3, 3).unwrap().text, "A2:A4");
+        assert_eq!(sheet.cell(4, 3).unwrap().text, "A2:A6");
+        assert_eq!(sheet.cell(5, 3).unwrap().text, "A2:A7");
+        assert_eq!(sheet.cell(0, 3).unwrap().text, "A2:A7");
+        assert_eq!(form.model.controls[index].input_text().as_deref(), Some("A2:A5"));
     }
 
     #[test]
@@ -7690,6 +7751,17 @@ Private Sub InjectRefEdit()
     Dim picker As Object
     Set picker = Me.Controls.Add("RefEdit.Ctrl", "RangePicker")
     Range("A6") = TypeName(picker)
+    Range("D1") = "A2:A3"
+    picker.ControlSource = "D1"
+    Range("E1") = picker.Value
+    On Error Resume Next
+    Range("E2") = picker.ControlSource
+    Range("E3") = Err.Number
+    On Error GoTo 0
+    picker.Text = "A2:A4"
+    Range("E4") = Range("D1").Value2
+    Range("E5") = picker.Text
+    picker.ControlSource = ""
     picker.Value = "$A$1"
 End Sub
 Private Sub RangePicker_Change()
@@ -7958,6 +8030,10 @@ End Sub
         )
         .unwrap();
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
+        assert_eq!(sheet.cell(0, 4).unwrap().text, "A2:A3");
+        assert_eq!(sheet.cell(2, 4).unwrap().value, CellValue::Number(-2147352573.));
+        assert_eq!(sheet.cell(3, 4).unwrap().text, "A2:A3");
+        assert_eq!(sheet.cell(4, 4).unwrap().text, "A2:A4");
         assert_eq!(sheet.cell(5, 0).unwrap().text, "RefEdit");
         assert_eq!(sheet.cell(5, 1).unwrap().text, "$B$2:$C$3");
     }

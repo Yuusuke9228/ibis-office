@@ -1861,6 +1861,92 @@ End Sub"#);
     }
 
     #[test]
+    fn vba_refedit_control_source_parity() {
+        use super::super::{persist_vba_copy, writer};
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let startup = r#"
+Public Sub RefEditParity()
+    Dim picker As Object
+    On Error GoTo Failed
+    Load UserForm1
+    Set picker = UserForm1.Controls.Add("RefEdit.Ctrl", "RangePicker")
+    Range("D1").Value2 = "A2:A3"
+    picker.ControlSource = "D1"
+    Range("A1").Value2 = picker.Value
+    On Error Resume Next
+    Range("B1").Value2 = picker.ControlSource
+    Range("C1").Value2 = Err.Number
+    On Error GoTo Failed
+    picker.Text = "A2:A4"
+    Range("A2").Value2 = Range("D1").Value2
+    Range("B2").Value2 = picker.Text
+    picker.Value = "A2:A5"
+    Range("A3").Value2 = Range("D1").Value2
+    Range("B3").Value2 = picker.Value
+    Range("D1").Value2 = "A2:A7"
+    Range("A4").Value2 = picker.Value
+    On Error Resume Next
+    picker.ControlSource = ""
+    Range("A5").Value2 = Err.Number
+    Err.Clear
+    picker.ControlSource = "D1"
+    Range("B5").Value2 = Err.Number
+    Err.Clear
+    picker.ControlSource = "D2:D3"
+    Range("A6").Value2 = Err.Number
+    Err.Clear
+    Range("B6").Value2 = picker.ControlSource
+    Range("C6").Value2 = Err.Number
+    On Error GoTo Failed
+    Unload UserForm1
+    Exit Sub
+Failed:
+    Range("A7").Value2 = Err.Number
+    Range("A8").Value2 = Err.Description
+End Sub
+"#;
+        let bytes = blank
+            .source
+            .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                writer::create_workbook_project(startup, book, sheets)
+                    .and_then(writer::append_blank_form)
+                    .map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_REFEDIT_PROBE_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let book = open(bytes).unwrap();
+        let modules = inspect_project(book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        let module = modules.iter().find(|module| module.name == "UserForm1").unwrap();
+        let mut form = module.design.as_ref().unwrap().as_ref().unwrap()
+            .instantiate(&module.name, module.form_objects.as_deref().unwrap()).unwrap();
+        let mut document = Document::new(book.presentation);
+        let worksheet = document.presentation().slides[0].id;
+        // Run the same statements inside the instantiated form in the headless host.
+        let source = startup.replace("Load UserForm1", "").replace("Unload UserForm1", "")
+            .replace("UserForm1.Controls", "Me.Controls");
+        let mut runner = crate::vba_host::WorkbookMacro::load(&source).unwrap();
+        runner.invoke_form(&mut document, worksheet, "RefEditParity", &mut form, &mut true).unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet| {
+            (0..8).flat_map(|row| (0..3).map(move |column| {
+                sheet.cell(row, column).map_or(CellValue::Empty, |cell| cell.value.clone())
+            })).collect::<Vec<_>>()
+        };
+        let values = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(values[18], CellValue::Empty, "{values:?}");
+        assert_eq!(values[2], CellValue::Number(-2147352573.));
+        assert_eq!(values[3], CellValue::Text("A2:A3".into()));
+        assert_eq!(values[4], CellValue::Text("A2:A4".into()));
+        assert_eq!(values[9], CellValue::Text("A2:A7".into()));
+        assert_eq!(values[15], CellValue::Number(380.));
+        if let Some(path) = std::env::var_os("IBIS_VBA_REFEDIT_EXCEL_RESULT") {
+            let native = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(values, read(sheet_of_slide(&native.presentation.slides[0]).unwrap()));
+        }
+    }
+
+    #[test]
     fn vba_multipage_form_native_probe() {
         use super::super::{
             form::{ControlEdit, NewControl},
