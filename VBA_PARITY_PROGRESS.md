@@ -22,6 +22,15 @@ They read results saved by Excel, and do not launch Excel.
 
 The user changes to crates/ibis-vba/src/lib.rs were present during testing and excluded from the commits. The saved inputs are historical Excel results. No new native Excel run is implied.
 
+- 5ad8be1c reads caption pictures for Label, CommandButton, ToggleButton, OptionButton and CheckBox. The runtime and editor bind [PicturePosition](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/pictureposition-property) using [MS-OFORMS alignment codes](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/84c8e2aa-e912-489d-b991-ff74c396b089). caption-pic.log covers assignment, removal, malformed data, icon ordering and pixel limits. Native placement comparison is open.
+- f7142e77 integrates badcd3b9 from claude/vba-format. Application settings are scoped to the VBA runner, not wired to all desktop window effects. Wait accepts Time by name and date/time strings with a cumulative synchronous wait budget of five seconds. Exceeding the budget or attempting to hide the host raises 1004. The Name and Version values represent an Excel compatibility profile.
+- 571f9276 adds Range.Copy and PasteSpecial into new workbooks. Tests cover transposed values, relative formulas, unchanged caller cells and copying again within the new book. crosspaste2.log passed five. The initial IsEmpty check tested a Range object, so the regression now checks Value2 and the source document cell directly. Implicit default coercion by IsEmpty remains unverified.
+- e97dc56e discovers consumers of earlier VBA and native array producers at the end of a cycle. The original SEQUENCE case produced Error 2029 instead of 7 (grow-cycle.log). All eight iteration tests pass in grow-cycle3.log, including a reader inside the component that must not reset MaxIterations.
+- ec918f46 presents live event continue, stop and all three step depths in one native prompt. Tests cover the macOS response flags and Windows UTF-16 dialog layout. Actual interaction with Excel and ibisOffice windows remains unverified.
+- 3621f829 uses macOS narrow month and weekday symbols in date profiles. The test loads Core Foundation's symbols directly and keeps Hijri month names intact. See [VBA Format](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/format-function-visual-basic-for-applications).
+- 68067290 classifies registered type aliases using their target kind while preserving the declared project alias. The Windows tests compiled in alias-arm.log. Runtime registry checks remain open.
+- b5b11712 follows integer suffixes and aliases in UserForms.Add through completion and modal routing. Unknown ByRef calls invalidate local facts. computed-forms.log passed 467 with 48 opt-ins excluded.
+- 4eea3bc4 adds [Worksheets.Add](https://learn.microsoft.com/en-us/office/vba/api/excel.worksheets.add) and Sheets.Add to new VBA books. Tests verify saved tab ordering, retained range identity, Count, Before, After and rejected foreign anchors. tabadd.log passed four focused tests.
 - 6a89cd05 encodes widened in/out SAFEARRAYs at the declared element width, including unsigned integers, Decimal, errors and IUnknown. The portable host regression checks wire alias conflicts, replacement bounds and values above signed Long. Windows ARM64 tests compile (widen-arm.log). The new native round trips have not run on Windows.
 - 454fb61d lets added workbooks rename a worksheet, apply NumberFormat, preserve leading zeroes and clear values without changing formatting. book-format.log passes 30 tests including invalid sheet names.
 - 2a45a497 handles Close with explicit SaveChanges and FileName on newly added workbooks. save-close.log passes 29 tests. Denied publication retains the active book and its edits. Successful publication restores the previous book.
@@ -105,16 +114,16 @@ The user changes to crates/ibis-vba/src/lib.rs were present during testing and e
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
 | ibis-calc external cycle groups (4a1e4323, one unrelated test filtered) | 1 | 0 | 0 | parity-two-cycles.log |
-| ibis-vba | 426 | 0 | 0 | widen-vba.log |
+| ibis-vba | 427 | 0 | 0 | narrow-vba.log |
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 1,025 | 0 | 48 | fresh-book-filter.log |
-| XLSX full default | 1,184 | 0 | 48 | fresh-book-full.log |
-| XLSX including opt-ins, saved Mac profile | 1,232 | 0 | 0 | fresh-book-replay.log |
-| XLSX including opt-ins, saved Windows profile | 1,232 | 0 | 0 | fresh-book-replay.log |
+| XLSX vba_ filter | 1,035 | 0 | 48 | cooperation-filter.log |
+| XLSX full default | 1,194 | 0 | 48 | cooperation-full.log |
+| XLSX including opt-ins, saved Mac profile | 1,242 | 0 | 0 | cooperation-replay.log |
+| XLSX including opt-ins, saved Windows profile | 1,242 | 0 | 0 | cooperation-replay.log |
 
-The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`widen-lint.log`, `fresh-book-arm.log`, `fresh-book-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`narrow-clippy.log`, `cooperation-arm.log`, `cooperation-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
