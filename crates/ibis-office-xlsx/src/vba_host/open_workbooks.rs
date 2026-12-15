@@ -3493,7 +3493,7 @@ End Sub
         let source = r#"
 Sub Main()
     Dim path As String
-    path = ThisWorkbook.Path & "/"
+    path = ThisWorkbook.Path & Application.PathSeparator
     Workbooks.OpenText Filename:=path & "records.txt", StartRow:=2, Origin:=65001, Semicolon:=True, Other:=True, OtherChar:="|", ConsecutiveDelimiter:=True, TextQualifier:=xlTextQualifierSingleQuote, FieldInfo:=Array(Array(1, xlTextFormat), Array(2, xlGeneralFormat), Array(3, xlSkipColumn)), DecimalSeparator:=",", ThousandsSeparator:=".", TrailingMinusNumbers:=True
     With ActiveSheet
         Debug.Print .Range("A1").Value2, .Range("B1").Value2, .Range("B2").Value2, .Range("C1").Value2
@@ -3534,7 +3534,7 @@ End Sub
         let code = r#"
 Sub Main()
     Dim wb
-    Set wb = Workbooks.Open(ThisWorkbook.Path & "/data.csv")
+    Set wb = Workbooks.Open(ThisWorkbook.Path & Application.PathSeparator & "data.csv")
     With wb.Sheets(1)
         Debug.Print wb.Name, .Name, .Range("B2").Value, .Range("A3").Value, TypeName(.Range("C2").Value), wb.FileFormat, ActiveWorkbook.Name
     End With
@@ -3543,7 +3543,7 @@ Sub Main()
     Debug.Print Err.Number <> 0
     On Error GoTo 0
     wb.Close False
-    Workbooks.OpenText ThisWorkbook.Path & "/data.txt", StartRow:=2, DataType:=xlDelimited, Semicolon:=True
+    Workbooks.OpenText ThisWorkbook.Path & Application.PathSeparator & "data.txt", StartRow:=2, DataType:=xlDelimited, Semicolon:=True
     Debug.Print ActiveWorkbook.Name, ActiveSheet.Range("A1").Value, ActiveSheet.Range("B2").Value, ActiveWorkbook.FileFormat
     ActiveWorkbook.Close False
     Debug.Print ActiveWorkbook.Name
