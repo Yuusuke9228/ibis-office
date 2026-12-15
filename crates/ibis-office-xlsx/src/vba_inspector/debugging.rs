@@ -102,7 +102,7 @@ impl LiveEvent {
 
 pub(crate) type LivePause = fn(&str) -> DebugAction;
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, test))]
 fn select_live_action(mut choose: impl FnMut([&str; 2], &str) -> Option<bool>) -> DebugAction {
     match choose(["xlsx.vba-debug-continue", "xlsx.vba-live-break-step"], "xlsx.vba-live-break-keys") {
         Some(true) => DebugAction::Continue,
@@ -122,35 +122,82 @@ fn select_live_action(mut choose: impl FnMut([&str; 2], &str) -> Option<bool>) -
 // A synchronous workbook callback cannot wait on its own GPUI event queue.
 // No document or session handle crosses into the native prompt.
 #[cfg(target_os = "macos")]
+fn mac_live_action(response: usize) -> DebugAction {
+    use core_foundation_sys::user_notification::*;
+    let button = response & 3;
+    if button == kCFUserNotificationDefaultResponse {
+        return DebugAction::Continue;
+    }
+    if button != kCFUserNotificationAlternateResponse {
+        return DebugAction::Stop;
+    }
+    match response >> 8 & 7 {
+        1 => DebugAction::StepInto,
+        2 => DebugAction::StepOver,
+        4 => DebugAction::StepOut,
+        _ => DebugAction::Stop,
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn pause_live_event(message: &str) -> DebugAction {
-    use core_foundation::{base::TCFType, string::CFString};
+    use core_foundation::{
+        array::CFArray, base::{CFType, TCFType}, dictionary::CFDictionary, string::CFString,
+    };
     use core_foundation_sys::user_notification::*;
     use std::ptr::null;
-    let title = CFString::new("ibisOffice VBA");
-    let body = CFString::new(message);
-    select_live_action(|[primary, alternate], _| {
-        let resume = CFString::new(&text(primary));
-        let step = CFString::new(&text(alternate));
-        let stop = CFString::new(&text("xlsx.vba-debug-stop"));
-        let mut response = kCFUserNotificationCancelResponse;
-        // The strings and writable response slot live through the blocking call.
-        let status = unsafe {
-            CFUserNotificationDisplayAlert(0.0, kCFUserNotificationPlainAlertLevel,
-                null(), null(), null(), title.as_concrete_TypeRef(), body.as_concrete_TypeRef(),
-                resume.as_concrete_TypeRef(), step.as_concrete_TypeRef(), stop.as_concrete_TypeRef(),
-                &mut response)
-        };
-        if status != 0 { return None; }
-        if response == kCFUserNotificationDefaultResponse { Some(true) }
-        else if response == kCFUserNotificationAlternateResponse { Some(false) }
-        else { None }
-    })
+
+    let choices = ["xlsx.vba-live-into", "xlsx.vba-live-over", "xlsx.vba-live-out"]
+        .map(|key| CFString::new(&text(key)));
+    let buttons = CFArray::from_CFTypes(&choices);
+    let string = |s: &str| CFString::new(s).as_CFType();
+    // The keys are constant Core Foundation strings. The dictionary retains
+    // all values for the duration of the synchronous notification.
+    let options = unsafe {
+        let key = |raw| CFString::wrap_under_get_rule(raw);
+        CFDictionary::from_CFType_pairs(&[
+            (key(kCFUserNotificationAlertHeaderKey), string("ibisOffice VBA")),
+            (key(kCFUserNotificationAlertMessageKey), string(message)),
+            (key(kCFUserNotificationDefaultButtonTitleKey), string(&text("xlsx.vba-debug-continue"))),
+            (key(kCFUserNotificationAlternateButtonTitleKey), string(&text("xlsx.vba-live-break-step"))),
+            (key(kCFUserNotificationOtherButtonTitleKey), string(&text("xlsx.vba-debug-stop"))),
+            (key(kCFUserNotificationCheckBoxTitlesKey), buttons.as_CFType()),
+        ])
+    };
+    let flags = kCFUserNotificationPlainAlertLevel
+        | kCFUserNotificationUseRadioButtonsFlag
+        | CFUserNotificationCheckBoxChecked(0);
+    let mut status = 0;
+    let notification = unsafe {
+        CFUserNotificationCreate(null(), 0.0, flags, &mut status, options.as_concrete_TypeRef())
+    };
+    if notification.is_null() {
+        return DebugAction::Stop;
+    }
+    // Own the Create reference on every return path, including IPC failure.
+    let _owner = unsafe { CFType::wrap_under_create_rule(notification.cast()) };
+    let mut response = kCFUserNotificationCancelResponse;
+    if status != 0 || unsafe { CFUserNotificationReceiveResponse(notification, 0.0, &mut response) } != 0 {
+        return DebugAction::Stop;
+    }
+    mac_live_action(response)
 }
+
+#[cfg(any(windows, test))]
+mod live_dialog;
 
 #[cfg(windows)]
 pub(super) fn pause_live_event(message: &str) -> DebugAction {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_YESNOCANCEL, MB_SETFOREGROUND, IDYES, IDNO};
     use windows::core::{HSTRING, w};
+    let captions = [
+        "xlsx.vba-debug-continue", "xlsx.vba-live-into", "xlsx.vba-live-over",
+        "xlsx.vba-live-out", "xlsx.vba-debug-stop",
+    ].map(|key| text(key).to_string());
+    if let Some(action) = live_dialog::show(message, captions) {
+        return action;
+    }
+    // Keep the standard prompt available if Windows cannot create the dialog.
     select_live_action(|_, hint| {
         let body = format!("{message}\n\n{}", text(hint));
         // Keep the Windows message loop separate from the borrowed editor.
@@ -1774,6 +1821,23 @@ mod tests {
         project_loader,
     };
     use std::time::Duration;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vba_live_macos_step_choices_keep_stop_and_cancel_independent_of_radio_state() {
+        use core_foundation_sys::user_notification::*;
+        for (index, action) in [DebugAction::StepInto, DebugAction::StepOver, DebugAction::StepOut]
+            .into_iter().enumerate()
+        {
+            let selected = CFUserNotificationCheckBoxChecked(index as isize);
+            assert_eq!(super::mac_live_action(selected | kCFUserNotificationAlternateResponse), action);
+            assert_eq!(super::mac_live_action(selected | kCFUserNotificationDefaultResponse), DebugAction::Continue);
+            for response in [kCFUserNotificationOtherResponse, kCFUserNotificationCancelResponse] {
+                assert_eq!(super::mac_live_action(selected | response), DebugAction::Stop);
+            }
+        }
+        assert_eq!(super::mac_live_action(kCFUserNotificationAlternateResponse), DebugAction::Stop);
+    }
 
     #[test]
     fn vba_live_step_choices_cancel_at_every_depth() {
