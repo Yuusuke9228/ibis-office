@@ -1325,7 +1325,10 @@ fn dispatch(
             error.code().0 as u32
         };
         let number = match hresult {
-            0x800A0000..=0x800AFFFF => hresult as u16,
+            0x800A0000..=0x800AFFFF => i32::from(hresult as u16),
+            // An exception raised by the server is distinct from a failed
+            // IDispatch lookup. Preserve its signed Automation error code.
+            _ if exception.scode < 0 => exception.scode,
             0x80020004 => 448, // DISP_E_PARAMNOTFOUND
             0x80020005 => 13,  // DISP_E_TYPEMISMATCH
             0x8002000a => 6,   // DISP_E_OVERFLOW
@@ -1333,7 +1336,7 @@ fn dispatch(
             0x8002000f => 449, // DISP_E_PARAMNOTOPTIONAL
             0x8002000E => 450, // DISP_E_BADPARAMCOUNT
             0x80020003 => 438, // DISP_E_MEMBERNOTFOUND
-            _ if exception.wCode != 0 => exception.wCode,
+            _ if exception.wCode != 0 => i32::from(exception.wCode),
             _ => 440,
         };
         HostError::new(
@@ -2442,6 +2445,23 @@ mod tests {
         assert_eq!(literal, Value::Text("既定\0値".into()));
     }
 
+    #[test]
+    fn vba_dispatch_distinguishes_server_exceptions_from_lookup_errors() {
+        let object: IDispatch = ArrayEditor.into();
+        for (member, number) in [
+            (19, -2147352573),
+            (20, 380),
+            (21, 438),
+            (22, 457),
+        ] {
+            let error = dispatch(&object, member, DISPATCH_METHOD, &mut []).err().unwrap();
+            assert_eq!(error.number, number, "member {member}");
+            if member != 21 {
+                assert_eq!(error.message, "Fixture exception");
+            }
+        }
+    }
+
     #[implement(IDispatch)]
     struct ArrayEditor;
 
@@ -2473,9 +2493,23 @@ mod tests {
             _: DISPATCH_FLAGS,
             parameters: *const DISPPARAMS,
             _: *mut VARIANT,
-            _: *mut EXCEPINFO,
+            exception: *mut EXCEPINFO,
             _: *mut u32,
         ) -> windows::core::Result<()> {
+            use windows::Win32::Foundation::{DISP_E_EXCEPTION, DISP_E_MEMBERNOTFOUND};
+            if member == 21 {
+                return Err(DISP_E_MEMBERNOTFOUND.into());
+            }
+            if matches!(member, 19 | 20 | 22) {
+                let info = unsafe { exception.as_mut() }.ok_or(E_INVALIDARG)?;
+                info.bstrDescription = ManuallyDrop::new(BSTR::from("Fixture exception"));
+                match member {
+                    19 => info.scode = DISP_E_MEMBERNOTFOUND.0,
+                    20 => info.scode = 0x800a017cu32 as i32,
+                    _ => info.wCode = 457,
+                }
+                return Err(DISP_E_EXCEPTION.into());
+            }
             let parameters = unsafe { parameters.as_ref() }.ok_or(E_INVALIDARG)?;
             if matches!(member, 13..=16) {
                 return inspect_variadic_fixture(member, parameters);
