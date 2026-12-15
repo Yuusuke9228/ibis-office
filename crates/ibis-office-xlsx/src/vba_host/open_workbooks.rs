@@ -2062,8 +2062,12 @@ impl super::WorksheetHost<'_> {
             if commands.is_empty() { return Ok(()); }
             return self.edit_added_workbook(book, commands, count, self.text_bytes);
         }
+        let local = formula_local::canonical_member(name);
+        let separators = local.map(|_| formula_local::Separators::for_host(self));
+        let name = local.unwrap_or(name);
         let property = RangeStyleProperty::from_member(name);
         if property.is_none() && !matches!(name, "value" | "value2" | "formula" | "formular1c1"
+            | "formula2" | "formula2r1c1"
             | "numberformat" | "numberformatlocal" | "locked" | "formulahidden") {
             return Err(HostError::new(438, "Unsupported range property on an added workbook"));
         }
@@ -2124,7 +2128,12 @@ impl super::WorksheetHost<'_> {
                         if let Some(style) = style { formats.entry(style).or_default().push((row, column)); }
                         input
                     }
-                    item => super::cell_input(item, name, false, (row, column))?,
+                    item => {
+                        let value = formula_local::Separators::canonicalize(
+                            separators, item, super::r1c1_formula_property(name),
+                        );
+                        super::cell_input(value, name, false, (row, column))?
+                    }
                 };
                 if let CellInput::Value(ibis_doc_model::CellValue::Text(text)) | CellInput::Formula(text) = &input {
                     bytes = bytes.saturating_add(text.len());
@@ -2346,6 +2355,39 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_formula2_spills_and_local_arrays_stay_in_their_workbook() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    ThisWorkbook.Activate
+    ws.Range("A1").Formula2 = "=SEQUENCE(2,2)"
+    Debug.Print ws.Range("B2").SpillParent.Address, ws.Range("B2").Value2
+    ws.Range("C1:C2").Formula2R1C1 = "=RC[-1]+1"
+    Debug.Print ws.Range("C1").Formula2, ws.Range("C2").Value2
+    ws.Range("D1:E1").Formula2Local = Array("=A1+1", "=B2+1")
+    Debug.Print ws.Range("D1").Value2, ws.Range("E1").Value2
+    On Error Resume Next
+    ws.Range("B2").Formula2 = "=42"
+    Debug.Print Err.Number, ws.Range("B2").Value2
+    Err.Clear
+    ws.Range("D1:E1").Formula2 = Array("=8", "=1+")
+    Debug.Print Err.Number, ws.Range("D1").Value2
+    Err.Clear
+    ws.Range("A1").FormulaLocal = "=9"
+    Debug.Print Err.Number, IsEmpty(ws.Range("B2").Value2), IsEmpty(Range("A1").Value2)
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "$A$1\t4", "=B1+1\t5", "2\t5", "1004\t4", "1004\t2", "0\tTrue\tTrue",
+        ]);
     }
 
     #[test]
