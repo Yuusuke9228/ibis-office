@@ -2538,6 +2538,9 @@ End Sub
             for (statement, expected) in [
                 ("Call Other()", true),
                 ("Application.Run \"Ot\" & \"her\"", true),
+                ("Const n As Long = 1\nUserForms.Add(\"UserForm\" & n).Show vbModal", true),
+                ("Dim n As Integer\nn = 1\nUserForms.Add(\"UserForm\" & n).Show vbModal", true),
+                ("Dim n As Integer\nn = 1\nChange n\nUserForms.Add(\"UserForm\" & n).Show vbModal", false),
                 ("Const prefix = \"User\" & \"Form\"\nWith UserForms.Add(prefix & \"1\")\n.Show vbModal\nEnd With", true),
                 ("CallByName UserForm1, \"Sh\" & \"ow\", vbMethod, vbModal", true),
                 ("CallByName UserForm1, \"Sh\" & action, vbMethod, vbModal", false),

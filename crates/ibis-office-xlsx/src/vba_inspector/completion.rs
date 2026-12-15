@@ -3258,6 +3258,7 @@ pub(super) fn procedure_receivers(
     for key in scope.locals.keys() {
         scope.module_constants.names.remove(key);
         scope.module_constants.modes.remove(key);
+        scope.module_constants.integers.remove(key);
     }
     let bindings = scope.globals.into_iter().chain(scope.locals).map(|(key, symbol)| {
         let class = match symbol.kind {
@@ -3478,14 +3479,17 @@ fn assigned_object_kind(
 pub(super) struct FormConstants {
     names: BTreeMap<String, String>,
     modes: BTreeMap<String, bool>,
+    integers: BTreeMap<String, i32>,
+    assigned_integers: BTreeMap<String, i32>,
     locals: BTreeMap<String, bool>,
+    short_integers: BTreeSet<String>,
     assigned: BTreeMap<String, String>,
     assigned_modes: BTreeMap<String, bool>,
 }
 
 impl FormConstants {
     pub(super) fn record(&mut self, statement: &[TokenKind<'_>]) {
-        use TokenKind::{Number, Operator, Punctuation, Text, Word};
+        use TokenKind::{Operator, Punctuation, Text, Word};
         let [Word(first), declarations @ ..] = statement else { return };
         if !first.eq_ignore_ascii_case("Const") { return }
         for item in declarations.split(|token| matches!(token, Punctuation(','))) {
@@ -3510,10 +3514,17 @@ impl FormConstants {
                 _ => continue,
             };
             let key = name.to_lowercase();
+            if let Some(number) = self.integer(value)
+                && Self::fits_declaration(item, number)
+            {
+                self.integers.insert(key.clone(), number);
+                if matches!(number, 0 | 1) {
+                    self.modes.insert(key, number == 1);
+                }
+                continue;
+            }
             match value {
                 Text(text) if text.len() <= 512 => { self.names.insert(key, text.to_string()); }
-                Number("1") => { self.modes.insert(key, true); }
-                Number("0") => { self.modes.insert(key, false); }
                 Word(word) => {
                     let source = word.to_lowercase();
                     if let Some(value) = self.names.get(&source).cloned() {
@@ -3524,6 +3535,26 @@ impl FormConstants {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn fits_declaration(item: &[TokenKind<'_>], number: i32) -> bool {
+        use TokenKind::Word;
+        match item {
+            [_, _, Word(ty), _, _] if ty.eq_ignore_ascii_case("Integer") => i16::try_from(number).is_ok(),
+            [_, _, Word(ty), _, _] => ty.eq_ignore_ascii_case("Long") || ty.eq_ignore_ascii_case("Variant"),
+            _ => true,
+        }
+    }
+
+    fn integer(&self, token: &TokenKind<'_>) -> Option<i32> {
+        match token {
+            TokenKind::Number(digits) if digits.bytes().all(|c| c.is_ascii_digit()) => digits.parse().ok(),
+            TokenKind::Word(name) => {
+                let key = name.to_lowercase();
+                self.integers.get(&key).or_else(|| self.assigned_integers.get(&key)).copied()
+            }
+            _ => None,
         }
     }
 
@@ -3541,6 +3572,9 @@ impl FormConstants {
                         && ["String", "Integer", "Long"].iter().any(|t| ty.eq_ignore_ascii_case(t))
                     {
                         self.locals.insert(name.to_lowercase(), ty.eq_ignore_ascii_case("String"));
+                        if ty.eq_ignore_ascii_case("Integer") {
+                            self.short_integers.insert(name.to_lowercase());
+                        }
                     }
                 }
                 return;
@@ -3558,6 +3592,16 @@ impl FormConstants {
                     }
                 }
                 Some(false) => {
+                    if let [token] = expr && let Some(n) = self.integer(token)
+                        && (!self.short_integers.contains(&key) || i16::try_from(n).is_ok())
+                    {
+                        self.assigned_integers.insert(key.clone(), n);
+                        self.assigned_modes.remove(&key);
+                        if matches!(n, 0 | 1) {
+                            self.assigned_modes.insert(key, n == 1);
+                        }
+                        return;
+                    }
                     let mode = match expr {
                         [Number("0")] => Some(false),
                         [Number("1")] => Some(true),
@@ -3565,6 +3609,7 @@ impl FormConstants {
                         _ => None,
                     };
                     if let Some(mode) = mode {
+                        self.assigned_integers.insert(key.clone(), i32::from(mode));
                         self.assigned_modes.insert(key, mode);
                         return;
                     }
@@ -3574,6 +3619,7 @@ impl FormConstants {
         }
         self.assigned.clear();
         self.assigned_modes.clear();
+        self.assigned_integers.clear();
     }
 
     pub(super) fn modal(&self, word: &str) -> Option<bool> {
@@ -3611,10 +3657,8 @@ impl FormConstants {
                 Punctuation('(') if operand && depth < 32 => depth += 1,
                 Punctuation(')') if !operand && depth > 0 => depth -= 1,
                 Operator("&" | "+") if !operand => operand = true,
-                TokenKind::Number(digits) if operand && concatenates && !plus
-                    && digits.bytes().all(|c| c.is_ascii_digit()) =>
-                {
-                    let part = digits.parse::<i32>().ok()?.to_string();
+                _ if operand && concatenates && !plus && self.integer(token).is_some() => {
+                    let part = self.integer(token)?.to_string();
                     if part.len() > 512 - value.len() { return None; }
                     value.push_str(&part);
                     operand = false;
@@ -3923,6 +3967,7 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
                         let key = symbol.name.to_lowercase();
                         constants.names.remove(&key);
                         constants.modes.remove(&key);
+                        constants.integers.remove(&key);
                     }
                     symbol.public = public_field;
                     if symbol.kind.is_some() {
@@ -7061,6 +7106,12 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
             let joined = factory.replace("\"UserForm1\"", expression);
             assert_eq!(suggest(&format!("Sub Main()\n{joined}")), ["Text", "TextAlign", "TextLength"]);
         }
+        let suffix = factory.replace("\"UserForm1\"", "\"UserForm\" & suffix");
+        for declaration in ["Const suffix As Integer = 01", "Const n = 1, suffix = n", "Dim suffix As Long\nsuffix = 1"] {
+            assert_eq!(suggest(&format!("Sub Main()\n{declaration}\n{suffix}")), ["Text", "TextAlign", "TextLength"]);
+        }
+        assert!(suggest(&format!("Sub Main()\nDim suffix As Long\nsuffix = 1\nChange suffix\n{suffix}")).is_empty());
+        assert!(suggest(&format!("Private Const suffix = 1\nSub Main(suffix As Long)\n{suffix}")).is_empty());
         let numeric = factory.replace("\"UserForm1\"", "\"UserForm\" + 1");
         assert!(suggest(&format!("Sub Main()\n{numeric}")).is_empty());
         let with_name = factory.replace("\"UserForm1\"", "formName");
