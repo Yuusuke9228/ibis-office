@@ -1987,6 +1987,22 @@ End Sub
             let native = open(std::fs::read(path).unwrap()).unwrap();
             assert_eq!(values, read(sheet_of_slide(&native.presentation.slides[0]).unwrap()));
         }
+
+        use super::super::references;
+        let project = book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap();
+        let bound = writer::edit_references(project, &references::Edit::AddRegistered {
+            name: "RangeTools".into(),
+            libid: r"*\G{00024517-0000-0000-C000-000000000046}#1.2#0#C:\Office\REFEDIT.DLL#RefEdit".into(),
+        }).unwrap();
+        let classes = references::automation_classes(&bound);
+        let typed = r#"Sub TypedPicker()
+    Dim picker As RangeTools.RefEdit
+    Set picker = Me.Controls("RangePicker")
+    Debug.Print TypeName(picker), picker.Text
+End Sub"#;
+        let mut runner = crate::vba_host::WorkbookMacro::load_with_bindings(typed, &[], &classes).unwrap();
+        let output = runner.invoke_form(&mut document, worksheet, "TypedPicker", &mut form, &mut true).unwrap();
+        assert_eq!(output.immediate_output, ["RefEdit\tA2:A7"]);
     }
 
     #[test]

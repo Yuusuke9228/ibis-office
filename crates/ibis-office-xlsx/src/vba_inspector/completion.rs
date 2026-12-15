@@ -166,6 +166,8 @@ enum Kind {
     Toggle,
     SpinButton,
     ScrollBar,
+    RefEdit,
+    ReturnBoolean,
     ReturnInteger,
     ReturnSingle,
     CommandButton,
@@ -251,6 +253,21 @@ const fn property(name: &'static str, detail: &'static str) -> Member {
 fn members(kind: Kind) -> &'static [Member] {
     use Kind::*;
     match kind {
+        ReturnBoolean => const { &[property("Value", "Boolean")] },
+        RefEdit => const { &[
+            property("ControlSource", "String"),
+            property("Name", "String"),
+            property("Parent", "Object"),
+            property("Text", "String"),
+            property("Value", "String"),
+            property("Enabled", "Boolean"),
+            property("TabIndex", "Integer"),
+            property("TabStop", "Boolean"),
+            property("Visible", "Boolean"),
+            property("Locked", "Boolean"),
+            property("MaxLength", "Long"),
+            property("TextLength", "Long"),
+        ] },
         ReturnInteger => const { &[property("Value", "Integer")] },
         ReturnSingle => const { &[property("Value", "Single")] },
         StdFont => const { &[
@@ -2881,6 +2898,7 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "checkbox" | "togglebutton" | "optionbutton" => Kind::Toggle,
         "spinbutton" => Kind::SpinButton,
         "scrollbar" => Kind::ScrollBar,
+        "returnboolean" => Kind::ReturnBoolean,
         "returninteger" => Kind::ReturnInteger,
         "returnsingle" => Kind::ReturnSingle,
         "commandbutton" => Kind::CommandButton,
@@ -3155,31 +3173,36 @@ impl EditorCompletions {
     }
 }
 
+fn control_completion_kind(control: ControlKind) -> Kind {
+    match control {
+        ControlKind::Frame => Kind::Frame,
+        ControlKind::Image => Kind::Image,
+        ControlKind::Button(_) => Kind::CommandButton,
+        ControlKind::Label => Kind::Label,
+        ControlKind::TextBox => Kind::TextBox,
+        ControlKind::RefEdit => Kind::RefEdit,
+        ControlKind::ListBox => Kind::ListBox,
+        ControlKind::ComboBox { .. } => Kind::ComboBox,
+        ControlKind::TabStrip => Kind::TabStrip,
+        ControlKind::MultiPage => Kind::MultiPage,
+        ControlKind::Page => Kind::Page,
+        ControlKind::CheckBox
+        | ControlKind::OptionButton
+        | ControlKind::ToggleButton => Kind::Toggle,
+        ControlKind::Numeric(settings) if settings.large_change.is_some() => {
+            Kind::ScrollBar
+        }
+        ControlKind::Numeric(_) => Kind::SpinButton,
+    }
+}
+
 fn form_controls(module: &Module) -> impl Iterator<Item = (bool, String, Kind)> {
     module.design.as_ref().and_then(|design| design.as_ref().ok())
         .and_then(|design| design.instantiate(&module.name, module.form_objects.as_deref().unwrap_or_default()).ok())
         .into_iter().flat_map(|form| form.controls)
         .filter(|control| control.kind != ControlKind::Page)
         .map(|control| {
-                let kind = match control.kind {
-                    ControlKind::Frame => Kind::Frame,
-                    ControlKind::Image => Kind::Image,
-                    ControlKind::Button(_) => Kind::CommandButton,
-                    ControlKind::Label => Kind::Label,
-                    ControlKind::TextBox | ControlKind::RefEdit => Kind::TextBox,
-                    ControlKind::ListBox => Kind::ListBox,
-                    ControlKind::ComboBox { .. } => Kind::ComboBox,
-                    ControlKind::TabStrip => Kind::TabStrip,
-                    ControlKind::MultiPage => Kind::MultiPage,
-                    ControlKind::Page => Kind::Page,
-                    ControlKind::CheckBox
-                    | ControlKind::OptionButton
-                    | ControlKind::ToggleButton => Kind::Toggle,
-                    ControlKind::Numeric(settings) if settings.large_change.is_some() => {
-                        Kind::ScrollBar
-                    }
-                    ControlKind::Numeric(_) => Kind::SpinButton,
-                };
+            let kind = control_completion_kind(control.kind);
             (control.parent.is_none(), control.name, kind)
         })
 }
@@ -3507,6 +3530,7 @@ fn assigned_object_kind(
     rhs: &[&Token<'_>],
     inferred: &BTreeMap<String, Kind>,
     locals: &BTreeMap<String, Symbol>,
+    me: Option<Kind>,
 ) -> Option<Kind> {
     let (root, tail) = rhs.split_first()?;
     let key = word(root)?.to_lowercase();
@@ -3515,6 +3539,9 @@ fn assigned_object_kind(
     } else {
         let declared = locals.get(&key).and_then(|symbol| symbol.kind.as_ref());
         let kind = match declared {
+            None if key == "me" => me?,
+            None if key == "controls" && me == Some(Kind::Form) => Kind::Controls,
+            Some(ReceiverType::Class(name)) if name.starts_with("msforms.") => declared_kind(name)?,
             Some(ReceiverType::Class(name)) if name.starts_with("excel.") => declared_kind(name)?,
             None => *inferred.get(&key)?,
             Some(ReceiverType::Class(name)) if name == "object" || name == "variant" => *inferred.get(&key)?,
@@ -3528,7 +3555,16 @@ fn assigned_object_kind(
         }
         let name = word(field)?;
         let entry = members(kind).iter().find(|member| member.name.eq_ignore_ascii_case(name))?;
-        kind = entry.result?;
+        kind = if kind == Kind::Controls && name.eq_ignore_ascii_case("Add")
+            && let [open, id, separator, ..] = tail
+            && open.kind == TokenKind::Punctuation('(')
+            && matches!(separator.kind, TokenKind::Punctuation(',' | ')'))
+            && let TokenKind::Text(prog_id) = &id.kind
+        {
+            control_completion_kind(ControlKind::creation_spec(prog_id)?.0)
+        } else {
+            entry.result?
+        };
         rest = tail;
         if rest.first().is_some_and(|token| token.kind == TokenKind::Punctuation('(')) {
             let mut depth = 0usize;
@@ -3866,10 +3902,10 @@ pub(super) fn track_new_receiver(
 }
 
 fn symbols(source: &str, cursor: usize) -> Symbols {
-    project_symbols(source, cursor, &[])
+    project_symbols(source, cursor, &[], None)
 }
 
-fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) -> Symbols {
+fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions], me: Option<Kind>) -> Symbols {
     let mut result = Symbols::default();
     let mut inferred = BTreeMap::new();
     let mut constructed = BTreeMap::new();
@@ -3926,7 +3962,7 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions]) 
                     && let Some(variable) = word(variable)
                 {
                     let key = variable.to_lowercase();
-                    if let Some(kind) = assigned_object_kind(rhs, &inferred, &locals) {
+                    if let Some(kind) = assigned_object_kind(rhs, &inferred, &locals, me) {
                         inferred.insert(key, kind);
                     } else {
                         inferred.remove(&key);
@@ -4529,6 +4565,7 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
     // Match the runtime's recorded names, including aliases from the project dir.
     if let Some(binding) = context.automation.iter().find(|class| class.name.to_lowercase() == *name) {
         let bound = match binding.object_type.as_str() {
+            "RefEdit" => Kind::RefEdit,
             "Stream" => Kind::Stream,
             "Connection" => Kind::Connection,
             "Command" => Kind::Command,
@@ -4886,7 +4923,7 @@ fn candidates(
         }
     };
 
-    let symbols = project_symbols(source, offset, &context.project);
+    let symbols = project_symbols(source, offset, &context.project, context.me);
     let tokens = tokenize(before.get(line_start..start)?).ok()?;
     if let Some((resume, on_error)) = branch_target(&tokens[..tokens.len().checked_sub(1)?])
         && let Some(body) = symbols.procedure_body.clone()
@@ -5187,6 +5224,7 @@ fn candidates(
                         kind,
                         Kind::Frame
                             | Kind::TextBox
+                            | Kind::RefEdit
                             | Kind::ListBox
                             | Kind::ComboBox
                             | Kind::Toggle
@@ -5202,6 +5240,7 @@ fn candidates(
                         kind,
                         Kind::Frame
                             | Kind::TextBox
+                            | Kind::RefEdit
                             | Kind::ListBox
                             | Kind::ComboBox
                             | Kind::Toggle
@@ -5919,7 +5958,7 @@ fn catalog_description(catalog: &CatalogType) -> String {
 
 fn reference_definition(source: &str, offset: usize, context: &ModuleContext) -> Option<String> {
     let lookup = definition_use(source, offset)?;
-    let symbols = project_symbols(source, offset, &context.project);
+    let symbols = project_symbols(source, offset, &context.project, context.me);
     if lookup.type_name {
         let name = if let Some(receiver) = &lookup.receiver {
             format!("{}.{}", receiver.explicit_name()?.to_lowercase(), lookup.name)
@@ -6202,7 +6241,7 @@ fn definition_link(
         });
     }
     let literal = callback_literal(&text, offset);
-    let symbols = project_symbols(&text, offset, &context.project);
+    let symbols = project_symbols(&text, offset, &context.project, context.me);
     let current = |symbol: &Symbol| {
         (
             "vba://current-module".to_owned(),
@@ -6719,6 +6758,28 @@ End Sub
             .map_or_else(Vec::new, |(_, results)| {
                 results.into_iter().map(|(name, _, _)| name).collect()
             })
+    }
+
+    #[test]
+    fn vba_dynamic_controls_complete_by_literal_progid_without_activation() {
+        let context = ModuleContext { me: Some(super::Kind::Form), ..Default::default() };
+        let labels = |source: &str| {
+            items_at(&ropey::Rope::from_str(source), source.len(), &context)
+                .map_or_else(Vec::new, |(_, items)| items.into_iter().map(|item| item.label).collect())
+        };
+        let prefix = "Sub Build()\nDim ctl As Object\nSet ctl = ";
+        for (rhs, query, expected) in [
+            ("Me.Controls.Add(\"RefEdit.Ctrl\", \"Picker\")", "ControlS", "ControlSource"),
+            ("Controls.Add(\"Forms.ScrollBar.1\")", "LargeC", "LargeChange"),
+            ("Me.Controls.Add(\"MSForms.MultiPage.1\")", "Pag", "Pages"),
+        ] {
+            let source = format!("{prefix}{rhs}\nctl.{query}");
+            assert_eq!(labels(&source), [expected], "{rhs}");
+        }
+        for rhs in ["Controls.Add(\"Forms.SpinButton.1\")", "Controls.Add(\"Custom.ScrollBar.1\")",
+                    "Controls.Add(\"Forms.ScrollBar.1\" & suffix)", "Controls.Add(id)"] {
+            assert!(labels(&format!("{prefix}{rhs}\nctl.LargeC")).is_empty());
+        }
     }
 
     #[test]
@@ -7522,6 +7583,38 @@ End Sub
         let conflict = "Sub Main()\nDim area As Object, ws As Custom.Worksheet\nSet ws = CreateObject(\"ADODB.Connection\")\nSet area = ws.Execute(sql)\n";
         assert!(labels(&format!("{conflict}area.RecordC")).is_empty());
         assert!(labels(&format!("{sheet}Set area = ws.Range(\"A1\").Value2\narea.MergeAr")).is_empty());
+    }
+
+    #[test]
+    fn vba_refedit_type_and_event_navigation_use_the_project_library() {
+        use super::super::{references, writer};
+        let provider = super::EditorCompletions::default();
+        let project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let resolve = |source: &str| super::reference_definition(
+            source, source.rfind('.').unwrap() + 1, &provider.context.borrow(),
+        );
+        let path = "Sub Main()\nDim picker As RangeTools.RefEdit\npicker.ControlSource";
+        assert!(resolve(path).is_none());
+        for version in ["1.3", "1.2"] {
+            let bytes = writer::edit_references(project.clone(), &references::Edit::AddRegistered {
+                name: "RangeTools".into(),
+                libid: format!(r"*\G{{00024517-0000-0000-C000-000000000046}}#{version}#0#C:\Office\REFEDIT.DLL#RefEdit"),
+            }).unwrap();
+            let classes = references::automation_classes(&bytes);
+            provider.set_automation_classes(&classes);
+            if version == "1.3" {
+                assert!(resolve(path).is_none());
+                continue;
+            }
+            assert!(classes.iter().any(|item| item.name == "RangeTools.RefEdit" && item.program_id.is_empty()));
+            assert_eq!(resolve(path).as_deref(), Some("RefEdit.ControlSource As String"));
+            assert_eq!(resolve("Sub Main()\nDim r As RefEdit\nr.Text").as_deref(), Some("RefEdit.Text As String"));
+            assert!(resolve("Sub Main()\nDim r As RangeTools.RefEdit\nr.MultiLine").is_none());
+        }
+        provider.set_automation_classes(&[]);
+        assert!(resolve(path).is_none());
+        assert_eq!(resolve("Sub Main(ByVal cancel As MSForms.ReturnBoolean)\ncancel.Value").as_deref(),
+            Some("ReturnBoolean.Value As Boolean"));
     }
 
     #[test]

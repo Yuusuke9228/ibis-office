@@ -600,6 +600,8 @@ const XML_ENUMS: Enumerations = &[
     ]),
 ];
 
+// RefEdit.DLL's type library is distinct from the RefEdit.Ctrl site CLSID.
+const REFEDIT_LIBRARY_GUID: &str = "{00024517-0000-0000-c000-000000000046}";
 const FORMS_LIBRARY_GUID: &str = "{0d452ee1-e08f-101a-852e-02608c4d0bb4}";
 
 fn portable_reference_enums(parsed: &ReferenceDirectory) -> Vec<CatalogType> {
@@ -1350,6 +1352,17 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
         let Some(id) = reference.catalog_identity() else {
             continue;
         };
+        if id.major == 1 && id.minor == 2 && id.guid.eq_ignore_ascii_case(REFEDIT_LIBRARY_GUID) {
+            let alias = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("RefEdit");
+            for name in [format!("{alias}.RefEdit"), "RefEdit".into()] {
+                classes.push(ibis_vba::AutomationClass {
+                    name,
+                    program_id: String::new(),
+                    object_type: "RefEdit".into(),
+                });
+            }
+            continue;
+        }
         if id.major == 2 && id.guid.eq_ignore_ascii_case(FORMS_LIBRARY_GUID) {
             if let Some(alias) = reference.name.as_deref().filter(|name| {
                 !name.is_empty() && !name.eq_ignore_ascii_case("MSForms")
@@ -1653,6 +1666,11 @@ impl Reference {
         let Some(identity) = library_id(&self.identifier) else {
             return "xlsx.vba-reference-status-invalid";
         };
+        if self.catalog_identity().is_some_and(|id| {
+            id.major == 1 && id.minor == 2 && id.guid.eq_ignore_ascii_case(REFEDIT_LIBRARY_GUID)
+        }) {
+            return "xlsx.vba-reference-status-builtin";
+        }
         if matches!(
             (identity.guid.to_ascii_lowercase().as_str(), identity.major),
             ("{000204ef-0000-0000-c000-000000000046}", 4)

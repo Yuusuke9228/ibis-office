@@ -8,26 +8,9 @@ use super::{
     address_flag,
 };
 
-impl WorksheetHost<'_> {
-    pub(super) fn add_form_control(
-        &mut self,
-        parent: Option<usize>,
-        arguments: &[Value],
-    ) -> Result<Value, HostError> {
-        if arguments.len() > 3 {
-            return Err(HostError::new(
-                450,
-                "Controls.Add takes at most three arguments",
-            ));
-        }
-        let prog_id = match arguments.first() {
-            None | Some(Value::Missing) => {
-                return Err(HostError::new(449, "Controls.Add requires ProgID"));
-            }
-            Some(Value::Text(value)) => value,
-            _ => return Err(HostError::new(13, "Controls.Add ProgID must be text")),
-        };
-        let (kind, prefix, width, height) = match prog_id.to_ascii_lowercase().as_str() {
+impl ControlKind {
+    pub(crate) fn creation_spec(prog_id: &str) -> Option<(Self, &'static str, f64, f64)> {
+        Some(match prog_id.to_ascii_lowercase().as_str() {
             "forms.label.1" | "msforms.label.1" => (ControlKind::Label, "Label", 72., 18.),
             "forms.frame.1" | "msforms.frame.1" => (ControlKind::Frame, "Frame", 144., 90.),
             "forms.textbox.1" | "msforms.textbox.1" => (ControlKind::TextBox, "TextBox", 72., 18.),
@@ -73,13 +56,37 @@ impl WorksheetHost<'_> {
                 72.,
                 18.,
             ),
-            _ => {
-                return Err(HostError::new(
+            _ => return None,
+        })
+    }
+}
+
+impl WorksheetHost<'_> {
+    pub(super) fn add_form_control(
+        &mut self,
+        parent: Option<usize>,
+        arguments: &[Value],
+    ) -> Result<Value, HostError> {
+        if arguments.len() > 3 {
+            return Err(HostError::new(
+                450,
+                "Controls.Add takes at most three arguments",
+            ));
+        }
+        let prog_id = match arguments.first() {
+            None | Some(Value::Missing) => {
+                return Err(HostError::new(449, "Controls.Add requires ProgID"));
+            }
+            Some(Value::Text(value)) => value,
+            _ => return Err(HostError::new(13, "Controls.Add ProgID must be text")),
+        };
+        let (kind, prefix, width, height) =
+            ControlKind::creation_spec(prog_id).ok_or_else(|| {
+                HostError::new(
                     429,
                     format!("Unsupported UserForm control ProgID: {prog_id}"),
-                ));
-            }
-        };
+                )
+            })?;
         let visible = address_flag(arguments.get(2), true)?;
         let form = self
             .form
@@ -129,7 +136,10 @@ impl WorksheetHost<'_> {
             .collect::<Vec<_>>();
         let tab_stop = matches!(
             kind,
-            ControlKind::Button(_) | ControlKind::TextBox | ControlKind::RefEdit | ControlKind::Numeric(_)
+            ControlKind::Button(_)
+                | ControlKind::TextBox
+                | ControlKind::RefEdit
+                | ControlKind::Numeric(_)
         ) || kind.toggles()
             || list.is_some()
             || tabs.is_some();
