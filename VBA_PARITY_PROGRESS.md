@@ -22,7 +22,10 @@ They read results saved by Excel, and do not launch Excel.
 
 The user changes to crates/ibis-vba/src/lib.rs were present during testing and excluded from the commits. The saved inputs are historical Excel results. No new native Excel run is implied.
 
-- 7e109dd9 uses Windows Automation for custom Date pictures outside the portable grammar, restricted to the system profile. The ARM64 tests were compiled (datepic-arm.log), not executed. XLSX and desktop results below are from 7a902f67.
+- 89516379 handles Access and MySQL SELECT options in SQL completion, including nested derived tables and CTEs. The first run (schema-mod.log) missed the SQLite column DISTINCTROW. After fixing identifier handling, schema-mod3.log passed all 60 tests.
+- c5e74109 resolves UserForms.Add(Name:=...) with computed names for completion and modal routing. Invalid or duplicated names are not inferred. named-runtime.log verifies independent instance values and the index after Unload. named-form.log passed 472 with 48 opt-ins excluded.
+- e9213104, 3cf65b6f and 45b86030 share row and column sizing, Hidden, resetting sizes, AutoFit, relative indentation, Merge and UnMerge with Workbooks.Add sheets. book-merge.log passed 507 host tests. Coverage includes nonblank merge rejection, partial writes, no cross-sheet leakage and atomic indentation failure.
+- 7e109dd9 uses Windows Automation for custom Date pictures outside the portable grammar, restricted to the system profile. The ARM64 tests were compiled (datepic-arm.log), not executed. The workbook and desktop results below include changes through 89516379.
 - 7a902f67 integrates the save portion of Claude 404b188a. The headless editor saves to the original workbook, publishes a new workbook, reads the files back and discards the request on a failed macro. Save requests run after successful editor execution. The Saved flag reflects the request while the macro runs, not an acknowledgement from disk. Synchronous saves mid-macro, multiple destinations and VBA package conversions are not supported. SaveAs does not replace another file, even with DisplayAlerts off. New files require hard-link support. The shell test binary could not compile because test/editing/mac-office-shape.pdf, publish/docs/font-list.txt and publish/docs/resource-list.txt were absent (shell-save.log). The original new-file writer and its test passed standalone via rustc --test (shell-isolated.log). Regenerate the PDF from the Mac Office freeform pasteboard and use the upstream publish lists before rerunning cargo test --locked -p ibis-office-shell --lib macro_save_never.
 - 6c609fd7 handles Clear, ClearContents and ClearFormats on added workbooks including sparse selections. VBA creates an XLSX, reopens it read-only, verifies stored style and value changes and rejects a write to the reopened copy.
 - 31513e3b shares runtime integer literal conversion with UserForms.Add target analysis. Modal discovery tests cover hexadecimal, octal and type characters.
@@ -125,16 +128,16 @@ The user changes to crates/ibis-vba/src/lib.rs were present during testing and e
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
 | ibis-calc external cycle groups (4a1e4323, one unrelated test filtered) | 1 | 0 | 0 | parity-two-cycles.log |
-| ibis-vba | 431 | 0 | 0 | datepic-vba.log |
+| ibis-vba | 432 | 0 | 0 | owned-vba.log |
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 1,050 | 0 | 48 | auto-save-filter.log |
-| XLSX full default | 1,209 | 0 | 48 | auto-save-full.log |
-| XLSX including opt-ins, saved Mac profile | 1,257 | 0 | 0 | auto-save-replay.log |
-| XLSX including opt-ins, saved Windows profile | 1,257 | 0 | 0 | auto-save-replay.log |
+| XLSX vba_ filter | 1,054 | 0 | 48 | dialect-filter.log |
+| XLSX full default | 1,213 | 0 | 48 | dialect-full.log |
+| XLSX including opt-ins, saved Mac profile | 1,261 | 0 | 0 | dialect-replay.log |
+| XLSX including opt-ins, saved Windows profile | 1,261 | 0 | 0 | dialect-replay.log |
 
-The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`datepic-clippy.log`, `auto-save-arm.log`, `auto-save-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`owned-clippy.log`, `dialect-arm.log`, `dialect-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
