@@ -3523,6 +3523,40 @@ pub(super) struct FormConstants {
     assigned_modes: BTreeMap<String, bool>,
 }
 
+enum FormScalar {
+    Text(String),
+    Integer(i32),
+}
+
+impl FormScalar {
+    fn into_text(self) -> String {
+        match self {
+            Self::Text(s) => s,
+            Self::Integer(n) => n.to_string(),
+        }
+    }
+
+    fn combine(self, op: &str, rhs: Self) -> Option<Self> {
+        if op == "&" || (op == "+" && matches!((&self, &rhs), (Self::Text(_), Self::Text(_)))) {
+            let mut text = self.into_text();
+            let suffix = rhs.into_text();
+            if text.len() + suffix.len() > 512 { return None; }
+            text.push_str(&suffix);
+            return Some(Self::Text(text));
+        }
+        let (Self::Integer(a), Self::Integer(b)) = (self, rhs) else { return None };
+        let result = match op {
+            "+" => a.checked_add(b)?,
+            "-" => a.checked_sub(b)?,
+            "*" => a.checked_mul(b)?,
+            _ => return None,
+        };
+        // Integer overflow can depend on the inferred subtype. Never
+        // route a modal call based on an ambiguous promotion.
+        i16::try_from(result).ok().map(|n| Self::Integer(i32::from(n)))
+    }
+}
+
 impl FormConstants {
     pub(super) fn record(&mut self, statement: &[TokenKind<'_>]) {
         use TokenKind::{Operator, Punctuation, Text, Word};
@@ -3530,16 +3564,24 @@ impl FormConstants {
         if !first.eq_ignore_ascii_case("Const") { return }
         for item in declarations.split(|token| matches!(token, Punctuation(','))) {
             let expression = match item {
-                [Word(name), Operator("="), expr @ ..] => Some((name, expr)),
+                [Word(name), Operator("="), expr @ ..] => Some((name, None, expr)),
                 [Word(name), Word(keyword), Word(ty), Operator("="), expr @ ..]
-                    if keyword.eq_ignore_ascii_case("As")
-                        && (ty.eq_ignore_ascii_case("String") || ty.eq_ignore_ascii_case("Variant")) => Some((name, expr)),
+                    if keyword.eq_ignore_ascii_case("As") => Some((name, Some(ty), expr)),
                 _ => None,
             };
-            if let Some((name, expr)) = expression
-                && expr.len() > 1 && let Some(value) = self.constant_text(expr)
-            {
-                self.names.insert(name.to_lowercase(), value);
+            if let Some((name, ty, expr)) = expression && expr.len() > 1 {
+                let key = name.to_lowercase();
+                match self.scalar(expr) {
+                    Some(FormScalar::Text(value)) if ty.is_none_or(|t|
+                        t.eq_ignore_ascii_case("String") || t.eq_ignore_ascii_case("Variant")) => {
+                        self.names.insert(key, value);
+                    }
+                    Some(FormScalar::Integer(number)) if Self::fits_declaration(item, number) => {
+                        self.integers.insert(key.clone(), number);
+                        if matches!(number, 0 | 1) { self.modes.insert(key, number == 1); }
+                    }
+                    _ => {}
+                }
                 continue;
             }
             let (name, value) = match item {
@@ -3575,10 +3617,10 @@ impl FormConstants {
     }
 
     fn fits_declaration(item: &[TokenKind<'_>], number: i32) -> bool {
-        use TokenKind::Word;
+        use TokenKind::{Operator, Word};
         match item {
-            [_, _, Word(ty), _, _] if ty.eq_ignore_ascii_case("Integer") => i16::try_from(number).is_ok(),
-            [_, _, Word(ty), _, _] => ty.eq_ignore_ascii_case("Long") || ty.eq_ignore_ascii_case("Variant"),
+            [_, _, Word(ty), Operator("="), ..] if ty.eq_ignore_ascii_case("Integer") => i16::try_from(number).is_ok(),
+            [_, _, Word(ty), Operator("="), ..] => ty.eq_ignore_ascii_case("Long") || ty.eq_ignore_ascii_case("Variant"),
             _ => true,
         }
     }
@@ -3628,7 +3670,7 @@ impl FormConstants {
                     }
                 }
                 Some(false) => {
-                    if let [token] = expr && let Some(n) = self.integer(token)
+                    if let Some(FormScalar::Integer(n)) = self.scalar(expr)
                         && (!self.short_integers.contains(&key) || i16::try_from(n).is_ok())
                     {
                         self.assigned_integers.insert(key.clone(), n);
@@ -3677,38 +3719,59 @@ impl FormConstants {
         }
     }
 
-    // Fold only side-effect-free string constants. Bounds prevent
-    // exponentially growing declarations from exhausting the editor.
-    pub(super) fn constant_text(&self, tokens: &[TokenKind<'_>]) -> Option<String> {
+    // Evaluate only literals and previously proven local facts. A call,
+    // unresolved name or incomplete expression invalidates the entire result.
+    fn scalar(&self, tokens: &[TokenKind<'_>]) -> Option<FormScalar> {
+        let mut rest = tokens;
+        let value = self.scalar_part(&mut rest, 0, 0)?;
+        rest.is_empty().then_some(value)
+    }
+
+    fn scalar_part(&self, rest: &mut &[TokenKind<'_>], minimum: u8, depth: u8) -> Option<FormScalar> {
         use TokenKind::{Operator, Punctuation};
-        // An Integer or Long suffix is locale independent when joined
-        // with &. Never treat a numeric + expression as concatenation.
-        let concatenates = tokens.iter().any(|t| matches!(t, Operator("&")));
-        let plus = tokens.iter().any(|t| matches!(t, Operator("+")));
-        let mut value = String::new();
-        let mut depth = 0usize;
-        let mut operand = true;
-        for token in tokens {
-            match token {
-                Punctuation('(') if operand && depth < 32 => depth += 1,
-                Punctuation(')') if !operand && depth > 0 => depth -= 1,
-                Operator("&" | "+") if !operand => operand = true,
-                _ if operand && concatenates && !plus && self.integer(token).is_some() => {
-                    let part = self.integer(token)?.to_string();
-                    if part.len() > 512 - value.len() { return None; }
-                    value.push_str(&part);
-                    operand = false;
-                }
-                _ if operand => {
-                    let part = self.literal(token)?;
-                    if part.len() > 512 - value.len() { return None; }
-                    value.push_str(part);
-                    operand = false;
-                }
-                _ => return None,
+        if depth > 32 { return None; }
+        let (first, tail) = rest.split_first()?;
+        *rest = tail;
+        let mut value = match first {
+            Punctuation('(') => {
+                let nested = self.scalar_part(rest, 0, depth + 1)?;
+                let [Punctuation(')'), tail @ ..] = *rest else { return None };
+                *rest = tail;
+                nested
             }
+            token => match self.integer(token) {
+                Some(n) => FormScalar::Integer(n),
+                None => {
+                    let text = self.literal(token)?;
+                    if text.len() > 512 { return None; }
+                    FormScalar::Text(text.to_owned())
+                }
+            }
+        };
+        while let [Operator(op), tail @ ..] = *rest {
+            let precedence = match *op {
+                "&" => 1,
+                "+" | "-" => 2,
+                "*" => 3,
+                _ => return None,
+            };
+            if precedence < minimum { break; }
+            *rest = tail;
+            let rhs = self.scalar_part(rest, precedence + 1, depth + 1)?;
+            value = value.combine(op, rhs)?;
         }
-        (!operand && depth == 0).then_some(value)
+        Some(value)
+    }
+
+    pub(super) fn modal_expression(&self, tokens: &[TokenKind<'_>]) -> bool {
+        matches!(self.scalar(tokens), Some(FormScalar::Integer(1)))
+    }
+
+    pub(super) fn constant_text(&self, tokens: &[TokenKind<'_>]) -> Option<String> {
+        match self.scalar(tokens)? {
+            FormScalar::Text(value) => Some(value),
+            FormScalar::Integer(_) => None,
+        }
     }
 
     pub(super) fn added_form(&self, tokens: &[TokenKind<'_>]) -> Option<String> {
@@ -7142,7 +7205,10 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
         assert_eq!(suggest(&format!("Sub Main()\nConst prefix = \"Us\" & \"er\", suffix = \"1\"\n{computed}")),
             ["Text", "TextAlign", "TextLength"]);
         assert!(suggest(&format!("Sub Main()\nConst prefix = \"User\"\n{computed}")).is_empty());
-        for expression in ["\"UserForm\" & 01", "\"User\" + \"Form1\""] {
+        for expression in [
+            "\"UserForm\" & 01", "\"User\" + \"Form1\"", "\"UserForm\" & 7 - 2 * 3",
+            "\"User\" + \"Form\" & (2 - 1)", "\"UserForm\" & (3 - 1 - 1)",
+        ] {
             let joined = factory.replace("\"UserForm1\"", expression);
             assert_eq!(suggest(&format!("Sub Main()\n{joined}")), ["Text", "TextAlign", "TextLength"]);
         }

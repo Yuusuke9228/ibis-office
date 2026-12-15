@@ -799,23 +799,37 @@ fn modal_calls(
             .find(|module| module.kind == ModuleKind::Form && module.name.to_lowercase() == *class)
             .and_then(|module| module.design.as_ref()?.as_ref().ok())
         else { continue };
-        let args = match args {
-            [Punctuation('('), args @ .., Punctuation(')')] => args,
-            args => args,
-        };
-        let args = match args {
-            [Word(key), Operator(":="), args @ ..] if key.eq_ignore_ascii_case("modal") => args,
-            args => args,
-        };
+        // Only peel parentheses enclosing the entire argument. In
+        // (2) - (1) the outer two belong to separate operands.
         let mut args = args;
-        while let [Punctuation('('), inner @ .., Punctuation(')')] = args {
-            if inner.is_empty() { return None; }
-            args = inner;
+        let mut named = false;
+        for layer in 0..32 {
+            match args {
+                [Punctuation('('), inner @ .., Punctuation(')')] => {
+                    let mut depth = 0i32;
+                    if inner.iter().any(|token| {
+                        match token {
+                            Punctuation('(') => depth += 1,
+                            Punctuation(')') => depth -= 1,
+                            _ => {}
+                        }
+                        depth < 0
+                    }) || depth != 0 { break; }
+                    if inner.is_empty() && layer != 0 { return None; }
+                    args = inner;
+                }
+                [Word(key), Operator(":="), rest @ ..] if !named && key.eq_ignore_ascii_case("modal") => {
+                    if rest.is_empty() { return None; }
+                    named = true;
+                    args = rest;
+                }
+                _ => break,
+            }
         }
         match args {
             [] if !design.modeless_by_default => modal = true,
             [Word(mode)] if constants.modal(mode) == Some(true) => modal = true,
-            [Number("1")] => modal = true,
+            expression if constants.modal_expression(expression) => modal = true,
             _ => return None,
         }
     }
@@ -2607,6 +2621,10 @@ End Sub
                 ("UserForms.Add(Index:=\"UserForm1\").Show vbModal", false),
                 ("UserForms.Add(Name:=\"UserForm1\").Show vbModeless", false),
                 ("Const n As Long = &H1&\nUserForms.Add(\"UserForm\" & n).Show vbModal", true),
+                ("Const id As Integer = 3 - 2\nUserForms.Add(\"UserForm\" & id).Show vbModal", true),
+                ("Dim id As Integer\nid = 7 - 3 * 2\nUserForms.Add(\"UserForm\" & id).Show vbModal", true),
+                ("UserForms.Add(\"UserForm\" & (32767 + 1 - 32767)).Show vbModal", false),
+                ("UserForms.Add(\"UserForm\" & (GetId() + 1)).Show vbModal", false),
                 ("UserForms.Add(\"UserForm\" & &O1).Show vbModal", true),
                 ("UserForms.Add(\"UserForm\" & 1%).Show vbModal", true),
                 ("UserForms.Add(\"UserForm\" & 1!).Show vbModal", false),
@@ -2635,6 +2653,11 @@ End Sub
                 ("Call UserForm1.Show()", default),
                 ("userform1.show vbModal", true),
                 ("Call UserForm1.Show(1)", true),
+                ("UserForm1.Show (2) - (1)", true),
+                ("Call UserForm1.Show(Modal:=2 * 3 - 5)", true),
+                ("UserForm1.Show Modal:=&H1", true),
+                ("UserForm1.Show Modal:=1 - 1", false),
+                ("UserForm1.Show Modal:=ReadMode()", false),
                 ("Dim dlg As Object\nSet dlg = UserForms.Add(\"UserForm1\")\ndlg.Show", default),
                 ("With UserForms.Add(\"UserForm1\")\n.Show vbModal\nEnd With", true),
                 ("UserForms.Add(\"UserForm1\").Show vbModal", true),
