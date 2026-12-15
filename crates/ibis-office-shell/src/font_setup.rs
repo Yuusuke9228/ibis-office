@@ -958,7 +958,7 @@ mod tests {
 
         #[test]
         fn the_list_in_the_repository_is_a_valid_list_and_starts_with_ipamj_mincho() {
-            let list = parse_list(include_str!("../../../publish/docs/font-list.txt"));
+            let list = parse_list(include_str!("../../../docs/font-list.txt"));
             // IPAmj Mincho, then the Digital Agency's Add Character_GJMincho (the characters MJ lacks, #158).
             assert_eq!(list.len(), 4);
             let b = list.iter().find(|e| e.id == PDF_FALLBACK_GOTHIC.0).unwrap();
