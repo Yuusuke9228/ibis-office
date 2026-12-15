@@ -148,6 +148,11 @@ impl RegionalDatePicture {
                         ('M' | 'L', 1) => r"(?P<month>[0-9]{1,2})",
                         ('M' | 'L', 2) => r"(?P<month>[0-9]{2})",
                         ('M' | 'L', 3 | 4) => r"(?P<month>.+?)",
+                        #[cfg(target_os = "macos")]
+                        ('M' | 'L', 5) => {
+                            needs_picture = true;
+                            if token == 'M' { r"(?P<narrow>.+?)" } else { r"(?P<standalone>.+?)" }
+                        }
                         ('y', 1) => r"(?P<year>[0-9])",
                         ('y', 2) => r"(?P<year>[0-9]{2})",
                         ('y', 4 | 5) => r"(?P<year>[0-9]{4})",
@@ -1021,6 +1026,20 @@ impl Regional {
             let matches = picture.parser(self.date_order)?.captures(input).ok()??;
             let day = matches.name("day")?.as_str().parse().ok()?;
             let year = matches.name("year")?.as_str().parse().ok()?;
+            #[cfg(target_os = "macos")]
+            for (field, names) in ["narrow", "standalone"].into_iter().zip(&settings.narrow_months) {
+                let Some(symbol) = matches.name(field) else { continue };
+                let symbol = symbol.as_str();
+                if self.hijri.is_some() {
+                    let month = u32::try_from(crate::hijri::named_month(symbol)?).ok()?;
+                    return Some((year, month, day));
+                }
+                // Narrow symbols can collide, for example J in English. Do not
+                // silently select January for an ambiguous June or July.
+                let mut candidates = names.iter().enumerate().filter(|(_, name)| name.as_str() == symbol);
+                let month = candidates.next()?.0 as u32 + 1;
+                return candidates.next().is_none().then_some((year, month, day));
+            }
             let month = matches.name("month")?.as_str();
             let month = month.parse().ok().or_else(|| {
                 let month = if self.hijri.is_some() {

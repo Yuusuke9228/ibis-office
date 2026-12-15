@@ -527,6 +527,27 @@ End Sub
     }
 
     #[test]
+    fn narrow_dates_reject_ambiguous_months_and_respect_the_symbol_set() {
+        let locale = "en-US".parse().unwrap();
+        let mut regional = super::super::Regional::from_locale(Some(&locale));
+        let mut settings = super::conventions(&locale).unwrap();
+        settings.medium_date_pattern = Some(String::from("MMMMM d yyyy").into());
+        settings.narrow_months[1][1] = "Standalone".into();
+        regional.overrides = Some(settings);
+        assert_eq!(regional.parse_profile_date("F 9 2024"), Some((2024, 2, 9)));
+        assert_eq!(regional.parse_profile_date("J 9 2024"), None);
+        assert_eq!(regional.parse_profile_date("Standalone 9 2024"), None);
+        regional.overrides.as_mut().unwrap().medium_date_pattern =
+            Some(String::from("LLLLL d yyyy").into());
+        let rendered = regional.format_medium_date_parts(2024, 2, 9, false);
+        assert_eq!(rendered, "Standalone 9 2024");
+        assert_eq!(regional.parse_profile_date(&rendered), Some((2024, 2, 9)));
+        regional.hijri = Some(0);
+        let rendered = regional.format_medium_date_parts(1445, 12, 9, false);
+        assert_eq!(regional.parse_profile_date(&rendered), Some((1445, 12, 9)));
+    }
+
+    #[test]
     fn preserves_standalone_month_fields_in_regional_date_pictures() {
         let date = chrono::NaiveDate::from_ymd_opt(2024, 2, 9).unwrap();
         let serial = crate::date::parse("2/9/2024").unwrap();
