@@ -9,11 +9,11 @@ They read results saved by Excel, and do not launch Excel.
 
 | Implementation area | Latest evidence | Outstanding acceptance work |
 | --- | --- | --- |
-| [Format](#phase-1--language-runtime) | Native percentage affixes, compound month names, weekday and Gregorian era fields, four macOS hour cycles and Windows system Medium Date via Automation | Additional picture grammar, medium date profiles and Hijri comparison |
+| [Format](#phase-1--language-runtime) | Native percentage affixes, compound month names, weekday and Gregorian era fields, narrow macOS calendar symbols, four macOS hour cycles and Windows system Medium Date via Automation | Additional picture grammar, medium date profiles and Hijri comparison |
 | [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes, same-library and exact cross-library return graphs and inherited Automation names and aliases | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add and new XLSX exports | Cross-book write coverage, variable spill cycles and native workbook comparison |
-| [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases, dormant class graphs, local events and portable collections | Computed targets, live object state, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets and numeric form suffixes | Additional symbol coverage and native interaction including live step prompts |
+| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add, inserted sheets, cross-book Copy/PasteSpecial, merged range clearing and new XLSX exports | Cross-book write coverage, variable spill cycles and native workbook comparison |
+| [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases, dormant class graphs, local events, portable collections and five caption controls with designer picture placement | Computed targets, live object state, native focus and picture behavior |
+| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets numeric form suffixes and single-prompt step selection | Additional symbol coverage and native interaction including live step prompts |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
@@ -22,6 +22,10 @@ They read results saved by Excel, and do not launch Excel.
 
 The user changes to crates/ibis-vba/src/lib.rs were present during testing and excluded from the commits. The saved inputs are historical Excel results. No new native Excel run is implied.
 
+- fccb8f43 integrates merged range clearing from Claude 26870edb with protection checks on merged children. team-clear.log passed two tests including a partial column selection that must leave unrelated cells untouched. Native comparison is open.
+- 7cd5d011 adds PicturePosition to the root and nested property pickers. positions.log passed both caption image tests. Five root classes were read back at all 13 positions with bit-exact object bytes after resetting the position. Nested interactive placement remains unverified. The first replay during editing failed to compile different field array lengths. The two record readers now retain their respective array lengths.
+- 23b0d923 adapts the lexer tests from Claude 7072a824 and handles channel markers separately from dates in Print, Write and Put. Debug.Print with a date remains a member call. File mutation statements are excluded pending a separate permission boundary for other files alongside the workbook.
+- 01c4c1db adds designer replacement and removal of pictures for five caption controls. picture-save.log passed two tests, including byte-identical restoration after clearing.
 - 5ad8be1c reads caption pictures for Label, CommandButton, ToggleButton, OptionButton and CheckBox. The runtime and editor bind [PicturePosition](https://learn.microsoft.com/en-us/office/vba/language/reference/user-interface-help/pictureposition-property) using [MS-OFORMS alignment codes](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-oforms/84c8e2aa-e912-489d-b991-ff74c396b089). caption-pic.log covers assignment, removal, malformed data, icon ordering and pixel limits. Native placement comparison is open.
 - f7142e77 integrates badcd3b9 from claude/vba-format. Application settings are scoped to the VBA runner, not wired to all desktop window effects. Wait accepts Time by name and date/time strings with a cumulative synchronous wait budget of five seconds. Exceeding the budget or attempting to hide the host raises 1004. The Name and Version values represent an Excel compatibility profile.
 - 571f9276 adds Range.Copy and PasteSpecial into new workbooks. Tests cover transposed values, relative formulas, unchanged caller cells and copying again within the new book. crosspaste2.log passed five. The initial IsEmpty check tested a Range object, so the regression now checks Value2 and the source document cell directly. Implicit default coercion by IsEmpty remains unverified.
@@ -114,16 +118,16 @@ The user changes to crates/ibis-vba/src/lib.rs were present during testing and e
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
 | ibis-calc external cycle groups (4a1e4323, one unrelated test filtered) | 1 | 0 | 0 | parity-two-cycles.log |
-| ibis-vba | 427 | 0 | 0 | narrow-vba.log |
+| ibis-vba | 429 | 0 | 0 | team-vba.log |
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 1,035 | 0 | 48 | cooperation-filter.log |
-| XLSX full default | 1,194 | 0 | 48 | cooperation-full.log |
-| XLSX including opt-ins, saved Mac profile | 1,242 | 0 | 0 | cooperation-replay.log |
-| XLSX including opt-ins, saved Windows profile | 1,242 | 0 | 0 | cooperation-replay.log |
+| XLSX vba_ filter | 1,039 | 0 | 48 | merged-filter.log |
+| XLSX full default | 1,198 | 0 | 48 | merged-full.log |
+| XLSX including opt-ins, saved Mac profile | 1,246 | 0 | 0 | merged-replay.log |
+| XLSX including opt-ins, saved Windows profile | 1,246 | 0 | 0 | merged-replay.log |
 
-The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`narrow-clippy.log`, `cooperation-arm.log`, `cooperation-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`team-clippy.log`, `merged-arm.log`, `merged-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
