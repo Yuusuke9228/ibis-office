@@ -3569,6 +3569,32 @@ fn refocus_combo_input(form: &LiveForm, index: usize, window: &mut Window, cx: &
     }
 }
 
+fn caption_content(control: &crate::vba_host::RuntimeControl) -> AnyElement {
+    let caption = accelerated_caption(&control.caption, control.editing.accelerator);
+    let Some(picture) = control.editing.caption_picture.as_deref() else {
+        return caption.into_any_element();
+    };
+    let Some(raster) = &picture.raster else { return caption.into_any_element() };
+    let (width, height) = picture.natural_size();
+    let image = img(raster.clone()).w(points(width)).h(points(height)).flex_shrink_0();
+    let position = control.editing.picture_position.unwrap_or(7);
+    let group = div().flex().relative().items_center().justify_center().overflow_hidden();
+    if position == 12 {
+        return group.child(image).child(div().absolute().child(caption)).into_any_element();
+    }
+    let group = if position >= 6 { group.flex_col() } else { group };
+    let group = match position % 3 {
+        0 => group.items_start(),
+        2 => group.items_end(),
+        _ => group,
+    };
+    if matches!(position, 3..=5 | 9..=11) {
+        group.child(caption).child(image).into_any_element()
+    } else {
+        group.child(image).child(caption).into_any_element()
+    }
+}
+
 fn points(value: f64) -> Pixels {
     px((value * 4. / 3.) as f32)
 }
@@ -3998,7 +4024,7 @@ fn render_controls(
                 .when(control.editing.caption_wrap == Some(false), |label| {
                     label.whitespace_nowrap()
                 })
-                .child(accelerated_caption(&control.caption, control.editing.accelerator))
+                .child(caption_content(control))
                 .when(!disabled, |element| {
                     element.on_click(cx.listener(move |editor, _, window, cx| {
                         editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
@@ -4061,7 +4087,7 @@ fn render_controls(
                         .when(control.editing.caption_wrap != Some(true), |label| {
                             label.whitespace_nowrap()
                         })
-                        .child(accelerated_caption(&control.caption, control.editing.accelerator)),
+                        .child(caption_content(control)),
                 )
                 .disabled(disabled)
                 .w_full()
@@ -4420,7 +4446,7 @@ fn render_controls(
                 .label(control.caption.clone())
                 .label_content(div().min_w_0()
                     .when_some(control.editing.font.as_ref(), |label, font| font.caption(label, 4. / 3.))
-                    .child(accelerated_caption(&control.caption, control.editing.accelerator)))
+                    .child(caption_content(control)))
                 .accessibility_label(control.name.clone())
                 .shown(&control.selected().map_or(Shown::Mixed, Shown::One))
                 .disabled(disabled)
@@ -4430,8 +4456,8 @@ fn render_controls(
                 .into_any_element(),
             ControlKind::OptionButton => Radio::new(("vba-form-option", index))
                 .map(|radio| match control.editing.font.as_ref() {
-                    Some(font) => radio.child(font.caption(div().min_w_0(), 4. / 3.).child(accelerated_caption(&control.caption, control.editing.accelerator))),
-                    None => radio.child(accelerated_caption(&control.caption, control.editing.accelerator)),
+                    Some(font) => radio.child(font.caption(div().min_w_0(), 4. / 3.).child(caption_content(control))),
+                    None => radio.child(caption_content(control)),
                 })
                 .accessibility_label(control.name.clone())
                 .checked(control.selected() == Some(true))
@@ -4453,7 +4479,7 @@ fn render_controls(
                     .child(
                         div().overflow_hidden()
                             .when_some(control.editing.font.as_ref(), |label, font| font.caption(label, 4. / 3.))
-                            .child(accelerated_caption(&control.caption, control.editing.accelerator)),
+                            .child(caption_content(control)),
                     )
                     .when(selected.is_none(), |button| button.bg(rgb(0xd6dce5)))
                     .disabled(disabled)

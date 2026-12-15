@@ -1177,6 +1177,27 @@ End Sub"#;
         stream.extend_from_slice(payload);
     }
 
+    #[test]
+    fn vba_caption_picture_separates_mouse_icons_and_enforces_decode_limits() {
+        use super::super::{caption_picture, picture_position};
+        for (class, mask) in [(17, 1u32 << 7), (21, 1 << 10), (26, 3 << 27), (27, 3 << 27), (28, 3 << 27)] {
+            let mut bytes = vec![0, 2, 4, 0];
+            bytes.extend(mask.to_le_bytes());
+            if class >= 26 {
+                append_std_picture(&mut bytes, b"mouse");
+            }
+            append_std_picture(&mut bytes, &bitmap());
+            let picture = caption_picture(&bytes, class, 6).unwrap().unwrap();
+            assert_eq!(picture.pixel_size, (3, 2));
+            assert!(caption_picture(&bytes, class, 5).is_err());
+            bytes.pop();
+            assert!(caption_picture(&bytes, class, 6).is_err());
+        }
+        assert_eq!(picture_position(0x00070001), Some(7));
+        assert_eq!(picture_position(0x00040004), Some(12));
+        assert_eq!(picture_position(0xffff_ffff), None);
+    }
+
     fn stored_image() -> Vec<u8> {
         let bitmap = image::RgbaImage::from_pixel(2, 1, image::Rgba([250, 32, 74, 255]));
         let mut png = Cursor::new(Vec::new());
@@ -1374,6 +1395,27 @@ End Sub
                 "False\t80"
             ]
         );
+        let source = r#"
+Sub AssignPicture()
+    Dim btn As MSForms.CommandButton
+    Set btn = Me.Controls.Add("Forms.CommandButton.1", "Preview")
+    Debug.Print btn.PicturePosition
+    Set btn.Picture = Me.Controls("Logo").Picture
+    btn.PicturePosition = fmPicturePositionLeftCenter
+    Debug.Print btn.PicturePosition, btn.Picture.Width = Me.Controls("Logo").Picture.Width
+    On Error Resume Next
+    btn.PicturePosition = 13
+    Debug.Print Err.Number, btn.PicturePosition
+    On Error GoTo 0
+    Set btn.Picture = Nothing
+    Debug.Print btn.Picture Is Nothing
+End Sub
+"#;
+        let result = crate::vba_host::WorkbookMacro::load(source)
+            .unwrap()
+            .invoke_form(&mut document, sheet, "AssignPicture", &mut form, &mut true)
+            .unwrap();
+        assert_eq!(result.immediate_output, ["7", "1\tTrue", "380\t1", "True"]);
         let reopened = design.instantiate("PictureForm", &objects).unwrap();
         let saved = reopened.controls[0].picture.as_ref().unwrap();
         assert_eq!(

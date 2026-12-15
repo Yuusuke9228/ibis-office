@@ -283,7 +283,7 @@ pub(crate) struct CommandKeys {
 }
 
 impl ControlKind {
-    fn has_caption_accelerator(self) -> bool {
+    pub(crate) fn has_caption_accelerator(self) -> bool {
         self.toggles() || matches!(self, Self::Label | Self::Button(_))
     }
 
@@ -437,6 +437,8 @@ impl FormTextAlign {
 
 #[derive(Clone, Default)]
 pub(crate) struct TextEditing {
+    pub caption_picture: Option<Box<FormPicture>>,
+    pub picture_position: Option<u8>,
     pub caption_wrap: Option<bool>,
     pub accelerator: u16,
     pub text_align: FormTextAlign,
@@ -3356,6 +3358,15 @@ impl WorksheetHost<'_> {
             "tabstop" if control.kind != ControlKind::Page => {
                 Some(Value::Boolean(control.tab_stop))
             }
+            "pictureposition" if control.kind.has_caption_accelerator() => {
+                Some(Value::Long(i32::from(control.editing.picture_position.unwrap_or(7))))
+            }
+            "picture" if control.kind.has_caption_accelerator() => {
+                Some(match control.editing.caption_picture.as_deref() {
+                    Some(picture) => self.ranges.register_picture(picture)?,
+                    None => Value::Nothing,
+                })
+            }
             "picture" if let Some(picture) = &control.picture => {
                 Some(self.ranges.register_picture(picture)?)
             }
@@ -3699,7 +3710,14 @@ impl WorksheetHost<'_> {
                     control.tab_stop = address_flag(Some(&value), false)?;
                     Vec::new()
                 }
-                ("picture", value) if let Some(picture) = control.picture.as_mut() => {
+                ("pictureposition", value) if control.kind.has_caption_accelerator() => {
+                    let Some(position @ 0..=12) = range_geometry_argument(Some(&value))? else {
+                        return Err(HostError::new(380, "Invalid PicturePosition"));
+                    };
+                    control.editing.picture_position = Some(position as u8);
+                    Vec::new()
+                }
+                ("picture", value) if control.kind.has_caption_accelerator() || control.picture.is_some() => {
                     let assigned = match &value {
                         Value::Object(handle) => Some(*handle),
                         _ => None,
@@ -3713,6 +3731,11 @@ impl WorksheetHost<'_> {
                                 .ok_or_else(|| HostError::new(13, "Expected a Picture object"))?,
                         ),
                         _ => return Err(HostError::new(13, "Expected a Picture object")),
+                    };
+                    let picture = if control.kind.has_caption_accelerator() {
+                        control.editing.caption_picture.get_or_insert_with(Default::default).as_mut()
+                    } else {
+                        control.picture.as_mut().expect("checked Image control")
                     };
                     picture.raster = source.and_then(|source| source.raster.clone());
                     picture.empty_handle = assigned.filter(|_| picture.raster.is_none());
@@ -8803,6 +8826,13 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
         "fmmultiselectextended" => Value::Integer(2),
         "fmbackstyletransparent" | "fmborderstylenone" => Value::Long(0),
         "fmbackstyleopaque" | "fmborderstylesingle" => Value::Long(1),
+        key if key.starts_with("fmpictureposition") => {
+            let suffix = key.strip_prefix("fmpictureposition")?;
+            let index = ["lefttop", "leftcenter", "leftbottom", "righttop", "rightcenter",
+                "rightbottom", "aboveleft", "abovecenter", "aboveright", "belowleft",
+                "belowcenter", "belowright", "center"].iter().position(|&name| name == suffix)?;
+            Value::Long(index as i32)
+        }
         "fmpicturesizemodeclip" | "fmpicturealignmenttopleft" => Value::Integer(0),
         "fmpicturesizemodestretch" | "fmpicturealignmenttopright" => Value::Integer(1),
         "fmpicturealignmentcenter" => Value::Integer(2),
@@ -9911,7 +9941,7 @@ impl Host for WorksheetHost<'_> {
         indexed: bool,
     ) -> Option<&'static str> {
         match (receiver, name) {
-            (Some("image"), "picture") if !indexed => Some("picture"),
+            (Some("image" | "commandbutton" | "label" | "checkbox" | "togglebutton" | "optionbutton"), "picture") if !indexed => Some("picture"),
             (Some("label" | "commandbutton" | "checkbox" | "optionbutton" | "togglebutton" | "userform" | "frame" | "textbox" | "listbox" | "combobox" | "tabstrip" | "multipage"), "font") if !indexed => Some("stdfont"),
             (Some("filesystemobject"), "getfile") => Some("file"),
             (Some("filesystemobject"), "getfolder")
@@ -11955,7 +11985,7 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.automation.accepts_object_assignment(object, name) {
             return true;
         }
-        if name == "picture" && self.object_type(object) == Some("Image") {
+        if name == "picture" && matches!(self.object_type(object), Some("Image" | "CommandButton" | "Label" | "CheckBox" | "ToggleButton" | "OptionButton")) {
             return true;
         }
         if name == "iconset" && self.object_type(object) == Some("IconSetCondition") {

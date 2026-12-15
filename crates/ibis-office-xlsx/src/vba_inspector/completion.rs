@@ -2602,7 +2602,9 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     property("Name", "String"),
-                    member("Font", StdFont),
+                    member("Picture", Picture),
+                property("PicturePosition", "fmPicturePosition"),
+                member("Font", StdFont),
                     property("Parent", "Object"),
                     property("Accelerator", "String"),
                     property("Caption", "String"),
@@ -2644,6 +2646,8 @@ fn members(kind: Kind) -> &'static [Member] {
                 property("Enabled", "Boolean"),
                 property("Visible", "Boolean"),
                 property("Parent", "Object"),
+                member("Picture", Picture),
+                property("PicturePosition", "fmPicturePosition"),
                 member("Font", StdFont),
                 property("WordWrap", "Boolean"),
                 property("Accelerator", "String"),
@@ -2655,7 +2659,7 @@ fn members(kind: Kind) -> &'static [Member] {
             ];
             match kind {
                 CommandButton => CONTROL_MEMBERS,
-                Label => &CONTROL_MEMBERS[..8],
+                Label => &CONTROL_MEMBERS[..10],
                 _ => &CONTROL_MEMBERS[..5],
             }
         }

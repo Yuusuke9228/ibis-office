@@ -873,6 +873,14 @@ impl FormDesign {
             }
             let bytes = stream.take(site.object_length)?;
             let mut tabs = None;
+            let remaining_pixels = || {
+                let used: u64 = controls.iter().filter_map(|control| {
+                    let (width, height) = control.picture.as_ref()
+                        .or(control.editing.caption_picture.as_deref())?.pixel_size;
+                    Some(u64::from(width) * u64::from(height))
+                }).sum();
+                (16 * 1024 * 1024_u64).saturating_sub(used)
+            };
             let mut picture = None;
             let mut editing = TextEditing::default();
             let mut bound_column = 1;
@@ -888,15 +896,7 @@ impl FormDesign {
             let mut record = Reader::new(bytes).record(0x0200)?;
             let (kind, caption, value, width, height, enabled, group) = match site.kind {
                 12 => {
-                    let used_pixels: u64 = controls
-                        .iter()
-                        .filter_map(|control| {
-                            let (width, height) = control.picture.as_ref()?.pixel_size;
-                            Some(u64::from(width) * u64::from(height))
-                        })
-                        .sum();
-                    let remaining_pixels = (16 * 1024 * 1024_u64).saturating_sub(used_pixels);
-                    let (rendered, attributes) = image_control::read(bytes, remaining_pixels)?;
+                    let (rendered, attributes) = image_control::read(bytes, remaining_pixels())?;
                     picture = Some(attributes);
                     rendered
                 }
@@ -1000,6 +1000,9 @@ impl FormDesign {
                     .with_match_entry(match_entry)
                     .with_multi_selection(multi_selection)
             });
+            if kind.has_caption_accelerator() {
+                editing.caption_picture = caption_picture(bytes, site.kind, remaining_pixels())?;
+            }
             if matches!(site.kind, 21 | 23 | 25) {
                 editing.text_align = read_control_text_alignment(bytes, site.kind).unwrap_or_default();
             }
@@ -3859,6 +3862,7 @@ fn read_morph_control(
     } else if kind.toggles() || kind == ControlKind::ListBox {
         TextEditing {
             locked: flags & (1 << 2) != 0,
+            picture_position: if low & (1 << 24) != 0 { picture_position(values[24]) } else { None },
             accelerator: if kind.toggles() { values[MORPH_ACCELERATOR] as u16 } else { 0 },
             ..TextEditing::default()
         }
@@ -3895,6 +3899,36 @@ fn read_morph_control(
     ))
 }
 
+// MS-OFORMS 2.5.64.1 stores a pair of alignment points, not the
+// ordinal exposed through the MSForms PicturePosition property.
+fn picture_position(raw: u32) -> Option<u8> {
+    [
+        0x00020000, 0x00050003, 0x00080006, 0x00000002, 0x00030005, 0x00060008,
+        0x00060000, 0x00070001, 0x00080002, 0x00000006, 0x00010007, 0x00020008,
+        0x00040004,
+    ].iter().position(|&value| value == raw).map(|index| index as u8)
+}
+
+fn caption_picture(bytes: &[u8], class: u16, budget: u64) -> Result<Option<Box<crate::vba_host::FormPicture>>, String> {
+    let mut stream = Reader::new(bytes);
+    let mask = stream.record(0x0200)?.word(4)?;
+    let bit = match class {
+        17 => 7,
+        21 => 10,
+        26..=28 => 28,
+        _ => return Ok(None),
+    };
+    if mask & (1 << bit) == 0 {
+        return Ok(None);
+    }
+    if bit == 28 && mask & (1 << 27) != 0 {
+        stream.skip_picture()?;
+    }
+    let mut picture = Box::<crate::vba_host::FormPicture>::default();
+    picture.decode_data(stream.picture()?, budget, (96, 96))?;
+    Ok(Some(picture))
+}
+
 fn read_caption_control<const N: usize>(
     record: &mut Reader<'_>,
     kind: ControlKind,
@@ -3904,6 +3938,9 @@ fn read_caption_control<const N: usize>(
 ) -> Result<ControlRendering, String> {
     let (mask, data) = record.fields(fields)?;
     editing.accelerator = data[accelerator_field] as u16;
+    if mask & (1 << 4) != 0 {
+        editing.picture_position = picture_position(data[4]);
+    }
     let caption = if mask & (1 << 3) != 0 {
         record.string(data[3])?
     } else {
