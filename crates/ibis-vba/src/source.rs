@@ -49,6 +49,20 @@ pub enum TokenKind<'a> {
     EndFile,
 }
 
+impl TokenKind<'_> {
+    /// Decode an Integer or Long without executing expressions in editor tooling.
+    pub fn integer_literal(&self) -> Option<i32> {
+        let Self::Number(text) = self else {
+            return None;
+        };
+        match crate::value::literal(text).ok()? {
+            crate::Value::Integer(n) => Some(i32::from(n)),
+            crate::Value::Long(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Token<'a> {
     pub kind: TokenKind<'a>,
@@ -577,6 +591,23 @@ mod tests {
                 "{source}: {kinds:?}"
             );
         }
+    }
+
+    #[test]
+    fn integer_tokens_apply_runtime_radix_sign_and_width_rules() {
+        for (literal, number) in [
+            ("&HFFFF", Some(-1)),
+            ("&HFFFF&", Some(65535)),
+            ("&O10", Some(8)),
+            ("32768%", None),
+            ("32768&", Some(32768)),
+            ("1.2", None),
+            ("1!", None),
+        ] {
+            let tokens = tokenize(literal).unwrap();
+            assert_eq!(tokens[0].kind.integer_literal(), number, "{literal}");
+        }
+        assert_eq!(TokenKind::Word("Index").integer_literal(), None);
     }
 
     #[test]

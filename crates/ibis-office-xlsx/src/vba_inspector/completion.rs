@@ -3584,7 +3584,7 @@ impl FormConstants {
 
     fn integer(&self, token: &TokenKind<'_>) -> Option<i32> {
         match token {
-            TokenKind::Number(digits) if digits.bytes().all(|c| c.is_ascii_digit()) => digits.parse().ok(),
+            TokenKind::Number(_) => token.integer_literal(),
             TokenKind::Word(name) => {
                 let key = name.to_lowercase();
                 self.integers.get(&key).or_else(|| self.assigned_integers.get(&key)).copied()
@@ -3680,7 +3680,7 @@ impl FormConstants {
     // exponentially growing declarations from exhausting the editor.
     pub(super) fn constant_text(&self, tokens: &[TokenKind<'_>]) -> Option<String> {
         use TokenKind::{Operator, Punctuation};
-        // An unadorned decimal integer is locale independent when joined
+        // An Integer or Long suffix is locale independent when joined
         // with &. Never treat a numeric + expression as concatenation.
         let concatenates = tokens.iter().any(|t| matches!(t, Operator("&")));
         let plus = tokens.iter().any(|t| matches!(t, Operator("+")));

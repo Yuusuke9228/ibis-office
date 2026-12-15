@@ -2602,6 +2602,10 @@ End Sub
             for (statement, expected) in [
                 ("Call Other()", true),
                 ("Application.Run \"Ot\" & \"her\"", true),
+                ("Const n As Long = &H1&\nUserForms.Add(\"UserForm\" & n).Show vbModal", true),
+                ("UserForms.Add(\"UserForm\" & &O1).Show vbModal", true),
+                ("UserForms.Add(\"UserForm\" & 1%).Show vbModal", true),
+                ("UserForms.Add(\"UserForm\" & 1!).Show vbModal", false),
                 ("Const n As Long = 1\nUserForms.Add(\"UserForm\" & n).Show vbModal", true),
                 ("Dim n As Integer\nn = 1\nUserForms.Add(\"UserForm\" & n).Show vbModal", true),
                 ("Dim n As Integer\nn = 1\nChange n\nUserForms.Add(\"UserForm\" & n).Show vbModal", false),
