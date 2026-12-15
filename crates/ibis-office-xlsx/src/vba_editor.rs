@@ -6,6 +6,7 @@
 pub(crate) mod debug_expression;
 pub(crate) mod debug_input;
 pub(crate) mod debugger;
+pub(crate) mod file_prompt;
 pub(crate) mod recorder;
 
 use std::collections::VecDeque;
@@ -1012,6 +1013,10 @@ impl SlideEditor {
                                     request, options, response, window, cx,
                                 ));
                                 text("xlsx.vba-debug-message-waiting").to_string()
+                            }
+                            DebugMessage::FileDialog { request, response } => {
+                                file_prompt::present(request, response, cx);
+                                text("xlsx.vba-debug-file-dialog-waiting").to_string()
                             }
                             DebugMessage::ConditionRejected { source, error } => {
                                 run.set_paused(true);

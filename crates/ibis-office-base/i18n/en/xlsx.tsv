@@ -569,6 +569,7 @@ xlsx.vba-go-to-definition	Go to Definition (F12)
 xlsx.vba-debug-form-waiting	Waiting for the VBA UserForm
 xlsx.vba-debug-input-waiting	Waiting for InputBox.
 xlsx.vba-debug-message-waiting	Waiting for a MsgBox response.
+xlsx.vba-debug-file-dialog-waiting	Waiting for a file to be chosen.
 xlsx.vba-message-abort	Abort
 xlsx.vba-message-retry	Retry
 xlsx.vba-message-ignore	Ignore

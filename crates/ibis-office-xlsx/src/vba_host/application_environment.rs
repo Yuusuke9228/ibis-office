@@ -248,7 +248,7 @@ impl Environment {
     }
 }
 
-fn boolean(value: &Value, label: &str) -> Result<bool, HostError> {
+pub(super) fn boolean(value: &Value, label: &str) -> Result<bool, HostError> {
     match value {
         Value::Boolean(value) => Ok(*value),
         Value::Null => Err(HostError::new(94, "Invalid use of Null")),
@@ -290,7 +290,7 @@ fn enumeration(value: &Value, allowed: &[i32], label: &str) -> Result<i32, HostE
         .ok_or_else(|| HostError::new(1004, format!("Invalid Application.{label} value")))
 }
 
-fn text(value: &Value, label: &str) -> Result<String, HostError> {
+pub(super) fn text(value: &Value, label: &str) -> Result<String, HostError> {
     match value {
         Value::Null => Err(HostError::new(94, "Invalid use of Null")),
         Value::Object(_) => Err(HostError::new(

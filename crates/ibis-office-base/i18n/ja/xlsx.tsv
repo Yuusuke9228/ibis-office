@@ -173,6 +173,7 @@ xlsx.vba-go-to-definition	定義に移動 (F12)
 xlsx.vba-debug-form-waiting	VBA UserForm の操作を待っています
 xlsx.vba-debug-input-waiting	InputBox への入力を待っています。
 xlsx.vba-debug-message-waiting	MsgBox への応答を待っています。
+xlsx.vba-debug-file-dialog-waiting	ファイルの選択を待っています。
 xlsx.vba-message-abort	中止
 xlsx.vba-message-retry	再試行
 xlsx.vba-message-ignore	無視

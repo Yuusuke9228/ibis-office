@@ -608,7 +608,9 @@ fn project_drafts(modules: &[Module]) -> impl FnOnce() -> Vec<Module> + Send + '
 /// Resolve direct calls before Run so a modal helper cannot block the UI.
 /// Late-bound modes and modeless calls stay on the persistent runner.
 pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &str) -> bool {
-    if !modules.iter().any(|module| module.kind == ModuleKind::Form) {
+    if !modules.iter().any(|module| module.kind == ModuleKind::Form)
+        && !modules.iter().any(|module| mentions_dialog(super::module_source(module)))
+    {
         return false;
     }
     let mut entries = std::collections::BTreeMap::new();
@@ -652,6 +654,14 @@ pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &s
         modal |= found;
     }
     modal
+}
+
+/// Built-in calls that wait for the user: MsgBox, InputBox and the file choosers.
+const DIALOG_CALLS: &[&str] = &["msgbox", "inputbox", "getopenfilename", "getsaveasfilename", "filedialog"];
+
+fn mentions_dialog(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    DIALOG_CALLS.iter().any(|name| lower.contains(name))
 }
 
 fn modal_calls(
@@ -738,6 +748,18 @@ fn modal_calls(
             continue;
         }
         let Word(method) = kind else { continue };
+        if DIALOG_CALLS.iter().any(|name| method.eq_ignore_ascii_case(name))
+            && !bindings.contains_key(&method.to_lowercase())
+        {
+            let qualified = pos >= 1 && matches!(kinds[pos - 1], Punctuation('.' | '!'));
+            let on_application = pos >= 2
+                && matches!(&kinds[pos - 2], Word(owner) if owner.eq_ignore_ascii_case("application")
+                    && !bindings.contains_key("application"));
+            if !qualified || on_application {
+                modal = true;
+                continue;
+            }
+        }
         let (receiver, args) = if method.eq_ignore_ascii_case("callbyname")
             && !bindings.contains_key("callbyname")
             && !matches!(kinds[start..pos].last(), Some(Punctuation('.' | '!')))
@@ -1330,6 +1352,11 @@ impl SlideEditor {
                                     request, options, response, window, cx,
                                 ));
                                 text("xlsx.vba-debug-message-waiting").to_string()
+                            }
+                            DebugMessage::FileDialog { request, response } => {
+                                panel.debug_form.take();
+                                crate::vba_editor::file_prompt::present(request, response, cx);
+                                text("xlsx.vba-debug-file-dialog-waiting").to_string()
                             }
                             DebugMessage::ConditionRejected { source, error } => {
                                 run.set_paused(true);
@@ -2707,6 +2734,32 @@ End Sub
                 assert_eq!(super::needs_modal_window(&modules, index, "main"), expected, "{statement}");
                 assert!(super::needs_modal_window(&modules, index, "Other"));
             }
+        }
+    }
+
+    #[test]
+    fn vba_run_selects_the_dialog_runner_for_msgbox_input_and_file_choosers() {
+        use super::super::{inspect_project, writer};
+        let project = writer::create_workbook_project("Sub Main()\nEnd Sub", "ThisWorkbook", &[]).unwrap();
+        let project = writer::append_module_file(
+            project,
+            ModuleKind::Standard,
+            b"Attribute VB_Name = \"Helpers\"\r\nSub Ask()\r\nIf MsgBox(\"Go?\", vbYesNo) = vbYes Then Range(\"A1\").Value = 1\r\nEnd Sub\r\n",
+        )
+        .unwrap();
+        let mut modules = inspect_project(project).unwrap();
+        let main = modules.iter().position(|m| m.kind == ModuleKind::Standard && m.name != "Helpers").unwrap();
+        for (source, expected) in [
+            ("Sub Main()\nRange(\"A1\").Value = 1\nEnd Sub", false),
+            ("Sub Main()\nAsk\nEnd Sub", true),
+            ("Sub Main()\nDim p As Variant\np = Application.GetOpenFilename()\nEnd Sub", true),
+            ("Sub Main()\nWith Application.FileDialog(msoFileDialogFolderPicker)\n.Show\nEnd With\nEnd Sub", true),
+            ("Sub Main()\nx = InputBox(\"Name\")\nEnd Sub", true),
+            ("Sub Main()\nDim msgbox As Long\nmsgbox = 1\nEnd Sub", false),
+            ("Sub Main()\nSheet1.MsgBox\nEnd Sub", false),
+        ] {
+            modules[main].draft = Some(source.into());
+            assert_eq!(super::needs_modal_window(&modules, main, "Main"), expected, "{source}");
         }
     }
 

@@ -222,6 +222,8 @@ pub(crate) const CELL_ERRORS: [(&str, u16, CellError); 8] = [
 mod application_environment;
 #[path = "vba_host/workbook_save.rs"]
 pub(crate) mod workbook_save;
+#[path = "vba_host/file_dialog.rs"]
+pub(crate) mod file_dialog;
 #[cfg(test)]
 #[path = "vba_host/everyday_macro_tests.rs"]
 mod everyday_macro_tests;
@@ -2547,6 +2549,7 @@ struct RangeObjects {
     number_separators: international::NumberSeparators,
     status_bar: VbaStatusBar,
     save_requests: workbook_save::VbaSaveRequests,
+    file_dialogs: file_dialog::FileDialogs,
     environment: application_environment::Environment,
     #[cfg(test)]
     regional_test_profile: Option<(&'static str, bool)>,
@@ -2776,6 +2779,14 @@ pub(crate) trait DebugDialogs {
         &mut self,
         request: ibis_vba::MessageBoxRequest,
     ) -> Result<ibis_vba::MessageBoxResult, HostError>;
+
+    /// The platform's file chooser; `None` when the user cancels.
+    fn file_dialog(
+        &mut self,
+        _request: file_dialog::FileDialogRequest,
+    ) -> Result<Option<Vec<std::path::PathBuf>>, HostError> {
+        Err(HostError::new(5, "File dialogs are unavailable in this host"))
+    }
 }
 
 struct WorksheetHost<'a> {
@@ -8771,7 +8782,7 @@ fn worksheet_visibility(state: ibis_doc_model::SheetState) -> Value {
 }
 
 fn workbook_library_constant(name: &str) -> Option<Value> {
-    if let Some(value) = international::constant(name).or_else(|| application_environment::constant(name)) {
+    if let Some(value) = international::constant(name).or_else(|| application_environment::constant(name)).or_else(|| file_dialog::constant(name)) {
         return Some(Value::Long(value));
     }
     if let Some(value) = charts::constant(name).or_else(|| charts::labels::constant(name)).or_else(|| format_conditions::constant(name)).or_else(|| shapes::constant(name)).or_else(|| list_objects::totals::constant(name)) {
@@ -9473,6 +9484,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn object_type(&self, object: ObjectHandle) -> Option<&'static str> {
+        if let Some(class) = file_dialog::FileDialogs::object_type(object) {
+            return Some(class);
+        }
         if self.form_font_owner(object).is_some() {
             return Some("StdFont");
         }
@@ -10343,6 +10357,9 @@ impl Host for WorksheetHost<'_> {
         if let Ok(Some(target)) = self.ranges.program_forms.target(object) {
             return self.member_parameters(target.local, name);
         }
+        if let Some(parameters) = file_dialog::FileDialogs::parameters(object, name) {
+            return parameters;
+        }
         if name == "move" && self.form_control_index(object).is_some() {
             return &["left", "top", "width", "height", "layout"];
         }
@@ -10401,6 +10418,9 @@ impl Host for WorksheetHost<'_> {
             ("breaklink", Some("Workbook")) => &["name", "type"],
             ("changelink", Some("Workbook")) => &["name", "newname", "type"],
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
+            ("getopenfilename", Some("Application")) => file_dialog::GET_OPEN_PARAMETERS,
+            ("getsaveasfilename", Some("Application")) => file_dialog::GET_SAVE_AS_PARAMETERS,
+            ("filedialog", Some("Application")) => file_dialog::FILE_DIALOG_PARAMETERS,
             ("add", Some("Controls")) => &["progid", "name", "visible"],
             ("move", Some("Controls")) => &["x", "y"],
             ("scroll", Some("UserForm" | "Frame" | "Page")) => &["actionx", "actiony"],
@@ -10650,6 +10670,9 @@ impl Host for WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         if self.calculating_project.is_some() && !matches!(name, "volatile" | "caller" | "range" | "cells" | "rows" | "columns" | "value" | "value2" | "text" | "row" | "column" | "count" | "countlarge" | "item" | "address" | "name" | "worksheets" | "activesheet" | "worksheetfunction") {
             return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
+        }
+        if file_dialog::FileDialogs::object_type(object).is_some() {
+            return self.file_dialog_member(object, name, arguments);
         }
         if let Some(owner) = self.form_font_owner(object) {
             return match owner.font(self.form.as_ref().expect("font parent form")) {
@@ -10929,6 +10952,9 @@ impl Host for WorksheetHost<'_> {
                 ("goto", _) => self.global(name, arguments),
                 ("ontime", _) => self.schedule_macro(arguments),
                 ("inputbox", _) => self.application_input_box(arguments),
+                ("getopenfilename", _) => self.get_open_filename(arguments),
+                ("getsaveasfilename", _) => self.get_save_as_filename(arguments),
+                ("filedialog", _) => self.application_file_dialog(arguments),
                 ("volatile", _) => self.application_volatile(arguments),
                 ("caller", _) => self.application_caller(arguments),
                 ("previousselections", _) => self.previous_selections(arguments),
@@ -11716,6 +11742,9 @@ impl Host for WorksheetHost<'_> {
     }
 
     fn collection_items(&mut self, object: ObjectHandle) -> Result<Option<Vec<Value>>, HostError> {
+        if let Some(items) = self.ranges.file_dialogs.collection_items(object) {
+            return Ok(Some(items));
+        }
         if self.ranges.file_system_objects.folder_object_type(object).is_some() {
             return self.ranges.file_system_objects.folder_collection_items(object, self.book_path.as_deref());
         }
@@ -11913,6 +11942,11 @@ impl Host for WorksheetHost<'_> {
     ) -> Result<Option<Value>, HostError> {
         if is_form_event_value(object) && arguments.is_empty() {
             return self.member(object, "value", arguments);
+        }
+        if matches!(file_dialog::FileDialogs::object_type(object), Some("FileDialogSelectedItems" | "FileDialogFilters"))
+            && !arguments.is_empty()
+        {
+            return self.file_dialog_member(object, "item", arguments);
         }
         if matches!(self.ranges.file_system_objects.folder_object_type(object), Some("Files" | "Folders")) {
             return self.ranges.file_system_objects.folder_member(object, self.book_path.as_deref(), "item", arguments);
@@ -12112,6 +12146,9 @@ impl Host for WorksheetHost<'_> {
     ) -> Result<(), HostError> {
         if self.calculating_project.is_some() {
             return Err(HostError::new(1004, "Unsupported operation in a worksheet function"));
+        }
+        if file_dialog::FileDialogs::object_type(object).is_some() {
+            return self.set_file_dialog_member(object, name, arguments, value);
         }
         if let Some(owner) = self.form_font_owner(object) {
             let target = owner.font_mut(self.form.as_deref_mut().expect("font parent form"));

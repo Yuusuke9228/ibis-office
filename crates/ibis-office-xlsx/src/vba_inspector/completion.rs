@@ -178,6 +178,10 @@ enum Kind {
     Files,
     Folders,
     TextStream,
+    FileDialog,
+    FileDialogFilters,
+    FileDialogFilter,
+    FileDialogSelectedItems,
     RegExp,
     Stream,
     Connection,
@@ -564,6 +568,20 @@ fn members(kind: Kind) -> &'static [Member] {
         ] },
         Files => const { &[property("Count", "Long"), method("Item", File, "(Key As String) As File")] },
         Folders => const { &[property("Count", "Long"), method("Item", Folder, "(Key As String) As Folder")] },
+        FileDialog => const { &[
+            property("Title", "String"), property("ButtonName", "String"),
+            property("InitialFileName", "String"), property("FilterIndex", "Long"),
+            property("DialogType", "MsoFileDialogType"), property("AllowMultiSelect", "Boolean"),
+            member("Filters", FileDialogFilters), member("SelectedItems", FileDialogSelectedItems),
+            property("Show", "() As Long"),
+        ] },
+        FileDialogFilters => const { &[
+            property("Count", "Long"), method("Item", FileDialogFilter, "(Index) As FileDialogFilter"),
+            method("Add", FileDialogFilter, "(Description, Extensions, [Position]) As FileDialogFilter"),
+            property("Delete", "([Filter])"), property("Clear", "()"),
+        ] },
+        FileDialogFilter => const { &[property("Description", "String"), property("Extensions", "String")] },
+        FileDialogSelectedItems => const { &[property("Count", "Long"), property("Item", "(Index) As String")] },
         TextStream => const { &[
             property("AtEndOfLine", "Boolean"), property("AtEndOfStream", "Boolean"),
             property("Line", "Long"), property("Column", "Long"),
@@ -611,6 +629,9 @@ fn members(kind: Kind) -> &'static [Member] {
                         "InputBox",
                         "(Prompt, [Title], [Default], [Left], [Top], [HelpFile], [HelpContextID], [Type]) As Variant",
                     ),
+                    property("GetOpenFilename", "([FileFilter], [FilterIndex], [Title], [ButtonText], [MultiSelect]) As Variant"),
+                    property("GetSaveAsFilename", "([InitialFilename], [FileFilter], [FilterIndex], [Title], [ButtonText]) As Variant"),
+                    method("FileDialog", FileDialog, "(fileDialogType As MsoFileDialogType) As FileDialog"),
                     member("Range", Range),
                     member("Cells", Range),
                     member("Rows", Range),
@@ -2441,6 +2462,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Font", StdFont),
+                    property("ControlSource", "String"),
                     property("Name", "String"),
                     property("Parent", "Object"),
                     property("Text", "String"),
@@ -2602,6 +2624,7 @@ fn members(kind: Kind) -> &'static [Member] {
         Toggle => {
             const {
                 &[
+                    property("ControlSource", "String"),
                     property("Name", "String"),
                     member("Picture", Picture),
                 property("PicturePosition", "fmPicturePosition"),
@@ -2620,6 +2643,7 @@ fn members(kind: Kind) -> &'static [Member] {
         }
         SpinButton | ScrollBar => {
             const NUMERIC_CONTROL_MEMBERS: &[Member] = &[
+                property("ControlSource", "String"),
                 property("Name", "String"),
                 property("Parent", "Object"),
                 property("Enabled", "Boolean"),
@@ -2858,6 +2882,10 @@ fn declared_kind(name: &str) -> Option<Kind> {
         "files" => Kind::Files,
         "folders" => Kind::Folders,
         "textstream" => Kind::TextStream,
+        "filedialog" => Kind::FileDialog,
+        "filedialogfilters" => Kind::FileDialogFilters,
+        "filedialogfilter" => Kind::FileDialogFilter,
+        "filedialogselecteditems" => Kind::FileDialogSelectedItems,
         "regexp" => Kind::RegExp,
         "matchcollection" => Kind::RegExpMatches,
         "match" => Kind::RegExpMatch,
@@ -4521,7 +4549,7 @@ fn bind_receiver_type(kind: ReceiverType, context: &ModuleContext, symbols: &Sym
         Some(("excel" | "msforms", _))
         | Some(("stdole", "stdpicture" | "ipicturedisp" | "picture"))
         | Some(("vba", "collection"))
-        | Some(("office", "fillformat" | "lineformat" | "colorformat"))
+        | Some(("office", "filedialog" | "filedialogfilters" | "filedialogfilter" | "filedialogselecteditems" | "fillformat" | "lineformat" | "colorformat"))
         | Some(("scripting", "dictionary" | "filesystemobject" | "file" | "folder" | "files" | "folders" | "textstream"))
         | Some(("stdole", "stdfont"))
         | Some(("vbscript_regexp_55" | "vbscript", "regexp" | "matchcollection" | "match" | "submatches"))
@@ -4664,6 +4692,7 @@ fn member_path(
 
 fn indexed_kind(kind: Kind) -> Kind {
     match kind {
+        Kind::FileDialogFilters => Kind::FileDialogFilter,
         Kind::Worksheets => Kind::Worksheet,
         Kind::Comments => Kind::Comment,
         Kind::CommentsThreaded => Kind::CommentThreaded,
@@ -6953,6 +6982,13 @@ End Sub
                 ("Sort".into(), source.rfind("Sort").unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn vba_file_dialog_completion_resolves_office_collections_and_indexed_filters() {
+        assert_eq!(labels("Sub Main()\nDebug.Print Application.FileDialog(3).Filters(1).Ex"), ["Extensions"]);
+        assert_eq!(labels("Sub Main()\nDim picker As Office.FileDialog\nDebug.Print picker.SelectedItems.Co"), ["Count"]);
+        assert_eq!(labels("Sub Main()\nDim picker As FileDialog\nDebug.Print picker.Filters.Item(1).De"), ["Description"]);
     }
 
     #[test]

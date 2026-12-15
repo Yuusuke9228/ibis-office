@@ -53,6 +53,10 @@ pub(crate) enum DebugMessage {
         options: super::debug_input::MessageOptions,
         response: Sender<MessageBoxResult>,
     },
+    FileDialog {
+        request: crate::vba_host::file_dialog::FileDialogRequest,
+        response: Sender<Result<Option<Vec<std::path::PathBuf>>, String>>,
+    },
     Expression {
         source: String,
         result: Result<String, String>,
@@ -988,6 +992,15 @@ impl DebugDialogs for WorkerDialogs {
         })?
         .ok_or_else(|| HostError::new(18, "Execution stopped by the debugger"))
     }
+
+    fn file_dialog(
+        &mut self,
+        request: crate::vba_host::file_dialog::FileDialogRequest,
+    ) -> Result<Option<Vec<std::path::PathBuf>>, HostError> {
+        self.request(|response| DebugMessage::FileDialog { request, response })?
+            .ok_or_else(|| HostError::new(18, "File chooser disconnected"))?
+            .map_err(|error| HostError::new(1004, error))
+    }
 }
 
 impl WorkerDialogs {
@@ -1904,6 +1917,102 @@ End Sub"#
             matches!(next(), DebugMessage::Finished(Err(error)) if error.contains("Execution stopped by the debugger"))
         );
         assert!(response.send(MessageBoxResult::Ok).is_err());
+    }
+
+    #[test]
+    fn vba_file_dialogs_return_chosen_paths_or_false_on_cancel() {
+        use crate::vba_host::file_dialog::FileDialogKind;
+        use std::path::PathBuf;
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(folder.path().join("Book.xlsm").to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let (_run, updates) = start(
+            document,
+            sheet,
+            None,
+            r#"Sub Main()
+Dim chosen As Variant, item As Variant, savedFilter As Object, picker As Object
+chosen = Application.GetOpenFilename("Excel Files (*.xls*),*.xls*,Text,*.txt", 2, "Pick", "Import")
+Debug.Print chosen
+chosen = Application.GetOpenFilename(MultiSelect:=True)
+Debug.Print LBound(chosen), UBound(chosen), chosen(2)
+Debug.Print Application.GetOpenFilename() = False
+Debug.Print Application.GetSaveAsFilename(InitialFileName:="Report.xlsx", FileFilter:="Workbook,*.xlsx")
+Set picker = Application.FileDialog(msoFileDialogFilePicker)
+With picker
+    Debug.Print .Filters.Count, .FilterIndex
+    .Title = "Choose data"
+    .AllowMultiSelect = True
+    .Filters.Clear
+    .Filters.Add "CSV", "*.csv"
+    Set savedFilter = .Filters.Item(1)
+    .Filters.Add "Text", "*.txt", 1
+    Debug.Print savedFilter.Description, .Filters(1).Description
+    .Filters.Delete 1
+    Debug.Print .Filters.Count, .Filters(1).Description, .Filters(1).Extensions
+    Debug.Print .Show, .SelectedItems.Count
+    For Each item In .SelectedItems
+        Debug.Print item
+    Next
+    Debug.Print .SelectedItems(1)
+    .Filters.Delete 1
+    Debug.Print savedFilter.Description
+End With
+With Application.FileDialog(msoFileDialogFolderPicker)
+    Debug.Print .Show, .SelectedItems.Count
+    On Error Resume Next
+    .AllowMultiSelect = True
+    Debug.Print picker.DialogType, .AllowMultiSelect, Err.Number
+End With
+Err.Clear
+chosen = Application.GetOpenFilename()
+Debug.Print Err.Number
+End Sub"#
+                .into(),
+            "Main".into(),
+            DebugSettings::default(),
+            Launch::Continue,
+        )
+        .unwrap();
+        let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
+        let answer = |expected: FileDialogKind, check: &dyn Fn(&crate::vba_host::file_dialog::FileDialogRequest), paths: Option<Vec<&str>>| {
+            let message = next();
+            let DebugMessage::FileDialog { request, response } = message else {
+                if let DebugMessage::Finished(result) = message { panic!("Expected a file dialog: {result:?}") }
+                panic!("Expected a file dialog");
+            };
+            assert_eq!(request.kind, expected);
+            check(&request);
+            response.send(Ok(paths.map(|paths| paths.into_iter().map(PathBuf::from).collect()))).unwrap();
+        };
+        answer(FileDialogKind::Open, &|request| {
+            assert_eq!(request.title.as_deref(), Some("Pick"));
+            assert_eq!(request.button.as_deref(), Some("Import"));
+            assert_eq!(request.extensions(), ["txt"]);
+            assert!(!request.multiple);
+            assert_eq!(request.directory.as_deref(), Some(folder.path()));
+        }, Some(vec!["/data/a.txt"]));
+        answer(FileDialogKind::Open, &|request| assert!(request.multiple), Some(vec!["/data/1.xlsx", "/data/2.xlsx"]));
+        answer(FileDialogKind::Open, &|_| {}, None);
+        answer(FileDialogKind::Save, &|request| {
+            assert_eq!(request.suggested_name.as_deref(), Some("Report.xlsx"));
+            assert_eq!(request.extensions(), ["xlsx"]);
+        }, Some(vec!["/data/Report.xlsx"]));
+        answer(FileDialogKind::Open, &|request| {
+            assert_eq!(request.title.as_deref(), Some("Choose data"));
+            assert!(request.multiple);
+            assert_eq!(request.extensions(), ["csv"]);
+        }, Some(vec!["/data/x.csv", "/data/y.csv"]));
+        answer(FileDialogKind::Folder, &|_| {}, None);
+        let DebugMessage::FileDialog { response, .. } = next() else { panic!("Expected file chooser") };
+        response.send(Err("Platform dialog failed".into())).unwrap();
+        let DebugMessage::Finished(Ok(output)) = next() else { panic!("Expected the macro to finish") };
+        assert_eq!(
+            output,
+            "/data/a.txt\n1\t2\t/data/2.xlsx\nTrue\n/data/Report.xlsx\n0\t0\nCSV\tText\n1\tCSV\t*.csv\n-1\t2\n/data/x.csv\n/data/y.csv\n/data/x.csv\nCSV\n0\t0\n4\tFalse\t0\n1004",
+        );
     }
 
     #[test]
