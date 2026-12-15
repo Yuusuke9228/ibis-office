@@ -1911,6 +1911,23 @@ impl super::WorksheetHost<'_> {
         let (book, kind) = books.object(object).cloned().ok_or_else(closed)?;
         let state = books.book(book)?;
         if !state.temporary { return Err(books.read_only(object)); }
+        if let ObjectKind::Borders(borders) = kind {
+            if !args.is_empty() {
+                return Err(HostError::new(450, "Border properties take no arguments"));
+            }
+            if borders.display || matches!(books.object(borders.range), Some((_, ObjectKind::DisplayFormat(_)))) {
+                return Err(HostError::new(438, "DisplayFormat is read-only"));
+            }
+            let (_, worksheet, data, areas) = books.paste_target(borders.range)?;
+            let range = super::RangeObject { worksheet, areas, view: RangeView::Cells, areas_parent: None };
+            let (commands, count) = self.added_border_commands(
+                &state.model, data, &range, borders, name, &value,
+            )?;
+            if commands.is_empty() {
+                return Ok(());
+            }
+            return self.edit_added_workbook(book, commands, count, self.text_bytes);
+        }
         if let ObjectKind::Format(parent, format) = kind {
             if !args.is_empty() {
                 return Err(HostError::new(450, "Cell format properties take no arguments"));
@@ -2246,6 +2263,35 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_borders_keep_palette_and_display_format_separate() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, r As Range, edge As Object
+    Set book = Workbooks.Add
+    Set r = book.Worksheets(1).Range("B2:C3")
+    Set edge = r.Borders(xlEdgeLeft)
+    ThisWorkbook.Activate
+    edge.LineStyle = xlContinuous
+    edge.ColorIndex = 3
+    Debug.Print edge.LineStyle, edge.ColorIndex, r.Borders(xlEdgeLeft).Color
+    On Error Resume Next
+    edge.ColorIndex = 90
+    Debug.Print Err.Number, edge.ColorIndex
+    Err.Clear
+    r.DisplayFormat.Borders(xlEdgeLeft).Color = 0
+    Debug.Print Err.Number, edge.ColorIndex
+    Err.Clear
+    r.Borders(xlEdgeLeft).LineStyle = xlNone
+    Debug.Print Err.Number, edge.LineStyle
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["1	3	255", "1004	3", "438	3", "0	-4142"]);
     }
 
     #[test]

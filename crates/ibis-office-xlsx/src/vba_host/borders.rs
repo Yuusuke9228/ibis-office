@@ -51,7 +51,7 @@ const STYLE_NAMES: [(&str, i32); 12] = [
 pub(super) fn constant(name: &str) -> Option<i32> {
     match name {
         "xlcolorindexautomatic" => return Some(AUTOMATIC),
-        "xlcolorindexnone" => return Some(NONE),
+        "xlcolorindexnone" | "xlnone" => return Some(NONE),
         _ => {}
     }
     INDEX_NAMES
@@ -581,6 +581,10 @@ impl WorksheetHost<'_> {
     }
 
     fn border_palette_edit(&self, value: &Value) -> Result<BorderEdit, HostError> {
+        Self::palette_edit(self.staged.presentation(), value)
+    }
+
+    fn palette_edit(model: &ibis_doc_model::Presentation, value: &Value) -> Result<BorderEdit, HostError> {
         match range_geometry_argument(Some(value))? {
             Some(number) if number == i64::from(NONE) => Ok(BorderEdit::Remove),
             Some(number) if number == i64::from(AUTOMATIC) => {
@@ -588,7 +592,8 @@ impl WorksheetHost<'_> {
             }
             Some(index @ 1..=56) => Ok(BorderEdit::Indexed(
                 index as u8 + 7,
-                self.workbook_palette_color(index as usize)?,
+                model.workbook.as_ref().and_then(|book| book.legacy_color(index as usize))
+                    .ok_or_else(|| HostError::new(1004, "Workbook palette index is unavailable"))?,
             )),
             _ => Err(HostError::new(1004, "Invalid border ColorIndex")),
         }
@@ -620,10 +625,51 @@ impl WorksheetHost<'_> {
         targets: Vec<(Edge, CellRange)>,
         edit: BorderEdit,
     ) -> Result<(), HostError> {
+        let (commands, count) = self.border_commands(
+            self.staged.presentation(), self.sheet(worksheet)?, worksheet, targets, edit,
+        )?;
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.write_formats(commands, count)
+    }
+
+    pub(super) fn added_border_commands(
+        &self,
+        model: &ibis_doc_model::Presentation,
+        sheet: &Sheet,
+        range: &RangeObject,
+        borders: Borders,
+        name: &str,
+        value: &Value,
+    ) -> Result<(Vec<Command>, usize), HostError> {
+        let edit = if name == "colorindex" {
+            Self::palette_edit(model, value)?
+        } else {
+            BorderEdit::from_property(name, value)?
+        };
+        self.border_commands(model, sheet, range.worksheet, borders.targets(&range.areas), edit)
+    }
+
+    fn border_commands(
+        &self,
+        model: &ibis_doc_model::Presentation,
+        sheet: &Sheet,
+        worksheet: ibis_doc_model::SlideId,
+        targets: Vec<(Edge, CellRange)>,
+        edit: BorderEdit,
+    ) -> Result<(Vec<Command>, usize), HostError> {
         let mut count: u64 = targets.iter().map(|&(_, area)| range_count(area)).sum();
-        self.check_format_count(worksheet, count)?;
-        let sheet = self.sheet(worksheet)?;
-        let palette = self.border_theme_palette();
+        let available = (super::MAX_CELL_WRITES - self.writes) as u64;
+        if count > available {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
+        }
+        if sheet.protection.as_ref().is_some_and(|p| !p.allowed.format_cells) {
+            return Err(HostError::new(1004, "Cell formatting is disabled on the protected worksheet"));
+        }
+        let palette = ibis_formats::workbook_theme_palette(
+            model.workbook.as_ref().map_or(&[][..], |book| book.theme_colors.as_slice()),
+        );
         let selected: BTreeSet<_> = targets
             .iter()
             .flat_map(|(edge, area)| {
@@ -689,11 +735,10 @@ impl WorksheetHost<'_> {
                 })
             }));
         }
-        if commands.is_empty() {
-            return Ok(());
+        if count > available {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
-        self.check_format_count(worksheet, count)?;
-        self.write_formats(commands, count as usize)
+        Ok((commands, count as usize))
     }
 }
 
