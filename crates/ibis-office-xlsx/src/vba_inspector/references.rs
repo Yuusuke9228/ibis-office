@@ -51,7 +51,7 @@ pub(super) struct CatalogType {
 
 impl CatalogType {
     pub(super) fn member_detail(&self, name: &str) -> Option<String> {
-        let mut members = self.members.iter().filter(|member| member.name.eq_ignore_ascii_case(name));
+        let mut members = self.members.iter().filter(|member| reference_names_match(&member.name, name));
         let first = members.next()?;
         let mut result = format!("{}.{}.{}", self.library, self.name, first.name);
         for member in std::iter::once(first).chain(members) {
@@ -199,6 +199,17 @@ pub(super) fn inspect_registered_types(
     browse_portable_enums(&portable_reference_enums(&parsed), index, type_name)
 }
 
+// A VBA enum constant can be used without its enum type. Preserve the
+// enclosing type so the browser can still navigate to sibling constants.
+fn enum_member_result(entry: &CatalogType, name: &str) -> Option<BrowserResult> {
+    if !entry.enumeration { return None; }
+    Some(BrowserResult {
+        message: entry.member_detail(name)?,
+        catalog_type: Some(entry.clone()),
+        related: Vec::new(),
+    })
+}
+
 // Resolve only metadata associated with the saved reference identity. Browsing a
 // workbook must never use its supplied file paths to load an external library.
 #[cfg(any(not(windows), test))]
@@ -225,9 +236,18 @@ fn browse_portable_enums(
         return Ok(BrowserResult { related: Vec::new(), message: names.join("\n"), catalog_type: None });
     }
     let entry = entries
-        .filter(|entry| reference_names_match(name, &entry.name))
-        .min_by_key(|entry| entry.priority)
+        .filter_map(|entry| {
+            let exact = reference_names_match(name, &entry.name);
+            let constant = member.is_none() && entry.enumeration
+                && entry.members.iter().any(|item| reference_names_match(&item.name, name));
+            (exact || constant).then_some((entry, exact))
+        })
+        .min_by_key(|(entry, exact)| (entry.priority, !exact))
         .ok_or_else(|| format!("No portable enum metadata for {query}"))?;
+    let (entry, exact) = entry;
+    if !exact {
+        return enum_member_result(entry, name).ok_or_else(|| format!("Unknown enum member {name}"));
+    }
     let mut message = format!("{}.{}", entry.library, entry.name);
     for item in &entry.members {
         message.push('\n');
@@ -258,7 +278,7 @@ pub(super) fn inspect_registered_types(
             .ok_or("This reference has no registered type library identifier")?;
         let alias = reference.name.as_deref().filter(|alias| !alias.is_empty());
         let (expected, type_name, member) = selected_browser_query(type_name, alias)?;
-        let result = inspect_registered_catalog(library, expected, alias, type_name, index)?
+        let result = browse_registered_symbol(library, expected, alias, type_name, index, member.is_none())?
             .ok_or_else(|| format!("Type {type_name} was not found in the selected library"))?;
         (result, member)
     } else {
@@ -267,12 +287,13 @@ pub(super) fn inspect_registered_types(
             &parsed.entries,
             type_name,
             |library, expected, item, priority| {
-                inspect_registered_catalog(
+                browse_registered_symbol(
                     library,
                     expected,
                     parsed.entries[priority].name.as_deref(),
                     item,
                     priority,
+                    member.is_none(),
                 )
             },
         )?;
@@ -350,6 +371,27 @@ fn follow_project_returns(
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn browse_registered_symbol(
+    library: LibraryId<'_>,
+    expected: Option<&str>,
+    alias: Option<&str>,
+    name: &str,
+    priority: usize,
+    allow_constant: bool,
+) -> Result<Option<BrowserResult>, String> {
+    let found = inspect_registered_catalog(library, expected, alias, name, priority)?;
+    if found.is_some() || !allow_constant || name.is_empty() {
+        return Ok(found);
+    }
+    // Only an explicit browser query may search enum values. Resolving a
+    // return type must never bind to a constant with the same name.
+    let catalog = registered_windows::enum_catalog(library, alias, priority)?;
+    Ok(catalog.iter()
+        .filter(|ty| expected.is_none_or(|lib| reference_names_match(&ty.library, lib)))
+        .find_map(|ty| enum_member_result(ty, name)))
 }
 
 #[cfg(windows)]
@@ -1461,7 +1503,7 @@ pub(super) enum Edit {
     MoveDown(usize),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LibraryId<'a> {
     guid: &'a str,
     major: u16,
@@ -2160,6 +2202,23 @@ mod tests {
         assert!(focused.message.contains("Scripts.IOMode.ForWriting"));
         assert!(!focused.message.contains("ForReading"));
         assert_eq!(browse(Some(index), "IOMode.ForWriting").unwrap().message, focused.message);
+        for selected in [None, Some(index)] {
+            for query in ["ForWriting", "Scripts.forwriting"] {
+                let result = browse(selected, query).unwrap();
+                assert_eq!(result.message, focused.message);
+                assert_eq!(result.catalog_type.unwrap().name, "IOMode");
+            }
+        }
+        assert!(browse(None, "Other.ForWriting").is_err());
+        assert!(browse(Some(index), "ForWriting.Missing").is_err());
+        let mut priority = catalog.clone();
+        for entry in &mut priority {
+            entry.priority += 1;
+            entry.library = "Later".into();
+        }
+        priority.extend(catalog.clone());
+        let result = browse_portable_enums(&priority, None, "ForWriting").unwrap();
+        assert_eq!(result.message, focused.message);
         assert!(browse(Some(index), "Other.IOMode.ForWriting").is_err());
         assert!(browse(None, "Scripts.IOMode.Missing").is_err());
         assert!(browse(Some(usize::MAX), "").is_err());
@@ -2281,6 +2340,11 @@ End Sub"#;
                 .message
                 .starts_with("Scripts.CompareMethod.TextCompare\n")
         );
+        for query in ["TextCompare", "Scripts.TextCompare"] {
+            let direct = inspect_registered_types(&bytes, Some(index), query).unwrap();
+            assert_eq!(direct.message, browser.message);
+            assert_eq!(direct.catalog_type.unwrap().priority, index);
+        }
         assert!(browser.message.contains("As Long = 1"));
         assert!(
             inspect_registered_types(&bytes, Some(index), "Other.CompareMethod.TextCompare")
