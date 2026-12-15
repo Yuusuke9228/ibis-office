@@ -11,9 +11,9 @@ They read results saved by Excel, and do not launch Excel.
 | --- | --- | --- |
 | [Format](#phase-1--language-runtime) | Native percentage affixes, compound month names, weekday and Gregorian era fields, narrow macOS calendar symbols, four macOS hour cycles and Windows system Medium Date via Automation | Additional picture grammar, medium date profiles and Hijri comparison |
 | [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes, same-library and exact cross-library return graphs and inherited Automation names and aliases | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add, inserted sheets, cross-book Copy/PasteSpecial, formatting and clearing in added books, deferred editor Save and new XLSX exports | Cross-book write coverage, variable spill cycles and native workbook comparison |
+| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add, inserted sheets, cross-book Copy/PasteSpecial, formatting, clearing, CSE and dynamic formulas in added books, deferred editor Save and new XLSX exports | Cross-book write coverage, variable spill cycles and native workbook comparison |
 | [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases, dormant class graphs, local events, portable collections and five caption controls with designer picture placement | Computed targets, live object state, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets, numeric form suffixes and single-prompt step selection | Additional symbol coverage and native interaction including live step prompts |
+| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets, computed form names and modal arguments, direct enum searches, SQL SELECT modifiers and single-prompt step selection | Additional symbol coverage and native interaction including live step prompts |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
@@ -22,11 +22,13 @@ They read results saved by Excel, and do not launch Excel.
 
 The user changes to crates/ibis-vba/src/lib.rs were present during testing and excluded from the commits. The saved inputs are historical Excel results. No new native Excel run is implied.
 
+- ded17659 supports direct enum member searches in reference order with a selected library or alias. The registered Scripting test compiled for Windows but did not run on Windows.
+- ac5a130d evaluates bounded arithmetic and string expressions for form names and modal arguments without running calls. Completion and modal routing tests include precedence, invalidation, named arguments, overflow and unknown calls.
 - 4e5ca5bf, 8f3cc832 and 536952a7 extend Workbooks.Add with BorderAround, Formula2 and local and relative variants, FormulaArray, and the Value data type argument. external-cse.log passed 510 host tests. The full suite adds a SaveAs and read-only reopen test for CSE groups, spill ownership, formatting and caller isolation.
 - 89516379 handles Access and MySQL SELECT options in SQL completion, including nested derived tables and CTEs. The first run (schema-mod.log) missed the SQLite column DISTINCTROW. After fixing identifier handling, schema-mod3.log passed all 60 tests.
 - c5e74109 resolves UserForms.Add(Name:=...) with computed names for completion and modal routing. Invalid or duplicated names are not inferred. named-runtime.log verifies independent instance values and the index after Unload. named-form.log passed 472 with 48 opt-ins excluded.
 - e9213104, 3cf65b6f and 45b86030 share row and column sizing, Hidden, resetting sizes, AutoFit, relative indentation, Merge and UnMerge with Workbooks.Add sheets. book-merge.log passed 507 host tests. Coverage includes nonblank merge rejection, partial writes, no cross-sheet leakage and atomic indentation failure.
-- 7e109dd9 uses Windows Automation for custom Date pictures outside the portable grammar, restricted to the system profile. The ARM64 tests were compiled (datepic-arm.log), not executed. The workbook and desktop results below include changes through 536952a7.
+- 7e109dd9 uses Windows Automation for custom Date pictures outside the portable grammar, restricted to the system profile. The ARM64 tests were compiled (datepic-arm.log), not executed. The workbook and desktop results below include changes through ded17659.
 - 7a902f67 integrates the save portion of Claude 404b188a. The headless editor saves to the original workbook, publishes a new workbook, reads the files back and discards the request on a failed macro. Save requests run after successful editor execution. The Saved flag reflects the request while the macro runs, not an acknowledgement from disk. Synchronous saves mid-macro, multiple destinations and VBA package conversions are not supported. SaveAs does not replace another file, even with DisplayAlerts off. New files require hard-link support. The shell test binary could not compile because test/editing/mac-office-shape.pdf, publish/docs/font-list.txt and publish/docs/resource-list.txt were absent (shell-save.log). The original new-file writer and its test passed standalone via rustc --test (shell-isolated.log). Regenerate the PDF from the Mac Office freeform pasteboard and use the upstream publish lists before rerunning cargo test --locked -p ibis-office-shell --lib macro_save_never.
 - 6c609fd7 handles Clear, ClearContents and ClearFormats on added workbooks including sparse selections. VBA creates an XLSX, reopens it read-only, verifies stored style and value changes and rejects a write to the reopened copy.
 - 31513e3b shares runtime integer literal conversion with UserForms.Add target analysis. Modal discovery tests cover hexadecimal, octal and type characters.
@@ -133,12 +135,12 @@ The user changes to crates/ibis-vba/src/lib.rs were present during testing and e
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 1,058 | 0 | 48 | array-book-filter.log |
-| XLSX full default | 1,217 | 0 | 48 | array-book-full.log |
-| XLSX including opt-ins, saved Mac profile | 1,265 | 0 | 0 | array-book-replay.log |
-| XLSX including opt-ins, saved Windows profile | 1,265 | 0 | 0 | array-book-replay.log |
+| XLSX vba_ filter | 1,058 | 0 | 48 | symbols-filter.log |
+| XLSX full default | 1,217 | 0 | 48 | symbols-full.log |
+| XLSX including opt-ins, saved Mac profile | 1,265 | 0 | 0 | symbols-replay.log |
+| XLSX including opt-ins, saved Windows profile | 1,265 | 0 | 0 | symbols-replay.log |
 
-The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`owned-clippy.log`, `array-book-arm.log`, `array-book-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`owned-clippy.log`, `symbols-arm.log`, `symbols-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
