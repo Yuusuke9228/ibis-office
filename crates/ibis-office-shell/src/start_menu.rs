@@ -45,6 +45,7 @@ impl SlideEditor {
     pub(crate) fn start_menus(&self) -> Vec<(MenuId, Vec<MenuEntry>)> {
         let mut file: Vec<MenuEntry> = new_lines()
             .into_iter()
+            .filter(|(kind, _, _)| crate::format::drivers().iter().any(|(registered, _)| registered == kind))
             .map(|(kind, id, key)| item(id, crate::format::info(kind).icon).shortcut(key).on(move |this, window, cx| this.new_file(kind, window, cx)).into())
             .collect();
         file.push(item("file.open", "folder_open").shortcut("⌘O").on(|this, window, cx| this.open_file(&crate::actions::Open, window, cx)).into());
