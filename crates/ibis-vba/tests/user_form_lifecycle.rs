@@ -186,3 +186,32 @@ End Sub
     );
     assert!(host.visible.is_empty());
 }
+
+#[test]
+fn named_form_factories_keep_computed_instances_distinct_and_update_indexed_lookup() {
+    let form = parse_module("Public Counter As Long\n")
+        .unwrap()
+        .as_user_form();
+    let program = parse_module(
+        r#"
+Option Explicit
+Sub Main()
+    Dim first As Object, second As Object
+    Const suffix As Long = &H1&
+    Set first = UserForms.Add(Name:="UserForm" & suffix)
+    Set second = UserForms.Add(name:="UserForm" & &O1)
+    first.Counter = 9
+    second.Counter = 31
+    Debug.Print UserForms.Count, first.Counter, second.Counter
+    Unload first
+    Debug.Print UserForms.Count, UserForms.Item(Index:=0) Is second
+    Unload second
+    Debug.Print UserForms.Count
+End Sub
+"#,
+    )
+    .unwrap();
+    let mut runtime = program.load_with_classes(&[("UserForm1", form)]).unwrap();
+    let result = runtime.invoke("Main", &[]).unwrap();
+    assert_eq!(result.immediate_output, ["2\t9\t31", "1\tTrue", "0"]);
+}

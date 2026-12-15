@@ -3717,6 +3717,10 @@ impl FormConstants {
         if !collection.eq_ignore_ascii_case("UserForms") || !add.eq_ignore_ascii_case("Add") {
             return None;
         }
+        let args = match args {
+            [Word(key), TokenKind::Operator(":="), value @ ..] if key.eq_ignore_ascii_case("name") => value,
+            _ => args,
+        };
         self.constant_text(args)
     }
 }
@@ -7141,6 +7145,12 @@ Debug.Print fs.GetFile("test.txt").ParentFolder.Name"#, "Name").as_deref(),
         for expression in ["\"UserForm\" & 01", "\"User\" + \"Form1\""] {
             let joined = factory.replace("\"UserForm1\"", expression);
             assert_eq!(suggest(&format!("Sub Main()\n{joined}")), ["Text", "TextAlign", "TextLength"]);
+        }
+        let named = factory.replace("\"UserForm1\"", "NaMe:=\"UserForm\" & &H1");
+        assert_eq!(suggest(&format!("Sub Main()\n{named}")), ["Text", "TextAlign", "TextLength"]);
+        for malformed in ["Index:=\"UserForm1\"", "Name:=", "Name:=\"UserForm1\", Name:=\"UserForm1\""] {
+            let invalid = factory.replace("\"UserForm1\"", malformed);
+            assert!(suggest(&format!("Sub Main()\n{invalid}")).is_empty());
         }
         let suffix = factory.replace("\"UserForm1\"", "\"UserForm\" & suffix");
         for declaration in ["Const suffix As Integer = 01", "Const n = 1, suffix = n", "Dim suffix As Long\nsuffix = 1"] {
