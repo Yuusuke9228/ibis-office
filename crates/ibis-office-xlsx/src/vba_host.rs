@@ -5273,19 +5273,7 @@ impl WorksheetHost<'_> {
     ) -> Result<(), HostError> {
         use ibis_doc_model::SheetState;
 
-        if !arguments.is_empty() {
-            return Err(HostError::new(450, "Worksheet.Visible takes no arguments"));
-        }
-        let state = match value {
-            Value::Boolean(true) => SheetState::Visible,
-            Value::Boolean(false) => SheetState::Hidden,
-            _ => match range_geometry_argument(Some(value))? {
-                Some(-1) => SheetState::Visible,
-                Some(0) => SheetState::Hidden,
-                Some(2) => SheetState::VeryHidden,
-                _ => return Err(HostError::new(1004, "Invalid worksheet visibility")),
-            },
-        };
+        let state = requested_sheet_visibility(arguments, value)?;
         let index = self.workbook_sheet_index(worksheet)?;
         let presentation = self.staged.presentation();
         let book = presentation.workbook.as_ref().unwrap();
@@ -5593,6 +5581,10 @@ impl WorksheetHost<'_> {
                 450,
                 "Worksheet standard dimensions take no arguments",
             )),
+            ("activate", []) if self.staged.presentation().slide(sheet).is_none() => {
+                self.sheet(sheet)?;
+                Ok(Some(Value::Empty))
+            }
             ("select", []) if self.staged.presentation().slide(sheet).is_none() => {
                 Err(HostError::new(1004, "A hidden worksheet cannot be selected"))
             }
@@ -8845,6 +8837,24 @@ fn localized_vba_error(
         450 => "引数の数が一致していません。または不正なプロパティを指定しています。",
         _ => return None,
     })
+}
+
+fn requested_sheet_visibility(arguments: &[Value], value: &Value) -> Result<ibis_doc_model::SheetState, HostError> {
+    use ibis_doc_model::SheetState;
+    if !arguments.is_empty() {
+        return Err(HostError::new(450, "Worksheet.Visible takes no arguments"));
+    }
+    let state = match value {
+        Value::Boolean(true) => SheetState::Visible,
+        Value::Boolean(false) => SheetState::Hidden,
+        _ => match range_geometry_argument(Some(value))? {
+            Some(-1) => SheetState::Visible,
+            Some(0) => SheetState::Hidden,
+            Some(2) => SheetState::VeryHidden,
+            _ => return Err(HostError::new(1004, "Invalid worksheet visibility")),
+        },
+    };
+    Ok(state)
 }
 
 fn worksheet_visibility(state: ibis_doc_model::SheetState) -> Value {
@@ -14829,6 +14839,16 @@ Private held As Worksheet
 Sub Bind()
     Set held = Worksheets(2)
 End Sub
+Sub SelectHidden()
+    On Error Resume Next
+    held.Activate
+    Debug.Print Err.Number, ActiveSheet.Index
+    held.Select
+    Debug.Print Err.Number
+    Err.Clear
+    held.Range("A2").Select
+    Debug.Print Err.Number, ActiveSheet.Index
+End Sub
 Sub WriteHidden()
     Worksheets("Ledger").Cells(1, 1).Value2 = 41
     held.Cells(2, 1).Formula = "=A1+1"
@@ -14840,6 +14860,8 @@ End Sub"#).unwrap();
         runner.invoke(&mut document, active, "Bind", &[]).unwrap();
         let visibility = |hidden| Command::Sheet(SheetCommand::HideSheet { sheet: id, index: 1, hidden, shape });
         document.execute(vec![visibility(true)]).unwrap();
+        assert_eq!(runner.invoke(&mut document, active, "SelectHidden", &[]).unwrap().immediate_output,
+                   ["0\t1", "1004", "1004\t1"]);
         assert_eq!(runner.invoke(&mut document, active, "WriteHidden", &[]).unwrap().immediate_output,
                    ["Ledger\t0\t2\t42"]);
         assert!(document.undo());

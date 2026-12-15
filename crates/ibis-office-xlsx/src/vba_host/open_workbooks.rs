@@ -897,16 +897,22 @@ impl OpenWorkbooks {
             return Ok(Some(Value::Long(XL_CREATOR_CODE)));
         }
 
-        if name == "activate" && matches!(kind, ObjectKind::Workbook | ObjectKind::Worksheet(_)) {
+        if (name == "activate" && matches!(kind, ObjectKind::Workbook))
+            || (matches!(name, "activate" | "select") && matches!(kind, ObjectKind::Worksheet(_)))
+        {
             if !args.is_empty() {
-                return Err(HostError::new(450, "Activate takes no arguments"));
+                return Err(HostError::new(450, "Expected no arguments"));
             }
             if model.is_add_in {
                 return Err(HostError::new(1004, "Cannot activate an add-in window"));
             }
             if let ObjectKind::Worksheet(index) = kind {
                 if model.sheets[index].state != ibis_doc_model::SheetState::Visible {
-                    return Err(HostError::new(1004, "Cannot activate a hidden worksheet"));
+                    if name == "select" {
+                        return Err(HostError::new(1004, "A hidden worksheet cannot be selected"));
+                    }
+                    // Excel leaves the current visible tab selected on Activate.
+                    return Ok(Some(Value::Empty));
                 }
                 self.books.iter_mut().find(|(id, _)| *id == book)
                     .ok_or_else(closed)?.1.active_tab = Some(index);
@@ -2078,7 +2084,16 @@ impl super::WorksheetHost<'_> {
         let blank = ibis_formats::blank_file(ibis_formats::Kind::Workbook)
             .map_err(|e| HostError::new(1004, e.to_string()))?;
         let template = ibis_formats::open(blank).map_err(|e| HostError::new(1004, e.to_string()))?;
-        let bytes = template.source.save(&state.model, Default::default())
+        let mut snapshot = (*state.model).clone();
+        if let Some(index) = state.active_tab {
+            let model = Arc::make_mut(snapshot.workbook.as_mut().ok_or_else(closed)?);
+            if !model.sheets.get(index).is_some_and(|tab| tab.state == ibis_doc_model::SheetState::Visible) {
+                return Err(HostError::new(1004, "The active worksheet must be visible"));
+            }
+            model.active_tab = index;
+            model.selected_tabs.clear();
+        }
+        let bytes = template.source.save(&snapshot, Default::default())
             .map_err(|e| HostError::new(1004, e.to_string()))?;
         workbook_input::publish_copy(target.clone(), &bytes)?;
         if !copy {
@@ -2288,6 +2303,34 @@ impl super::WorksheetHost<'_> {
                 return Ok(());
             }
             return self.edit_added_workbook(book, commands, count as usize, self.text_bytes);
+        }
+        if let ObjectKind::Worksheet(index) = kind && name == "visible" {
+            use ibis_doc_model::SheetState;
+            let visibility = super::requested_sheet_visibility(args, &value)?;
+            let model = state.model.workbook.as_deref().ok_or_else(closed)?;
+            let tab = model.sheets.get(index).ok_or_else(closed)?;
+            if tab.state == visibility {
+                return Ok(());
+            }
+            let sheet = tab.worksheet_id().ok_or_else(closed)?;
+            let active = state.active_tab.unwrap_or(model.active_tab);
+            let next = if index == active && visibility != SheetState::Visible {
+                (index + 1..model.sheets.len()).chain((0..index).rev())
+                    .find(|&candidate| model.sheets[candidate].state == SheetState::Visible)
+                    .ok_or_else(|| HostError::new(1004, "The workbook requires a visible worksheet"))?
+            } else {
+                active
+            };
+            let mut document = ibis_doc_model::Document::new((*state.model).clone());
+            let shape = document.ids().new_shape_id();
+            let command = Command::Sheet(SheetCommand::SetSheetVisibility {
+                sheet, index, state: visibility, shape,
+            });
+            self.edit_added_workbook(book, vec![command], 1, self.text_bytes)?;
+            let (_, target) = self.ranges.opened_workbooks.books.iter_mut()
+                .find(|(handle, _)| *handle == book).ok_or_else(closed)?;
+            target.active_tab = Some(next);
+            return Ok(());
         }
         if let ObjectKind::Worksheet(index) = &kind && name == "name" {
             if !args.is_empty() { return Err(HostError::new(450, "Worksheet.Name takes no arguments")); }
@@ -2573,6 +2616,65 @@ End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(run.immediate_output, ["True\t3\t22", "1004\t3", "0\t2\t22", "1004\t1"]);
+    }
+
+    #[test]
+    fn vba_added_workbook_visibility_preserves_hidden_cells_and_active_sheet() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Source.xlsx");
+        let mut document = Document::new(blank(Kind::Workbook));
+        document.set_file(Some(path.to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Dim book As Workbook, first As Worksheet, other As Worksheet, saved As Range
+    Set book = Workbooks.Add(xlWBATWorksheet)
+    Set first = book.Worksheets(1)
+    Set other = book.Worksheets.Add(After:=first)
+    Set saved = other.Range("A1")
+    saved.Value2 = 123
+    other.Visible = xlSheetVeryHidden
+    Debug.Print other.Visible, book.ActiveSheet.Index, saved.Value2
+    On Error Resume Next
+    first.Visible = False
+    Debug.Print Err.Number, first.Visible
+    Err.Clear
+    other.Activate
+    Debug.Print Err.Number, book.ActiveSheet.Index
+    Err.Clear
+    other.Select
+    Debug.Print Err.Number, book.ActiveSheet.Index
+    Err.Clear
+    saved.Select
+    Debug.Print Err.Number, book.ActiveSheet.Index
+    Err.Clear
+    other.Visible = 99
+    Debug.Print Err.Number, other.Visible
+    On Error GoTo 0
+    saved.Value2 = 456
+    book.SaveCopyAs "Hidden.xlsx"
+    other.Visible = xlSheetHidden
+    other.Visible = True
+    Debug.Print other.Visible, saved.Value2, book.ActiveSheet.Index
+    other.Select
+    first.Visible = False
+    book.SaveCopyAs "Second.xlsx"
+    book.Close False
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["2\t1\t123", "1004\t-1", "0\t1", "1004\t1", "1004\t1", "1004\t2", "-1\t456\t1"]);
+        let saved = open(fs::read(folder.path().join("Hidden.xlsx")).unwrap()).unwrap();
+        let model = saved.presentation.workbook.as_ref().unwrap();
+        assert_eq!(model.sheets.len(), 2);
+        assert_eq!(model.sheets[1].state, ibis_doc_model::SheetState::VeryHidden);
+        assert_eq!(model.sheets[1].hidden.as_ref().unwrap().cell(0, 0).unwrap().text, "456");
+        let second = open(fs::read(folder.path().join("Second.xlsx")).unwrap()).unwrap();
+        let second_model = second.presentation.workbook.as_ref().unwrap();
+        assert_eq!(second_model.active_tab, 1);
+        assert_eq!(second_model.sheets[0].state, ibis_doc_model::SheetState::Hidden);
+        assert_eq!(sheet_of_slide(&second.presentation.slides[0]).unwrap().cell(0, 0).unwrap().text, "456");
+        assert_eq!(document.presentation().slides.len(), 1);
     }
 
     #[test]
