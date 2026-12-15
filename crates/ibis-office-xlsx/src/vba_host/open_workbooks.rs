@@ -1911,6 +1911,28 @@ impl super::WorksheetHost<'_> {
         let (book, kind) = books.object(object).cloned().ok_or_else(closed)?;
         let state = books.book(book)?;
         if !state.temporary { return Err(books.read_only(object)); }
+        if let ObjectKind::Format(parent, format) = kind {
+            if !args.is_empty() {
+                return Err(HostError::new(450, "Cell format properties take no arguments"));
+            }
+            if matches!(books.object(parent), Some((_, ObjectKind::DisplayFormat(_)))) {
+                return Err(HostError::new(438, "DisplayFormat is read-only"));
+            }
+            let (_, worksheet, data, areas) = books.paste_target(parent)?;
+            let count = areas.iter().copied().map(range_count).sum::<u64>();
+            if count > (super::MAX_CELL_WRITES - self.writes) as u64 {
+                return Err(HostError::new(28, "VBA cell write limit exceeded"));
+            }
+            if data.protection.as_ref().is_some_and(|p| !p.allowed.format_cells) {
+                return Err(HostError::new(1004, "Cell formatting is disabled on the protected worksheet"));
+            }
+            let range = super::RangeObject { worksheet, areas, view: RangeView::Cells, areas_parent: None };
+            let commands = Self::format_member_commands(&state.model, data, &range, format, name, value)?;
+            if commands.is_empty() {
+                return Ok(());
+            }
+            return self.edit_added_workbook(book, commands, count as usize, self.text_bytes);
+        }
         if let ObjectKind::Worksheet(index) = &kind && name == "name" {
             if !args.is_empty() { return Err(HostError::new(450, "Worksheet.Name takes no arguments")); }
             let name = match value {
@@ -1938,27 +1960,44 @@ impl super::WorksheetHost<'_> {
             )? else { return Err(HostError::new(1004, "Invalid range assignment")); };
             return self.set_added_range(target, "value", &[], value);
         }
-        let ObjectKind::Range(index, areas, _) = kind else {
+        if !matches!(kind, ObjectKind::Range(..)) {
             return Err(HostError::new(438, "Expected a writable range"));
-        };
-        if !matches!(name, "value" | "value2" | "formula" | "formular1c1" | "numberformat") {
+        }
+        let (_, id, data, areas) = books.paste_target(object)?;
+        let property = RangeStyleProperty::from_member(name);
+        if property.is_none() && !matches!(name, "value" | "value2" | "formula" | "formular1c1"
+            | "numberformat" | "numberformatlocal" | "locked" | "formulahidden") {
             return Err(HostError::new(438, "Unsupported range property on an added workbook"));
         }
         if !args.is_empty() { return Err(HostError::new(450, "Unexpected range property arguments")); }
-        let id = state.model.workbook.as_ref().and_then(|w| w.sheets.get(index))
-            .and_then(|tab| tab.worksheet_id()).ok_or_else(closed)?;
-        let count = areas.iter().map(|&a| range_count(a)).sum::<u64>();
+        let count = areas.iter().copied().map(range_count).sum::<u64>();
         if count > (super::MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
-        if name == "numberformat" {
-            let Value::Text(format) = value else { return Err(HostError::new(13, "Expected a number format")) };
-            let bytes = self.text_bytes.saturating_add(format.len().saturating_mul(count as usize));
+        if property.is_some() || matches!(name, "numberformat" | "numberformatlocal" | "locked" | "formulahidden") {
+            let protection = matches!(name, "locked" | "formulahidden");
+            if data.protection.as_ref().is_some_and(|p| protection || !p.allowed.format_cells) {
+                return Err(HostError::new(1004, "Cannot format cells on a protected worksheet"));
+            }
+            let mut bytes = self.text_bytes;
+            let change = if let Some(property) = property {
+                property.change(&value)?
+            } else if protection {
+                let flag = address_flag(Some(&value), false)?;
+                if name == "locked" { super::StyleChange::Locked(flag) }
+                else { super::StyleChange::FormulaHidden(flag) }
+            } else {
+                let Value::Text(format) = value else { return Err(HostError::new(13, "Expected a number format")) };
+                let format = if name == "numberformatlocal" {
+                    super::number_format_local::invariant(self, &format)
+                } else { format };
+                bytes = bytes.saturating_add(format.len().saturating_mul(count as usize));
+                super::StyleChange::NumberFormat(format)
+            };
             return self.edit_added_workbook(book, vec![Command::Sheet(SheetCommand::SetFormat {
-                sheet: id, ranges: areas.to_vec(), change: super::StyleChange::NumberFormat(format),
+                sheet: id, ranges: areas.to_vec(), change,
             })], count as usize, bytes);
         }
-        let data = sheet(state, index)?;
         let mut formats = std::collections::BTreeMap::<_, Vec<_>>::new();
         let numbers = self.ranges.number_separators.input(self);
         let mut bytes = self.text_bytes;
@@ -2207,6 +2246,75 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_range_layout_and_protection_are_atomic() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, r As Range
+    Set book = Workbooks.Add
+    Set r = book.Worksheets(1).Range("B2:C3")
+    r.IndentLevel = 2
+    r.HorizontalAlignment = xlLeft
+    r.VerticalAlignment = xlTop
+    r.Orientation = -30
+    r.WrapText = True
+    r.Locked = False
+    r.FormulaHidden = True
+    r.NumberFormatLocal = "@"
+    Debug.Print r.IndentLevel, r.HorizontalAlignment, r.VerticalAlignment, r.Orientation
+    Debug.Print r.WrapText, r.Locked, r.FormulaHidden, r.NumberFormat
+    On Error Resume Next
+    r.Orientation = 100
+    Debug.Print Err.Number, r.Orientation
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "2	-4131	-4160	-30", "True	False	True	@", "1004	-30",
+        ]);
+    }
+
+    #[test]
+    fn vba_added_workbook_styles_follow_their_owner_across_activation_and_tab_insertion() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, r As Range, f As Object, background As Object
+    Set book = Workbooks.Add
+    Set r = book.Worksheets(1).Range("B2:C3")
+    Set f = r.Font
+    Set background = r.Interior
+    book.Worksheets.Add
+    ThisWorkbook.Activate
+    f.Bold = True
+    f.Name = "Arial"
+    f.Size = 15
+    f.Italic = True
+    background.Color = RGB(45, 23, 7)
+    Debug.Print r.Font.Bold, r.Font.Name, r.Font.Size, r.Font.Italic, r.Interior.Color
+    f.ThemeColor = 5
+    f.TintAndShade = 0.25
+    Debug.Print r.Font.ThemeColor, r.Font.TintAndShade
+    background.ColorIndex = 3
+    Debug.Print r.Interior.ColorIndex, IsEmpty(ThisWorkbook.Worksheets(1).Range("B2").Value)
+    On Error Resume Next
+    f.TintAndShade = 2
+    Debug.Print Err.Number, f.TintAndShade
+    Err.Clear
+    r.DisplayFormat.Font.Bold = False
+    Debug.Print Err.Number, f.Bold
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "True	Arial	15	True	464685", "5	0.25", "3	True", "1004	0.25", "438	True",
+        ]);
+        assert!(sheet_of_slide(&document.presentation().slides[0]).unwrap().cell(1, 1).is_none());
     }
 
     #[test]

@@ -208,7 +208,7 @@ impl RangeStyleProperty {
         }
     }
 
-    fn change(&self, value: &Value) -> Result<StyleChange, HostError> {
+    pub(super) fn change(&self, value: &Value) -> Result<StyleChange, HostError> {
         match self {
             Self::Alignment(alignment) => alignment.change(value),
             Self::WrapText => address_flag(Some(value), false).map(StyleChange::WrapText),
@@ -614,6 +614,28 @@ impl WorksheetHost<'_> {
             ));
         }
         let range = self.range(handle)?;
+        let count = self.format_count(&range)?;
+        let commands = Self::format_member_commands(
+            self.staged.presentation(), self.sheet(range.worksheet)?, &range, kind, name, value,
+        )?;
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.write_formats(commands, count)
+    }
+
+    pub(super) fn format_member_commands(
+        model: &ibis_doc_model::Presentation,
+        sheet: &ibis_doc_model::Sheet,
+        range: &RangeObject,
+        kind: RangeFormat,
+        name: &str,
+        value: Value,
+    ) -> Result<Vec<Command>, HostError> {
+        let palette_color = |index| {
+            model.workbook.as_ref().and_then(|book| book.legacy_color(index))
+                .ok_or_else(|| HostError::new(1004, "Workbook palette index is unavailable"))
+        };
         if name == "themecolor" {
             let number = range_geometry_argument(Some(&value))?;
             let index = XL_THEME_COLORS
@@ -621,7 +643,7 @@ impl WorksheetHost<'_> {
                 .find(|entry| number == Some(i64::from(entry.1)))
                 .ok_or_else(|| HostError::new(1004, "Unsupported theme color"))?
                 .2;
-            return self.apply_theme(&range, kind, ThemeEdit::Color(index));
+            return Self::theme_commands(model, sheet, range, kind, ThemeEdit::Color(index));
         }
         if name == "tintandshade" {
             let amount = format_number(&value)?;
@@ -631,8 +653,8 @@ impl WorksheetHost<'_> {
                     "TintAndShade must be between -1 and 1",
                 ));
             }
-            return self.apply_theme(
-                &range,
+            return Self::theme_commands(
+                model, sheet, range,
                 kind,
                 ThemeEdit::Tint((amount * TINT_SCALE).round() as i32),
             );
@@ -657,10 +679,10 @@ impl WorksheetHost<'_> {
             }
             (RangeFormat::Font, "color") => StyleChange::Color(from_color_long(&value)?),
             (RangeFormat::Font, "colorindex") => match range_geometry_argument(Some(&value))? {
-                Some(-4142 | -1) => return Ok(()),
+                Some(-4142 | -1) => return Ok(Vec::new()),
                 Some(-4105 | 0) => StyleChange::ColorIndexed(Rgb::BLACK, 64),
                 Some(index @ 1..=56) => StyleChange::ColorIndexed(
-                    self.workbook_palette_color(index as usize)?, index as u8 + 7,
+                    palette_color(index as usize)?, index as u8 + 7,
                 ),
                 _ => return Err(HostError::new(9, "Color index is outside the workbook palette")),
             },
@@ -678,7 +700,7 @@ impl WorksheetHost<'_> {
                 Some(-4142 | 0) => StyleChange::Fill(None),
                 Some(-4105 | -1) => StyleChange::FillIndexed(Rgb(0xffffff), 65),
                 Some(index @ 1..=56) => StyleChange::FillIndexed(
-                    self.workbook_palette_color(index as usize)?, index as u8 + 7,
+                    palette_color(index as usize)?, index as u8 + 7,
                 ),
                 _ => return Err(HostError::new(9, "Color index is outside the workbook palette")),
             },
@@ -689,7 +711,11 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        self.apply_range_format(&range, Some(change))
+        Ok(vec![Command::Sheet(SheetCommand::SetFormat {
+            sheet: range.worksheet,
+            ranges: range.areas.to_vec(),
+            change,
+        })])
     }
 
     fn format_count(&self, range: &RangeObject) -> Result<usize, HostError> {
@@ -720,15 +746,14 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
-    fn apply_theme(
-        &mut self,
+    fn theme_commands(
+        model: &ibis_doc_model::Presentation,
+        sheet: &ibis_doc_model::Sheet,
         range: &RangeObject,
         kind: RangeFormat,
         edit: ThemeEdit,
-    ) -> Result<(), HostError> {
-        let count = self.format_count(range)?;
-        let sheet = self.sheet(range.worksheet)?;
-        let book = self.staged.presentation().workbook.as_deref();
+    ) -> Result<Vec<Command>, HostError> {
+        let book = model.workbook.as_deref();
         let palette = ibis_formats::workbook_theme_palette(
             book.map_or(&[][..], |book| &book.theme_colors),
         );
@@ -772,7 +797,7 @@ impl WorksheetHost<'_> {
                 }))
             })
             .collect::<Result<Vec<_>, HostError>>()?;
-        self.write_formats(commands, count)
+        Ok(commands)
     }
 
     pub(super) fn apply_range_format(
