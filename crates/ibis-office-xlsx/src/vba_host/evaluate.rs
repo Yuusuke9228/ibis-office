@@ -209,6 +209,7 @@ pub(super) struct Calculation {
     receiver: super::ObjectHandle,
     spill_functions: Vec<String>,
     published: Vec<(SlideId, u32, u32)>,
+    finished_cycles: std::collections::BTreeSet<(SlideId, u32, u32)>,
     previous: std::collections::BTreeMap<(SlideId, u32, u32), ibis_doc_model::CellRange>,
     iteration: Option<Iteration>,
     pub(super) current: usize,
@@ -257,12 +258,13 @@ impl WorksheetHost<'_> {
     pub(super) fn begin_calculated_cells(
         &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str], row_major: bool,
     ) -> Result<Vec<(super::ObjectHandle, String)>, HostError> {
-        self.schedule_project_cells(receiver, functions, row_major, None)
+        self.schedule_project_cells(receiver, functions, row_major, None, Default::default())
     }
 
     fn schedule_project_cells(
         &mut self, receiver: Option<super::ObjectHandle>, functions: &[&str], row_major: bool,
         spill: Option<Vec<(SlideId, u32, u32)>>,
+        finished_cycles: std::collections::BTreeSet<(SlideId, u32, u32)>,
     ) -> Result<FormulaRequests, HostError> {
         let following_spill = spill.is_some();
         let mut preceding = std::mem::take(&mut self.preceding_spills);
@@ -313,7 +315,8 @@ impl WorksheetHost<'_> {
             }
             if affected.is_empty() { return Ok(Vec::new()) }
             Some(affected.into_iter().filter_map(|(index, row, col)| {
-                Some((view.worksheet_id(index)?, row, col))
+                let cell = (view.worksheet_id(index)?, row, col);
+                (!finished_cycles.contains(&cell)).then_some(cell)
             }).collect::<std::collections::BTreeSet<_>>())
         } else {
             None
@@ -465,7 +468,7 @@ impl WorksheetHost<'_> {
             let calculation = Calculation {
                 receiver,
                 spill_functions: if row_major { Vec::new() } else { names.into_iter().collect() },
-                published: Vec::new(),
+                published: Vec::new(), finished_cycles,
                 previous: preceding,
                 current: 0, volatility: Default::default(), cells: Vec::new(), remaining,
                 refresh_dependents, row_major, native: pending.into(), iteration: None,
@@ -670,6 +673,22 @@ impl WorksheetHost<'_> {
                 self.calculating_project = Some(calculation);
                 return Ok(vec![request]);
             }
+            // While running, cells only holds the current VBA request. After
+            // convergence inspect every producer, including native peers, for
+            // spill children absent from the graph at the start of this pass.
+            calculation.cells = cycle.pass.cells;
+            for peer in cycle.pass.peers.into_values().flatten() {
+                // Native peers aren't external graph inputs. Their children
+                // did not participate in ordering even for an unchanged shape.
+                calculation.previous.remove(&peer);
+                calculation.cells.push(peer);
+            }
+            // A reader inside this component already saw the peer caches
+            // during iteration. Rediscovery must not reset MaxIterations.
+            calculation.finished_cycles.extend(calculation.cells.iter().copied());
+            if calculation.finished_cycles.len() > super::MAX_CELL_WRITES {
+                return Err(HostError::new(7, "Iteration component limit exceeded"));
+            }
         } else {
             self.apply_calculation_pass(&calculation.cells, calculation.refresh_dependents, results, &[])?;
         }
@@ -730,7 +749,7 @@ impl WorksheetHost<'_> {
         }
         if !calculation.published.is_empty() {
             let names = calculation.spill_functions.iter().map(String::as_str).collect::<Vec<_>>();
-            return self.schedule_project_cells(Some(calculation.receiver), &names, false, Some(calculation.published));
+            return self.schedule_project_cells(Some(calculation.receiver), &names, false, Some(calculation.published), calculation.finished_cycles);
         }
         Ok(Vec::new())
     }
@@ -1269,6 +1288,60 @@ End Sub
         assert_eq!(run.immediate_output, ["7\t8\t9\t18\t18\t1"]);
         assert!(document.undo());
         assert!(document.redo());
+    }
+
+    #[test]
+    fn vba_project_iteration_discovers_new_spill_readers_of_earlier_cycle_members() {
+        for producer in ["=Pair(G1)", "=SEQUENCE(1,2,G1+1)"] {
+            let mut document = Document::new(blank(Kind::Workbook));
+            let sheet = document.presentation().slides[0].id;
+            let source = r#"
+Function Pair(ByVal n As Double) As Variant
+    Pair = Array(n + 1, n + 2)
+End Function
+Function IncOne(ByVal n As Double) As Double
+    IncOne = n + 1
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Application.Iteration = True
+    Application.MaxIterations = 3
+    Range("B1").Formula = "=IncOne(E1)"
+    Range("D1").Formula2 = "PRODUCER"
+    Range("G1").Formula = "=IncOne(D1)"
+    Application.CalculateFull
+    Debug.Print Range("B1").Value2, Range("D1").Value2, Range("E1").Value2, Range("G1").Value2
+End Sub
+"#.replace("PRODUCER", producer);
+            let run = run_workbook_macro(&mut document, sheet, &source, "Probe", &[]).unwrap();
+            assert_eq!(run.immediate_output, ["7\t5\t6\t6"], "{producer}");
+            assert!(document.undo());
+            assert!(document.redo());
+        }
+    }
+
+    #[test]
+    fn vba_project_iteration_does_not_restart_when_a_peer_reads_its_own_spill_child() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Private calls As Long
+Function Advance(ByVal n As Double) As Double
+    calls = calls + 1
+    Advance = n + 1
+End Function
+Sub Probe()
+    Application.Calculation = xlCalculationManual
+    Application.Iteration = True
+    Application.MaxIterations = 3
+    Range("D1").Formula2 = "=SEQUENCE(1,2,G1+1)"
+    Range("G1").Formula = "=Advance(D1+E1)"
+    Application.CalculateFull
+    Debug.Print calls, Range("D1").Value2, Range("E1").Value2, Range("G1").Value2
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["3\t13\t14\t28"]);
     }
 
     #[test]
