@@ -208,6 +208,8 @@ fn library_enum(name: &str) -> bool {
                 | "xlformatconditionoperator"
                 | "xlbordersindex"
                 | "xlborderweight"
+                | "constants"
+                | "xlpattern"
                 | "xllinestyle"
                 | "xlthemecolor"
                 | "xlunderlinestyle"

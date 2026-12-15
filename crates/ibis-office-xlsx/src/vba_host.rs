@@ -8887,7 +8887,11 @@ fn workbook_library_constant(name: &str) -> Option<Value> {
             Value::Long(*value)
         }
         _ if name.starts_with("xl") => {
-            Value::Long(crate::vba_inspector::portable_excel_enum_member("XlChartType", name)?)
+            let code = ["XlChartType", "Constants", "XlLineStyle", "XlHAlign", "XlVAlign",
+                "XlOrientation", "XlUnderlineStyle", "XlPattern"]
+                .into_iter()
+                .find_map(|kind| crate::vba_inspector::portable_excel_enum_member(kind, name))?;
+            Value::Long(code)
         }
         _ => return None,
     })
