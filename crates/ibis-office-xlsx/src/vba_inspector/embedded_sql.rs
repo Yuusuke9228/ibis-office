@@ -303,7 +303,7 @@ impl Dialect {
             Self::Generic => &[],
             Self::SqlServer => &["CROSS APPLY", "OUTER APPLY", "OUTPUT", "WITH TIES"],
             Self::PostgreSql => &["ILIKE", "ON CONFLICT", "RETURNING"],
-            Self::MySql => &["ON DUPLICATE KEY UPDATE"],
+            Self::MySql => &["DISTINCTROW", "ON DUPLICATE KEY UPDATE"],
             Self::Oracle => &[
                 "CONNECT BY",
                 "LEVEL",
@@ -718,6 +718,7 @@ pub(crate) fn raw_completion_edits(
     dialect: Dialect,
     tables: &TableSchema,
 ) -> Option<(Range<usize>, Candidates)> {
+    let projection_tokens = |source| dialect_tokens(source, dialect);
     let before = full_sql.get(editable.start..caret)?;
     let suffix = full_sql.get(caret..editable.end)?;
     let start = before.rfind(|ch| !word_char(ch)).map_or(0, |start| {
@@ -868,20 +869,20 @@ pub(crate) fn raw_completion_edits(
         }
         let scope_head = head.get(scope.start..).unwrap_or("");
         let returning = matches!(dialect, Dialect::Generic | Dialect::PostgreSql | Dialect::Sqlite)
-            && dml_returning_clause(&query_tokens(scope_head)).is_some();
+            && dml_returning_clause(&projection_tokens(scope_head)).is_some();
         let active_arm = if returning { scope.clone() } else { query_arm(full_sql, scope.clone(), caret) };
         let local_head = head.get(active_arm.start..).unwrap_or("");
         let mut local = TableSchema::new();
         for &(parent, child) in &enclosing {
             cte_schema_at(
-                &query_tokens(&full_sql[parent..child]),
-                &query_tokens(&full_sql[child..caret]),
+                &projection_tokens(&full_sql[parent..child]),
+                &projection_tokens(&full_sql[child..caret]),
                 dialect == Dialect::SqlServer,
                 tables,
                 &mut local,
             );
         }
-        cte_schema(&query_tokens(&full_sql[scope.clone()]), tables, &mut local);
+        cte_schema(&projection_tokens(&full_sql[scope.clone()]), tables, &mut local);
         if dialect.allows("USING")
             && let Some(items) = using_columns(local_head, prefix, tables, &mut local, dialect)
         {
@@ -898,7 +899,7 @@ pub(crate) fn raw_completion_edits(
                 active_arm.clone()
             };
             items.extend(
-                projection_names(&query_tokens(&full_sql[projection]), tables, &local, 0)
+                projection_names(&projection_tokens(&full_sql[projection]), tables, &local, 0)
                     .into_iter()
                     .filter(|name| starts_with_name(name, prefix))
                     .map(|name| (identifier(&name, dialect), SuggestionKind::Column)),
@@ -1076,7 +1077,7 @@ fn batch_table_schema<'a>(
     let mut tables = Cow::Borrowed(catalog);
     const BATCH_END: &str = "\0GO";
     let mut skip_until = 0;
-    let tokens: Vec<_> = sql_tokens(sql)
+    let mut tokens: Vec<_> = sql_tokens(sql)
         .filter_map(|(offset, token)| {
             if offset.start < skip_until || is_comment(token) {
                 return None;
@@ -1090,6 +1091,7 @@ fn batch_table_schema<'a>(
             Some(token)
         })
         .collect();
+    strip_select_options(&mut tokens, dialect);
     let mut table_variables = std::collections::BTreeSet::new();
     let mut table_types = TableSchema::new();
     let mut synonyms = std::collections::BTreeMap::new();
@@ -1212,6 +1214,34 @@ fn rename_mysql_tables(mut tokens: &[&str], tables: &mut Cow<'_, TableSchema>) -
     Some(())
 }
 
+// Strip only unquoted SELECT options, including inside CTEs and derived
+// tables. Keep the original source offsets for completion edits.
+fn strip_select_options(tokens: &mut Vec<&str>, dialect: Dialect) {
+    if !matches!(dialect, Dialect::Access | Dialect::MySql) {
+        return;
+    }
+    let mut after_select = false;
+    tokens.retain(|word| {
+        if after_select && (word.eq_ignore_ascii_case("DISTINCTROW")
+            || dialect == Dialect::MySql && matches_any(word, &[
+                "ALL", "DISTINCT", "HIGH_PRIORITY", "STRAIGHT_JOIN",
+                "SQL_SMALL_RESULT", "SQL_BIG_RESULT", "SQL_BUFFER_RESULT",
+                "SQL_NO_CACHE", "SQL_CALC_FOUND_ROWS",
+            ]))
+        {
+            return false;
+        }
+        after_select = word.eq_ignore_ascii_case("SELECT");
+        true
+    });
+}
+
+fn schema_projection(query: &[&str], tables: &TableSchema) -> Vec<String> {
+    let mut ctes = TableSchema::new();
+    cte_schema(query, tables, &mut ctes);
+    projection_names(query, tables, &ctes, 0)
+}
+
 fn update_schema_statement(
     statement: &[&str],
     dialect: Dialect,
@@ -1234,9 +1264,7 @@ fn update_schema_statement(
     {
         let key = name.to_lowercase();
         if !tables.contains_key(&key) {
-            let mut ctes = TableSchema::new();
-            cte_schema(statement, &tables, &mut ctes);
-            let columns = projection_names(statement, &tables, &ctes, 0);
+            let columns = schema_projection(statement, tables);
             if !columns.is_empty() {
                 tables.to_mut().insert(key, (name, columns));
             }
@@ -1443,9 +1471,7 @@ fn update_schema_statement(
         } else if let Some(columns) = explicit {
             columns
         } else {
-            let mut ctes = TableSchema::new();
-            cte_schema(query, &tables, &mut ctes);
-            projection_names(query, &tables, &ctes, 0)
+            schema_projection(query, tables)
         };
         if replaces_view && dialect == Dialect::PostgreSql
             && let Some((_, existing)) = tables.get(&key)
@@ -1465,9 +1491,7 @@ fn update_schema_statement(
             Dialect::Generic | Dialect::Sqlite | Dialect::PostgreSql | Dialect::MySql
         )
     {
-        let mut ctes = TableSchema::new();
-        cte_schema(query, &tables, &mut ctes);
-        let columns = projection_names(query, &tables, &ctes, 0);
+        let columns = schema_projection(query, tables);
         if !columns.is_empty() {
             tables.to_mut().insert(key, (name, columns));
         }
@@ -1881,6 +1905,12 @@ fn is_comment(token: &str) -> bool {
     token.starts_with("--") || token.starts_with("/*")
 }
 
+fn dialect_tokens(sql: &str, dialect: Dialect) -> Vec<&str> {
+    let mut tokens = query_tokens(sql);
+    strip_select_options(&mut tokens, dialect);
+    tokens
+}
+
 fn query_tokens(sql: &str) -> Vec<&str> {
     sql_tokens(sql)
         .map(|(_, token)| token)
@@ -2013,7 +2043,8 @@ fn schema_names(
     local: &mut TableSchema,
     dialect: Dialect,
 ) -> Vec<(String, SuggestionKind)> {
-    let query = query_tokens(sql);
+    let projection_tokens = |source| dialect_tokens(source, dialect);
+    let query = projection_tokens(sql);
     cte_schema(&query, tables, local);
     let merge = merge_query(&query) && dialect.allows("MERGE");
     if previous.is_some_and(|word| {
@@ -2032,7 +2063,7 @@ fn schema_names(
             .map(|(name, _)| (identifier(name, dialect), SuggestionKind::Query))
             .collect();
     }
-    let sources = if dml_returning_clause(&query_tokens(head)).is_some() {
+    let sources = if dml_returning_clause(&projection_tokens(head)).is_some() {
         returning_sources(&query, tables, local, dialect, 0)
     } else {
         None
@@ -2199,6 +2230,7 @@ fn qualified_columns(
     tables: &TableSchema,
     dialect: Dialect,
 ) -> Vec<String> {
+    let projection_tokens = |source| dialect_tokens(source, dialect);
     let qualifier = identifier_text(qualifier).to_lowercase();
     let mut local = TableSchema::new();
     let mut columns = None;
@@ -2209,10 +2241,10 @@ fn qualified_columns(
             .map(|(_, columns)| columns.into_owned())
     };
     for &(parent, child) in enclosing {
-        let mut head = query_tokens(&sql[parent..child]);
+        let mut head = projection_tokens(&sql[parent..child]);
         cte_schema_at(
             &head,
-            &query_tokens(&sql[child..caret]),
+            &projection_tokens(&sql[child..caret]),
             dialect == Dialect::SqlServer,
             tables,
             &mut local,
@@ -2225,13 +2257,13 @@ fn qualified_columns(
             }
             _ if independent_subquery(&head) => None,
             _ => {
-                let parent_query = query_tokens(&sql[parent..]);
+                let parent_query = projection_tokens(&sql[parent..]);
                 let end = parent_query_end(&parent_query);
                 lookup(&parent_query[..end], &local).or(columns)
             }
         };
     }
-    let query = query_tokens(&sql[scope.clone()]);
+    let query = projection_tokens(&sql[scope.clone()]);
     cte_schema(&query, tables, &mut local);
     if qualifier == "excluded"
         && matches!(dialect, Dialect::PostgreSql | Dialect::Sqlite)
@@ -2243,9 +2275,9 @@ fn qualified_columns(
             .map_or_else(Vec::new, |(_, columns)| columns.into_owned());
     }
     let scope_head = sql.get(scope.start..caret).unwrap_or("");
-    let returning = dml_returning_clause(&query_tokens(scope_head)).is_some();
+    let returning = dml_returning_clause(&projection_tokens(scope_head)).is_some();
     let selection = if returning { scope } else { query_arm(sql, scope, caret) };
-    let arm = query_tokens(&sql[selection.clone()]);
+    let arm = projection_tokens(&sql[selection.clone()]);
     if dialect == Dialect::SqlServer
         && let Some(columns) = sql_server_output_columns(
             &sql[selection.start..caret],
@@ -2829,6 +2861,13 @@ fn projected_columns<'sql, 'schema>(
 
 fn projected_source_name<'sql>(expression: &[&'sql str]) -> Option<&'sql str> {
     let (&name, before) = expression.split_last()?;
+    // A modifier has already been consumed at the SELECT boundary. Keep
+    // DISTINCTROW when it occupies a column slot in a different dialect.
+    if name.eq_ignore_ascii_case("DISTINCTROW")
+        && (before.is_empty() || matches!(before, [path @ .., "."] if identifier_path(path)))
+    {
+        return Some(name);
+    }
     if !is_source_name(name) {
         return None;
     }
@@ -3082,6 +3121,8 @@ fn is_sql_variable(name: &str) -> bool {
 
 fn identifier(name: &str, dialect: Dialect) -> String {
     if is_identifier(name)
+        || name.eq_ignore_ascii_case("DISTINCTROW")
+            && !matches!(dialect, Dialect::Generic | Dialect::Access | Dialect::MySql)
         || dialect == Dialect::SqlServer && (is_temp_table(name) || is_sql_variable(name))
     {
         name.into()
@@ -4244,6 +4285,28 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
         assert!(!batch_table_schema(&cycle, &base, Oracle).contains_key("lookup"));
         let imported = super::imported_table_schema(sql);
         assert_eq!(imported["current_items"].1, ["sku", "quantity"]);
+    }
+
+    #[test]
+    fn vba_sql_projects_access_and_mysql_select_modifiers_without_losing_source_columns() {
+        let columns = |sql: &str, dialect| {
+            let caret = sql.find('|').unwrap();
+            let sql = sql.replace('|', "");
+            let (_, choices) = super::raw_completion_edits(
+                &sql, caret, 0..sql.len(), true, dialect, &super::TableSchema::new(),
+            ).unwrap();
+            choices.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        let access = "CREATE TABLE origin (sku INT, cost INT); SELECT DISTINCTROW TOP 5 o.sku, o.cost AS amount INTO stage FROM origin o; SELECT x.| FROM stage x";
+        assert_eq!(columns(access, super::Dialect::Access), ["amount", "sku"]);
+        let mysql = "CREATE TABLE origin (sku INT, cost INT); CREATE TABLE stage AS SELECT DISTINCTROW SQL_SMALL_RESULT o.* FROM origin o; SELECT x.| FROM stage x";
+        assert_eq!(columns(mysql, super::Dialect::MySql), ["cost", "sku"]);
+        let nested = "WITH c AS (SELECT DISTINCTROW SQL_BIG_RESULT sku FROM origin) SELECT x.| FROM c x";
+        assert_eq!(columns(nested, super::Dialect::MySql), ["sku"]);
+        let derived = "SELECT x.| FROM (SELECT DISTINCTROW [Invoice ID] FROM invoices) x";
+        assert_eq!(columns(derived, super::Dialect::Access), ["[Invoice ID]"]);
+        let ordinary = "CREATE TABLE stage AS SELECT DISTINCTROW, cost FROM origin; SELECT x.| FROM stage x";
+        assert!(columns(ordinary, super::Dialect::Sqlite).iter().any(|name| name.eq_ignore_ascii_case("distinctrow")));
     }
 
     #[test]
