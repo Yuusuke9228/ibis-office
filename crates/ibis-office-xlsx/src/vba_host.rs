@@ -6719,11 +6719,13 @@ impl WorksheetHost<'_> {
         areas: &[CellRange],
         contents_only: bool,
     ) -> Result<(), HostError> {
-        let edits = self.clear_range_edits(worksheet, areas)?;
+        let sheet = self.sheet(worksheet)?;
+        let edits = self.clear_range_edits(sheet, areas)?;
         let additional = if contents_only {
             Vec::new()
         } else {
-            self.clear_range_metadata(worksheet, areas, edits.len())?
+            self.check_format_count(worksheet, edits.len() as u64)?;
+            Self::clear_range_metadata(sheet, worksheet, areas)?
         };
         self.apply_cell_edits(worksheet, Some(areas), edits, 0, additional)?;
         if !contents_only {
@@ -6958,13 +6960,10 @@ impl WorksheetHost<'_> {
     }
 
     fn clear_range_metadata(
-        &self,
+        sheet: &Sheet,
         worksheet: SlideId,
         areas: &[CellRange],
-        contents_count: usize,
     ) -> Result<Vec<Command>, HostError> {
-        self.check_format_count(worksheet, contents_count as u64)?;
-        let sheet = self.sheet(worksheet)?;
         let entry_count = sheet
             .cells
             .len()
@@ -7008,7 +7007,7 @@ impl WorksheetHost<'_> {
                 "Worksheet protection restricts clearing cell metadata",
             ));
         }
-        let mut commands = self.clear_format_commands(worksheet, areas)?;
+        let mut commands = Self::clear_formats_for_sheet(sheet, worksheet, areas)?;
         if notes {
             commands.push(Command::Sheet(SheetCommand::ClearNotes {
                 sheet: worksheet,
@@ -7039,11 +7038,10 @@ impl WorksheetHost<'_> {
 
     fn clear_range_edits(
         &self,
-        worksheet: SlideId,
+        sheet: &Sheet,
         areas: &[CellRange],
     ) -> Result<Vec<CellEdit>, HostError> {
         let remaining = MAX_CELL_WRITES - self.writes;
-        let sheet = self.sheet(worksheet)?;
         legacy_arrays::guard_legacy_array_replacement(sheet, areas)?;
         // Excel clears a merged area only when the range covers all of it.
         if sheet.merges.len().saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
@@ -10607,9 +10605,9 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && name == "pastespecial" {
                 return self.paste_special_into_added(object, arguments);
             }
-            if class == "Range" && name == "clearcontents" {
-                if !arguments.is_empty() { return Err(HostError::new(450, "ClearContents takes no arguments")); }
-                self.set_added_range(object, "value", &[], Value::Empty)?;
+            if class == "Range" && matches!(name, "clearcontents" | "clearformats" | "clear") {
+                if !arguments.is_empty() { return Err(HostError::new(450, "Range clearing takes no arguments")); }
+                self.clear_added_range(object, name)?;
                 return Ok(Some(Value::Empty));
             }
             if class == "Workbook" && name == "close" {

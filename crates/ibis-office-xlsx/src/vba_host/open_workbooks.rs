@@ -1905,6 +1905,38 @@ impl super::WorksheetHost<'_> {
         Ok(())
     }
 
+    pub(super) fn clear_added_range(&mut self, object: ObjectHandle, name: &str) -> Result<(), HostError> {
+        use super::{Command, SheetCommand};
+
+        let (book, worksheet, data, areas) = self.ranges.opened_workbooks.paste_target(object)?;
+        if name != "clearcontents" && data.protection.as_ref().is_some_and(|p| !p.allowed.format_cells) {
+            return Err(HostError::new(1004, "Cell formatting is disabled on the protected worksheet"));
+        }
+        let (commands, count) = if name == "clearformats" {
+            let count = areas.iter().copied().map(range_count).sum::<u64>();
+            if count > (super::MAX_CELL_WRITES - self.writes) as u64 {
+                return Err(HostError::new(28, "VBA cell write limit exceeded"));
+            }
+            (Self::clear_formats_for_sheet(data, worksheet, &areas)?, count as usize)
+        } else {
+            // Large selections such as Cells.ClearContents only visit stored values.
+            let edits = self.clear_range_edits(data, &areas)?;
+            let count = edits.len();
+            let mut commands = Vec::new();
+            if !edits.is_empty() {
+                commands.push(Command::Sheet(SheetCommand::SetCells { sheet: worksheet, edits }));
+            }
+            if name == "clear" {
+                commands.extend(Self::clear_range_metadata(data, worksheet, &areas)?);
+            }
+            (commands, count)
+        };
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.edit_added_workbook(book, commands, count, self.text_bytes)
+    }
+
     pub(super) fn set_added_range(&mut self, object: ObjectHandle, name: &str, args: &[Value], value: Value) -> Result<(), HostError> {
         use super::{CellEdit, CellInput, Command, SheetCommand};
         let books = &self.ranges.opened_workbooks;
@@ -2263,6 +2295,79 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_style_roundtrip_keeps_the_saved_copy_read_only() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Caller.xlsx");
+        let bytes = blank_file(Kind::Workbook).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut document = Document::new(open(bytes.clone()).unwrap().presentation);
+        document.set_file(Some(path.to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Option Explicit
+Sub Probe()
+    Dim book As Workbook, r As Range
+    Set book = Workbooks.Add
+    Set r = book.Worksheets(1).Range("B2:C3")
+    r.Value = 17
+    r.Font.Bold = True
+    r.Interior.Color = RGB(11,22,33)
+    r.Borders(xlEdgeBottom).LineStyle = xlDouble
+    r.HorizontalAlignment = xlHAlignRight
+    r.Locked = False
+    r.WrapText = True
+    r.Cells(1,1).ClearFormats
+    r.Cells(1,2).ClearContents
+    book.SaveAs FileName:="Styled.xlsx", FileFormat:=xlOpenXMLWorkbook
+    book.Close False
+    Set book = Workbooks.Open(Filename:="Styled.xlsx", ReadOnly:=True)
+    Set r = book.Worksheets(1).Range("B2:C3")
+    Debug.Print r.Cells(1,1).Font.Bold, r.Cells(1,1).Value2
+    Debug.Print r.Cells(1,2).Font.Bold, IsEmpty(r.Cells(1,2).Value2)
+    Debug.Print r.Cells(2,1).Interior.Color = RGB(11,22,33), r.Borders(xlEdgeBottom).LineStyle
+    Debug.Print r.Cells(2,2).HorizontalAlignment, r.Cells(2,2).Locked, r.Cells(2,2).WrapText
+    On Error Resume Next
+    r.Clear
+    Debug.Print Err.Number, r.Cells(2,2).Value2
+    book.Close False
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "False	17", "True	True", "True	-4119", "-4152	False	True", "1004	17",
+        ]);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn vba_added_workbook_clear_distinguishes_formats_values_and_sparse_whole_sheet() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, tabOut As Worksheet, r As Range
+    Range("A1") = "original"
+    Set book = Workbooks.Add
+    Set tabOut = book.Worksheets(1)
+    Set r = tabOut.Range("A1:B2")
+    r.Value = 45
+    r.Font.Bold = True
+    r.ClearFormats
+    Debug.Print r.Cells(2,2).Value, r.Font.Bold
+    r.Font.Italic = True
+    tabOut.Range("Z500000") = 7
+    tabOut.Cells.ClearContents
+    Debug.Print IsEmpty(r.Cells(1,1).Value), IsEmpty(tabOut.Range("Z500000").Value), r.Font.Italic
+    r.Value = "value"
+    r.Clear
+    Debug.Print IsEmpty(r.Cells(2,1).Value), r.Font.Italic, ThisWorkbook.Worksheets(1).Range("A1").Value
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["45	False", "True	True	True", "True	False	original"]);
     }
 
     #[test]

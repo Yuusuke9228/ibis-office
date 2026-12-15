@@ -824,7 +824,14 @@ impl WorksheetHost<'_> {
         sheet: ibis_doc_model::SlideId,
         ranges: &[ibis_doc_model::CellRange],
     ) -> Result<Vec<Command>, HostError> {
-        let worksheet = self.sheet(sheet)?;
+        Self::clear_formats_for_sheet(self.sheet(sheet)?, sheet, ranges)
+    }
+
+    pub(super) fn clear_formats_for_sheet(
+        worksheet: &ibis_doc_model::Sheet,
+        sheet: SlideId,
+        ranges: &[ibis_doc_model::CellRange],
+    ) -> Result<Vec<Command>, HostError> {
         let mut commands = vec![Command::Sheet(SheetCommand::ClearFormats {
             sheet,
             ranges: ranges.to_vec(),
