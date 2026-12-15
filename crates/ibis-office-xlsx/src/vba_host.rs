@@ -218,6 +218,8 @@ pub(crate) const CELL_ERRORS: [(&str, u16, CellError); 8] = [
     ("xlerrspill", 2045, CellError::Spill),
 ];
 
+#[path = "vba_host/application_environment.rs"]
+mod application_environment;
 #[path = "vba_host/application_input.rs"]
 mod application_input;
 
@@ -1345,9 +1347,11 @@ impl WorkbookMacro {
         name: &str,
         arguments: &[Value],
     ) -> Result<Evaluation, WorkbookMacroError> {
-        self.invoke_entry(
+        let result = self.invoke_entry(
             document, worksheet, name, arguments, &mut true, None, None, None, None,
-        )
+        );
+        self.ranges.borrow_mut().environment.end_of_macro();
+        result
     }
 
     pub(crate) fn invoke_debugger(
@@ -2505,6 +2509,7 @@ struct RangeObjects {
     scheduled_macros: BTreeMap<(i64, String), Option<i64>>,
     number_separators: international::NumberSeparators,
     status_bar: VbaStatusBar,
+    environment: application_environment::Environment,
     #[cfg(test)]
     regional_test_profile: Option<(&'static str, bool)>,
     entries: Vec<RangeObject>,
@@ -8654,7 +8659,7 @@ fn worksheet_visibility(state: ibis_doc_model::SheetState) -> Value {
 }
 
 fn workbook_library_constant(name: &str) -> Option<Value> {
-    if let Some(value) = international::constant(name) {
+    if let Some(value) = international::constant(name).or_else(|| application_environment::constant(name)) {
         return Some(Value::Long(value));
     }
     if let Some(value) = charts::constant(name).or_else(|| charts::labels::constant(name)).or_else(|| format_conditions::constant(name)).or_else(|| shapes::constant(name)).or_else(|| list_objects::totals::constant(name)) {
@@ -10328,6 +10333,7 @@ impl Host for WorksheetHost<'_> {
             ("close", Some("Workbook")) if self.ranges.opened_workbooks.class(object).is_some() => {
                 open_workbooks::CLOSE_PARAMETERS
             }
+            ("wait", Some("Application")) => &["time"],
             ("windows", Some("Application" | "Workbook")) | ("item", Some("Windows")) => &["index"],
             ("sheets", Some("Application" | "Workbook")) | ("item", Some("Sheets")) => &["index"],
             ("add", Some("AllowEditRanges")) => &["title", "range", "password"],
@@ -10781,7 +10787,7 @@ impl Host for WorksheetHost<'_> {
                 ("evaluate", arguments) => self.external_active_range(
                     self.ranges.opened_workbooks.active.expect("external window"), name, arguments,
                 ),
-                ("inchestopoints" | "centimeterstopoints", _) => self.global(name, arguments),
+                ("inchestopoints" | "centimeterstopoints" | "thisworkbook", _) => self.global(name, arguments),
                 ("intersect", _) => self.intersect(arguments),
                 ("union", _) => self.union(arguments),
                 ("goto", _) => self.global(name, arguments),
@@ -10853,6 +10859,7 @@ impl Host for WorksheetHost<'_> {
                         _ => XL_CALC_AUTOMATIC,
                     })))
                 }
+                _ if application_environment::handles(name) => self.ranges.environment.get(name, arguments),
                 _ => Ok(None),
             };
         }
@@ -12263,6 +12270,9 @@ impl Host for WorksheetHost<'_> {
                     _ => return Err(HostError::new(1004, "Invalid calculation mode")),
                 };
                 return self.execute_recalculating(SheetCommand::SetCalculationMode { mode });
+            }
+            if self.ranges.environment.set(name, arguments, value.clone())? {
+                return Ok(());
             }
             let (setting, label) = match (name, arguments) {
                 ("enableevents", []) => (&mut *self.events_enabled, "EnableEvents"),
