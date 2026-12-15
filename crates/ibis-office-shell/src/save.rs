@@ -587,9 +587,20 @@ mod protect_tests {
     /// the result opens again with the password.
     #[test]
     fn a_protected_package_opens_with_its_password() {
-        let package = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/editing/docx-report.docx")).expect("the sample");
+        // The public checkout does not ship the editing corpus. Exercise the
+        // same byte-for-byte round trip with a real DOCX from the format writer.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/editing/docx-report.docx");
+        let package = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ibis_formats::blank_file(ibis_formats::Kind::Document).expect("create DOCX")
+            }
+            Err(error) => panic!("reading {path}: {error}"),
+        };
         let locked = super::protect(&package, "ibis123").expect("random bytes from the OS");
         assert_ne!(locked, package);
+        let second = super::protect(&package, "ibis123").expect("fresh random bytes");
+        assert_ne!(second, locked);
         let opened = ibis_formats::decrypt(&locked, "ibis123").expect("opens with the password");
         assert_eq!(opened, package);
         assert!(ibis_formats::decrypt(&locked, "wrong").is_err());
