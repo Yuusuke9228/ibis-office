@@ -5230,15 +5230,12 @@ impl WorksheetHost<'_> {
         Ok(())
     }
 
-    fn add_worksheets(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+    fn worksheet_add_count(&self, arguments: &[Value]) -> Result<usize, HostError> {
         const XL_WORKSHEET: i64 = -4167;
         const MAX_ADDED_WORKSHEETS: usize = 255;
         if arguments.len() > 4 {
             return Err(HostError::new(450, "Worksheets.Add takes four arguments"));
         }
-        let (anchor, after) = self
-            .sheet_insertion_reference(arguments)?
-            .unwrap_or((self.active_worksheet, false));
         if range_geometry_argument(arguments.get(3))?.unwrap_or(XL_WORKSHEET) != XL_WORKSHEET {
             return Err(HostError::new(
                 1004,
@@ -5253,6 +5250,14 @@ impl WorksheetHost<'_> {
         if count > MAX_ADDED_WORKSHEETS - self.added_sheets {
             return Err(HostError::new(28, "VBA worksheet creation limit exceeded"));
         }
+        Ok(count)
+    }
+
+    fn add_worksheets(&mut self, arguments: &[Value]) -> Result<Option<Value>, HostError> {
+        let (anchor, after) = self
+            .sheet_insertion_reference(arguments)?
+            .unwrap_or((self.active_worksheet, false));
+        let count = self.worksheet_add_count(arguments)?;
         let presentation = self.staged.presentation();
         let workbook = presentation
             .workbook
@@ -10524,6 +10529,9 @@ impl Host for WorksheetHost<'_> {
             };
         }
         if let Some(class) = self.ranges.opened_workbooks.class(object) {
+            if matches!(class, "Sheets" | "Worksheets") && name == "add" {
+                return self.add_to_open_workbook(object, arguments);
+            }
             if class == "Range" && matches!(name, "find" | "findnext" | "findprevious") {
                 return self.find_in_range(object, name, arguments);
             }

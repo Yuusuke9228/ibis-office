@@ -113,6 +113,24 @@ enum ObjectKind {
 }
 
 impl ObjectKind {
+    // Collection positions move, but already issued worksheet and child
+    // handles must continue to refer to the original sheet.
+    fn insert_tabs(&mut self, at: usize, count: usize) {
+        let index = match self {
+            Self::Worksheet(i) | Self::Protection(i) | Self::PageSetup(i)
+            | Self::Graphic(i, _) | Self::PrintPage(i, ..) | Self::Hyperlinks(i, _)
+            | Self::Hyperlink(i, _) | Self::ListObjects(i) | Self::ListObject(i, _)
+            | Self::Part(i, ..) | Self::Comments(i) | Self::Comment(i, _)
+            | Self::Names(Some(i)) | Self::Range(i, ..) => i,
+            Self::Workbook | Self::Sheets | Self::Worksheets | Self::Names(None)
+            | Self::Name(_) | Self::Validation(_) | Self::DisplayFormat(_)
+            | Self::Format(..) | Self::Borders(_) | Self::Areas(_) => return,
+        };
+        if *index >= at {
+            *index += count;
+        }
+    }
+
     fn class(&self) -> &'static str {
         match self {
             Self::Workbook => "Workbook",
@@ -1786,6 +1804,72 @@ impl super::WorksheetHost<'_> {
         Ok(Some(Value::Empty))
     }
 
+    pub(super) fn add_to_open_workbook(
+        &mut self, collection: ObjectHandle, args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        use super::{Command, SheetCommand};
+        let books = &self.ranges.opened_workbooks;
+        let (book, _) = *books.object(collection).ok_or_else(closed)?;
+        let state = books.book(book)?;
+        if !state.temporary {
+            return Err(books.read_only(collection));
+        }
+        let count = self.worksheet_add_count(args)?;
+        let anchor = |arg: Option<&Value>| match arg {
+            None | Some(Value::Missing) => Ok(None),
+            Some(Value::Nothing) => Err(HostError::new(91, "Object variable not set")),
+            Some(Value::Object(handle)) => match books.object(*handle) {
+                Some((owner, ObjectKind::Worksheet(i))) if *owner == book => Ok(Some(*i)),
+                _ => Err(HostError::new(1004, "Expected a worksheet in the destination workbook")),
+            },
+            _ => Err(HostError::new(13, "Expected a Worksheet reference")),
+        };
+        let model = state.model.workbook.as_deref().ok_or_else(closed)?;
+        let at = match (anchor(args.first())?, anchor(args.get(1))?) {
+            (Some(_), Some(_)) => return Err(HostError::new(1004, "Specify either Before or After")),
+            (Some(i), None) => i,
+            (None, Some(i)) => i + 1,
+            (None, None) => state.active_tab.unwrap_or(model.active_tab),
+        };
+        let handle = books.next_handle()?;
+        let mut next = model.sheets.len() + 1;
+        let mut document = ibis_doc_model::Document::new((*state.model).clone());
+        let mut commands = Vec::with_capacity(count);
+        for index in at..at + count {
+            let name = loop {
+                let candidate = format!("Sheet{next}");
+                next += 1;
+                if ibis_doc_model::sheet_ops::valid_sheet_name(&state.model, &candidate, None) {
+                    break candidate;
+                }
+            };
+            commands.push(Command::Sheet(SheetCommand::AddSheet {
+                index,
+                name,
+                sheet: document.ids().new_slide_id(),
+                shape: document.ids().new_shape_id(),
+            }));
+        }
+        document.execute(commands).map_err(|error| HostError::new(1004, error.to_string()))?;
+        let books = &mut self.ranges.opened_workbooks;
+        let (_, target) = books.books.iter_mut().find(|(id, _)| *id == book).ok_or_else(closed)?;
+        target.model = Arc::new(document.presentation().clone());
+        target.modified = true;
+        target.active_tab = Some(at);
+        for (i, selection) in target.selections.split_off(&at) {
+            target.selections.insert(i + count, selection);
+        }
+        for (owner, kind) in &mut books.handles {
+            if *owner == book {
+                kind.insert_tabs(at, count);
+            }
+        }
+        books.handles.push((book, ObjectKind::Worksheet(at)));
+        books.active = Some(book);
+        self.added_sheets += count;
+        Ok(Some(Value::Object(handle)))
+    }
+
     fn edit_added_workbook(
         &mut self, book: ObjectHandle, commands: Vec<super::Command>, count: usize, bytes: usize,
     ) -> Result<(), HostError> {
@@ -1913,6 +1997,44 @@ mod tests {
 
     use super::super::run_workbook_macro;
     use super::*;
+
+    #[test]
+    fn vba_added_workbook_inserts_tabs_without_retargeting_existing_ranges() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut document = Document::new(blank(Kind::Workbook));
+        document.set_file(Some(folder.path().join("Source.xlsx").to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, original As Worksheet, first As Worksheet, saved As Range
+    Set book = Workbooks.Add
+    Set original = book.Worksheets(1)
+    Set saved = original.Range("A1")
+    saved.Value2 = 7
+    Set first = book.Worksheets.Add(Count:=2)
+    first.Name = "Start"
+    Debug.Print book.ActiveSheet.Name, original.Index, book.Sheets.Count
+    book.Sheets.Add After:=original
+    saved.Value2 = 42
+    Debug.Print book.Worksheets(3).Range("A1").Value2, book.ActiveSheet.Index
+    On Error Resume Next
+    book.Sheets.Add Before:=original, After:=first
+    Debug.Print Err.Number, book.Sheets.Count
+    Err.Clear
+    book.Worksheets.Add Before:=ThisWorkbook.Worksheets(1)
+    Debug.Print Err.Number, book.Sheets.Count
+    On Error GoTo 0
+    book.SaveAs "Tabs.xlsx"
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["Start\t3\t3", "42\t4", "1004\t4", "1004\t4"]);
+        let saved = open(fs::read(folder.path().join("Tabs.xlsx")).unwrap()).unwrap();
+        let tabs = &saved.presentation.workbook.as_ref().unwrap().sheets;
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(tabs[0].name, "Start");
+        assert_eq!(document.presentation().slides.len(), 1);
+    }
 
     #[test]
     fn vba_workbooks_add_isolates_writes_and_rejects_closed_ranges() {
