@@ -1271,6 +1271,57 @@ impl SlideEditor {
         }
     }
 
+    /// `Application.OnKey`: true when the key was a macro's (it ran, or the key is disabled).
+    pub(crate) fn run_vba_key_assignment(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        if self.is_read_only() || self.text_editing().is_some() {
+            return false;
+        }
+        let state = self.wb();
+        if state.cell_edit.is_some() || self.panel_message.is_some() || self.save_confirm_dialog_open
+            || state.panels.vba_inspector.as_ref().is_some_and(|inspector| inspector.debug_run.is_some() || inspector.live.is_some())
+        {
+            return false;
+        }
+        let Some(events) = state.panels.vba_events.as_ref() else { return false };
+        let keystroke = &event.keystroke;
+        let key = crate::vba_host::on_key::KeySpec {
+            control: keystroke.modifiers.control,
+            shift: keystroke.modifiers.shift,
+            alt: keystroke.modifiers.alt,
+            command: keystroke.modifiers.platform,
+            key: keystroke.key.to_lowercase(),
+        };
+        let Some(assignment) = events.runtime.key_assignment(&key) else { return false };
+        let target = match assignment {
+            Ok(None) => return true,
+            Ok(Some(target)) => target,
+            Err(error) => {
+                self.status = Some(error.to_string().into());
+                cx.notify();
+                return true;
+            }
+        };
+        let selection = self.vba_current_selection();
+        let Some(mut events) = self.wb_mut().panels.vba_events.take() else { return false };
+        events.runtime.set_selection(selection);
+        let (module, procedure) = target;
+        let result = events.runtime.dispatch(
+            &mut self.document, self.current_slide,
+            WorkbookExecution::StandardEntry { module, procedure, arguments: Vec::new(), caller: None },
+            &mut events.sheets, events.workbook.as_mut(), &mut events.enabled,
+        );
+        match result {
+            Ok(evaluation) => events.runtime.keep_event_output(&evaluation.immediate_output),
+            Err(error) => self.status = Some(error.to_string().into()),
+        }
+        self.apply_vba_selection(events.runtime.selection());
+        self.wb_mut().panels.vba_events = Some(events);
+        self.sync_shape_formulas(cx);
+        self.sync_peers(cx);
+        cx.notify();
+        true
+    }
+
     fn check_vba_schedule(&mut self, cx: &mut Context<Self>) -> bool {
         if self.is_read_only() {
             return false;
@@ -7731,6 +7782,47 @@ End Sub"#.into(), compiler_constants: Default::default(), draft: None,
         assert_eq!(events.runtime.next_scheduled_macro_at(epoch + 500).unwrap(), None);
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
         assert_eq!(sheet.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(80.));
+    }
+
+    #[test]
+    fn vba_onkey_assigns_disables_and_restores_keys_for_the_editor() {
+        use crate::vba_host::on_key::{KeySpec, parse};
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let id = document.presentation().slides[0].id;
+        let modules = [super::Module {
+            name: "Keys".into(), kind: super::ModuleKind::Standard, code_page: 1252,
+            source: r#"Public Sub Auto_Open()
+    Application.OnKey "^+k", "Keys.Mark"
+    Application.OnKey "{F1}", ""
+    Application.OnKey "%x", "Mark"
+    Application.OnKey "%x"
+    On Error Resume Next
+    Application.OnKey "{NOPE}", "Mark"
+    Range("B1").Value2 = Err.Number
+End Sub
+Public Sub Mark()
+    Range("A1").Value2 = 7
+End Sub"#.into(), compiler_constants: Default::default(), draft: None,
+            read_only: false, design: None, form_objects: None,
+        }];
+        let mut events = super::build_workbook_events(&modules, &[], None, &[], Default::default()).unwrap();
+        events.runtime.enable_scheduler();
+        events.run_open(&mut document, id).unwrap();
+        let key = |text: &str| parse(text).unwrap();
+        let ctrl_shift_k = KeySpec { control: true, shift: true, alt: false, command: false, key: "k".into() };
+        assert_eq!(key("^+K"), ctrl_shift_k);
+        let (module, procedure) = events.runtime.key_assignment(&ctrl_shift_k).unwrap().unwrap().unwrap();
+        assert!(module.eq_ignore_ascii_case("Keys") && procedure.eq_ignore_ascii_case("Mark"));
+        assert!(matches!(events.runtime.key_assignment(&key("{F1}")), Some(Ok(None))));
+        assert!(events.runtime.key_assignment(&key("%x")).is_none());
+        assert!(events.runtime.key_assignment(&key("k")).is_none());
+        events.runtime.dispatch(&mut document, id, crate::vba_host::WorkbookExecution::StandardEntry { module, procedure, arguments: Vec::new(), caller: None },
+            &mut events.sheets, events.workbook.as_mut(), &mut events.enabled).unwrap();
+        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        assert_eq!(sheet.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(7.));
+        assert_eq!(sheet.cell(0, 1).unwrap().value, ibis_doc_model::CellValue::Number(1004.));
+        events.runtime.disable_scheduler();
+        assert!(events.runtime.key_assignment(&ctrl_shift_k).is_none());
     }
 
     #[test]

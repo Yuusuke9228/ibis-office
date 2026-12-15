@@ -130,6 +130,7 @@ enum Kind {
     Shape,
     TextFrame,
     Characters,
+    CellCharacters,
     FillFormat,
     LineFormat,
     ColorFormat,
@@ -629,6 +630,7 @@ fn members(kind: Kind) -> &'static [Member] {
                         "InputBox",
                         "(Prompt, [Title], [Default], [Left], [Top], [HelpFile], [HelpContextID], [Type]) As Variant",
                     ),
+                    property("OnKey", "(Key As String, [Procedure])"),
                     property("GetOpenFilename", "([FileFilter], [FilterIndex], [Title], [ButtonText], [MultiSelect]) As Variant"),
                     property("GetSaveAsFilename", "([InitialFilename], [FileFilter], [FilterIndex], [Title], [ButtonText]) As Variant"),
                     method("FileDialog", FileDialog, "(fileDialogType As MsoFileDialogType) As FileDialog"),
@@ -1557,6 +1559,7 @@ fn members(kind: Kind) -> &'static [Member] {
             const {
                 &[
                     member("Areas", Areas),
+                    method("Characters", CellCharacters, "([Start], [Length]) As Characters"),
                     property("ExportAsFixedFormat", FIXED_FORMAT_SIGNATURE),
                     member("DisplayFormat", DisplayFormat),
                     method("FormatConditions", FormatConditions, "([Index]) As Object"),
@@ -2233,6 +2236,11 @@ fn members(kind: Kind) -> &'static [Member] {
         TextFrame => const { &[
             method("Characters", Characters, "([Start], [Length]) As Characters"),
             member("Parent", Shape),
+        ] },
+        CellCharacters => const { &[
+            property("Text", "String"), property("Caption", "String"), property("Count", "Long"),
+            member("Parent", Range), member("Font", Font),
+            property("Insert", "(String As String) As Variant"), property("Delete", "() As Variant"),
         ] },
         Characters => const { &[
             property("Text", "String"),
@@ -6993,6 +7001,12 @@ End Sub
         assert_eq!(labels("Sub Main()\nDebug.Print Application.FileDialog(3).Filters(1).Ex"), ["Extensions"]);
         assert_eq!(labels("Sub Main()\nDim picker As Office.FileDialog\nDebug.Print picker.SelectedItems.Co"), ["Count"]);
         assert_eq!(labels("Sub Main()\nDim picker As FileDialog\nDebug.Print picker.Filters.Item(1).De"), ["Description"]);
+    }
+
+    #[test]
+    fn vba_cell_characters_completion_resolves_range_and_font() {
+        assert_eq!(labels("Sub Main()\nDebug.Print Range(\"A1\").Characters(1,2).Font.Bo"), ["Bold"]);
+        assert_eq!(labels("Sub Main()\nDebug.Print Range(\"A1\").Characters.Parent.Val"), ["Validation", "Value", "Value2"]);
     }
 
     #[test]

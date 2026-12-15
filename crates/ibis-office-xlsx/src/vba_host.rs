@@ -226,6 +226,10 @@ pub(crate) mod workbook_save;
 pub(crate) mod file_dialog;
 #[path = "vba_host/print_out.rs"]
 pub(crate) mod print_out;
+#[path = "vba_host/on_key.rs"]
+pub(crate) mod on_key;
+#[path = "vba_host/cell_characters.rs"]
+mod cell_characters;
 #[cfg(test)]
 #[path = "vba_host/everyday_macro_tests.rs"]
 mod everyday_macro_tests;
@@ -1966,6 +1970,34 @@ impl WorkbookEventRuntime {
         let mut ranges = self.ranges.borrow_mut();
         ranges.scheduler_active = false;
         ranges.scheduled_macros.clear();
+        ranges.key_assignments.clear();
+    }
+
+    /// What `Application.OnKey` made of `key`: `None` when the key is ibisOffice's,
+    /// `Some(Ok(None))` when a macro disabled it, else the procedure to run.
+    pub(crate) fn key_assignment(
+        &self,
+        key: &on_key::KeySpec,
+    ) -> Option<Result<Option<(String, String)>, WorkbookMacroError>> {
+        let assignment = self.ranges.borrow().key_assignments.get(key).cloned()?;
+        let on_key::KeyAssignment::Run(name) = assignment else { return Some(Ok(None)) };
+        let (module, procedure) = name.rsplit_once('.').map_or((None, name.as_str()), |(m, p)| (Some(m), p));
+        let mut found = None;
+        if let Some(standards) = &self.standards {
+            for (name, session) in &standards.borrow().sessions {
+                if module.is_none_or(|module| name.eq_ignore_ascii_case(module))
+                    && session.has_public_parameterless_sub(procedure)
+                {
+                    if found.is_some() {
+                        return Some(Err(WorkbookMacroError::Runtime(RuntimeError::new(1004, None, "Ambiguous OnKey procedure"))));
+                    }
+                    found = Some((name.to_owned(), procedure.to_owned()));
+                }
+            }
+        }
+        Some(found.map(Some).ok_or_else(|| {
+            WorkbookMacroError::Runtime(RuntimeError::new(1004, None, format!("The OnKey procedure '{name}' could not run")))
+        }))
     }
 
     pub(crate) fn next_scheduled_macro(&self) -> Result<Option<(String, String)>, WorkbookMacroError> {
@@ -2547,6 +2579,8 @@ struct RangeObjects {
     event_output: std::collections::VecDeque<String>,
     skip_legacy_auto_close: bool,
     scheduler_active: bool,
+    key_assignments: on_key::KeyAssignments,
+    characters: cell_characters::CharacterObjects,
     scheduled_macros: BTreeMap<(i64, String), Option<i64>>,
     number_separators: international::NumberSeparators,
     status_bar: VbaStatusBar,
@@ -9491,6 +9525,9 @@ impl Host for WorksheetHost<'_> {
         if let Some(class) = file_dialog::FileDialogs::object_type(object) {
             return Some(class);
         }
+        if let Some(class) = self.ranges.characters.object_type(object) {
+            return Some(class);
+        }
         if self.form_font_owner(object).is_some() {
             return Some("StdFont");
         }
@@ -10425,6 +10462,8 @@ impl Host for WorksheetHost<'_> {
             ("changelink", Some("Workbook")) => &["name", "newname", "type"],
             ("inputbox", Some("Application")) => application_input::PARAMETERS,
             ("getopenfilename", Some("Application")) => file_dialog::GET_OPEN_PARAMETERS,
+            ("onkey", Some("Application")) => on_key::PARAMETERS,
+            ("characters", Some("Range")) => cell_characters::PARAMETERS,
             ("getsaveasfilename", Some("Application")) => file_dialog::GET_SAVE_AS_PARAMETERS,
             ("filedialog", Some("Application")) => file_dialog::FILE_DIALOG_PARAMETERS,
             ("add", Some("Controls")) => &["progid", "name", "visible"],
@@ -10679,6 +10718,9 @@ impl Host for WorksheetHost<'_> {
         }
         if file_dialog::FileDialogs::object_type(object).is_some() {
             return self.file_dialog_member(object, name, arguments);
+        }
+        if self.ranges.characters.object_type(object).is_some() {
+            return self.characters_member(object, name, arguments);
         }
         if let Some(owner) = self.form_font_owner(object) {
             return match owner.font(self.form.as_ref().expect("font parent form")) {
@@ -10957,6 +10999,7 @@ impl Host for WorksheetHost<'_> {
                 ("union", _) => self.union(arguments),
                 ("goto", _) => self.global(name, arguments),
                 ("ontime", _) => self.schedule_macro(arguments),
+                ("onkey", _) => self.application_on_key(arguments),
                 ("inputbox", _) => self.application_input_box(arguments),
                 ("getopenfilename", _) => self.get_open_filename(arguments),
                 ("getsaveasfilename", _) => self.get_save_as_filename(arguments),
@@ -11433,6 +11476,15 @@ impl Host for WorksheetHost<'_> {
             }
             (false, "autofit", _) => {
                 return self.autofit_range(&RangeObject { areas, ..range }, arguments);
+            }
+            (false, "characters", _) => {
+                let [area] = areas.as_ref() else {
+                    return Err(HostError::new(1004, "Characters requires a single cell"));
+                };
+                if area.first_row != area.last_row || area.first_column != area.last_column {
+                    return Err(HostError::new(1004, "Characters requires a single cell"));
+                }
+                return self.range_characters(worksheet, area.first_row, area.first_column, arguments);
             }
             #[cfg(not(target_family = "wasm"))]
             (false, "exportasfixedformat", _) => {
@@ -12157,6 +12209,9 @@ impl Host for WorksheetHost<'_> {
         }
         if file_dialog::FileDialogs::object_type(object).is_some() {
             return self.set_file_dialog_member(object, name, arguments, value);
+        }
+        if self.set_characters_member(object, name, arguments, &value)? {
+            return Ok(());
         }
         if let Some(owner) = self.form_font_owner(object) {
             let target = owner.font_mut(self.form.as_deref_mut().expect("font parent form"));

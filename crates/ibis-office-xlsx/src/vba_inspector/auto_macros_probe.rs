@@ -4105,6 +4105,50 @@ End Sub"#).unwrap();
     }
 
     #[test]
+    fn vba_cell_characters_native_probe() {
+        let source = r#"Public Sub CheckCharacters()
+    Dim r As Range, part As Characters, i As Long, pos As Variant, result As Variant
+    Set r = Range("B1")
+    r.Value2 = "abcde"
+    On Error Resume Next
+    For Each pos In Array(-1, 0, 1, 2, 2.5, 3, 5, 6, 7)
+        i = i + 1
+        Err.Clear
+        Set part = Nothing
+        Set part = r.Characters(pos, 2)
+        Cells(i, 1).Value2 = "E" & Err.Number
+        Cells(i, 1).Value2 = CStr(pos) & "|" & part.Text & "|" & part.Count & "|" & part.Parent.Address
+    Next
+    Set part = r.Characters(2, 2)
+    result = part.Insert("Q")
+    Cells(10, 1).Value2 = TypeName(result) & "|" & CStr(result) & "|" & r.Value2
+    Err.Clear
+    result = r.Characters(1, 1).Delete
+    Cells(11, 1).Value2 = TypeName(result) & "|" & Err.Number & "|" & r.Value2
+    Cells(12, 1).Value2 = "Count=" & r.Characters.Count
+    i = 12
+    For Each pos In Array(-2, -1, 0, 1, 4)
+        i = i + 1
+        Err.Clear
+        Set part = Nothing
+        Set part = r.Characters(2, pos)
+        Cells(i, 1).Value2 = "E" & Err.Number
+        Cells(i, 1).Value2 = CStr(pos) & "|" & part.Text & "|" & part.Count
+    Next
+    Cells(18, 1).Value2 = "End=" & r.Characters(2).Count
+    Cells(19, 1).Value2 = "Length=" & r.Characters(Length:=2).Count
+End Sub"#;
+        let cells = compare_native_probe("IBIS_VBA_RICH_CELL", source, "CheckCharacters", None,
+            |sheet| std::array::from_fn::<_, 19, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()));
+        assert_eq!(cells, [
+            "-1|ab|-1|$B$1", "0|ab|0|$B$1", "1|ab|1|$B$1", "2|bc|2|$B$1",
+            "2.5|bc|2|$B$1", "3|cd|3|$B$1", "5|e|5|$B$1", "6||5|$B$1", "7||5|$B$1",
+            "String|Q|aQde", "Null|0|Qde", "Count=3", "-2|de|3", "-1|de|3",
+            "0||3", "1|d|2", "4|de|2", "End=3", "Length=-1",
+        ].map(|s| CellValue::Text(s.into())));
+    }
+
+    #[test]
     fn vba_format_clock_context_native_probe() {
         let source = r#"Public Sub CheckPictures()
     Dim sample As Date, mask As Variant, i As Long, rendered As String

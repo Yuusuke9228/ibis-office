@@ -881,6 +881,19 @@ impl FormatEditor for Workbook {
         editor.sheet_state().is_some() && editor.formula_edit_key(event, window, cx)
     }
 
+    /// A key a macro assigned with `Application.OnKey` runs its procedure (or does nothing) instead.
+    fn text_key_early(editor: &mut SlideEditor, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<SlideEditor>) -> bool {
+        if !editor.focus_handle.is_focused(window) || editor.sheet_state().is_none() {
+            return false;
+        }
+        if !editor.run_vba_key_assignment(event, cx) {
+            return false;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        true
+    }
+
     fn set_font_size(editor: &mut SlideEditor, pt: f32, _: &mut Window, cx: &mut Context<SlideEditor>) {
         editor.xlsx_set_font_size(pt, cx);
     }
