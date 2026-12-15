@@ -18,7 +18,27 @@ They read results saved by Excel, and do not launch Excel.
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
-### Current local regression baseline
+### Native Windows 11 ARM64 regression through c39a344f
+
+Logs in target/native-fd37, including failing first runs. Windows executed the ARM64 Rust binaries through Parallels Explorer. The original unstaged ibis-vba/src/lib.rs edits were present and remain excluded from commits.
+
+| Suite | Passed | Failed | Ignored | Log |
+| --- | ---: | ---: | ---: | --- |
+| Windows VBA lib | 378 | 0 | 0 | lang4.log |
+| Windows XLSX lib including opt-ins | 1,322 | 0 | 0 | full4.log, exit4.txt |
+| Windows reference subset, including installed Office libraries | 47 | 0 | 0 | refs4.log |
+| macOS VBA including integration | 432 | 0 | 0 | mac3-vba.log |
+| macOS XLSX defaults before the menu adjustment | 1,218 | 0 | 48 | mac3-all.log |
+| macOS XLSX saved profiles, each | 1,266 | 0 | 0 | mac4-both.log |
+| Shell save and published manifests | 3 | 0 | 176 filtered | shell.log |
+
+- Windows Excel ran CaptureExcelCellParity in a new disposable NativeCell.xlsm and saved the workbook. Excel and the Windows host matched all 14 CSE and formatting outputs. Use target/vba-auto-matrix-1128/CellParityWindows.xlsm for Windows and CellParity.xlsm for macOS. Other captured results were reused. Native execution of the Rust suite does not establish native Excel equivalence of every test.
+- language.log initially failed three cases. 02445345 fixed the fallback date order, Swedish negative sign and standalone month names. refs2.log found six type differences. types.log and types2.log record the actual COM values. 64447b2c distinguishes type-library declarations from late-bound values.
+- full3.log initially failed 12 tests. 6dbeaf5e fixed the workbook-only menu. a50311c0 checks CFB paths by component and MSXML node identity after a native MSXML 6 call returned the inserted node (excelcell.log). c39a344f assigns target-specific font and cell captures.
+- 0b9f326c uses the tracked docs manifests. The original PDF test still requires test/editing/mac-office-shape.pdf from a Mac Office drawing pasteboard. The file is read by its own test and remains absent. The full Shell suite has not passed.
+- mac3-clippy.log and mac3-build.log passed before the menu adjustment. The native run exercised the previously pending Windows COM signature tests, not manual VBE interactions.
+
+### Earlier local regression baseline
 
 The user changes to crates/ibis-vba/src/lib.rs were present during testing and excluded from the commits. The saved inputs are historical Excel results. No new native Excel run is implied.
 
