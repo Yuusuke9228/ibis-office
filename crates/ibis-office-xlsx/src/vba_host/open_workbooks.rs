@@ -1929,7 +1929,9 @@ impl super::WorksheetHost<'_> {
         let Some((_, ObjectKind::Range(_, _, view))) = books.object(object) else { return Err(closed()) };
         let model = &books.book(book)?.model;
         let range = super::RangeObject { worksheet, areas, view: *view, areas_parent: None };
-        let (commands, count) = if name == "autofit" {
+        let (commands, count) = if name == "borderaround" {
+            self.outline_commands(model, sheet, &range, args)?
+        } else if name == "autofit" {
             let commands = self.autofit_commands(model, sheet, &range, args)?;
             let count = commands.len();
             (commands, count)
@@ -2344,6 +2346,33 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_borderaround_validates_before_writing_only_the_perimeter() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, r As Range
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    Set r = ws.Range("B2:D4")
+    ThisWorkbook.Activate
+    r.BorderAround Color:=RGB(30, 0, 0), Weight:=xlThick
+    Debug.Print r.Borders(xlEdgeTop).Color, r.Borders(xlEdgeRight).Weight
+    Debug.Print ws.Range("C3").Borders(xlEdgeBottom).LineStyle
+    Debug.Print Range("B2").Borders(xlEdgeTop).LineStyle
+    On Error Resume Next
+    r.BorderAround ColorIndex:=3, Color:=0
+    Debug.Print Err.Number, r.Borders(xlEdgeLeft).Color
+    Err.Clear
+    r.BorderAround ThemeColor:=xlThemeColorAccent2
+    Debug.Print Err.Number, r.Borders(xlEdgeBottom).ThemeColor
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["30\t4", "-4142", "-4142", "1004\t30", "0\t6"]);
     }
 
     #[test]

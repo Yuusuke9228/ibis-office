@@ -477,6 +477,22 @@ impl WorksheetHost<'_> {
         range: &RangeObject,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        let (commands, count) = self.outline_commands(
+            self.staged.presentation(), self.sheet(range.worksheet)?, range, args,
+        )?;
+        if !commands.is_empty() {
+            self.write_formats(commands, count)?;
+        }
+        Ok(Some(Value::Empty))
+    }
+
+    pub(super) fn outline_commands(
+        &self,
+        model: &ibis_doc_model::Presentation,
+        sheet: &Sheet,
+        range: &RangeObject,
+        args: &[Value],
+    ) -> Result<(Vec<Command>, usize), HostError> {
         if args.len() > AROUND_PARAMETERS.len() {
             return Err(HostError::new(450, "Too many Range.BorderAround arguments"));
         }
@@ -501,7 +517,9 @@ impl WorksheetHost<'_> {
         .apply(None, &[])
         .ok_or_else(|| HostError::new(1004, "BorderAround requires a visible line style"))?
         .line;
-        let palette = self.border_theme_palette();
+        let palette = ibis_formats::workbook_theme_palette(
+            model.workbook.as_ref().map_or(&[][..], |book| book.theme_colors.as_slice()),
+        );
         let mut border = Border {
             line,
             color: Rgb(0),
@@ -512,8 +530,7 @@ impl WorksheetHost<'_> {
                 .apply(Some(border), &palette)
                 .ok_or_else(|| HostError::new(1004, "Unsupported border theme color"))?;
         } else if let Some(index) = argument(2) {
-            border = self
-                .border_palette_edit(index)?
+            border = Self::palette_edit(model, index)?
                 .apply(Some(border), &palette)
                 .ok_or_else(|| HostError::new(1004, "BorderAround requires a visible border"))?;
         } else if let Some(rgb) = argument(3) {
@@ -522,8 +539,7 @@ impl WorksheetHost<'_> {
         let targets = (7..=10)
             .filter_map(|index| edge_range(*area, index))
             .collect();
-        self.write_border_targets(range.worksheet, targets, BorderEdit::Set(border))?;
-        Ok(Some(Value::Empty))
+        self.border_commands(model, sheet, range.worksheet, targets, BorderEdit::Set(border))
     }
 
     pub(super) fn border_member(
@@ -568,16 +584,6 @@ impl WorksheetHost<'_> {
         };
         let sheet = formatted.as_ref().map_or(base, |(sheet, _)| sheet);
         borders.read_targets(sheet, self.staged.presentation().workbook.as_deref(), targets, name)
-    }
-
-    fn border_theme_palette(&self) -> [Rgb; 12] {
-        let colors = self
-            .staged
-            .presentation()
-            .workbook
-            .as_deref()
-            .map_or(&[][..], |book| book.theme_colors.as_slice());
-        ibis_formats::workbook_theme_palette(colors)
     }
 
     fn border_palette_edit(&self, value: &Value) -> Result<BorderEdit, HostError> {

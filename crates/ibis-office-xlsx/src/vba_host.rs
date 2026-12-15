@@ -10637,7 +10637,7 @@ impl Host for WorksheetHost<'_> {
                 self.merge_added_range(object, across)?;
                 return Ok(Some(Value::Empty));
             }
-            if class == "Range" && matches!(name, "autofit" | "insertindent") {
+            if class == "Range" && matches!(name, "autofit" | "insertindent" | "borderaround") {
                 self.format_added_range(object, name, arguments)?;
                 return Ok(Some(Value::Empty));
             }
