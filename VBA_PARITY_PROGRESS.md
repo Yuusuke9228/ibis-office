@@ -22,6 +22,7 @@ They read results saved by Excel, and do not launch Excel.
 
 The user changes to crates/ibis-vba/src/lib.rs were present during testing and excluded from the commits. The saved inputs are historical Excel results. No new native Excel run is implied.
 
+- ae6a7a41 parses unique narrow month symbols from the macOS contextual or stand-alone profile, rejects ambiguous initials, and reads the corresponding Hijri month name. The VBA suite and strict Clippy include this change. The XLSX, saved profile, ARM64 and application checks below used fccb8f43.
 - fccb8f43 integrates merged range clearing from Claude 26870edb with protection checks on merged children. team-clear.log passed two tests including a partial column selection that must leave unrelated cells untouched. Native comparison is open.
 - 7cd5d011 adds PicturePosition to the root and nested property pickers. positions.log passed both caption image tests. Five root classes were read back at all 13 positions with bit-exact object bytes after resetting the position. Nested interactive placement remains unverified. The first replay during editing failed to compile different field array lengths. The two record readers now retain their respective array lengths.
 - 23b0d923 adapts the lexer tests from Claude 7072a824 and handles channel markers separately from dates in Print, Write and Put. Debug.Print with a date remains a member call. File mutation statements are excluded pending a separate permission boundary for other files alongside the workbook.
@@ -118,7 +119,7 @@ The user changes to crates/ibis-vba/src/lib.rs were present during testing and e
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
 | ibis-calc external cycle groups (4a1e4323, one unrelated test filtered) | 1 | 0 | 0 | parity-two-cycles.log |
-| ibis-vba | 429 | 0 | 0 | team-vba.log |
+| ibis-vba | 430 | 0 | 0 | symbols-vba.log |
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
@@ -127,7 +128,7 @@ The user changes to crates/ibis-vba/src/lib.rs were present during testing and e
 | XLSX including opt-ins, saved Mac profile | 1,246 | 0 | 0 | merged-replay.log |
 | XLSX including opt-ins, saved Windows profile | 1,246 | 0 | 0 | merged-replay.log |
 
-The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`team-clippy.log`, `merged-arm.log`, `merged-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`symbols-clippy.log`, `merged-arm.log`, `merged-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
