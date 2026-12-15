@@ -12,7 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def fixtures(root, windows):
+def fixtures(root, windows, *, target_platform=sys.platform):
     geometry = root / "geometry"
     forms = root / "forms4"
     short, long = ("Win", "Windows") if windows else ("Mac", "Mac")
@@ -112,9 +112,12 @@ def fixtures(root, windows):
     # Font fitting uses Core Text on macOS and GDI on Windows. The two
     # captures differ at four cells. Exercise the native renderer against
     # its own Excel baseline, regardless of the other fixture switches.
-    if os.name == "nt":
+    # CellParity includes Medium Date. Generate the Windows counterpart
+    # with IBIS_VBA_INTEGRATED_CELL_PROBE_PATH and save it in Windows Excel.
+    if target_platform == "win32":
+        paths["INTEGRATED_CELL_EXCEL_RESULT"] = matrix / "CellParityWindows"
         paths["FONT_WIDTH_EXCEL_RESULT"] = geometry / "FontWidthWin"
-    elif sys.platform == "darwin":
+    elif target_platform == "darwin":
         paths["FONT_WIDTH_EXCEL_RESULT"] = geometry / "FontWidthMac"
     # The Windows scalar capture stops on index zero. Its separate nonzero
     # probe has 16 results, while the Mac probe covers all 24 conversions.
