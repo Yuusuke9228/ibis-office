@@ -411,7 +411,7 @@ pub(crate) fn parse_localized_with_date(
     let order = if regional.is_chinese() && text.contains(['年', '月', '日']) {
         DateOrder::YearMonthDay
     } else {
-        regional.date_order
+        regional.effective_date_order()
     };
     parse_with_order(&text, order, Some(regional), today)
 }

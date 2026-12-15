@@ -102,7 +102,7 @@ struct LocaleConventions {
 #[cfg(target_os = "macos")]
 const PROFILE_DATE_FIELDS: &str = "dMLygc";
 #[cfg(not(target_os = "macos"))]
-const PROFILE_DATE_FIELDS: &str = "dMyg";
+const PROFILE_DATE_FIELDS: &str = "dMLyg";
 
 #[derive(Default)]
 struct RegionalDatePicture {
@@ -524,6 +524,10 @@ pub(crate) enum NumberStyle {
 }
 
 impl Regional {
+    pub(crate) fn effective_date_order(&self) -> DateOrder {
+        self.overrides.as_ref().map_or(self.date_order, |profile| profile.date_order)
+    }
+
     pub(crate) fn two_digit_year_max(&self) -> i32 {
         if self.hijri.is_some() {
             return 1499;
@@ -860,14 +864,14 @@ impl Regional {
             } else if long {
                 format!("{day} {} {year}", self.month_name(month, false))
             } else {
-                match self.date_order {
+                match self.effective_date_order() {
                     DateOrder::MonthDayYear => format!("{month}{sep}{day}{sep}{year}"),
                     DateOrder::DayMonthYear => format!("{day:02}{sep}{month:02}{sep}{year}"),
                     DateOrder::YearMonthDay => format!("{year}{sep}{month:02}{sep}{day:02}"),
                 }
             });
         }
-        let pattern = match (self.language, self.date_order, long) {
+        let pattern = match (self.language, self.effective_date_order(), long) {
             (Language::Japanese, _, true) if windows_formats => "%Y年%-m月%-d日",
             (Language::Japanese, _, true) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
@@ -1033,7 +1037,7 @@ impl Regional {
             if self.hijri.is_some() && picture.gregorian_only {
                 return None;
             }
-            let matches = picture.parser(self.date_order)?.captures(input).ok()??;
+            let matches = picture.parser(self.effective_date_order())?.captures(input).ok()??;
             let day = matches.name("day")?.as_str().parse().ok()?;
             let year = matches.name("year")?.as_str().parse().ok()?;
             #[cfg(target_os = "macos")]
@@ -1417,7 +1421,7 @@ impl Regional {
                 time.second()
             );
         }
-        let pattern = match (self.date_order, long) {
+        let pattern = match (self.effective_date_order(), long) {
             (_, false) => "%H:%M",
             (DateOrder::MonthDayYear, true) => "%-I:%M:%S %p",
             (_, true) if cfg!(target_os = "macos") && self.language == Language::Japanese => {
@@ -1433,7 +1437,7 @@ impl Regional {
     pub(crate) fn date_separator(&self) -> &str {
         self.overrides.as_ref().map_or_else(
             || {
-                match (self.language, self.date_order) {
+                match (self.language, self.effective_date_order()) {
                     (Language::German | Language::Korean | Language::Turkish, _) => ".",
                     (Language::Dutch | Language::Swedish, _)
                     | (Language::French, DateOrder::YearMonthDay) => "-",
@@ -1506,7 +1510,7 @@ impl Regional {
             if afternoon { "오후" } else { "오전" }
         } else if self.is_chinese() {
             if afternoon { "下午" } else { "上午" }
-        } else if matches!(self.date_order, DateOrder::MonthDayYear) {
+        } else if matches!(self.effective_date_order(), DateOrder::MonthDayYear) {
             if afternoon { "PM" } else { "AM" }
         } else {
             ""
@@ -1615,7 +1619,7 @@ impl Regional {
             28 => Value::Long(self.negative_currency_style()),
             29 => Value::Long(self.number_digits() as i32),
             30 | 31 => Value::Long(3),
-            32 => Value::Long(match self.date_order {
+            32 => Value::Long(match self.effective_date_order() {
                 DateOrder::MonthDayYear => 0, DateOrder::DayMonthYear => 1, DateOrder::YearMonthDay => 2,
             }),
             33 => Value::Boolean(
@@ -1645,7 +1649,7 @@ impl Regional {
                 let rendered = self.format_date(sample, false).ok()?;
                 Value::Boolean(rendered.contains(match index { 41 => "01", 42 => "02", _ => "2004" }))
             }
-            44 => Value::Boolean(matches!(self.date_order, DateOrder::MonthDayYear)),
+            44 => Value::Boolean(matches!(self.effective_date_order(), DateOrder::MonthDayYear)),
             45 => Value::Boolean(
                 self.overrides
                     .as_ref()
@@ -1847,7 +1851,7 @@ impl Regional {
         if self.language == Language::Swedish {
             return (1, 4);
         }
-        match self.date_order {
+        match self.effective_date_order() {
             DateOrder::DayMonthYear => (1, 4),
             _ => (0, 1),
         }
@@ -1858,7 +1862,6 @@ impl Regional {
         #[cfg(windows)]
         let regional = if let Some(overrides) = windows::conventions(None) {
             Self {
-                date_order: overrides.date_order,
                 overrides: Some(overrides),
                 ..regional
             }
@@ -1919,7 +1922,14 @@ impl Regional {
             },
             _ => {
                 #[cfg(windows)]
-                let overrides = windows::conventions(locale);
+                // Explicit Swedish profiles use the portable minus sign. The
+                // system profile still honors the user's Windows overrides.
+                let overrides = windows::conventions(locale).map(|mut profile| {
+                    if matches!((language, region), (Some("sv"), Some("SE") | None)) {
+                        profile.negative_sign = "−".into();
+                    }
+                    profile
+                });
                 #[cfg(not(any(windows, target_os = "macos")))]
                 let overrides: Option<LocaleConventions> = None;
                 let (language, date_order, decimal, group, currency_symbols): (
@@ -2067,9 +2077,7 @@ impl Regional {
                     .and_then(macos::conventions);
                 Self {
                     language,
-                    date_order: overrides
-                        .as_ref()
-                        .map_or(date_order, |settings| settings.date_order),
+                    date_order,
                     number: Separators::preset(decimal, group),
                     currency_symbols,
                     overrides,
