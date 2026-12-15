@@ -18,6 +18,12 @@ They read results saved by Excel, and do not launch Excel.
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
+### RefEdit worksheet binding and signed Automation errors
+
+- 58f93c9c and 7676e2a5 preserve signed Err.Number values and add RefEdit.ControlSource to the designer and form runtime. A saved Excel form with MultiPage reopens with the original object stream and control count. A separate generated form exercises Controls.Add on Windows Excel. Setting Text or Value changes the picker locally, while editing the source cell refreshes the picker. A multi-cell assignment raises 380. Reading ControlSource on this dynamically added control raises -2147352573.
+- Set IBIS_VBA_REFEDIT_PROBE_PATH to an absolute new XLSM path when running vba_refedit_control_source_parity. Run RefEditParity in Windows Excel and save. Pass that file as IBIS_VBA_REFEDIT_EXCEL_RESULT. The headless test runs the same control statements inside an instantiated form. Picker3.xlsm matched all A1:C8 cells including empty error markers (RefEditCheck3.log, ref18.log, full17.log). Mouse selection and focus behavior in the native VBE remain separate from this comparison.
+- target/native-fd37/runtime16.log passed 434 tests, clippy16.log passed strict VBA Clippy. Windows ARM64 lang17.log passed 379 and full17.log passed 1,340, zero ignored. macOS app17.log built the desktop app. filter17.log passed 1,077 and plain17.log passed 1,236 with 48 ignored in each default run. mac17-both.log passed 1,284 per capture profile with zero ignored. All counts refer to Rust tests. Only the Excel probe was executed in native Excel for this change.
+
 ### Worksheet character ranges and dictionary binding
 
 - 0a82c519 integrates the grid key and rich-cell changes from 7c935503 and 72e5223b. Application.OnKey dispatch requires grid focus and an enabled workbook session. Disabling the session removes assignments. Character text and formatting changes are committed together. Regressions cover split surrogate boundaries, empty formulas, property completion and mixed formatting. Interactive shortcut checks and rich-text round trips are separate.
