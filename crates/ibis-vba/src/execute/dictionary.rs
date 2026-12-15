@@ -144,6 +144,9 @@ impl Run<'_> {
                 unreachable!()
             };
             let mut dictionary = dictionary.borrow_mut();
+            if dictionary.comparison == mode {
+                return Ok(());
+            }
             if !dictionary.entries.is_empty()
                 || !matches!(mode, -1..=1)
                     && (mode <= 2 || crate::collation::lcid_collator(mode as u32).is_none())
@@ -207,10 +210,15 @@ fn equal(left: &Value, right: &Value, collator: Option<&TextCollator>) -> bool {
             _ => left.string_bytes() == right.string_bytes(),
         };
     }
+    // Automation compares Boolean and Date keys by their numeric values.
+    // Keep the original variants in entries so Keys retains their subtypes.
     let numeric = |value: &Value| {
         matches!(
             value,
-            Value::Byte(_)
+            Value::Empty
+                | Value::Date(_)
+                | Value::Boolean(_)
+                | Value::Byte(_)
                 | Value::Integer(_)
                 | Value::Long(_)
                 | Value::LongLong(_)

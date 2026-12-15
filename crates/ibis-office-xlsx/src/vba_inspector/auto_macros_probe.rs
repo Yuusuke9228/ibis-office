@@ -3567,6 +3567,63 @@ End Sub"#,
     }
 
     #[test]
+    fn vba_dictionary_key_rules_native_probe() {
+        let source = r#"Public Sub DictionaryParity()
+    Dim dict As Object, key As Variant, keys As String
+    Set dict = CreateObject("Scripting.Dictionary")
+    On Error Resume Next
+    dict.CompareMode = vbTextCompare
+    dict.Add "A", 1
+    dict.Add "B", 2
+    dict.Add "a", 3
+    Cells(1, 1).Value2 = "dup=" & Err.Number
+    Err.Clear
+    dict.Key("a") = "C"
+    For Each key In dict
+        keys = keys & key
+    Next
+    Cells(2, 1).Value2 = "keys=" & keys
+    dict.Key("B") = "c"
+    Cells(3, 1).Value2 = "conflict=" & Err.Number
+    Err.Clear
+    dict.Key("missing") = "D"
+    Cells(4, 1).Value2 = "missing=" & Err.Number & "|" & dict.Count
+    Err.Clear
+    dict.Remove "missing"
+    Cells(5, 1).Value2 = "remove=" & Err.Number
+    Err.Clear
+    dict.RemoveAll
+    dict.Add 0, 1
+    Cells(6, 1).Value2 = "zero=" & dict.Exists(False) & "|" & dict.Exists(Empty) & "|" & dict.Exists(CDate(0)) & "|" & dict.Exists("0")
+    dict.Add -1, 2
+    Cells(7, 1).Value2 = "true=" & dict.Exists(True)
+    dict.Add 2, 3
+    Cells(8, 1).Value2 = "two=" & dict.Exists(CDate(2)) & "|" & dict.Exists(CCur(2)) & "|" & dict.Exists(CDbl(2))
+    Err.Clear
+    dict.Add Null, 4
+    Cells(9, 1).Value2 = "null=" & Err.Number & "|" & dict.Count
+    Err.Clear
+    dict.Add Array(1), 5
+    Cells(10, 1).Value2 = "array=" & Err.Number
+    Err.Clear
+    dict.RemoveAll
+    dict.Add "A", 1
+    dict.Key("A") = "a"
+    Cells(11, 1).Value2 = "same=" & Err.Number & "|" & dict.Count
+    Err.Clear
+    dict.CompareMode = vbTextCompare
+    Cells(12, 1).Value2 = "mode=" & Err.Number
+End Sub"#;
+        let cells = compare_native_probe("IBIS_VBA_DICTIONARY_RULES", source, "DictionaryParity", None,
+            |sheet| std::array::from_fn::<_, 12, _>(|i| sheet.cell(i as u32, 0).unwrap().value.clone()));
+        assert_eq!(cells, [
+            "dup=457", "keys=CB", "conflict=457", "missing=32811|2", "remove=32811",
+            "zero=True|True|True|False", "true=True", "two=True|True|True",
+            "null=0|4", "array=5", "same=0|1", "mode=0",
+        ].map(|s| CellValue::Text(s.into())));
+    }
+
+    #[test]
     fn vba_dictionary_typed_object_array_preserves_bounds_identity_and_nothing() {
         let source = r#"Sub ObjectArrayProbe()
     Dim holder As Object, child As Object, back As Variant, obj As Object

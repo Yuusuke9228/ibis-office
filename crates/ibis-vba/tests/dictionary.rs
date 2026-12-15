@@ -71,3 +71,34 @@ End Sub
         ]
     );
 }
+
+#[test]
+fn numeric_dictionary_keys_keep_their_automation_types() {
+    let result = ibis_vba::parse_module(
+        r#"
+Sub Main()
+    Dim d As Object, k As Variant
+    Set d = CreateObject("Scripting.Dictionary")
+    d.Add True, "yes"
+    d.Add CDate(2), "day"
+    d.Add 0, "no"
+    Debug.Print d.Exists(-1), d.Exists(2), d.Exists(False), d.Exists("0"), d.Exists(Empty)
+    For Each k In d
+        Debug.Print VarType(k)
+    Next
+    On Error Resume Next
+    d.Add -1, "duplicate"
+    Debug.Print Err.Number, d.Count
+End Sub
+"#,
+    )
+    .unwrap()
+    .load()
+    .unwrap()
+    .invoke_with_host("Main", &[], &mut Standalone)
+    .unwrap();
+    assert_eq!(
+        result.immediate_output,
+        ["True\tTrue\tTrue\tFalse\tTrue", "11", "7", "2", "457\t3"]
+    );
+}
