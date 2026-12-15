@@ -11,9 +11,9 @@ They read results saved by Excel, and do not launch Excel.
 | --- | --- | --- |
 | [Format](#phase-1--language-runtime) | Native percentage affixes, compound month names, weekday and Gregorian era fields, narrow macOS calendar symbols, four macOS hour cycles and Windows system Medium Date via Automation | Additional picture grammar, medium date profiles and Hijri comparison |
 | [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes, same-library and exact cross-library return graphs and inherited Automation names and aliases | General type-library resolution, COM lifetimes and native dispatch |
-| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add, inserted sheets, cross-book Copy/PasteSpecial, merged range clearing and new XLSX exports | Cross-book write coverage, variable spill cycles and native workbook comparison |
+| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add, inserted sheets, cross-book Copy/PasteSpecial, formatting and clearing in added books, deferred editor Save and new XLSX exports | Cross-book write coverage, variable spill cycles and native workbook comparison |
 | [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases, dormant class graphs, local events, portable collections and five caption controls with designer picture placement | Computed targets, live object state, native focus and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets numeric form suffixes and single-prompt step selection | Additional symbol coverage and native interaction including live step prompts |
+| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets, numeric form suffixes and single-prompt step selection | Additional symbol coverage and native interaction including live step prompts |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
@@ -22,7 +22,13 @@ They read results saved by Excel, and do not launch Excel.
 
 The user changes to crates/ibis-vba/src/lib.rs were present during testing and excluded from the commits. The saved inputs are historical Excel results. No new native Excel run is implied.
 
-- ae6a7a41 parses unique narrow month symbols from the macOS contextual or stand-alone profile, rejects ambiguous initials, and reads the corresponding Hijri month name. The VBA suite and strict Clippy include this change. The XLSX, saved profile, ARM64 and application checks below used fccb8f43.
+- 7e109dd9 uses Windows Automation for custom Date pictures outside the portable grammar, restricted to the system profile. The ARM64 tests were compiled (datepic-arm.log), not executed. XLSX and desktop results below are from 7a902f67.
+- 7a902f67 integrates the save portion of Claude 404b188a. The headless editor saves to the original workbook, publishes a new workbook, reads the files back and discards the request on a failed macro. Save requests run after successful editor execution. The Saved flag reflects the request while the macro runs, not an acknowledgement from disk. Synchronous saves mid-macro, multiple destinations and VBA package conversions are not supported. SaveAs does not replace another file, even with DisplayAlerts off. New files require hard-link support. The shell test binary could not compile because test/editing/mac-office-shape.pdf, publish/docs/font-list.txt and publish/docs/resource-list.txt were absent (shell-save.log). The original new-file writer and its test passed standalone via rustc --test (shell-isolated.log). Regenerate the PDF from the Mac Office freeform pasteboard and use the upstream publish lists before rerunning cargo test --locked -p ibis-office-shell --lib macro_save_never.
+- 6c609fd7 handles Clear, ClearContents and ClearFormats on added workbooks including sparse selections. VBA creates an XLSX, reopens it read-only, verifies stored style and value changes and rejects a write to the reopened copy.
+- 31513e3b shares runtime integer literal conversion with UserForms.Add target analysis. Modal discovery tests cover hexadecimal, octal and type characters.
+- 94e83d30 adds the 167 [Excel.Constants](https://learn.microsoft.com/en-us/office/vba/api/excel.constants) identifiers and six style enumerations to portable reference lookup. style-enum.log checks qualified and unqualified names, declarations, runtime values and a wrong-enum lookup.
+- 0e9e4d10 and cb192421 apply formatting to the correct Workbooks.Add sheet after insertion and reactivation, including palette, theme tint, alignment, border, lock and hidden formula settings. style-border.log exposed missing xlNone. style-border2.log passed 498 after the fix.
+- ae6a7a41 parses unique narrow month symbols from the macOS contextual or stand-alone profile, rejects ambiguous initials, and reads the corresponding Hijri month name. The VBA suite and strict Clippy include this change.
 - fccb8f43 integrates merged range clearing from Claude 26870edb with protection checks on merged children. team-clear.log passed two tests including a partial column selection that must leave unrelated cells untouched. Native comparison is open.
 - 7cd5d011 adds PicturePosition to the root and nested property pickers. positions.log passed both caption image tests. Five root classes were read back at all 13 positions with bit-exact object bytes after resetting the position. Nested interactive placement remains unverified. The first replay during editing failed to compile different field array lengths. The two record readers now retain their respective array lengths.
 - 23b0d923 adapts the lexer tests from Claude 7072a824 and handles channel markers separately from dates in Print, Write and Put. Debug.Print with a date remains a member call. File mutation statements are excluded pending a separate permission boundary for other files alongside the workbook.
@@ -119,16 +125,16 @@ The user changes to crates/ibis-vba/src/lib.rs were present during testing and e
 | Check | Passed | Failed | Ignored | Local evidence under target/ |
 | --- | ---: | ---: | ---: | --- |
 | ibis-calc external cycle groups (4a1e4323, one unrelated test filtered) | 1 | 0 | 0 | parity-two-cycles.log |
-| ibis-vba | 430 | 0 | 0 | symbols-vba.log |
+| ibis-vba | 431 | 0 | 0 | datepic-vba.log |
 | Document model dirty_calculation | 11 | 0 | 0 | parity-swapmodel.log |
 | Chart format tests | 37 | 0 | 0 | parity-legend-formats.log |
 | Render full suite | 110 | 2 | 0 | parity-legend-render.log |
-| XLSX vba_ filter | 1,039 | 0 | 48 | merged-filter.log |
-| XLSX full default | 1,198 | 0 | 48 | merged-full.log |
-| XLSX including opt-ins, saved Mac profile | 1,246 | 0 | 0 | merged-replay.log |
-| XLSX including opt-ins, saved Windows profile | 1,246 | 0 | 0 | merged-replay.log |
+| XLSX vba_ filter | 1,050 | 0 | 48 | auto-save-filter.log |
+| XLSX full default | 1,209 | 0 | 48 | auto-save-full.log |
+| XLSX including opt-ins, saved Mac profile | 1,257 | 0 | 0 | auto-save-replay.log |
+| XLSX including opt-ins, saved Windows profile | 1,257 | 0 | 0 | auto-save-replay.log |
 
-The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`symbols-clippy.log`, `merged-arm.log`, `merged-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
+The runs overlap. The saved profiles include all 48 opt-ins that the default runs skip. The profiles use 89 file settings each, sharing some inputs. Native font checks use the host renderer. The saved runs did not launch Excel. Strict ibis-vba Clippy, Windows ARM64 XLSX test-target checking and macOS application build exited successfully (`datepic-clippy.log`, `auto-save-arm.log`, `auto-save-app.log`). See [native comparison gaps](#workbook-edit-replay-and-expanded-saved-excel-comparisons).
 
 ## Windows Excel acceptance evidence (28 November)
 
