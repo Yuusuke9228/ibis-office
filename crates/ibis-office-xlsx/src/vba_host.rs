@@ -10616,6 +10616,10 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && name == "pastespecial" {
                 return self.paste_special_into_added(object, arguments);
             }
+            if class == "Range" && matches!(name, "autofit" | "insertindent") {
+                self.format_added_range(object, name, arguments)?;
+                return Ok(Some(Value::Empty));
+            }
             if class == "Range" && matches!(name, "clearcontents" | "clearformats" | "clear") {
                 if !arguments.is_empty() { return Err(HostError::new(450, "Range clearing takes no arguments")); }
                 self.clear_added_range(object, name)?;

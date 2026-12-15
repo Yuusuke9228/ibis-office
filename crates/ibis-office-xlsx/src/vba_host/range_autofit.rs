@@ -129,6 +129,23 @@ impl WorksheetHost<'_> {
         range: &RangeObject,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        let commands = self.autofit_commands(
+            self.staged.presentation(), self.sheet(range.worksheet)?, range, args,
+        )?;
+        if !commands.is_empty() {
+            let count = commands.len();
+            self.write_formats(commands, count)?;
+        }
+        Ok(Some(Value::Empty))
+    }
+
+    pub(super) fn autofit_commands(
+        &self,
+        model: &ibis_doc_model::Presentation,
+        sheet: &ibis_doc_model::Sheet,
+        range: &RangeObject,
+        args: &[Value],
+    ) -> Result<Vec<Command>, HostError> {
         if !args.is_empty() {
             return Err(HostError::new(450, "Range.AutoFit takes no arguments"));
         }
@@ -138,10 +155,9 @@ impl WorksheetHost<'_> {
             _ => whole_axis(range.view, &range.areas, "AutoFit")?,
         };
         if axis == Axis::Rows {
-            return self.autofit_rows(range);
+            return self.autofit_rows(model, sheet, range);
         }
         let worksheet = range.worksheet;
-        let sheet = self.sheet(worksheet)?;
         if sheet
             .protection
             .as_ref()
@@ -153,9 +169,7 @@ impl WorksheetHost<'_> {
             ));
         }
         let fallback = CellStyle::default();
-        let default = self
-            .staged
-            .presentation()
+        let default = model
             .workbook
             .as_ref()
             .and_then(|book| book.default_style.as_ref())
@@ -219,20 +233,20 @@ impl WorksheetHost<'_> {
         if commands.len() > MAX_CELL_WRITES - self.writes {
             return Err(HostError::new(28, "VBA column sizing write limit exceeded"));
         }
-        if !commands.is_empty() {
-            let count = commands.len();
-            self.write_formats(commands, count)?;
-        }
-        Ok(Some(Value::Empty))
+        Ok(commands)
     }
 
-    fn autofit_rows(&mut self, range: &RangeObject) -> Result<Option<Value>, HostError> {
+    fn autofit_rows(
+        &self,
+        model: &ibis_doc_model::Presentation,
+        sheet: &ibis_doc_model::Sheet,
+        range: &RangeObject,
+    ) -> Result<Vec<Command>, HostError> {
         let worksheet = range.worksheet;
-        let sheet = self.sheet(worksheet)?;
         if sheet.protection.as_ref().is_some_and(|protection| !protection.allowed.format_rows) {
             return Err(HostError::new(1004, "Worksheet protection restricts row formatting"));
         }
-        let default_style = self.staged.presentation().workbook.as_ref()
+        let default_style = model.workbook.as_ref()
             .and_then(|book| book.default_style.clone()).unwrap_or_default();
         let default_height = sheet.default_row as f32 / EMU_PER_POINT as f32;
         let normal_size = default_style.font_size.max(100);
@@ -290,11 +304,7 @@ impl WorksheetHost<'_> {
                 }));
             }
         }
-        let count = commands.len();
-        if count > 0 {
-            self.write_formats(commands, count)?;
-        }
-        Ok(Some(Value::Empty))
+        Ok(commands)
     }
 
 }

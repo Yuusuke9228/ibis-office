@@ -1905,6 +1905,25 @@ impl super::WorksheetHost<'_> {
         Ok(())
     }
 
+    pub(super) fn format_added_range(
+        &mut self, object: ObjectHandle, name: &str, args: &[Value],
+    ) -> Result<(), HostError> {
+        let books = &self.ranges.opened_workbooks;
+        let (book, worksheet, sheet, areas) = books.paste_target(object)?;
+        let Some((_, ObjectKind::Range(_, _, view))) = books.object(object) else { return Err(closed()) };
+        let model = &books.book(book)?.model;
+        let range = super::RangeObject { worksheet, areas, view: *view, areas_parent: None };
+        let (commands, count) = if name == "autofit" {
+            let commands = self.autofit_commands(model, sheet, &range, args)?;
+            let count = commands.len();
+            (commands, count)
+        } else {
+            self.indent_commands(model, sheet, &range, args)?
+        };
+        if commands.is_empty() { return Ok(()); }
+        self.edit_added_workbook(book, commands, count, self.text_bytes)
+    }
+
     pub(super) fn clear_added_range(&mut self, object: ObjectHandle, name: &str) -> Result<(), HostError> {
         use super::{Command, SheetCommand};
 
@@ -2303,6 +2322,34 @@ End Sub
         let output = open(fs::read(folder.path().join("Result.xlsx")).unwrap()).unwrap();
         let data = sheet_of_slide(&output.presentation.slides[0]).unwrap();
         assert_eq!(data.cell(0, 0).unwrap().value, ibis_doc_model::CellValue::Number(5.));
+    }
+
+    #[test]
+    fn vba_added_workbook_autofit_and_relative_indentation_use_external_cells() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, r As Range
+    Set book = Workbooks.Add
+    Set r = book.Worksheets(1).Range("B2:B3")
+    ThisWorkbook.Activate
+    r.ColumnWidth = 2
+    r.RowHeight = 5
+    r.Value = "Text that needs a wide column"
+    r.Columns.AutoFit
+    r.Rows.AutoFit
+    Debug.Print r.ColumnWidth > 2, r.RowHeight > 5
+    r.Cells(1,1).IndentLevel = 13
+    r.InsertIndent InsertAmount:=2
+    Debug.Print r.Cells(1,1).IndentLevel, r.Cells(2,1).IndentLevel
+    On Error Resume Next
+    r.InsertIndent 1
+    Debug.Print Err.Number, r.Cells(1,1).IndentLevel, r.Cells(2,1).IndentLevel
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["True	True", "15	2", "1004	15	2"]);
     }
 
     #[test]

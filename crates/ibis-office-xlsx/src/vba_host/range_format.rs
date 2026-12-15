@@ -506,6 +506,20 @@ impl WorksheetHost<'_> {
         range: &RangeObject,
         arguments: &[Value],
     ) -> Result<(), HostError> {
+        let (commands, count) = self.indent_commands(
+            self.staged.presentation(), self.sheet(range.worksheet)?, range, arguments,
+        )?;
+        if commands.is_empty() { return Ok(()); }
+        self.write_formats(commands, count)
+    }
+
+    pub(super) fn indent_commands(
+        &self,
+        model: &ibis_doc_model::Presentation,
+        sheet: &ibis_doc_model::Sheet,
+        range: &RangeObject,
+        arguments: &[Value],
+    ) -> Result<(Vec<Command>, usize), HostError> {
         let value = match arguments {
             [] | [Value::Missing] => return Err(HostError::new(449, "InsertAmount is required")),
             [value] => value,
@@ -513,12 +527,17 @@ impl WorksheetHost<'_> {
         };
         let amount = range_geometry_argument(Some(value))?
             .ok_or_else(|| HostError::new(449, "InsertAmount is required"))?;
-        let count = self.format_count(range)?;
-        if amount == 0 {
-            return Ok(());
+        let count = range.areas.iter().copied().map(range_count).sum::<u64>();
+        if count > (MAX_CELL_WRITES - self.writes) as u64 {
+            return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
-        let sheet = self.sheet(range.worksheet)?;
-        let default_indent = self.staged.presentation().workbook.as_ref()
+        if sheet.protection.as_ref().is_some_and(|p| !p.allowed.format_cells) {
+            return Err(HostError::new(1004, "Cell formatting is disabled on the protected worksheet"));
+        }
+        if amount == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let default_indent = model.workbook.as_ref()
             .and_then(|book| book.default_style.as_ref()).map_or(0, |style| style.indent);
         let mut groups: BTreeMap<u32, Vec<_>> = BTreeMap::new();
         for (row, column) in range_cells(&range.areas) {
@@ -536,7 +555,7 @@ impl WorksheetHost<'_> {
                 change: StyleChange::IndentLevel(level),
             })
         }).collect();
-        self.write_formats(commands, count)
+        Ok((commands, count as usize))
     }
 
     pub(super) fn display_format_member(
