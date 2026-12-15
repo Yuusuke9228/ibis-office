@@ -318,8 +318,8 @@ fn inspect_members(
         entries.push(format!("{accessor} {name}{declaration}"));
         if flags.0 & (FUNCFLAG_FHIDDEN.0 | FUNCFLAG_FRESTRICTED.0) == 0 {
             members.push(CatalogMember {
+                detail: format!("{accessor} {name}{declaration}"),
                 name,
-                detail: format!("{accessor} {declaration}"),
                 kind: if kind == INVOKE_FUNC {
                     CompletionItemKind::METHOD
                 } else {
@@ -1052,6 +1052,7 @@ mod tests {
         };
         let metadata = super::inspect(library, "WorksheetFunction").unwrap();
         let mut matched = 0;
+        let mut differences = Vec::new();
         for line in metadata
             .lines()
             .filter_map(|line| line.strip_prefix("Method "))
@@ -1072,9 +1073,12 @@ mod tests {
                 12 => "Variant",
                 _ => panic!("Unexpected declared type {kind} for {name}"),
             };
-            assert_eq!(result, expected, "{name}");
+            if result != expected {
+                differences.push(format!("{name}: Excel {result}, host {expected}"));
+            }
             matched += 1;
         }
+        assert!(differences.is_empty(), "{differences:?}");
         assert!(
             matched >= 75,
             "Only {matched} mapped methods in the installed Excel library"

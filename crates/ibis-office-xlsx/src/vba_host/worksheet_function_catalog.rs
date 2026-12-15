@@ -11,6 +11,8 @@ pub(crate) enum ResultKind {
     Variant,
 }
 
+// Types declared by the Excel type library. They can differ from
+// IDispatch results, so do not coerce calculator values using this table.
 impl ResultKind {
     pub(crate) const fn value_type(self) -> i16 {
         match self {
@@ -85,7 +87,7 @@ pub(crate) const METHODS: &[(&str, &str, ResultKind)] = &[
     ("Beta_Inv", "BETA.INV", ResultKind::Double),
     ("BetaDist", "BETADIST", ResultKind::Double),
     ("BetaInv", "BETAINV", ResultKind::Double),
-    ("Bin2Dec", "BIN2DEC", ResultKind::Double),
+    ("Bin2Dec", "BIN2DEC", ResultKind::String),
     ("Bin2Hex", "BIN2HEX", ResultKind::String),
     ("Bin2Oct", "BIN2OCT", ResultKind::String),
     ("Binom_Dist", "BINOM.DIST", ResultKind::Double),
@@ -154,7 +156,7 @@ pub(crate) const METHODS: &[(&str, &str, ResultKind)] = &[
     ("DVar", "DVAR", ResultKind::Double),
     ("DVarP", "DVARP", ResultKind::Double),
     ("Effect", "EFFECT", ResultKind::Double),
-    ("EncodeUrl", "ENCODEURL", ResultKind::String),
+    ("EncodeUrl", "ENCODEURL", ResultKind::Variant),
     ("Erf", "ERF", ResultKind::Double),
     ("Erf_Precise", "ERF.PRECISE", ResultKind::Double),
     ("ErfC", "ERFC", ResultKind::Double),
@@ -203,15 +205,15 @@ pub(crate) const METHODS: &[(&str, &str, ResultKind)] = &[
     ("Growth", "GROWTH", ResultKind::Array),
     ("HarMean", "HARMEAN", ResultKind::Double),
     ("Hex2Bin", "HEX2BIN", ResultKind::String),
-    ("Hex2Dec", "HEX2DEC", ResultKind::Double),
+    ("Hex2Dec", "HEX2DEC", ResultKind::String),
     ("Hex2Oct", "HEX2OCT", ResultKind::String),
     ("HypGeom_Dist", "HYPGEOM.DIST", ResultKind::Double),
     ("HypGeomDist", "HYPGEOMDIST", ResultKind::Double),
     ("IfError", "IFERROR", ResultKind::Variant),
     ("IfNa", "IFNA", ResultKind::Variant),
-    ("ImAbs", "IMABS", ResultKind::Double),
+    ("ImAbs", "IMABS", ResultKind::String),
     ("Imaginary", "IMAGINARY", ResultKind::Double),
-    ("ImArgument", "IMARGUMENT", ResultKind::Double),
+    ("ImArgument", "IMARGUMENT", ResultKind::String),
     ("ImConjugate", "IMCONJUGATE", ResultKind::String),
     ("ImCos", "IMCOS", ResultKind::String),
     ("ImCosh", "IMCOSH", ResultKind::String),
@@ -272,7 +274,7 @@ pub(crate) const METHODS: &[(&str, &str, ResultKind)] = &[
     ("NPer", "NPER", ResultKind::Double),
     ("Npv", "NPV", ResultKind::Double),
     ("Oct2Bin", "OCT2BIN", ResultKind::String),
-    ("Oct2Dec", "OCT2DEC", ResultKind::Double),
+    ("Oct2Dec", "OCT2DEC", ResultKind::String),
     ("Oct2Hex", "OCT2HEX", ResultKind::String),
     ("Odd", "ODD", ResultKind::Double),
     ("Or", "OR", ResultKind::Boolean),

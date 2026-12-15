@@ -1120,6 +1120,28 @@ End Sub
     }
 
     #[test]
+    fn vba_worksheet_function_declared_types_and_dispatch_values_are_distinct() {
+        for method in ["hex2dec", "oct2dec", "bin2dec", "imabs", "imargument"] {
+            assert_eq!(super::signature(method).unwrap().1, Some(8), "{method}");
+        }
+        assert_eq!(super::signature("encodeurl").unwrap().1, Some(12));
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim f As Object
+    Set f = Application.WorksheetFunction
+    Debug.Print f.Hex2Dec("10"), f.Oct2Dec("10"), f.Bin2Dec("10")
+    Debug.Print VarType(f.Hex2Dec("10")), VarType(f.Oct2Dec("10")), VarType(f.Bin2Dec("10"))
+    Debug.Print VarType(f.ImAbs("3+4i")), VarType(f.ImArgument("3+4i")), VarType(f.EncodeUrl("3+4i"))
+    Debug.Print f.ImAbs("3+4i"), f.EncodeUrl("3+4i")
+End Sub
+"#;
+        let report = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(report.immediate_output, ["16\t8\t2", "5\t5\t5", "5\t5\t8", "5\t3%2B4i"]);
+    }
+
+    #[test]
     fn vba_worksheet_probability_engineering_and_array_methods_share_the_calculator() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
