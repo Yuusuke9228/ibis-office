@@ -220,6 +220,9 @@ pub(crate) const CELL_ERRORS: [(&str, u16, CellError); 8] = [
 
 #[path = "vba_host/application_environment.rs"]
 mod application_environment;
+#[cfg(test)]
+#[path = "vba_host/everyday_macro_tests.rs"]
+mod everyday_macro_tests;
 #[path = "vba_host/application_input.rs"]
 mod application_input;
 
@@ -7042,15 +7045,35 @@ impl WorksheetHost<'_> {
         let remaining = MAX_CELL_WRITES - self.writes;
         let sheet = self.sheet(worksheet)?;
         legacy_arrays::guard_legacy_array_replacement(sheet, areas)?;
+        // Excel clears a merged area only when the range covers all of it.
+        if sheet.merges.len().saturating_mul(areas.len()) > MAX_RANGE_COMBINATION_CHECKS {
+            return Err(HostError::new(28, "VBA clear range inspection limit exceeded"));
+        }
+        let covered = |merge: CellRange| areas.iter().any(|area| area.intersection(merge) == Some(merge));
+        if sheet.merges.iter().any(|&merge| {
+            range_count(merge) > 1
+                && areas.iter().any(|area| area.intersection(merge).is_some())
+                && !covered(merge)
+        }) {
+            return Err(HostError::new(1004, "Cannot change part of a merged cell"));
+        }
+        let hidden_by_merge = |row: u32, column: u32| {
+            sheet
+                .merge_at(row, column)
+                .is_some_and(|merge| (row, column) != (merge.first_row, merge.first_column))
+        };
         if areas.iter().copied().map(range_count).sum::<u64>() <= remaining as u64 {
             return range_cells(areas)
-                .map(|(row, column)| {
-                    ensure_writable_non_array(sheet, row, column)?;
-                    Ok(CellEdit {
+                .filter_map(|(row, column)| {
+                    // Skipping merged children must not bypass sheet protection.
+                    if hidden_by_merge(row, column) {
+                        return ensure_unlocked(sheet, row, column).err().map(Err);
+                    }
+                    Some(ensure_writable_non_array(sheet, row, column).map(|()| CellEdit {
                         row,
                         column,
                         input: CellInput::Clear,
-                    })
+                    }))
                 })
                 .collect();
         }
@@ -7067,9 +7090,8 @@ impl WorksheetHost<'_> {
             ));
         }
         if sheet
-            .merges
-            .iter()
-            .chain(sheet.spills.values())
+            .spills
+            .values()
             .any(|target| {
                 range_count(*target) > 1
                     && areas
@@ -7103,6 +7125,7 @@ impl WorksheetHost<'_> {
             for cell in cells {
                 if (cell.formula.is_some() || !cell.value.is_empty())
                     && area.contains_cell(cell.row, cell.column)
+                    && !hidden_by_merge(cell.row, cell.column)
                 {
                     coordinates.insert((cell.row, cell.column));
                     if coordinates.len() > remaining {
