@@ -10276,7 +10276,8 @@ End Sub
         for path in before_paths {
             let previous = super::read_stream(&mut before, &path, MAX_PROJECT_BYTES).unwrap();
             let actual = super::read_stream(&mut after, &path, MAX_PROJECT_BYTES).unwrap();
-            let changed = matches!(path.to_str(), Some("/UserForm1/f" | "/UserForm1/o"));
+            let changed = ["/UserForm1/f", "/UserForm1/o"].iter()
+                .any(|expected| path == std::path::Path::new(expected));
             assert_eq!(previous != actual, changed, "{}", path.display());
         }
     }

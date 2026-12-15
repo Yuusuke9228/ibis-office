@@ -295,8 +295,10 @@ Sub Main()
     node.setAttributeNode attr
     Set replacement = xml.createAttribute("code")
     replacement.nodeValue = "second"
-    Set oldAttr = node.attributes.setNamedItem(replacement)
-    Debug.Print oldAttr.nodeValue, node.getAttribute("code")
+    Dim inserted As Object
+    Set inserted = node.attributes.setNamedItem(replacement)
+    Debug.Print attr.nodeValue, node.getAttribute("code")
+    Debug.Print inserted.nodeValue, inserted Is replacement
     Set oldAttr = node.setAttributeNode(attr)
     Debug.Print oldAttr.nodeValue, node.getAttribute("code")
     Debug.Print node.removeAttributeNode(attr).nodeValue
@@ -335,6 +337,7 @@ End Sub
                 "B",
                 "True",
                 "first\tsecond",
+                "second\tTrue",
                 "second\tfirst",
                 "first",
                 "True",
