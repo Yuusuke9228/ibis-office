@@ -14,7 +14,7 @@ use windows::{
             },
             Ole::{
                 LoadRegTypeLib, PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FOPT,
-                PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, QueryPathOfRegTypeLib,
+                PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, PARAMFLAG_FLCID, QueryPathOfRegTypeLib,
             },
             Variant::*,
         },
@@ -581,8 +581,29 @@ unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<Str
     let mut returned = 0;
     // OLE's GetNames fills owned BSTRs and may omit the last property-set name.
     let named = unsafe { info.GetNames(function.memid, &mut names, &mut returned) }.is_ok();
+    // Automation supplies LCID and consumes the final [out, retval].
+    // They do not occupy VBA argument slots or the optional suffix.
+    let mut visible = count;
+    let mut result_type = None;
+    if count <= 128 && visible != 0 {
+        let last = unsafe { &*function.lprgelemdescParam.add(visible - 1) };
+        let flags = unsafe { last.Anonymous.paramdesc.wParamFlags.0 };
+        let retval = PARAMFLAG_FRETVAL.0 | PARAMFLAG_FOUT.0;
+        if flags & retval == retval && last.tdesc.vt == VT_PTR
+            && let Some(result) = unsafe { last.tdesc.Anonymous.lptdesc.as_ref() }
+        {
+            result_type = Some(result);
+            visible -= 1;
+        }
+        if visible != 0 {
+            let last = unsafe { &*function.lprgelemdescParam.add(visible - 1) };
+            if unsafe { last.Anonymous.paramdesc.wParamFlags.0 } & PARAMFLAG_FLCID.0 != 0 {
+                visible -= 1;
+            }
+        }
+    }
     let mut parameters = Vec::new();
-    for index in 0..count.min(128) {
+    for index in 0..visible.min(128) {
         let parameter = unsafe { &*function.lprgelemdescParam.add(index) };
         let parameter_metadata = unsafe { &parameter.Anonymous.paramdesc };
         let flags = parameter_metadata.wParamFlags.0;
@@ -597,16 +618,16 @@ unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<Str
             modifiers.push("Out");
         }
         let optional = usize::try_from(function.cParamsOpt).unwrap_or_default();
-        if function.cParamsOpt == -1 && index + 1 == count {
+        if function.cParamsOpt == -1 && index + 1 == visible {
             modifiers.push("ParamArray");
         } else if flags & (PARAMFLAG_FOPT.0 | PARAMFLAG_FHASDEFAULT.0) != 0
-            || index >= count.saturating_sub(optional)
+            || index >= visible.saturating_sub(optional)
         {
             modifiers.push("Optional");
         }
         let name = if named && (index + 1) < returned as usize && !names[index + 1].is_empty() {
             names[index + 1].to_string()
-        } else if index + 1 == count
+        } else if index + 1 == visible
             && matches!(function.invkind, INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)
         {
             "Value".into()
@@ -635,9 +656,10 @@ unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<Str
         parameters.push("…".into());
     }
     let mut signature = format!("({})", parameters.join(", "));
-    if function.elemdescFunc.tdesc.vt != VT_VOID {
+    let result = result_type.unwrap_or(&function.elemdescFunc.tdesc);
+    if result.vt != VT_VOID {
         signature.push_str(" As ");
-        signature.push_str(&describe_type(info, &function.elemdescFunc.tdesc, 0));
+        signature.push_str(&describe_type(info, result, 0));
     }
     Ok(signature)
 }
@@ -915,6 +937,37 @@ mod tests {
             )),
             None
         );
+    }
+
+    #[test]
+    fn automation_signature_omits_lcid_and_exposes_retval_as_the_return_type() {
+        use windows::Win32::System::{
+            Com::{ELEMDESC, FUNCDESC, TYPEDESC},
+            Ole::{PARAMFLAG_FLCID, PARAMFLAG_FOUT, PARAMFLAG_FRETVAL},
+            Variant::{VT_BSTR, VT_HRESULT, VT_I4, VT_PTR},
+        };
+
+        let _apartment = super::Apartment::enter().unwrap();
+        let (library, _) = super::load_library(super::LibraryId {
+            guid: "{420B2830-E718-11CF-893D-00A0C9054228}", major: 1, minor: 0, lcid: 0,
+        }).unwrap();
+        let info = unsafe { library.GetTypeInfo(0) }.unwrap();
+        let mut result = TYPEDESC { vt: VT_BSTR, ..Default::default() };
+        let mut args = [ELEMDESC::default(); 3];
+        args[0].tdesc.vt = VT_I4;
+        args[1].tdesc.vt = VT_I4;
+        args[1].Anonymous.paramdesc.wParamFlags = PARAMFLAG_FLCID;
+        args[2].tdesc.vt = VT_PTR;
+        args[2].tdesc.Anonymous.lptdesc = &mut result;
+        args[2].Anonymous.paramdesc.wParamFlags = PARAMFLAG_FOUT | PARAMFLAG_FRETVAL;
+        let mut func = FUNCDESC {
+            memid: i32::MAX, cParams: 3, cParamsOpt: 1,
+            lprgelemdescParam: args.as_mut_ptr(), ..Default::default()
+        };
+        func.elemdescFunc.tdesc.vt = VT_HRESULT;
+        // The synthetic descriptor and its pointees live through the call.
+        let text = unsafe { super::describe_function(&info, &func) }.unwrap();
+        assert_eq!(text, "(Optional arg1 As Long) As String");
     }
 
     #[test]
