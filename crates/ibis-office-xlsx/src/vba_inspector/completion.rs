@@ -4690,6 +4690,7 @@ fn receiver_type(
                 "activeworkbook" | "thisworkbook" => Kind::Workbook,
                 "activewindow" => Kind::Window,
                 "windows" => Kind::Windows,
+                "workbooks" => Kind::Workbooks,
                 "addins" => Kind::AddIns,
                 "err" => Kind::Err,
                 "activesheet" => Kind::Worksheet,
@@ -5477,6 +5478,8 @@ fn candidates(
             "vbObjectError",
             "Application",
             "ThisWorkbook",
+            "Workbooks",
+            "ActiveWorkbook",
             "ActiveSheet",
             "Collection",
             "Worksheets",
@@ -6031,7 +6034,9 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
         {
             return None;
         }
-        if lookup.module_qualifier {
+        if lookup.module_qualifier && context.references.iter().any(|catalog|
+            catalog.library.eq_ignore_ascii_case(name) || (catalog.enumeration && catalog.name.eq_ignore_ascii_case(name)))
+        {
             if let Some(catalog) = reference_type(context, name).filter(|catalog| catalog.enumeration) {
                 return Some(catalog_description(catalog));
             }
@@ -6046,6 +6051,13 @@ fn reference_definition(source: &str, offset: usize, context: &ModuleContext) ->
                 description.push_str(&catalog.name);
             }
             return Some(description);
+        }
+        if matches!(name.as_str(), "workbooks" | "activeworkbook" | "activewindow" | "windows"
+            | "activecell" | "activesheet" | "worksheetfunction" | "selection" | "addins")
+            && !context.controls.contains_key(name)
+        {
+            let member = members(Kind::Application).iter().find(|item| item.name.eq_ignore_ascii_case(name))?;
+            return Some(format!("Application.{}", host_member_signature(member)));
         }
         // Use the same first-match rule as reference_binding_snapshot.
         return context.references.iter()
@@ -7607,6 +7619,22 @@ End Sub
         assert!(labels(&format!("{typed}cmd.Parame")).is_empty());
         let shadow = format!("Function CreateObject(x)\nEnd Function\n{prefix}cmd.Parame");
         assert!(labels(&shadow).is_empty());
+    }
+
+    #[test]
+    fn vba_workbooks_global_resolves_collection_items_and_factory_results() {
+        let context = super::ModuleContext::default();
+        let detail = |s: &str, name: &str| super::reference_definition(s, s.rfind(name).unwrap(), &context);
+        assert_eq!(labels("Sub Main()\nWorkbooks.OpenT"), ["OpenText"]);
+        for expr in ["Workbooks(1)", "Workbooks.Item(1)", "Workbooks.Add()", "Workbooks.Open(path)"] {
+            let src = format!("Sub Main()\nDebug.Print {expr}.Worksheets(1).Range(\"A1\").Value2");
+            assert_eq!(detail(&src, "Value2").as_deref(), Some("Range.Value2 As Variant"), "{expr}");
+        }
+        assert_eq!(detail("Sub Main()\nDebug.Print Workbooks.Count", "Workbooks").as_deref(),
+                   Some("Application.Workbooks([Index]) As Object"));
+        let local = "Sub Main(ByVal Workbooks As String)\nDebug.Print Workbooks.Count";
+        assert!(detail(local, "Workbooks").is_none());
+        assert!(detail(local, "Count").is_none());
     }
 
     #[test]
