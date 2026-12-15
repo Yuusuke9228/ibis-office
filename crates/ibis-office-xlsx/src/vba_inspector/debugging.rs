@@ -664,6 +664,20 @@ fn mentions_dialog(source: &str) -> bool {
     DIALOG_CALLS.iter().any(|name| lower.contains(name))
 }
 
+fn argument_separator(kinds: &[ibis_vba::TokenKind<'_>]) -> Option<usize> {
+    use ibis_vba::TokenKind::Punctuation;
+    let mut depth = 0usize;
+    for (index, kind) in kinds.iter().enumerate() {
+        match kind {
+            Punctuation('(') => depth += 1,
+            Punctuation(')') => depth = depth.checked_sub(1)?,
+            Punctuation(',') if depth == 0 => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn modal_calls(
     modules: &[Module], source: &str, offset: usize, follow: &mut dyn FnMut(Option<&str>, &str),
 ) -> Option<bool> {
@@ -700,7 +714,7 @@ fn modal_calls(
                 _ => statement,
             };
             // Follow statically resolvable Application.Run calls within this project.
-            // Workbook-qualified and computed names must not select a local procedure.
+            // Workbook-qualified and unresolved names must not select a local procedure.
             let invoked = match call {
                 [Word(app), Punctuation('.'), Word(run), args @ ..]
                     if app.eq_ignore_ascii_case("application") && !bindings.contains_key("application")
@@ -714,7 +728,7 @@ fn modal_calls(
                     [Punctuation('('), args @ .., Punctuation(')')] => args,
                     _ => args,
                 };
-                let target = args.split(|kind| matches!(kind, Punctuation(','))).next().unwrap_or_default();
+                let target = &args[..argument_separator(args).unwrap_or(args.len())];
                 if let Some(target) = constants.constant_text(target)
                     && !target.contains('!')
                 {
@@ -771,9 +785,11 @@ fn modal_calls(
                 [Punctuation('('), args @ .., Punctuation(')')] => args,
                 args => args,
             };
-            let Some(comma) = args.iter().position(|token| matches!(token, Punctuation(','))) else { continue };
-            let mut parts = args[comma + 1..].splitn(2, |kind| matches!(kind, Punctuation(',')));
-            let (Some(member), Some([mode, rest @ ..])) = (parts.next(), parts.next()) else { continue };
+            let Some(comma) = argument_separator(args) else { continue };
+            let tail = &args[comma + 1..];
+            let Some(split) = argument_separator(tail) else { continue };
+            let member = &tail[..split];
+            let [mode, rest @ ..] = &tail[split + 1..] else { continue };
             if !constants.constant_text(member).is_some_and(|key| key.eq_ignore_ascii_case("show"))
                 || !(matches!(mode, Number("1")) || matches!(mode, Word(w) if w.eq_ignore_ascii_case("vbmethod")))
             {
@@ -2645,6 +2661,12 @@ End Sub
                 ("Application.Run \"Ot\" & \"her\"", true),
                 ("UserForms.Add(Name:=\"UserForm1\").Show vbModal", true),
                 ("Dim n As Integer\nn = 1\nWith UserForms.Add(name:=\"UserForm\" & n)\n.Show vbModal\nEnd With", true),
+                (r#"UserForms.Add(VBA.Trim$(" UserForm1 ")).Show vbModal"#, true),
+                (r#"UserForms.Add("UserForm" & VBA.CStr(2 - 1)).Show vbModal"#, true),
+                (r#"CallByName UserForms.Add(VBA.Right$("prefixUserForm1", 9)), VBA.Left$("ShowMore", 4), vbMethod, vbModal"#, true),
+                (r#"UserForms.Add(VBA.Left$("UserForm1", -1)).Show vbModal"#, false),
+                ("Dim VBA As Object\nUserForms.Add(VBA.Trim(\"UserForm1\")).Show vbModal", false),
+                (r#"UserForms.Add(VBA.Trim(GetName())).Show vbModal"#, false),
                 ("UserForms.Add(Index:=\"UserForm1\").Show vbModal", false),
                 ("UserForms.Add(Name:=\"UserForm1\").Show vbModeless", false),
                 ("Const n As Long = &H1&\nUserForms.Add(\"UserForm\" & n).Show vbModal", true),
@@ -2778,6 +2800,8 @@ End Sub
         let helpers = modules.iter().position(|m| m.name == "Helpers").unwrap();
         modules[main].draft = Some("Sub Main()\nRunDialog\nEnd Sub".into());
         assert!(!super::needs_modal_window(&modules, main, "Main"));
+        modules[main].draft = Some("Sub Main()\nApplication.Run VBA.Left$(\"Helpers.RunDialogMore\", 17)\nEnd Sub".into());
+        assert!(super::needs_modal_window(&modules, main, "Main"));
         modules[main].draft = Some("Sub Main()\nCall Helpers.RunDialog()\nEnd Sub".into());
         assert!(super::needs_modal_window(&modules, main, "Main"));
         modules[helpers].draft = Some("Private Sub RunDialog()\nUserForm1.Show vbModal\nEnd Sub".into());
@@ -2810,6 +2834,12 @@ End Sub
     #[test]
     fn vba_loaded_modal_round_trips_shared_counter_static_and_enabled_state() {
         assert_modal_state("UserForm1.Show vbModal");
+    }
+
+    #[test]
+    fn vba_computed_modal_receiver_and_method_keep_the_loaded_session() {
+        assert_modal_state(r#"CallByName UserForms.Add(VBA.Right$("prefixUserForm1", 9)), VBA.Left$("ShowMore", 4), vbMethod, vbModal"#);
+        assert_modal_state(r#"UserForms.Add(VBA.Trim$(" UserForm") & VBA.CStr(1)).Show vbModal"#);
     }
 
     #[test]

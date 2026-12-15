@@ -3360,6 +3360,8 @@ pub(super) fn procedure_receivers(
         scope.module_constants.modes.remove(key);
         scope.module_constants.integers.remove(key);
     }
+    scope.module_constants.vba_shadowed = scope.locals.contains_key("vba")
+        || scope.globals.contains_key("vba") || scope.procedures.contains_key("vba");
     let bindings = scope.globals.into_iter().chain(scope.locals).map(|(key, symbol)| {
         let class = match symbol.kind {
             Some(ReceiverType::Class(name)) => Some(name),
@@ -3590,6 +3592,7 @@ fn assigned_object_kind(
 // expressions here would execute user code while the editor is typing.
 #[derive(Clone, Default)]
 pub(super) struct FormConstants {
+    vba_shadowed: bool,
     names: BTreeMap<String, String>,
     modes: BTreeMap<String, bool>,
     integers: BTreeMap<String, i32>,
@@ -3810,6 +3813,35 @@ impl FormConstants {
         let (first, tail) = rest.split_first()?;
         *rest = tail;
         let mut value = match first {
+            TokenKind::Word(library) if library.eq_ignore_ascii_case("VBA") && !self.vba_shadowed => {
+                let [Punctuation('.'), TokenKind::Word(function), Punctuation('('), tail @ ..] = *rest else {
+                    return None;
+                };
+                *rest = tail;
+                let arg = self.scalar_part(rest, 0, depth + 1)?;
+                let text = arg.into_text();
+                let result = match function.to_ascii_lowercase().as_str() {
+                    "cstr" => text,
+                    "trim" | "trim$" => text.trim_matches(' ').to_owned(),
+                    "left" | "left$" | "right" | "right$" => {
+                        let [Punctuation(','), tail @ ..] = *rest else { return None };
+                        *rest = tail;
+                        let FormScalar::Integer(n) = self.scalar_part(rest, 0, depth + 1)? else { return None };
+                        let units = text.encode_utf16().collect::<Vec<_>>();
+                        let n = usize::try_from(n).ok()?.min(units.len());
+                        let part = if function.to_ascii_lowercase().starts_with("left") {
+                            &units[..n]
+                        } else {
+                            &units[units.len() - n..]
+                        };
+                        String::from_utf16(part).ok()?
+                    }
+                    _ => return None,
+                };
+                let [Punctuation(')'), tail @ ..] = *rest else { return None };
+                *rest = tail;
+                FormScalar::Text(result)
+            }
             Punctuation('(') => {
                 let nested = self.scalar_part(rest, 0, depth + 1)?;
                 let [Punctuation(')'), tail @ ..] = *rest else { return None };
@@ -3938,6 +3970,8 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions], 
                     let statement: Vec<_> = tokens.iter().map(|t| t.kind.clone()).collect();
                     let shadowed = locals.contains_key("userforms")
                         || result.globals.contains_key("userforms") || result.procedures.contains_key("userforms");
+                    constants.vba_shadowed = locals.contains_key("vba") || result.globals.contains_key("vba")
+                        || result.procedures.contains_key("vba");
                     constants.record(&statement);
                     track_new_receiver(&mut constructed, &statement, shadowed, &constants, |key| {
                         let Some(symbol) = locals.get(key).or_else(|| result.globals.get(key)) else {
