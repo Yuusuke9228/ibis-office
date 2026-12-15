@@ -102,6 +102,17 @@ pub(super) fn inspect_matching(
     }))
 }
 
+/// The implicit host reference is not necessarily installed as a standalone
+/// type library. Other COM failures must continue through normal diagnostics.
+pub(super) fn unregistered_host(library: &LibraryId<'_>) -> bool {
+    let Ok(guid) = GUID::try_from(library.guid.trim_matches(['{', '}'])) else {
+        return false;
+    };
+    // SAFETY: GUID storage stays live for this synchronous registry query.
+    unsafe { QueryPathOfRegTypeLib(&guid, library.major, library.minor, library.lcid) }
+        .is_err_and(|error| error.code().0 as u32 == 0x8002_801D)
+}
+
 pub(super) fn registered_path(library: &LibraryId<'_>) -> Result<(GUID, String), String> {
     let guid =
         GUID::try_from(library.guid.trim_matches(['{', '}'])).map_err(|error| error.to_string())?;

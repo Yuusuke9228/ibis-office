@@ -166,6 +166,23 @@ fn reference_names_match(left: &str, right: &str) -> bool {
         || (!left.is_ascii() || !right.is_ascii()) && left.to_lowercase() == right.to_lowercase()
 }
 
+// An explicit library qualifier wins over a type of the same name.
+// Without a qualifier, resolve the type once in project order before
+// looking for the member. A missing member must not change the library.
+fn project_browser_query(
+    text: &str,
+    is_library: impl FnOnce(&str) -> bool,
+) -> Result<(&str, Option<&str>), String> {
+    let (path, member) = browser_query(text, false)?;
+    if member.is_none()
+        && let Some((name, item)) = path.split_once('.')
+        && !is_library(name)
+    {
+        return Ok((name, Some(item)));
+    }
+    Ok((path, member))
+}
+
 fn selected_browser_query<'a>(
     text: &'a str,
     alias: Option<&str>,
@@ -223,7 +240,9 @@ fn browse_portable_enums(
             .ok_or("No portable enum metadata for this reference")?;
         selected_browser_query(query, Some(&selected.library))?
     } else {
-        let (path, member) = browser_query(query, false)?;
+        let (path, member) = project_browser_query(query, |name| {
+            catalog.iter().any(|entry| reference_names_match(&entry.library, name))
+        })?;
         let (library, name) = path.split_once('.').map_or((None, path), |(lib, name)| (Some(lib), name));
         (library, name, member)
     };
@@ -282,11 +301,36 @@ pub(super) fn inspect_registered_types(
             .ok_or_else(|| format!("Type {type_name} was not found in the selected library"))?;
         (result, member)
     } else {
-        let (type_name, member) = browser_query(type_name, false)?;
+        let (type_name, member) = project_browser_query(type_name, |name| {
+            parsed.entries.iter().any(|entry| {
+                matches!(entry.kind, 0x0d | 0x2f)
+                    && entry.name.as_deref().is_none_or(|alias| alias.is_empty() || reference_names_match(alias, name))
+            })
+        })?;
         let result = find_registered_type(
             &parsed.entries,
             type_name,
             |library, expected, item, priority| {
+                // 0..0 marks a synthetic Excel/VBA host entry, never an
+                // explicitly saved reference. Preserve broken-reference
+                // errors and explicit qualifiers for all real records.
+                if !type_name.contains('.')
+                    && parsed.entries[priority].record.is_empty()
+                    && registered_windows::unregistered_host(&library)
+                {
+                    let catalog = portable_reference_enums(&parsed);
+                    if let Some(entry) = catalog.iter().find(|entry| {
+                        entry.priority == priority && reference_names_match(&entry.name, item)
+                    }) {
+                        return Ok(Some(BrowserResult {
+                            message: entry.members.iter().map(|m| m.detail.as_str()).collect::<Vec<_>>().join("\n"),
+                            catalog_type: Some(entry.clone()),
+                            related: Vec::new(),
+                        }));
+                    }
+                    return Ok(catalog.iter().filter(|entry| entry.priority == priority && member.is_none())
+                        .find_map(|entry| enum_member_result(entry, item)));
+                }
                 browse_registered_symbol(
                     library,
                     expected,
@@ -2202,6 +2246,15 @@ mod tests {
         assert!(focused.message.contains("Scripts.IOMode.ForWriting"));
         assert!(!focused.message.contains("ForReading"));
         assert_eq!(browse(Some(index), "IOMode.ForWriting").unwrap().message, focused.message);
+        assert_eq!(browse(None, "iomode.ForWriting").unwrap().message, focused.message);
+        assert!(browse(None, "IOMode.Missing").is_err());
+        let mut collision = catalog.clone();
+        let mut shadow = catalog.iter().find(|item| item.name == "IOMode").unwrap().clone();
+        shadow.library = "IOMode".into();
+        shadow.name = "Shadow".into();
+        shadow.members.clear();
+        collision.push(shadow);
+        assert!(browse_portable_enums(&collision, None, "IOMode.ForWriting").is_err());
         for selected in [None, Some(index)] {
             for query in ["ForWriting", "Scripts.forwriting"] {
                 let result = browse(selected, query).unwrap();
@@ -2340,6 +2393,8 @@ End Sub"#;
                 .message
                 .starts_with("Scripts.CompareMethod.TextCompare\n")
         );
+        let unqualified = inspect_registered_types(&bytes, None, "CompareMethod.TextCompare").unwrap();
+        assert_eq!(unqualified.message, browser.message);
         for query in ["TextCompare", "Scripts.TextCompare"] {
             let direct = inspect_registered_types(&bytes, Some(index), query).unwrap();
             assert_eq!(direct.message, browser.message);
