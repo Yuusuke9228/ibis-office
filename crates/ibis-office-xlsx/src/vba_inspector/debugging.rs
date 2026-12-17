@@ -684,7 +684,7 @@ fn modal_calls<'a>(
     modules: &[Module], source: &str, offset: usize,
     visible_names: impl Iterator<Item = &'a String>, follow: &mut dyn FnMut(Option<&str>, &str),
 ) -> Option<bool> {
-    use ibis_vba::TokenKind::{EndFile, EndLine, Number, Operator, Punctuation, Word};
+    use ibis_vba::TokenKind::{EndFile, EndLine, Operator, Punctuation, Word};
     let (body, bindings, mut constants) = super::completion::procedure_receivers(source, offset)?;
     constants.hide_intrinsics(visible_names);
     let tokens = ibis_vba::tokenize(&source[body]).ok()?;
@@ -698,9 +698,12 @@ fn modal_calls<'a>(
     let mut constructed = std::collections::BTreeMap::new();
     let mut start = 0;
     for (pos, kind) in kinds.iter().enumerate() {
-        let created = |expr| {
-            if shadowed { return None; }
-            let name = constants.added_form(expr)?;
+        let created = |expr: &[ibis_vba::TokenKind<'_>]| {
+            let name = match expr {
+                [Word(new), Word(class)] if new.eq_ignore_ascii_case("new") => (*class).to_owned(),
+                _ if shadowed => return None,
+                _ => constants.added_form(expr)?,
+            };
             modules.iter().find(|m| m.kind == ModuleKind::Form && m.name.eq_ignore_ascii_case(&name))
                 .map(|m| m.name.as_str())
         };
@@ -793,10 +796,11 @@ fn modal_calls<'a>(
             let tail = &args[comma + 1..];
             let Some(split) = argument_separator(tail) else { continue };
             let member = &tail[..split];
-            let [mode, rest @ ..] = &tail[split + 1..] else { continue };
-            if !constants.constant_text(member).is_some_and(|key| key.eq_ignore_ascii_case("show"))
-                || !(matches!(mode, Number("1")) || matches!(mode, Word(w) if w.eq_ignore_ascii_case("vbmethod")))
-            {
+            let call_type = &tail[split + 1..];
+            let (mode, rest) = call_type.split_at(argument_separator(call_type).unwrap_or(call_type.len()));
+            let method_call = matches!(mode, [Word(w)] if w.eq_ignore_ascii_case("vbmethod")
+                && !bindings.contains_key("vbmethod")) || constants.is_one(mode);
+            if !method_call || !constants.constant_text(member).is_some_and(|key| key.eq_ignore_ascii_case("show")) {
                 continue;
             }
             let receiver = match &args[..comma] {
@@ -871,7 +875,7 @@ fn modal_calls<'a>(
         match args {
             [] if !design.modeless_by_default => modal = true,
             [Word(mode)] if constants.modal(mode) == Some(true) => modal = true,
-            expression if constants.modal_expression(expression) => modal = true,
+            expression if constants.is_one(expression) => modal = true,
             _ => return None,
         }
     }
@@ -2747,6 +2751,9 @@ End Sub
                 ("Dim UserForm1 As Object\nUserForm1.Show vbModal", false),
                 ("Dim UserForm1\nUserForm1.Show vbModal", false),
                 ("Dim dialog As New UserForm1\ndialog.Show Modal:=vbModeless", false),
+                ("With New UserForm1\n.Show vbModal\nEnd With", true),
+                ("With New UserForm1\n.Show vbModeless\nEnd With", false),
+                ("With New NotAForm\n.Show vbModal\nEnd With", false),
                 ("With UserForm1\n.Show\nEnd With", default),
                 ("Dim dlg As New UserForm1\nWith dlg: Call .Show(vbModal): End With", true),
                 ("With UserForm1\nWith .Controls(0)\n.Show vbModal\nEnd With\nEnd With", false),
@@ -2854,6 +2861,8 @@ End Sub
 
     #[test]
     fn vba_computed_modal_receiver_and_method_keep_the_loaded_session() {
+        assert_modal_state("With New UserForm1\n        .Show vbModal\n    End With");
+        assert_modal_state("Const invoke As Long = 1\n    CallByName New UserForm1, \"Show\", invoke, vbModal");
         assert_modal_state(r#"UserForms.Add(Mid$("xUserForm", 2) & CStr(1)).Show vbModal"#);
         assert_modal_state(r#"CallByName UserForms.Add(VBA.Mid$("xxUserForm1!", 3, 9)), VBA.Mid("xShow", 2), vbMethod, vbModal"#);
         assert_modal_state(r#"UserForms.Add(VBA.RTrim$(VBA.LTrim$(" UserForm1 "))).Show vbModal"#);

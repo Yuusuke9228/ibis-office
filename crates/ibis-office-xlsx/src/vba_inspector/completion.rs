@@ -3912,7 +3912,7 @@ impl FormConstants {
         Some(value)
     }
 
-    pub(super) fn modal_expression(&self, tokens: &[TokenKind<'_>]) -> bool {
+    pub(super) fn is_one(&self, tokens: &[TokenKind<'_>]) -> bool {
         matches!(self.scalar(tokens), Some(FormScalar::Integer(1)))
     }
 
