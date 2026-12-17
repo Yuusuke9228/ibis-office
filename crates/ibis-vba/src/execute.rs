@@ -3951,7 +3951,10 @@ impl Run<'_> {
         {
             return self.write_member_field(scope, slot, expressions, value, mode);
         }
-        if instance.0.form_state.is_some() && instance.1.is_none() && mode == PropertyKind::Let {
+        if instance.0.form_state.is_some()
+            && instance.1.is_none()
+            && (mode == PropertyKind::Let || (mode == PropertyKind::Set && name == "picture"))
+        {
             let arguments = self.evaluated_arguments(scope, expressions)?;
             if self.assign_designer_member(instance.0.form_load_order.get(), name, &arguments, value)? {
                 return Ok(());

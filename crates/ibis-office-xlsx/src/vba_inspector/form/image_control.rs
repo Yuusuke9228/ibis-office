@@ -1214,6 +1214,27 @@ End Sub"#;
     }
 
     #[test]
+    fn vba_form_background_picture_follows_the_mouse_icon_and_survives_rename() {
+        use super::super::FormDesign;
+        let mut bytes = vec![0, 4, 16, 0];
+        let mask = 1u32 << 6 | 1 << 15 | 1 << 21 | 1 << 23 | 1 << 24 | 1 << 25;
+        bytes.extend(mask.to_le_bytes());
+        bytes.extend((1u32 << 15).to_le_bytes());
+        bytes.extend([255, 255, 255, 255, 4, 3, 0, 0]);
+        append_std_picture(&mut bytes, b"mouse");
+        append_std_picture(&mut bytes, &bitmap());
+        bytes.extend([0; 8]);
+        let mut design = FormDesign::read(bytes).unwrap();
+        design.rename_caption("Test").unwrap();
+        let saved = FormDesign::read(design.bytes).unwrap();
+        let form = saved.instantiate("Form1", &[]).unwrap();
+        let picture = &form.visibility.background;
+        assert_eq!(picture.pixel_size, (3, 2));
+        assert!(picture.tiled);
+        assert_eq!((picture.alignment, picture.size_mode), (4, 3));
+    }
+
+    #[test]
     fn vba_caption_picture_separates_mouse_icons_and_enforces_decode_limits() {
         use super::super::{caption_picture, picture_position};
         for (class, mask) in [(17, 1u32 << 7), (21, 1 << 10), (26, 3 << 27), (27, 3 << 27), (28, 3 << 27)] {

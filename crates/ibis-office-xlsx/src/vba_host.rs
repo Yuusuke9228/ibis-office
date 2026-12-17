@@ -620,6 +620,22 @@ impl Default for FormPicture {
 }
 
 impl FormPicture {
+    fn set_display(&mut self, name: &str, value: Value) -> Result<(), HostError> {
+        let property = range_geometry_argument(Some(&value))?;
+        if name == "picturesizemode"
+            && let Some(mode @ (0 | 1 | 3)) = property
+        {
+            self.size_mode = mode as u8;
+        } else if name == "picturealignment"
+            && let Some(alignment @ 0..=4) = property
+        {
+            self.alignment = alignment as u8;
+        } else {
+            return Err(HostError::new(380, "Invalid Image display property"));
+        }
+        Ok(())
+    }
+
     fn empty_ole() -> Self {
         Self {
             metrics: Some(PictureMetrics {
@@ -749,6 +765,7 @@ impl fmt::Debug for RuntimeForm {
 
 #[derive(Clone, Default)]
 pub(crate) struct FormVisibility {
+    pub(crate) background: FormPicture,
     pub(crate) tab_cycles: BTreeSet<Option<usize>>,
     pub(crate) viewports: BTreeMap<Option<usize>, form_viewport::FormViewport>,
     pub(crate) active: bool,
@@ -2650,6 +2667,29 @@ impl RangeObjects {
         }).clone().map_err(|error| HostError::new(48, error))
     }
 
+    fn assign_picture(&self, picture: &mut FormPicture, value: Value) -> Result<(), HostError> {
+        let assigned = match &value {
+            Value::Object(handle) => Some(*handle),
+            _ => None,
+        };
+        let source = match value {
+            Value::Nothing => None,
+            Value::Object(handle) => Some(
+                self
+                    .pictures
+                    .get(&handle.0)
+                    .ok_or_else(|| HostError::new(13, "Expected a Picture object"))?,
+            ),
+            _ => return Err(HostError::new(13, "Expected a Picture object")),
+        };
+        picture.raster = source.and_then(|source| source.raster.clone());
+        picture.empty_handle = assigned.filter(|_| picture.raster.is_none());
+        picture.metrics = source.map(|source| source.metrics);
+        picture.pixel_size = source.map_or((0, 0), |source| source.size);
+        picture.tile_block.take();
+        Ok(())
+    }
+
     fn register_picture(&mut self, picture: &FormPicture) -> Result<Value, HostError> {
         let Some(metrics) = picture.metrics else {
             return Ok(Value::Nothing);
@@ -3376,6 +3416,10 @@ impl WorksheetHost<'_> {
         }
         if object == FORM_OBJECT {
             match name {
+                "picture" => return self.ranges.register_picture(&form.visibility.background).map(Some),
+                "picturesizemode" => return Ok(Some(Value::Integer(form.visibility.background.size_mode.into()))),
+                "picturealignment" => return Ok(Some(Value::Integer(form.visibility.background.alignment.into()))),
+                "picturetiling" => return Ok(Some(Value::Boolean(form.visibility.background.tiled))),
                 "visible" => return Ok(Some(Value::Boolean(form.visibility.visible()))),
                 "showmodal" => return Ok(Some(Value::Boolean(!form.visibility.modeless_by_default))),
                 "font" => return Ok(Some(form_fonts::root())),
@@ -3719,6 +3763,18 @@ impl WorksheetHost<'_> {
             .form
             .as_deref_mut()
             .ok_or_else(|| HostError::new(91, "UserForm is unavailable"))?;
+        if object == FORM_OBJECT {
+            let background = &mut form.visibility.background;
+            match name {
+                "picture" => return self.ranges.assign_picture(background, value),
+                "picturesizemode" | "picturealignment" => return background.set_display(name, value),
+                "picturetiling" => {
+                    background.tiled = address_flag(Some(&value), false)?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         if object == FORM_OBJECT && name == "showmodal" {
             return Err(HostError::new(383, "UserForm.ShowModal is read-only at run time"));
         }
@@ -3826,31 +3882,13 @@ impl WorksheetHost<'_> {
                     Vec::new()
                 }
                 ("picture", value) if control.kind.has_caption_accelerator() || control.picture.is_some() => {
-                    let assigned = match &value {
-                        Value::Object(handle) => Some(*handle),
-                        _ => None,
-                    };
-                    let source = match value {
-                        Value::Nothing => None,
-                        Value::Object(handle) => Some(
-                            self.ranges
-                                .pictures
-                                .get(&handle.0)
-                                .ok_or_else(|| HostError::new(13, "Expected a Picture object"))?,
-                        ),
-                        _ => return Err(HostError::new(13, "Expected a Picture object")),
-                    };
                     let picture = if control.kind.has_caption_accelerator() {
                         control.editing.caption_picture.get_or_insert_with(Default::default).as_mut()
                     } else {
                         control.picture.as_mut().expect("checked Image control")
                     };
-                    picture.raster = source.and_then(|source| source.raster.clone());
-                    picture.empty_handle = assigned.filter(|_| picture.raster.is_none());
-                    picture.metrics = source.map(|source| source.metrics);
-                    picture.pixel_size = source.map_or((0, 0), |source| source.size);
-                    picture.tile_block.take();
-                    if picture.auto_size && source.is_some() {
+                    self.ranges.assign_picture(picture, value)?;
+                    if picture.auto_size && picture.metrics.is_some() {
                         (control.width, control.height) = picture.natural_size();
                     }
                     Vec::new()
@@ -3858,18 +3896,7 @@ impl WorksheetHost<'_> {
                 ("picturesizemode" | "picturealignment", value)
                     if let Some(picture) = control.picture.as_mut() =>
                 {
-                    let property = range_geometry_argument(Some(&value))?;
-                    if name == "picturesizemode"
-                        && let Some(mode @ (0 | 1 | 3)) = property
-                    {
-                        picture.size_mode = mode as u8;
-                    } else if name == "picturealignment"
-                        && let Some(alignment @ 0..=4) = property
-                    {
-                        picture.alignment = alignment as u8;
-                    } else {
-                        return Err(HostError::new(380, "Invalid Image display property"));
-                    }
+                    picture.set_display(name, value)?;
                     Vec::new()
                 }
                 ("autosize", value) if let Some(picture) = control.picture.as_mut() => {
@@ -9246,7 +9273,8 @@ impl Host for WorksheetHost<'_> {
         if name == "showmodal" {
             return Err(HostError::new(383, "UserForm.ShowModal is read-only at run time"));
         }
-        if !matches!(name, "caption" | "tag" | "width" | "height" | "cycle")
+        if !matches!(name, "caption" | "tag" | "width" | "height" | "cycle"
+            | "picture" | "picturealignment" | "picturesizemode" | "picturetiling")
             && form_viewport::ScrollProperty::named(name).is_none()
         {
             return Ok(false);
@@ -10162,7 +10190,7 @@ impl Host for WorksheetHost<'_> {
         indexed: bool,
     ) -> Option<&'static str> {
         match (receiver, name) {
-            (Some("image" | "commandbutton" | "label" | "checkbox" | "togglebutton" | "optionbutton"), "picture") if !indexed => Some("picture"),
+            (Some("userform" | "image" | "commandbutton" | "label" | "checkbox" | "togglebutton" | "optionbutton"), "picture") if !indexed => Some("picture"),
             (Some("label" | "commandbutton" | "checkbox" | "optionbutton" | "togglebutton" | "userform" | "frame" | "textbox" | "listbox" | "combobox" | "tabstrip" | "multipage"), "font") if !indexed => Some("stdfont"),
             (Some("filesystemobject"), "getfile") => Some("file"),
             (Some("filesystemobject"), "getfolder")
@@ -12274,7 +12302,7 @@ impl Host for WorksheetHost<'_> {
         if self.ranges.automation.accepts_object_assignment(object, name) {
             return true;
         }
-        if name == "picture" && matches!(self.object_type(object), Some("Image" | "CommandButton" | "Label" | "CheckBox" | "ToggleButton" | "OptionButton")) {
+        if name == "picture" && matches!(self.object_type(object), Some("UserForm" | "Image" | "CommandButton" | "Label" | "CheckBox" | "ToggleButton" | "OptionButton")) {
             return true;
         }
         if name == "iconset" && self.object_type(object) == Some("IconSetCondition") {

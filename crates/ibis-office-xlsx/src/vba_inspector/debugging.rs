@@ -3050,6 +3050,25 @@ End Sub"#;
 
     #[test]
     fn vba_modal_new_form_activation_native_roundtrip() {
+        modal_form_roundtrip("IBIS_VBA_MODAL_NEW", "", "start/init/first");
+    }
+
+    #[test]
+    fn vba_form_background_native_roundtrip() {
+        modal_form_roundtrip("IBIS_VBA_FORM_BACKGROUND", r#"
+    Me.PictureAlignment = 4
+    Me.PictureSizeMode = 3
+    Me.PictureTiling = True
+    Set Me.Picture = LoadPicture()
+    Set Me.Picture = Nothing
+    If Me.Picture Is Nothing Then
+        Range("A1").Value2 = Range("A1").Value2 & "/" & Me.PictureAlignment & "/" & Me.PictureSizeMode
+    End If
+    If Me.PictureTiling Then Range("A1").Value2 = Range("A1").Value2 & "/tile"
+"#, "start/init/4/3/tile/first");
+    }
+
+    fn modal_form_roundtrip(prefix: &str, initialize: &str, expected: &str) {
         use super::super::{MAX_PROJECT_BYTES, build_workbook_events, inspect_project, persist_vba_copy, writer};
         use ibis_doc_model::sheet_calc::sheet_of_slide;
         use ibis_formats::{Kind, blank_file, open};
@@ -3072,6 +3091,7 @@ End Sub"#;
                 let code = format!(r#"{}
 Private Sub UserForm_Initialize()
     Range("A1").Value2 = Range("A1").Value2 & "/init"
+{initialize}
 End Sub
 Private Sub UserForm_Activate()
     Range("A1").Value2 = Range("A1").Value2 & "/" & Me.Caption
@@ -3082,7 +3102,7 @@ End Sub
             };
             assemble().map_err(ibis_formats::Error::new)
         }).unwrap();
-        if let Some(path) = std::env::var_os("IBIS_VBA_MODAL_NEW_PATH") {
+        if let Some(path) = std::env::var_os(format!("{prefix}_PATH")) {
             persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
         }
         let book = open(bytes).unwrap();
@@ -3110,8 +3130,8 @@ End Sub
         let done = messages.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(&done, DebugMessage::Finished(Ok(_))), "{done:?}");
         let cells = rx.try_recv().unwrap();
-        assert_eq!(cells, [Some("start/init/first".into()), Some("returned".into())]);
-        if let Some(path) = std::env::var_os("IBIS_VBA_MODAL_NEW_RESULT") {
+        assert_eq!(cells, [Some(expected.into()), Some("returned".into())]);
+        if let Some(path) = std::env::var_os(format!("{prefix}_RESULT")) {
             let saved = open(std::fs::read(path).unwrap()).unwrap();
             assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), cells);
             let modules = inspect_project(saved.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();

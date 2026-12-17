@@ -208,9 +208,10 @@ impl Registry {
                 return None;
             }
             let mut copy = form.clone();
+            // Numeric picture handles belong to the old host.
+            copy.visibility.background.empty_handle = None;
             for control in &mut copy.controls {
-                if let Some(picture) = &mut control.picture {
-                    // Numeric picture handles belong to the old host.
+                for picture in control.picture.iter_mut().chain(control.editing.caption_picture.as_deref_mut()) {
                     picture.empty_handle = None;
                 }
             }

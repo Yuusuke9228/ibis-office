@@ -747,6 +747,19 @@ impl FormDesign {
     pub fn instantiate(&self, name: &str, objects: &[u8]) -> Result<RuntimeForm, String> {
         let mut controls = Vec::new();
         let mut visibility = crate::vba_host::FormVisibility::default();
+        // MS-OFORMS FormPropMask. The picture follows both MouseIcon and Font.
+        let mut stream = Reader::new(&self.bytes);
+        let (mask, fields) = stream.record(0x0400)?.fields(FORM_FIELDS)?;
+        let background = &mut visibility.background;
+        if mask & (1 << 23) != 0 {
+            background.alignment = fields[23] as u8;
+        }
+        background.tiled = mask & (1 << 24) != 0;
+        background.size_mode = fields[25] as u8;
+        if mask & (1 << 21) != 0 {
+            stream.cursor = self.font_stream.end;
+            background.decode_data(stream.picture()?, 16 * 1024 * 1024, (96, 96))?;
+        }
         self.append_controls(objects, None, &mut controls, &mut visibility)?;
         visibility.modeless_by_default = self.modeless_by_default;
         Ok(RuntimeForm {
@@ -881,7 +894,8 @@ impl FormDesign {
                         .or(control.editing.caption_picture.as_deref())?.pixel_size;
                     Some(u64::from(width) * u64::from(height))
                 }).sum();
-                (16 * 1024 * 1024_u64).saturating_sub(used)
+                let (w, h) = visibility.background.pixel_size;
+                (16 * 1024 * 1024_u64).saturating_sub(used + u64::from(w) * u64::from(h))
             };
             let mut picture = None;
             let mut editing = TextEditing::default();

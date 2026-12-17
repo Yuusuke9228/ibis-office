@@ -4068,6 +4068,23 @@ fn render_form_page(
     ))
 }
 
+fn display_picture(picture: &FormPicture, width: f64, height: f64) -> Option<AnyElement> {
+    let raster = picture.raster.as_ref()?;
+    let placement = image_placement(picture, width, height);
+    if picture.tiled {
+        return tiled_image(picture, placement);
+    }
+    let (left, top, width, height) = placement;
+    Some(img(raster.clone())
+        .absolute()
+        .left(points(left))
+        .top(points(top))
+        .w(points(width))
+        .h(points(height))
+        .object_fit(ObjectFit::Fill)
+        .into_any_element())
+}
+
 fn render_controls(
     form: &FormView<'_>,
     parent: Option<usize>,
@@ -4075,6 +4092,11 @@ fn render_controls(
     pointer: &Rc<PointerLayout>,
     cx: &mut Context<SlideEditor>,
 ) -> Div {
+    if parent.is_none() {
+        surface = surface.children(display_picture(
+            &form.model.visibility.background, form.model.width, form.model.height,
+        ));
+    }
     let viewport = form.model.viewport(parent);
     let size = form.model.viewport_size(parent);
     let offset @ [scroll_x, scroll_y] = viewport.offset(size);
@@ -4164,23 +4186,7 @@ fn render_controls(
                     .on_click(cx.listener(move |editor, _, window, cx| {
                         editor.inspected_vba_form_action(index, ControlAction::Click, window, cx);
                     }));
-                if let Some(raster) = &picture.raster {
-                    let placement = image_placement(picture, control.width, control.height);
-                    if picture.tiled {
-                        target = target.children(tiled_image(picture, placement));
-                    } else {
-                        let (left, top, width, height) = placement;
-                        target = target.child(
-                            img(raster.clone())
-                                .absolute()
-                                .left(points(left))
-                                .top(points(top))
-                                .w(points(width))
-                                .h(points(height))
-                                .object_fit(ObjectFit::Fill),
-                        );
-                    }
-                }
+                target = target.children(display_picture(picture, control.width, control.height));
                 target
                     .children(image_effect_border(picture.special_effect))
                     .into_any_element()
@@ -7430,6 +7436,17 @@ End Sub
 Private Sub AddImage()
     Dim pic As MSForms.Image
     Set pic = Me.Controls.Add("Forms.Image.1", "RuntimePicture")
+    Me.PictureAlignment = fmPictureAlignmentBottomRight
+    Me.PictureSizeMode = fmPictureSizeModeZoom
+    Me.PictureTiling = True
+    Set Me.Picture = LoadPicture()
+    Set pic.Picture = Me.Picture
+    Set Me.Picture = Nothing
+    Range("C4") = Me.PictureAlignment
+    Range("D4") = Me.PictureSizeMode
+    Range("E4") = Me.PictureTiling
+    Range("F4") = Me.Picture Is Nothing
+    Range("G4") = pic.Picture Is Nothing
     Range("A4") = pic.PictureAlignment
     pic.PictureSizeMode = fmPictureSizeModeZoom
     pic.BackColor = RGB(51, 102, 153)
@@ -7653,6 +7670,11 @@ End Sub
             .unwrap();
         let sheet = sheet_of_slide(document.presentation().slide(worksheet).unwrap()).unwrap();
         assert_eq!(sheet.cell(3, 0).unwrap().value, CellValue::Number(2.));
+        assert_eq!(sheet.cell(3, 2).unwrap().value, CellValue::Number(4.));
+        assert_eq!(sheet.cell(3, 3).unwrap().value, CellValue::Number(3.));
+        assert_eq!(sheet.cell(3, 4).unwrap().value, CellValue::Bool(true));
+        assert_eq!(sheet.cell(3, 5).unwrap().value, CellValue::Bool(true));
+        assert_eq!(sheet.cell(3, 6).unwrap().value, CellValue::Bool(false));
         assert_eq!(sheet.cell(3, 1).unwrap().value, CellValue::Number(3.));
     }
     #[test]
