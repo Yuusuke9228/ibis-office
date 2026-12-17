@@ -18,6 +18,13 @@ They read results saved by Excel, and do not launch Excel.
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
 
+### Added workbook operations and portable references
+
+- 65fa5dd0 and 6d03958d. The added workbook owns duplicate compaction and partial or whole-axis shifts even when the caller is active. NativeDup74.log matched the VBA result for an invalid key (1004), the unchanged price, first matching row, compacted row, empty tail and caller. Windows Excel ran all 49 checks in scripts/test-vba-range-fill.ps1 with process-local RemoteSigned (Fill75.exit 0). No machine or user policy was changed.
+- ae7480bd. The reference catalog now exposes nine shift, sort and header enumerations, including the distinction between insertion and deletion directions. See Microsoft Excel [XlInsertShiftDirection](https://learn.microsoft.com/en-us/office/vba/api/excel.xlinsertshiftdirection), [XlDeleteShiftDirection](https://learn.microsoft.com/en-us/office/vba/api/excel.xldeleteshiftdirection) and [XlSortOn](https://learn.microsoft.com/en-us/office/vba/api/excel.xlsorton).
+- At ae7480bd, mac76-filter.log passed 1098 and mac76-all.log passed 1257 (48 ignored in each default run). mac76-both.log ran 1305 in each captured profile, no ignored tests. Windows ARM64 lang76.log passed 379 and full76.log passed 1362 including optional fixtures, no ignored tests. mac76-build.log and winapp76.log completed with warnings. No ibis-vba sources changed after mac72-vba.log and mac72-clippy.log.
+- Current comparisons use target/native-fd37 and the same profile options as below. The portable suites do not establish native UI focus, complete external library binding, all cross-book calculations or the remaining live event step behavior.
+
 ### Native comparisons after e1e01cd2
 
 - a56a2f1f and 0725c3b3. Run vba_modeless_two_forms_activation_native_roundtrip with IBIS_VBA_MODELESS_PATH set to a new XLSM path. Run ProbeModeless on disposable copies in Mac and Windows Excel and save both. Both returned start/init/init/close1Second/end/close1First/end, shown:2, hidden:False/True and left:0, without an error in A5. Excel did not deliver Activate or Deactivate for windows hidden within the same call. Rust now waits for presentation and tests both surviving windows with GPUI. Focus changes after presentation still need separate desktop verification.
