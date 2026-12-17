@@ -2,7 +2,7 @@
 
 use ibis_doc_model::sheet_command::SortBy;
 use ibis_doc_model::{CellRange, SheetCommand, SlideId};
-use ibis_vba::{HostError, Value};
+use ibis_vba::{HostError, ObjectHandle, Value};
 
 use super::{
     MAX_CELL_WRITES, MAX_COLUMN, MAX_ROW, RangeObject, RangeView, WorksheetHost, address_flag,
@@ -31,6 +31,7 @@ impl WorksheetHost<'_> {
     pub(super) fn sort_range(
         &mut self,
         range: &RangeObject,
+        target: Option<ObjectHandle>,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if arguments.len() > PARAMETERS.len() {
@@ -75,7 +76,10 @@ impl WorksheetHost<'_> {
         // Excel only applies Header when it reorders rows.
         let header = header && !by_column;
         let match_case = address_flag(arguments.get(9), false)?;
-        let sheet = self.sheet(range.worksheet)?;
+        let sheet = match target {
+            Some(handle) => self.ranges.opened_workbooks.paste_target(handle)?.2,
+            None => self.sheet(range.worksheet)?,
+        };
         if area.first_row == area.last_row && area.first_column == area.last_column {
             area = sheet.current_region(area.first_row, area.first_column);
         }
@@ -111,7 +115,9 @@ impl WorksheetHost<'_> {
             let key_axis = match arguments.get(key_index) {
                 None | Some(Value::Missing) if key_index == 0 => first_key,
                 None | Some(Value::Missing) => continue,
-                Some(key) => self.sort_key_axis(range.worksheet, requested, key, by_column)?,
+                Some(key) => {
+                    self.sort_key_for(target, range.worksheet, requested, key, by_column)?
+                }
             };
             if keys.iter().any(|&(other, _)| other == key_axis) {
                 return Err(HostError::new(1004, "Duplicate Range.Sort key"));
@@ -123,12 +129,33 @@ impl WorksheetHost<'_> {
             };
             keys.push((key_axis, by));
         }
-        self.apply_sort_keys(range.worksheet, area, keys, header, by_column, match_case)?;
+        self.apply_sort_to(
+            target,
+            range.worksheet,
+            area,
+            keys,
+            header,
+            by_column,
+            match_case,
+        )?;
         Ok(Some(Value::Boolean(true)))
     }
 
     pub(super) fn apply_sort_keys(
         &mut self,
+        worksheet: SlideId,
+        area: CellRange,
+        keys: Vec<(u32, SortBy)>,
+        header: bool,
+        by_column: bool,
+        match_case: bool,
+    ) -> Result<(), HostError> {
+        self.apply_sort_to(None, worksheet, area, keys, header, by_column, match_case)
+    }
+
+    fn apply_sort_to(
+        &mut self,
+        target: Option<ObjectHandle>,
         worksheet: SlideId,
         area: CellRange,
         keys: Vec<(u32, SortBy)>,
@@ -144,7 +171,10 @@ impl WorksheetHost<'_> {
         if first + u32::from(header) >= last {
             return Ok(());
         }
-        let sheet = self.sheet(worksheet)?;
+        let sheet = match target {
+            Some(handle) => self.ranges.opened_workbooks.paste_target(handle)?.2,
+            None => self.sheet(worksheet)?,
+        };
         let writes = range_count(area);
         if writes > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
@@ -198,6 +228,15 @@ impl WorksheetHost<'_> {
                 match_case,
             }
         };
+        if let Some(handle) = target {
+            let (book, _, _, _) = self.ranges.opened_workbooks.paste_target(handle)?;
+            return self.edit_added_workbook(
+                book,
+                vec![super::Command::Sheet(command)],
+                writes as usize,
+                self.text_bytes,
+            );
+        }
         // Excel's Range.Sort can recalculate dependents without raising Worksheet_Change.
         self.execute_recalculating(command)?;
         self.writes += writes as usize;
@@ -211,6 +250,17 @@ impl WorksheetHost<'_> {
         key: &Value,
         by_column: bool,
     ) -> Result<u32, HostError> {
+        self.sort_key_for(None, worksheet, area, key, by_column)
+    }
+
+    fn sort_key_for(
+        &self,
+        target: Option<ObjectHandle>,
+        worksheet: SlideId,
+        area: CellRange,
+        key: &Value,
+        by_column: bool,
+    ) -> Result<u32, HostError> {
         let invalid = || {
             HostError::new(
                 1004,
@@ -218,6 +268,16 @@ impl WorksheetHost<'_> {
             )
         };
         let key = match key {
+            Value::Object(handle) if target.is_some() => {
+                let books = &self.ranges.opened_workbooks;
+                let (book, _, _, _) = books.paste_target(target.unwrap())?;
+                let (owner, sheet, _, areas) =
+                    books.paste_target(*handle).map_err(|_| invalid())?;
+                if book != owner || sheet != worksheet || areas.len() != 1 {
+                    return Err(invalid());
+                }
+                areas[0]
+            }
             Value::Object(handle) => {
                 let key = self.range(*handle)?;
                 if key.worksheet != worksheet
@@ -230,6 +290,7 @@ impl WorksheetHost<'_> {
             }
             Value::Text(text) => match parse_range_at(text, None) {
                 Ok(address) => address,
+                Err(_) if target.is_some() => return Err(invalid()),
                 Err(_) => match self.defined_range_on(worksheet, text)? {
                     Some((target, areas)) if target == worksheet && areas.len() == 1 => areas[0],
                     _ => return Err(invalid()),
@@ -265,6 +326,40 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank, blank_file, open};
+
+    #[test]
+    fn vba_added_workbook_sort_preserves_ownership_and_rejects_foreign_keys() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, items As Range, foreign As Range
+    Set foreign = Range("A1")
+    foreign.Value2 = "untouched"
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    Set items = ws.Range("A1:B3")
+    ws.Range("A1").Value2 = "header"
+    ws.Range("A2").Value2 = 9
+    ws.Range("A3").Value2 = 3
+    ws.Range("B2").Value2 = "nine"
+    ws.Range("B3").Value2 = "three"
+    ThisWorkbook.Activate
+    On Error Resume Next
+    items.Sort Key1:=foreign, Header:=xlYes
+    Debug.Print Err.Number, ws.Range("A2").Value2
+    On Error GoTo 0
+    Debug.Print items.Sort(Header:=xlYes, Key1:=ws.Range("A2"), Order1:=xlAscending)
+    Debug.Print ws.Range("A1").Value2, ws.Range("A2").Value2, ws.Range("B2").Value2, foreign.Value2
+    book.Close False
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, code, "Probe", &[]).unwrap();
+        assert_eq!(
+            output.immediate_output,
+            ["1004\t9", "True", "header\t3\tthree\tuntouched"]
+        );
+    }
 
     #[test]
     fn vba_range_sort_reorders_columns_and_relocates_formulas() {
@@ -349,11 +444,13 @@ End Sub
                 &workbook.presentation,
                 source,
                 std::path::Path::new(&path),
-            ).unwrap();
+            )
+            .unwrap();
         }
         let mut document = Document::new(workbook.presentation);
         let worksheet = document.presentation().slides[0].id;
-        let result = run_workbook_macro(&mut document, worksheet, source, "CheckMovedFormula", &[]).unwrap();
+        let result =
+            run_workbook_macro(&mut document, worksheet, source, "CheckMovedFormula", &[]).unwrap();
         assert_eq!(result.immediate_output, ["=$B$1\t10\t1", "9\t3\t2\t1"]);
         if let Some(path) = std::env::var_os("IBIS_VBA_SORT_MOVED_EXCEL_RESULT") {
             let native = open(std::fs::read(path).unwrap()).unwrap();
@@ -368,7 +465,8 @@ End Sub
         }
         assert_eq!(document.undo_len(), 1);
         assert!(document.undo());
-        let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        let sheet =
+            ibis_doc_model::sheet_calc::sheet_of_slide(&document.presentation().slides[0]).unwrap();
         assert!(sheet.cell(0, 0).is_none());
     }
 

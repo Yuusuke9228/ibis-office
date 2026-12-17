@@ -10801,6 +10801,11 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && matches!(name, "find" | "findnext" | "findprevious") {
                 return self.find_in_range(object, name, arguments);
             }
+            if class == "Range" && name == "sort" {
+                let (_, worksheet, _, areas) = self.ranges.opened_workbooks.paste_target(object)?;
+                let range = RangeObject { worksheet, areas, view: RangeView::Cells, areas_parent: None };
+                return self.sort_range(&range, Some(object), arguments);
+            }
             if class == "Range" && name == "replace" {
                 return self.replace_in_range(object, arguments);
             }
@@ -11416,7 +11421,7 @@ impl Host for WorksheetHost<'_> {
             return self.range_list_object(&range);
         }
         if name == "sort" && range.view != RangeView::Areas {
-            return self.sort_range(&range, arguments);
+            return self.sort_range(&range, None, arguments);
         }
         if name == "autofill" && range.view != RangeView::Areas {
             return self.autofill_range(&range, arguments);
