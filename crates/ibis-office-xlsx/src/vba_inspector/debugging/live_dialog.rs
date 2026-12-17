@@ -78,12 +78,15 @@ pub(super) fn show(message: &str, captions: [String; 5]) -> Option<DebugAction> 
 }
 
 #[cfg(all(windows, test))]
+const TEST_TAB_ENTER: u16 = u16::MAX;
+
+#[cfg(all(windows, test))]
 std::thread_local! {
     static TEST_BUTTON: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(windows)]
-fn run_dialog(
+pub(super) fn run_dialog(
     message: &str,
     captions: [String; 5],
     #[cfg(test)] button: Option<u16>,
@@ -114,7 +117,16 @@ fn run_dialog(
                     // Drive only this test dialog, using the actual button's
                     // click notification rather than synthesizing WM_COMMAND.
                     let posted = unsafe {
-                        if id == 0 {
+                        if id == TEST_TAB_ENTER {
+                            use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+                            // IsDialogMessage processes Tab and Enter in the real
+                            // modal loop. A trailing close bounds a failed test.
+                            GetDlgItem(Some(window), 1).and_then(|first| {
+                                PostMessageW(Some(first), WM_KEYDOWN, WPARAM(9), LPARAM(1))?;
+                                PostMessageW(Some(window), WM_KEYDOWN, WPARAM(13), LPARAM(1))?;
+                                PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0))
+                            })
+                        } else if id == 0 {
                             PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0))
                         } else {
                             GetDlgItem(Some(window), i32::from(id)).and_then(|control| {
@@ -178,6 +190,7 @@ mod tests {
             (5, DebugAction::StepOut),
             (2, DebugAction::Stop),
             (0, DebugAction::Stop),
+            (TEST_TAB_ENTER, DebugAction::StepInto),
         ] {
             let labels = ["続行", "Into", "Over", "Out", "中止"].map(String::from);
             assert_eq!(

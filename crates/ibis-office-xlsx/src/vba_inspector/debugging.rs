@@ -2273,7 +2273,15 @@ End Sub
                 panel.live_event_trace.as_mut().unwrap().2 = Some(|message| {
                     STOPS.with_borrow_mut(|stops| {
                         stops.push(message.to_owned());
-                        if stops.len() == 1 || message.lines().next().unwrap().ends_with("[11]") {
+                        let step = stops.len() == 1 || message.lines().next().unwrap().ends_with("[11]");
+                        #[cfg(windows)]
+                        {
+                            let captions = ["Continue", "Into", "Over", "Out", "Stop"].map(String::from);
+                            super::live_dialog::run_dialog(message, captions, Some(if step { 3 } else { 1 }))
+                                .expect("native live event prompt")
+                        }
+                        #[cfg(not(windows))]
+                        if step {
                             ibis_vba::DebugAction::StepInto
                         } else {
                             ibis_vba::DebugAction::Continue
