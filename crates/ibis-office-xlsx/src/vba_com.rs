@@ -18,7 +18,7 @@ use windows::{
                 DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPATCH_PROPERTYPUTREF, DISPPARAMS,
                 ELEMDESC, EXCEPINFO, FADF_AUTO, FADF_EMBEDDED, FADF_FIXEDSIZE, FADF_STATIC,
                 FUNCDESC, IDispatch, ITypeInfo, INVOKEKIND, SAFEARRAY,
-                SAFEARRAYBOUND, TKIND_ALIAS, TKIND_ENUM, TKIND_DISPATCH, TKIND_INTERFACE, TYPEDESC,
+                SAFEARRAYBOUND, IMPLTYPEFLAG_FDEFAULT, IMPLTYPEFLAG_FSOURCE, TKIND_COCLASS, TKIND_ALIAS, TKIND_ENUM, TKIND_DISPATCH, TKIND_INTERFACE, TYPEDESC,
             },
             Ole::{
                 DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMDESCEX,
@@ -809,6 +809,15 @@ fn automation_value_kind(owner: Option<&ITypeInfo>, ty: &TYPEDESC, depth: usize)
     let owner = owner.ok_or_else(|| HostError::new(440, "Missing COM parameter type owner"))?;
     let target = unsafe { owner.GetRefTypeInfo(ty.Anonymous.hreftype) }
         .map_err(|error| HostError::new(440, error.to_string()))?;
+    named_automation_kind(&target, depth)
+}
+
+// A named coclass in a method signature refers to its default incoming
+// interface. Never activate a server while inspecting its type library.
+fn named_automation_kind(target: &ITypeInfo, depth: usize) -> Result<VARENUM, HostError> {
+    if depth >= 8 {
+        return Err(HostError::new(28, "COM type alias nesting limit exceeded"));
+    }
     let attributes = unsafe { target.GetTypeAttr() }
         .map_err(|error| HostError::new(440, error.to_string()))?;
     let Some(data) = (unsafe { attributes.as_ref() }) else {
@@ -821,11 +830,36 @@ fn automation_value_kind(owner: Option<&ITypeInfo>, ty: &TYPEDESC, depth: usize)
             Ok(VT_DISPATCH)
         }
         TKIND_INTERFACE if data.guid == IUnknown::IID => Ok(VT_UNKNOWN),
-        TKIND_ALIAS => automation_value_kind(Some(&target), &data.tdescAlias, depth + 1),
+        TKIND_ALIAS => automation_value_kind(Some(target), &data.tdescAlias, depth + 1),
+        TKIND_COCLASS => default_automation_interface(target, data.cImplTypes, depth + 1),
         _ => Err(HostError::new(13, "Expected a COM value type")),
     };
     unsafe { target.ReleaseTypeAttr(attributes) };
     result
+}
+
+fn default_automation_interface(owner: &ITypeInfo, count: u16, depth: usize) -> Result<VARENUM, HostError> {
+    if count > 256 {
+        return Err(HostError::new(28, "COM interface limit exceeded"));
+    }
+    let failure = |error: windows::core::Error| HostError::new(440, error.to_string());
+    let mut candidate = None;
+    for i in 0..u32::from(count) {
+        let flags = unsafe { owner.GetImplTypeFlags(i) }.map_err(failure)?;
+        if flags.0 & IMPLTYPEFLAG_FSOURCE.0 != 0 || flags.0 & IMPLTYPEFLAG_FDEFAULT.0 == 0 {
+            continue;
+        }
+        if candidate.replace(i).is_some() {
+            return Err(HostError::new(440, "Ambiguous default COM interface"));
+        }
+    }
+    let index = candidate.ok_or_else(|| HostError::new(13, "No default Automation interface"))?;
+    let reference = unsafe { owner.GetRefTypeOfImplType(index) }.map_err(failure)?;
+    let interface = unsafe { owner.GetRefTypeInfo(reference) }.map_err(failure)?;
+    match named_automation_kind(&interface, depth)? {
+        kind @ (VT_DISPATCH | VT_UNKNOWN) => Ok(kind),
+        _ => Err(HostError::new(13, "Invalid default Automation interface")),
+    }
 }
 
 fn inspect_object_member<T>(
@@ -2829,6 +2863,18 @@ mod tests {
         }
         assert!(objects.create("VBScript.RegExp.Unregistered").is_err());
         assert!(objects.member(root, "add", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn vba_com_resolves_registered_coclass_without_activating_the_server() {
+        let _apartment = Apartment::enter().unwrap();
+        let scripting = GUID::from_u128(0x420b2830_e718_11cf_893d_00a0c9054228);
+        let library = unsafe { windows::Win32::System::Ole::LoadRegTypeLib(&scripting, 1, 0, 0) }.unwrap();
+        let class = unsafe { library.GetTypeInfoOfGuid(&DICTIONARY_CLSID) }.unwrap();
+        assert_eq!(named_automation_kind(&class, 0).unwrap(), VT_DISPATCH);
+        assert!(named_automation_kind(&class, 8).is_err());
+        assert!(default_automation_interface(&class, 0, 0).is_err());
+        assert!(default_automation_interface(&class, 257, 0).is_err());
     }
 
     #[test]
