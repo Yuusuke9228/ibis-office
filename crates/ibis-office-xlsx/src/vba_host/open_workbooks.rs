@@ -2254,16 +2254,18 @@ impl super::WorksheetHost<'_> {
                 for (index, roots, dependencies) in &pending {
                     let before = models[*index].clone();
                     calculate(*index, roots, dependencies, &mut models)?;
-                    for &(tab, row, column) in roots {
-                        let result = |model: &Presentation| {
-                            let id = model.workbook.as_ref()?.sheets.get(tab)?.worksheet_id()?;
-                            let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(model, id)?;
-                            Some(sheet.cell(row, column)?.value.clone())
-                        };
-                        if result(&before) != result(&models[*index]) {
-                            changed = true;
-                            break;
-                        }
+                    // A spill can change shape without changing its first
+                    // value. Include dependent sheets and cleared children.
+                    if !changed && let Some(book) = before.workbook.as_ref() {
+                        changed = book.sheets.iter().filter_map(|item| item.worksheet_id()).any(|id| {
+                            let old = ibis_doc_model::sheet_calc::worksheet_by_id(&before, id);
+                            let new = ibis_doc_model::sheet_calc::worksheet_by_id(&models[*index], id);
+                            match (old, new) {
+                                (Some(a), Some(b)) => a.cells.len() != b.cells.len()
+                                    || a.cells.iter().zip(&b.cells).any(|(a, b)| a.row != b.row || a.column != b.column || a.value != b.value),
+                                _ => old.is_some() != new.is_some(),
+                            }
+                        });
                     }
                 }
                 if !changed {
@@ -2666,6 +2668,29 @@ End Sub
 "#;
         let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(output.immediate_output, ["14\t15\t45", "47", "8\t27", "69\t71", "11\t69\t71"]);
+    }
+
+    #[test]
+    fn vba_reciprocal_links_refresh_when_only_the_spill_tail_changes() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim dst As Workbook, src As Workbook
+    Set dst = Workbooks.Add
+    Set src = Workbooks.Add
+    dst.Worksheets(1).Range("A1").Value2 = 2
+    src.Worksheets(1).Range("B1").Formula2 = "=SEQUENCE('[" & dst.Name & "]Sheet1'!A1)"
+    dst.Worksheets(1).Range("C1").Formula = "='[" & src.Name & "]Sheet1'!B3+10"
+    Debug.Print dst.Worksheets(1).Range("C1").Value2
+    dst.Worksheets(1).Range("A1").Value2 = 3
+    Debug.Print dst.Worksheets(1).Range("C1").Value2
+    dst.Worksheets(1).Range("A1").Value2 = 1
+    Debug.Print dst.Worksheets(1).Range("C1").Value2
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["10", "13", "10"]);
     }
 
     #[test]

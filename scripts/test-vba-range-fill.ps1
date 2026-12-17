@@ -171,6 +171,14 @@ try {
                     Assert-FillValue $x.Range('C1').Value2 ([double]71) 'recalculated return link'
                     Assert-FillValue $x.Range('A1').Value2 ([double]11) 'source after full calculation'
                     Assert-FillValue $sheet.Range('B1').Value2 ([double]69) 'full across four books'
+                    $sheet.Range('H1').Value2 = 2
+                    $x.Range('B1').Formula2 = ('=SEQUENCE([' + $sheet.Parent.Name + ']' + $sheet.Name + '!H1)')
+                    $sheet.Range('I1').Formula = ('=[' + $source.Name + ']' + $x.Name + '!B3+10')
+                    Assert-FillValue $sheet.Range('I1').Value2 ([double]10) 'empty spill tail'
+                    $sheet.Range('H1').Value2 = 3
+                    Assert-FillValue $sheet.Range('I1').Value2 ([double]13) 'expanded spill tail'
+                    $sheet.Range('H1').Value2 = 1
+                    Assert-FillValue $sheet.Range('I1').Value2 ([double]10) 'cleared spill tail'
                 } finally {
                     $source.Close($false)
                 }
