@@ -142,6 +142,40 @@ fn load_library(library: LibraryId<'_>) -> Result<(ITypeLib, String), String> {
     Ok((loaded, path))
 }
 
+/// Resolve approved classes against this registered library only. No
+/// workbook-supplied paths or class names are used for activation.
+pub(super) fn approved_classes(
+    library: LibraryId<'_>,
+    alias: Option<&str>,
+) -> Result<Vec<ibis_vba::AutomationClass>, String> {
+    let _apartment = Apartment::enter().map_err(|error| error.to_string())?;
+    let (loaded, _) = load_library(library)?;
+    let qualifier = match alias.filter(|name| !name.is_empty()) {
+        Some(name) => name.to_owned(),
+        None => library_documentation_name(&loaded, -1)?,
+    };
+    let mut classes = Vec::new();
+    for grant in crate::vba_com::catalog::approved() {
+        let Ok(info) = (unsafe { loaded.GetTypeInfoOfGuid(&grant.clsid) }) else { continue };
+        let attrs = unsafe { info.GetTypeAttr() }.map_err(|error| error.to_string())?;
+        let Some(data) = (unsafe { attrs.as_ref() }) else {
+            return Err("OLE returned no class metadata".into());
+        };
+        let valid = data.typekind == TKIND_COCLASS && data.guid == grant.clsid;
+        unsafe { info.ReleaseTypeAttr(attrs) };
+        if !valid { continue; }
+        let class = type_name(&info, -1)?;
+        for name in [format!("{qualifier}.{class}"), class] {
+            classes.push(ibis_vba::AutomationClass {
+                name,
+                program_id: grant.prog_id.to_owned(),
+                object_type: grant.name.to_owned(),
+            });
+        }
+    }
+    Ok(classes)
+}
+
 pub(super) fn registered_name(library: LibraryId<'_>) -> Result<String, String> {
     let _apartment = Apartment::enter().map_err(|error| error.to_string())?;
     let (loaded, _) = load_library(library)?;

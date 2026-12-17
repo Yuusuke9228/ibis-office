@@ -1383,6 +1383,12 @@ pub(super) fn automation_classes(bytes: &[u8]) -> Vec<ibis_vba::AutomationClass>
         let Some(id) = reference.catalog_identity() else {
             continue;
         };
+        // Keep reference order for unqualified bindings. A missing
+        // registration leaves portable declarations available below.
+        #[cfg(windows)]
+        if let Ok(registered) = registered_windows::approved_classes(id, reference.name.as_deref()) {
+            classes.extend(registered);
+        }
         if id.major == 1 && id.minor == 2 && id.guid.eq_ignore_ascii_case(REFEDIT_LIBRARY_GUID) {
             let alias = reference.name.as_deref().filter(|name| !name.is_empty()).unwrap_or("RefEdit");
             for name in [format!("{alias}.RefEdit"), "RefEdit".into()] {
@@ -2355,6 +2361,37 @@ mod tests {
         assert!(selected_browser_query("Foreign.CompareMethod.TextCompare", alias).is_err());
         assert!(selected_browser_query("Scripts.CompareMethod.TextCompare.More", alias).is_err());
         assert!(selected_browser_query("Scripts..TextCompare", alias).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vba_registered_coclass_binds_the_saved_alias_and_activates_through_new() {
+        use super::super::writer::{create_workbook_project, edit_references};
+        let project = create_workbook_project("", "ThisWorkbook", &[]).unwrap();
+        let bytes = edit_references(project, &super::Edit::AddRegistered {
+            name: "XmlTools".into(),
+            libid: format!(r"*\G{}#6.0#0##Microsoft XML", super::MSXML6_GUID),
+        }).unwrap();
+        let bindings = super::automation_classes(&bytes);
+        let class = bindings.iter().find(|binding| {
+            binding.name.starts_with("XmlTools.") && binding.program_id.eq_ignore_ascii_case("Msxml2.MXNamespaceManager.6.0")
+        }).expect("registered MSXML namespace manager");
+        let code = format!(r#"
+Sub Probe()
+    Dim ns As {0}
+    Set ns = New {0}
+    ns.declarePrefix "p", "urn:book"
+    Debug.Print ns.getURI("p")
+End Sub
+"#, class.name);
+        let mut runner = super::super::WorkbookMacro::load_with_bindings(&code, &[], &bindings).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let result = runner.invoke(&mut document, sheet, "Probe", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["urn:book"]);
+        assert!(super::super::WorkbookMacro::load_with_bindings(
+            &code.replace("XmlTools.", "WrongLibrary."), &[], &bindings,
+        ).is_err());
     }
 
     #[test]

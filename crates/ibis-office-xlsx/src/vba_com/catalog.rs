@@ -120,11 +120,14 @@ pub fn install(classes: &'static [Class]) -> Result<(), &'static str> {
         .map_err(|_| "Automation grants already installed")
 }
 
-pub(super) fn lookup(name: &str) -> Option<&'static Class> {
+pub(crate) fn approved() -> impl Iterator<Item = &'static Class> {
     CLASSES
         .iter()
         .chain(HOST_CLASSES.get().copied().unwrap_or_default())
-        .find(|class| class.prog_id.eq_ignore_ascii_case(name))
+}
+
+pub(super) fn lookup(name: &str) -> Option<&'static Class> {
+    approved().find(|class| class.prog_id.eq_ignore_ascii_case(name))
 }
 
 impl Class {
