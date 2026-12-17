@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Native counterpart to vba_added_workbook_fill_uses_its_own_cells_and_validates_all_areas_first
+# and vba_range_fill_combines_only_aligned_areas_and_leaves_gaps_intact.
+$ErrorActionPreference = 'Stop'
+
+function Assert-FillValue($actual, $expected, $label) {
+    if (-not [object]::Equals($actual, $expected)) {
+        throw "$label expected [$expected], got [$actual]"
+    }
+    Write-Output "$label = $actual"
+}
+
+$excel = New-Object -ComObject Excel.Application
+if ($excel.Visible -or $excel.Workbooks.Count -ne 0) {
+    throw 'Expected a private empty Excel instance'
+}
+try {
+    $caller = $excel.Workbooks.Add(-4167)
+    try {
+        $origin = $caller.Worksheets.Item(1)
+        $origin.Range('A1').Value2 = 999
+        $book = $excel.Workbooks.Add(-4167)
+        try {
+            $sheet = $book.Worksheets.Item(1)
+            $caller.Activate()
+            $sheet.Range('A1').Value2 = 21
+            $sheet.Range('B1').Formula = '=A1*2'
+            $sheet.Range('B1').NumberFormat = '0.00'
+            Assert-FillValue ($sheet.Range('A1:B3').FillDown()) $true 'FillDown'
+            Assert-FillValue $sheet.Range('B3').Formula '=A3*2' 'relative reference'
+            Assert-FillValue $sheet.Range('B3').Value2 ([double]42) 'recalculation'
+            Assert-FillValue $sheet.Range('B3').NumberFormat '0.00' 'format'
+            Assert-FillValue ($sheet.Range('A3:C3').FillRight()) $true 'FillRight'
+            Assert-FillValue ($sheet.Range('C1:C3').FillUp()) $true 'FillUp'
+            Assert-FillValue ($sheet.Range('B1:C1').FillLeft()) $true 'FillLeft'
+            Assert-FillValue $origin.Range('A1').Value2 ([double]999) 'caller'
+            $failure = 0
+            try { $null = $sheet.Range('C1,A3:A4').FillDown() }
+            catch { $failure = $_.Exception.HResult }
+            Assert-FillValue $failure (-2146827284) 'leading boundary'
+            Assert-FillValue $sheet.Range('A4').Value2 $null 'no partial write'
+            Assert-FillValue ($sheet.Range('A3:A4,C1').FillDown()) $true 'trailing boundary'
+            Assert-FillValue $sheet.Range('A4').Value2 ([double]21) 'trailing result'
+            $null = $sheet.Range('A1:F6').ClearContents()
+            $sheet.Range('A3').Value2 = 3
+            $sheet.Range('A4').Value2 = 4
+            $sheet.Range('A5').Value2 = 5
+            $null = $sheet.Range('A5,A3').FillDown()
+            Assert-FillValue $sheet.Range('A4').Value2 ([double]4) 'vertical gap'
+            Assert-FillValue $sheet.Range('A5').Value2 ([double]3) 'reverse address order'
+            $sheet.Range('A6').Value2 = 6
+            $null = $sheet.Range('A3:A4,A6').FillUp()
+            Assert-FillValue $sheet.Range('A3').Value2 ([double]6) 'shared lower edge'
+            $sheet.Range('A3').Formula = '=A2+1'
+            $null = $sheet.Range('D3,A3').FillRight()
+            Assert-FillValue $sheet.Range('D3').Formula '=D2+1' 'horizontal reference'
+            $sheet.Range('F3').Value2 = 7
+            $null = $sheet.Range('C3:D3,F3').FillLeft()
+            Assert-FillValue $sheet.Range('C3').Value2 ([double]7) 'shared right edge'
+            Assert-FillValue $sheet.Range('E3').Value2 $null 'horizontal gap'
+            $null = $sheet.Range('A3,A5,C2').FillDown()
+            Assert-FillValue $sheet.Range('A5').Value2 ([double]3) 'unaligned areas'
+        } finally {
+            $book.Close($false)
+        }
+    } finally {
+        $caller.Close($false)
+    }
+} finally {
+    if ($excel.Workbooks.Count -eq 0) { $excel.Quit() }
+}
