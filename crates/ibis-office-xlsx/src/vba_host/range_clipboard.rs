@@ -155,6 +155,53 @@ fn fill_edge(area: CellRange, direction: FillDirection) -> Option<(CellRange, Ce
     Some((span(edge, edge), span(start, end)))
 }
 
+// A single strip fills from its neighbour. For a disjoint selection Excel
+// shares an edge only if every area has the same perpendicular span. Gaps
+// are never destinations and the address order does not choose the edge.
+fn fill_segments(
+    areas: &[CellRange],
+    direction: FillDirection,
+) -> Result<Vec<(CellRange, CellRange)>, HostError> {
+    let missing = || HostError::new(1004, "Range fill source would be outside the worksheet");
+    let first = *areas.first().ok_or_else(missing)?;
+    let initial = fill_edge(first, direction).ok_or_else(missing)?;
+    if areas.len() == 1 {
+        return Ok(vec![initial]);
+    }
+    let vertical = matches!(direction, FillDirection::Down | FillDirection::Up);
+    let reverse = matches!(direction, FillDirection::Up | FillDirection::Left);
+    let axis = |r: CellRange| if vertical {
+        (r.first_row, r.last_row)
+    } else {
+        (r.first_column, r.last_column)
+    };
+    let aligned = areas.iter().all(|r| if vertical {
+        (r.first_column, r.last_column) == (first.first_column, first.last_column)
+    } else {
+        (r.first_row, r.last_row) == (first.first_row, first.last_row)
+    });
+    let shared = if reverse {
+        areas.iter().map(|r| axis(*r).1).max()
+    } else {
+        areas.iter().map(|r| axis(*r).0).min()
+    }.ok_or_else(missing)?;
+    let mut segments = Vec::with_capacity(areas.len());
+    for &area in areas {
+        let (start, end) = axis(area);
+        if aligned && (shared < start || shared > end) {
+            let edge = if vertical {
+                corners(shared, area.first_column, shared, area.last_column)
+            } else {
+                corners(area.first_row, shared, area.last_row, shared)
+            };
+            segments.push((edge, area));
+        } else if start != end {
+            segments.push(fill_edge(area, direction).ok_or_else(missing)?);
+        }
+    }
+    Ok(segments)
+}
+
 impl WorksheetHost<'_> {
     pub(super) fn fill_range(
         &mut self,
@@ -196,10 +243,7 @@ impl WorksheetHost<'_> {
         let mut commands = Vec::new();
         let mut writes = 0;
         let mut text_bytes = 0;
-        for &area in areas {
-            let (source, destination) = fill_edge(area, direction).ok_or_else(|| {
-                HostError::new(1004, "Range fill source would be outside the worksheet")
-            })?;
+        for (source, destination) in fill_segments(areas, direction)? {
             let budget = range_count(destination);
             if budget > (MAX_CELL_WRITES - self.writes - writes) as u64 {
                 return Err(HostError::new(28, "VBA cell write limit exceeded"));
@@ -1191,6 +1235,34 @@ End Sub
 End Sub"#;
         let result = run_workbook_macro(&mut document, sheet, source, "Verify", &[]).unwrap();
         assert_eq!(result.immediate_output, ["1004\tkeep", "1004\tkeep"]);
+    }
+
+    #[test]
+    fn vba_range_fill_combines_only_aligned_areas_and_leaves_gaps_intact() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Verify()
+    Range("A3").Value2 = 3
+    Range("A4").Value2 = 4
+    Range("A5").Value2 = 5
+    Range("A5,A3").FillDown
+    Debug.Print Range("A3").Value2, Range("A4").Value2, Range("A5").Value2
+    Range("A6").Value2 = 6
+    Range("A3:A4,A6").FillUp
+    Debug.Print Range("A3").Value2, Range("A4").Value2, Range("A5").Value2
+    Range("A3").Formula = "=A2+1"
+    Range("D3,A3").FillRight
+    Debug.Print Range("D3").Formula, IsEmpty(Range("C3").Value2)
+    Range("F3").Value2 = 7
+    Range("C3:D3,F3").FillLeft
+    Debug.Print Range("C3").Value2, Range("D3").Value2, IsEmpty(Range("E3").Value2)
+    Range("A3,A5,C2").FillDown
+    Debug.Print Range("A5").Value2
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, sheet, source, "Verify", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["3\t4\t3", "6\t6\t3", "=D2+1\tTrue", "7\t7\tTrue", "3"]);
     }
 
     #[test]

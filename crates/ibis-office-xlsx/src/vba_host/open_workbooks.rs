@@ -2781,8 +2781,11 @@ Sub Probe()
     ws.Range("B1:C1").FillLeft
     Debug.Print ws.Range("B1").Value2, ws.Range("C2").Value2, Range("A1").Value2
     On Error Resume Next
-    ws.Range("A3:A4,C1").FillDown
+    ws.Range("C1,A3:A4").FillDown
     Debug.Print Err.Number, IsEmpty(ws.Range("A4").Value2)
+    Err.Clear
+    ws.Range("A3:A4,C1").FillDown
+    Debug.Print Err.Number, ws.Range("A4").Value2
     Err.Clear
     ws.Range("A1:A2").FillDown 1
     Debug.Print Err.Number
@@ -2790,7 +2793,7 @@ Sub Probe()
 End Sub
 "#;
         let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
-        assert_eq!(run.immediate_output, ["True\t=A3*2\t42\t0.00", "21\t21\t999", "1004\tTrue", "450"]);
+        assert_eq!(run.immediate_output, ["True\t=A3*2\t42\t0.00", "21\t21\t999", "1004\tTrue", "0\t21", "450"]);
     }
 
     #[test]
