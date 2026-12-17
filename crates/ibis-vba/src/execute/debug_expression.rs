@@ -88,6 +88,15 @@ impl<'a> DebugExpressionContext<'a> {
                 (self.array_bound(arguments, name == "ubound")?, false)
             }
             Expression::Call(name, arguments) => self.array_element(name, arguments)?,
+            Expression::Index(array, indexes) => self.nested_element(array, indexes)?,
+            Expression::Binary(Binary::Is, left, right) => {
+                let left = self.inspection_operand(left)?;
+                let right = self.inspection_operand(right)?;
+                if !left.is_object() || !right.is_object() {
+                    return Err(display_fault((424, "The Is operator requires object references")));
+                }
+                (Value::Boolean(left == right), false)
+            }
             Expression::Member { object, name, arguments }
                 if matches!(name.as_str(), "lbound" | "ubound")
                     && matches!(object.as_ref(), Expression::Name(library)
@@ -187,6 +196,7 @@ impl<'a> DebugExpressionContext<'a> {
                 self.member_value(object, name, arguments).map(|(value, _)| value)
             }
             Expression::Call(name, arguments) => self.array_element(name, arguments).map(|(value, _)| value),
+            Expression::Index(array, indexes) => self.nested_element(array, indexes).map(|pair| pair.0),
             Expression::Group(inner) => self.stored_receiver(inner),
             _ => Err("Debugger member access requires a stored record or a direct class instance".into()),
         }
@@ -221,7 +231,6 @@ impl<'a> DebugExpressionContext<'a> {
         let variant = variant || array.element == Type::Variant;
         let value = array
             .inspect_element(&indexes, |value| match value {
-                Value::Array(_) | Value::Object(_) | Value::Nothing => None,
                 _ if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES => None,
                 _ => Some(value.clone()),
             })
@@ -230,24 +239,42 @@ impl<'a> DebugExpressionContext<'a> {
         Ok((value, variant))
     }
 
-    fn inspect_function(&self, name: &str, arguments: &[Expression]) -> Result<Value, String> {
-        let [argument] = arguments else {
-            return Err(display_fault((450, "Wrong number of arguments")));
+    fn nested_element(&self, array: &Expression, indexes: &[Expression]) -> Result<(Value, bool), String> {
+        let Value::Array(value) = self.inspection_operand(array)? else {
+            return Err(display_fault((13, "Expected an array")));
         };
-        let mut operand = argument;
-        while let Expression::Group(inner) = operand {
-            operand = inner;
-        }
-        let value = match operand {
+        self.indexed_value("nested array", &value, true, indexes)
+    }
+
+    // Intermediate arrays and references may be inspected without invoking
+    // default members. Only scalar results can leave the evaluator.
+    fn inspection_operand(&self, operand: &Expression) -> Result<Value, String> {
+        Ok(match operand {
+            Expression::Group(inner) => return self.inspection_operand(inner),
+            Expression::Name(id) if id == "nothing" => Value::Nothing,
             Expression::Name(id) if self.binding(Type::identifier_suffix(id).0).is_some() => {
                 let (base, suffix) = Type::identifier_suffix(id);
                 read_binding(self.binding(base).unwrap(), base, suffix, true)?.0
             }
+            Expression::Call(id, args) if self.binding(Type::identifier_suffix(id).0).is_some() => {
+                self.array_element(id, args)?.0
+            }
+            Expression::Index(array, indexes) => self.nested_element(array, indexes)?.0,
             Expression::Member { object, name, arguments } if arguments.is_empty() => {
                 self.stored_member(object, name, true)?.0
             }
+            Expression::Member { object, name, arguments } if !matches!(
+                object.as_ref(), Expression::Name(id) if id == "vba" && self.binding(id).is_none()
+            ) => self.member_value(object, name, arguments)?.0,
             _ => self.scalar(operand)?.0,
+        })
+    }
+
+    fn inspect_function(&self, name: &str, arguments: &[Expression]) -> Result<Value, String> {
+        let [argument] = arguments else {
+            return Err(display_fault((450, "Wrong number of arguments")));
         };
+        let value = self.inspection_operand(argument)?;
         if name == "isobject" {
             return Ok(Value::Boolean(value.is_object()));
         }
@@ -282,17 +309,7 @@ impl<'a> DebugExpressionContext<'a> {
             }
             _ => return Err(display_fault((450, "Wrong number of arguments"))),
         };
-        let value = match array {
-            Expression::Name(name) => {
-                let (base, suffix) = Type::identifier_suffix(name);
-                let binding = self.binding(base).ok_or("Debugger bounds require a stored array variable")?;
-                read_binding(binding, base, suffix, true)?.0
-            }
-            Expression::Member { object, name, arguments } if arguments.is_empty() => {
-                self.stored_member(object, name, true)?.0
-            }
-            _ => return Err("Debugger bounds require a stored array variable".into()),
-        };
+        let value = self.inspection_operand(array)?;
         match value {
             Value::Array(array) => array.bound(dimension, upper).map(Value::Long),
             _ => Err((13, "Expected an array")),
