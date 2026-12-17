@@ -138,9 +138,16 @@ def main():
         "--automation-captures", type=Path,
         help="Require saved Excel dictionary, RefEdit, Characters, matrix and OpenText results",
     )
+    parser.add_argument(
+        "--modal-new", type=Path,
+        help="Compare a workbook saved in Excel after running ProbeNewForm",
+    )
     args = parser.parse_args()
     root = args.directory.resolve()
     profiles = [fixtures(root, windows) for windows in (False, True)]
+    if args.modal_new:
+        for profile in profiles:
+            profile["IBIS_VBA_MODAL_NEW_RESULT"] = args.modal_new.resolve()
     if args.sort_moved:
         for profile in profiles:
             profile["IBIS_VBA_SORT_MOVED_EXCEL_RESULT"] = args.sort_moved.resolve()
