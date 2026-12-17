@@ -150,6 +150,10 @@ def main():
         "--modeless", nargs=2, type=Path, metavar=("MAC", "WINDOWS"),
         help="Compare both saved ProbeModeless workbooks with the runtime lifecycle trace",
     )
+    parser.add_argument(
+        "--modeless-focus-windows", type=Path,
+        help="Compare the separate Windows Excel ProbeModeless capture with DoEvents",
+    )
     args = parser.parse_args()
     if args.modal_new_mac and not args.modal_new:
         parser.error("--modal-new-mac requires --modal-new for the Windows profile")
@@ -161,6 +165,8 @@ def main():
     if args.modeless:
         for profile, capture in zip(profiles, args.modeless):
             profile["IBIS_VBA_MODELESS_RESULT"] = capture.resolve()
+    if args.modeless_focus_windows:
+        profiles[1]["IBIS_VBA_MODELESS_FOCUS_RESULT"] = args.modeless_focus_windows.resolve()
     if args.sort_moved:
         for profile in profiles:
             profile["IBIS_VBA_SORT_MOVED_EXCEL_RESULT"] = args.sort_moved.resolve()
