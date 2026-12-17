@@ -69,6 +69,25 @@ fn template(labels: &[String; 5]) -> Vec<u32> {
 
 #[cfg(windows)]
 pub(super) fn show(message: &str, captions: [String; 5]) -> Option<DebugAction> {
+    run_dialog(
+        message,
+        captions,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(all(windows, test))]
+std::thread_local! {
+    static TEST_BUTTON: std::cell::Cell<Option<u16>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+fn run_dialog(
+    message: &str,
+    captions: [String; 5],
+    #[cfg(test)] button: Option<u16>,
+) -> Option<DebugAction> {
     use windows::{
         Win32::{
             Foundation::{HWND, LPARAM, WPARAM},
@@ -89,6 +108,24 @@ pub(super) fn show(message: &str, captions: [String; 5]) -> Option<DebugAction> 
                 {
                     let _ = unsafe { EndDialog(window, -1) };
                 }
+                #[cfg(test)]
+                if let Some(id) = TEST_BUTTON.get() {
+                    use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, PostMessageW};
+                    // Drive only this test dialog, using the actual button's
+                    // click notification rather than synthesizing WM_COMMAND.
+                    let posted = unsafe {
+                        if id == 0 {
+                            PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0))
+                        } else {
+                            GetDlgItem(Some(window), i32::from(id)).and_then(|control| {
+                                PostMessageW(Some(control), 0x00f5, WPARAM(0), LPARAM(0))
+                            })
+                        }
+                    };
+                    if posted.is_err() {
+                        let _ = unsafe { EndDialog(window, -1) };
+                    }
+                }
                 return 1;
             }
             WM_CLOSE => {
@@ -106,7 +143,9 @@ pub(super) fn show(message: &str, captions: [String; 5]) -> Option<DebugAction> 
     // A nested message loop on the editor thread would re-enter its borrowed model.
     std::thread::Builder::new()
         .spawn(move || {
-            let body = HSTRING::from(message);
+            #[cfg(test)]
+            TEST_BUTTON.set(button);
+            let body = HSTRING::from(message.replace('\0', "\u{fffd}"));
             let data = template(&captions);
             // The DWORD vector owns the aligned template for the entire call.
             let id = unsafe {
@@ -128,6 +167,25 @@ pub(super) fn show(message: &str, captions: [String; 5]) -> Option<DebugAction> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn vba_live_windows_native_buttons_and_title_close() {
+        for (id, expected) in [
+            (1, DebugAction::Continue),
+            (3, DebugAction::StepInto),
+            (4, DebugAction::StepOver),
+            (5, DebugAction::StepOut),
+            (2, DebugAction::Stop),
+            (0, DebugAction::Stop),
+        ] {
+            let labels = ["続行", "Into", "Over", "Out", "中止"].map(String::from);
+            assert_eq!(
+                run_dialog("Sheet1\ncount = 4", labels, Some(id)),
+                Some(expected)
+            );
+        }
+    }
 
     #[test]
     fn vba_live_windows_dialog_keeps_unicode_controls_aligned_and_cancellation_safe() {
