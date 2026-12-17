@@ -2855,6 +2855,79 @@ End Sub
     }
 
     #[test]
+    fn vba_modal_new_form_activation_native_roundtrip() {
+        use super::super::{MAX_PROJECT_BYTES, build_workbook_events, inspect_project, persist_vba_copy, writer};
+        use ibis_doc_model::sheet_calc::sheet_of_slide;
+        use ibis_formats::{Kind, blank_file, open};
+        use std::path::Path;
+
+        let source = r#"Public Sub ProbeNewForm()
+    Range("A1").Value2 = "start"
+    With New UserForm1
+        .Caption = "first"
+        .Show vbModal
+    End With
+    Range("A2").Value2 = "returned"
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            let assemble = || -> Result<Vec<u8>, String> {
+                let project = writer::append_blank_form(writer::create_workbook_project(source, book, sheets)?)?;
+                let modules = inspect_project(project.clone())?;
+                let form = modules.iter().find(|m| m.kind == ModuleKind::Form).unwrap();
+                let code = format!(r#"{}
+Private Sub UserForm_Initialize()
+    Range("A1").Value2 = Range("A1").Value2 & "/init"
+End Sub
+Private Sub UserForm_Activate()
+    Range("A1").Value2 = Range("A1").Value2 & "/" & Me.Caption
+    Me.Hide
+End Sub
+"#, form.source.trim_end());
+                writer::replace_source(project, "UserForm1", &code)
+            };
+            assemble().map_err(ibis_formats::Error::new)
+        }).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_MODAL_NEW_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let book = open(bytes).unwrap();
+        let modules = inspect_project(book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        let owner = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+        assert!(super::needs_modal_window(&modules, owner, "ProbeNewForm"));
+        let loader = project_loader(&modules, owner, Vec::new(), Default::default());
+        let drafts = super::project_drafts(&modules);
+        let mut copy = Document::new(book.presentation);
+        let sheet = copy.presentation().slides[0].id;
+        let read = |s: &ibis_doc_model::Sheet| [0, 1].map(|row| s.cell(row, 0).map(|c| c.text.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_run, messages) = debugger::start_run(
+            debugger::DebugSettings::default(), debugger::Launch::Continue,
+            move |debugger, dialogs| {
+                let mut project = loader()?;
+                let mut events = build_workbook_events(&drafts(), &[], None, &[], Default::default())?;
+                let (output, _) = super::run_isolated_procedure(
+                    &mut copy, sheet, &mut project, &mut events, "ProbeNewForm", debugger, dialogs,
+                )?;
+                tx.send(read(sheet_of_slide(&copy.presentation().slides[0]).unwrap())).unwrap();
+                Ok(output)
+            },
+        ).unwrap();
+        let done = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(&done, DebugMessage::Finished(Ok(_))), "{done:?}");
+        let cells = rx.try_recv().unwrap();
+        assert_eq!(cells, [Some("start/init/first".into()), Some("returned".into())]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_MODAL_NEW_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), cells);
+            let modules = inspect_project(saved.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+            assert!(modules.iter().any(|m| m.kind == ModuleKind::Form && m.source.contains("UserForm_Activate")
+                && m.design.as_ref().is_some_and(Result::is_ok)));
+            assert!(modules.iter().any(|m| m.kind == ModuleKind::Standard && m.source.contains("ProbeNewForm")));
+        }
+    }
+
+    #[test]
     fn vba_loaded_modal_round_trips_shared_counter_static_and_enabled_state() {
         assert_modal_state("UserForm1.Show vbModal");
     }
