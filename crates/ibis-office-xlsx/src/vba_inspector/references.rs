@@ -684,6 +684,18 @@ pub(crate) fn portable_office_enum_constant(name: &str) -> Option<i32> {
 const EXCEL_ENUMS: Enumerations = &[
     // Numeric identifiers from the Excel object library. Use one catalogue for
     // qualified constants, the portable object browser and member completion.
+    ("XlDeleteShiftDirection", &[("xlShiftToLeft", -4159), ("xlShiftUp", -4162)]),
+    ("XlInsertShiftDirection", &[("xlShiftDown", -4121), ("xlShiftToRight", -4161)]),
+    ("XlInsertFormatOrigin", &[("xlFormatFromLeftOrAbove", 0), ("xlFormatFromRightOrBelow", 1)]),
+    ("XlSortOrder", &[("xlAscending", 1), ("xlDescending", 2), ("xlManual", -4135)]),
+    ("XlSortMethod", &[("xlPinYin", 1), ("xlStroke", 2)]),
+    ("XlSortOrientation", &[("xlSortColumns", 1), ("xlSortRows", 2)]),
+    ("XlSortDataOption", &[("xlSortNormal", 0), ("xlSortTextAsNumbers", 1)]),
+    ("XlSortOn", &[
+        ("xlSortOnValues", 0), ("xlSortOnCellColor", 1),
+        ("xlSortOnFontColor", 2), ("xlSortOnIcon", 3),
+    ]),
+    ("XlYesNoGuess", &[("xlGuess", 0), ("xlNo", 2), ("xlYes", 1)]),
     ("Constants", &[
         ("xl3DBar", -4099),
         ("xl3DEffects1", 13),
@@ -3468,6 +3480,26 @@ End Sub
         let result = crate::vba_host::run_workbook_macro(&mut book, sheet, source, "Main", &[]).unwrap();
         assert_eq!(result.immediate_output, ["-4142	-4152	-4107	1	14	-4099", "-4119	-4166"]);
         assert_eq!(super::portable_excel_enum_member("XlHAlign", "xlVAlignBottom"), None);
+    }
+
+    #[test]
+    fn vba_excel_shift_and_sort_constants_bind_in_their_own_enumerations() {
+        let source = r#"
+Option Explicit
+Sub Main()
+    Dim ordering As Excel.XlSortOrder, policy As Excel.XlSortDataOption
+    ordering = Excel.XlSortOrder.xlManual
+    policy = Excel.XlSortDataOption.xlSortTextAsNumbers
+    Debug.Print ordering, policy, Excel.XlSortMethod.xlStroke, Excel.XlSortOrientation.xlSortColumns
+    Debug.Print Excel.XlInsertShiftDirection.xlShiftDown, Excel.XlDeleteShiftDirection.xlShiftToLeft
+    Debug.Print Excel.XlSortOn.xlSortOnIcon, Excel.XlYesNoGuess.xlYes, Excel.XlInsertFormatOrigin.xlFormatFromRightOrBelow
+End Sub
+"#;
+        let mut book = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        let sheet = book.presentation().slides[0].id;
+        let result = crate::vba_host::run_workbook_macro(&mut book, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["-4135\t1\t2\t1", "-4121\t-4159", "3\t1\t1"]);
+        assert_eq!(super::portable_excel_enum_member("XlInsertShiftDirection", "xlShiftUp"), None);
     }
 
     #[test]
