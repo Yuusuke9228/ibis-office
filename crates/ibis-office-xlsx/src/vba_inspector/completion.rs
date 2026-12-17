@@ -3823,6 +3823,25 @@ impl FormConstants {
                 let result = match function.to_ascii_lowercase().as_str() {
                     "cstr" => text,
                     "trim" | "trim$" => text.trim_matches(' ').to_owned(),
+                    "ltrim" | "ltrim$" => text.trim_start_matches(' ').to_owned(),
+                    "rtrim" | "rtrim$" => text.trim_end_matches(' ').to_owned(),
+                    "mid" | "mid$" => {
+                        let index = |rest: &mut &[TokenKind<'_>]| {
+                            let [Punctuation(','), tail @ ..] = *rest else { return None };
+                            *rest = tail;
+                            let FormScalar::Integer(n) = self.scalar_part(rest, 0, depth + 1)? else { return None };
+                            usize::try_from(n).ok()
+                        };
+                        let start = index(rest)?.checked_sub(1)?;
+                        let units = text.encode_utf16().collect::<Vec<_>>();
+                        let part = units.get(start..).unwrap_or_default();
+                        let len = if matches!(rest.first(), Some(Punctuation(','))) {
+                            index(rest)?.min(part.len())
+                        } else {
+                            part.len()
+                        };
+                        String::from_utf16(&part[..len]).ok()?
+                    }
                     "left" | "left$" | "right" | "right$" => {
                         let [Punctuation(','), tail @ ..] = *rest else { return None };
                         *rest = tail;

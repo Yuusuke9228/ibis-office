@@ -2664,6 +2664,9 @@ End Sub
                 (r#"UserForms.Add(VBA.Trim$(" UserForm1 ")).Show vbModal"#, true),
                 (r#"UserForms.Add("UserForm" & VBA.CStr(2 - 1)).Show vbModal"#, true),
                 (r#"CallByName UserForms.Add(VBA.Right$("prefixUserForm1", 9)), VBA.Left$("ShowMore", 4), vbMethod, vbModal"#, true),
+                (r#"UserForms.Add(VBA.Mid$("😀UserForm1!", 3, 9)).Show vbModal"#, true),
+                (r#"UserForms.Add(VBA.Mid$("😀UserForm1!", 2, 9)).Show vbModal"#, false),
+                (r#"UserForms.Add(VBA.Mid$("UserForm1", 0)).Show vbModal"#, false),
                 (r#"UserForms.Add(VBA.Left$("UserForm1", -1)).Show vbModal"#, false),
                 ("Dim VBA As Object\nUserForms.Add(VBA.Trim(\"UserForm1\")).Show vbModal", false),
                 (r#"UserForms.Add(VBA.Trim(GetName())).Show vbModal"#, false),
@@ -2838,6 +2841,8 @@ End Sub
 
     #[test]
     fn vba_computed_modal_receiver_and_method_keep_the_loaded_session() {
+        assert_modal_state(r#"CallByName UserForms.Add(VBA.Mid$("xxUserForm1!", 3, 9)), VBA.Mid("xShow", 2), vbMethod, vbModal"#);
+        assert_modal_state(r#"UserForms.Add(VBA.RTrim$(VBA.LTrim$(" UserForm1 "))).Show vbModal"#);
         assert_modal_state(r#"CallByName UserForms.Add(VBA.Right$("prefixUserForm1", 9)), VBA.Left$("ShowMore", 4), vbMethod, vbModal"#);
         assert_modal_state(r#"UserForms.Add(VBA.Trim$(" UserForm") & VBA.CStr(1)).Show vbModal"#);
     }
