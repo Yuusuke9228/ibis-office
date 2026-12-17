@@ -10801,9 +10801,12 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && matches!(name, "find" | "findnext" | "findprevious") {
                 return self.find_in_range(object, name, arguments);
             }
-            if class == "Range" && name == "sort" {
+            if class == "Range" && matches!(name, "sort" | "removeduplicates") {
                 let (_, worksheet, _, areas) = self.ranges.opened_workbooks.paste_target(object)?;
                 let range = RangeObject { worksheet, areas, view: RangeView::Cells, areas_parent: None };
+                if name == "removeduplicates" {
+                    return self.remove_range_duplicates(&range, Some(object), arguments);
+                }
                 return self.sort_range(&range, Some(object), arguments);
             }
             if class == "Range" && name == "replace" {
@@ -11451,7 +11454,7 @@ impl Host for WorksheetHost<'_> {
             return self.advanced_filter(&range, arguments);
         }
         if name == "removeduplicates" && range.view != RangeView::Areas {
-            return self.remove_range_duplicates(&range, arguments);
+            return self.remove_range_duplicates(&range, None, arguments);
         }
         if name == "delete" && range.view != RangeView::Areas {
             return self.delete_range_cells(&range, arguments);

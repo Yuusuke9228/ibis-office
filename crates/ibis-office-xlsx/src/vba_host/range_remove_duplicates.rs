@@ -12,6 +12,7 @@ impl WorksheetHost<'_> {
     pub(super) fn remove_range_duplicates(
         &mut self,
         range: &RangeObject,
+        destination: Option<ibis_vba::ObjectHandle>,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if arguments.len() > PARAMETERS.len() {
@@ -40,7 +41,15 @@ impl WorksheetHost<'_> {
         if columns.is_empty() {
             return Ok(Some(Value::Empty));
         }
-        let sheet = self.sheet(range.worksheet)?;
+        let (book, sheet, date1904) = if let Some(object) = destination {
+            let opened = &self.ranges.opened_workbooks;
+            let (book, _, sheet, _) = opened.paste_target(object)?;
+            let model = opened.copy_source(object)?.model;
+            (Some(book), sheet, model.workbook.as_ref().is_some_and(|book| book.date1904))
+        } else {
+            let date1904 = self.staged.presentation().workbook.as_ref().is_some_and(|book| book.date1904);
+            (None, self.sheet(range.worksheet)?, date1904)
+        };
         if sheet.protection.is_some() {
             return Err(HostError::new(
                 1004,
@@ -51,12 +60,6 @@ impl WorksheetHost<'_> {
         if writes > (MAX_CELL_WRITES - self.writes) as u64 {
             return Err(HostError::new(28, "VBA cell write limit exceeded"));
         }
-        let date1904 = self
-            .staged
-            .presentation()
-            .workbook
-            .as_ref()
-            .is_some_and(|book| book.date1904);
         let removed = duplicate_rows(sheet, area, &columns, header, date1904);
         let Some(&first_row) = removed.first() else {
             return Ok(Some(Value::Empty));
@@ -74,6 +77,10 @@ impl WorksheetHost<'_> {
             columns,
             header,
         });
+        if let Some(owner) = book {
+            self.edit_added_workbook(owner, vec![command], writes as usize, self.text_bytes)?;
+            return Ok(Some(Value::Empty));
+        }
         let target = change_target(sheet, area, header);
         self.apply_cell_edits(
             range.worksheet,
@@ -202,6 +209,36 @@ mod tests {
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn vba_added_workbook_remove_duplicates_keeps_header_and_owner_and_checks_columns() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, items As Range
+    Range("B2").Value2 = "caller"
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    Set items = ws.Range("B2:C5")
+    ws.Range("B2:C2").Value2 = Array("Key", "Price")
+    ws.Range("B3:C3").Value2 = Array("Key", 5)
+    ws.Range("B4:C4").Value2 = Array("KEY", 6)
+    ws.Range("B5:C5").Value2 = Array("Next", 7)
+    ThisWorkbook.Activate
+    On Error Resume Next
+    items.RemoveDuplicates Columns:=3, Header:=xlYes
+    Debug.Print Err.Number, ws.Range("C4").Value2
+    On Error GoTo 0
+    items.RemoveDuplicates Header:=xlYes, Columns:=Array(1)
+    Debug.Print ws.Range("C2").Value2, ws.Range("C3").Value2, ws.Range("C4").Value2
+    Debug.Print IsEmpty(ws.Range("C5").Value2), Range("B2").Value2
+    book.Close False
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, worksheet, source, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["1004\t6", "Price\t5\t7", "True\tcaller"]);
+    }
 
     #[test]
     fn vba_range_remove_duplicates_compacts_formulas_and_compares_displayed_keys() {
