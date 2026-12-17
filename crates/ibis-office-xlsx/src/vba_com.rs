@@ -23,7 +23,7 @@ use windows::{
             Ole::{
                 DISPID_NEWENUM, DISPID_PROPERTYPUT, GetActiveObject, IEnumVARIANT, PARAMDESCEX,
                 PARAMFLAG_FHASDEFAULT, PARAMFLAG_FIN, PARAMFLAG_FLCID,
-                PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, SafeArrayCreate, SafeArrayCreateVector, SafeArrayGetDim,
+                PARAMFLAG_FOPT, PARAMFLAG_FOUT, PARAMFLAG_FRETVAL, SafeArrayCreate, SafeArrayCreateVector, SafeArrayGetDim,
                 SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
                 SafeArrayGetVartype, SafeArrayPutElement, TYPEFLAG_FDUAL,
             },
@@ -1098,6 +1098,16 @@ unsafe fn supplied_writable_parameters(
     if optional > visible.len() {
         return Err(HostError::new(440, "Invalid COM optional parameter count"));
     }
+    // Some dual interfaces mark the optional tail only on the individual
+    // descriptors. Never skip a required slot before the last required argument.
+    let optional = if optional == 0 && fixed.is_none() {
+        visible.iter().rev().take_while(|parameter| {
+            let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags.0 };
+            flags & (PARAMFLAG_FOPT.0 | PARAMFLAG_FHASDEFAULT.0) != 0
+        }).count()
+    } else {
+        optional
+    };
     let positions = if let Some(fixed) = fixed {
         if supplied < fixed {
             return Ok(None);
@@ -2179,6 +2189,13 @@ mod tests {
                 Some(vec![(0, (VT_ARRAY.0 | VT_I4.0) as i16, true)])
             );
         }
+        function.cParamsOpt = 0;
+        assert_eq!(
+            unsafe { supplied_writable_parameters(None, &function, 1) }.unwrap(),
+            Some(vec![(0, (VT_ARRAY.0 | VT_I4.0) as i16, true)])
+        );
+        assert!(unsafe { supplied_writable_parameters(None, &function, 0) }.unwrap().is_none());
+        function.cParamsOpt = 1;
         let mut unsigned = TYPEDESC { vt: VT_UI4, ..Default::default() };
         let mut unsigned_array = TYPEDESC {
             vt: VT_SAFEARRAY, Anonymous: TYPEDESC_0 { lptdesc: &mut unsigned },
