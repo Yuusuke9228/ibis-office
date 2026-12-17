@@ -61,6 +61,21 @@ try {
             Assert-FillValue $sheet.Range('E3').Value2 $null 'horizontal gap'
             $null = $sheet.Range('A3,A5,C2').FillDown()
             Assert-FillValue $sheet.Range('A5').Value2 ([double]3) 'unaligned areas'
+            # Range.Replace must apply to the range owner even with the caller active.
+            $null = $sheet.Range('A1:F6').ClearContents()
+            $origin.Range('A1').Value2 = 'alpha'
+            $sheet.Range('A1').Value2 = 'Alpha text'
+            $sheet.Range('A2').Value2 = 'ALPHA'
+            $sheet.Range('C1').Formula = '=1+2'
+            $items = $sheet.Range('A1:A2,C1')
+            $excel.ReplaceFormat.Font.Bold = $true
+            Assert-FillValue ($items.Replace('alpha','new',2,1,$false,$false,$false,$true)) $true 'Replace'
+            Assert-FillValue $sheet.Range('A1').Value2 'new text' 'partial replacement'
+            Assert-FillValue $sheet.Range('A2').Value2 'new' 'case-insensitive replacement'
+            Assert-FillValue $sheet.Range('A2').Font.Bold $true 'replacement style'
+            Assert-FillValue $origin.Range('A1').Value2 'alpha' 'caller after replacement'
+            Assert-FillValue ($items.Replace('1+2','3+4')) $true 'formula replacement'
+            Assert-FillValue $sheet.Range('C1').Value2 ([double]7) 'recalculated replacement'
         } finally {
             $book.Close($false)
         }
