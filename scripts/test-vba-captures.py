@@ -146,6 +146,10 @@ def main():
         "--modal-new-mac", type=Path,
         help="Use a separate Mac Excel ProbeNewForm capture for the Mac profile",
     )
+    parser.add_argument(
+        "--modeless", nargs=2, type=Path, metavar=("MAC", "WINDOWS"),
+        help="Compare both saved ProbeModeless workbooks with the runtime lifecycle trace",
+    )
     args = parser.parse_args()
     if args.modal_new_mac and not args.modal_new:
         parser.error("--modal-new-mac requires --modal-new for the Windows profile")
@@ -154,6 +158,9 @@ def main():
     if args.modal_new:
         profiles[0]["IBIS_VBA_MODAL_NEW_RESULT"] = (args.modal_new_mac or args.modal_new).resolve()
         profiles[1]["IBIS_VBA_MODAL_NEW_RESULT"] = args.modal_new.resolve()
+    if args.modeless:
+        for profile, capture in zip(profiles, args.modeless):
+            profile["IBIS_VBA_MODELESS_RESULT"] = capture.resolve()
     if args.sort_moved:
         for profile in profiles:
             profile["IBIS_VBA_SORT_MOVED_EXCEL_RESULT"] = args.sort_moved.resolve()

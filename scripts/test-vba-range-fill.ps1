@@ -76,6 +76,28 @@ try {
             Assert-FillValue $origin.Range('A1').Value2 'alpha' 'caller after replacement'
             Assert-FillValue ($items.Replace('1+2','3+4')) $true 'formula replacement'
             Assert-FillValue $sheet.Range('C1').Value2 ([double]7) 'recalculated replacement'
+            # Cross-workbook Range.Sort must reject a foreign key without moving cells.
+            $origin.Range('A1').Value2 = 'untouched'
+            $sheet.Range('A1').Value2 = 'header'
+            $sheet.Range('A2').Value2 = 9
+            $sheet.Range('A3').Value2 = 3
+            $sheet.Range('B2').Value2 = 'nine'
+            $sheet.Range('B3').Value2 = 'three'
+            $items = $sheet.Range('A1:B3')
+            $missing = [Type]::Missing
+            $code = 0
+            try {
+                $null = $items.Sort($origin.Range('A1'),1,$missing,$missing,$missing,$missing,$missing,1)
+            } catch {
+                $code = $_.Exception.HResult -band 65535
+            }
+            Assert-FillValue $code 1004 'foreign key error'
+            Assert-FillValue $sheet.Range('A2').Value2 ([double]9) 'failed sort preserves order'
+            Assert-FillValue ($items.Sort($sheet.Range('A2'),1,$missing,$missing,$missing,$missing,$missing,1)) $true 'Sort'
+            Assert-FillValue $sheet.Range('A1').Value2 'header' 'preserved header'
+            Assert-FillValue $sheet.Range('A2').Value2 ([double]3) 'ascending order'
+            Assert-FillValue $sheet.Range('B2').Value2 'three' 'adjacent column moved'
+            Assert-FillValue $origin.Range('A1').Value2 'untouched' 'caller after sort'
         } finally {
             $book.Close($false)
         }
