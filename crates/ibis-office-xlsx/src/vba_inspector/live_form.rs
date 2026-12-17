@@ -699,6 +699,7 @@ fn form_tab_route(
     focused: Option<usize>,
     backwards: bool,
 ) -> (Option<usize>, bool) {
+    let focused = focused.filter(|&index| index < model.controls.len());
     // The nearest cycling Frame or Page owns the tab loop of its descendants.
     let container = focused.and_then(|index| {
         std::iter::successors(model.controls[index].parent, |&index| model.controls[index].parent)
@@ -3265,15 +3266,13 @@ impl SlideEditor {
         let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else {
             return false;
         };
-        if panel.native_modeless_form(window).is_some() {
-            return false;
-        }
-        let Some(current) = panel.inline_modeless_form().filter(|_| panel.debug_form.is_none()) else {
+        let native = panel.native_modeless_form(window);
+        let Some(current) = native.or_else(|| panel.inline_modeless_form()).filter(|_| panel.debug_form.is_none()) else {
             return false;
         };
         let forms = &panel.modeless_forms;
         let first_focus = |(&id, form): (&u64, &ModalFormPrompt)| {
-            if form.native_window.is_some() {
+            if form.native_window.is_some() != native.is_some() {
                 return None;
             }
             let target = form_tab_target(&form.model, None, backwards)?;
@@ -3291,8 +3290,36 @@ impl SlideEditor {
         let Some((id, index, focus)) = next else {
             return false;
         };
-        panel.active_modeless_form = Some(id);
         let editor = cx.entity().downgrade();
+        if let Some(handle) = forms[&id].native_window {
+            // A tab handler may hide or unload either form. Recheck both
+            // identities after releasing the current window and editor.
+            let source = window.window_handle();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, target, cx| {
+                    let Some(owner) = editor.upgrade() else { return };
+                    let Some(panel) = owner.read(cx).wb().panels.vba_inspector.as_ref() else { return };
+                    if panel.debug_form.is_some()
+                        || panel.modeless_forms.get(&current).and_then(|form| form.native_window) != Some(source)
+                    {
+                        return;
+                    }
+                    let Some(form) = panel.modeless_forms.get(&id) else { return };
+                    if form.native_window != Some(handle)
+                        || form_tab_target(&form.model, None, backwards) != Some(index)
+                        || form.control_focus_at(index, cx).as_ref() != Some(&focus)
+                    {
+                        return;
+                    }
+                    let selection = form_selection_input(&form.model, &form.inputs, index, FormFocusSelection::Tab);
+                    target.activate_window();
+                    apply_form_input_selection(selection, FormFocusSelection::Tab, cx);
+                    focus.focus(target, cx);
+                });
+            });
+            return true;
+        }
+        panel.active_modeless_form = Some(id);
         window.on_next_frame(move |window, cx| {
             let live = editor.upgrade().and_then(|editor| {
                 let panel = editor.read(cx).wb().panels.vba_inspector.as_ref()?;
@@ -5292,6 +5319,8 @@ Sub Main()
     first.Show vbModeless
     Set second = New UserForm1
     second.Caption = "Second"
+    Dim other As Object
+    Set other = second.Controls.Add("Forms.TextBox.1", "OtherField")
     second.Show vbModeless
 End Sub
 "#;
@@ -5340,6 +5369,10 @@ Private Sub ListBox1_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
 End Sub
 Private Sub ListBox1_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
     Range("I1").Value2 = Range("I1").Value2 & KeyCode.Value & ":" & Shift & ";"
+End Sub
+Private Sub OtherField_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    Range("J2").Value2 = Me.Caption & ":" & KeyCode.Value & ":" & Shift
+    Me.Controls("OtherField").Enabled = False
 End Sub
 Private Sub UserForm_KeyUp(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
     Range("J1").Value2 = Me.Caption & ":" & KeyCode.Value & ":" & Shift
@@ -5667,6 +5700,27 @@ End Sub
                 assert_eq!(sheet.cell(0, 8).unwrap().value, CellValue::Text("65:3;".into()));
                 assert_eq!(sheet.cell(0, 10).unwrap().value, CellValue::Text("Cancel".into()));
             });
+        }).unwrap();
+        app.update_window(*handle, |_, window, cx| {
+            home.entity(cx).unwrap().update(cx, |editor, cx| {
+                assert!(editor.focus_next_modeless_form(false, window, cx));
+            });
+        }).unwrap();
+        app.run_until_parked();
+        app.update_window(forms[1].1, |_, window, cx| {
+            let editor = home.entity(cx).unwrap();
+            let panel = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+            assert!(panel.modeless_forms[&forms[1].0].control_focus_at(0, cx).unwrap().is_focused(window));
+        }).unwrap();
+        app.update_window(forms[1].1, |_, window, cx| {
+            home.entity(cx).unwrap().update(cx, |editor, cx| {
+                let keystroke = super::Keystroke { key: "f4".into(), key_char: None, modifiers: Modifiers::default() };
+                editor.program_form_key_up(&super::KeyUpEvent { keystroke }, window, cx);
+                let (_, sheet) = editor.current_sheet().unwrap();
+                assert_eq!(sheet.cell(1, 9).unwrap().value, CellValue::Text("Second:115:0".into()));
+            });
+            // Once the only editor disables itself the form receives KeyUp.
+            window.blur(cx);
         }).unwrap();
         app.update_window(forms[1].1, |_, window, cx| {
             let editor = home.entity(cx).unwrap();
