@@ -3362,6 +3362,7 @@ pub(super) fn procedure_receivers(
     }
     scope.module_constants.vba_shadowed = scope.locals.contains_key("vba")
         || scope.globals.contains_key("vba") || scope.procedures.contains_key("vba");
+    scope.module_constants.hide_intrinsics(scope.locals.keys().chain(scope.globals.keys()).chain(scope.procedures.keys()));
     let bindings = scope.globals.into_iter().chain(scope.locals).map(|(key, symbol)| {
         let class = match symbol.kind {
             Some(ReceiverType::Class(name)) => Some(name),
@@ -3593,6 +3594,7 @@ fn assigned_object_kind(
 #[derive(Clone, Default)]
 pub(super) struct FormConstants {
     vba_shadowed: bool,
+    hidden_intrinsics: BTreeSet<String>,
     names: BTreeMap<String, String>,
     modes: BTreeMap<String, bool>,
     integers: BTreeMap<String, i32>,
@@ -3638,6 +3640,15 @@ impl FormScalar {
 }
 
 impl FormConstants {
+    pub(super) fn hide_intrinsics<'a>(&mut self, names: impl Iterator<Item = &'a String>) {
+        for name in names {
+            let key = name.trim_end_matches('$').to_ascii_lowercase();
+            if matches!(key.as_str(), "mid" | "left" | "right" | "trim" | "ltrim" | "rtrim" | "cstr") {
+                self.hidden_intrinsics.insert(key);
+            }
+        }
+    }
+
     pub(super) fn record(&mut self, statement: &[TokenKind<'_>]) {
         use TokenKind::{Operator, Punctuation, Text, Word};
         let [Word(first), declarations @ ..] = statement else { return };
@@ -3813,11 +3824,21 @@ impl FormConstants {
         let (first, tail) = rest.split_first()?;
         *rest = tail;
         let mut value = match first {
-            TokenKind::Word(library) if library.eq_ignore_ascii_case("VBA") && !self.vba_shadowed => {
-                let [Punctuation('.'), TokenKind::Word(function), Punctuation('('), tail @ ..] = *rest else {
-                    return None;
+            TokenKind::Word(word) if (word.eq_ignore_ascii_case("VBA") && !self.vba_shadowed)
+                || matches!(rest.first(), Some(Punctuation('('))) => {
+                let function = match *rest {
+                    [Punctuation('.'), TokenKind::Word(name), Punctuation('('), tail @ ..] => {
+                        *rest = tail;
+                        name
+                    }
+                    [Punctuation('('), tail @ ..] if !self.hidden_intrinsics.contains(
+                        &word.trim_end_matches('$').to_ascii_lowercase()
+                    ) => {
+                        *rest = tail;
+                        word
+                    }
+                    _ => return None,
                 };
-                *rest = tail;
                 let arg = self.scalar_part(rest, 0, depth + 1)?;
                 let text = arg.into_text();
                 let result = match function.to_ascii_lowercase().as_str() {
@@ -3959,6 +3980,9 @@ fn symbols(source: &str, cursor: usize) -> Symbols {
 
 fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions], me: Option<Kind>) -> Symbols {
     let mut result = Symbols::default();
+    for module in project.iter().filter(|module| module.kind == ModuleKind::Standard) {
+        result.module_constants.hide_intrinsics(module.public.keys());
+    }
     let mut inferred = BTreeMap::new();
     let mut constructed = BTreeMap::new();
     let mut constants = FormConstants::default();
@@ -3991,6 +4015,16 @@ fn project_symbols(source: &str, cursor: usize, project: &[ProjectDefinitions], 
                         || result.globals.contains_key("userforms") || result.procedures.contains_key("userforms");
                     constants.vba_shadowed = locals.contains_key("vba") || result.globals.contains_key("vba")
                         || result.procedures.contains_key("vba");
+                    for pair in statement.windows(2) {
+                        if let [TokenKind::Word(name), TokenKind::Punctuation('(')] = pair {
+                            let key = name.trim_end_matches('$').to_ascii_lowercase();
+                            if locals.contains_key(&key) || result.globals.contains_key(&key)
+                                || result.procedures.contains_key(&key)
+                            {
+                                constants.hide_intrinsics(std::iter::once(&key));
+                            }
+                        }
+                    }
                     constants.record(&statement);
                     track_new_receiver(&mut constructed, &statement, shadowed, &constants, |key| {
                         let Some(symbol) = locals.get(key).or_else(|| result.globals.get(key)) else {

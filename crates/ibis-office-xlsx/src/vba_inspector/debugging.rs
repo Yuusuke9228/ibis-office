@@ -649,7 +649,9 @@ pub(super) fn needs_modal_window(modules: &[Module], index: usize, procedure: &s
                 pending.push((id, start));
             }
         };
-        let Some(found) = modal_calls(modules, super::module_source(&modules[owner]), offset, &mut follow)
+        let Some(found) = modal_calls(modules, super::module_source(&modules[owner]), offset,
+            entries.iter().filter(|(_, items)| items.iter().any(|&(id, _, public)| id == owner || public))
+                .map(|(name, _)| name), &mut follow)
         else { return false };
         modal |= found;
     }
@@ -678,11 +680,13 @@ fn argument_separator(kinds: &[ibis_vba::TokenKind<'_>]) -> Option<usize> {
     None
 }
 
-fn modal_calls(
-    modules: &[Module], source: &str, offset: usize, follow: &mut dyn FnMut(Option<&str>, &str),
+fn modal_calls<'a>(
+    modules: &[Module], source: &str, offset: usize,
+    visible_names: impl Iterator<Item = &'a String>, follow: &mut dyn FnMut(Option<&str>, &str),
 ) -> Option<bool> {
     use ibis_vba::TokenKind::{EndFile, EndLine, Number, Operator, Punctuation, Word};
     let (body, bindings, mut constants) = super::completion::procedure_receivers(source, offset)?;
+    constants.hide_intrinsics(visible_names);
     let tokens = ibis_vba::tokenize(&source[body]).ok()?;
     let kinds: Vec<_> = tokens.into_iter().map(|token| token.kind).collect();
     let shadowed = bindings.contains_key("userforms");
@@ -2641,7 +2645,7 @@ End Sub
         for (parameter, expected) in [("", true), ("key As String", false), ("mode As Long", false)] {
             let source = format!("Private Const key = \"UserForm1\"\nPublic Const mode = vbModal\nSub Main({parameter})\nUserForms.Add(key).Show mode\nEnd Sub");
             project[owner].draft = Some(source.clone());
-            let found = super::modal_calls(&project, &source, source.find("UserForms.Add").unwrap(), &mut |_, _| {});
+            let found = super::modal_calls(&project, &source, source.find("UserForms.Add").unwrap(), std::iter::empty(), &mut |_, _| {});
             // An unknown mode has no static answer, while an unknown
             // receiver contributes no confirmed modal call.
             if parameter == "mode As Long" {
@@ -2662,6 +2666,9 @@ End Sub
                 ("UserForms.Add(Name:=\"UserForm1\").Show vbModal", true),
                 ("Dim n As Integer\nn = 1\nWith UserForms.Add(name:=\"UserForm\" & n)\n.Show vbModal\nEnd With", true),
                 (r#"UserForms.Add(VBA.Trim$(" UserForm1 ")).Show vbModal"#, true),
+                (r#"UserForms.Add(Trim$(" UserForm") & CStr(1)).Show vbModal"#, true),
+                ("Dim Trim As Object\nUserForms.Add(Trim(\"UserForm1\")).Show vbModal", false),
+                ("Dim Trim As Object\nUserForms.Add(VBA.Trim(\"UserForm1\")).Show vbModal", true),
                 (r#"UserForms.Add("UserForm" & VBA.CStr(2 - 1)).Show vbModal"#, true),
                 (r#"CallByName UserForms.Add(VBA.Right$("prefixUserForm1", 9)), VBA.Left$("ShowMore", 4), vbMethod, vbModal"#, true),
                 (r#"UserForms.Add(VBA.Mid$("😀UserForm1!", 3, 9)).Show vbModal"#, true),
@@ -2801,6 +2808,12 @@ End Sub
         let main = modules.iter().position(|m| m.kind == ModuleKind::Standard
             && !matches!(m.name.as_str(), "Helpers" | "Extra")).unwrap();
         let helpers = modules.iter().position(|m| m.name == "Helpers").unwrap();
+        modules[main].draft = Some("Sub Main()\nUserForms.Add(Trim(\" UserForm1 \")).Show vbModal\nEnd Sub".into());
+        for (access, expected) in [("Public", false), ("Private", true)] {
+            modules[helpers].draft = Some(format!("{access} Function Trim(value As String) As String\nTrim = value\nEnd Function"));
+            assert_eq!(super::needs_modal_window(&modules, main, "Main"), expected);
+        }
+        modules[helpers].draft = None;
         modules[main].draft = Some("Sub Main()\nRunDialog\nEnd Sub".into());
         assert!(!super::needs_modal_window(&modules, main, "Main"));
         modules[main].draft = Some("Sub Main()\nApplication.Run VBA.Left$(\"Helpers.RunDialogMore\", 17)\nEnd Sub".into());
@@ -2841,6 +2854,7 @@ End Sub
 
     #[test]
     fn vba_computed_modal_receiver_and_method_keep_the_loaded_session() {
+        assert_modal_state(r#"UserForms.Add(Mid$("xUserForm", 2) & CStr(1)).Show vbModal"#);
         assert_modal_state(r#"CallByName UserForms.Add(VBA.Mid$("xxUserForm1!", 3, 9)), VBA.Mid("xShow", 2), vbMethod, vbModal"#);
         assert_modal_state(r#"UserForms.Add(VBA.RTrim$(VBA.LTrim$(" UserForm1 "))).Show vbModal"#);
         assert_modal_state(r#"CallByName UserForms.Add(VBA.Right$("prefixUserForm1", 9)), VBA.Left$("ShowMore", 4), vbMethod, vbModal"#);
