@@ -2041,6 +2041,7 @@ impl super::VbaInspector {
 }
 
 struct ModelessFormWindow {
+    _tab_keys: Subscription,
     editor: WeakEntity<SlideEditor>,
     instance: u64,
     ready: Rc<Cell<bool>>,
@@ -2233,7 +2234,27 @@ impl SlideEditor {
                         }
                     });
                 }).detach();
-                ModelessFormWindow { editor: observer, instance, ready: view_ready }
+                // The input widget consumes Tab as a bound action before
+                // low-level capture_key_down. Route it through VBA first.
+                let handle = window.window_handle();
+                let target = observer.clone();
+                let tab_keys = cx.intercept_keystrokes(move |event, window, cx| {
+                    let key = &event.keystroke;
+                    if window.window_handle() != handle || key.key != "tab"
+                        || key.modifiers.alt || key.modifiers.control || key.modifiers.platform
+                    {
+                        return;
+                    }
+                    if target.update(cx, |editor, cx| {
+                        let live = editor.wb().panels.vba_inspector.as_ref()
+                            .and_then(|panel| panel.native_modeless_form(window)) == Some(instance);
+                        live && editor.program_form_key_down(key, window, cx)
+                    }).unwrap_or(false) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                });
+                ModelessFormWindow { editor: observer, instance, ready: view_ready, _tab_keys: tab_keys }
             });
             cx.new(|cx| Root::new(form, window, cx))
         });
@@ -8287,3 +8308,8 @@ End Sub
         assert_eq!(document.undo_len(), 2);
     }
 }
+
+// Native windows require a dedicated desktop and an isolated test process.
+#[cfg(all(windows, test, feature = "vba-native-focus"))]
+#[path = "live_form_native.rs"]
+mod native_focus;

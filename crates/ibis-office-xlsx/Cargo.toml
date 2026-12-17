@@ -48,6 +48,7 @@ windows = { version = "0.62.2", features = ["Win32_Graphics_Gdi", "Win32_Storage
 windows-core = "0.62.2"
 
 [features]
+vba-native-focus = []
 # As ibis-office-shell's (the code that reads and writes pictures through the export's libraries; build.rs sets
 # `cfg(headless_export)` with it, and the page break lines are asked of the app's exporter with it).
 default = ["export"]
