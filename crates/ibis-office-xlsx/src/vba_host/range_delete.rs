@@ -13,6 +13,7 @@ impl WorksheetHost<'_> {
     pub(super) fn delete_range_cells(
         &mut self,
         range: &RangeObject,
+        destination: Option<ibis_vba::ObjectHandle>,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if arguments.len() > 1 {
@@ -42,7 +43,7 @@ impl WorksheetHost<'_> {
                     "Shift does not agree with the entire row or column",
                 ));
             }
-            return self.delete_whole_lines(range, area, axis);
+            return self.delete_whole_lines(range, destination, area, axis);
         }
         let up = match shift {
             None => default_shift_is_vertical(area),
@@ -55,7 +56,7 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        let sheet = self.sheet(range.worksheet)?;
+        let sheet = self.shift_sheet(destination, range.worksheet)?;
         let shifts = delete_cost(sheet, area, up, MAX_CELL_WRITES - self.writes, None)?;
         let command = Command::Sheet(SheetCommand::InsertOrDeleteCells {
             sheet: range.worksheet,
@@ -63,18 +64,18 @@ impl WorksheetHost<'_> {
             down: up,
             insert: false,
         });
-        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, vec![command])?;
-        self.writes += shifts;
+        self.apply_range_shift(range, destination, area, vec![command], shifts)?;
         Ok(Some(Value::Empty))
     }
 
     fn delete_whole_lines(
         &mut self,
         range: &RangeObject,
+        destination: Option<ibis_vba::ObjectHandle>,
         area: CellRange,
         axis: Axis,
     ) -> Result<Option<Value>, HostError> {
-        let sheet = self.sheet(range.worksheet)?;
+        let sheet = self.shift_sheet(destination, range.worksheet)?;
         let (at, last) = match axis {
             Axis::Rows => (area.first_row, area.last_row),
             Axis::Columns => (area.first_column, area.last_column),
@@ -87,8 +88,7 @@ impl WorksheetHost<'_> {
             at,
             count,
         });
-        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, vec![command])?;
-        self.writes += shifted;
+        self.apply_range_shift(range, destination, area, vec![command], shifted)?;
         Ok(Some(Value::Empty))
     }
 }

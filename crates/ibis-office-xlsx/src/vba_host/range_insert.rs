@@ -17,9 +17,38 @@ pub(super) fn default_shift_is_vertical(area: CellRange) -> bool {
 }
 
 impl WorksheetHost<'_> {
+    pub(super) fn shift_sheet(
+        &self,
+        destination: Option<ibis_vba::ObjectHandle>,
+        worksheet: ibis_doc_model::SlideId,
+    ) -> Result<&ibis_doc_model::Sheet, HostError> {
+        match destination {
+            Some(handle) => Ok(self.ranges.opened_workbooks.paste_target(handle)?.2),
+            None => self.sheet(worksheet),
+        }
+    }
+
+    pub(super) fn apply_range_shift(
+        &mut self,
+        range: &RangeObject,
+        destination: Option<ibis_vba::ObjectHandle>,
+        area: CellRange,
+        commands: Vec<Command>,
+        cost: usize,
+    ) -> Result<(), HostError> {
+        if let Some(handle) = destination {
+            let (book, _, _, _) = self.ranges.opened_workbooks.paste_target(handle)?;
+            return self.edit_added_workbook(book, commands, cost, self.text_bytes);
+        }
+        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, commands)?;
+        self.writes += cost;
+        Ok(())
+    }
+
     pub(super) fn insert_range_cells(
         &mut self,
         range: &RangeObject,
+        destination: Option<ibis_vba::ObjectHandle>,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if arguments.len() > 2 {
@@ -48,7 +77,7 @@ impl WorksheetHost<'_> {
             Some(1) => true,
             _ => return Err(HostError::new(1004, "Invalid Range.Insert CopyOrigin")),
         };
-        let sheet = self.sheet(range.worksheet)?;
+        let sheet = self.shift_sheet(destination, range.worksheet)?;
         if sheet.protection.is_some() {
             return Err(HostError::new(
                 1004,
@@ -64,7 +93,7 @@ impl WorksheetHost<'_> {
                 ));
             }
             let axis = if rows { Axis::Rows } else { Axis::Columns };
-            return self.insert_whole_lines(range, area, axis, after);
+            return self.insert_whole_lines(range, destination, area, axis, after);
         }
         let down = match shift {
             None => default_shift_is_vertical(area),
@@ -77,9 +106,8 @@ impl WorksheetHost<'_> {
                 ));
             }
         };
-        let (commands, writes) = self.prepare_partial_insert(range.worksheet, area, down, after, None)?;
-        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, commands)?;
-        self.writes += writes;
+        let (commands, writes) = self.prepare_insert_on(sheet, range.worksheet, area, down, after, None)?;
+        self.apply_range_shift(range, destination, area, commands, writes)?;
         Ok(Some(Value::Empty))
     }
 
@@ -91,7 +119,18 @@ impl WorksheetHost<'_> {
         after: bool,
         table: Option<usize>,
     ) -> Result<(Vec<Command>, usize), HostError> {
-        let sheet = self.sheet(worksheet)?;
+        self.prepare_insert_on(self.sheet(worksheet)?, worksheet, area, down, after, table)
+    }
+
+    fn prepare_insert_on(
+        &self,
+        sheet: &ibis_doc_model::Sheet,
+        worksheet: ibis_doc_model::SlideId,
+        area: CellRange,
+        down: bool,
+        after: bool,
+        table: Option<usize>,
+    ) -> Result<(Vec<Command>, usize), HostError> {
         let (band, count, axis_limit, first) = if down {
             (
                 CellRange {
@@ -214,11 +253,12 @@ impl WorksheetHost<'_> {
     fn insert_whole_lines(
         &mut self,
         range: &RangeObject,
+        destination: Option<ibis_vba::ObjectHandle>,
         area: CellRange,
         axis: Axis,
         after: bool,
     ) -> Result<Option<Value>, HostError> {
-        let sheet = self.sheet(range.worksheet)?;
+        let sheet = self.shift_sheet(destination, range.worksheet)?;
         let (first, last, materialized, max) = match axis {
             Axis::Rows => (area.first_row, area.last_row, sheet.rows.len(), MAX_ROW),
             Axis::Columns => (
@@ -317,8 +357,7 @@ impl WorksheetHost<'_> {
                 cells: formats,
             }));
         }
-        self.apply_cell_edits(range.worksheet, Some(&[area]), Vec::new(), 0, commands)?;
-        self.writes += cost;
+        self.apply_range_shift(range, destination, area, commands, cost)?;
         Ok(Some(Value::Empty))
     }
 }
@@ -328,6 +367,36 @@ mod tests {
     use crate::vba_host::run_workbook_macro;
     use ibis_doc_model::Document;
     use ibis_formats::{Kind, blank};
+
+    #[test]
+    fn vba_added_workbook_shifts_cells_and_lines_without_mutating_the_caller() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet
+    Range("A1").Value2 = "caller"
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    ThisWorkbook.Activate
+    ws.Range("A1").Value2 = 10
+    ws.Range("B1").Value2 = 20
+    ws.Range("A1").Insert Shift:=xlShiftToRight
+    Debug.Print IsEmpty(ws.Range("A1").Value2), ws.Range("B1").Value2, ws.Range("C1").Value2
+    ws.Range("A1").Delete Shift:=xlShiftToLeft
+    ws.Range("A1").EntireRow.Insert
+    Debug.Print IsEmpty(ws.Range("A1").Value2), ws.Range("A2").Value2
+    ws.Range("A1").EntireRow.Delete
+    ws.Range("A1").EntireColumn.Insert
+    Debug.Print ws.Range("B1").Value2, ws.Range("C1").Value2
+    ws.Range("A1").EntireColumn.Delete
+    Debug.Print ws.Range("A1").Value2, ws.Range("B1").Value2, Range("A1").Value2
+    book.Close False
+End Sub
+"#;
+        let result = run_workbook_macro(&mut document, worksheet, source, "Probe", &[]).unwrap();
+        assert_eq!(result.immediate_output, ["True\t10\t20", "True\t10", "10\t20", "10\t20\tcaller"]);
+    }
 
     #[test]
     fn vba_default_partial_range_shift_matches_native_excel() {

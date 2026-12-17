@@ -98,6 +98,49 @@ try {
             Assert-FillValue $sheet.Range('A2').Value2 ([double]3) 'ascending order'
             Assert-FillValue $sheet.Range('B2').Value2 'three' 'adjacent column moved'
             Assert-FillValue $origin.Range('A1').Value2 'untouched' 'caller after sort'
+            $null = $sheet.Range('A1:F6').ClearContents()
+            $sheet.Range('B2').Value2 = 'Key'
+            $sheet.Range('C2').Value2 = 'Price'
+            $sheet.Range('B3').Value2 = 'Key'
+            $sheet.Range('B4').Value2 = 'KEY'
+            $sheet.Range('B5').Value2 = 'Next'
+            $sheet.Range('C3').Value2 = 5
+            $sheet.Range('C4').Value2 = 6
+            $sheet.Range('C5').Value2 = 7
+            $items = $sheet.Range('B2:C5')
+            $code = 0
+            try {
+                $null = $items.RemoveDuplicates(3,1)
+            } catch {
+                $code = $_.Exception.HResult -band 65535
+            }
+            Assert-FillValue $code 1004 'invalid column index'
+            Assert-FillValue $sheet.Range('C4').Value2 ([double]6) 'invalid index preserves data'
+            $null = $items.RemoveDuplicates(1,1)
+            Assert-FillValue $sheet.Range('C2').Value2 'Price' 'duplicate header preserved'
+            Assert-FillValue $sheet.Range('C3').Value2 ([double]5) 'duplicate first match'
+            Assert-FillValue $sheet.Range('C4').Value2 ([double]7) 'duplicate compaction'
+            Assert-FillValue $sheet.Range('C5').Value2 $null 'duplicate tail cleared'
+
+            $null = $sheet.Range('A1:F6').ClearContents()
+            $sheet.Range('A1').Value2 = 10
+            $sheet.Range('B1').Value2 = 20
+            $null = $sheet.Range('A1').Insert(-4161)
+            Assert-FillValue $sheet.Range('A1').Value2 $null 'inserted cell'
+            Assert-FillValue $sheet.Range('B1').Value2 ([double]10) 'right shift'
+            Assert-FillValue $sheet.Range('C1').Value2 ([double]20) 'right shift tail'
+            $null = $sheet.Range('A1').Delete(-4159)
+            $null = $sheet.Range('A1').EntireRow.Insert()
+            Assert-FillValue $sheet.Range('A1').Value2 $null 'inserted row'
+            Assert-FillValue $sheet.Range('A2').Value2 ([double]10) 'row shift'
+            $null = $sheet.Range('A1').EntireRow.Delete()
+            $null = $sheet.Range('A1').EntireColumn.Insert()
+            Assert-FillValue $sheet.Range('B1').Value2 ([double]10) 'column shift'
+            Assert-FillValue $sheet.Range('C1').Value2 ([double]20) 'column shift tail'
+            $null = $sheet.Range('A1').EntireColumn.Delete()
+            Assert-FillValue $sheet.Range('A1').Value2 ([double]10) 'first restored'
+            Assert-FillValue $sheet.Range('B1').Value2 ([double]20) 'second restored'
+            Assert-FillValue $origin.Range('A1').Value2 'untouched' 'caller after shifts'
         } finally {
             $book.Close($false)
         }

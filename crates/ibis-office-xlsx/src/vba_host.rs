@@ -10801,9 +10801,15 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && matches!(name, "find" | "findnext" | "findprevious") {
                 return self.find_in_range(object, name, arguments);
             }
-            if class == "Range" && matches!(name, "sort" | "removeduplicates") {
+            if class == "Range" && matches!(name, "sort" | "removeduplicates" | "delete" | "insert") {
                 let (_, worksheet, _, areas) = self.ranges.opened_workbooks.paste_target(object)?;
                 let range = RangeObject { worksheet, areas, view: RangeView::Cells, areas_parent: None };
+                if name == "delete" {
+                    return self.delete_range_cells(&range, Some(object), arguments);
+                }
+                if name == "insert" {
+                    return self.insert_range_cells(&range, Some(object), arguments);
+                }
                 if name == "removeduplicates" {
                     return self.remove_range_duplicates(&range, Some(object), arguments);
                 }
@@ -11457,10 +11463,10 @@ impl Host for WorksheetHost<'_> {
             return self.remove_range_duplicates(&range, None, arguments);
         }
         if name == "delete" && range.view != RangeView::Areas {
-            return self.delete_range_cells(&range, arguments);
+            return self.delete_range_cells(&range, None, arguments);
         }
         if name == "insert" && range.view != RangeView::Areas {
-            return self.insert_range_cells(&range, arguments);
+            return self.insert_range_cells(&range, None, arguments);
         }
         if name == "replace" && range.view != RangeView::Areas {
             return self.replace_in_range(object, arguments);
