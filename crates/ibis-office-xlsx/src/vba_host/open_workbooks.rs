@@ -1236,7 +1236,7 @@ impl OpenWorkbooks {
                     return self.evaluate_in_workbook(book, index, &expr);
                 }
                 ("range", _) => {
-                    let areas = self.read_address(book, index, args)?;
+                    let areas = self.read_address(book, index, None, args)?;
                     self.register(book, cell_range(index, areas))?
                 }
                 _ => return Ok(None),
@@ -1495,6 +1495,10 @@ impl OpenWorkbooks {
                     }
                     ("areas", []) => self.register(book, ObjectKind::Areas(handle))?,
                     ("areas", _) => self.area_item(book, index, &areas, args)?,
+                    ("range", _) => {
+                        let relative = self.read_address(book, index, Some(area), args)?;
+                        self.register(book, cell_range(index, relative))?
+                    }
                     ("rows" | "columns", _) => self.axis(book, index, area, name, args)?,
                     ("end", _) => {
                         let cell = range_end_cell(sheet, area, args)?;
@@ -1850,11 +1854,15 @@ impl OpenWorkbooks {
         &self,
         book: ObjectHandle,
         index: usize,
+        origin: Option<CellRange>,
         args: &[Value],
     ) -> Result<Arc<[CellRange]>, HostError> {
         let address = match args {
             [Value::Text(address)] | [Value::Text(address), Value::Missing] => address,
             [Value::Object(_)] | [Value::Object(_), Value::Missing] => {
+                if origin.is_some() {
+                    return Err(HostError::new(1004, "A single relative address must be a string"));
+                }
                 return self
                     .endpoint(book, index, &args[0])
                     .map(|area| Arc::from([area]));
@@ -1865,12 +1873,21 @@ impl OpenWorkbooks {
             [first, last] => {
                 let first = self.endpoint(book, index, first)?;
                 let last = self.endpoint(book, index, last)?;
-                return Ok(Arc::from([corners(
+                let bounds = corners(
                     first.first_row.min(last.first_row),
                     first.first_column.min(last.first_column),
                     first.last_row.max(last.last_row),
                     first.last_column.max(last.last_column),
-                )]));
+                );
+                let bounds = match origin {
+                    Some(base) => super::shift_range(
+                        bounds,
+                        i64::from(base.first_row),
+                        i64::from(base.first_column),
+                    )?,
+                    None => bounds,
+                };
+                return Ok(Arc::from([bounds]));
             }
             _ => return Err(HostError::new(450, "Invalid worksheet Range arguments")),
         };
@@ -1892,9 +1909,18 @@ impl OpenWorkbooks {
             }
             return Ok(areas.into());
         }
+        if address.bytes().filter(|&b| b == b',').count() >= MAX_RANGE_AREAS {
+            return Err(HostError::new(1004, "Too many Range areas"));
+        }
         address
             .split(',')
-            .map(|part| parse_range_at(part, None))
+            .map(|part| {
+                if part.contains('#') {
+                    super::spill_address(sheet(state, index)?, part, origin)
+                } else {
+                    parse_range_at(part, origin)
+                }
+            })
             .collect()
     }
 
@@ -2505,7 +2531,7 @@ impl super::WorksheetHost<'_> {
         // as a read and write only to the resulting Range.
         let indexed = match (&kind, name) {
             (ObjectKind::Worksheet(_), "cells" | "range") => Some(name),
-            (ObjectKind::Range(..), "cells" | "item") => Some(name),
+            (ObjectKind::Range(..), "cells" | "item" | "range") => Some(name),
             _ => None,
         };
         if let Some(member) = indexed {
@@ -2688,6 +2714,69 @@ End Sub
 "#;
         let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(output.immediate_output, ["14\t15\t45", "47", "8\t27", "69\t71", "11\t69\t71"]);
+    }
+
+    #[test]
+    fn vba_relative_spills_expand_before_translation_in_both_workbooks() {
+        for owner in ["ThisWorkbook", "Workbooks.Add"] {
+            let mut document = Document::new(blank(Kind::Workbook));
+            let sheet = document.presentation().slides[0].id;
+            let source = format!(r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, r As Range
+    Set book = {owner}
+    Set ws = book.Worksheets(1)
+    ws.Range("N4").Formula2 = "=SEQUENCE(2,2)"
+    Set r = ws.Range("M3")
+    Debug.Print ws.Range("N4#").Address
+    Debug.Print r.Range("N4#").Address
+    Debug.Print r.Range("N4#:O5").Address
+    On Error Resume Next
+    Debug.Print r.Range("B2#").Address
+    Debug.Print Err.Number
+    Err.Clear
+    Debug.Print r.Range("N4:O5#").Address
+    Debug.Print Err.Number
+End Sub
+"#);
+            let run = run_workbook_macro(&mut document, sheet, &source, "Probe", &[]).unwrap();
+            assert_eq!(run.immediate_output, [
+                "$N$4:$O$5", "$Z$6:$AA$7", "$Z$6:$AA$7", "1004", "1004",
+            ], "{owner}");
+        }
+    }
+
+    #[test]
+    fn vba_added_workbook_relative_range_uses_its_first_area_for_reads_and_writes() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, r As Range
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    Set r = ws.Range("C3:D4,F7")
+    Debug.Print r.Range("C3,E5").Address
+    Debug.Print r.Range(Cell2:=ws.Range("E5"), Cell1:="A1").Address
+    Debug.Print r.Range("A1", "B2").Address
+    r.Range("B2") = 42
+    Debug.Print ws.Range("D4").Value2
+    On Error Resume Next
+    Debug.Print r.Range(ws.Range("A1")).Address
+    Debug.Print Err.Number
+    Err.Clear
+    r.Range("XFD1048576") = 99
+    Debug.Print Err.Number
+    On Error GoTo 0
+    Debug.Print ws.Range("D4").Value2
+    book.Close False
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, [
+            "$E$5,$G$7", "$C$3:$G$7", "$C$3:$D$4", "42", "1004", "1004", "42",
+        ]);
+        assert!(sheet_of_slide(&document.presentation().slides[0]).unwrap().cell(3, 3).is_none());
     }
 
     #[test]

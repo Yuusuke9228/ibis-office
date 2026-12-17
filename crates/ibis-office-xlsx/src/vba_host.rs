@@ -5729,23 +5729,8 @@ impl WorksheetHost<'_> {
         let mut sheet = None;
         let mut areas = Vec::new();
         for part in address.split(',') {
-            let (part_sheet, part_areas) = if let Some(address) = part.trim().strip_suffix('#') {
-                let anchor = parse_range_at(address, origin)?;
-                if range_count(anchor) != 1 {
-                    return Err(HostError::new(
-                        1004,
-                        "A spill address requires a single formula cell",
-                    ));
-                }
-                let sheet = self.sheet(worksheet)?;
-                let (row, column) = (anchor.first_row, anchor.first_column);
-                let spill = sheet
-                    .spills
-                    .get(&(row, column))
-                    .copied()
-                    .filter(|&area| active_spill(sheet, (row, column), area))
-                    .ok_or_else(|| HostError::new(1004, "The formula cell has no active spill"))?;
-                (worksheet, vec![spill])
+            let (part_sheet, part_areas) = if part.contains('#') {
+                (worksheet, vec![spill_address(self.sheet(worksheet)?, part, origin)?])
             } else {
                 self.resolve_address_part(worksheet, origin, part)?
             };
@@ -8277,6 +8262,43 @@ fn range_end(sheet: &Sheet, row: u32, column: u32, vertical: bool, forward: bool
             .or_else(|| (0..=first).find(|&index| visible(index)))
     };
     coordinates(target.unwrap_or(first))
+}
+
+// Excel resolves # on the source sheet before applying Range.Range's offset.
+fn spill_address(
+    sheet: &Sheet,
+    address: &str,
+    origin: Option<CellRange>,
+) -> Result<CellRange, HostError> {
+    let endpoint = |text: &str| {
+        let text = text.trim();
+        let cell = parse_cell(text.strip_suffix('#').unwrap_or(text))
+            .ok_or_else(|| HostError::new(1004, "Invalid spill endpoint"))?;
+        let key = (cell.row, cell.column);
+        if text.ends_with('#') {
+            sheet.spills.get(&key).copied()
+                .filter(|&area| active_spill(sheet, key, area))
+                .ok_or_else(|| HostError::new(1004, "The formula cell has no active spill"))
+        } else {
+            Ok(corners(cell.row, cell.column, cell.row, cell.column))
+        }
+    };
+    let area = if let Some((left, right)) = address.split_once(':') {
+        let a = endpoint(left)?;
+        let b = endpoint(right)?;
+        corners(
+            a.first_row.min(b.first_row),
+            a.first_column.min(b.first_column),
+            a.last_row.max(b.last_row),
+            a.last_column.max(b.last_column),
+        )
+    } else {
+        endpoint(address)?
+    };
+    match origin {
+        Some(base) => shift_range(area, i64::from(base.first_row), i64::from(base.first_column)),
+        None => Ok(area),
+    }
 }
 
 fn parse_range_at(address: &str, origin: Option<CellRange>) -> Result<CellRange, HostError> {

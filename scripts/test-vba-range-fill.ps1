@@ -150,6 +150,24 @@ try {
                 try {
                     $x = $source.Worksheets.Item(1)
                     $y = $middle.Worksheets.Item(1)
+                    $relative = $x.Range('C3:D4,F7')
+                    Assert-FillValue ($relative.Range('C3,E5').Address()) '$E$5,$G$7' 'relative union'
+                    Assert-FillValue ($relative.Range('A1', $x.Range('E5')).Address()) '$C$3:$G$7' 'relative mixed endpoints'
+                    Assert-FillValue ($relative.Range('A1', 'B2').Address()) '$C$3:$D$4' 'relative rectangle'
+                    $relative.Range('B2').Value2 = 42
+                    Assert-FillValue $x.Range('D4').Value2 ([double]42) 'relative destination'
+                    $x.Range('D4').ClearContents() | Out-Null
+                    $x.Range('N4').Formula2 = '=SEQUENCE(2,2)'
+                    Assert-FillValue ($x.Range('N4#').Address()) '$N$4:$O$5' 'external spill'
+                    Assert-FillValue ($x.Range('M3').Range('N4#').Address()) '$Z$6:$AA$7' 'resolve spill before offset'
+                    Assert-FillValue ($x.Range('M3').Range('N4#:O5').Address()) '$Z$6:$AA$7' 'relative spill endpoint'
+                    foreach ($addr in @('B2#', 'N4:O5#')) {
+                        $number = 0
+                        try { $null = $x.Range('M3').Range($addr) }
+                        catch [System.Runtime.InteropServices.COMException] { $number = $_.Exception.HResult -band 65535 }
+                        Assert-FillValue $number 1004 "invalid relative spill $addr"
+                    }
+                    $x.Range('N4').ClearContents() | Out-Null
                     $origin.Range('A1').Value2 = 2
                     $x.Range('A1').Value2 = 7
                     $y.Range('A1').Formula = ('=[' + $source.Name + ']' + $x.Name + '!A1*2')
