@@ -1252,6 +1252,27 @@ fn update_schema_statement(
     let Some((&verb, mut rest)) = statement.split_first() else {
         return;
     };
+    if dialect == Dialect::SqlServer && verb.eq_ignore_ascii_case("ALTER")
+        && let [schema, destination, transfer, source @ ..] = rest
+        && schema.eq_ignore_ascii_case("SCHEMA") && transfer.eq_ignore_ascii_case("TRANSFER")
+        && is_source_name(destination)
+    {
+        // Only transfer known relations in the current database. SQL Server
+        // also accepts TYPE and XML SCHEMA COLLECTION, which are separate catalogs.
+        let source = match source {
+            [kind, ":", ":", tail @ ..] if kind.eq_ignore_ascii_case("OBJECT") => tail,
+            _ => source,
+        };
+        if matches!(source, [_] | [_, ".", _])
+            && let Some((name, [])) = schema_relation_name(source)
+            && let Some((original, _)) = tables.get(&name.to_lowercase())
+        {
+            let basename = original.rsplit('.').next().unwrap_or(original);
+            let moved = format!("{}.{basename}", identifier_text(destination));
+            move_schema_relation(tables, &name.to_lowercase(), moved);
+        }
+        return;
+    }
     if dialect == Dialect::MySql && verb.eq_ignore_ascii_case("RENAME")
         && let [table, pairs @ ..] = rest
         && table.eq_ignore_ascii_case("TABLE")
@@ -4486,6 +4507,25 @@ q = "SELECT d.""Col""""A"" FROM ""Sales""""Rows"" d""#;
         let source = format!("cn = \"Provider=MSOLEDBSQL;\"\nq = \"{edits} SELECT i.q FROM items i\"");
         let caret = source.find("i.q ").unwrap() + 3;
         assert_eq!(super::complete_with_schema(&source, caret, &catalog).unwrap().1, [("qty".into(), SuggestionKind::Column)]);
+    }
+
+    #[test]
+    fn vba_sql_server_transfer_preserves_column_completion_and_rejects_collisions() {
+        let tables = super::imported_table_schema(
+            "CREATE TABLE raw.orders (id INT, price INT); CREATE TABLE old.orders (code INT);",
+        );
+        let sql = "ALTER SCHEMA [sales data] TRANSFER OBJECT::raw.orders;";
+        let moved = super::batch_table_schema(sql, &tables, super::Dialect::SqlServer);
+        assert_eq!(moved["sales data.orders"].1, ["id", "price"]);
+        assert!(!moved.contains_key("raw.orders"));
+        assert_eq!(super::batch_table_schema(sql, &tables, super::Dialect::Access).as_ref(), &tables);
+        for invalid in [
+            "ALTER SCHEMA old TRANSFER raw.orders;",
+            "ALTER SCHEMA archive TRANSFER TYPE::raw.orders;",
+            "ALTER SCHEMA archive TRANSFER raw.orders extra;",
+        ] {
+            assert_eq!(super::batch_table_schema(invalid, &tables, super::Dialect::SqlServer).as_ref(), &tables);
+        }
     }
 
     #[test]
