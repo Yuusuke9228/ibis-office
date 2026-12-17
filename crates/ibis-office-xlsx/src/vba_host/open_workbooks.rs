@@ -2713,6 +2713,30 @@ End Sub
     }
 
     #[test]
+    fn vba_linked_iteration_refreshes_a_circular_spill_tail() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim dst As Workbook, src As Workbook
+    Set dst = Workbooks.Add
+    Set src = Workbooks.Add
+    Application.Iteration = True
+    Application.MaxIterations = 100
+    Application.MaxChange = 0.00000001
+    dst.Worksheets(1).Range("K1").Formula2 = "=SEQUENCE(2,1,('[" & src.Name & "]Sheet1'!K1+6)/2,1)"
+    src.Worksheets(1).Range("K1").Formula = "=('[" & dst.Name & "]Sheet1'!K2+2)/2"
+    Application.Calculate
+    Debug.Print Round(dst.Worksheets(1).Range("K2").Value2, 6)
+    Debug.Print Round(dst.Worksheets(1).Range("K1").Value2, 6)
+    Debug.Print Round(src.Worksheets(1).Range("K1").Value2, 6)
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["6", "5", "4"]);
+    }
+
+    #[test]
     fn vba_reciprocal_links_refresh_when_only_the_spill_tail_changes() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;

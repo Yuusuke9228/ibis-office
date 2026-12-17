@@ -189,6 +189,12 @@ try {
                     Assert-FillValue ([math]::Round($x.Range('K1').Value2, 6)) ([double]4) 'circular source'
                     $x.Range('K1').ClearContents() | Out-Null
                     $sheet.Range('K1').ClearContents() | Out-Null
+                    $sheet.Range('K1').Formula2 = ('=SEQUENCE(2,1,([' + $source.Name + ']' + $x.Name + '!K1+6)/2,1)')
+                    $x.Range('K1').Formula = ('=([' + $sheet.Parent.Name + ']' + $sheet.Name + '!K2+2)/2')
+                    $excel.Calculate()
+                    Assert-FillValue ([math]::Round($sheet.Range('K1').Value2, 6)) ([double]5) 'iterative spill anchor'
+                    Assert-FillValue ([math]::Round($sheet.Range('K2').Value2, 6)) ([double]6) 'iterative spill tail'
+                    Assert-FillValue ([math]::Round($x.Range('K1').Value2, 6)) ([double]4) 'iterative spill consumer'
 
                 } finally {
                     $source.Close($false)
