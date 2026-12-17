@@ -1989,6 +1989,10 @@ fn members(kind: Kind) -> &'static [Member] {
                     property("Visible", "Boolean"),
                     property("Tag", "String"),
                     property("ShowModal", "Boolean"),
+                    member("Picture", Picture),
+                    property("PictureSizeMode", "fmPictureSizeMode"),
+                    property("PictureAlignment", "fmPictureAlignment"),
+                    property("PictureTiling", "Boolean"),
                     member("Font", StdFont),
                     property("Caption", "String"),
                     property("Name", "String"),
@@ -7092,6 +7096,21 @@ End Sub
                 ("Second".into(), source.find("Second").unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn vba_form_background_completion_resolves_display_options_and_picture_metrics() {
+        let form = "Sub Main()\nDim dialog As MSForms.UserForm\nDebug.Print dialog.";
+        for (suffix, expected) in [
+            ("Picture.Wi", "Width"),
+            ("Picture.He", "Height"),
+            ("Picture.Ty", "Type"),
+            ("PictureA", "PictureAlignment"),
+            ("PictureS", "PictureSizeMode"),
+            ("PictureT", "PictureTiling"),
+        ] {
+            assert_eq!(labels(&format!("{form}{suffix}")), [expected]);
+        }
     }
 
     #[test]
