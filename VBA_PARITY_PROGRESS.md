@@ -1,5 +1,31 @@
 # VBA parity progress
 
+## Seven-gate regression, 18 December 2026
+
+The original seven checks consist of Format / Format$ (b202d839), reference binding (3-1),
+workbook and Range behavior (3-2), UserForm (4-1), editor and debugger (4-3), and the two
+verification checks C-2 and 5-3. Passing the probes does not imply complete Excel parity.
+The additional scope listed under Further compatibility work below still applies.
+
+- 852d9360 adds Range.Range in other workbooks and corrects spill resolution in both hosts.
+  With N4 containing SEQUENCE(2,2), M3.Range("N4#") is Z6:AA7 whereas M3.Range("B2#")
+  raises 1004. Resolve the original spill first, then translate its rectangle.
+- 968db135 exposes form picture options and Picture.Width, Height and Type in completion.
+- 20e45bcd fixes an early-morning failure reproduced in the Mac test process.
+  Application.Wait(Now - 1) raised 1004 before worksheet clock initialization. Wait and
+  Now now share the VBA local clock. The over-budget error remains intentional.
+- Fresh Windows Excel run of scripts/test-vba-range-fill.ps1 (Fill151) passed 79 checks
+  including the four relative range results, five spill cases and both past/current waits.
+- The first Mac filter run (mac149-filter) had one failure in Application.Wait.
+  After the fix, mac152-filter passed 1110 and mac152-all passed 1269, with 48 ignored
+  in each. mac152-both passed 1317 per saved Excel profile including the 48, zero ignored.
+  mac149-vba passed 434 and strict Clippy passed. No runtime crate sources changed afterward.
+- Windows ARM64 lang152 passed 379 and full152 passed 1380 with zero failures or skips.
+  Both desktop binaries built (app152 and winapp153). These are debug builds with reduced
+  XLSX debug information and stripped Windows executable symbols to limit disk use.
+  Native GUI focus and the full set of Excel workbooks were not regenerated on 18 December.
+  The saved profiles reuse the previous captures. Logs are local under target/native-fd37.
+
 ## Six-gate verification, 17 December 2026
 
 Implementation through 3fff433b, with the gate records in 2fa226d2 and 8a2bc99c.
