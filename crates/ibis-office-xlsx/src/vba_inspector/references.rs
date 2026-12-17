@@ -301,12 +301,31 @@ pub(super) fn inspect_registered_types(
             .ok_or_else(|| format!("Type {type_name} was not found in the selected library"))?;
         (result, member)
     } else {
-        let (type_name, member) = project_browser_query(type_name, |name| {
-            parsed.entries.iter().any(|entry| {
-                matches!(entry.kind, 0x0d | 0x2f)
-                    && entry.name.as_deref().is_none_or(|alias| alias.is_empty() || reference_names_match(alias, name))
-            })
-        })?;
+        // A nameless reference is not a wildcard qualifier. Only resolve
+        // its registered name when a two-part browser query is ambiguous.
+        let mut qualifier = false;
+        if let Some((prefix, suffix)) = type_name.split_once('.')
+            && !suffix.contains('.') && !prefix.is_empty() && !suffix.is_empty()
+        {
+            let entries = || parsed.entries.iter().filter(|entry| matches!(entry.kind, 0x0d | 0x2f));
+            qualifier = entries().any(|entry| entry.name.as_deref()
+                .is_some_and(|alias| reference_names_match(alias, prefix)));
+            if !qualifier {
+                for entry in entries().filter(|entry| entry.name.as_deref().is_none_or(str::is_empty)) {
+                    let Some(id) = entry.catalog_identity() else { continue };
+                    if entry.record.is_empty() && registered_windows::unregistered_host(&id) {
+                        continue;
+                    }
+                    let name = registered_windows::registered_name(id)
+                        .map_err(|error| format!("{}: {error}", entry.label()))?;
+                    if reference_names_match(&name, prefix) {
+                        qualifier = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let (type_name, member) = project_browser_query(type_name, |_| qualifier)?;
         let result = find_registered_type(
             &parsed.entries,
             type_name,

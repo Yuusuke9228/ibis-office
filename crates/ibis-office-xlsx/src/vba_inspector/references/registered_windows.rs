@@ -45,7 +45,7 @@ pub(super) fn inspect_matching(
     let id = library_identity(&library)?;
     let documentation_name = |index| library_documentation_name(&library, index);
     let library_name = documentation_name(-1)?;
-    if expected_library_name.is_some_and(|expected| !expected.eq_ignore_ascii_case(&library_name)) {
+    if expected_library_name.is_some_and(|expected| !super::reference_names_match(expected, &library_name)) {
         return Ok(None);
     }
     let mut result = format!("{library_name} {}.{}\n{path}", id.major, id.minor);
@@ -61,7 +61,7 @@ pub(super) fn inspect_matching(
     } else {
         for index in 0..count.min(4096) {
             let name = documentation_name(index as i32)?;
-            if name.eq_ignore_ascii_case(type_name) {
+            if super::reference_names_match(&name, type_name) {
                 let info =
                     unsafe { library.GetTypeInfo(index) }.map_err(|error| error.to_string())?;
                 result.push_str(&format!("\n\n{name}\n"));
@@ -132,9 +132,20 @@ pub(super) fn registered_path(library: &LibraryId<'_>) -> Result<(GUID, String),
 fn load_library(library: LibraryId<'_>) -> Result<(ITypeLib, String), String> {
     let (guid, path) = registered_path(&library)?;
     // Loading registered type metadata does not instantiate its COM classes.
-    let library = unsafe { LoadRegTypeLib(&guid, library.major, library.minor, library.lcid) }
+    let loaded = unsafe { LoadRegTypeLib(&guid, library.major, library.minor, library.lcid) }
         .map_err(|error| format!("Type library load: {error}"))?;
-    Ok((library, path))
+    let actual = library_identity(&loaded)?;
+    // LoadRegTypeLib may select a newer minor version within this major.
+    if actual.guid != guid.to_u128() || actual.major != library.major || actual.minor < library.minor {
+        return Err("The registered type library does not match the requested identity".into());
+    }
+    Ok((loaded, path))
+}
+
+pub(super) fn registered_name(library: LibraryId<'_>) -> Result<String, String> {
+    let _apartment = Apartment::enter().map_err(|error| error.to_string())?;
+    let (loaded, _) = load_library(library)?;
+    library_documentation_name(&loaded, -1)
 }
 
 fn library_documentation_name(library: &ITypeLib, index: i32) -> Result<String, String> {
@@ -1185,6 +1196,13 @@ mod tests {
             minor: 0,
             lcid: 0,
         };
+        let registered = super::registered_name(scripting()).unwrap();
+        assert_eq!(registered, "Scripting");
+        let resolve = |query| super::super::project_browser_query(query, |name| {
+            super::super::reference_names_match(name, &registered)
+        });
+        assert_eq!(resolve("Dictionary.Count").unwrap(), ("Dictionary", Some("Count")));
+        assert_eq!(resolve("Scripting.Dictionary").unwrap(), ("Scripting.Dictionary", None));
         assert!(
             super::inspect_matching(scripting(), Some("Foreign"), "CompareMethod", 0)
                 .unwrap()
