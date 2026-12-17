@@ -2218,20 +2218,62 @@ impl super::WorksheetHost<'_> {
             }
         }
         let linked = !pending.is_empty();
-        while !pending.is_empty() {
-            let next = pending.iter().position(|(_, _, dependencies)| {
-                !pending.iter().any(|(owner, _, _)| dependencies.contains(owner))
-            }).ok_or_else(|| HostError::new(1004, "Circular links between added workbooks"))?;
-            let (index, roots, dependencies) = pending.remove(next);
+        // A cycle in the workbook graph does not imply a circular cell
+        // formula. A source can read a result into an unrelated column.
+        let caller = self.staged.presentation();
+        let calculate = |index: usize, roots: &[(usize, u32, u32)],
+                         dependencies: &std::collections::BTreeSet<usize>,
+                         models: &mut [Arc<Presentation>]| -> Result<(), HostError> {
             let mut target = models[index].as_ref().clone();
-            let mut sources = vec![(self.book_name.as_str(), Path::new(self.book_path.as_deref().unwrap_or(&self.book_name)), self.staged.presentation())];
-            for owner in dependencies {
+            let path = Path::new(self.book_path.as_deref().unwrap_or(&self.book_name));
+            let mut sources = vec![(self.book_name.as_str(), path, caller)];
+            for &owner in dependencies {
                 let state = &books[owner].1;
                 sources.push((state.name.as_str(), state.path.as_path(), models[owner].as_ref()));
             }
-            ibis_doc_model::sheet_command::calculate_open_links(&mut target, &roots, &sources)
+            ibis_doc_model::sheet_command::calculate_open_links(&mut target, roots, &sources)
                 .map_err(|error| HostError::new(1004, error.to_string()))?;
             models[index] = Arc::new(target);
+            Ok(())
+        };
+        while let Some(next) = pending.iter().position(|(_, _, dependencies)| {
+            !pending.iter().any(|(owner, _, _)| dependencies.contains(owner))
+        }) {
+            let (index, roots, dependencies) = pending.remove(next);
+            calculate(index, &roots, &dependencies, &mut models)?;
+        }
+        if !pending.is_empty() {
+            let linked_cells = pending.iter().map(|(_, roots, _)| roots.len()).sum::<usize>();
+            let mut stable = false;
+            // An acyclic path can cross at most one boundary per linked
+            // formula, plus a final pass to establish stability.
+            for _ in 0..=linked_cells.min(128) {
+                budget = budget.checked_sub(linked_cells)
+                    .ok_or_else(|| HostError::new(28, "Linked formula budget exceeded"))?;
+                let mut changed = false;
+                for (index, roots, dependencies) in &pending {
+                    let before = models[*index].clone();
+                    calculate(*index, roots, dependencies, &mut models)?;
+                    for &(tab, row, column) in roots {
+                        let result = |model: &Presentation| {
+                            let id = model.workbook.as_ref()?.sheets.get(tab)?.worksheet_id()?;
+                            let sheet = ibis_doc_model::sheet_calc::worksheet_by_id(model, id)?;
+                            Some(sheet.cell(row, column)?.value.clone())
+                        };
+                        if result(&before) != result(&models[*index]) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if !changed {
+                    stable = true;
+                    break;
+                }
+            }
+            if !stable {
+                return Err(HostError::new(1004, "Linked workbook calculation did not converge"));
+            }
         }
         for ((_, state), model) in books.iter_mut().zip(models) {
             state.model = model;
@@ -2610,18 +2652,20 @@ Sub Probe()
     c.Range("A1").Formula = "='[" & midBook.Name & "]Sheet1'!A1+1"
     c.Range("B1").Formula = "=A1*3"
     Debug.Print b.Range("A1").Value2, c.Range("A1").Value2, c.Range("B1").Value2
+    a.Range("C1").Formula = "='[" & dest.Name & "]Sheet1'!B1+2"
+    Debug.Print a.Range("C1").Value2
     a.Range("A1").Value2 = 4
     Debug.Print b.Range("A1").Value2, c.Range("B1").Value2
     a.Range("A1").Formula = "='[" & ThisWorkbook.Name & "]Sheet1'!A1+1"
     ThisWorkbook.Activate
     Range("A1").Value2 = 10
-    Debug.Print c.Range("B1").Value2
+    Debug.Print c.Range("B1").Value2, a.Range("C1").Value2
     Application.CalculateFull
-    Debug.Print a.Range("A1").Value2, c.Range("B1").Value2
+    Debug.Print a.Range("A1").Value2, c.Range("B1").Value2, a.Range("C1").Value2
 End Sub
 "#;
         let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
-        assert_eq!(output.immediate_output, ["14\t15\t45", "8\t27", "69", "11\t69"]);
+        assert_eq!(output.immediate_output, ["14\t15\t45", "47", "8\t27", "69\t71", "11\t69\t71"]);
     }
 
     #[test]

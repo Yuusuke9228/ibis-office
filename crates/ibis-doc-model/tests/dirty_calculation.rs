@@ -490,3 +490,41 @@ fn external_batch_rejects_invalid_anchors_before_releasing_children() {
         assert!(cell(&doc, sheet, 1, 0).is_none());
     }
 }
+
+#[test]
+fn attached_workbook_calculation_keeps_formula_coordinates_and_caches_local() {
+    use ibis_doc_model::sheet_calc::BookView;
+    use ibis_doc_model::sheet_command::calculate_open_links;
+    use std::path::Path;
+
+    let (mut source, source_id) = workbook();
+    let (mut dest, dest_id) = workbook();
+    let write = |doc: &mut Document, sheet, first: &str, second: &str| {
+        doc.execute(vec![Command::Sheet(SheetCommand::SetCells {
+            sheet,
+            edits: [first, second].into_iter().enumerate().map(|(column, formula)| CellEdit {
+                row: 0,
+                column: column as u32,
+                input: CellInput::Formula(formula.into()),
+            }).collect(),
+        })]).unwrap();
+    };
+    write(&mut source, source_id, "6*7", "A1+3");
+    write(&mut dest, dest_id, "'[Source.xlsx]Sheet1'!B1+1", "A1*2");
+    let path = Path::new("Source.xlsx");
+    let mut model = dest.presentation().clone();
+    let mut view = BookView::new(&model);
+    view.attach_open_workbook("Source.xlsx", path, source.presentation());
+    assert_eq!(view.formula_cells(), [(0, 0, 0), (0, 0, 1)]);
+    let original = source.presentation().clone();
+    calculate_open_links(
+        &mut model, &[(0, 0, 0)], &[("Source.xlsx", path, source.presentation())],
+    ).unwrap();
+    assert_eq!(sheet_of(&model, dest_id).cell(0, 1).unwrap().value, CellValue::Number(92.0));
+    assert!(source.presentation() == &original);
+    write(&mut source, source_id, "5*7", "A1+3");
+    calculate_open_links(
+        &mut model, &[(0, 0, 0)], &[("Source.xlsx", path, source.presentation())],
+    ).unwrap();
+    assert_eq!(sheet_of(&model, dest_id).cell(0, 1).unwrap().value, CellValue::Number(78.0));
+}

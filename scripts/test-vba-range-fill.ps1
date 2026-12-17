@@ -157,6 +157,8 @@ try {
                     Assert-FillValue $y.Range('A1').Value2 ([double]14) 'middle workbook'
                     Assert-FillValue $sheet.Range('A1').Value2 ([double]15) 'linked destination'
                     Assert-FillValue $sheet.Range('B1').Value2 ([double]45) 'local dependent'
+                    $x.Range('C1').Formula = ('=[' + $book.Name + ']' + $sheet.Name + '!B1+2')
+                    Assert-FillValue $x.Range('C1').Value2 ([double]47) 'return link without a cell cycle'
                     $x.Range('A1').Value2 = 4
                     Assert-FillValue $y.Range('A1').Value2 ([double]8) 'updated middle workbook'
                     Assert-FillValue $sheet.Range('B1').Value2 ([double]27) 'updated destination'
@@ -164,7 +166,9 @@ try {
                     $caller.Activate()
                     $origin.Range('A1').Value2 = 10
                     Assert-FillValue $sheet.Range('B1').Value2 ([double]69) 'automatic across four books'
+                    Assert-FillValue $x.Range('C1').Value2 ([double]71) 'automatic return link'
                     $excel.CalculateFull()
+                    Assert-FillValue $x.Range('C1').Value2 ([double]71) 'recalculated return link'
                     Assert-FillValue $x.Range('A1').Value2 ([double]11) 'source after full calculation'
                     Assert-FillValue $sheet.Range('B1').Value2 ([double]69) 'full across four books'
                 } finally {
