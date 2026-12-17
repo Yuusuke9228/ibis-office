@@ -1,0 +1,5 @@
+formula	result	changed
+FIND("b","😀abc")	4	3
+SEARCH("B","😀abc")	4	3
+FIND("z","😀abc")	#VALUE!	#VALUE!
+SEARCH("a","😀abc",3)	3	#VALUE!

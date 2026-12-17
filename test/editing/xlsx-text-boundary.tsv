@@ -1,0 +1,13 @@
+formula	result
+LEN(TEXTBEFORE("abXcdXef","X",1,0,0))	2
+LEN(TEXTBEFORE("abXcdXef","x",-1,1,0))	5
+LEN(TEXTBEFORE("abXcdXef","x",1,0,0))	#N/A
+LEN(TEXTBEFORE("abXcdXef","z",1,0,1))	8
+LEN(TEXTBEFORE("abXcdXef","X",3,0,1))	8
+LEN(TEXTBEFORE("abXcdXef","X",0,0,0))	#VALUE!
+LEN(TEXTAFTER("abXcdXef","X",1,0,0))	5
+LEN(TEXTAFTER("abXcdXef","x",-1,1,0))	2
+LEN(TEXTAFTER("abXcdXef","x",1,0,0))	#N/A
+LEN(TEXTAFTER("abXcdXef","z",1,0,1))	0
+LEN(TEXTAFTER("abXcdXef","X",3,0,1))	0
+LEN(TEXTAFTER("abXcdXef","X",0,0,0))	#VALUE!

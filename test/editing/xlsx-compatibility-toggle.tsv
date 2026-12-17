@@ -1,0 +1,5 @@
+formula	type	result	changed
+LEN("😀")	N	2	1
+SEQUENCE(LEN("😀"))	N	1;2	1
+MID("😀abc",3,1)	T	a	b
+REPLACE("😀abc",3,1,"X")	T	😀Xbc	😀aXc

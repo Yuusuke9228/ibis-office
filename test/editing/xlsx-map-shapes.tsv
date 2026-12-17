@@ -1,0 +1,4 @@
+formula	result
+MAP({1;2},{10,20},LAMBDA(x,y,x+y))	11,#N/A;#N/A,#N/A
+MAP({1,2;3,4},J10,LAMBDA(x,y,x+y))	6,#N/A;#N/A,#N/A
+MAP({1,2},{3,4},LAMBDA(x,y,x+y))	4,6
