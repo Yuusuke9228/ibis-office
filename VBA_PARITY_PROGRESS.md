@@ -1,6 +1,47 @@
 # VBA parity progress
 
-## Open work by subsystem (17 December)
+## Six-gate verification, 17 December 2026
+
+Implementation through 3fff433b, with the gate records in 2fa226d2 and 8a2bc99c.
+The four implementation gates and two final checks below have test evidence for their specified cases.
+The earlier checkpoints are retained in chronological context. Other Excel APIs, third-party
+servers, exact UI animation timing and untested interaction sequences are not certified by these runs.
+
+Local logs and disposable workbooks are under `target/native-fd37/` and are not committed.
+The first Windows run was interrupted during an OS update. Its incomplete full124 log is excluded.
+
+| Command or native workload | Result | Evidence |
+| --- | --- | --- |
+| `cargo test --locked -p ibis-vba` | 434 passed, 0 failed, 0 ignored | mac139-vba.log |
+| `cargo clippy --locked -p ibis-vba --all-targets -- -D warnings` | exit 0 | mac139-clippy.log |
+| `cargo test --locked -p ibis-office-xlsx --lib vba_` | 1106 passed, 0 failed, 48 ignored | mac139-filter.log |
+| `cargo test --locked -p ibis-office-xlsx --lib` | 1265 passed, 0 failed, 48 ignored | mac139-all.log |
+| Captured Mac and Windows profiles on Mac, including all 48 | 1313 passed each, 0 failed or ignored | mac139-both.log |
+| Windows 11 ARM64 VBA and XLSX library binaries | 379 and 1376 passed, 0 failed or ignored | lang143.log, full143.log, exit143.txt |
+| Desktop focus in two Windows GPUI windows | 1 passed, exit 0 | Focus140.log |
+| `cargo build --locked -p ibis-office-app` and LLVM-MinGW Windows ARM64 build | both exit 0, existing build warnings | mac139-build.log, winapp139.log |
+| Fresh Windows Excel and Automation checks | 68 range checks, three COM servers and three saved workbooks | Fill134, External141, Bg135, Axis137, Controls142 logs |
+
+### Reproduce the new comparisons
+
+Use a fresh absolute XLSM output path per row and a separate copy for Excel. Set the generation
+variable for the named XLSX library test only. Run the indicated macro in the generated copy
+in an isolated Windows Excel instance, save and close it. Unset the generation variable and rerun
+the same test with the Excel-saved path in the result variable. Use the full variable names below.
+
+| XLSX test | Generation variable | Macro | Result variable |
+| --- | --- | --- | --- |
+| vba_named_axis_dispatch_native_probe | IBIS_VBA_AXIS_PATH | ProbeAxes | IBIS_VBA_AXIS_RESULT |
+| vba_form_background_native_roundtrip | IBIS_VBA_FORM_BACKGROUND_PATH | ProbeNewForm | IBIS_VBA_FORM_BACKGROUND_RESULT |
+| vba_excel_loads_each_new_standard_form_control | IBIS_VBA_STANDARD_CONTROLS_PROBE_PATH | Auto_Open | IBIS_VBA_NAMED_FORM_TYPE_EXCEL_RESULT |
+
+The new capture runner options are `--axis-windows WinAxis137.xlsm --background-windows WinBackground135.xlsm`.
+The 18-cell WinControls142.xlsm check also ran separately on Mac and in full143 on Windows.
+Run `scripts/test-vba-range-fill.ps1` and `scripts/test-vba-external-dispatch.ps1` on Windows.
+Run the desktop focus command in the Windows regression section below on its own interactive desktop.
+The capture profiles overlap the default runs. They are not additional unique test counts.
+
+## Further compatibility work by subsystem (17 December)
 
 The [acceptance gates](#current-acceptance-gates) and phase checkboxes below remain authoritative.
 For reproducible comparisons from an existing fixture directory run
@@ -11,9 +52,9 @@ They read results saved by Excel, and do not launch Excel.
 | --- | --- | --- |
 | [Format](#phase-1--language-runtime) | Native percentage affixes, compound month names, weekday and Gregorian era fields, narrow macOS calendar symbols, four macOS hour cycles and Windows system Medium Date via Automation | Recorded Format gate passed in b202d839. Further unusual masks and OS profiles remain outside the measured set. |
 | [References](#phase-3--workbook-host-and-automation) | Identity and version checks, portable constants, typed MSXML nodes, same-library and exact cross-library return graphs and inherited Automation names and aliases | Additional third-party type libraries, COM lifetime stress tests and server-specific contracts |
-| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add, inserted sheets, cross-book Copy/PasteSpecial, formatting, clearing, CSE and dynamic formulas in added books, deferred editor Save and new XLSX exports | Additional cross-book writes and mixed circular spill graphs |
-| [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases, dormant class graphs, local events, portable collections and five caption controls with designer picture placement | Additional computed targets, live object state and picture behavior |
-| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets, computed form names and modal arguments, direct enum searches, SQL SELECT modifiers and single-prompt step selection | Additional symbol coverage, schema completion and native shortcut coverage |
+| [Workbook](#phase-3--workbook-host-and-automation) | Mixed native and VBA iteration, chained spill readers, Workbooks.Add, inserted sheets, cross-book Copy/PasteSpecial, formatting, clearing, CSE and dynamic formulas in added books, deferred editor Save and new XLSX exports | Additional cross-book write paths and larger spill graphs beyond the reciprocal tail probe |
+| [Forms](#phase-4--forms-projects-and-editor) | Locked choice and list controls, instance-owned repeat, hidden modal instances, module aliases, dormant class graphs, local events, portable collections and five caption controls with designer picture placement | Further dynamic targets, object combinations and visual rendering beyond the background and control probes |
+| [Editor](#phase-4--forms-projects-and-editor) | Live event stops and steps, reference constants, XML chains, typed local callback targets, computed form names and modal arguments, direct enum searches, SQL SELECT modifiers and single-prompt step selection | Additional symbol kinds, remote database catalogs and native shortcuts beyond the tested sequences |
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
@@ -371,7 +412,7 @@ conditional compilation, scientific notation and date styles were also included.
 - [x] **A-3. Independent editor windows.** The Project Explorer, module Properties, source editor and output can open in native windows and return to their original docking locations or to any edge of the editor using the native window menu. Floating panes have a drag handle for dropping at an editor edge on the same display. Rust covers conversion between the source and destination content views when their native title bars differ. Returning a pane now reveals a closed dock, selects its tab and restores keyboard focus. The macOS test app verified all four floating panes, code entry immediately after redocking and dragging Project Explorer into the right edge from its native window. The Properties pane edits VBA module descriptions in docked and floating mode. The XLSM copy round trip preserves other module streams and user code drafts, supports Japanese and quoted text, and rejects unsupported project encodings. The macOS test app saved a Japanese description containing quotes from the floating Properties pane. Rust reopened the saved XLSM and verified the description, standard macro and existing UserForm. Standard and class module-name editing passed a Windows Excel save and ibisOffice reopen comparison. Windows 11 ARM64 verified all four independent windows in the desktop build containing 3aac3304. The Explorer and Properties returned via their own buttons. The Output drag handle moved the native window into the right dock. Closing the code window from its native title bar restored the editor and its keyboard focus: the comment typed before close and the suffix typed immediately afterwards were saved together. The fixture-backed regression reopened the GUI-saved copy and checked the full comment, original entry point and UserForm. Evidence: `target/vba-gates-14/forms4/FourPaneWindowsCloseFocus.xlsm` and `four-pane-readback.log` (`IBIS_VBA_NATIVE_PANE_SAVE`).
   - [x] **macOS native pane actions.** Open all four panes independently, select a module from the detached Explorer and retain an unsaved edit when redocking the source editor.
 - [x] **C-1. Automated Excel comparison.** A generated Windows XLSM saved 38 result cells covering typed arrays, ParamArray, constants, enums, fixed strings, Static, CVErr, computed branches, legacy array formulas, format pictures and workbook/sheet event order. The automated readback matched all 38 in Rust. The Japanese Medium Date formatter now follows the measured Windows and macOS conventions. Additional compatibility checks remain tracked by their individual gates.
-- [ ] **C-2. Final verification.** The complete suite, strict VBA Clippy and the desktop build must pass after the remaining phases are implemented and compared.
+- [x] **C-2. Final verification.** The complete suite, strict VBA Clippy and the desktop build must pass after the remaining phases are implemented and compared.
 
 ## Phase 1 — Language runtime
 
@@ -658,7 +699,7 @@ providers within one procedure retain generic completions.
 
 - [x] **5-1. Integrated Windows Excel probe.** Cover typed array returns, ParamArray, constants, Enum, fixed strings, Static, CVErr, Eqv, Left, computed branches, IIf, TimeSerial across midnight, early/negative worksheet dates, Currency writes, one-dimensional and multi-area writes, locale searches, Mid assignment, external addresses, SelectionChange and Calculate. `language_parity.bas` now covers the standalone language cases. The read-only worksheet_range_parity.bas probe covers named endpoints, Range.Item, multi-area indexing, R1C1 and external addresses, named Intersect arguments and worksheet boundary errors. Rust verifies both probes. The worksheet_array_parity.bas and worksheet_dates_parity.bas probes cover row arrays, discontiguous writes, worksheet dates, and Currency writes. `worksheet_events_parity.bas` and its worksheet/workbook code snippets cover selection and explicit calculation in the Rust suite. `windows_excel_parity_suite.bas` dispatches the companion cases and records the start and end of each run. Rust exercises the integrated Union, ByRef and SelectionChange cases and unknown-case handling. Windows execution remains tracked in 5-3.
 - [x] **5-2. Existing test and lint issues.** The XLSX row-fit test uses a checked-in minimal XLSX fixture with the same border and merged-font assertions. Named approximation coefficients no longer stop Clippy in ibis-calc. The ibis-vba Clippy run has no warnings; XLSX Clippy reaches a separate existing min_max error in ibis-odf.
-- [ ] **5-3. Final suite and instructions.** Run all required commands successfully, compare on Windows Excel, and record evidence and probe instructions.
+- [x] **5-3. Final suite and instructions.** Run all required commands successfully, compare on Windows Excel, and record evidence and probe instructions.
 
 ## Verification and resumption
 
