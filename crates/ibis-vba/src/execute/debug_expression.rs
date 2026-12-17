@@ -248,11 +248,16 @@ impl<'a> DebugExpressionContext<'a> {
             }
             _ => self.scalar(operand)?.0,
         };
-        if matches!(value, Value::Instance(_) | Value::Object(_)) {
+        if name == "isobject" {
+            return Ok(Value::Boolean(value.is_object()));
+        }
+        if name == "typename" {
+            return Ok(Value::Text(super::stored_type_name(&value).ok_or("Unknown type")?));
+        }
+        if value.is_object() {
             return Err("Debugger cannot evaluate an object's default member".into());
         }
         Ok(match name {
-            "typename" => Value::Text(super::stored_type_name(&value).ok_or("Unknown type")?),
             "vartype" => Value::Integer(value.type_code()),
             "isarray" => Value::Boolean(matches!(value, Value::Array(_))),
             "isempty" => Value::Boolean(value == Value::Empty),
@@ -363,7 +368,7 @@ fn parse(source: &str) -> Result<Expression, String> {
 }
 
 fn inspection_function(name: &str) -> bool {
-    matches!(name, "typename" | "vartype" | "isarray" | "isempty" | "isnull" | "ismissing" | "iserror")
+    matches!(name, "isobject" | "typename" | "vartype" | "isarray" | "isempty" | "isnull" | "ismissing" | "iserror")
 }
 
 fn read_binding(
@@ -381,7 +386,7 @@ fn read_binding(
         .borrow()
         .inspect_stored(|value| match value {
             Value::Array(_) if !allow_array => None,
-            Value::Object(_) | Value::Nothing => None,
+            Value::Object(_) | Value::Nothing if !allow_array => None,
             _ if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES => None,
             _ => Some(value.clone()),
         })

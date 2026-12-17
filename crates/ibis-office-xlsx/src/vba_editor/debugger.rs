@@ -1670,7 +1670,7 @@ End Sub"#;
     fn vba_debugger_inspects_local_array_elements_without_calls_or_side_effects() {
         let document = Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
-        let code = "Sub Main()\nDim values(-2 To -1, 5 To 6) As Integer\nDim item As Variant\nitem = Array(42)\nvalues(-2, 6) = 9\nDebug.Print values(-2, 6)\nEnd Sub\nFunction SideEffect() As Long\nDebug.Print 99\nSideEffect = -2\nEnd Function";
+        let code = "Sub Main()\nDim values(-2 To -1, 5 To 6) As Integer\nDim item As Variant, absent As Object, live As Object\nitem = Array(42)\nSet live = ActiveSheet\nvalues(-2, 6) = 9\nDebug.Print values(-2, 6)\nEnd Sub\nFunction SideEffect() As Long\nDebug.Print 99\nSideEffect = -2\nEnd Function";
         let (mut run, updates) = start(
             document,
             sheet,
@@ -1678,7 +1678,7 @@ End Sub"#;
             code.into(),
             "Main".into(),
             DebugSettings::default(),
-            Launch::RunToLine(None, 6),
+            Launch::RunToLine(None, 7),
         )
         .unwrap();
         let next = || updates.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1702,6 +1702,10 @@ End Sub"#;
             ("VBA.TypeName(values)", "\"Integer()\""),
             ("VarType(values)", "8194"),
             ("IsArray(item)", "True"),
+            ("IsObject(item)", "False"),
+            ("VBA.IsObject(absent)", "True"),
+            ("TypeName(absent)", "\"Nothing\""),
+            ("IsObject(live)", "True"),
             ("IsArray(item(0))", "False"),
             ("IsEmpty(Empty)", "True"),
             ("IsNull(Null)", "True"),
@@ -1719,7 +1723,7 @@ End Sub"#;
                 matches!(next(), DebugMessage::Expression { result: Err(error), .. } if error.starts_with("VBA error 9"))
             );
         }
-        for expression in ["IsArray(SideEffect())", "TypeName(item(0), 1)", "VarType(Unknown)"] {
+        for expression in ["VarType(live)", "IsObject(SideEffect())", "IsArray(SideEffect())", "TypeName(item(0), 1)", "VarType(Unknown)"] {
             assert!(run.evaluate(expression.into()));
             assert!(matches!(next(), DebugMessage::Expression { result: Err(_), .. }));
         }
