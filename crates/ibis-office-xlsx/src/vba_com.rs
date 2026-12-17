@@ -771,6 +771,20 @@ fn dictionary_member_flags(name: &str) -> Option<DISPATCH_FLAGS> {
 // of the reported IDispatch. Only follow value aliases while TYPEATTR is
 // borrowed. A user-defined class must not silently become a writable pointer.
 fn automation_value_kind(owner: Option<&ITypeInfo>, ty: &TYPEDESC, depth: usize) -> Result<VARENUM, HostError> {
+    // Dual interfaces in a vtable signature use a pointer to a named
+    // interface. The outer [out] pointer has already been removed.
+    if ty.vt == VT_PTR {
+        let pointee = unsafe { ty.Anonymous.lptdesc.as_ref() }
+            .ok_or_else(|| HostError::new(440, "Missing COM interface descriptor"))?;
+        if pointee.vt != VT_USERDEFINED {
+            return Err(HostError::new(13, "Expected a named Automation interface"));
+        }
+        let kind = automation_value_kind(owner, pointee, depth + 1)?;
+        return match kind {
+            VT_DISPATCH | VT_UNKNOWN => Ok(kind),
+            _ => Err(HostError::new(13, "Expected an Automation interface pointer")),
+        };
+    }
     if !matches!(ty.vt, VT_USERDEFINED | VT_SAFEARRAY) {
         // In a TYPEDESC arrays must carry an element descriptor. Never
         // interpret a synthetic VARIANT flag as a validated array pointer.
@@ -802,6 +816,11 @@ fn automation_value_kind(owner: Option<&ITypeInfo>, ty: &TYPEDESC, depth: usize)
     };
     let result = match data.typekind {
         TKIND_ENUM => Ok(VT_I4),
+        TKIND_DISPATCH => Ok(VT_DISPATCH),
+        TKIND_INTERFACE if data.guid == IDispatch::IID || data.wTypeFlags & TYPEFLAG_FDUAL.0 as u16 != 0 => {
+            Ok(VT_DISPATCH)
+        }
+        TKIND_INTERFACE if data.guid == IUnknown::IID => Ok(VT_UNKNOWN),
         TKIND_ALIAS => automation_value_kind(Some(&target), &data.tdescAlias, depth + 1),
         _ => Err(HostError::new(13, "Expected a COM value type")),
     };
@@ -2835,6 +2854,26 @@ mod tests {
         let attributes = unsafe { interface.GetTypeAttr() }.unwrap();
         let functions = unsafe { (*attributes).cFuncs };
         unsafe { interface.ReleaseTypeAttr(attributes) };
+        // IXMLDOMElement inherits IXMLDOMNode. Resolve the actual MSXML
+        // base interface through its declaring type, including [out] T**.
+        {
+            use windows::Win32::System::{Com::{ELEMDESC_0, TYPEDESC_0}, Ole::PARAMDESC};
+            let href = unsafe { interface.GetRefTypeOfImplType(0) }.unwrap();
+            let mut node = TYPEDESC { vt: VT_USERDEFINED, Anonymous: TYPEDESC_0 { hreftype: href } };
+            let mut pointer = TYPEDESC { vt: VT_PTR, Anonymous: TYPEDESC_0 { lptdesc: &mut node } };
+            let mut output = ELEMDESC {
+                tdesc: TYPEDESC { vt: VT_PTR, Anonymous: TYPEDESC_0 { lptdesc: &mut pointer } },
+                Anonymous: ELEMDESC_0 { paramdesc: PARAMDESC { wParamFlags: PARAMFLAG_FOUT, ..Default::default() } },
+            };
+            let function = FUNCDESC { cParams: 1, lprgelemdescParam: &mut output, ..Default::default() };
+            assert_eq!(
+                unsafe { supplied_writable_parameters(Some(&interface), &function, 1) }.unwrap(),
+                Some(vec![(0, VT_DISPATCH.0 as i16, true)]),
+            );
+            let mut number = TYPEDESC { vt: VT_I4, ..Default::default() };
+            let unsupported = TYPEDESC { vt: VT_PTR, Anonymous: TYPEDESC_0 { lptdesc: &mut number } };
+            assert!(automation_value_kind(None, &unsupported, 0).is_err());
+        }
         let member = resolve_member(dispatch, "nodeName").unwrap();
         let mut inspect = |_: &ITypeInfo, function: &FUNCDESC| Ok(Some(function.invkind));
         assert_eq!(
