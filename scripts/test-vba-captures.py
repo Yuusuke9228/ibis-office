@@ -142,12 +142,18 @@ def main():
         "--modal-new", type=Path,
         help="Compare a workbook saved in Excel after running ProbeNewForm",
     )
+    parser.add_argument(
+        "--modal-new-mac", type=Path,
+        help="Use a separate Mac Excel ProbeNewForm capture for the Mac profile",
+    )
     args = parser.parse_args()
+    if args.modal_new_mac and not args.modal_new:
+        parser.error("--modal-new-mac requires --modal-new for the Windows profile")
     root = args.directory.resolve()
     profiles = [fixtures(root, windows) for windows in (False, True)]
     if args.modal_new:
-        for profile in profiles:
-            profile["IBIS_VBA_MODAL_NEW_RESULT"] = args.modal_new.resolve()
+        profiles[0]["IBIS_VBA_MODAL_NEW_RESULT"] = (args.modal_new_mac or args.modal_new).resolve()
+        profiles[1]["IBIS_VBA_MODAL_NEW_RESULT"] = args.modal_new.resolve()
     if args.sort_moved:
         for profile in profiles:
             profile["IBIS_VBA_SORT_MOVED_EXCEL_RESULT"] = args.sort_moved.resolve()
