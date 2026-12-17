@@ -212,6 +212,7 @@ pub(super) struct OpenWorkbooks {
     pub(super) active: Option<ObjectHandle>,
     books: Vec<(ObjectHandle, OpenBook)>,
     next_book: usize,
+    linked_formulas: bool,
     handles: Vec<(ObjectHandle, ObjectKind)>,
 }
 
@@ -2175,6 +2176,70 @@ impl super::WorksheetHost<'_> {
         Ok(Some(Value::Object(handle)))
     }
 
+    // Resolve only explicitly open sources. Build a private set of results
+    // first, so a failed dependent cannot publish a partial chain of caches.
+    pub(super) fn refresh_added_links(
+        &mut self,
+        edit: Option<(ObjectHandle, Arc<Presentation>)>,
+    ) -> Result<(), HostError> {
+        if !self.ranges.opened_workbooks.linked_formulas {
+            return Ok(());
+        }
+        let books = &mut self.ranges.opened_workbooks.books;
+        let mut models: Vec<_> = books.iter().map(|(id, state)| {
+            edit.as_ref().filter(|(owner, _)| owner == id)
+                .map_or_else(|| state.model.clone(), |(_, model)| model.clone())
+        }).collect();
+        let mut pending = Vec::new();
+        let mut budget = super::MAX_CELL_WRITES;
+        for (index, (_, state)) in books.iter().enumerate() {
+            if !state.temporary { continue; }
+            let mut roots = Vec::new();
+            let mut dependencies = std::collections::BTreeSet::new();
+            let model = &models[index];
+            let Some(book) = model.workbook.as_ref() else { continue };
+            for (tab, item) in book.sheets.iter().enumerate() {
+                let Some(sheet) = item.worksheet_id().and_then(|id| ibis_doc_model::sheet_calc::worksheet_by_id(model, id)) else { continue };
+                for cell in &sheet.cells {
+                    let Some(formula) = cell.formula.as_deref().filter(|text| text.contains('[')) else { continue };
+                    let names = ibis_calc::formula::unknown_books(formula, &[]);
+                    if names.is_empty() { continue; }
+                    budget = budget.checked_sub(1).ok_or_else(|| HostError::new(28, "Linked formula budget exceeded"))?;
+                    roots.push((tab, cell.row, cell.column));
+                    for name in names {
+                        if let Some(owner) = books.iter().position(|(_, other)| other.name.eq_ignore_ascii_case(&name)) {
+                            dependencies.insert(owner);
+                        }
+                    }
+                }
+            }
+            if !roots.is_empty() {
+                pending.push((index, roots, dependencies));
+            }
+        }
+        let linked = !pending.is_empty();
+        while !pending.is_empty() {
+            let next = pending.iter().position(|(_, _, dependencies)| {
+                !pending.iter().any(|(owner, _, _)| dependencies.contains(owner))
+            }).ok_or_else(|| HostError::new(1004, "Circular links between added workbooks"))?;
+            let (index, roots, dependencies) = pending.remove(next);
+            let mut target = models[index].as_ref().clone();
+            let mut sources = vec![(self.book_name.as_str(), Path::new(self.book_path.as_deref().unwrap_or(&self.book_name)), self.staged.presentation())];
+            for owner in dependencies {
+                let state = &books[owner].1;
+                sources.push((state.name.as_str(), state.path.as_path(), models[owner].as_ref()));
+            }
+            ibis_doc_model::sheet_command::calculate_open_links(&mut target, &roots, &sources)
+                .map_err(|error| HostError::new(1004, error.to_string()))?;
+            models[index] = Arc::new(target);
+        }
+        for ((_, state), model) in books.iter_mut().zip(models) {
+            state.model = model;
+        }
+        self.ranges.opened_workbooks.linked_formulas = linked;
+        Ok(())
+    }
+
     pub(super) fn edit_added_workbook(
         &mut self, book: ObjectHandle, commands: Vec<super::Command>, count: usize, bytes: usize,
     ) -> Result<(), HostError> {
@@ -2185,9 +2250,27 @@ impl super::WorksheetHost<'_> {
             return Err(HostError::new(14, "Workbook edit budget exceeded"));
         }
         let mut document = ibis_doc_model::Document::new((*state.model).clone());
+        let link_edit = commands.iter().any(|command| match command {
+            super::Command::Sheet(ibis_doc_model::SheetCommand::SetCells { edits, .. }) =>
+                edits.iter().any(|edit| matches!(&edit.input, ibis_doc_model::CellInput::Formula(text)
+                    if ibis_calc::formula::has_external_book(text))),
+            super::Command::Sheet(ibis_doc_model::SheetCommand::SetLegacyArray { formula, .. }) =>
+                ibis_calc::formula::has_external_book(formula),
+            _ => false,
+        });
         document.execute(commands).map_err(|error| HostError::new(1004, error.to_string()))?;
-        state.model = Arc::new(document.presentation().clone());
-        state.modified = true;
+        let updated = Arc::new(document.presentation().clone());
+        if !self.ranges.opened_workbooks.linked_formulas {
+            self.ranges.opened_workbooks.linked_formulas = link_edit;
+        }
+        if self.ranges.opened_workbooks.linked_formulas {
+            self.refresh_added_links(Some((book, updated)))?;
+        } else if let Some((_, state)) = self.ranges.opened_workbooks.books.iter_mut().find(|(id, _)| *id == book) {
+            state.model = updated;
+        }
+        if let Some((_, state)) = self.ranges.opened_workbooks.books.iter_mut().find(|(id, _)| *id == book) {
+            state.modified = true;
+        }
         self.writes += count;
         self.text_bytes = bytes;
         Ok(())
@@ -2506,6 +2589,40 @@ mod tests {
 
     use super::super::run_workbook_macro;
     use super::*;
+
+    #[test]
+    fn vba_added_workbook_links_refresh_an_out_of_order_chain_and_caller() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim src As Workbook, dest As Workbook, midBook As Workbook
+    Dim a As Worksheet, b As Worksheet, c As Worksheet
+    Range("A1").Value2 = 2
+    Set dest = Workbooks.Add
+    Set midBook = Workbooks.Add
+    Set src = Workbooks.Add
+    Set a = src.Worksheets(1)
+    Set b = midBook.Worksheets(1)
+    Set c = dest.Worksheets(1)
+    a.Range("A1").Value2 = 7
+    b.Range("A1").Formula = "='[" & src.Name & "]Sheet1'!A1*2"
+    c.Range("A1").Formula = "='[" & midBook.Name & "]Sheet1'!A1+1"
+    c.Range("B1").Formula = "=A1*3"
+    Debug.Print b.Range("A1").Value2, c.Range("A1").Value2, c.Range("B1").Value2
+    a.Range("A1").Value2 = 4
+    Debug.Print b.Range("A1").Value2, c.Range("B1").Value2
+    a.Range("A1").Formula = "='[" & ThisWorkbook.Name & "]Sheet1'!A1+1"
+    ThisWorkbook.Activate
+    Range("A1").Value2 = 10
+    Debug.Print c.Range("B1").Value2
+    Application.CalculateFull
+    Debug.Print a.Range("A1").Value2, c.Range("B1").Value2
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["14\t15\t45", "8\t27", "69", "11\t69"]);
+    }
 
     #[test]
     fn vba_added_workbook_copy_and_paste_special_keep_destinations_isolated() {

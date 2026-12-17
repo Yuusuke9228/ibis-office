@@ -141,6 +141,38 @@ try {
             Assert-FillValue $sheet.Range('A1').Value2 ([double]10) 'first restored'
             Assert-FillValue $sheet.Range('B1').Value2 ([double]20) 'second restored'
             Assert-FillValue $origin.Range('A1').Value2 'untouched' 'caller after shifts'
+
+            # Create the consumer before the intermediate and source books.
+            $middle = $excel.Workbooks.Add(-4167)
+            try {
+                $source = $excel.Workbooks.Add(-4167)
+                try {
+                    $x = $source.Worksheets.Item(1)
+                    $y = $middle.Worksheets.Item(1)
+                    $origin.Range('A1').Value2 = 2
+                    $x.Range('A1').Value2 = 7
+                    $y.Range('A1').Formula = ('=[' + $source.Name + ']' + $x.Name + '!A1*2')
+                    $sheet.Range('A1').Formula = ('=[' + $middle.Name + ']' + $y.Name + '!A1+1')
+                    $sheet.Range('B1').Formula = '=A1*3'
+                    Assert-FillValue $y.Range('A1').Value2 ([double]14) 'middle workbook'
+                    Assert-FillValue $sheet.Range('A1').Value2 ([double]15) 'linked destination'
+                    Assert-FillValue $sheet.Range('B1').Value2 ([double]45) 'local dependent'
+                    $x.Range('A1').Value2 = 4
+                    Assert-FillValue $y.Range('A1').Value2 ([double]8) 'updated middle workbook'
+                    Assert-FillValue $sheet.Range('B1').Value2 ([double]27) 'updated destination'
+                    $x.Range('A1').Formula = ('=[' + $caller.Name + ']' + $origin.Name + '!A1+1')
+                    $caller.Activate()
+                    $origin.Range('A1').Value2 = 10
+                    Assert-FillValue $sheet.Range('B1').Value2 ([double]69) 'automatic across four books'
+                    $excel.CalculateFull()
+                    Assert-FillValue $x.Range('A1').Value2 ([double]11) 'source after full calculation'
+                    Assert-FillValue $sheet.Range('B1').Value2 ([double]69) 'full across four books'
+                } finally {
+                    $source.Close($false)
+                }
+            } finally {
+                $middle.Close($false)
+            }
         } finally {
             $book.Close($false)
         }

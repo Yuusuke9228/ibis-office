@@ -7529,12 +7529,35 @@ fn recalculate_cells_deep(
     depth: u32,
     scope: CalculationScope,
 ) -> Result<(), EditError> {
+    recalculate_with_sources(presentation, changed, depth, scope, &[])
+}
+
+/// Recalculate linked formulas against caller-provided, read-only workbook
+/// snapshots. No workbook is opened from a formula path.
+pub fn calculate_open_links(
+    presentation: &mut Presentation,
+    cells: &[(usize, u32, u32)],
+    sources: &[(&str, &std::path::Path, &Presentation)],
+) -> Result<(), EditError> {
+    recalculate_with_sources(presentation, cells, 0, CalculationScope::Dependents, sources)
+}
+
+fn recalculate_with_sources(
+    presentation: &mut Presentation,
+    changed: &[(usize, u32, u32)],
+    depth: u32,
+    scope: CalculationScope,
+    sources: &[(&str, &std::path::Path, &Presentation)],
+) -> Result<(), EditError> {
     if changed.is_empty() {
         return Ok(());
     }
     let d1904 = date1904(presentation);
     let (results, slides) = {
-        let view = crate::sheet_calc::BookView::new(presentation);
+        let mut view = crate::sheet_calc::BookView::new(presentation);
+        for &(name, path, model) in sources {
+            view.attach_open_workbook(name, path, model);
+        }
         let results = match scope {
             CalculationScope::Dependents => view.recalculate(changed),
             CalculationScope::Selected => view.calculate_only(changed),
@@ -7579,7 +7602,7 @@ fn recalculate_cells_deep(
     }
     // What the spilled cells feed, a few rounds deep (spills feeding spills).
     if !follow.is_empty() && depth < 8 && scope != CalculationScope::RowMajor {
-        return recalculate_cells_deep(presentation, &follow, depth + 1, scope);
+        return recalculate_with_sources(presentation, &follow, depth + 1, scope, sources);
     }
     Ok(())
 }

@@ -126,6 +126,9 @@ impl<'a> BookView<'a> {
     /// Sheet IDs remain local to the workbook that owns them.
     pub fn attach_open_workbook(&mut self, name: &'a str, path: &'a Path, model: &'a Presentation) {
         let Some(workbook) = &model.workbook else { return };
+        // Attached workbooks are transient. A dependency index built against
+        // their sheet numbers must never replace the document's own index.
+        self.calc_index = None;
         for (index, tab) in workbook.sheets.iter().enumerate() {
             let sheet = match tab.slide {
                 Some(id) => model.slide(id).and_then(sheet_of_slide).map(|sheet| &**sheet),
@@ -164,7 +167,7 @@ impl<'a> BookView<'a> {
     /// Every formula cell of the workbook.
     pub fn formula_cells(&self) -> Vec<CellId> {
         let mut out = Vec::new();
-        for (i, s) in self.sheets.iter().enumerate() {
+        for (i, s) in self.sheets[..self.real_sheets].iter().enumerate() {
             if let Some(sheet) = s.sheet {
                 out.extend(sheet.cells.iter().filter(|c| c.formula.is_some()).map(|c| (i, c.row, c.column)));
             }

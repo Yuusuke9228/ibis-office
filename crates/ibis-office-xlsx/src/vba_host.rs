@@ -7413,6 +7413,7 @@ impl WorksheetHost<'_> {
         }
         if !self.staged.presentation().workbook.as_ref().is_some_and(|book| book.calc_mode == CalcMode::Manual)
         {
+            self.refresh_added_links(None)?;
             match commands.first() {
                 Some(Command::Sheet(SheetCommand::SetCells { edits, .. })) => {
                     self.project_edits.extend(edits.iter().map(|edit| (worksheet, edit.row, edit.column)));
@@ -9917,6 +9918,7 @@ impl Host for WorksheetHost<'_> {
                     SheetCommand::CalculateNow
                 };
                 self.execute_recalculating(command)?;
+                self.refresh_added_links(None)?;
                 Ok(Some(Value::Empty))
             }
             ("calculate" | "calculatefull" | "calculatefullrebuild", _) => Err(HostError::new(
