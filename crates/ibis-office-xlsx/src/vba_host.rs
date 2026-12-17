@@ -8835,6 +8835,21 @@ fn localized_vba_error(
     })
 }
 
+fn range_fill_direction(name: &str, arguments: &[Value]) -> Result<Option<crate::fill::FillDirection>, HostError> {
+    use crate::fill::FillDirection;
+    let direction = match name {
+        "filldown" => FillDirection::Down,
+        "fillup" => FillDirection::Up,
+        "fillleft" => FillDirection::Left,
+        "fillright" => FillDirection::Right,
+        _ => return Ok(None),
+    };
+    if !arguments.is_empty() {
+        return Err(HostError::new(450, "Range fill takes no arguments"));
+    }
+    Ok(Some(direction))
+}
+
 fn requested_sheet_visibility(arguments: &[Value], value: &Value) -> Result<ibis_doc_model::SheetState, HostError> {
     use ibis_doc_model::SheetState;
     if !arguments.is_empty() {
@@ -10784,6 +10799,9 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && matches!(name, "rowdifferences" | "columndifferences") {
                 return self.range_differences(object, arguments, name == "rowdifferences");
             }
+            if class == "Range" && let Some(direction) = range_fill_direction(name, arguments)? {
+                return self.fill_added_range(object, direction);
+            }
             if class == "Range" && name == "pastespecial" {
                 return self.paste_special_into_added(object, arguments);
             }
@@ -11429,18 +11447,7 @@ impl Host for WorksheetHost<'_> {
             return self.replace_in_range(&range, arguments);
         }
         if range.view != RangeView::Areas {
-            use crate::fill::FillDirection;
-            let direction = match name {
-                "filldown" => Some(FillDirection::Down),
-                "fillup" => Some(FillDirection::Up),
-                "fillleft" => Some(FillDirection::Left),
-                "fillright" => Some(FillDirection::Right),
-                _ => None,
-            };
-            if let Some(direction) = direction {
-                if !arguments.is_empty() {
-                    return Err(HostError::new(450, "Range fill takes no arguments"));
-                }
+            if let Some(direction) = range_fill_direction(name, arguments)? {
                 return self.fill_range(&range, direction);
             }
         }

@@ -161,30 +161,9 @@ impl WorksheetHost<'_> {
         range: &RangeObject,
         direction: FillDirection,
     ) -> Result<Option<Value>, HostError> {
-        let mut commands = Vec::new();
-        let mut writes = 0;
-        let mut text_bytes = 0;
-        for &area in range.areas.iter() {
-            let (source, destination) = fill_edge(area, direction).ok_or_else(|| {
-                HostError::new(1004, "Range fill source would be outside the worksheet")
-            })?;
-            let budget = range_count(destination);
-            if budget > (MAX_CELL_WRITES - self.writes - writes) as u64 {
-                return Err(HostError::new(28, "VBA cell write limit exceeded"));
-            }
-            let clip = self.capture_clip(range.worksheet, source)?;
-            let (plan, bytes) = self.prepare_paste_clip(
-                (range.worksheet, self.sheet(range.worksheet)?),
-                &[destination],
-                &clip,
-                PasteSpecialOptions::default(),
-                budget,
-                MAX_CELL_TEXT_BYTES - self.text_bytes - text_bytes,
-            )?;
-            writes += plan.cells.len();
-            text_bytes += bytes;
-            commands.extend(plan.into_commands(range.worksheet));
-        }
+        let (commands, writes, text_bytes) = self.plan_range_fill(
+            range.worksheet, self.sheet(range.worksheet)?, &range.areas, direction,
+        )?;
         self.apply_cell_edits(
             range.worksheet,
             Some(&range.areas),
@@ -194,6 +173,51 @@ impl WorksheetHost<'_> {
         )?;
         self.writes += writes;
         Ok(Some(Value::Boolean(true)))
+    }
+
+    pub(super) fn fill_added_range(
+        &mut self,
+        object: ibis_vba::ObjectHandle,
+        direction: FillDirection,
+    ) -> Result<Option<Value>, HostError> {
+        let (book, id, sheet, areas) = self.ranges.opened_workbooks.paste_target(object)?;
+        let (commands, writes, bytes) = self.plan_range_fill(id, sheet, &areas, direction)?;
+        self.edit_added_workbook(book, commands, writes, self.text_bytes + bytes)?;
+        Ok(Some(Value::Boolean(true)))
+    }
+
+    fn plan_range_fill(
+        &self,
+        worksheet: SlideId,
+        sheet: &ibis_doc_model::Sheet,
+        areas: &[CellRange],
+        direction: FillDirection,
+    ) -> Result<(Vec<Command>, usize, usize), HostError> {
+        let mut commands = Vec::new();
+        let mut writes = 0;
+        let mut text_bytes = 0;
+        for &area in areas {
+            let (source, destination) = fill_edge(area, direction).ok_or_else(|| {
+                HostError::new(1004, "Range fill source would be outside the worksheet")
+            })?;
+            let budget = range_count(destination);
+            if budget > (MAX_CELL_WRITES - self.writes - writes) as u64 {
+                return Err(HostError::new(28, "VBA cell write limit exceeded"));
+            }
+            let clip = Self::capture_sheet_clip(worksheet, sheet, source)?;
+            let (plan, bytes) = self.prepare_paste_clip(
+                (worksheet, sheet),
+                &[destination],
+                &clip,
+                PasteSpecialOptions::default(),
+                budget,
+                MAX_CELL_TEXT_BYTES - self.text_bytes - text_bytes,
+            )?;
+            writes += plan.cells.len();
+            text_bytes += bytes;
+            commands.extend(plan.into_commands(worksheet));
+        }
+        Ok((commands, writes, text_bytes))
     }
 
     pub(super) fn committed_clipboard(&mut self) -> Option<RangeClipboard> {

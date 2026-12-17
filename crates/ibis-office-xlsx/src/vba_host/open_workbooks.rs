@@ -2761,6 +2761,39 @@ End Sub
     }
 
     #[test]
+    fn vba_added_workbook_fill_uses_its_own_cells_and_validates_all_areas_first() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, result As Variant
+    Range("A1").Value2 = 999
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    ThisWorkbook.Activate
+    ws.Range("A1").Value2 = 21
+    ws.Range("B1").Formula = "=A1*2"
+    ws.Range("B1").NumberFormat = "0.00"
+    result = ws.Range("A1:B3").FillDown
+    Debug.Print result, ws.Range("B3").Formula, ws.Range("B3").Value2, ws.Range("B3").NumberFormat
+    ws.Range("A3:C3").FillRight
+    ws.Range("C1:C3").FillUp
+    ws.Range("B1:C1").FillLeft
+    Debug.Print ws.Range("B1").Value2, ws.Range("C2").Value2, Range("A1").Value2
+    On Error Resume Next
+    ws.Range("A3:A4,C1").FillDown
+    Debug.Print Err.Number, IsEmpty(ws.Range("A4").Value2)
+    Err.Clear
+    ws.Range("A1:A2").FillDown 1
+    Debug.Print Err.Number
+    book.Close False
+End Sub
+"#;
+        let run = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["True\t=A3*2\t42\t0.00", "21\t21\t999", "1004\tTrue", "450"]);
+    }
+
+    #[test]
     fn vba_added_workbook_legacy_array_recalculates_and_refuses_partial_updates() {
         let mut document = Document::new(blank(Kind::Workbook));
         let sheet = document.presentation().slides[0].id;
