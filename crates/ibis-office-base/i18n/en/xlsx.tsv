@@ -3283,9 +3283,10 @@ xlsx.vba-project-check-passed	The supported VBA syntax and type checks passed.
 xlsx.vba-format-code	Format VBA code
 xlsx.vba-wrap-lines	Wrap long lines
 xlsx.vba-unwrap-lines	Turn off line wrapping
-xlsx.vba-import-sql-schema	Load SQL schema…
+xlsx.vba-import-sql-schema	Load SQL or SQLite schema…
 xlsx.vba-clear-sql-schema	Clear SQL schema
 xlsx.vba-sql-schema-loaded	Loaded {count} tables for SQL completion.
+xlsx.vba-sqlite-invalid	Cannot read the SQLite schema. Check the selected database and access permissions.
 xlsx.vba-sql-schema-invalid	Select a UTF-8 SQL file up to 1 MB.
 xlsx.vba-sql-schema-empty	The SQL file contains no supported table definitions.
 xlsx.vba-form-column-heads	Column headings in copy

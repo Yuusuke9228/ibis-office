@@ -3280,9 +3280,10 @@ xlsx.vba-project-check-passed	対応範囲のVBA構文と型検査を通過し�
 xlsx.vba-format-code	VBAコードを整形
 xlsx.vba-wrap-lines	長い行を折り返す
 xlsx.vba-unwrap-lines	行の折り返しを解除
-xlsx.vba-import-sql-schema	SQLスキーマを読み込む…
+xlsx.vba-import-sql-schema	SQLまたはSQLiteのスキーマを読み込む…
 xlsx.vba-clear-sql-schema	SQLスキーマをクリア
 xlsx.vba-sql-schema-loaded	SQL補完にテーブル{count}件を読み込みました。
+xlsx.vba-sqlite-invalid	SQLiteのスキーマを読み込めません。選択したデータベースと読み取り権限を確認してください。
 xlsx.vba-sql-schema-invalid	1 MB以下のUTF-8のSQLファイルを選んでください。
 xlsx.vba-sql-schema-empty	SQLファイルに対応するテーブル定義がありません。
 xlsx.vba-form-column-heads	コピーで列見出しを表示

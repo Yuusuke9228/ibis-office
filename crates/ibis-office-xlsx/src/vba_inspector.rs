@@ -18,6 +18,8 @@ mod picture_picker;
 mod project_search;
 mod references;
 mod save_requests;
+#[cfg(not(target_family = "wasm"))]
+mod sqlite_schema;
 pub(crate) use save_requests::VbaSaveRequestExtCrate;
 pub(crate) use references::{portable_excel_enum_member, portable_office_enum_constant};
 #[cfg(all(feature = "scenarios", any(target_os = "macos", target_os = "linux")))]
@@ -200,6 +202,8 @@ pub(crate) struct VbaInspector {
     source_history: crate::vba_editor::SourceHistory,
     _code_subscription: Subscription,
     diagnostics_task: Option<Task<()>>,
+    schema_picker: Option<Task<()>>,
+    schema_task: Option<Task<()>>,
     diagnostic_locations: Vec<(usize, ibis_vba::SourceRange)>,
     status: Option<SharedString>,
     procedure: Entity<InputState>,
@@ -456,6 +460,8 @@ impl SlideEditor {
             source_history: Default::default(),
             _code_subscription: code_subscription,
             diagnostics_task: None,
+            schema_picker: None,
+            schema_task: None,
             diagnostic_locations: Vec::new(),
             status,
             procedure,
@@ -982,19 +988,31 @@ impl SlideEditor {
     }
 
     fn import_vba_sql_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panel) = self.wb().panels.vba_inspector.as_ref() else { return };
+        let Some(panel) = self.wb_mut().panels.vba_inspector.as_mut() else { return };
         let panel_identity = panel.output.entity_id();
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            extensions: vec!["sql".into()],
+            extensions: {
+                #[cfg(not(target_family = "wasm"))]
+                let extensions = vec!["sql".into(), "sqlite".into(), "sqlite3".into(), "db".into()];
+                #[cfg(target_family = "wasm")]
+                let extensions = vec!["sql".into()];
+                extensions
+            },
             multiple: false,
             prompt: Some(text("xlsx.vba-import-sql-schema")),
         });
-        cx.spawn_in(window, async move |editor, cx| {
+        panel.schema_picker = Some(cx.spawn_in(window, async move |editor, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            let parsed = cx.background_executor().spawn(async move { read_sql_schema(&path) }).await;
+            #[cfg(not(target_family = "wasm"))]
+            let live = sqlite_schema::accepts(&path);
+            #[cfg(target_family = "wasm")]
+            let live = false;
+            let executor = cx.background_executor().clone();
+            let first = path.clone();
+            let parsed = executor.spawn(async move { read_sql_schema(&first) }).await;
             editor.update_in(cx, |editor, window, cx| {
                 let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut()
                     .filter(|panel| panel.output.entity_id() == panel_identity) else { return };
@@ -1006,12 +1024,46 @@ impl SlideEditor {
                     Err(key) => text(key).to_string(),
                 };
                 if let Ok(tables) = parsed {
-                    panel.completions.set_external_sql_schema(tables);
+                    panel.completions.set_external_sql_schema(tables.clone());
+                    // A cancelled picker or invalid replacement leaves the
+                    // previous connection and its completion catalog intact.
+                    panel.schema_task = live.then(|| cx.spawn_in(window, async move |editor, cx| {
+                        let mut previous = Ok(tables);
+                        loop {
+                            executor.timer(std::time::Duration::from_secs(2)).await;
+                            let file = path.clone();
+                            let current = executor.spawn(async move { read_sql_schema(&file) }).await;
+                            if previous == current { continue; }
+                            let updated = editor.update_in(cx, |editor, _, cx| {
+                                let Some(panel) = editor.wb_mut().panels.vba_inspector.as_mut()
+                                    .filter(|panel| panel.open && panel.output.entity_id() == panel_identity)
+                                else { return false };
+                                match &current {
+                                    Ok(tables) => {
+                                        panel.completions.set_external_sql_schema(tables.clone());
+                                        if let Err(key) = previous.as_ref()
+                                            && panel.status.as_ref() == Some(&text(key))
+                                        {
+                                            panel.status = None;
+                                        }
+                                    }
+                                    Err(key) => {
+                                        panel.completions.set_external_sql_schema(Default::default());
+                                        panel.status = Some(text(key));
+                                    }
+                                }
+                                cx.notify();
+                                true
+                            });
+                            if !matches!(updated, Ok(true)) { break; }
+                            previous = current;
+                        }
+                    }));
                 }
                 panel.output.update(cx, |output, cx| output.set_value(message, window, cx));
                 cx.notify();
             }).ok();
-        }).detach();
+        }));
     }
 
     fn export_vba_module(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2649,12 +2701,14 @@ impl SlideEditor {
                                     this.import_vba_sql_schema(window, cx);
                                 })),
                         )
-                        .when(panel.completions.has_external_sql_schema(), |row| {
+                        .when(panel.schema_task.is_some() || panel.completions.has_external_sql_schema(), |row| {
                             row.child(
                                 crate::shell::chrome::action_button("vba-clear-sql-schema")
                                     .label(text("xlsx.vba-clear-sql-schema"))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_ref() {
+                                        if let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut() {
+                                            panel.schema_picker = None;
+                                            panel.schema_task = None;
                                             panel.completions.set_external_sql_schema(Default::default());
                                             cx.notify();
                                         }
@@ -3935,6 +3989,10 @@ impl SlideEditor {
 impl VbaInspector {
     pub(crate) fn hide(&mut self) {
         self.open = false;
+        self.schema_picker = None;
+        if self.schema_task.take().is_some() {
+            self.completions.set_external_sql_schema(Default::default());
+        }
         self.debug_run = None;
         self.debug_input = None;
         self.debug_message = None;
@@ -5403,6 +5461,10 @@ pub(crate) fn workbook_has_stdole(source: &ibis_formats::Source) -> Result<bool,
 fn read_sql_schema(path: &std::path::Path) -> Result<embedded_sql::TableSchema, &'static str> {
     use std::io::Read as _;
     const MAX_SCHEMA_BYTES: u64 = 1024 * 1024;
+    #[cfg(not(target_family = "wasm"))]
+    if sqlite_schema::accepts(path) {
+        return sqlite_schema::read(path);
+    }
     let invalid = "xlsx.vba-sql-schema-invalid";
     let input = std::fs::File::open(path).map_err(|_| invalid)?;
     if !input.metadata().map_err(|_| invalid)?.is_file() {
