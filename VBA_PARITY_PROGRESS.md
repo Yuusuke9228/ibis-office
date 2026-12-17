@@ -1,6 +1,6 @@
 # VBA parity progress
 
-## Open work by subsystem (15 December)
+## Open work by subsystem (17 December)
 
 The [acceptance gates](#current-acceptance-gates) and phase checkboxes below remain authoritative.
 For reproducible comparisons from an existing fixture directory run
@@ -17,6 +17,14 @@ They read results saved by Excel, and do not launch Excel.
 
 [Final verification](#phase-5--excel-comparison-and-final-verification) remains separate from implementation.
 
+
+### Windows and macOS checks after 092ed61e
+
+- 3-1. f504bbca resolves a typed [out] interface pointer using the declaring library. Windows MSXML supplies the real IXMLDOMElement base reference for the test. A scalar double pointer remains invalid. Twelve registered_windows tests ran on ARM64. This does not certify arbitrary native interfaces or server implementations.
+- 3-2. 46b2dc72 shares the four fill directions and their preflight checks across the caller and Workbooks.Add. 5541a93e fixes a discrepancy found by Windows Excel. For A5,A3 the top edge fills A5 while A4 is untouched. For C1,A3:A4 Excel raises 1004 and leaves A4 blank. For A3:A4,C1 it fills A4. Fill50.log through Fill55.log contain isolated native Automation calls. 8bdd7c72 adds scripts/test-vba-range-fill.ps1 for PCs permitting local scripts. It creates two disposable books and closes only those books. The guest refused -File (probe56.log). Parser validation passed (parse56.log). The consolidated script did not run.
+- 4-1. 368d65f3 and 0fd695c4 resolve Mid, LTrim and RTrim including nested calls, implicit VBA names and procedure shadowing. The initial emoji XLSM test failed lossless encoding. Draft tests cover UTF-16 boundaries separately from the encodable workbook tests. The latter retain module, Static and EnableEvents state. Dynamic calls with unknown results and native focus transitions still require further testing.
+- 4-3. 0a013b98 inspects IsObject on paused host references and Nothing, and TypeName on stored class instances and Nothing. Object default getters remain blocked. Native interactive stepping and symbol coverage remain open.
+- Evidence under target/native-fd37 at 5541a93e. mac56-filter.log passed 1,090 and mac56-all.log passed 1,249 with 48 ignored in each. mac56-both.log ran the two saved capture profiles with 1,297 passed each and no ignored tests. mac56-vba.log passed 434. status56 records zero exit status for all five cargo commands, including strict VBA Clippy and the macOS app build. Windows ARM64 lang56.log passed 379 and full56.log passed 1,354, both with zero failed and zero ignored. The Windows ARM64 app cross-build also passed (winapp56.log). Both desktop builds emitted warnings. The only pre-existing unstaged diff is formatting in a runtime test and is excluded from the commits.
 
 ### Follow-up comparisons and implementations since 10fefb85
 
