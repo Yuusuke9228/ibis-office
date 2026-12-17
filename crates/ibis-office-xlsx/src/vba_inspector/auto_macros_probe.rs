@@ -2825,6 +2825,39 @@ End Sub
     }
 
     #[test]
+    fn vba_named_axis_dispatch_native_probe() {
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let source = r#"Sub ProbeAxes()
+    Dim obj As Object, rowResult As String, colResult As String
+    Set obj = Range("B3:D6")
+    On Error Resume Next
+    rowResult = obj.Rows(RowIndex:=2).Address
+    Range("A1").Value2 = rowResult & "/" & Err.Number
+    Err.Clear
+    colResult = obj.Columns(RowIndex:=3).Address
+    Range("A2").Value2 = colResult & "/" & Err.Number
+    On Error GoTo 0
+    Range("A3").Value2 = obj.Rows.Item(RowIndex:=2).Address
+    Range("A4").Value2 = obj.Columns.Item(RowIndex:=3).Address
+End Sub"#;
+        if let Some(path) = std::env::var_os("IBIS_VBA_AXIS_PATH") {
+            save_new_project_copy(&blank.source, &blank.presentation, source, Path::new(&path)).unwrap();
+        }
+        let mut document = Document::new(blank.presentation);
+        let sheet = document.presentation().slides[0].id;
+        crate::vba_host::run_workbook_macro(&mut document, sheet, source, "ProbeAxes", &[]).unwrap();
+        let read = |sheet: &ibis_doc_model::Sheet| {
+            [0, 1, 2, 3].map(|row| sheet.cell(row, 0).unwrap().text.clone())
+        };
+        let rust = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        if let Some(path) = std::env::var_os("IBIS_VBA_AXIS_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(rust, read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()));
+        }
+        assert_eq!(rust, ["$B$4:$D$4/0", "$D$3:$D$6/0", "$B$4:$D$4", "$D$3:$D$6"]);
+    }
+
+    #[test]
     fn vba_find_overlapping_areas_native_probe() {
         let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let source = include_str!("../../../ibis-vba/tests/fixtures/worksheet_find_parity.bas");

@@ -9886,6 +9886,7 @@ impl Host for WorksheetHost<'_> {
             "centimeterstopoints" => &["centimeters"],
             "range" => &["cell1", "cell2"],
             "cells" => &["rowindex", "columnindex"],
+            "rows" | "columns" => &["rowindex"],
             "worksheets" | "sheets" | "workbooks" | "windows" | "addins" => &["index"],
             "names" => &["index"],
             "convertformula" => convert_formula::PARAMETERS,
@@ -10575,6 +10576,7 @@ impl Host for WorksheetHost<'_> {
             | ("tabs", Some("TabStrip"))
             | ("pages", Some("MultiPage")) => &["collectionindex"],
             ("range", Some("Worksheet" | "Application" | "Range"))
+            | ("rows" | "columns", Some("Worksheet" | "Application" | "Range"))
             | ("cells", Some("Worksheet" | "Application"))
             | ("evaluate", Some("Worksheet" | "Application" | "Chart"))
             | ("intersect" | "union" | "goto" | "previousselections" | "caller" | "volatile", Some("Application"))

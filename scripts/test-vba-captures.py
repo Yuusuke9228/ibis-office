@@ -154,11 +154,23 @@ def main():
         "--modeless-focus-windows", type=Path,
         help="Compare the separate Windows Excel ProbeModeless capture with DoEvents",
     )
+    parser.add_argument(
+        "--axis-windows", type=Path,
+        help="Compare saved ProbeAxes results from Windows Excel",
+    )
+    parser.add_argument(
+        "--background-windows", type=Path,
+        help="Compare the Windows ProbeNewForm picture and tile trace",
+    )
     args = parser.parse_args()
     if args.modal_new_mac and not args.modal_new:
         parser.error("--modal-new-mac requires --modal-new for the Windows profile")
     root = args.directory.resolve()
     profiles = [fixtures(root, windows) for windows in (False, True)]
+    if args.axis_windows:
+        profiles[1]["IBIS_VBA_AXIS_RESULT"] = args.axis_windows.resolve()
+    if args.background_windows:
+        profiles[1]["IBIS_VBA_FORM_BACKGROUND_RESULT"] = args.background_windows.resolve()
     if args.modal_new:
         profiles[0]["IBIS_VBA_MODAL_NEW_RESULT"] = (args.modal_new_mac or args.modal_new).resolve()
         profiles[1]["IBIS_VBA_MODAL_NEW_RESULT"] = args.modal_new.resolve()
