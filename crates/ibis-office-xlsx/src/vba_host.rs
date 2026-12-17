@@ -1607,10 +1607,14 @@ fn append_event_line(history: &mut std::collections::VecDeque<String>, line: &st
     history.push_back(line[..end].to_owned());
 }
 
-fn scheduler_clock() -> i64 {
+fn local_vba_clock() -> (i32, f64) {
     struct Clock;
     impl Host for Clock {}
-    let (day, seconds) = Clock.local_clock();
+    Clock.local_clock()
+}
+
+fn scheduler_clock() -> i64 {
+    let (day, seconds) = local_vba_clock();
     i64::from(day) * 86_400 + seconds as i64
 }
 

@@ -19,6 +19,9 @@ try {
     $excel.DisplayAlerts = $false
     $caller = $excel.Workbooks.Add(-4167)
     try {
+        $now = [DateTime]::Now
+        Assert-FillValue ($excel.Wait($now.AddDays(-1))) $true 'wait yesterday'
+        Assert-FillValue ($excel.Wait($now)) $true 'wait now'
         $origin = $caller.Worksheets.Item(1)
         $origin.Range('A1').Value2 = 999
         $book = $excel.Workbooks.Add(-4167)

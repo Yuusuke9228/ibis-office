@@ -307,6 +307,13 @@ pub(super) fn text(value: &Value, label: &str) -> Result<String, HostError> {
     }
 }
 
+// The worksheet clock may have only a UTC date before the grid initializes.
+// Wait must use the same local calendar day and time as VBA Now and Timer.
+fn wait_clock() -> f64 {
+    let (day, seconds) = super::local_vba_clock();
+    f64::from(day) + seconds / 86_400.
+}
+
 /// Application.Wait(Time): blocks until the given clock time and returns True.
 fn wait(arguments: &[Value], remaining: &mut std::time::Duration) -> Result<Value, HostError> {
     let time = match arguments {
@@ -324,8 +331,7 @@ fn wait(arguments: &[Value], remaining: &mut std::time::Duration) -> Result<Valu
             .ok_or_else(|| HostError::new(13, "Application.Wait requires a date or time"))?,
     };
     // A time-only value means today at that time, as in Excel.
-    let now = ibis_calc::eval::convert::now_serial(false)
-        .ok_or_else(|| HostError::new(1004, "The system clock is unavailable"))?;
+    let now = wait_clock();
     let target = if (0.0..1.0).contains(&target) {
         now.floor() + target
     } else {
@@ -500,7 +506,7 @@ mod tests {
 
     #[test]
     fn vba_wait_rejects_over_budget_requests_without_sleeping_or_claiming_success() {
-        let now = ibis_calc::eval::convert::now_serial(false).unwrap();
+        let now = super::wait_clock();
         let mut env = Environment::default();
         assert_eq!(
             env.get("wait", &[Value::Date(now + 1.)])
@@ -524,6 +530,25 @@ mod tests {
         env.remaining_wait = std::time::Duration::ZERO;
         env.end_of_macro();
         assert_eq!(env.remaining_wait, WAIT_BUDGET);
+    }
+
+    #[test]
+    fn vba_wait_now_uses_the_runtime_clock_without_a_grid_clock() {
+        use ibis_doc_model::Document;
+        use ibis_formats::{Kind, blank};
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Debug.Print Application.Wait(Now)
+    Debug.Print Application.Wait(Now - 1)
+    On Error Resume Next
+    Application.Wait Now + 1
+    Debug.Print Err.Number
+End Sub
+"#;
+        let run = crate::vba_host::run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(run.immediate_output, ["True", "True", "1004"]);
     }
 
     #[test]
