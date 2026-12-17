@@ -594,28 +594,29 @@ unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<Str
     let named = unsafe { info.GetNames(function.memid, &mut names, &mut returned) }.is_ok();
     // Automation supplies LCID and consumes the final [out, retval].
     // They do not occupy VBA argument slots or the optional suffix.
-    let mut visible = count;
+    // Property setters can have an injected locale before their value.
+    // Preserve descriptor indices when GetNames includes hidden parameters.
+    let mut indices = Vec::new();
     let mut result_type = None;
-    if count <= 128 && visible != 0 {
-        let last = unsafe { &*function.lprgelemdescParam.add(visible - 1) };
-        let flags = unsafe { last.Anonymous.paramdesc.wParamFlags.0 };
+    for index in 0..count.min(128) {
+        let parameter = unsafe { &*function.lprgelemdescParam.add(index) };
+        let flags = unsafe { parameter.Anonymous.paramdesc.wParamFlags.0 };
+        if flags & PARAMFLAG_FLCID.0 != 0 {
+            continue;
+        }
         let retval = PARAMFLAG_FRETVAL.0 | PARAMFLAG_FOUT.0;
-        if flags & retval == retval && last.tdesc.vt == VT_PTR
-            && let Some(result) = unsafe { last.tdesc.Anonymous.lptdesc.as_ref() }
+        if index + 1 == count && flags & retval == retval && parameter.tdesc.vt == VT_PTR
+            && let Some(result) = unsafe { parameter.tdesc.Anonymous.lptdesc.as_ref() }
         {
             result_type = Some(result);
-            visible -= 1;
+            continue;
         }
-        if visible != 0 {
-            let last = unsafe { &*function.lprgelemdescParam.add(visible - 1) };
-            if unsafe { last.Anonymous.paramdesc.wParamFlags.0 } & PARAMFLAG_FLCID.0 != 0 {
-                visible -= 1;
-            }
-        }
+        indices.push(index);
     }
+    let visible = indices.len() + count.saturating_sub(128);
     let mut parameters = Vec::new();
-    for index in 0..visible.min(128) {
-        let parameter = unsafe { &*function.lprgelemdescParam.add(index) };
+    for (index, descriptor) in indices.into_iter().enumerate() {
+        let parameter = unsafe { &*function.lprgelemdescParam.add(descriptor) };
         let parameter_metadata = unsafe { &parameter.Anonymous.paramdesc };
         let flags = parameter_metadata.wParamFlags.0;
         let mut modifiers = Vec::new();
@@ -636,8 +637,9 @@ unsafe fn describe_function(info: &ITypeInfo, function: &FUNCDESC) -> Result<Str
         {
             modifiers.push("Optional");
         }
-        let name = if named && (index + 1) < returned as usize && !names[index + 1].is_empty() {
-            names[index + 1].to_string()
+        let position = if returned as usize == count + 1 { descriptor } else { index };
+        let name = if named && (position + 1) < returned as usize && !names[position + 1].is_empty() {
+            names[position + 1].to_string()
         } else if index + 1 == visible
             && matches!(function.invkind, INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)
         {
@@ -979,6 +981,21 @@ mod tests {
         // The synthetic descriptor and its pointees live through the call.
         let text = unsafe { super::describe_function(&info, &func) }.unwrap();
         assert_eq!(text, "(Optional arg1 As Long) As String");
+
+        args[2] = ELEMDESC::default();
+        args[2].tdesc.vt = VT_BSTR;
+        func.lprgelemdescParam = args.as_mut_ptr();
+        func.cParamsOpt = 0;
+        func.invkind = super::INVOKE_PROPERTYPUT;
+        func.elemdescFunc.tdesc.vt = super::VT_VOID;
+        let put = unsafe { super::describe_function(&info, &func) }.unwrap();
+        assert_eq!(put, "(arg1 As Long, Value As String)");
+        args.swap(0, 1);
+        func.lprgelemdescParam = args.as_mut_ptr();
+        func.invkind = super::INVOKE_FUNC;
+        func.cParamsOpt = 1;
+        let method = unsafe { super::describe_function(&info, &func) }.unwrap();
+        assert_eq!(method, "(arg1 As Long, Optional arg2 As String)");
     }
 
     #[test]
