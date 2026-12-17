@@ -267,6 +267,7 @@ impl ControlAction {
 }
 
 pub(crate) enum ModalFormAction {
+    Presented,
     Close,
     Unavailable,
     QueueOverflow,
@@ -2137,6 +2138,15 @@ impl SlideEditor {
             false
         });
         for (id, model, problem) in snapshots {
+            // VBA can hide or unload a modeless form before the UI gets control.
+            if model.visibility.activation_pending && (cfg!(target_family = "wasm") || panel.modeless_forms.contains_key(&id)) {
+                let editor = owner.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = editor.update(cx, |editor, cx| {
+                        editor.modeless_vba_form_action(id, ModalFormAction::Presented, window, cx);
+                    });
+                });
+            }
             if let Some(form) = panel.modeless_forms.get_mut(&id) {
                 if let Some(handle) = form.native_window.filter(|handle| *handle != current) {
                     let owner = owner.clone();
@@ -2236,6 +2246,9 @@ impl SlideEditor {
                     actual.focus.focus(window, cx);
                     *form = actual;
                     ready.set(true);
+                    if form.model.visibility.activation_pending {
+                        editor.modeless_vba_form_action(instance, ModalFormAction::Presented, window, cx);
+                    }
                     cx.notify();
                 });
                 if result.is_err() {
@@ -5284,6 +5297,9 @@ Private hadExit As Boolean
 Private exitArgument As Object
 Private keyArgument As Object
 Private comboBackspaces As Integer
+Private Sub UserForm_Activate()
+    Range("AA1").Value2 = Range("AA1").Value2 & Me.Caption & ";"
+End Sub
 Private Sub AcceptButton_Click()
     Range("G1").Value2 = Range("G1").Value2 & "Click;"
     If Not keyArgument Is Nothing Then
@@ -5402,6 +5418,9 @@ End Sub
         let forms = app.update(|cx| {
             let editor = home.entity(cx).unwrap();
             let inspector = editor.read(cx).wb().panels.vba_inspector.as_ref().unwrap();
+            let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&editor.read(cx).document.presentation().slides[0]).unwrap();
+            let trace = &sheet.cell(0, 26).unwrap().text;
+            assert!(matches!(trace.as_str(), "First;Second;" | "Second;First;"), "{trace}");
             assert!(inspector.inline_modeless_form().is_none());
             inspector.modeless_forms.iter().map(|(&id, form)| {
                 (id, form.native_window.unwrap(), form.model.caption.clone())

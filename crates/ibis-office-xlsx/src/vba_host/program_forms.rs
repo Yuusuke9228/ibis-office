@@ -351,6 +351,10 @@ impl Registry {
         }).ok_or_else(|| HostError::new(91, "The form event argument is no longer available"))
     }
 
+    pub(super) fn activation_pending(&self, instance: u64) -> bool {
+        self.instances.get(&instance).is_some_and(|form| form.visibility.activation_pending)
+    }
+
     pub(super) fn visible(&self, instance: u64) -> bool {
         self.instances
             .get(&instance)
@@ -470,6 +474,20 @@ impl WorksheetHost<'_> {
         action: ModalFormAction,
     ) -> Result<(), HostError> {
         let (index, mut action) = match action {
+            ModalFormAction::Presented => {
+                let forms = &mut self.ranges.program_forms;
+                if forms.visible(instance) && forms.activation_pending(instance) {
+                    let form = forms.instances.get_mut(&instance).ok_or_else(unavailable)?;
+                    form.visibility.activation_pending = false;
+                    self.pending_events.push(HostEvent {
+                        procedure: "UserForm_Activate".into(),
+                        arguments: Vec::new(),
+                        route: Some(FORM_EVENT_ROUTE),
+                        context: Some(instance),
+                    });
+                }
+                return Ok(());
+            }
             ModalFormAction::Close => {
                 self.pending_events.push(HostEvent {
                     procedure: String::new(),

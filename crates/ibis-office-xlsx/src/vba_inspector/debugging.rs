@@ -2855,6 +2855,94 @@ End Sub
     }
 
     #[test]
+    fn vba_modeless_two_forms_activation_native_roundtrip() {
+        use super::super::{MAX_PROJECT_BYTES, build_workbook_events, inspect_project, persist_vba_copy, writer};
+        use ibis_doc_model::sheet_calc::sheet_of_slide;
+        use ibis_formats::{Kind, blank_file, open};
+        use std::path::Path;
+
+        let source = r#"Public Sub ProbeModeless()
+    Dim first As UserForm1, second As UserForm1
+    On Error GoTo Failed
+    Range("A1").Value2 = "start"
+    Set first = New UserForm1
+    first.Caption = "First"
+    first.Show vbModeless
+    Set second = New UserForm1
+    second.Caption = "Second"
+    second.Show vbModeless
+    Range("A2").Value2 = "shown:" & UserForms.Count
+    first.Hide
+    Range("A3").Value2 = "hidden:" & first.Visible & "/" & second.Visible
+    second.Hide
+    Unload second
+    Unload first
+    Range("A4").Value2 = "left:" & UserForms.Count
+    Set first = Nothing
+    Set second = Nothing
+    Exit Sub
+Failed:
+    Range("A5").Value2 = "error:" & Err.Number
+End Sub"#;
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+            let assemble = || -> Result<Vec<u8>, String> {
+                let project = writer::append_blank_form(writer::create_workbook_project(source, book, sheets)?)?;
+                let modules = inspect_project(project.clone())?;
+                let form = modules.iter().find(|m| m.kind == ModuleKind::Form).unwrap();
+                let code = format!(r#"{}
+Private Sub UserForm_Initialize()
+    Range("A1").Value2 = Range("A1").Value2 & "/init"
+End Sub
+Private Sub UserForm_Activate()
+    Range("A1").Value2 = Range("A1").Value2 & "/" & Me.Caption
+End Sub
+Private Sub UserForm_Deactivate()
+    Range("A1").Value2 = Range("A1").Value2 & "/-" & Me.Caption
+End Sub
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    Range("A1").Value2 = Range("A1").Value2 & "/close" & CloseMode & Me.Caption
+End Sub
+Private Sub UserForm_Terminate()
+    Range("A1").Value2 = Range("A1").Value2 & "/end"
+End Sub
+"#, form.source.trim_end());
+                writer::replace_source(project, "UserForm1", &code)
+            };
+            assemble().map_err(ibis_formats::Error::new)
+        }).unwrap();
+        if let Some(path) = std::env::var_os("IBIS_VBA_MODELESS_PATH") {
+            persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
+        }
+        let book = open(bytes).unwrap();
+        let modules = inspect_project(book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        let owner = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+        let mut live = build_workbook_events(&modules, &[], None, &[], Default::default()).unwrap();
+        let mut runner = project_loader(&modules, owner, Vec::new(), Default::default())().unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        live.runtime.bind(&mut runner);
+        runner.allow_modeless_forms(true);
+        live.runtime.dispatch(
+            &mut document, sheet, crate::vba_host::WorkbookExecution::Procedure {
+                runner: &mut runner, procedure: "ProbeModeless", form: None, arguments: &mut [],
+            }, &mut live.sheets, live.workbook.as_mut(), &mut live.enabled,
+        ).unwrap();
+        let read = |s: &ibis_doc_model::Sheet| [0, 1, 2, 3, 4].map(|row| s.cell(row, 0).map(|c| c.text.clone()));
+        let cells = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(cells, [Some("start/init/init/close1Second/end/close1First/end".into()), Some("shown:2".into()),
+            Some("hidden:False/True".into()), Some("left:0".into()), None]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_MODELESS_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), cells);
+            let modules = inspect_project(saved.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+            assert!(modules.iter().any(|m| m.kind == ModuleKind::Form && m.source.contains("UserForm_Activate")
+                && m.design.as_ref().is_some_and(Result::is_ok)));
+            assert!(modules.iter().any(|m| m.kind == ModuleKind::Standard && m.source.contains("ProbeModeless")));
+        }
+    }
+
+    #[test]
     fn vba_modal_new_form_activation_native_roundtrip() {
         use super::super::{MAX_PROJECT_BYTES, build_workbook_events, inspect_project, persist_vba_copy, writer};
         use ibis_doc_model::sheet_calc::sheet_of_slide;

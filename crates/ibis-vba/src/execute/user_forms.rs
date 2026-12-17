@@ -219,12 +219,14 @@ impl Run<'_> {
                 .map_err(|error| self.host_error(error))?;
             if modal {
                 self.run_modal_form(form)?;
-            } else if !was_visible {
+            } else if !was_visible && !self.host.project_form_activation_pending(identity) {
                 self.form_visibility_event(form, "userform_activate")?;
             }
             return Ok(Some(Value::Empty));
         }
-        let was_visible = name == "hide" && self.host.project_form_visible(identity);
+        let was_visible = name == "hide"
+            && self.host.project_form_visible(identity)
+            && !self.host.project_form_activation_pending(identity);
         let result = self.read_designer_member(identity, name, arguments)?;
         if was_visible && !self.host.project_form_visible(identity) {
             self.form_visibility_event(form, "userform_deactivate")?;

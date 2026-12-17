@@ -125,6 +125,11 @@ pub trait Host {
         false
     }
 
+    /// A queued modeless window has not received its first activation yet.
+    fn project_form_activation_pending(&self, _instance: u64) -> bool {
+        false
+    }
+
     /// Wait for one modal form action. True indicates a close-box request.
     /// Other actions may enqueue HostEvents or hide the form.
     fn wait_project_form_action(&mut self, _instance: u64) -> Result<bool, HostError> {
