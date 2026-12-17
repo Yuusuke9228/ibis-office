@@ -48,6 +48,7 @@ const MAX_ARRAY_DIMENSIONS: usize = 8;
 const MAX_ARRAY_DEPTH: usize = 8;
 const MAX_ARRAY_TEXT_BYTES: usize = 8 * 1024 * 1024;
 mod adodb;
+mod catalog;
 mod msxml;
 fn automation_element_size(kind: VARENUM) -> Option<usize> {
     Some(match kind {
@@ -209,6 +210,7 @@ impl Drop for Apartment {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ObjectKind {
+    Registered(&'static catalog::Class),
     Dictionary,
     RegExp,
     Matches,
@@ -221,6 +223,7 @@ enum ObjectKind {
 impl ObjectKind {
     fn name(self) -> &'static str {
         match self {
+            Self::Registered(class) => class.name,
             Self::Dictionary => "Dictionary",
             Self::RegExp => "RegExp",
             Self::Matches => "MatchCollection",
@@ -233,6 +236,7 @@ impl ObjectKind {
 
     fn member_flags(self, member: &str) -> Option<DISPATCH_FLAGS> {
         match (self, member) {
+            (Self::Registered(class), _) => class.flags(member),
             (Self::Dictionary, _) => dictionary_member_flags(member),
             (Self::Ado(kind), _) => kind.flags(member),
             (Self::Xml(kind), _) => kind.flags(member),
@@ -269,7 +273,9 @@ pub(crate) struct Objects {
 
 impl Objects {
     fn approved_class(name: &str) -> Result<(ObjectKind, GUID), HostError> {
-        if name.eq_ignore_ascii_case("Scripting.Dictionary") {
+        if let Some(class) = catalog::lookup(name) {
+            Ok((ObjectKind::Registered(class), class.clsid))
+        } else if name.eq_ignore_ascii_case("Scripting.Dictionary") {
             Ok((ObjectKind::Dictionary, DICTIONARY_CLSID))
         } else if name.eq_ignore_ascii_case("VBScript.RegExp") || name.eq_ignore_ascii_case("VBScript.RegExp.55") {
             Ok((
@@ -299,6 +305,9 @@ impl Objects {
             return Err(HostError::new(28, "VBA COM object limit exceeded"));
         }
         self.enter_apartment()?;
+        if matches!(kind, ObjectKind::Registered(class) if class.managed) {
+            catalog::prepare_managed_activation().map_err(|error| HostError::new(429, error.to_string()))?;
+        }
         // Only these pinned in-process classes can be activated by a workbook.
         let dispatch = unsafe { CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| HostError::new(429, error.to_string()))?;
@@ -325,6 +334,9 @@ impl Objects {
 
     pub(crate) fn active(&mut self, name: &str) -> Result<Value, HostError> {
         let (kind, clsid) = Self::approved_class(name)?;
+        if matches!(kind, ObjectKind::Registered(_)) {
+            return Err(HostError::new(429, "A private Automation instance is required"));
+        }
         if matches!(kind, ObjectKind::Xml(_)) {
             return Err(HostError::new(429, "The caller must create its own XML parser"));
         }
@@ -674,7 +686,11 @@ impl Objects {
         let dictionary = self
             .get(object)
             .ok_or_else(|| HostError::new(91, "COM object is unavailable"))?;
-        if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
+        if let Some(ObjectKind::Registered(class)) = self.kind(object) {
+            if !class.writable(name) {
+                return Err(HostError::new(438, "The COM property cannot be assigned"));
+            }
+        } else if let Some(ObjectKind::Xml(kind)) = self.kind(object) {
             kind.validate_write(name, value)?;
         } else if !matches!(
             (self.kind(object), name),
@@ -704,6 +720,9 @@ impl Objects {
         &mut self,
         object: ObjectHandle,
     ) -> Result<Option<Vec<Value>>, HostError> {
+        if matches!(self.kind(object), Some(ObjectKind::Registered(class)) if !class.enumerable) {
+            return Ok(None);
+        }
         let Some(dictionary) = self.get(object) else {
             return Ok(None);
         };

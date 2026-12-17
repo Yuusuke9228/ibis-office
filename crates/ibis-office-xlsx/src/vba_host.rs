@@ -13588,6 +13588,39 @@ End Sub
 
     #[cfg(windows)]
     #[test]
+    fn vba_external_automation_classes_apply_member_grants_in_a_workbook() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let worksheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim ns As Object, xs As Object
+    Set ns = CreateObject("Msxml2.MXNamespaceManager.6.0")
+    ns.declarePrefix "p", "urn:first"
+    ns.pushContext
+    ns.declarePrefix "p", "urn:second"
+    Debug.Print ns.getURI("p")
+    ns.popContext
+    Debug.Print ns.getURI("p")
+    Set xs = CreateObject("System.Collections.ArrayList")
+    xs.Add "B"
+    xs.Add "A"
+    xs.Sort
+    Debug.Print xs.Count, xs.Item(0)
+    xs.Item(0) = "X"
+    Debug.Print xs.Item(0)
+    xs.Clear
+    Debug.Print xs.Count
+    On Error Resume Next
+    xs.Capacity = 1000
+    Debug.Print Err.Number
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, worksheet, source, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["urn:second", "urn:first", "2\tA", "X", "0", "438"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn independent_vba_invokes_the_native_dictionary_through_the_workbook_host() {
         let mut document = Document::new(blank(Kind::Workbook));
         let worksheet = document.presentation().slides[0].id;
