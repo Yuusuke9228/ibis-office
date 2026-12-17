@@ -10,7 +10,7 @@ use ibis_doc_model::{
 use ibis_vba::{HostError, Value};
 
 use super::{
-    CellChangeTargets, FindLookIn, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, RangeObject, RangeSearchOptions,
+    CellChangeTargets, FindLookIn, MAX_CELL_TEXT_BYTES, MAX_CELL_WRITES, RangeSheet, RangeSearchOptions,
     WorksheetHost, address_flag, corners, ensure_writable, parse_range_value_text,
     range_geometry_argument, range_value_text_for_format,
 };
@@ -43,12 +43,19 @@ fn replace_text_argument(value: Option<&Value>, name: &str) -> Result<String, Ho
 impl WorksheetHost<'_> {
     pub(super) fn replace_in_range(
         &mut self,
-        range: &RangeObject,
+        object: ibis_vba::ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if arguments.len() > PARAMETERS.len() {
             return Err(HostError::new(450, "Too many Range.Replace arguments"));
         }
+        // Reject read-only snapshots before changing saved search settings.
+        let target = if self.ranges.opened_workbooks.class(object).is_some() {
+            let (book, id, _, _) = self.ranges.opened_workbooks.paste_target(object)?;
+            Some((book, id))
+        } else {
+            None
+        };
         let what = replace_text_argument(arguments.first(), "What")?;
         let replacement = replace_text_argument(arguments.get(1), "Replacement")?;
         if what.encode_utf16().count() > 255 || replacement.encode_utf16().count() > 255 {
@@ -108,18 +115,17 @@ impl WorksheetHost<'_> {
                 WorksheetSearchPattern::new_ignoring_width(&what, options.whole, match_case)
             }
         });
-        let worksheet = range.worksheet;
-        let sheet = self.sheet(worksheet)?;
+        let range = self.range_query(object)?;
+        let worksheet = match (range.source, target) {
+            (RangeSheet::Current(id), None) => id,
+            (RangeSheet::OpenWorkbook { book, .. }, Some((owner, id))) if book == owner => id,
+            _ => return Err(HostError::new(1004, "Range owner changed during replacement")),
+        };
+        let sheet = range.sheet;
         let date1904 = sheet.book_context.date1904;
         let numbers = self.ranges.number_separators.input(self);
         let fallback_style = CellStyle::default();
-        let default_style = self
-            .staged
-            .presentation()
-            .workbook
-            .as_ref()
-            .and_then(|book| book.default_style.as_ref())
-            .unwrap_or(&fallback_style);
+        let default_style = range.default_style.unwrap_or(&fallback_style);
         let default_font = default_style
             .font
             .as_deref()
@@ -216,6 +222,8 @@ impl WorksheetHost<'_> {
                 seen.insert((row, column));
             }
         }
+        let protected = sheet.protection.is_some();
+        let blocks_formatting = sheet.protection.as_ref().is_some_and(|p| !p.allowed.format_cells);
         self.find_work = work;
         if seen.is_empty() {
             return Ok(Some(Value::Boolean(true)));
@@ -237,8 +245,9 @@ impl WorksheetHost<'_> {
                 })
             })
             .collect();
+        let changed = seen.len();
         if !replace_styles.is_empty() {
-            if self.sheet(worksheet)?.protection.is_some()
+            if protected
                 && replace_styles.iter().any(|change| {
                     matches!(
                         change,
@@ -251,8 +260,9 @@ impl WorksheetHost<'_> {
                     "Cell protection cannot be changed on a protected worksheet",
                 ));
             }
-            let formatted_cells = seen.len();
-            self.check_format_count(worksheet, formatted_cells as u64)?;
+            if blocks_formatting {
+                return Err(HostError::new(1004, "Cell formatting is disabled on the protected worksheet"));
+            }
             let ranges = ibis_doc_model::sheet::ranges_from_cells(seen.into_iter().collect());
             formatting.extend(replace_styles.into_iter().map(|change| {
                 Command::Sheet(SheetCommand::SetFormat {
@@ -261,10 +271,19 @@ impl WorksheetHost<'_> {
                     change,
                 })
             }));
-            if edits.is_empty() {
-                self.write_formats(formatting, formatted_cells)?;
+            if edits.is_empty() && target.is_none() {
+                self.write_formats(formatting, changed)?;
                 return Ok(Some(Value::Boolean(true)));
             }
+        }
+        if let Some((book, _)) = target {
+            let mut commands = Vec::with_capacity(1 + formatting.len());
+            if !edits.is_empty() {
+                commands.push(Command::Sheet(SheetCommand::SetCells { sheet: worksheet, edits }));
+            }
+            commands.extend(formatting);
+            self.edit_added_workbook(book, commands, changed, self.text_bytes + text_bytes)?;
+            return Ok(Some(Value::Boolean(true)));
         }
         self.apply_cell_edits_with_targets(
             worksheet,
@@ -283,6 +302,37 @@ mod tests {
     use ibis_formats::{Kind, blank};
 
     use super::super::run_workbook_macro;
+
+    #[test]
+    fn vba_added_workbook_replace_binds_named_arguments_and_keeps_owner_and_atomicity() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let code = r#"
+Sub Probe()
+    Dim book As Workbook, ws As Worksheet, items As Range
+    Range("A1").Value2 = "alpha"
+    Set book = Workbooks.Add
+    Set ws = book.Worksheets(1)
+    Set items = ws.Range("A1:A2,C1")
+    ThisWorkbook.Activate
+    ws.Range("A1").Value2 = "Alpha text"
+    ws.Range("A2").Value2 = "ALPHA"
+    ws.Range("C1").Formula = "=1+2"
+    Application.ReplaceFormat.Font.Bold = True
+    Debug.Print items.Replace(Replacement:="new", What:="alpha", LookAt:=xlPart, ReplaceFormat:=True)
+    Debug.Print ws.Range("A1").Value2, ws.Range("A2").Value2, ws.Range("A2").Font.Bold, Range("A1").Value2
+    Debug.Print items.Replace("1+2", "3+4"), ws.Range("C1").Value2
+    ws.Range("A1").Value2 = "keep"
+    ws.Range("B1:B2").FormulaArray = "=1+2"
+    On Error Resume Next
+    ws.Range("A1:B2").Replace What:="*", Replacement:="changed"
+    Debug.Print Err.Number, ws.Range("A1").Value2, ws.Range("B1").FormulaArray
+    book.Close False
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, code, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["True", "new text\tnew\tTrue\talpha", "True\t7", "1004\tkeep\t=1+2"]);
+    }
 
     #[test]
     fn vba_range_find_and_replace_share_saved_options_without_losing_the_find_query() {

@@ -10793,6 +10793,9 @@ impl Host for WorksheetHost<'_> {
             if class == "Range" && matches!(name, "find" | "findnext" | "findprevious") {
                 return self.find_in_range(object, name, arguments);
             }
+            if class == "Range" && name == "replace" {
+                return self.replace_in_range(object, arguments);
+            }
             if class == "Range" && name == "specialcells" {
                 return self.special_cells(object, arguments);
             }
@@ -11444,7 +11447,7 @@ impl Host for WorksheetHost<'_> {
             return self.insert_range_cells(&range, arguments);
         }
         if name == "replace" && range.view != RangeView::Areas {
-            return self.replace_in_range(&range, arguments);
+            return self.replace_in_range(object, arguments);
         }
         if range.view != RangeView::Areas {
             if let Some(direction) = range_fill_direction(name, arguments)? {
