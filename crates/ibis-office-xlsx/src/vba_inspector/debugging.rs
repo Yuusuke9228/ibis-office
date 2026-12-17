@@ -397,9 +397,10 @@ impl Debugger for LiveEventTrace {
             });
         }
         let mut locals_truncated = stop.locals_truncated || stop.locals.len() > 12 || watches.next().is_some();
-        // Live handlers run synchronously. Snapshot caller slots at marked
-        // statements before they unwind, without evaluating any getters.
-        if self.settings.marked(location) || hit.is_some() {
+        // A step into an unmarked statement must expose the same caller
+        // snapshot as a breakpoint. Never invoke a getter while stopped.
+        let mut callers = Vec::new();
+        if self.pause.is_some() || self.settings.marked(location) || hit.is_some() {
             locals_truncated |= stop.call_stack.len() > 5;
             for (frame, (values, more)) in stop.call_stack.iter().rev().skip(1)
                 .zip(stop.caller_locals()).take(4)
@@ -409,7 +410,7 @@ impl Debugger for LiveEventTrace {
                     None => frame.procedure.clone(),
                 };
                 locals_truncated |= more || values.len() > 4;
-                locals.extend(values.into_iter().take(4).map(|value| ibis_vba::TraceLocal {
+                callers.extend(values.into_iter().take(4).map(|value| ibis_vba::TraceLocal {
                     name: format!("↑ {owner}.{}", value.name),
                     value: value.value.chars().take(256).collect(),
                     watchable: false,
@@ -425,7 +426,14 @@ impl Debugger for LiveEventTrace {
             {
                 let _ = write!(prompt, "\n{}", line.trim().chars().take(220).collect::<String>());
             }
-            for local in locals.iter().take(12) {
+            for pair in stop.call_stack.windows(2).rev().take(4) {
+                let caller = &pair[0];
+                let _ = write!(prompt, "\n↑ {}.{}", caller.module.as_deref().unwrap_or(""), caller.procedure);
+                if let Some(site) = pair[1].call_site {
+                    let _ = write!(prompt, " [{}]", site.line);
+                }
+            }
+            for local in locals.iter().take(12).chain(callers.iter().take(4)) {
                 let _ = write!(prompt, "\n{} = {}", local.name, local.value.chars().take(96).collect::<String>());
             }
             pause(&prompt.replace('\0', "␀"))
@@ -434,6 +442,7 @@ impl Debugger for LiveEventTrace {
             self.truncated.set(true);
             return action;
         }
+        locals.extend(callers);
         self.trace.events.push(TraceEvent {
             procedure: Rc::from(location.procedure),
             module: location.module.map(Rc::from),
@@ -2254,16 +2263,34 @@ End Sub
                 }
                 editor.set_live_event_trace(Some(super::LiveEvent::Change), window, cx);
                 let panel = editor.wb_mut().panels.vba_inspector.as_mut().unwrap();
+                // Stop at the call, then enter the unmarked child and inspect both frames.
+                {
+                    let mut points = panel.breakpoints.lock().unwrap();
+                    let lines = points.entry("sheet1".into()).or_default();
+                    lines.remove(&14);
+                    lines.insert(11);
+                }
                 panel.live_event_trace.as_mut().unwrap().2 = Some(|message| {
                     STOPS.with_borrow_mut(|stops| {
                         stops.push(message.to_owned());
-                        if stops.len() == 1 { ibis_vba::DebugAction::StepInto } else { ibis_vba::DebugAction::Continue }
+                        if stops.len() == 1 || message.lines().next().unwrap().ends_with("[11]") {
+                            ibis_vba::DebugAction::StepInto
+                        } else {
+                            ibis_vba::DebugAction::Continue
+                        }
                     })
                 });
                 let before = editor.document.undo_len();
                 edit(editor, 4, 4, "50", cx);
                 let stops = STOPS.with_borrow_mut(std::mem::take);
                 assert!(stops.len() >= 3, "{stops:?}");
+                assert!(stops.iter().any(|msg| {
+                    let prompt = msg.to_lowercase();
+                    // Undo restored the cells, but not the module-level calls counter.
+                    prompt.contains("checkcount  [14]") && prompt.contains("expected = 4")
+                        && prompt.contains("↑ sheet1.worksheet_change.count = 4")
+                        && prompt.contains("↑ sheet1.worksheet_change [11]")
+                }), "{stops:?}");
                 assert_ne!(stops[0].lines().next(), stops[1].lines().next());
                 assert!(stops.iter().any(|msg| msg.to_lowercase().contains("worksheet_change") && msg.contains("[7]")), "{stops:?}");
                 assert!(stops.iter().any(|msg| msg.to_lowercase().contains("workbook_sheetchange") && msg.contains("i = 180")), "{stops:?}");
