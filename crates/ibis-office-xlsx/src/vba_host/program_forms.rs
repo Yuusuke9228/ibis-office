@@ -180,6 +180,7 @@ enum KeyInputResult {
 #[derive(Default)]
 pub(super) struct Registry {
     pub designs: Option<Arc<Designs>>,
+    active_modeless: Option<u64>,
     instances: BTreeMap<u64, Box<RuntimeForm>>,
     lifetimes: BTreeMap<u64, Weak<()>>,
     handles: Vec<Target>,
@@ -254,6 +255,9 @@ impl Registry {
     }
 
     pub(super) fn unload(&mut self, instance: u64) {
+        if self.active_modeless == Some(instance) {
+            self.active_modeless = None;
+        }
         self.instances.remove(&instance);
         self.updating_focus.remove(&instance);
         self.entering.remove(&instance);
@@ -262,6 +266,7 @@ impl Registry {
     }
 
     pub(super) fn clear_instances(&mut self) {
+        self.active_modeless = None;
         self.instances.clear();
         self.updating_focus.clear();
         self.entering.clear();
@@ -349,6 +354,10 @@ impl Registry {
                 if decision.handle == handle.0 => Some(&mut decision.canceled),
             _ => None,
         }).ok_or_else(|| HostError::new(91, "The form event argument is no longer available"))
+    }
+
+    pub(super) fn is_modeless(&self, instance: u64) -> bool {
+        self.instances.get(&instance).is_some_and(|form| form.visibility.modeless)
     }
 
     pub(super) fn activation_pending(&self, instance: u64) -> bool {
@@ -474,9 +483,24 @@ impl WorksheetHost<'_> {
         action: ModalFormAction,
     ) -> Result<(), HostError> {
         let (index, mut action) = match action {
-            ModalFormAction::Presented => {
+            ModalFormAction::Presented | ModalFormAction::WindowActivated => {
                 let forms = &mut self.ranges.program_forms;
-                if forms.visible(instance) && forms.activation_pending(instance) {
+                let pending = forms.activation_pending(instance);
+                if forms.visible(instance) && forms.is_modeless(instance)
+                    && (pending || (matches!(action, ModalFormAction::WindowActivated)
+                        && forms.active_modeless != Some(instance)))
+                {
+                    if let Some(previous) = forms.active_modeless.replace(instance)
+                        && previous != instance && forms.visible(previous)
+                        && forms.is_modeless(previous) && !forms.activation_pending(previous)
+                    {
+                        self.pending_events.push(HostEvent {
+                            procedure: "UserForm_Deactivate".into(),
+                            arguments: Vec::new(),
+                            route: Some(FORM_EVENT_ROUTE),
+                            context: Some(previous),
+                        });
+                    }
                     let form = forms.instances.get_mut(&instance).ok_or_else(unavailable)?;
                     form.visibility.activation_pending = false;
                     self.pending_events.push(HostEvent {

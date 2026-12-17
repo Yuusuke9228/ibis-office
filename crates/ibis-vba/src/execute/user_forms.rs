@@ -226,6 +226,7 @@ impl Run<'_> {
         }
         let was_visible = name == "hide"
             && self.host.project_form_visible(identity)
+            && !self.host.project_form_manages_focus(identity)
             && !self.host.project_form_activation_pending(identity);
         let result = self.read_designer_member(identity, name, arguments)?;
         if was_visible && !self.host.project_form_visible(identity) {

@@ -125,6 +125,12 @@ pub trait Host {
         false
     }
 
+    /// Hosts with independent windows deliver Deactivate on a focus
+    /// transfer to another form, not merely when the form is hidden.
+    fn project_form_manages_focus(&self, _instance: u64) -> bool {
+        false
+    }
+
     /// A queued modeless window has not received its first activation yet.
     fn project_form_activation_pending(&self, _instance: u64) -> bool {
         false

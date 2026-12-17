@@ -2911,13 +2911,14 @@ End Sub
 Failed:
     Range("A5").Value2 = "error:" & Err.Number
 End Sub"#;
-        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
-        let bytes = blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
-            let assemble = || -> Result<Vec<u8>, String> {
-                let project = writer::append_blank_form(writer::create_workbook_project(source, book, sheets)?)?;
-                let modules = inspect_project(project.clone())?;
-                let form = modules.iter().find(|m| m.kind == ModuleKind::Form).unwrap();
-                let code = format!(r#"{}
+        let make_workbook = |source: &str| {
+            let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+            blank.source.save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                let assemble = || -> Result<Vec<u8>, String> {
+                    let project = writer::append_blank_form(writer::create_workbook_project(source, book, sheets)?)?;
+                    let modules = inspect_project(project.clone())?;
+                    let form = modules.iter().find(|m| m.kind == ModuleKind::Form).unwrap();
+                    let code = format!(r#"{}
 Private Sub UserForm_Initialize()
     Range("A1").Value2 = Range("A1").Value2 & "/init"
 End Sub
@@ -2934,10 +2935,20 @@ Private Sub UserForm_Terminate()
     Range("A1").Value2 = Range("A1").Value2 & "/end"
 End Sub
 "#, form.source.trim_end());
-                writer::replace_source(project, "UserForm1", &code)
-            };
-            assemble().map_err(ibis_formats::Error::new)
-        }).unwrap();
+                    writer::replace_source(project, "UserForm1", &code)
+                };
+                assemble().map_err(ibis_formats::Error::new)
+            }).unwrap()
+        };
+        // A separate Excel-only fixture yields to the native window manager
+        // between shows. The no-yield comparison below must remain independent.
+        if let Some(path) = std::env::var_os("IBIS_VBA_MODELESS_FOCUS_PATH") {
+            let yielding = source.replace(".Show vbModeless", ".Show vbModeless\n    DoEvents")
+                .replace("first.Hide", "first.Hide\n    DoEvents")
+                .replace("second.Hide", "second.Hide\n    DoEvents");
+            persist_vba_copy(Path::new(&path), &make_workbook(&yielding), "xlsm").unwrap();
+        }
+        let bytes = make_workbook(source);
         if let Some(path) = std::env::var_os("IBIS_VBA_MODELESS_PATH") {
             persist_vba_copy(Path::new(&path), &bytes, "xlsm").unwrap();
         }
@@ -2966,6 +2977,66 @@ End Sub
             assert!(modules.iter().any(|m| m.kind == ModuleKind::Form && m.source.contains("UserForm_Activate")
                 && m.design.as_ref().is_some_and(Result::is_ok)));
             assert!(modules.iter().any(|m| m.kind == ModuleKind::Standard && m.source.contains("ProbeModeless")));
+        }
+
+        // Reproduce the two native message pumps explicitly, without allowing
+        // a modal wait or a second project to replace the running instances.
+        use crate::vba_host::WorkbookExecution;
+        use super::super::live_form::ModalFormAction;
+        let phased = r#"Private first As UserForm1, second As UserForm1
+Public Sub ProbeModeless()
+    Range("A1").Value2 = "start"
+    Set first = New UserForm1
+    first.Caption = "First"
+    first.Show vbModeless
+End Sub
+Public Sub ShowSecond()
+    Set second = New UserForm1
+    second.Caption = "Second"
+    second.Show vbModeless
+End Sub
+Public Sub FinishBoth()
+    Range("A2").Value2 = "shown:" & UserForms.Count
+    first.Hide
+    Range("A3").Value2 = "hidden:" & first.Visible & "/" & second.Visible
+    second.Hide
+    Unload second
+    Unload first
+    Range("A4").Value2 = "left:" & UserForms.Count
+    Set first = Nothing
+    Set second = Nothing
+End Sub"#;
+        let book = open(make_workbook(phased)).unwrap();
+        let modules = inspect_project(book.source.workbook_vba_project(MAX_PROJECT_BYTES).unwrap().unwrap()).unwrap();
+        let owner = modules.iter().position(|m| m.kind == ModuleKind::Standard).unwrap();
+        let mut live = build_workbook_events(&modules, &[], None, &[], Default::default()).unwrap();
+        let mut runner = project_loader(&modules, owner, Vec::new(), Default::default())().unwrap();
+        let mut document = Document::new(book.presentation);
+        let sheet = document.presentation().slides[0].id;
+        live.runtime.bind(&mut runner);
+        runner.allow_modeless_forms(true);
+        for (procedure, caption) in [("ProbeModeless", "First"), ("ShowSecond", "Second"), ("FinishBoth", "")] {
+            live.runtime.dispatch(
+                &mut document, sheet, WorkbookExecution::Procedure {
+                    runner: &mut runner, procedure, form: None, arguments: &mut [],
+                }, &mut live.sheets, live.workbook.as_mut(), &mut live.enabled,
+            ).unwrap();
+            if caption.is_empty() { break; }
+            let instance = runner.modeless_forms().into_iter()
+                .find(|(_, form)| form.caption == caption).unwrap().0;
+            for action in [ModalFormAction::Presented, ModalFormAction::WindowActivated] {
+                live.runtime.dispatch(
+                    &mut document, sheet, WorkbookExecution::ProjectFormAction { runner: &mut runner, instance, action },
+                    &mut live.sheets, live.workbook.as_mut(), &mut live.enabled,
+                ).unwrap();
+            }
+        }
+        let focused = read(sheet_of_slide(&document.presentation().slides[0]).unwrap());
+        assert_eq!(focused[0].as_deref(), Some("start/init/First/init/-First/Second/close1Second/end/close1First/end"));
+        assert_eq!(focused[1..], cells[1..]);
+        if let Some(path) = std::env::var_os("IBIS_VBA_MODELESS_FOCUS_RESULT") {
+            let saved = open(std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(sheet_of_slide(&saved.presentation.slides[0]).unwrap()), focused);
         }
     }
 

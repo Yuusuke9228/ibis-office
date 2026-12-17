@@ -753,6 +753,7 @@ pub(crate) struct FormVisibility {
     pub(crate) viewports: BTreeMap<Option<usize>, form_viewport::FormViewport>,
     pub(crate) active: bool,
     pub(crate) activation_pending: bool,
+    pub(crate) modeless: bool,
     pub(crate) modeless_by_default: bool,
     pub(crate) hide_requested: bool,
     pub(crate) pointer_procedures: BTreeSet<String>,
@@ -9267,6 +9268,7 @@ impl Host for WorksheetHost<'_> {
         self.with_program_form(instance, |host| {
             let form = host.form.as_deref_mut().ok_or_else(|| HostError::new(91, "The UserForm is unloaded"))?;
             if !form.visibility.visible() {
+                form.visibility.modeless = !modal;
                 form.visibility.activation_pending = !modal;
             }
             form.visibility.hide_requested = false;
@@ -9277,6 +9279,10 @@ impl Host for WorksheetHost<'_> {
 
     fn project_form_visible(&self, instance: u64) -> bool {
         self.ranges.program_forms.visible(instance)
+    }
+
+    fn project_form_manages_focus(&self, instance: u64) -> bool {
+        self.ranges.program_forms.is_modeless(instance)
     }
 
     fn project_form_activation_pending(&self, instance: u64) -> bool {

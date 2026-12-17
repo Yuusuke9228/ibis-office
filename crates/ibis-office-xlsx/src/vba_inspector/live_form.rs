@@ -268,6 +268,7 @@ impl ControlAction {
 
 pub(crate) enum ModalFormAction {
     Presented,
+    WindowActivated,
     Close,
     Unavailable,
     QueueOverflow,
@@ -2218,6 +2219,19 @@ impl SlideEditor {
                     cx.observe(&owner, |_, _, cx| cx.notify()).detach();
                     cx.observe_release_in(&owner, window, |_, _, window, _| window.remove_window()).detach();
                 }
+                cx.observe_window_activation(window, |view: &mut ModelessFormWindow, window, cx| {
+                    if !view.ready.get() || !window.is_window_active() {
+                        return;
+                    }
+                    let id = view.instance;
+                    let _ = view.editor.update(cx, |editor, cx| {
+                        if editor.wb().panels.vba_inspector.as_ref()
+                            .and_then(|panel| panel.native_modeless_form(window)) == Some(id)
+                        {
+                            editor.modeless_vba_form_action(id, ModalFormAction::WindowActivated, window, cx);
+                        }
+                    });
+                }).detach();
                 ModelessFormWindow { editor: observer, instance, ready: view_ready }
             });
             cx.new(|cx| Root::new(form, window, cx))
@@ -5300,6 +5314,9 @@ Private comboBackspaces As Integer
 Private Sub UserForm_Activate()
     Range("AA1").Value2 = Range("AA1").Value2 & Me.Caption & ";"
 End Sub
+Private Sub UserForm_Deactivate()
+    Range("AB1").Value2 = Range("AB1").Value2 & Me.Caption & ";"
+End Sub
 Private Sub AcceptButton_Click()
     Range("G1").Value2 = Range("G1").Value2 & "Click;"
     If Not keyArgument Is Nothing Then
@@ -5421,6 +5438,8 @@ End Sub
             let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&editor.read(cx).document.presentation().slides[0]).unwrap();
             let trace = &sheet.cell(0, 26).unwrap().text;
             assert!(matches!(trace.as_str(), "First;Second;" | "Second;First;"), "{trace}");
+            let deactivated = &sheet.cell(0, 27).unwrap().text;
+            assert_eq!(deactivated, &format!("{};", trace.split(';').next().unwrap()));
             assert!(inspector.inline_modeless_form().is_none());
             inspector.modeless_forms.iter().map(|(&id, form)| {
                 (id, form.native_window.unwrap(), form.model.caption.clone())
