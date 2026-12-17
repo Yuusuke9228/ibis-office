@@ -16,6 +16,7 @@ if ($excel.Visible -or $excel.Workbooks.Count -ne 0) {
     throw 'Expected a private empty Excel instance'
 }
 try {
+    $excel.DisplayAlerts = $false
     $caller = $excel.Workbooks.Add(-4167)
     try {
         $origin = $caller.Worksheets.Item(1)
@@ -179,6 +180,16 @@ try {
                     Assert-FillValue $sheet.Range('I1').Value2 ([double]13) 'expanded spill tail'
                     $sheet.Range('H1').Value2 = 1
                     Assert-FillValue $sheet.Range('I1').Value2 ([double]10) 'cleared spill tail'
+                    $excel.Iteration = $true
+                    $excel.MaxIterations = 100
+                    $excel.MaxChange = 0.00000001
+                    $sheet.Range('K1').Formula = ('=([' + $source.Name + ']' + $x.Name + '!K1+8)/2')
+                    $x.Range('K1').Formula = ('=([' + $sheet.Parent.Name + ']' + $sheet.Name + '!K1+2)/2')
+                    Assert-FillValue ([math]::Round($sheet.Range('K1').Value2, 6)) ([double]6) 'circular consumer'
+                    Assert-FillValue ([math]::Round($x.Range('K1').Value2, 6)) ([double]4) 'circular source'
+                    $x.Range('K1').ClearContents() | Out-Null
+                    $sheet.Range('K1').ClearContents() | Out-Null
+
                 } finally {
                     $source.Close($false)
                 }

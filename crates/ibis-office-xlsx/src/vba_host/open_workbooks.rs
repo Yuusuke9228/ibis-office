@@ -2243,11 +2243,31 @@ impl super::WorksheetHost<'_> {
             calculate(index, &roots, &dependencies, &mut models)?;
         }
         if !pending.is_empty() {
+            // The local edit pass has no foreign sheets. Resolve its
+            // provisional #REF! against the previous snapshots before
+            // another participant can consume that placeholder.
+            if let Some((id, _)) = &edit
+                && let Some(first) = pending.iter().position(|(index, _, _)| books[*index].0 == *id)
+            {
+                pending.rotate_left(first);
+            }
             let linked_cells = pending.iter().map(|(_, roots, _)| roots.len()).sum::<usize>();
             let mut stable = false;
             // An acyclic path can cross at most one boundary per linked
             // formula, plus a final pass to establish stability.
-            for _ in 0..=linked_cells.min(128) {
+            // With iterative calculation enabled Excel retains the last
+            // approximation when it reaches the configured iteration limit.
+            let iteration = caller.workbook.as_deref().filter(|book| book.iterate);
+            let limit = iteration.map_or(linked_cells.min(128) + 1, |book| book.max_iterations.max(1) as usize);
+            let tolerance = iteration.map_or(0.0, |book| book.max_change.0);
+            let differs = |a: &ibis_doc_model::CellValue, b: &ibis_doc_model::CellValue| {
+                use ibis_doc_model::CellValue::Number;
+                match (a, b) {
+                    (Number(x), Number(y)) => x != y && (x - y).abs() >= tolerance,
+                    _ => a != b,
+                }
+            };
+            for _ in 0..limit {
                 budget = budget.checked_sub(linked_cells)
                     .ok_or_else(|| HostError::new(28, "Linked formula budget exceeded"))?;
                 let mut changed = false;
@@ -2262,7 +2282,7 @@ impl super::WorksheetHost<'_> {
                             let new = ibis_doc_model::sheet_calc::worksheet_by_id(&models[*index], id);
                             match (old, new) {
                                 (Some(a), Some(b)) => a.cells.len() != b.cells.len()
-                                    || a.cells.iter().zip(&b.cells).any(|(a, b)| a.row != b.row || a.column != b.column || a.value != b.value),
+                                    || a.cells.iter().zip(&b.cells).any(|(a, b)| a.row != b.row || a.column != b.column || differs(&a.value, &b.value)),
                                 _ => old.is_some() != new.is_some(),
                             }
                         });
@@ -2273,7 +2293,7 @@ impl super::WorksheetHost<'_> {
                     break;
                 }
             }
-            if !stable {
+            if !stable && iteration.is_none() {
                 return Err(HostError::new(1004, "Linked workbook calculation did not converge"));
             }
         }
@@ -2668,6 +2688,28 @@ End Sub
 "#;
         let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
         assert_eq!(output.immediate_output, ["14\t15\t45", "47", "8\t27", "69\t71", "11\t69\t71"]);
+    }
+
+    #[test]
+    fn vba_linked_books_respect_application_iteration() {
+        let mut document = Document::new(blank(Kind::Workbook));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Probe()
+    Dim dst As Workbook, src As Workbook
+    Set dst = Workbooks.Add
+    Set src = Workbooks.Add
+    Application.Iteration = True
+    Application.MaxIterations = 100
+    Application.MaxChange = 0.00000001
+    dst.Worksheets(1).Range("K1").Formula = "=('[" & src.Name & "]Sheet1'!K1+8)/2"
+    src.Worksheets(1).Range("K1").Formula = "=('[" & dst.Name & "]Sheet1'!K1+2)/2"
+    Debug.Print Round(dst.Worksheets(1).Range("K1").Value2, 6)
+    Debug.Print Round(src.Worksheets(1).Range("K1").Value2, 6)
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Probe", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["6", "4"]);
     }
 
     #[test]
