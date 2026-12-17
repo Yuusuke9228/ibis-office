@@ -1559,6 +1559,14 @@ End Sub"#;
         run.remember_stop(module.as_deref(), range, &call_stack);
         for (expression, expected) in [
             ("row.Amounts(-1, 3)", "9"),
+            ("VBA.IsNumeric(row.Amounts(-1, 3))", "True"),
+            (r#"IsNumeric("42")"#, "True"),
+            (r#"IsNumeric("x42")"#, "False"),
+            ("IsDate(row.Amounts(1, 2))", "False"),
+            ("IsNumeric(#12/31/2020#)", "False"),
+            ("VBA.IsDate(#12/31/2020#)", "True"),
+            (r#"IsDate("2020-02-29")"#, "True"),
+            (r#"IsDate("2021-02-29")"#, "False"),
             ("row.Amounts(1, 2)", "0"),
             ("LBound(row.Amounts)", "-1"),
             ("VBA.UBound(row.Amounts, 2)", "3"),

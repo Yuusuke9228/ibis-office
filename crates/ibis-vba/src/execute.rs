@@ -11474,6 +11474,7 @@ impl Run<'_> {
         if let Some(frame) = self.debug_frame_slots.last_mut() {
             frame.refresh(scope);
         }
+        let today = if self.host.debugger().is_some() { self.local_date() } else { None };
         let Some(debugger) = self.host.debugger() else {
             return if forced {
                 Err(self.abort_debugger())
@@ -11498,6 +11499,7 @@ impl Run<'_> {
             .unwrap_or(&self.sessions[self.active].globals);
         let expressions = || {
             DebugExpressionContext::new(
+                today,
                 scope,
                 owner,
                 fields.is_some(),

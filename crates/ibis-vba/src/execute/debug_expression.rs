@@ -15,6 +15,7 @@ const MAX_SOURCE_BYTES: usize = 4096;
 const MAX_VALUE_BYTES: usize = 16 * 1024;
 
 pub(super) struct DebugExpressionContext<'a> {
+    today: Option<chrono::NaiveDate>,
     scope: &'a Slots,
     owner: &'a Slots,
     owner_is_class: bool,
@@ -25,6 +26,7 @@ pub(super) struct DebugExpressionContext<'a> {
 
 impl<'a> DebugExpressionContext<'a> {
     pub(super) fn new(
+        today: Option<chrono::NaiveDate>,
         scope: &'a Slots,
         owner: &'a Slots,
         owner_is_class: bool,
@@ -33,6 +35,7 @@ impl<'a> DebugExpressionContext<'a> {
         text: Option<&'a TextCollator>,
     ) -> Self {
         Self {
+            today,
             scope,
             owner,
             owner_is_class,
@@ -285,6 +288,22 @@ impl<'a> DebugExpressionContext<'a> {
             return Err("Debugger cannot evaluate an object's default member".into());
         }
         Ok(match name {
+            "isdate" => Value::Boolean(match value {
+                Value::Date(serial) => crate::date::validate(serial).is_ok(),
+                Value::Text(text) => crate::date::parse_localized_with_date(
+                    &text, self.regional, || self.today,
+                ).is_ok(),
+                _ => false,
+            }),
+            "isnumeric" => Value::Boolean(match value {
+                Value::Date(_) | Value::Empty => false,
+                Value::Boolean(_) => true,
+                Value::Text(_) => self.regional
+                    .prepare_conversion_with_date(value, &Type::Double, || self.today)
+                    .and_then(|value| value.convert(&Type::Double))
+                    .is_ok_and(|value| value.worksheet_number().is_some()),
+                _ => value.worksheet_number().is_some(),
+            }),
             "vartype" => Value::Integer(value.type_code()),
             "isarray" => Value::Boolean(matches!(value, Value::Array(_))),
             "isempty" => Value::Boolean(value == Value::Empty),
@@ -385,7 +404,7 @@ fn parse(source: &str) -> Result<Expression, String> {
 }
 
 fn inspection_function(name: &str) -> bool {
-    matches!(name, "isobject" | "typename" | "vartype" | "isarray" | "isempty" | "isnull" | "ismissing" | "iserror")
+    matches!(name, "isdate" | "isnumeric" | "isobject" | "typename" | "vartype" | "isarray" | "isempty" | "isnull" | "ismissing" | "iserror")
 }
 
 fn read_binding(
