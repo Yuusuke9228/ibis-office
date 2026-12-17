@@ -29,6 +29,8 @@ pub mod ext;
 #[cfg(windows)]
 mod vba_com;
 #[cfg(windows)]
+pub use vba_com::catalog::{Class as AutomationClassGrant, install as install_automation_grants};
+#[cfg(windows)]
 pub mod vba_com_server;
 pub mod vba_host;
 /// The workbook's own lines of the menus.

@@ -48,7 +48,7 @@ const MAX_ARRAY_DIMENSIONS: usize = 8;
 const MAX_ARRAY_DEPTH: usize = 8;
 const MAX_ARRAY_TEXT_BYTES: usize = 8 * 1024 * 1024;
 mod adodb;
-mod catalog;
+pub(crate) mod catalog;
 mod msxml;
 fn automation_element_size(kind: VARENUM) -> Option<usize> {
     Some(match kind {

@@ -6,15 +6,18 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Class {
-    prog_id: &'static str,
-    pub(super) clsid: GUID,
-    pub(super) name: &'static str,
-    methods: &'static [&'static str],
-    properties: &'static [&'static str],
-    writable: &'static [&'static str],
-    pub(super) enumerable: bool,
-    pub(super) managed: bool,
+/// Host policy for an in-process Automation class. Member names must be
+/// lowercase. Only grant classes and members safe for approved workbooks.
+/// CLSIDs come from host code, never from a workbook reference or document.
+pub struct Class {
+    pub prog_id: &'static str,
+    pub clsid: GUID,
+    pub name: &'static str,
+    pub methods: &'static [&'static str],
+    pub properties: &'static [&'static str],
+    pub writable: &'static [&'static str],
+    pub enumerable: bool,
+    pub managed: bool,
 }
 
 const CLASSES: &[Class] = &[
@@ -66,9 +69,61 @@ const CLASSES: &[Class] = &[
     },
 ];
 
+static HOST_CLASSES: std::sync::OnceLock<&'static [Class]> = std::sync::OnceLock::new();
+
+/// Install additional grants once at application startup. The default
+/// policy does not consult the environment, an XLSM or the working directory.
+/// This API is for the trusted embedding host and is not exposed to VBA.
+pub fn install(classes: &'static [Class]) -> Result<(), &'static str> {
+    for (index, class) in classes.iter().enumerate() {
+        if class.prog_id.is_empty()
+            || class.name.is_empty()
+            || class.clsid == GUID::zeroed()
+            || !class
+                .prog_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_'))
+            || class.name.contains('\0')
+        {
+            return Err("Invalid Automation identity");
+        }
+        if super::Objects::approved_class(class.prog_id).is_ok()
+            || class
+                .prog_id
+                .eq_ignore_ascii_case("Scripting.FileSystemObject")
+            || CLASSES.iter().chain(&classes[..index]).any(|other| {
+                other.clsid == class.clsid || other.prog_id.eq_ignore_ascii_case(class.prog_id)
+            })
+        {
+            return Err("Conflicting Automation grant");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for name in class.properties.iter().chain(class.methods) {
+            if name.is_empty()
+                || name.contains('\0')
+                || name.to_ascii_lowercase() != *name
+                || !seen.insert(name)
+            {
+                return Err("Ambiguous Automation member");
+            }
+        }
+        if class
+            .writable
+            .iter()
+            .any(|key| !class.properties.contains(key))
+        {
+            return Err("Undeclared writable Automation property");
+        }
+    }
+    HOST_CLASSES
+        .set(classes)
+        .map_err(|_| "Automation grants already installed")
+}
+
 pub(super) fn lookup(name: &str) -> Option<&'static Class> {
     CLASSES
         .iter()
+        .chain(HOST_CLASSES.get().copied().unwrap_or_default())
         .find(|class| class.prog_id.eq_ignore_ascii_case(name))
 }
 
@@ -135,6 +190,42 @@ pub(super) fn prepare_managed_activation() -> windows::core::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vba_host_can_bind_an_external_class_without_granting_every_member() {
+        static WRITER: Class = Class {
+            prog_id: "Msxml2.MXXMLWriter.6.0",
+            clsid: GUID::from_u128(0x88d96a0f_f192_11d4_a65f_0040963251e5),
+            name: "MXXMLWriter",
+            methods: &[],
+            properties: &["encoding", "indent"],
+            writable: &["indent"],
+            enumerable: false,
+            managed: false,
+        };
+        static CONFLICT: [Class; 2] = [WRITER, WRITER];
+        assert!(install(&CONFLICT).is_err());
+        install(std::slice::from_ref(&WRITER)).unwrap();
+        assert!(install(&[]).is_err());
+        let mut objects = Objects::default();
+        let Value::Object(id) = objects.create("msxml2.mxxmlwriter.6.0").unwrap() else {
+            panic!()
+        };
+        objects
+            .set_member(id, "indent", &[], &Value::Boolean(true))
+            .unwrap();
+        assert_eq!(
+            objects.member(id, "indent", &[]).unwrap(),
+            Some(Value::Boolean(true))
+        );
+        assert!(objects.member(id, "output", &[]).unwrap().is_none());
+        assert!(
+            objects
+                .set_member(id, "encoding", &[], &Value::Text("UTF-8".into()))
+                .is_err()
+        );
+        assert!(objects.active(WRITER.prog_id).is_err());
+    }
 
     #[test]
     fn vba_external_dispatch_grants_do_not_include_reflection_or_external_loads() {

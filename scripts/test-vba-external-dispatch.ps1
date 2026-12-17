@@ -20,3 +20,9 @@ try {
     if ($xs.Count -ne 0) { throw 'Cleared list' }
     'ArrayList passed'
 } finally { if ([Runtime.InteropServices.Marshal]::IsComObject($xs)) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($xs) } }
+$writer = New-Object -ComObject Msxml2.MXXMLWriter.6.0
+try {
+    $writer.indent = $true
+    if (-not $writer.indent) { throw 'Writer property round trip' }
+    'Writer passed'
+} finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($writer) }
