@@ -83,56 +83,9 @@ struct TextImport {
     numbers: Option<ibis_calc::input::ImportNumberOptions>,
 }
 
-enum ImportEncoding {
-    Standard(ibis_formats::csv::TextEncoding),
-    CodePage(&'static ibis_formats::csv::encoding_rs::Encoding),
-}
-
-fn text_encoding(origin: Option<&Value>) -> Result<ImportEncoding, HostError> {
-    use ibis_formats::csv::{TextEncoding, encoding_rs as enc};
-    use ImportEncoding::{CodePage, Standard};
-    Ok(match range_geometry_argument(origin)? {
-        None | Some(2) => Standard(TextEncoding::Auto),
-        Some(932) => Standard(TextEncoding::ShiftJis),
-        Some(65001) => Standard(TextEncoding::Utf8),
-        Some(1200) => Standard(TextEncoding::Utf16),
-        Some(874) => CodePage(enc::WINDOWS_874),
-        Some(936) => CodePage(enc::GBK),
-        Some(949) => CodePage(enc::EUC_KR),
-        Some(950) => CodePage(enc::BIG5),
-        Some(10000) => CodePage(enc::MACINTOSH),
-        Some(20932) => CodePage(enc::EUC_JP),
-        Some(54936) => CodePage(enc::GB18030),
-        Some(page @ 1250..=1258) => {
-            let label = format!("windows-{page}");
-            CodePage(enc::Encoding::for_label(label.as_bytes())
-                .ok_or_else(|| HostError::new(1004, "Unsupported Windows code page"))?)
-        }
-        _ => return Err(HostError::new(1004, "Unsupported text Origin or code page")),
-    })
-}
-
-// Japanese Windows Excel resolves the legacy Western Windows and Mac
-// origins through the local code page. Explicit Unicode origins differ
-// from automatic detection when a file starts with a byte order mark.
-fn open_text_encoding(origin: Option<&Value>, ansi_code_page: u16) -> Result<ImportEncoding, HostError> {
-    match range_geometry_argument(origin)? {
-        Some(1252 | 10000) if ansi_code_page == 932 => Ok(ImportEncoding::Standard(ibis_formats::csv::TextEncoding::ShiftJis)),
-        Some(1200) if ansi_code_page == 932 || cfg!(windows) => Err(HostError::new(1004, "Invalid OpenText Origin")),
-        _ => text_encoding(origin),
-    }
-}
-
-fn decode_text(bytes: &[u8], encoding: &ImportEncoding) -> Result<String, HostError> {
-    match encoding {
-        ImportEncoding::Standard(encoding) => ibis_formats::csv::decode_as(bytes, *encoding).map_err(|error| HostError::new(1004, error.to_string())),
-        ImportEncoding::CodePage(encoding) => {
-            encoding.decode_without_bom_handling_and_without_replacement(bytes)
-                .map(|text| text.into_owned())
-                .ok_or_else(|| HostError::new(1004, "Invalid text for the selected code page"))
-        }
-    }
-}
+#[path = "open_workbooks/encoding.rs"]
+mod encoding;
+use encoding::{ImportEncoding, decode_text, open_text_encoding};
 
 fn text_workbook(bytes: &[u8], path: &Path, import: &TextImport) -> Result<Vec<u8>, HostError> {
     use crate::{import_text::ColumnType, text_columns::Split};
@@ -455,6 +408,7 @@ impl OpenWorkbooks {
         &mut self,
         workbook_path: Option<&str>,
         arguments: &[Value],
+        ansi_code_page: u16,
     ) -> Result<Value, HostError> {
         if arguments.len() > OPEN_PARAMETERS.len() {
             return Err(HostError::new(450, "Too many Workbooks.Open arguments"));
@@ -533,7 +487,7 @@ impl OpenWorkbooks {
         let import = if let Some(format) = text_format {
             Some(TextImport {
                 format,
-                encoding: text_encoding(arguments.get(7))?,
+                encoding: encoding::open_encoding(arguments.get(7), ansi_code_page)?,
                 split: crate::text_columns::Split::Delimited {
                     delimiters: delimiter.into_iter().collect(), quote: Some('"'), consecutive: false,
                 },
@@ -4011,11 +3965,17 @@ End Sub
     #[test]
     fn vba_opentext_matches_japanese_windows_excel_origins() {
         let cases = include_str!("../../../../test/fixtures/portable-office/opentext.tsv");
-        assert_eq!(cases.lines().skip(1).count(), 20);
+        assert_eq!(cases.lines().skip(1).count(), 40);
         for row in cases.lines().skip(1) {
             let fields: Vec<_> = row.split('\t').collect();
             let origin = Value::Long(fields[0].parse().unwrap());
             let bytes: Vec<u8> = fields[1].split(',').map(|n| n.parse().unwrap()).collect();
+            let opened = encoding::open_encoding(Some(&origin), 932).and_then(|enc| decode_text(&bytes, &enc));
+            if matches!(origin, Value::Long(1..=3)) {
+                assert_eq!(opened.unwrap(), fields[2], "Open: {row}");
+            } else {
+                assert_eq!(opened.unwrap_err().number, 1004, "Open: {row}");
+            }
             let result = open_text_encoding(Some(&origin), 932).and_then(|enc| decode_text(&bytes, &enc));
             if fields[3] == "0" {
                 assert_eq!(result.unwrap(), fields[2], "{row}");
@@ -4036,6 +3996,34 @@ End Sub
     }
 
     #[test]
+    fn vba_open_rejects_numeric_code_pages_without_adding_a_workbook() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(folder.path()).unwrap();
+        std::fs::write(root.join("letters.txt"), "Letters").unwrap();
+        let mut document = Document::new(blank(Kind::Workbook));
+        document.set_file(Some(root.join("Local.xlsm").to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Dim path As String, wb As Workbook
+    path = ThisWorkbook.Path & Application.PathSeparator & "letters.txt"
+    Set wb = Workbooks.Open(FileName:=path, Origin:=xlMSDOS)
+    Debug.Print ActiveSheet.Range("A1").Value2
+    wb.Close False
+    On Error Resume Next
+    Set wb = Workbooks.Open(FileName:=path, Origin:=65001)
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    Workbooks.OpenText FileName:=path, Origin:=65001
+    Debug.Print ActiveSheet.Range("A1").Value2
+    ActiveWorkbook.Close False
+End Sub
+"#;
+        let output = run_workbook_macro(&mut document, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["Letters", "1004\t1", "Letters"]);
+    }
+
+    #[test]
     fn vba_opentext_decodes_explicit_code_pages_before_adding_a_book() {
         let folder = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(folder.path()).unwrap();
@@ -4050,6 +4038,7 @@ End Sub
 Sub Main()
     Dim path As String
     path = ThisWorkbook.Path & Application.PathSeparator
+    Debug.Print xlMacintosh, xlWindows, xlMSDOS
     Workbooks.OpenText path & "chinese.txt", Origin:=936
     Debug.Print ActiveSheet.Range("A1").Value2
     ActiveWorkbook.Close False
@@ -4068,7 +4057,7 @@ Sub Main()
 End Sub
 "#;
         let output = super::super::run_workbook_macro(&mut document, sheet, source, "Main", &[]).unwrap();
-        assert_eq!(output.immediate_output, ["中文", "مرحبا", "1004\t1", "1004\t1", "1004\t1"]);
+        assert_eq!(output.immediate_output, ["1\t2\t3", "中文", "مرحبا", "1004\t1", "1004\t1", "1004\t1"]);
     }
 
     #[test]
@@ -4829,14 +4818,14 @@ End Sub"#,
         let root = workbook.to_str();
         assert_eq!(
             books
-                .open(root, &[Value::Text("../Outside.xlsx".into())])
+                .open(root, &[Value::Text("../Outside.xlsx".into())], 1252)
                 .unwrap_err()
                 .number,
             70
         );
         assert_eq!(
             books
-                .open(root, &[Value::Text("bad.xlsx".into())])
+                .open(root, &[Value::Text("bad.xlsx".into())], 1252)
                 .unwrap_err()
                 .number,
             1004
@@ -4844,7 +4833,7 @@ End Sub"#,
         #[cfg(unix)]
         assert_eq!(
             books
-                .open(root, &[Value::Text("Link.xlsx".into())])
+                .open(root, &[Value::Text("Link.xlsx".into())], 1252)
                 .unwrap_err()
                 .number,
             70

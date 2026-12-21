@@ -11237,7 +11237,10 @@ impl Host for WorksheetHost<'_> {
                 ("open", _) if self.ranges.isolated_addin || self.caller.is_some() => {
                     Err(HostError::new(1004, "Workbooks.Open is unavailable from an isolated add-in"))
                 }
-                ("open", _) => self.ranges.opened_workbooks.open(self.book_path.as_deref(), arguments).map(Some),
+                ("open", _) => {
+                    let code_page = self.ansi_code_page();
+                    self.ranges.opened_workbooks.open(self.book_path.as_deref(), arguments, code_page).map(Some)
+                }
                 ("opentext", _) if self.ranges.isolated_addin || self.caller.is_some() || self.calculating_project.is_some() => {
                     Err(HostError::new(1004, "OpenText is unavailable in this macro context"))
                 }

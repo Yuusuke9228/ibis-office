@@ -37,12 +37,12 @@ rtk cargo check --locked -p ibis-office-app --features scenarios
 rtk cargo build --locked -p ibis-office-app
 ```
 
-The earlier macOS runtime run passed 434 tests and strict Clippy. With `7c84e0c3`
-the default workbook run passed 1,332 tests with 48 opt-ins ignored.
-The same executable passed 1,380 tests with zero failures and zero
+The earlier macOS runtime run passed 434 tests and strict Clippy. After the platform-origin changes
+the default workbook run passed 1,334 tests with 48 opt-ins ignored.
+The same executable passed 1,382 tests with zero failures and zero
 ignored for **each** saved Excel profile. The two profiles overlap.
 The on-device Windows ARM64 runs passed all 379 runtime unit tests
-and all 1,452 workbook tests with the Windows captures enabled.
+and all 1,454 workbook tests with the Windows captures enabled.
 These totals include the new unsaved-module jump and return test.
 The editor UI test uses GPUI's headless context.
 The desktop application built on macOS for macOS and Windows ARM64
@@ -69,14 +69,17 @@ rtk env RUST_MIN_STACK=33554432 python3 scripts/test-vba-captures.py "$CAPTURE_R
 
 ### Fresh Excel measurements
 
-Japanese Windows Excel and the Rust decoder agreed on the 20
-`Workbooks.OpenText` cases in [opentext.tsv](test/fixtures/portable-office/opentext.tsv).
-Run `scripts/test-vba-opentext.ps1` in Windows PowerShell with code page 932.
-Sixteen imports checked the first cell. Origins 1200, 1201, 50220 and 51932
-produced error 1004 through COM. Origins 1252 and 10000 decoded Shift_JIS
-input on this machine. These observations do not specify all locales or
-malformed byte sequences. The VBA end-to-end tests also check that failed
-imports leave the workbook count unchanged.
+Japanese Windows Excel and the Rust import code agreed on the 40
+[Origin inputs](test/fixtures/portable-office/opentext.tsv) for both
+[Workbooks.Open](https://learn.microsoft.com/en-us/office/vba/api/excel.workbooks.open)
+and [Workbooks.OpenText](https://learn.microsoft.com/en-us/office/vba/api/excel.workbooks.opentext).
+Run `scripts/test-vba-opentext.ps1` in Windows PowerShell with ANSI code page 932.
+Across the 80 COM calls, 38 imports checked A1 and 42 checked error 1004
+with no workbook added. Open accepted only xlMacintosh, xlWindows and
+xlMSDOS among the supplied values. OpenText also read numeric code pages
+including DOS, ISO and UTF-7 examples. The comparison uses separate Excel
+and Rust runs with the same inputs, not native Excel execution of every
+Rust VBA test. It does not cover every locale or malformed byte sequence.
 
 Windows Excel 16.0 build 20625 passed the 79 checks in
 `scripts/test-vba-range-fill.ps1`. The checks include chained workbook
@@ -100,7 +103,7 @@ for other font versions, angles, monitor resolutions or printer drivers.
 
 ### Broader regression
 
-The seven-library default macOS run reported 3,580 passes, 6 failures
+The earlier seven-library default macOS run reported 3,580 passes, 6 failures
 and 64 ignored tests. The workbook opt-ins were then covered separately
 as described above. Some upstream tests can report success when their
 private files are missing. These numbers describe the harness output,
@@ -120,9 +123,10 @@ publishing any of those sources, run from the repository root with the
 corresponding 0.8.13 apps directory.
 
 ```sh
-python3 scripts/test-distribution-sources.py --apps /path/to/apps
+python3 scripts/test-distribution-sources.py --apps /path/to/apps --summary
 ```
 
+With `--summary`, only test identifiers, results and exit codes or a missing-file count are printed. Omit it for local diagnostics.
 If the checkout contains apps, its own files take precedence. The script
 lists missing paths and returns 2 on missing input. It also checks for six
 individual passing test results, so a renamed or filtered test cannot
