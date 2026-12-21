@@ -468,7 +468,10 @@ pub(crate) fn turned_extent_px(width: f32, digit: u32, row_px: f32, degrees: f32
     // near half-pixel boundaries (e.g. a 202 by 56 px run at 30 degrees).
     let (sin, cos) = match degrees {
         30.0 => (0.500016, 0.866026),
-        45.0 => (0.70711, 0.70711),
+        45.0 => {
+            let diagonal = 70_711.0 / 100_000.0;
+            (diagonal, diagonal)
+        },
         60.0 => (0.866026, 0.500016),
         _ => f64::from(degrees).to_radians().sin_cos(),
     };

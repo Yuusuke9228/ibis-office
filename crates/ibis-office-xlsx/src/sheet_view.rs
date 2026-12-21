@@ -4267,7 +4267,7 @@ fn row_gaps(cells: &mut [CellText]) {
 
 /// The room under the last baseline of a printed cell aligned to the bottom (`font_digit::printed_line_parts`), in printer pixels; `None` for another cell or without GDI.
 fn printed_bottom_below(style: &CellStyle, print_scale: Option<f64>) -> Option<i32> {
-    if style.vertical != CellVerticalAlign::Bottom || style.rotation != 0 || style.shrink || style.vert_align != VerticalPosition::Baseline || style.font_size <= 0 {
+    if style.vertical != CellVerticalAlign::Bottom || style.rotation != 0 || style.shrink || style.vert_align != VerticalPosition::Baseline || style.font_size == 0 {
         return None;
     }
     let font = style.font.as_deref()?;
