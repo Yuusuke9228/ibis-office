@@ -11241,7 +11241,10 @@ impl Host for WorksheetHost<'_> {
                 ("opentext", _) if self.ranges.isolated_addin || self.caller.is_some() || self.calculating_project.is_some() => {
                     Err(HostError::new(1004, "OpenText is unavailable in this macro context"))
                 }
-                ("opentext", _) => self.ranges.opened_workbooks.open_text(self.book_path.as_deref(), arguments).map(|_| Some(Value::Empty)),
+                ("opentext", _) => {
+                    let code_page = self.ansi_code_page();
+                    self.ranges.opened_workbooks.open_text(self.book_path.as_deref(), arguments, code_page).map(|_| Some(Value::Empty))
+                }
                 ("count", []) => {
                     if let Some(caller) = &mut self.caller {
                         return caller.host.member(WORKBOOKS_OBJECT, "count", &[]);

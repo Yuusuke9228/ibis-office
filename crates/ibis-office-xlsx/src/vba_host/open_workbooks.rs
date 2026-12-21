@@ -76,21 +76,61 @@ const XL_CURRENT_PLATFORM_TEXT: i32 = -4158;
 /// How a text file becomes the sheet of a workbook: its records, read as typed cell input.
 struct TextImport {
     format: i32,
-    encoding: ibis_formats::csv::TextEncoding,
+    encoding: ImportEncoding,
     split: crate::text_columns::Split,
     start: usize,
     fields: std::collections::BTreeMap<usize, crate::import_text::ColumnType>,
     numbers: Option<ibis_calc::input::ImportNumberOptions>,
 }
 
-fn text_encoding(origin: Option<&Value>) -> Result<ibis_formats::csv::TextEncoding, HostError> {
-    use ibis_formats::csv::TextEncoding;
+enum ImportEncoding {
+    Standard(ibis_formats::csv::TextEncoding),
+    CodePage(&'static ibis_formats::csv::encoding_rs::Encoding),
+}
+
+fn text_encoding(origin: Option<&Value>) -> Result<ImportEncoding, HostError> {
+    use ibis_formats::csv::{TextEncoding, encoding_rs as enc};
+    use ImportEncoding::{CodePage, Standard};
+    Ok(match range_geometry_argument(origin)? {
+        None | Some(2) => Standard(TextEncoding::Auto),
+        Some(932) => Standard(TextEncoding::ShiftJis),
+        Some(65001) => Standard(TextEncoding::Utf8),
+        Some(1200) => Standard(TextEncoding::Utf16),
+        Some(874) => CodePage(enc::WINDOWS_874),
+        Some(936) => CodePage(enc::GBK),
+        Some(949) => CodePage(enc::EUC_KR),
+        Some(950) => CodePage(enc::BIG5),
+        Some(10000) => CodePage(enc::MACINTOSH),
+        Some(20932) => CodePage(enc::EUC_JP),
+        Some(54936) => CodePage(enc::GB18030),
+        Some(page @ 1250..=1258) => {
+            let label = format!("windows-{page}");
+            CodePage(enc::Encoding::for_label(label.as_bytes())
+                .ok_or_else(|| HostError::new(1004, "Unsupported Windows code page"))?)
+        }
+        _ => return Err(HostError::new(1004, "Unsupported text Origin or code page")),
+    })
+}
+
+// Japanese Windows Excel resolves the legacy Western Windows and Mac
+// origins through the local code page. Explicit Unicode origins differ
+// from automatic detection when a file starts with a byte order mark.
+fn open_text_encoding(origin: Option<&Value>, ansi_code_page: u16) -> Result<ImportEncoding, HostError> {
     match range_geometry_argument(origin)? {
-        None | Some(2) => Ok(TextEncoding::Auto),
-        Some(932) => Ok(TextEncoding::ShiftJis),
-        Some(65001) => Ok(TextEncoding::Utf8),
-        Some(1200) => Ok(TextEncoding::Utf16),
-        _ => Err(HostError::new(1004, "Unsupported text Origin or code page")),
+        Some(1252 | 10000) if ansi_code_page == 932 => Ok(ImportEncoding::Standard(ibis_formats::csv::TextEncoding::ShiftJis)),
+        Some(1200) if ansi_code_page == 932 || cfg!(windows) => Err(HostError::new(1004, "Invalid OpenText Origin")),
+        _ => text_encoding(origin),
+    }
+}
+
+fn decode_text(bytes: &[u8], encoding: &ImportEncoding) -> Result<String, HostError> {
+    match encoding {
+        ImportEncoding::Standard(encoding) => ibis_formats::csv::decode_as(bytes, *encoding).map_err(|error| HostError::new(1004, error.to_string())),
+        ImportEncoding::CodePage(encoding) => {
+            encoding.decode_without_bom_handling_and_without_replacement(bytes)
+                .map(|text| text.into_owned())
+                .ok_or_else(|| HostError::new(1004, "Invalid text for the selected code page"))
+        }
     }
 }
 
@@ -99,7 +139,7 @@ fn text_workbook(bytes: &[u8], path: &Path, import: &TextImport) -> Result<Vec<u
     use ibis_calc::input::{Typed, parse_date_in_order, parse_imported, parse_imported_with_numbers};
     use ibis_doc_model::CellValue;
     let failed = |error: ibis_formats::Error| HostError::new(1004, error.to_string());
-    let text = ibis_formats::csv::decode_as(bytes, import.encoding).map_err(failed)?;
+    let text = decode_text(bytes, &import.encoding)?;
     if text.len() > super::MAX_CELL_TEXT_BYTES || text.contains('\0') {
         return Err(HostError::new(1004, "Invalid or oversized text workbook"));
     }
@@ -510,6 +550,7 @@ impl OpenWorkbooks {
         &mut self,
         workbook_path: Option<&str>,
         arguments: &[Value],
+        ansi_code_page: u16,
     ) -> Result<Value, HostError> {
         if arguments.len() > OPEN_TEXT_PARAMETERS.len() {
             return Err(HostError::new(450, "Too many Workbooks.OpenText arguments"));
@@ -551,7 +592,7 @@ impl OpenWorkbooks {
             return Err(HostError::new(1004, "Unsupported OpenText layout or local settings"));
         }
         let numbers = range_text_columns::number_options(arguments.get(3..).unwrap_or_default(), None)?;
-        let encoding = text_encoding(present(1))?;
+        let encoding = open_text_encoding(present(1), ansi_code_page)?;
         let format = if Path::new(name).extension().is_some_and(|value| value.eq_ignore_ascii_case("csv")) {
             XL_CSV
         } else {
@@ -3965,6 +4006,69 @@ End Sub
             Text("id:007".into()), Number(45351.), Text("日本".into()), Text("ParityCsv.csv".into()),
             Number(3.), Empty,
         ]);
+    }
+
+    #[test]
+    fn vba_opentext_matches_japanese_windows_excel_origins() {
+        let cases = include_str!("../../../../test/fixtures/portable-office/opentext.tsv");
+        assert_eq!(cases.lines().skip(1).count(), 20);
+        for row in cases.lines().skip(1) {
+            let fields: Vec<_> = row.split('\t').collect();
+            let origin = Value::Long(fields[0].parse().unwrap());
+            let bytes: Vec<u8> = fields[1].split(',').map(|n| n.parse().unwrap()).collect();
+            let result = open_text_encoding(Some(&origin), 932).and_then(|enc| decode_text(&bytes, &enc));
+            if fields[3] == "0" {
+                assert_eq!(result.unwrap(), fields[2], "{row}");
+            } else {
+                assert_eq!(result.unwrap_err().number, fields[3].parse::<i32>().unwrap(), "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn vba_opentext_legacy_origins_use_the_japanese_windows_code_page() {
+        for page in [1252, 10000] {
+            let origin = Value::Long(page);
+            let encoding = super::open_text_encoding(Some(&origin), 932).unwrap();
+            assert!(matches!(encoding, super::ImportEncoding::Standard(ibis_formats::csv::TextEncoding::ShiftJis)));
+            assert!(matches!(super::open_text_encoding(Some(&origin), 1252).unwrap(), super::ImportEncoding::CodePage(_)));
+        }
+    }
+
+    #[test]
+    fn vba_opentext_decodes_explicit_code_pages_before_adding_a_book() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(folder.path()).unwrap();
+        std::fs::write(root.join("chinese.txt"), [214, 208, 206, 196]).unwrap();
+        std::fs::write(root.join("arabic.txt"), [0xe3, 0xd1, 0xcd, 0xc8, 0xc7]).unwrap();
+        std::fs::write(root.join("big.txt"), [0xfe, 0xff, 0x65, 0xe5, 0x67, 0x2c]).unwrap();
+        std::fs::write(root.join("bad.txt"), [0x81]).unwrap();
+        let mut document = ibis_doc_model::Document::new(ibis_formats::blank(ibis_formats::Kind::Workbook));
+        document.set_file(Some(root.join("Local.xlsm").to_string_lossy().into_owned()));
+        let sheet = document.presentation().slides[0].id;
+        let source = r#"
+Sub Main()
+    Dim path As String
+    path = ThisWorkbook.Path & Application.PathSeparator
+    Workbooks.OpenText path & "chinese.txt", Origin:=936
+    Debug.Print ActiveSheet.Range("A1").Value2
+    ActiveWorkbook.Close False
+    Workbooks.OpenText path & "arabic.txt", Origin:=1256
+    Debug.Print ActiveSheet.Range("A1").Value2
+    ActiveWorkbook.Close False
+    On Error Resume Next
+    Workbooks.OpenText path & "big.txt", Origin:=1201
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    Workbooks.OpenText path & "bad.txt", Origin:=936
+    Debug.Print Err.Number, Workbooks.Count
+    Err.Clear
+    Workbooks.OpenText path & "bad.txt", Origin:=99999
+    Debug.Print Err.Number, Workbooks.Count
+End Sub
+"#;
+        let output = super::super::run_workbook_macro(&mut document, sheet, source, "Main", &[]).unwrap();
+        assert_eq!(output.immediate_output, ["中文", "مرحبا", "1004\t1", "1004\t1", "1004\t1"]);
     }
 
     #[test]
