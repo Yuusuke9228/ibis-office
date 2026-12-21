@@ -7896,11 +7896,12 @@ fn formatted_range_text(
             return width;
         }
         #[cfg(windows)]
-        if let Some(width) = ibis_formats::font_digit::text_width_at_dpi(
+        if dpi > 0.0 && let Some(width) = ibis_formats::font_digit::text_width_at(
             style.font.as_deref().or(default_style.font.as_deref()).unwrap_or("Calibri"),
             f64::from(style.font_size.max(100)) / 100., style.bold, text, dpi,
         ) {
-            return width as f32;
+            // GDI reports device pixels. Range widths are in points.
+            return (f64::from(width) * 72.0 / dpi) as f32;
         }
         range_autofit::measure_text_pt(text, style, default_style)
     };

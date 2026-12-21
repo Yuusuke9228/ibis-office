@@ -179,6 +179,8 @@ fn navigate<'a>(
                     result.truncated = true;
                     return;
                 }
+                // Enter jumps to the first match without requiring an arrow key.
+                result.selected.get_or_insert(0);
                 result.hits.push(Hit {
                     module,
                     line: index + 1,
@@ -509,6 +511,77 @@ impl BaseEditor {
 #[cfg(test)]
 mod tests {
     use super::{MAX_HITS, SearchKind, identifier_at, navigate, search};
+
+    #[test]
+    fn vba_project_jump_returns_to_unsaved_code_without_enabling_macros() {
+        use super::super::{VbaInspectorExtPrivate as _, writer};
+        use super::{VbaProjectSearchExtCrate as _, VbaProjectSearchExtPrivate as _};
+        use crate::ext::*;
+        use crate::shell::{
+            app_hooks,
+            editor::BaseEditor,
+            format::{Driver, FormatDriver},
+        };
+        use gpui_kit::{AppContext as _, HeadlessAppContext, NoopTextSystem, px, size};
+        use ibis_formats::{Kind, blank_file, open};
+
+        static WORKBOOK: Driver<crate::Workbook> = Driver::new();
+        static DRIVERS: [(Kind, &dyn FormatDriver); 1] = [(Kind::Workbook, &WORKBOOK)];
+        app_hooks::register(app_hooks::AppHooks {
+            app_init: gpui_kit::component::init,
+            drivers: &DRIVERS,
+        });
+        let blank = open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        let bytes = blank
+            .source
+            .save_with_new_workbook_vba_project(&blank.presentation, |book, sheets| {
+                writer::create_workbook_project("Sub BuildReport()\r\nEnd Sub", book, sheets)
+                    .map_err(ibis_formats::Error::new)
+            })
+            .unwrap();
+        let opened = open(bytes).unwrap();
+        let mut app = HeadlessAppContext::new(std::sync::Arc::new(NoopTextSystem));
+        app.update(gpui_kit::component::init);
+        let home = app
+            .open_window(size(px(900.), px(600.)), |window, cx| {
+                cx.new(|cx| {
+                    let mut editor = BaseEditor::new(opened.presentation, window, cx);
+                    editor.source = Some(opened.source.into());
+                    editor
+                })
+            })
+            .unwrap();
+        app.update(|cx| {
+            home.update(cx, |editor, window, cx| {
+                editor.open_vba_inspector(window, cx);
+                let panel = editor.wb_mut().panels.vba_inspector.as_mut().unwrap();
+                let target = panel
+                    .modules
+                    .iter()
+                    .position(|m| m.source.contains("BuildReport"))
+                    .unwrap();
+                let start = (target + 1) % panel.modules.len();
+                assert_ne!(target, start);
+                assert!(panel.select_module(start, window, cx));
+                let draft = "' 未保存の編集";
+                panel
+                    .code
+                    .update(cx, |code, cx| code.set_value(draft, window, cx));
+                editor.navigate_vba_project(SearchKind::Procedures, window, cx);
+                editor.submit_vba_project_search(window, cx);
+                assert_eq!(
+                    editor.wb().panels.vba_inspector.as_ref().unwrap().selected,
+                    target
+                );
+                editor.return_to_inspected_definition_origin(window, cx);
+                let panel = editor.wb().panels.vba_inspector.as_ref().unwrap();
+                assert_eq!(panel.selected, start);
+                assert_eq!(panel.code.read(cx).value().as_str(), draft);
+                assert!(editor.wb().panels.vba_events.is_none());
+            })
+            .unwrap()
+        });
+    }
 
     #[test]
     fn vba_symbol_navigation_across_drafts() {

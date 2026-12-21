@@ -132,6 +132,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", nargs="?", type=Path, default=ROOT / "target/vba-gates-14")
     parser.add_argument("--test-binary", type=Path, help="Reuse a locally built XLSX lib test executable")
+    parser.add_argument(
+        "--ignored-only", action="store_true",
+        help="Run only the opt-in comparisons, independently of the normal library tests",
+    )
+    parser.add_argument(
+        "--named-controls-windows", type=Path,
+        help="Compare the saved Windows Excel type names for new standard controls",
+    )
     parser.add_argument("--sort-moved", type=Path, help="Workbook saved by Excel after CheckMovedFormula")
     parser.add_argument("--date-captures", type=Path, help="Directory containing Clock3 and Japan workbooks saved by Excel")
     parser.add_argument(
@@ -167,6 +175,8 @@ def main():
         parser.error("--modal-new-mac requires --modal-new for the Windows profile")
     root = args.directory.resolve()
     profiles = [fixtures(root, windows) for windows in (False, True)]
+    if args.named_controls_windows:
+        profiles[1]["IBIS_VBA_NAMED_FORM_TYPE_EXCEL_RESULT"] = args.named_controls_windows.resolve()
     if args.axis_windows:
         profiles[1]["IBIS_VBA_AXIS_RESULT"] = args.axis_windows.resolve()
     if args.background_windows:
@@ -211,21 +221,27 @@ def main():
 
     # Do not inherit optional probe generation paths or unrelated oracle settings.
     env = {key: value for key, value in os.environ.items() if not key.startswith("IBIS_VBA_")}
+    mode = "--ignored" if args.ignored_only else "--include-ignored"
     command = (
-        [str(args.test_binary.resolve()), "--include-ignored"]
+        [str(args.test_binary.resolve()), mode]
         if args.test_binary else
         ["cargo", "--config", "profile.test.package.ibis-office-xlsx.incremental=false",
          "--config", "profile.test.package.ibis-office-xlsx.debug=0",
-         "test", "--locked", "-p", "ibis-office-xlsx", "--lib", "--", "--include-ignored"]
+         "test", "--locked", "-p", "ibis-office-xlsx", "--lib", "--", mode]
     )
+    failed = []
     for label, profile in zip(("Mac", "Windows"), profiles):
         print(f"Comparing saved {label} results with the local runtime", flush=True)
-        subprocess.run(
+        result = subprocess.run(
             command,
             env={**env, **profile, "IBIS_VBA_MAC_MONTHS_DIR": months},
             cwd=ROOT,
-            check=True,
+            check=False,
         )
+        if result.returncode:
+            failed.append(f"{label} (exit {result.returncode})")
+    if failed:
+        raise SystemExit("Failed capture profiles: " + ", ".join(failed))
 
 
 if __name__ == "__main__":
