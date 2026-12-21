@@ -3,6 +3,7 @@
 
 //! Edit and explicitly run an in-memory macro against the current worksheet.
 
+pub(crate) mod comments;
 pub(crate) mod debug_expression;
 pub(crate) mod debug_input;
 pub(crate) mod debugger;
@@ -1680,6 +1681,14 @@ impl SlideEditor {
                     .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         let handled = if is_vba_workspace_key(&event.keystroke) {
                             this.focus_handle.focus(window, cx);
+                            true
+                        } else if comments::shortcut(&event.keystroke) {
+                            if !this.is_read_only()
+                                && let Some(panel) = this.sheet_state().and_then(|state| state.panels.vba.as_ref())
+                                && panel.debug_run.is_none()
+                            {
+                                comments::apply(&panel.source, window, cx);
+                            }
                             true
                         } else if is_vba_definition_key(&event.keystroke) {
                             this.jump_to_vba_draft_definition(window, cx);

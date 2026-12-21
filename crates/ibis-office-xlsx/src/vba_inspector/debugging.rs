@@ -1719,6 +1719,16 @@ pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
             true
         } else if super::form_canvas::is_view_object(&event.keystroke) {
             this.show_selected_form_designer(window, cx)
+        } else if crate::vba_editor::comments::shortcut(&event.keystroke) {
+            if !this.is_read_only()
+                && let Some(panel) = this.wb_mut().panels.vba_inspector.as_mut()
+                && panel.debug_run.is_none()
+                && panel.modules.get(panel.selected).is_some_and(|module| !module.read_only)
+            {
+                crate::vba_editor::comments::apply(&panel.code, window, cx);
+                panel.store_draft(cx);
+            }
+            true
         } else if is_vba_definition_key(&event.keystroke) {
             this.jump_to_inspected_definition(window, cx);
             true
@@ -1738,6 +1748,9 @@ pub(super) fn code_container(cx: &mut Context<SlideEditor>) -> Div {
             true
         } else if is_vba_immediate_key(&event.keystroke) {
             this.focus_inspected_output(window, cx);
+            true
+        } else if let Some(kind) = project_search::navigation_key(&event.keystroke) {
+            this.navigate_vba_project(kind, window, cx);
             true
         } else if project_search::is_shortcut(&event.keystroke) {
             this.focus_vba_project_search(window, cx);
