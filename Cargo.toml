@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ibis-calc", "crates/ibis-m-lang", "crates/ibis-office-base", "crates/ibis-office-macros", "crates/ibis-office-render", "crates/ibis-office-shell", "crates/ibis-office-docx", "crates/ibis-office-pptx", "crates/ibis-office-xlsx", "crates/ibis-doc-model", "crates/ibis-vc", "crates/ibis-ooxml", "crates/ibis-pixels", "crates/gpui-ios", "crates/gpui-android", "crates/j2k-rs", "crates/ibis-xps", "crates/ibis-xdw", "crates/ibis-xdw-read", "crates/ibis-vsdx", "crates/ibis-office-vsdx", "crates/ibis-ofd", "crates/ibis-office-pdf", "crates/ibis-pdf", "crates/ibis-emf", "crates/ibis-eot", "crates/ibis-imgdiff", "crates/ibis-formats", "crates/ibis-odf", "crates/ibis-jtd", "crates/ibis-office-updater", "crates/ibis-secret-store", "crates/ibis-appimage", "crates/ibis-quicklook", "crates/ibis-office-app", "crates/ibis-office-shellext", "tools/ibis-bench", "crates/ibis-doc-service", "crates/ibis-mcp", "tools/ibis-font-subsetter"]
+members = ["crates/ibis-calc", "crates/ibis-m-lang", "crates/ibis-vba", "crates/ibis-office-base", "crates/ibis-office-macros", "crates/ibis-office-render", "crates/ibis-office-shell", "crates/ibis-office-docx", "crates/ibis-office-pptx", "crates/ibis-office-xlsx", "crates/ibis-doc-model", "crates/ibis-vc", "crates/ibis-ooxml", "crates/ibis-pixels", "crates/gpui-ios", "crates/gpui-android", "crates/j2k-rs", "crates/ibis-xps", "crates/ibis-xdw", "crates/ibis-xdw-read", "crates/ibis-vsdx", "crates/ibis-office-vsdx", "crates/ibis-ofd", "crates/ibis-office-pdf", "crates/ibis-pdf", "crates/ibis-emf", "crates/ibis-eot", "crates/ibis-imgdiff", "crates/ibis-formats", "crates/ibis-odf", "crates/ibis-jtd", "crates/ibis-office-updater", "crates/ibis-secret-store", "crates/ibis-appimage", "crates/ibis-quicklook", "crates/ibis-office-app", "crates/ibis-office-shellext", "tools/ibis-bench", "crates/ibis-doc-service", "crates/ibis-mcp", "tools/ibis-font-subsetter"]
 # The GPUI forks under forks/ are separate packages patched in below, not members.
 exclude = ["forks"]
 
@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 ibis-calc = { path = "crates/ibis-calc" }
 ibis-m-lang = { path = "crates/ibis-m-lang" }
+ibis-vba = { path = "crates/ibis-vba" }
 ibis-office-base = { path = "crates/ibis-office-base" }
 ibis-office-macros = { path = "crates/ibis-office-macros" }
 ibis-office-render = { path = "crates/ibis-office-render" }
