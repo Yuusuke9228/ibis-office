@@ -37,9 +37,9 @@ pub(super) const PARAMETERS: &[&str] = &[
 
 pub(super) fn constant(name: &str) -> Option<i32> {
     Some(match name {
-        "xldelimited" | "xltextqualifierdoublequote" | "xlgeneralformat" => 1,
-        "xlfixedwidth" | "xltextqualifiersinglequote" | "xltextformat" => 2,
-        "xlmdyformat" => 3,
+        "xlmacintosh" | "xldelimited" | "xltextqualifierdoublequote" | "xlgeneralformat" => 1,
+        "xlwindows" | "xlfixedwidth" | "xltextqualifiersinglequote" | "xltextformat" => 2,
+        "xlmsdos" | "xlmdyformat" => 3,
         "xldmyformat" => 4,
         "xlymdformat" => 5,
         "xlmydformat" => 6,

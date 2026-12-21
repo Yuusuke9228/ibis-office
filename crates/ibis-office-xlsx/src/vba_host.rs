@@ -11235,11 +11235,23 @@ impl Host for WorksheetHost<'_> {
                 ("open", _) if self.ranges.isolated_addin || self.caller.is_some() => {
                     Err(HostError::new(1004, "Workbooks.Open is unavailable from an isolated add-in"))
                 }
-                ("open", _) => self.ranges.opened_workbooks.open(self.book_path.as_deref(), arguments).map(Some),
+                ("open", _) => {
+                    let code_page = self.ansi_code_page();
+                    self.ranges.opened_workbooks.open(self.book_path.as_deref(), arguments, code_page).map(Some)
+                }
                 ("opentext", _) if self.ranges.isolated_addin || self.caller.is_some() || self.calculating_project.is_some() => {
                     Err(HostError::new(1004, "OpenText is unavailable in this macro context"))
                 }
-                ("opentext", _) => self.ranges.opened_workbooks.open_text(self.book_path.as_deref(), arguments).map(|_| Some(Value::Empty)),
+                ("opentext", _) => {
+                    let code_page = self.ansi_code_page();
+                    let local = address_flag(arguments.get(17), false)?;
+                    let numbers = local.then(|| ibis_calc::input::ImportNumberOptions {
+                        decimal: international::separator(self, 3, '.'),
+                        group: international::separator(self, 4, ','),
+                        trailing_minus: false,
+                    });
+                    self.ranges.opened_workbooks.open_text(self.book_path.as_deref(), arguments, code_page, numbers).map(|_| Some(Value::Empty))
+                }
                 ("count", []) => {
                     if let Some(caller) = &mut self.caller {
                         return caller.host.member(WORKBOOKS_OBJECT, "count", &[]);
