@@ -2028,9 +2028,9 @@ End Sub
                 editor.document.set_file(Some(dir.path().join("Live.xlsm").to_str().unwrap().into()));
                 editor.open_vba_inspector(window, cx);
                 let sheet = editor.current_slide;
-                editor.wb_mut().panels.vba_events = Some(super::super::build_workbook_events(
+                editor.wb_mut().panels.vba_events = Some(Box::new(super::super::build_workbook_events(
                     &modules, &[(sheet, "Sheet1".into())], Some(1), &[], Default::default(),
-                ).unwrap());
+                ).unwrap()));
                 editor.set_live_event_trace(Some(super::LiveEvent::SelectionChange), window, cx);
                 editor.dispatch_vba_calculation(vec![sheet], cx);
                 let before = editor.vba_selection_snapshot();
@@ -2221,7 +2221,7 @@ End Sub
                 let events = super::super::build_workbook_events(
                     &modules, &[(sheet, "Sheet1".into())], Some(1), &[], Default::default(),
                 ).unwrap();
-                editor.wb_mut().panels.vba_events = Some(events);
+                editor.wb_mut().panels.vba_events = Some(Box::new(events));
                 edit(editor, 0, 0, "10", cx);
                 let settings = &editor.wb().panels.vba_inspector.as_ref().unwrap().breakpoints;
                 settings.add_trace_watch("Sheet1", "Worksheet_Change", "count + 17");

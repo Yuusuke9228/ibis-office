@@ -17,9 +17,10 @@ pub struct EditPanels {
     /// データ > ブックのリンク…
     pub(crate) external_links: Option<super::external_links::ExternalLinksPanel>,
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) vba_inspector: Option<super::vba_inspector::VbaInspector>,
+    // Keep inactive editor and event state pointer-sized on every workbook tab.
+    pub(crate) vba_inspector: Option<Box<super::vba_inspector::VbaInspector>>,
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) vba_events: Option<super::vba_inspector::WorkbookEvents>,
+    pub(crate) vba_events: Option<Box<super::vba_inspector::WorkbookEvents>>,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) vba_project_available: bool,
     #[cfg(not(target_family = "wasm"))]
@@ -70,7 +71,7 @@ pub struct EditPanels {
     pub(crate) data_table: Option<super::data_table::DataTablePanel>,
     /// データ > What-If 分析 > ゴールシーク.
     pub goal_seek: Option<super::goal_seek::GoalSeekPanel>,
-    pub(crate) vba: Option<super::vba_editor::VbaEditor>,
+    pub(crate) vba: Option<Box<super::vba_editor::VbaEditor>>,
     /// 関数の挿入・関数の引数 (fx).
     pub(crate) function: Option<super::function_dialog::FunctionPanel>,
     /// ツール > 文字カウント.
@@ -372,4 +373,15 @@ impl crate::shell::editor::BaseEditor {
             .or_else(|| self.xlsx_selection_pane_panel(cx))
             .or_else(|| self.sheet_frame_panel(cx))
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn vba_inactive_workbook_does_not_reserve_inline_editor_or_runtime_storage() {
+    let panels = EditPanels::default();
+    let pointer = std::mem::size_of::<usize>();
+    assert!(panels.vba.is_none() && panels.vba_inspector.is_none() && panels.vba_events.is_none());
+    assert_eq!(std::mem::size_of_val(&panels.vba), pointer);
+    assert_eq!(std::mem::size_of_val(&panels.vba_inspector), pointer);
+    assert_eq!(std::mem::size_of_val(&panels.vba_events), pointer);
 }

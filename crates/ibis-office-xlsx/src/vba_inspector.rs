@@ -446,7 +446,7 @@ impl BaseEditor {
         state.close_settings();
         let debug_marks = debugging::InspectorMarks::new(&code, cx);
         let workspace = workspace::Workspace::new(&code, &output, window, cx);
-        state.panels.vba_inspector = Some(VbaInspector {
+        state.panels.vba_inspector = Some(Box::new(VbaInspector {
             open: true,
             docked: crate::shell::settings::get(PROJECT_PLACEMENT).as_deref() == Some("docked"),
             explorer_right: crate::shell::settings::get(EXPLORER_SIDE).as_deref() == Some("right"),
@@ -509,7 +509,7 @@ impl BaseEditor {
             reference_name,
             reference_libid,
             reference_type,
-        });
+        }));
         if let Some(panel) = state.panels.vba_inspector.as_mut() {
             panel.select_site(0, window, cx);
             panel.load_form_caption(window, cx);
@@ -1314,7 +1314,7 @@ impl BaseEditor {
                 }
             }
         }));
-        self.wb_mut().panels.vba_events = Some(events);
+        self.wb_mut().panels.vba_events = Some(Box::new(events));
         self.sync_shape_formulas(cx);
         self.sync_peers(cx);
         self.status = Some(text("xlsx.vba-events-enabled"));
@@ -1425,11 +1425,19 @@ impl BaseEditor {
 
     pub(crate) fn prepare_workbook_vba(&mut self, cx: &mut Context<Self>) {
         #[cfg(not(target_family = "wasm"))]
-        crate::vba_host::addins::initialize_installed_addins();
+        {
+            crate::shell::timing::mark("vba-start");
+            crate::vba_host::addins::initialize_installed_addins();
+        }
         self.wb_mut().panels.vba_project_available = self.source.as_ref().is_some_and(|source| {
             source.workbook_has_vba_project().unwrap_or(false)
         });
-        self.start_trusted_workbook_vba(cx);
+        // Installed add-ins still start for ordinary workbooks. Only embedded
+        // projects need a trust-record lookup and a Workbook_Open dispatch.
+        if self.wb().panels.vba_project_available {
+            self.start_trusted_workbook_vba(cx);
+        }
+        crate::shell::timing::mark("vba-ready");
     }
 
     pub(crate) fn render_workbook_vba_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1496,6 +1504,7 @@ impl BaseEditor {
         cx.notify();
     }
 
+    #[cold]
     fn start_trusted_workbook_vba(&mut self, cx: &mut Context<Self>) {
         if self.is_read_only() || self.wb().panels.vba_events.is_some() {
             return;
@@ -1645,7 +1654,7 @@ impl BaseEditor {
         targets: SheetChangeTargets,
         cx: &mut Context<Self>,
     ) {
-        if !self.wb().panels.vba_events.as_ref().is_some_and(WorkbookEvents::has_change_handler) {
+        if !self.wb().panels.vba_events.as_deref().is_some_and(WorkbookEvents::has_change_handler) {
             return;
         }
         let Some(mut events) = self.wb_mut().panels.vba_events.take() else {
@@ -1655,7 +1664,7 @@ impl BaseEditor {
         let mut observer = targets.iter().any(|(worksheet, target)| {
             !target.is_empty() && events.has_change_handler_on(*worksheet)
         }).then(|| debugging::Observation::take(
-            self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Change,
+            self.wb_mut().panels.vba_inspector.as_deref_mut(), debugging::LiveEvent::Change,
         )).flatten();
         let mut failure = None;
         for (worksheet, target) in targets {
@@ -1733,7 +1742,7 @@ impl BaseEditor {
         events.runtime.set_selection(self.vba_current_selection());
         let mut observer = sheets.iter().any(|&sheet| events.has_calculation_handler(sheet))
             .then(|| debugging::Observation::take(
-                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Calculate,
+                self.wb_mut().panels.vba_inspector.as_deref_mut(), debugging::LiveEvent::Calculate,
             )).flatten();
         let mut failure = None;
         for sheet in sheets {
@@ -1885,7 +1894,7 @@ impl BaseEditor {
         let active_slide = self.current_slide;
         let result = if !after.is_empty() && before != after && events.has_selection_handler(self.current_slide)
             && let Some(mut observer) = debugging::Observation::take(
-                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::SelectionChange,
+                self.wb_mut().panels.vba_inspector.as_deref_mut(), debugging::LiveEvent::SelectionChange,
             )
         {
             let result = observer.dispatch(&mut events, &mut self.document, active_slide, after);
@@ -1931,7 +1940,7 @@ impl BaseEditor {
         let undo_before = self.document.undo_len();
         let kind = if activated { debugging::LiveEvent::Activate } else { debugging::LiveEvent::Deactivate };
         let mut trace = events.has_handlers(worksheet, kind.procedures())
-            .then(|| debugging::Observation::take(self.wb_mut().panels.vba_inspector.as_mut(), kind)).flatten();
+            .then(|| debugging::Observation::take(self.wb_mut().panels.vba_inspector.as_deref_mut(), kind)).flatten();
         let result = events.activation(&mut self.document, worksheet, activated, trace.as_mut());
         if let Some(trace) = trace {
             trace.publish(result.as_ref().err().map(String::as_str), cx);
@@ -1970,7 +1979,7 @@ impl BaseEditor {
         };
         events.runtime.set_selection(self.vba_current_selection());
         let mut observer = debugging::Observation::take(
-            self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Workbook(debugging::BookEvent::NewSheet),
+            self.wb_mut().panels.vba_inspector.as_deref_mut(), debugging::LiveEvent::Workbook(debugging::BookEvent::NewSheet),
         );
         let result = events.new_sheet(&mut self.document, worksheet, amend, observer.as_mut());
         if let Some(trace) = observer {
@@ -2015,7 +2024,7 @@ impl BaseEditor {
         super::sheet_view::release_layouts();
         events.runtime.set_selection(self.vba_current_selection());
         let mut observer = debugging::Observation::take(
-            self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::BeforeDelete,
+            self.wb_mut().panels.vba_inspector.as_deref_mut(), debugging::LiveEvent::BeforeDelete,
         );
         let result = events.confirmed_sheet_delete(&mut self.document, worksheet, observer.as_mut());
         if let Some(trace) = observer {
@@ -2068,7 +2077,7 @@ impl BaseEditor {
         let mut observation = debugging::BookEvent::from_procedure(procedure)
             .filter(|_| events.has_handlers(self.current_slide, ("", procedure)))
             .and_then(|event| debugging::Observation::take(
-                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Workbook(event),
+                self.wb_mut().panels.vba_inspector.as_deref_mut(), debugging::LiveEvent::Workbook(event),
             ));
         if let Some(trace) = &mut observation {
             trace.record(&self.document, self.current_slide, &[]);
@@ -2107,7 +2116,7 @@ impl BaseEditor {
         let undo_before = self.document.undo_len();
         let mut trace = events.has_handlers(self.current_slide, action.procedures())
             .then(|| debugging::Observation::take(
-                self.wb_mut().panels.vba_inspector.as_mut(), debugging::LiveEvent::Click(action),
+                self.wb_mut().panels.vba_inspector.as_deref_mut(), debugging::LiveEvent::Click(action),
             )).flatten();
         let active_slide = self.current_slide;
         let result = events.before_click(&mut self.document, active_slide, action, row, column, trace.as_mut());
@@ -2822,7 +2831,7 @@ impl BaseEditor {
                             .on_click(cx.listener(|editor, _, window, cx| editor.show_selected_form_code(window, cx))))
                         .child(form_canvas::render(panel, design, read_only, cx))
                 } else {
-                    panel.code_workspace(read_only, self.wb().panels.vba_events.as_ref(), cx)
+                    panel.code_workspace(read_only, self.wb().panels.vba_events.as_deref(), cx)
                 })
                 .children(
                     panel
@@ -8567,7 +8576,7 @@ End Sub
                 events.workbook = Some(super::WorkbookMacro::load(
                     "Private Sub Workbook_BeforeClose(Cancel As Boolean)\nCancel = True\nEnd Sub",
                 ).unwrap());
-                editor.wb_mut().panels.vba_events = Some(events);
+                editor.wb_mut().panels.vba_events = Some(Box::new(events));
                 assert!(editor.switch_tab(0));
                 let active = editor.active_document_id();
                 editor.close_tab(index, window, cx);

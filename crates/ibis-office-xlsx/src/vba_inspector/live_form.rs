@@ -859,7 +859,7 @@ impl LiveForm {
         target: PointerTarget,
         button: i16,
         input: PointerInput,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<bool, String> {
         let mut arguments = pointer_arguments(target, button, input).into_values();
         self.event_with_arguments(document, procedure, &mut arguments, events)?;
@@ -876,7 +876,7 @@ impl LiveForm {
         name: &str,
         key: i16,
         shift: Option<i16>,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<i16, String> {
         use ibis_vba::Value;
         if !self.runner.has_procedure(name) {
@@ -899,7 +899,7 @@ impl LiveForm {
         name: &str,
         key: &Keystroke,
         released: bool,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<(KeyAction, bool), String> {
         let mut action = KeyAction::Continue;
         if let Some(code) = forms_key_code(&key.key) {
@@ -976,7 +976,7 @@ impl LiveForm {
         &mut self,
         document: &mut ibis_doc_model::Document,
         name: &str,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<(), String> {
         self.event_with_arguments(document, name, &mut [], events)
     }
@@ -986,7 +986,7 @@ impl LiveForm {
         document: &mut ibis_doc_model::Document,
         name: &str,
         arguments: &mut [ibis_vba::Value],
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<(), String> {
         if self.runner.has_procedure(name) {
             let result = match events {
@@ -1031,7 +1031,7 @@ impl LiveForm {
         &mut self,
         document: &mut ibis_doc_model::Document,
         mode: i16,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<bool, String> {
         if self.model.abrupt_end {
             return Ok(true);
@@ -1086,7 +1086,7 @@ impl LiveForm {
     fn show(
         &mut self,
         document: &mut ibis_doc_model::Document,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<bool, String> {
         self.event(document, "UserForm_Initialize", events)?;
         if self.model.close_requested && self.close(document, 1, events)? {
@@ -1101,7 +1101,7 @@ impl LiveForm {
     fn activate(
         &mut self,
         document: &mut ibis_doc_model::Document,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<bool, String> {
         self.model.visibility.hide_requested = false;
         self.model.visibility.active = true;
@@ -1123,7 +1123,7 @@ impl LiveForm {
     fn deactivate_for_hide(
         &mut self,
         document: &mut ibis_doc_model::Document,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<bool, String> {
         self.step_repeat = None;
         self.scroll_drag = None;
@@ -1146,7 +1146,7 @@ impl LiveForm {
         document: &mut ibis_doc_model::Document,
         index: usize,
         mut action: ControlAction,
-        events: &mut Option<WorkbookEvents>,
+        events: &mut Option<Box<WorkbookEvents>>,
     ) -> Result<bool, String> {
         if index >= self.model.controls.len() || !self.model.control_enabled(index) {
             return Ok(false);
@@ -3468,7 +3468,7 @@ impl BaseEditor {
             cx.notify();
             return;
         }
-        if let Some(id) = self.wb().panels.vba_inspector.as_ref()
+        if let Some(id) = self.wb().panels.vba_inspector.as_deref()
             .filter(|panel| panel.live.is_none()).and_then(super::VbaInspector::inline_modeless_form)
         {
             self.modeless_vba_form_action(id, ModalFormAction::Close, window, cx);
@@ -8277,14 +8277,14 @@ End Sub
 "#,
         )
         .unwrap();
-        let mut events = Some(super::WorkbookEvents {
+        let mut events = Some(Box::new(super::WorkbookEvents {
             enabled: true,
             scheduler: None,
             grid_selection_before: None,
             runtime: crate::vba_host::WorkbookEventRuntime::default(),
             sheets: [(worksheet, handler)].into(),
             workbook: None,
-        });
+        }));
         let mut form = LiveForm {
             model: RuntimeForm {
                 font: None,

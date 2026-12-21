@@ -724,7 +724,7 @@ impl Render for WorkspacePane {
                                 expression.render(cx, debugging::evaluate_expression)
                             }),
                     )
-                    .child(div().flex_1().min_h_0().child(output_pane(panel, editor.wb().panels.vba_events.as_ref()))),
+                    .child(div().flex_1().min_h_0().child(output_pane(panel, editor.wb().panels.vba_events.as_deref()))),
                 PaneKind::Properties => panel.module_properties(editor.is_read_only(), cx),
             }
         });

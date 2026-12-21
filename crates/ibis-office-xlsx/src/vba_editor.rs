@@ -607,7 +607,7 @@ impl BaseEditor {
             .wb_mut()
             .panels
             .vba
-            .get_or_insert_with(|| VbaEditor::new(window, cx));
+            .get_or_insert_with(|| Box::new(VbaEditor::new(window, cx)));
         panel.recording_selection_before = None;
         if panel.debug_run.is_some() {
             self.status = Some(text("xlsx.vba-record-debug-active").into());
@@ -683,7 +683,7 @@ impl BaseEditor {
             .wb_mut()
             .panels
             .vba
-            .get_or_insert_with(|| VbaEditor::new(window, cx));
+            .get_or_insert_with(|| Box::new(VbaEditor::new(window, cx)));
         panel.open = true;
         panel
             .source
