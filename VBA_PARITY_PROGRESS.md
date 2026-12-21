@@ -22,7 +22,8 @@ edits unsaved. No macro execution permission is needed for navigation.
 
 ### Regression checks on macOS
 
-Run from the repository root. Set `RUST_MIN_STACK=33554432` for the
+Run from the repository root. The optional RTK command wrapper can be
+omitted if unavailable. Set `RUST_MIN_STACK=33554432` for the
 debug tests with deeply nested documents. This run also used
 `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0` and
 `CARGO_INCREMENTAL=0`.
@@ -36,24 +37,83 @@ rtk cargo check --locked -p ibis-office-app --features scenarios
 rtk cargo build --locked -p ibis-office-app
 ```
 
-The runtime passed 434 tests and strict Clippy. The VBA-filtered workbook
-run passed 1,116 tests with 48 ignored. The overlapping seven-library run
-had 3,551 passes, 27 failures and 64 ignored. The following inputs must be
-restored from the matching test and platform sources to repeat the failed
-checks. Do not substitute synthetic measurements or skip the assertions.
+The macOS runtime passed 434 tests and strict Clippy. At `a86e6f3d`
+the default workbook run passed 1,329 tests with 48 opt-ins ignored.
+The same executable passed 1,377 tests with zero failures and zero
+ignored for **each** saved Excel profile. The two profiles overlap.
+The on-device Windows ARM64 runs passed all 379 runtime unit tests
+and all 1,449 workbook tests with the Windows captures enabled.
+These totals include the new unsaved-module jump and return test.
+The editor UI test uses GPUI's headless context.
+The desktop application built on macOS for macOS and Windows ARM64
+(`aarch64-pc-windows-gnullvm`, LLVM-MinGW). The Rust 1.100 Windows
+build warns about the older `fetch_update` name in `program_forms.rs`.
+This build does not certify all interactive desktop workflows.
 
-- Workbook (1): `tasks/doc/vertical-row-height.tsv` with Excel measurements.
+For local comparison, use the existing Excel captures with
+`scripts/test-vba-captures.py`. The following paths are relative to the
+directory where the previous integration probes were collected.
+Use `--ignored-only` to run only the 48 opt-in cases. Both profiles run
+even if one fails, and a failure in either profile returns a failure status.
+
+```sh
+D="$CAPTURE_ROOT/native-fd37"
+rtk env RUST_MIN_STACK=33554432 python3 scripts/test-vba-captures.py "$CAPTURE_ROOT/vba-gates-14" \
+  --test-binary "$XLSX_LIB_TEST" --date-captures "$D" --automation-captures "$D" \
+  --sort-moved "$D/MovedExcel.xlsm" --named-controls-windows "$D/WinControls142.xlsm" \
+  --axis-windows "$D/WinAxis137.xlsm" --background-windows "$D/WinBackground135.xlsm" \
+  --modal-new "$D/WinNew62.xlsm" --modal-new-mac "$D/MacIbisModal64.xlsm" \
+  --modeless "$D/MacModeless66.xlsm" "$D/WinModeless67.xlsm" \
+  --modeless-focus-windows "$D/WinFocus81.xlsm"
+```
+
+### Fresh Excel measurements
+
+Windows Excel 16.0 build 20625 passed the 79 checks in
+`scripts/test-vba-range-fill.ps1`. The checks include chained workbook
+references, circular calculations and spill results. The row-height probe
+was run twice at 192 DPI with identical output (10,752 measurements).
+The committed table comes from these runs. Each workbook was created in
+an isolated instance. No existing user workbook was used. It is a new capture with
+eight fonts, four sizes, fourteen orientations, two wrapping modes and
+twelve strings. The reference rows use the same font across the row to
+avoid a different default font setting the minimum height.
+
+```powershell
+.\scripts\capture-vba-row-heights.ps1 -OutputPath "$env:TEMP\excel-fit-new.tsv"
+```
+
+The captured points are compared in device pixels. Old tables without
+a DPI header retain the 96 DPI conversion. At 30, 45 and 60 degrees the projection coefficients are empirical
+estimates from the measured pixel transitions. They are not constants
+from Microsoft. The measured cases do not establish identical rendering
+for other font versions, angles, monitor resolutions or printer drivers.
+
+### Broader regression
+
+The seven-library default macOS run reported 3,555 passes, 26 failures
+and 64 ignored tests. The workbook opt-ins were then covered separately
+as described above. Some upstream tests can report success when their
+private files are missing. These numbers describe the harness output,
+not a claim of complete compatibility. The workbook library Clippy run
+with `--no-deps` completed with 501 warnings and zero errors.
+The previous row-height failure is resolved. The following inputs are
+missing from the public checkout and affect non-workbook tests.
+
 - Formats (14): iOS Info.plist, iOS and macOS Quick Look plists, Android
   manifest and `test/editing/{docx-report.docx,docx-paste-source.docx,pptx-plan.pptx,pptx-legacy.ppt,xls-biff5-sales.xls}`.
 - Shell (12): Android manifest and IbisActivity.java, encrypted DOCX/XLSX
   in `test/editing`, `test/fixtures/sbom-review/{old.osv.json,old.cdx.json}`
   and `test/signature/trust/{root,valid,expired,self-signed}.der`.
 
-After the final Find/Replace regression was added, the workbook library
-rerun had 1,326 passes, one failure (the missing row-height table) and 48
-ignored. The sidebar binding rules passed all five tests. The macOS
+The sidebar binding rules passed all five tests. The macOS and Windows ARM64
 application scenario `xlsx::workbook_close_veto_preserves_the_project`
-passed with a newly generated disposable XLSM (one pass, no skips).
+passed on each platform using fresh disposable XLSMs. Before `cac65f25`,
+the Windows runner printed a passing result but crashed during teardown
+(exit 2170, Windows Application event 0x87a). After explicitly dropping the
+shared rendering platform before thread-local teardown, repeated Windows
+runs returned 0, with one pass per run and no skips. Check both the
+scenario result and the process exit status.
 It exercised disabled macros, cell events, undo, a cancelled close,
 save and a second close. To reproduce, use a fresh path for each run.
 
@@ -62,8 +122,8 @@ rtk env IBIS_VBA_DESKTOP_CLOSE_PROBE_PATH="$PWD/target/close-test.xlsm" cargo te
 rtk env IBIS_VBA_DESKTOP_CLOSE_FIXTURE="$PWD/target/close-test.xlsm" cargo run --locked -p ibis-office-app --features vba-close-scenario --bin vba-close-scenario
 ```
 
-The native Excel comparisons and manual editor shortcut smoke test have
-not been repeated on this merged build.
+Full manual keyboard testing and native re-recording of every saved profile
+remain outside these checks.
 
 ## Seven-gate regression, 18 December 2026
 
