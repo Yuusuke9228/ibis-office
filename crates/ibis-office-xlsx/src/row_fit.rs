@@ -463,10 +463,37 @@ pub(crate) fn turned_extent_px(width: f32, digit: u32, row_px: f32, degrees: f32
     if degrees >= 90.0 {
         return (f64::from(width) + 2.0 * margin + 1.0) as u32;
     }
-    let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+    // Effective projection coefficients measured with Excel 365 at 192 DPI.
+    // At the diagonal presets the difference from an exact sine matters
+    // near half-pixel boundaries (e.g. a 202 by 56 px run at 30 degrees).
+    let (sin, cos) = match degrees {
+        30.0 => (0.500016, 0.866026),
+        45.0 => (0.70711, 0.70711),
+        60.0 => (0.866026, 0.500016),
+        _ => f64::from(degrees).to_radians().sin_cos(),
+    };
     // Halves go up (a margin of 3 or 5 pixels at 30 degrees is 2 or 3 pixels: Excel's rows); the 1e-9 is for sin 30 degrees, which is 0.5 less a bit in floating point.
     let round = |v: f64| (v + 0.5 + 1e-9).floor();
     (round(f64::from(width) * sin + f64::from(row_px) * cos) + 2.0 * round(margin * sin) + 1.0) as u32
+}
+
+/// Excel advances full-width kana independently even when GDI would
+/// kern adjacent characters. Preserve shaping for other scripts.
+fn turned_gdi_width(name: &str, fallback: &str, pt: f64, bold: bool, text: &str, dpi: f64) -> Option<i32> {
+    let measure = |run: &str| ibis_formats::font_digit::text_width_with_fallback_at(name, fallback, pt, bold, run, dpi);
+    let mut total = 0i32;
+    let mut start = 0;
+    let mut advances = std::collections::HashMap::new();
+    for (at, ch) in text.char_indices().filter(|(_, c)| matches!(c, 'ァ'..='ヶ' | 'ぁ'..='ゖ')) {
+        if at > start {
+            total = total.checked_add(measure(&text[start..at])?)?;
+        }
+        start = at + ch.len_utf8();
+        let advance = advances.entry(ch).or_insert_with(|| measure(&text[at..start]));
+        total = total.checked_add((*advance)?)?;
+    }
+    if start < text.len() { total = total.checked_add(measure(&text[start..])?)?; }
+    Some(total)
 }
 
 /// The width of `text` in the cell's font in pixels of the screen: GDI's where it measures (Windows), else the drawing's own advances.
@@ -475,7 +502,7 @@ fn turned_text_width_px(res: &Resources, name: &str, style: &ibis_doc_model::Cel
     // A character the typeface has no glyph for (kana in Calibri) is measured in the typeface Excel takes for it (`missing_glyph_typeface`: ＭＳ ゴシック for Calibri), as Excel does
     // (`text_width_with_fallback_at`); a Japanese typeface has its own.
     let fallback = crate::sheet_view::missing_glyph_typeface(Some(name)).unwrap_or("MS Gothic");
-    if let Some(px) = ibis_formats::font_digit::text_width_with_fallback_at(name, fallback, pt, style.bold, text, 96.0) {
+    if let Some(px) = turned_gdi_width(name, fallback, pt, style.bold, text, 96.0) {
         return px as f32;
     }
     let mut sized = style.clone();
@@ -1034,17 +1061,24 @@ mod tests {
 
     /// The measured rows of Excel (R4: every expectation is read from the table, none is written in the test):
     /// (font, size, angle, wrap, text, row in pixels).
-    fn excel_rows() -> Vec<(String, String, i32, bool, String, f32)> {
+    fn excel_rows() -> (f64, Vec<(String, String, i32, bool, String, f32)>) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tasks/doc/vertical-row-height.tsv");
-        let Ok(table) = std::fs::read_to_string(path) else { return Vec::new() };
-        table
+        let table = std::fs::read_to_string(path).expect("Excel row height measurements");
+        // Original captures were taken at 96 DPI. The Windows probe records
+        // the actual device resolution so GDI and Excel use the same pixels.
+        let dpi = table.lines().next().and_then(|line| line.strip_suffix(" dpi"))
+            .map(|header| header.split_whitespace().last().unwrap().parse::<f64>().unwrap())
+            .unwrap_or(96.0);
+        assert!(dpi.is_finite() && dpi > 0.0);
+        let rows = table
             .lines()
             .filter(|l| !l.starts_with('#') && !l.starts_with("font\t"))
             .filter_map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
-                Some((f[0].to_string(), f[1].to_string(), f[2].parse().ok()?, f[3] == "1", f[4].replace("\\n", "\n"), f[5].parse::<f32>().ok()? / 0.75))
+                Some((f[0].to_string(), f[1].to_string(), f[2].parse().ok()?, f[3] == "1", f[4].replace("\\n", "\n"), f[5].parse::<f32>().ok()? * dpi as f32 / 72.0))
             })
-            .collect()
+            .collect();
+        (dpi, rows)
     }
 
     /// 90 degrees, either way: the text's width and the padding of a column's width (H1, H2, H6): the rows of Excel, all of them, in the
@@ -1052,21 +1086,21 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn h1_a_text_turned_90_degrees_is_its_width_and_the_padding_as_excel() {
-        let rows = excel_rows();
+        let (dpi, rows) = excel_rows();
         assert!(!rows.is_empty(), "tasks/doc/vertical-row-height.tsv is missing");
         let own_kana = ["Meiryo UI", "メイリオ", "游ゴシック", "游明朝", "ＭＳ Ｐゴシック"];
         let line = |font: &str, size: &str| rows.iter().find(|r| r.0 == font && r.1 == size && r.2 == 0 && !r.3).map(|r| r.5);
         let (mut checked, mut failed) = (0, Vec::new());
         for (font, size, angle, wrap, text, excel) in &rows {
-            if (*angle != 90 && *angle != -90) || *wrap || *excel >= 545.0 || text.contains('\n') {
+            if (*angle != 90 && *angle != -90) || *wrap || *excel >= 545.0 * dpi as f32 / 96.0 || text.contains('\n') {
                 continue;
             }
             if !own_kana.contains(&font.as_str()) && !text.is_ascii() {
                 continue;
             }
             let pt: f64 = size.parse().unwrap();
-            let width = ibis_formats::font_digit::text_width_at(font, pt, false, text, 96.0).unwrap() as f32;
-            let digit = ibis_formats::font_digit::max_digit_px(font, pt, 96.0).unwrap();
+            let width = super::turned_gdi_width(font, font, pt, false, text, dpi).unwrap() as f32;
+            let digit = ibis_formats::font_digit::max_digit_px(font, pt, dpi).unwrap();
             let ours = super::turned_extent_px(width, digit, 0.0, 90.0) as f32;
             let ours = ours.max(line(font, size).unwrap_or(0.0));
             checked += 1;
@@ -1083,12 +1117,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn h17_a_text_turned_between_is_excels_row_to_the_pixel() {
-        let rows = excel_rows();
+        let (dpi, rows) = excel_rows();
         let own_kana = ["Meiryo UI", "メイリオ", "游ゴシック", "游明朝", "ＭＳ Ｐゴシック"];
         let line = |font: &str, size: &str| rows.iter().find(|r| r.0 == font && r.1 == size && r.2 == 0 && !r.3).map(|r| r.5);
         let (mut checked, mut failed) = (0, Vec::new());
         for (font, size, angle, wrap, text, excel) in &rows {
-            if ![1, 15, 30, 45, 60].contains(&angle.abs()) || *wrap || *excel >= 545.0 {
+            if ![1, 15, 30, 45, 60].contains(&angle.abs()) || *wrap || *excel >= 545.0 * dpi as f32 / 96.0 {
                 continue;
             }
             if !own_kana.contains(&font.as_str()) && !text.is_ascii() {
@@ -1096,8 +1130,8 @@ mod tests {
             }
             let Some(row) = line(font, size) else { continue };
             let pt: f64 = size.parse().unwrap();
-            let width = ibis_formats::font_digit::text_width_at(font, pt, false, text, 96.0).unwrap() as f32;
-            let digit = ibis_formats::font_digit::max_digit_px(font, pt, 96.0).unwrap();
+            let width = super::turned_gdi_width(font, font, pt, false, text, dpi).unwrap() as f32;
+            let digit = ibis_formats::font_digit::max_digit_px(font, pt, dpi).unwrap();
             let ours = super::turned_extent_px(width, digit, row, angle.abs() as f32) as f32;
             checked += 1;
             if (ours - excel).abs() > 0.01 {
@@ -1113,19 +1147,22 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn h17_kana_in_a_latin_typeface_are_measured_in_ms_gothic() {
-        let rows = excel_rows();
+        let (dpi, rows) = excel_rows();
         let line = |font: &str, size: &str| rows.iter().find(|r| r.0 == font && r.1 == size && r.2 == -4166 && !r.3 && r.4 == "あ").map(|r| r.5 - 2.0);
         let (mut checked, mut failed) = (0, Vec::new());
         for (font, size, angle, wrap, text, excel) in &rows {
-            if !["Calibri", "Arial"].contains(&font.as_str()) || text.is_ascii() || *wrap || *excel >= 545.0 || [0, -4166].contains(angle) {
+            if !["Calibri", "Arial"].contains(&font.as_str()) || text.is_ascii() || *wrap || *excel >= 545.0 * dpi as f32 / 96.0 || [0, -4166].contains(angle) {
                 continue;
             }
             let Some(row) = line(font, size) else { continue };
             let pt: f64 = size.parse().unwrap();
             let fallback = crate::sheet_view::missing_glyph_typeface(Some(font)).unwrap_or("MS Gothic");
-            let width = ibis_formats::font_digit::text_width_with_fallback_at(font, fallback, pt, false, text, 96.0).unwrap() as f32;
-            let digit = ibis_formats::font_digit::max_digit_px(font, pt, 96.0).unwrap();
-            let ours = (super::turned_extent_px(width, digit, row, angle.unsigned_abs().min(90) as f32) as f32).max(if angle.abs() == 90 { row } else { 0.0 });
+            let width = super::turned_gdi_width(font, fallback, pt, false, text, dpi).unwrap() as f32;
+            let digit = ibis_formats::font_digit::max_digit_px(font, pt, dpi).unwrap();
+            // The fallback glyph affects the rotated box. The minimum
+            // height of the row is still that of its own Latin font.
+            let floor = rows.iter().find(|r| r.0 == *font && r.1 == *size && r.2 == 0 && !r.3 && r.4.is_ascii()).map_or(row, |r| r.5);
+            let ours = (super::turned_extent_px(width, digit, row, angle.unsigned_abs().min(90) as f32) as f32).max(floor);
             checked += 1;
             if (ours - excel).abs() > 0.01 {
                 failed.push(format!("{font} {size} pt {angle} {text}: {ours} px, Excel {excel}"));
@@ -1136,6 +1173,15 @@ mod tests {
     }
 
     /// The rule without the font (pure, any OS): Meiryo UI 11 pt, 12 kana of 12 px (digit 9 px): 113.25 pt = 151 px; one kana is the font's own line.
+    #[test]
+    fn excel_rounds_diagonal_extents_on_either_side_of_a_half_pixel() {
+        assert_eq!(super::turned_extent_px(158.0, 22, 56.0, 30.0), 134);
+        assert_eq!(super::turned_extent_px(160.0, 22, 56.0, 30.0), 136);
+        assert_eq!(super::turned_extent_px(202.0, 22, 56.0, 30.0), 157);
+        assert_eq!(super::turned_extent_px(209.0, 27, 59.0, 60.0), 224);
+        assert_eq!(super::turned_extent_px(364.0, 20, 44.0, 45.0), 298);
+    }
+
     #[test]
     fn the_turned_box_of_90_degrees_is_the_width_and_the_padding() {
         assert_eq!(super::turned_extent_px(144.0, 9, 21.0, 90.0), 151);
@@ -1208,7 +1254,7 @@ mod tests {
     /// R4: the table the tests read is there and has the measured angles, typefaces and sizes of the test design (H1).
     #[test]
     fn r4_expectations_come_from_the_table() {
-        let rows = excel_rows();
+        let (_, rows) = excel_rows();
         assert!(rows.len() > 4000, "{} rows", rows.len());
         for angle in [0, 15, 30, 45, 60, 90, -90, -45, -4166] {
             assert!(rows.iter().any(|r| r.2 == angle), "no row at {angle}");

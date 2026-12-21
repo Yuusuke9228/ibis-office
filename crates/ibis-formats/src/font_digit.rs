@@ -964,8 +964,17 @@ pub fn text_width_with_fallback_at(font: &str, fallback: &str, pt: f64, bold: bo
     while start < chars.len() {
         let lacks = missing[start];
         let end = (start..chars.len()).find(|i| missing[*i] != lacks).unwrap_or(chars.len());
-        let run: String = chars[start..end].iter().collect();
-        total += text_width_at(if lacks { fallback } else { font }, pt, bold, &run, dpi)?;
+        // For a full-width Japanese fallback run, Excel uses one em per glyph.
+        // GDI's double-byte fallback rounds odd em sizes up to an even width.
+        let run = &chars[start..end];
+        let width = if lacks && matches!(fallback, "MS Gothic" | "MS Mincho")
+            && run.iter().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヶ' | '一'..='鿿'))
+        {
+            i32::try_from(run.len()).ok()?.checked_mul((pt * dpi / 72.0).round() as i32)?
+        } else {
+            text_width_at(if lacks { fallback } else { font }, pt, bold, &run.iter().collect::<String>(), dpi)?
+        };
+        total = i32::checked_add(total, width)?;
         start = end;
     }
     Some(total)
