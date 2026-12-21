@@ -1726,6 +1726,9 @@ mod tests {
     }
 
     fn chart_workbook_bytes_with_kind(kind: NewChartKind) -> Vec<u8> {
+        // Match desktop startup before deriving cell anchors. Otherwise the first
+        // renderer in another test can change digit widths between save and reopen.
+        crate::render::font_metrics::install_missing_face_metrics();
         let opened = open(blank_file(Kind::Workbook).unwrap()).unwrap();
         let mut workbook = Document::new(opened.presentation);
         let sheet = workbook.presentation().slides[0].id;

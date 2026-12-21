@@ -37,12 +37,18 @@ rtk cargo check --locked -p ibis-office-app --features scenarios
 rtk cargo build --locked -p ibis-office-app
 ```
 
-The earlier macOS runtime run passed 434 tests and strict Clippy. After the platform-origin changes
-the default workbook run passed 1,334 tests with 48 opt-ins ignored.
-The same executable passed 1,382 tests with zero failures and zero
+The earlier macOS runtime run passed 434 tests and strict Clippy. After the OpenText local separator changes (`6d43f94f`)
+the default workbook run passed 1,336 tests with 48 opt-ins ignored.
+The same executable passed 1,384 tests with zero failures and zero
 ignored for **each** saved Excel profile. The two profiles overlap.
+Two chart-anchor assertions initially failed in a concurrent run
+(96 instead of 72 points on the horizontal axis). The chart fixture
+now installs the desktop font metrics before creating the source sheet.
+Both saved profiles passed three consecutive runs with unchanged
+geometry assertions. This reduces the risk of initialization order
+affecting the tests. The precise failing interleaving was not reproduced.
 The on-device Windows ARM64 runs passed all 379 runtime unit tests
-and all 1,454 workbook tests with the Windows captures enabled.
+and all 1,456 workbook tests with the Windows captures enabled.
 These totals include the new unsaved-module jump and return test.
 The editor UI test uses GPUI's headless context.
 The desktop application built on macOS for macOS and Windows ARM64
@@ -68,6 +74,32 @@ rtk env RUST_MIN_STACK=33554432 python3 scripts/test-vba-captures.py "$CAPTURE_R
 ```
 
 ### Fresh Excel measurements
+
+The new `vba_opentext_local_and_layout_native_probe` ran the same
+`ReadLocalFields` procedure in the Rust host and Windows Excel. The 12
+result cells matched after opening Excel's saved copy. This covers
+`Local:=True` with Japanese separators, explicit overrides, layout values
+1 and 2, and error 1004 for values 0 and 3. The assertion concerns the
+imported values and errors. It does not test bidirectional rendering.
+A separate Rust test exercises the French Canadian decimal separator.
+An exploratory Excel COM run using positional arguments was inconclusive.
+The process persisted temporary separator overrides. A fresh instance
+confirmed UseSystemSeparators=True with decimal point and comma grouping
+after restoring the Windows defaults. The previous custom values were
+not recorded before the experiment.
+The workbook probe uses named VBA arguments instead.
+
+To reproduce, use a fresh directory. The test creates a macro workbook
+and a neighboring text file. On Japanese Windows Excel, inspect the
+generated test macro, run ReadLocalFields in the disposable workbook,
+then save a copy named ExcelResult.xlsm alongside the original.
+
+```sh
+mkdir -p target/local-import
+IBIS_VBA_LOCALE_IMPORT_PATH="$PWD/target/local-import/LocalImport.xlsm" cargo test --locked -p ibis-office-xlsx --lib vba_opentext_local_and_layout_native_probe
+# After Excel saves the result
+IBIS_VBA_LOCALE_IMPORT_RESULT="$PWD/target/local-import/ExcelResult.xlsm" cargo test --locked -p ibis-office-xlsx --lib vba_opentext_local_and_layout_native_probe
+```
 
 Japanese Windows Excel and the Rust import code agreed on the 40
 [Origin inputs](test/fixtures/portable-office/opentext.tsv) for both
