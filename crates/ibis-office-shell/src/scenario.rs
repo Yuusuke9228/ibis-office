@@ -159,6 +159,14 @@ pub fn dump_menu_ids(file: &str, ids: &[String]) {
     }
 }
 
+// Share font and glyph caches across scenarios (about 55 MB per platform).
+// Release them explicitly at the end of the run, before Windows takes the
+// loader lock for TLS teardown. WindowsPlatform::drop clears DirectX devices.
+type ScenarioPlatform = (std::rc::Rc<dyn gpui_kit::Platform>, Arc<dyn gpui_kit::PlatformTextSystem>);
+thread_local! {
+    static SCENARIO_PLATFORM: std::cell::RefCell<Option<ScenarioPlatform>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Run the scenarios whose names contain one of `filter` (all without
 /// one), except those whose names contain a `filter` starting with `!`
 /// (`!pptx::gradient`), printing each result as libtest does. The exit
@@ -341,6 +349,7 @@ pub fn run(args: &[String], all: fn() -> Vec<(&'static str, fn())>, ignored: fn(
     for name in &failed {
         println!("    {name}");
     }
+    drop(SCENARIO_PLATFORM.with(|slot| slot.take()));
     crate::app_data::end_scenario_folder();
     if failed.is_empty() { 0 } else { 1 }
 }
@@ -764,17 +773,15 @@ impl Scenario {
         let name = CURRENT.with(|c| c.borrow().clone());
         let name = folder_name(&name);
         let name = if name.is_empty() { "scenario".to_string() } else { name };
-        // One text system for all the scenarios of the process: a new one for each (its fonts and glyph caches)
-        // stayed in memory after the scenario, about 55 MB each, 5 GB in 90 scenarios.
-        thread_local! {
-            // The platform is kept as long as its text system (headless: DirectWrite on Windows without upfront Direct3D/GUI setup, K0114).
-            static TEXT_SYSTEM: (std::rc::Rc<dyn gpui_kit::Platform>, Arc<dyn gpui_kit::PlatformTextSystem>) = {
+        let text_system = SCENARIO_PLATFORM.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let (_, text) = slot.get_or_insert_with(|| {
                 let platform = gpui_kit::platform::current_platform(true);
-                let text_system: Arc<dyn gpui_kit::PlatformTextSystem> = Arc::new(drawn_text::Logging { inner: platform.text_system() });
-                (platform, text_system)
-            };
-        }
-        let text_system = TEXT_SYSTEM.with(|t| t.1.clone());
+                let text: Arc<dyn gpui_kit::PlatformTextSystem> = Arc::new(drawn_text::Logging { inner: platform.text_system() });
+                (platform, text)
+            });
+            text.clone()
+        });
         let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(crate::icons::Assets::new("")), crate::headless::headless_renderer);
         cx.allow_parking();
         cx.update(crate::app_hooks::app_init);
