@@ -37,12 +37,12 @@ rtk cargo check --locked -p ibis-office-app --features scenarios
 rtk cargo build --locked -p ibis-office-app
 ```
 
-The macOS runtime passed 434 tests and strict Clippy. At `a86e6f3d`
-the default workbook run passed 1,329 tests with 48 opt-ins ignored.
-The same executable passed 1,377 tests with zero failures and zero
+The earlier macOS runtime run passed 434 tests and strict Clippy. With `7c84e0c3`
+the default workbook run passed 1,332 tests with 48 opt-ins ignored.
+The same executable passed 1,380 tests with zero failures and zero
 ignored for **each** saved Excel profile. The two profiles overlap.
 The on-device Windows ARM64 runs passed all 379 runtime unit tests
-and all 1,449 workbook tests with the Windows captures enabled.
+and all 1,452 workbook tests with the Windows captures enabled.
 These totals include the new unsaved-module jump and return test.
 The editor UI test uses GPUI's headless context.
 The desktop application built on macOS for macOS and Windows ARM64
@@ -69,6 +69,15 @@ rtk env RUST_MIN_STACK=33554432 python3 scripts/test-vba-captures.py "$CAPTURE_R
 
 ### Fresh Excel measurements
 
+Japanese Windows Excel and the Rust decoder agreed on the 20
+`Workbooks.OpenText` cases in [opentext.tsv](test/fixtures/portable-office/opentext.tsv).
+Run `scripts/test-vba-opentext.ps1` in Windows PowerShell with code page 932.
+Sixteen imports checked the first cell. Origins 1200, 1201, 50220 and 51932
+produced error 1004 through COM. Origins 1252 and 10000 decoded Shift_JIS
+input on this machine. These observations do not specify all locales or
+malformed byte sequences. The VBA end-to-end tests also check that failed
+imports leave the workbook count unchanged.
+
 Windows Excel 16.0 build 20625 passed the 79 checks in
 `scripts/test-vba-range-fill.ps1`. The checks include chained workbook
 references, circular calculations and spill results. The row-height probe
@@ -91,20 +100,33 @@ for other font versions, angles, monitor resolutions or printer drivers.
 
 ### Broader regression
 
-The seven-library default macOS run reported 3,555 passes, 26 failures
+The seven-library default macOS run reported 3,580 passes, 6 failures
 and 64 ignored tests. The workbook opt-ins were then covered separately
 as described above. Some upstream tests can report success when their
 private files are missing. These numbers describe the harness output,
-not a claim of complete compatibility. The workbook library Clippy run
+not a claim of complete compatibility. The earlier workbook library Clippy run
 with `--no-deps` completed with 501 warnings and zero errors.
-The previous row-height failure is resolved. The following inputs are
-missing from the public checkout and affect non-workbook tests.
+At `f5621777`, 20 of the original 26 failing tests passed with
+[public inputs](test/fixtures/portable-office/README.md). The BIFF5 file was
+saved by Windows Excel. The other inputs were independently generated.
+These cases do not prove equivalence with the unavailable private corpus.
+With `IBIS_REQUIRE_FIXTURES=1` the missing original BIFF5 file still fails
+as intended. Two mixed tests now check the public Rust sources separately.
 
-- Formats (14): iOS Info.plist, iOS and macOS Quick Look plists, Android
-  manifest and `test/editing/{docx-report.docx,docx-paste-source.docx,pptx-plan.pptx,pptx-legacy.ppt,xls-biff5-sales.xls}`.
-- Shell (12): Android manifest and IbisActivity.java, encrypted DOCX/XLSX
-  in `test/editing`, `test/fixtures/sbom-review/{old.osv.json,old.cdx.json}`
-  and `test/signature/trust/{root,valid,expired,self-signed}.der`.
+The six checks of distribution sources still fail (three Formats and three
+Shell). They require eight files from the matching apps tree. No source
+stubs or passing placeholders are used. To verify without copying or
+publishing any of those sources, run from the repository root with the
+corresponding 0.8.13 apps directory.
+
+```sh
+python3 scripts/test-distribution-sources.py --apps /path/to/apps
+```
+
+If the checkout contains apps, its own files take precedence. The script
+lists missing paths and returns 2 on missing input. It also checks for six
+individual passing test results, so a renamed or filtered test cannot
+silently pass.
 
 The sidebar binding rules passed all five tests. The macOS and Windows ARM64
 application scenario `xlsx::workbook_close_veto_preserves_the_project`
