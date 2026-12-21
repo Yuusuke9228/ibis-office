@@ -240,8 +240,8 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
     let decimal = NumberFormatter::new(handle, kCFNumberFormatterDecimalStyle)?;
     let currency = NumberFormatter::new(handle, kCFNumberFormatterCurrencyStyle)?;
     // Preserve non-breaking spaces and directional marks in native percent patterns.
-    let percent_affixes = NumberFormatter::new(handle, kCFNumberFormatterPercentStyle)
-        .and_then(|percent| unsafe {
+    let percent_affixes =
+        NumberFormatter::new(handle, kCFNumberFormatterPercentStyle).and_then(|percent| unsafe {
             let symbol = percent.text(kCFNumberFormatterPercentSymbol)?;
             let pair = |prefix, suffix| {
                 let prefix = percent.text(prefix)?;
@@ -250,8 +250,14 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
                     .then_some((prefix, suffix))
             };
             Some([
-                pair(kCFNumberFormatterPositivePrefix, kCFNumberFormatterPositiveSuffix)?,
-                pair(kCFNumberFormatterNegativePrefix, kCFNumberFormatterNegativeSuffix)?,
+                pair(
+                    kCFNumberFormatterPositivePrefix,
+                    kCFNumberFormatterPositiveSuffix,
+                )?,
+                pair(
+                    kCFNumberFormatterNegativePrefix,
+                    kCFNumberFormatterNegativeSuffix,
+                )?,
             ])
         });
     let number = decimal.separators(false)?;
@@ -328,7 +334,9 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         });
     let clock = ClockConventions {
         twenty_four_hour: time_picture.contains(['H', 'k']),
-        leading_zero: ["HH", "hh", "KK", "kk"].iter().any(|pattern| time_picture.contains(pattern)),
+        leading_zero: ["HH", "hh", "KK", "kk"]
+            .iter()
+            .any(|pattern| time_picture.contains(pattern)),
         marker_first: time_picture.starts_with("tt"),
         picture: time_picture,
         designators: designators.map(|key| {
@@ -366,16 +374,26 @@ pub(super) fn conventions(locale: &Locale) -> Option<LocaleConventions> {
         // Foundation distinguishes free-standing names (cccc) from
         // inflected weekday names in a date expression (EEEE).
         narrow_months: unsafe {
-            [kCFDateFormatterVeryShortMonthSymbols, kCFDateFormatterVeryShortStandaloneMonthSymbols]
+            [
+                kCFDateFormatterVeryShortMonthSymbols,
+                kCFDateFormatterVeryShortStandaloneMonthSymbols,
+            ]
         }
         .map(|key| month_symbols(key).unwrap_or_default()),
         narrow_weekdays: unsafe {
-            [kCFDateFormatterVeryShortWeekdaySymbols, kCFDateFormatterVeryShortStandaloneWeekdaySymbols]
+            [
+                kCFDateFormatterVeryShortWeekdaySymbols,
+                kCFDateFormatterVeryShortStandaloneWeekdaySymbols,
+            ]
         }
         .map(|key| weekday_symbols(key).unwrap_or_default()),
         standalone_weekdays: unsafe {
-            [kCFDateFormatterStandaloneWeekdaySymbols, kCFDateFormatterShortStandaloneWeekdaySymbols]
-        }.map(|key| weekday_symbols(key).unwrap_or_default()),
+            [
+                kCFDateFormatterStandaloneWeekdaySymbols,
+                kCFDateFormatterShortStandaloneWeekdaySymbols,
+            ]
+        }
+        .map(|key| weekday_symbols(key).unwrap_or_default()),
         weekdays: [
             weekday_symbols(full_weekdays)?,
             weekday_symbols(short_weekdays)?,
@@ -397,12 +415,22 @@ mod tests {
 
     #[test]
     fn finnish_standalone_weekday_keeps_the_native_profile_and_clock() {
-        assert_eq!(super::profile_picture("cccc d. MMMM y", false).unwrap(), "cccc d. MMMM yyyy");
-        assert_eq!(super::profile_picture("eee 'c' d", false).unwrap(), "ddd 'c' d");
+        assert_eq!(
+            super::profile_picture("cccc d. MMMM y", false).unwrap(),
+            "cccc d. MMMM yyyy"
+        );
+        assert_eq!(
+            super::profile_picture("eee 'c' d", false).unwrap(),
+            "ddd 'c' d"
+        );
         assert!(super::profile_picture("cc", false).is_none());
         let profile = super::conventions(&"fi-FI".parse().unwrap()).unwrap();
-        assert_eq!(profile.standalone_weekdays[0][5].to_lowercase(), "perjantai");
-        let result = parse_module(r#"
+        assert_eq!(
+            profile.standalone_weekdays[0][5].to_lowercase(),
+            "perjantai"
+        );
+        let result = parse_module(
+            r#"
 Sub Main()
     Dim dt As Date
     dt = #2/9/2024#
@@ -411,9 +439,21 @@ Sub Main()
     Debug.Print CDate(Format$(dt, "Medium Date")) = dt
     Debug.Print Format$(#4:05:06 PM#, "hh:nn:ss")
 End Sub
-"#).unwrap().load().unwrap().invoke_with_host("Main", &[], &mut LocaleHost("fi-FI")).unwrap();
-        assert_eq!(result.immediate_output[0].to_lowercase(), "perjantai 9. helmikuuta 2024");
-        assert_eq!(&result.immediate_output[1..], ["9.2.2024", "True", "16.05.06"]);
+"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap()
+        .invoke_with_host("Main", &[], &mut LocaleHost("fi-FI"))
+        .unwrap();
+        assert_eq!(
+            result.immediate_output[0].to_lowercase(),
+            "perjantai 9. helmikuuta 2024"
+        );
+        assert_eq!(
+            &result.immediate_output[1..],
+            ["9.2.2024", "True", "16.05.06"]
+        );
     }
 
     #[test]
@@ -519,11 +559,17 @@ End Sub
         regional.overrides = Some(super::conventions(&locale).unwrap());
         let picture = super::profile_picture("EEEEE MMMMM / ccccc LLLLL", false).unwrap();
         assert_eq!(picture, "ddddd MMMMM / ccccc LLLLL");
-        assert_eq!(regional.format_profile_date(date, &picture).unwrap(), "F F / F F");
+        assert_eq!(
+            regional.format_profile_date(date, &picture).unwrap(),
+            "F F / F F"
+        );
         regional.hijri = Some(0);
         let (_, month, _) = crate::hijri::parts(date, 0).unwrap();
         let name = regional.month_name(month, false);
-        assert_eq!(regional.format_profile_date(date, "MMMMM LLLLL").unwrap(), format!("{name} {name}"));
+        assert_eq!(
+            regional.format_profile_date(date, "MMMMM LLLLL").unwrap(),
+            format!("{name} {name}")
+        );
     }
 
     #[test]
@@ -589,14 +635,18 @@ Sub Main()
     Debug.Print CDate(Format$(#2/9/2024#, "Medium Date")) = #2/9/2024#
 End Sub
 "#,
-        ).unwrap();
+        )
+        .unwrap();
         for (id, expected) in [
             ("th-TH", "วันศุกร์ที่ 9 กุมภาพันธ์ ค.ศ. 2024"),
             ("tig-ER", "ጅምዓት፡ 09 ፌብሩወሪ ዮም 2024 ዓ/ም"),
             ("byn-ER", "ኣርብ፡ 09 ካብኽብቲ ግርጋ 2024 ኣድ"),
         ] {
-            let result = program.load().unwrap()
-                .invoke_with_host("Main", &[], &mut LocaleHost(id)).unwrap();
+            let result = program
+                .load()
+                .unwrap()
+                .invoke_with_host("Main", &[], &mut LocaleHost(id))
+                .unwrap();
             assert_eq!(result.immediate_output, [expected, "True"], "{id}");
         }
     }
@@ -637,7 +687,8 @@ End Sub
 
     #[test]
     fn custom_date_pictures_round_trip_compound_month_names() {
-        let program = parse_module(r#"
+        let program = parse_module(
+            r#"
 Sub Main()
     Dim stamp As Date, label As String
     stamp = #9/19/2024#
@@ -645,13 +696,21 @@ Sub Main()
     Debug.Print label, CDate(label) = stamp, DateValue(label) = stamp
     Debug.Print IsDate("19 extra " & MonthName(9) & " 2024")
 End Sub
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         for locale in ["ga-IE", "vi-VN"] {
-            let result = program.load().unwrap()
-                .invoke_with_host("Main", &[], &mut LocaleHost(locale)).unwrap();
+            let result = program
+                .load()
+                .unwrap()
+                .invoke_with_host("Main", &[], &mut LocaleHost(locale))
+                .unwrap();
             let line = &result.immediate_output[0];
             assert!(line.ends_with("\tTrue\tTrue"), "{locale}: {line}");
-            assert!(line.split('\t').next().unwrap().split_whitespace().count() >= 4, "{line}");
+            assert!(
+                line.split('\t').next().unwrap().split_whitespace().count() >= 4,
+                "{line}"
+            );
             assert_eq!(result.immediate_output[1], "False");
         }
     }

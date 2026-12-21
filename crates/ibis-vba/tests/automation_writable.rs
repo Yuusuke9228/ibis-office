@@ -66,9 +66,9 @@ impl Host for Outputs {
             } else {
                 (3, Value::Long(-1))
             };
-            let array = ibis_vba::VbaArray::from_typed_automation_values(
-                kind, vec![(-2, -2)], vec![item],
-            ).unwrap();
+            let array =
+                ibis_vba::VbaArray::from_typed_automation_values(kind, vec![(-2, -2)], vec![item])
+                    .unwrap();
             return Ok((Value::Empty, vec![Value::Array(Box::new(array))]));
         }
         if name == "alias" {
@@ -129,21 +129,32 @@ impl Host for Outputs {
 
 #[test]
 fn omitted_automation_output_arguments_have_no_reference_slot() {
-    let module = parse_module(r#"
+    let module = parse_module(
+        r#"
 Sub Run()
     Dim affected As Long
     Debug.Print Probe.OptionalOut(,9&)
     Debug.Print Probe.OptionalOut(Options:=9&)
     Debug.Print Probe.OptionalOut(Options:=9&, Affected:=affected), affected
 End Sub
-"#).unwrap();
-    let result = module.load().unwrap().invoke_with_host("Run", &[], &mut Outputs).unwrap();
-    assert_eq!(result.immediate_output, ["omitted", "omitted", "supplied\t23"]);
+"#,
+    )
+    .unwrap();
+    let result = module
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut Outputs)
+        .unwrap();
+    assert_eq!(
+        result.immediate_output,
+        ["omitted", "omitted", "supplied\t23"]
+    );
 }
 
 #[test]
 fn native_int_references_bind_as_vba_long_values() {
-    let module = parse_module(r#"
+    let module = parse_module(
+        r#"
 Sub Run()
     Dim n As Long, output As Variant
     Dim narrow As Integer, wide As Variant
@@ -157,9 +168,18 @@ Sub Run()
     Probe.NativeInts 12, output
     Debug.Print Err.Number
 End Sub
-"#).unwrap();
-    let result = module.load().unwrap().invoke_with_host("Run", &[], &mut Outputs).unwrap();
-    assert_eq!(result.immediate_output, ["6\t3\t-2147483648", "127\t14\t18446744073709551615", "13"]);
+"#,
+    )
+    .unwrap();
+    let result = module
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut Outputs)
+        .unwrap();
+    assert_eq!(
+        result.immediate_output,
+        ["6\t3\t-2147483648", "127\t14\t18446744073709551615", "13"]
+    );
 }
 
 #[test]
@@ -292,7 +312,8 @@ End Sub
 
 #[test]
 fn unsigned_output_arrays_preserve_bounds_and_validate_before_writeback() {
-    let module = parse_module(r#"
+    let module = parse_module(
+        r#"
 Sub Run()
     Dim results As Variant
     Probe.U32s results
@@ -305,9 +326,18 @@ Sub Run()
     Probe.U32s wrong
     Debug.Print Err.Number
 End Sub
-"#).unwrap();
-    let result = module.load().unwrap().invoke_with_host("Run", &[], &mut Outputs).unwrap();
-    assert_eq!(result.immediate_output, ["8212\t-2\t4294967295", "13\t4294967295", "13"]);
+"#,
+    )
+    .unwrap();
+    let result = module
+        .load()
+        .unwrap()
+        .invoke_with_host("Run", &[], &mut Outputs)
+        .unwrap();
+    assert_eq!(
+        result.immediate_output,
+        ["8212\t-2\t4294967295", "13\t4294967295", "13"]
+    );
 }
 
 #[test]

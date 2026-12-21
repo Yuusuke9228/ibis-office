@@ -31,26 +31,47 @@ pub struct ProjectConstants {
 impl ProjectConstants {
     /// Bind compile-time declarations in the named module's scope.
     pub fn in_module(&self, module: &str) -> Self {
-        Self { module: Some(module.to_lowercase()), ..self.clone() }
+        Self {
+            module: Some(module.to_lowercase()),
+            ..self.clone()
+        }
     }
 
     pub(super) fn own_record(&self, name: &str) -> Option<Arc<RecordType>> {
         self.records.get(self.module.as_ref()?)?.get(name).cloned()
     }
 
-    pub(super) fn lookup_record(&self, name: &str) -> Result<Option<Arc<RecordType>>, &'static str> {
+    pub(super) fn lookup_record(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<RecordType>>, &'static str> {
         if let Some((module, local)) = name.split_once('.') {
-            return Ok(self.records.get(module).filter(|_| {
-                self.module.as_deref() == Some(module)
-                    || self.record_exports.get(local).is_some_and(|modules| modules.contains(module))
-            }).and_then(|records| records.get(local)).cloned());
+            return Ok(self
+                .records
+                .get(module)
+                .filter(|_| {
+                    self.module.as_deref() == Some(module)
+                        || self
+                            .record_exports
+                            .get(local)
+                            .is_some_and(|modules| modules.contains(module))
+                })
+                .and_then(|records| records.get(local))
+                .cloned());
         }
         if let Some(record) = self.own_record(name) {
             return Ok(Some(record));
         }
-        let Some(modules) = self.record_exports.get(name) else { return Ok(None) };
-        if modules.len() > 1 { return Err("Ambiguous VBA project type"); }
-        Ok(modules.first().and_then(|module| self.records.get(module)?.get(name)).cloned())
+        let Some(modules) = self.record_exports.get(name) else {
+            return Ok(None);
+        };
+        if modules.len() > 1 {
+            return Err("Ambiguous VBA project type");
+        }
+        Ok(modules
+            .first()
+            .and_then(|module| self.records.get(module)?.get(name))
+            .cloned())
     }
 
     /// Provide the host's constant metadata during compilation without invoking VBA or COM.
@@ -123,7 +144,9 @@ impl ProjectConstants {
                 && source
                     .windows(5)
                     .any(|word| word.eq_ignore_ascii_case(b"const"));
-            let has_records = source.windows(4).any(|word| word.eq_ignore_ascii_case(b"type"));
+            let has_records = source
+                .windows(4)
+                .any(|word| word.eq_ignore_ascii_case(b"type"));
             if !(has_enum || has_exported_constant || has_records) {
                 continue;
             }
@@ -150,7 +173,8 @@ impl ProjectConstants {
             let mut records = Vec::new();
             pending.retain(|(name, exports_constants, tokens)| {
                 let Ok(module) =
-                    parser_with_bindings(tokens.clone(), public_enums, &self.in_module(name)).module(true)
+                    parser_with_bindings(tokens.clone(), public_enums, &self.in_module(name))
+                        .module(true)
                 else {
                     return true;
                 };
@@ -182,7 +206,15 @@ impl ProjectConstants {
                     }
                 }
                 if !module.code.records.is_empty() {
-                    records.push((name.clone(), module.code.records.clone(), if *exports_constants { module.code.public_records.clone() } else { BTreeSet::new() }));
+                    records.push((
+                        name.clone(),
+                        module.code.records.clone(),
+                        if *exports_constants {
+                            module.code.public_records.clone()
+                        } else {
+                            BTreeSet::new()
+                        },
+                    ));
                 }
                 false
             });
@@ -202,7 +234,9 @@ impl ProjectConstants {
             for (module, layouts, exported) in records {
                 Rc::make_mut(&mut self.records).insert(module.clone(), layouts);
                 let catalog = Rc::make_mut(&mut self.record_exports);
-                for name in exported { catalog.entry(name).or_default().insert(module.clone()); }
+                for name in exported {
+                    catalog.entry(name).or_default().insert(module.clone());
+                }
             }
         }
         self

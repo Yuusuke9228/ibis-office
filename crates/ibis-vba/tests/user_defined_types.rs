@@ -105,7 +105,8 @@ End Sub
 
 #[test]
 fn print_distinguishes_tab_and_spc_receivers_from_spacing_directives() {
-    let module = parse_module(r#"
+    let module = parse_module(
+        r#"
 Private Type Printable
     Item As String
 End Type
@@ -116,7 +117,9 @@ Sub Main()
     Debug.Print Tab.Item; Spc(1); Spc.Item
     Debug.Print Tab(3); "end"
 End Sub
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     let result = module.load().unwrap().invoke("Main", &[]).unwrap();
     assert_eq!(result.immediate_output, ["left right", "  end"]);
 }

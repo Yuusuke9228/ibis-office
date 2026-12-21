@@ -494,12 +494,8 @@ fn append_literal(result: &mut Vec<u16>, token: &Token, regional: &Regional) -> 
         Token::Percent => result.push(b'%' as u16),
         Token::Group => result.push(b',' as u16),
         Token::Decimal => result.extend(regional.number_decimal_separator().encode_utf16()),
-        Token::DateSeparator => {
-            result.extend(regional.date_separator().encode_utf16())
-        }
-        Token::TimeSeparator => {
-            result.extend(regional.time_separator().encode_utf16())
-        }
+        Token::DateSeparator => result.extend(regional.date_separator().encode_utf16()),
+        Token::TimeSeparator => result.extend(regional.time_separator().encode_utf16()),
         _ => return Err((5, "Unsupported literals in VBA Format picture")),
     }
     Ok(())
@@ -1178,21 +1174,26 @@ End Sub
                 Some("fr-FR")
             }
         }
-        let output = crate::parse_module(r#"
+        let output = crate::parse_module(
+            r#"
 Sub Main()
     Debug.Print Format$(CCur(9.995), "Scientific")
     Debug.Print Format$(CDec("-1,005"), "Scientific")
     Debug.Print Format$(CDec("0,0000000000000000000000000001"), "Scientific")
     Debug.Print Format$(0, "Scientific"), Format$("article", "Scientific")
 End Sub
-"#)
+"#,
+        )
         .unwrap()
         .load()
         .unwrap()
         .invoke_with_host("Main", &[], &mut French)
         .unwrap()
         .immediate_output;
-        assert_eq!(output, ["1,00E+01", "-1,01E+00", "1,00E-28", "0,00E+00\tarticle"]);
+        assert_eq!(
+            output,
+            ["1,00E+01", "-1,01E+00", "1,00E-28", "0,00E+00\tarticle"]
+        );
     }
 
     #[test]

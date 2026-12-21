@@ -7,7 +7,10 @@ fn expression_class_references_link_even_in_unreachable_code() {
     for (statement, name) in [
         ("Set item = New MissingClass", "MissingClass"),
         ("If TypeOf item Is MissingClass Then Stop", "MissingClass"),
-        ("If TypeOf item Is Tools.Dictionary Then Stop", "Tools.Dictionary"),
+        (
+            "If TypeOf item Is Tools.Dictionary Then Stop",
+            "Tools.Dictionary",
+        ),
     ] {
         let source = format!(
             "Sub Main()\nEnd Sub\n\nPrivate Sub Uncalled()\nDim item As Object\nIf False Then\n{statement}\nEnd If\nEnd Sub"

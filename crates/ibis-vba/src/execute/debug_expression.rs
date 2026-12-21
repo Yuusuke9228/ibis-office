@@ -61,7 +61,10 @@ impl<'a> DebugExpressionContext<'a> {
     pub(super) fn break_on_change(&self, source: &str) -> Result<DebugCondition, String> {
         let expression = parse(source)?;
         let initial = self.scalar(&expression)?.0;
-        Ok(DebugCondition { expression, initial: Some(initial) })
+        Ok(DebugCondition {
+            expression,
+            initial: Some(initial),
+        })
     }
 
     // The Boolean is the declared Variant flag used by VBA operators. The value may
@@ -73,14 +76,18 @@ impl<'a> DebugExpressionContext<'a> {
             Expression::Text(text) => (Value::Text(text.clone()), false),
             Expression::Name(name) => self.name(name)?,
             Expression::Call(name, arguments)
-                if inspection_function(name) && self.binding(name).is_none()
+                if inspection_function(name)
+                    && self.binding(name).is_none()
                     && !self.module.procedures.iter().any(|item| item.name == *name) =>
             {
                 (self.inspect_function(name, arguments)?, false)
             }
-            Expression::Member { object, name, arguments }
-                if inspection_function(name)
-                    && matches!(object.as_ref(), Expression::Name(library)
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if inspection_function(name)
+                && matches!(object.as_ref(), Expression::Name(library)
                         if library == "vba" && self.binding(library).is_none()) =>
             {
                 (self.inspect_function(name, arguments)?, false)
@@ -96,18 +103,28 @@ impl<'a> DebugExpressionContext<'a> {
                 let left = self.inspection_operand(left)?;
                 let right = self.inspection_operand(right)?;
                 if !left.is_object() || !right.is_object() {
-                    return Err(display_fault((424, "The Is operator requires object references")));
+                    return Err(display_fault((
+                        424,
+                        "The Is operator requires object references",
+                    )));
                 }
                 (Value::Boolean(left == right), false)
             }
-            Expression::Member { object, name, arguments }
-                if matches!(name.as_str(), "lbound" | "ubound")
-                    && matches!(object.as_ref(), Expression::Name(library)
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if matches!(name.as_str(), "lbound" | "ubound")
+                && matches!(object.as_ref(), Expression::Name(library)
                         if library == "vba" && self.binding(library).is_none()) =>
             {
                 (self.array_bound(arguments, name == "ubound")?, false)
             }
-            Expression::Member { object, name, arguments } => self.member_value(object, name, arguments)?,
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } => self.member_value(object, name, arguments)?,
             Expression::Group(inner) => return self.scalar(inner),
             Expression::Unary(operator, inner) => {
                 let (value, variant) = self.scalar(inner)?;
@@ -136,7 +153,14 @@ impl<'a> DebugExpressionContext<'a> {
                 return Err("Debugger expressions support only scalar values and operators".into());
             }
         };
-        if matches!(value, Value::Array(_) | Value::Object(_) | Value::Instance(_) | Value::Nothing | Value::Record(_)) {
+        if matches!(
+            value,
+            Value::Array(_)
+                | Value::Object(_)
+                | Value::Instance(_)
+                | Value::Nothing
+                | Value::Record(_)
+        ) {
             return Err("Debugger expressions support only scalar values and operators".into());
         }
         if value.is_string() && value.string_byte_len() > MAX_VALUE_BYTES {
@@ -145,7 +169,12 @@ impl<'a> DebugExpressionContext<'a> {
         Ok((value, variant))
     }
 
-    fn member_value(&self, object: &Expression, name: &str, arguments: &[Expression]) -> Result<(Value, bool), String> {
+    fn member_value(
+        &self,
+        object: &Expression,
+        name: &str,
+        arguments: &[Expression],
+    ) -> Result<(Value, bool), String> {
         let (value, variant) = self.stored_member(object, name, !arguments.is_empty())?;
         if arguments.is_empty() {
             return Ok((value, variant));
@@ -156,17 +185,30 @@ impl<'a> DebugExpressionContext<'a> {
         self.indexed_value(name, &array, variant, arguments)
     }
 
-    fn stored_member(&self, object: &Expression, name: &str, allow_array: bool) -> Result<(Value, bool), String> {
+    fn stored_member(
+        &self,
+        object: &Expression,
+        name: &str,
+        allow_array: bool,
+    ) -> Result<(Value, bool), String> {
         let (base, suffix) = Type::identifier_suffix(name);
         if self.owner_is_class && matches!(object, Expression::Name(owner) if owner == "me") {
             return read_binding(
-                self.owner.get(base).ok_or("Debugger expressions cannot invoke a class property getter")?,
-                base, suffix, allow_array,
+                self.owner
+                    .get(base)
+                    .ok_or("Debugger expressions cannot invoke a class property getter")?,
+                base,
+                suffix,
+                allow_array,
             );
         }
         match self.stored_receiver(object)? {
             Value::Record(owner) => {
-                let (index, (_, kind)) = owner.layout.fields.iter().enumerate()
+                let (index, (_, kind)) = owner
+                    .layout
+                    .fields
+                    .iter()
+                    .enumerate()
                     .find(|(_, (field, _))| field == base)
                     .ok_or_else(|| format!("Debugger cannot find record field {name}"))?;
                 if suffix.is_some_and(|suffix| !kind.matches_identifier_suffix(&suffix)) {
@@ -182,26 +224,42 @@ impl<'a> DebugExpressionContext<'a> {
                 if !module.declarations.iter().any(|field| {
                     field.name == base && (field.public || std::ptr::eq(self.module, module))
                 }) {
-                    return Err(format!("Debugger cannot inspect {name} as a visible class field"));
+                    return Err(format!(
+                        "Debugger cannot inspect {name} as a visible class field"
+                    ));
                 }
                 let fields = instance.0.fields.borrow();
-                let field = fields.get(base).ok_or_else(|| format!("Debugger cannot find class field {name}"))?;
+                let field = fields
+                    .get(base)
+                    .ok_or_else(|| format!("Debugger cannot find class field {name}"))?;
                 read_binding(field, base, suffix, allow_array)
             }
-            _ => Err("Debugger member access requires a stored record or a direct class instance".into()),
+            _ => Err(
+                "Debugger member access requires a stored record or a direct class instance".into(),
+            ),
         }
     }
 
     fn stored_receiver(&self, expression: &Expression) -> Result<Value, String> {
         match expression {
             Expression::Name(name) => self.name(name).map(|(value, _)| value),
-            Expression::Member { object, name, arguments } => {
-                self.member_value(object, name, arguments).map(|(value, _)| value)
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } => self
+                .member_value(object, name, arguments)
+                .map(|(value, _)| value),
+            Expression::Call(name, arguments) => {
+                self.array_element(name, arguments).map(|(value, _)| value)
             }
-            Expression::Call(name, arguments) => self.array_element(name, arguments).map(|(value, _)| value),
-            Expression::Index(array, indexes) => self.nested_element(array, indexes).map(|pair| pair.0),
+            Expression::Index(array, indexes) => {
+                self.nested_element(array, indexes).map(|pair| pair.0)
+            }
             Expression::Group(inner) => self.stored_receiver(inner),
-            _ => Err("Debugger member access requires a stored record or a direct class instance".into()),
+            _ => Err(
+                "Debugger member access requires a stored record or a direct class instance".into(),
+            ),
         }
     }
 
@@ -217,7 +275,13 @@ impl<'a> DebugExpressionContext<'a> {
         self.indexed_value(base, &array, variant, arguments)
     }
 
-    fn indexed_value(&self, name: &str, array: &VbaArray, variant: bool, arguments: &[Expression]) -> Result<(Value, bool), String> {
+    fn indexed_value(
+        &self,
+        name: &str,
+        array: &VbaArray,
+        variant: bool,
+        arguments: &[Expression],
+    ) -> Result<(Value, bool), String> {
         if arguments.len() != array.bounds().len() {
             return Err(display_fault(SUBSCRIPT));
         }
@@ -242,7 +306,11 @@ impl<'a> DebugExpressionContext<'a> {
         Ok((value, variant))
     }
 
-    fn nested_element(&self, array: &Expression, indexes: &[Expression]) -> Result<(Value, bool), String> {
+    fn nested_element(
+        &self,
+        array: &Expression,
+        indexes: &[Expression],
+    ) -> Result<(Value, bool), String> {
         let Value::Array(value) = self.inspection_operand(array)? else {
             return Err(display_fault((13, "Expected an array")));
         };
@@ -263,12 +331,21 @@ impl<'a> DebugExpressionContext<'a> {
                 self.array_element(id, args)?.0
             }
             Expression::Index(array, indexes) => self.nested_element(array, indexes)?.0,
-            Expression::Member { object, name, arguments } if arguments.is_empty() => {
-                self.stored_member(object, name, true)?.0
-            }
-            Expression::Member { object, name, arguments } if !matches!(
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if arguments.is_empty() => self.stored_member(object, name, true)?.0,
+            Expression::Member {
+                object,
+                name,
+                arguments,
+            } if !matches!(
                 object.as_ref(), Expression::Name(id) if id == "vba" && self.binding(id).is_none()
-            ) => self.member_value(object, name, arguments)?.0,
+            ) =>
+            {
+                self.member_value(object, name, arguments)?.0
+            }
             _ => self.scalar(operand)?.0,
         })
     }
@@ -282,7 +359,9 @@ impl<'a> DebugExpressionContext<'a> {
             return Ok(Value::Boolean(value.is_object()));
         }
         if name == "typename" {
-            return Ok(Value::Text(super::stored_type_name(&value).ok_or("Unknown type")?));
+            return Ok(Value::Text(
+                super::stored_type_name(&value).ok_or("Unknown type")?,
+            ));
         }
         if value.is_object() {
             return Err("Debugger cannot evaluate an object's default member".into());
@@ -290,15 +369,17 @@ impl<'a> DebugExpressionContext<'a> {
         Ok(match name {
             "isdate" => Value::Boolean(match value {
                 Value::Date(serial) => crate::date::validate(serial).is_ok(),
-                Value::Text(text) => crate::date::parse_localized_with_date(
-                    &text, self.regional, || self.today,
-                ).is_ok(),
+                Value::Text(text) => {
+                    crate::date::parse_localized_with_date(&text, self.regional, || self.today)
+                        .is_ok()
+                }
                 _ => false,
             }),
             "isnumeric" => Value::Boolean(match value {
                 Value::Date(_) | Value::Empty => false,
                 Value::Boolean(_) => true,
-                Value::Text(_) => self.regional
+                Value::Text(_) => self
+                    .regional
                     .prepare_conversion_with_date(value, &Type::Double, || self.today)
                     .and_then(|value| value.convert(&Type::Double))
                     .is_ok_and(|value| value.worksheet_number().is_some()),
@@ -318,7 +399,9 @@ impl<'a> DebugExpressionContext<'a> {
         let (array, dimension) = match arguments {
             [array] | [array, Expression::Omitted] => (array, 1),
             [array, dimension] => {
-                let Value::Long(dimension) = self.scalar(dimension)?.0
+                let Value::Long(dimension) = self
+                    .scalar(dimension)?
+                    .0
                     .convert(&Type::Long)
                     .map_err(display_fault)?
                 else {
@@ -380,7 +463,8 @@ impl DebugCondition {
         match value {
             Value::Boolean(value) => Ok(value),
             Value::Empty => Ok(false),
-            value => value.worksheet_number()
+            value => value
+                .worksheet_number()
                 .map(|number| number != 0.0)
                 .ok_or_else(|| "Debugger break condition must return a Boolean or number".into()),
         }
@@ -404,7 +488,19 @@ fn parse(source: &str) -> Result<Expression, String> {
 }
 
 fn inspection_function(name: &str) -> bool {
-    matches!(name, "isdate" | "isnumeric" | "isobject" | "typename" | "vartype" | "isarray" | "isempty" | "isnull" | "ismissing" | "iserror")
+    matches!(
+        name,
+        "isdate"
+            | "isnumeric"
+            | "isobject"
+            | "typename"
+            | "vartype"
+            | "isarray"
+            | "isempty"
+            | "isnull"
+            | "ismissing"
+            | "iserror"
+    )
 }
 
 fn read_binding(

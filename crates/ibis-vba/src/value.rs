@@ -418,14 +418,19 @@ pub struct VbaRecord {
 }
 
 impl VbaRecord {
-    pub fn name(&self) -> &str { &self.layout.name }
+    pub fn name(&self) -> &str {
+        &self.layout.name
+    }
 
     pub(crate) fn stored_fields(&self) -> impl Iterator<Item = (usize, &Value)> {
         self.fields.iter().map(|(&index, value)| (index, value))
     }
 
     pub(crate) fn read(&self, index: usize) -> Value {
-        self.fields.get(&index).cloned().unwrap_or_else(|| Value::default_for(&self.layout.fields[index].1))
+        self.fields
+            .get(&index)
+            .cloned()
+            .unwrap_or_else(|| Value::default_for(&self.layout.fields[index].1))
     }
 
     pub(crate) fn write(&mut self, index: usize, value: Value) {
@@ -438,7 +443,6 @@ impl Value {
     pub fn from_system_time(time: std::time::SystemTime) -> Result<Self, (u16, &'static str)> {
         crate::date::from_system_time(time).map(Self::Date)
     }
-
 }
 
 pub(crate) type Fault = (u16, &'static str);
@@ -964,7 +968,10 @@ impl Value {
         match kind {
             Type::Variant => Self::Empty,
             Type::Object | Type::Class(_) => Self::Nothing,
-            Type::Record(layout) => Self::Record(VbaRecord { layout: Arc::clone(layout), fields: Rc::default() }),
+            Type::Record(layout) => Self::Record(VbaRecord {
+                layout: Arc::clone(layout),
+                fields: Rc::default(),
+            }),
             Type::Byte => Self::Byte(0),
             Type::Integer => Self::Integer(0),
             Type::Long => Self::Long(0),
@@ -988,7 +995,11 @@ impl Value {
             Self::Null => Err(NULL_USE),
             Self::Missing => Err(MISSING),
             Self::Error(_) | Self::Utf16(_) | Self::ByteString(_) => Err(MISMATCH),
-            Self::Object(_) | Self::Nothing | Self::Instance(_) | Self::Array(_) | Self::Record(_) => Err(MISMATCH),
+            Self::Object(_)
+            | Self::Nothing
+            | Self::Instance(_)
+            | Self::Array(_)
+            | Self::Record(_) => Err(MISMATCH),
             Self::Byte(value) => Ok(f64::from(*value)),
             Self::Integer(value) => Ok(f64::from(*value)),
             Self::Single(value) => Ok(f64::from(*value)),
@@ -1209,7 +1220,9 @@ impl Value {
             return Err(MISSING);
         }
         match kind {
-            Type::Record(expected) if matches!(&self, Self::Record(record) if record.layout == *expected) => Ok(self),
+            Type::Record(expected) if matches!(&self, Self::Record(record) if record.layout == *expected) => {
+                Ok(self)
+            }
             Type::Record(_) => Err(MISMATCH),
             _ if matches!(self, Self::Record(_)) => Err(MISMATCH),
             Type::Variant => Ok(self),

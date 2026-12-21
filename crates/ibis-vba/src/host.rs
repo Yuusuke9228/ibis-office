@@ -94,7 +94,12 @@ pub trait Host {
     fn end_project(&mut self) {}
 
     /// Open designer state for a newly loaded project form instance.
-    fn load_project_form(&mut self, _instance: u64, _name: &str, _lifetime: &std::sync::Arc<()>) -> Result<(), HostError> {
+    fn load_project_form(
+        &mut self,
+        _instance: u64,
+        _name: &str,
+        _lifetime: &std::sync::Arc<()>,
+    ) -> Result<(), HostError> {
         Ok(())
     }
 
@@ -103,21 +108,31 @@ pub trait Host {
 
     /// Read or invoke a member supplied by the form designer.
     fn project_form_member(
-        &mut self, _instance: u64, _name: &str, _arguments: &[Value],
+        &mut self,
+        _instance: u64,
+        _name: &str,
+        _arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         Ok(None)
     }
 
     /// Write a property supplied by the form designer.
     fn set_project_form_member(
-        &mut self, _instance: u64, _name: &str, _arguments: &[Value], _value: Value,
+        &mut self,
+        _instance: u64,
+        _name: &str,
+        _arguments: &[Value],
+        _value: Value,
     ) -> Result<bool, HostError> {
         Ok(false)
     }
 
     /// Present a project's loaded form using the host's actual form window.
     fn show_project_form(&mut self, _instance: u64, _modal: bool) -> Result<(), HostError> {
-        Err(HostError::new(5, "This host cannot display project UserForms"))
+        Err(HostError::new(
+            5,
+            "This host cannot display project UserForms",
+        ))
     }
 
     /// Query whether the form still has a visible window.
@@ -149,9 +164,16 @@ pub trait Host {
 
     /// Invoke a declared native entry point and return its value and system error code.
     fn call_declared_procedure(
-        &mut self, _library: &str, _entry: &str, _arguments: &mut [Value], _by_ref: &[bool],
+        &mut self,
+        _library: &str,
+        _entry: &str,
+        _arguments: &mut [Value],
+        _by_ref: &[bool],
     ) -> Result<(Value, i32), HostError> {
-        Err(HostError::new(48, "This host does not provide the declared native library"))
+        Err(HostError::new(
+            48,
+            "This host does not provide the declared native library",
+        ))
     }
 
     /// Local days since 1899-12-30 and seconds elapsed since local midnight.
@@ -190,7 +212,10 @@ pub trait Host {
     fn supports_taiwanese_era_dates(&self) -> bool {
         crate::collation::system_locale(self.comparison_locale()).is_some_and(|locale| {
             locale.id.language.as_str() == "zh"
-                && locale.id.region.is_some_and(|region| region.as_str() == "TW")
+                && locale
+                    .id
+                    .region
+                    .is_some_and(|region| region.as_str() == "TW")
         })
     }
 
@@ -257,12 +282,20 @@ pub trait Host {
     }
 
     /// List the base names selected by a new VBA Dir search.
-    fn matching_files(&mut self, _pattern: &str, _attributes: i32) -> Result<Vec<String>, HostError> {
+    fn matching_files(
+        &mut self,
+        _pattern: &str,
+        _attributes: i32,
+    ) -> Result<Vec<String>, HostError> {
         Err(HostError::new(70, "Permission denied"))
     }
 
     /// Create a new output file according to the host's filesystem permission.
-    fn create_file_output(&mut self, _path: &str, _readable: bool) -> Result<std::fs::File, HostError> {
+    fn create_file_output(
+        &mut self,
+        _path: &str,
+        _readable: bool,
+    ) -> Result<std::fs::File, HostError> {
         Err(HostError::new(70, "Permission denied"))
     }
 
@@ -272,22 +305,42 @@ pub trait Host {
     }
 
     /// Publish a complete copy to an approved destination and return its byte count.
-    fn copy_file(&mut self, _source: &str, _destination: &str, _limit: u32) -> Result<u32, HostError> {
+    fn copy_file(
+        &mut self,
+        _source: &str,
+        _destination: &str,
+        _limit: u32,
+    ) -> Result<u32, HostError> {
         Err(HostError::new(70, "Permission denied"))
     }
 
     /// List the key names and text values in a VBA program settings section.
-    fn program_settings(&mut self, _app: &str, _section: &str) -> Result<Vec<(String, String)>, HostError> {
+    fn program_settings(
+        &mut self,
+        _app: &str,
+        _section: &str,
+    ) -> Result<Vec<(String, String)>, HostError> {
         Ok(Vec::new())
     }
 
     /// Set a VBA program setting in the host's per-user storage.
-    fn save_program_setting(&mut self, _app: &str, _section: &str, _key: &str, _value: &str) -> Result<(), HostError> {
+    fn save_program_setting(
+        &mut self,
+        _app: &str,
+        _section: &str,
+        _key: &str,
+        _value: &str,
+    ) -> Result<(), HostError> {
         Err(HostError::new(70, "Permission denied"))
     }
 
     /// Delete one key or the entire section for the named VBA program.
-    fn delete_program_settings(&mut self, _app: &str, _section: &str, _key: Option<&str>) -> Result<(), HostError> {
+    fn delete_program_settings(
+        &mut self,
+        _app: &str,
+        _section: &str,
+        _key: Option<&str>,
+    ) -> Result<(), HostError> {
         Err(HostError::new(70, "Permission denied"))
     }
 
@@ -339,7 +392,10 @@ pub trait Host {
         _operator: &str,
         _arguments: &[Value],
     ) -> Result<Value, HostError> {
-        Err(HostError::new(438, "Unknown worksheet expression operation"))
+        Err(HostError::new(
+            438,
+            "Unknown worksheet expression operation",
+        ))
     }
 
     /// Whether this running session edited cells with automatic calculation.
@@ -372,7 +428,9 @@ pub trait Host {
     fn select_project_cell(&mut self, _index: usize) {}
 
     /// Preserve nested host entry context around a resolved automatic macro.
-    fn set_auto_macro_context(&mut self, _active: bool) -> bool { false }
+    fn set_auto_macro_context(&mut self, _active: bool) -> bool {
+        false
+    }
 
     /// One result per candidate, including unresolved formulas. An empty
     /// batch cancels the outstanding calculation after an interpreter fault.
@@ -391,7 +449,10 @@ pub trait Host {
 
     /// Look for an otherwise unresolved macro in an installed workbook add-in.
     fn unresolved_project_call(
-        &mut self, _qualifier: Option<&str>, _name: &str, _arguments: &[Value],
+        &mut self,
+        _qualifier: Option<&str>,
+        _name: &str,
+        _arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
         Ok(None)
     }
@@ -444,7 +505,9 @@ pub trait Host {
 
     /// Complete a loaded UserForm callback and apply the host action it allowed.
     fn finish_project_form_event(
-        &mut self, event: &HostEvent, succeeded: bool,
+        &mut self,
+        event: &HostEvent,
+        succeeded: bool,
     ) -> Result<(), HostError> {
         self.finish_event(event, succeeded);
         Ok(())

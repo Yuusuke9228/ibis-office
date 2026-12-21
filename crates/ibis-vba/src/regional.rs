@@ -151,7 +151,11 @@ impl RegionalDatePicture {
                         #[cfg(target_os = "macos")]
                         ('M' | 'L', 5) => {
                             needs_picture = true;
-                            if token == 'M' { r"(?P<narrow>.+?)" } else { r"(?P<standalone>.+?)" }
+                            if token == 'M' {
+                                r"(?P<narrow>.+?)"
+                            } else {
+                                r"(?P<standalone>.+?)"
+                            }
                         }
                         ('y', 1) => r"(?P<year>[0-9])",
                         ('y', 2) => r"(?P<year>[0-9]{2})",
@@ -188,7 +192,11 @@ struct ClockConventions {
 impl ClockConventions {
     // Core Foundation distinguishes the two possible starts of each
     // hour cycle. Windows treats K and k as literal characters.
-    const FIELDS: &'static str = if cfg!(target_os = "macos") { "hHKkmst" } else { "hHmst" };
+    const FIELDS: &'static str = if cfg!(target_os = "macos") {
+        "hHKkmst"
+    } else {
+        "hHmst"
+    };
 
     fn marker(&self, afternoon: bool, abbreviated: bool) -> &str {
         let marker = &self.designators[usize::from(afternoon)];
@@ -208,7 +216,13 @@ impl ClockConventions {
                 'h' => time.hour12().1,
                 'H' => time.hour(),
                 'K' => time.hour() % 12,
-                'k' => if time.hour() == 0 { 24 } else { time.hour() },
+                'k' => {
+                    if time.hour() == 0 {
+                        24
+                    } else {
+                        time.hour()
+                    }
+                }
                 'm' => time.minute(),
                 's' => time.second(),
                 't' => {
@@ -525,7 +539,9 @@ pub(crate) enum NumberStyle {
 
 impl Regional {
     pub(crate) fn effective_date_order(&self) -> DateOrder {
-        self.overrides.as_ref().map_or(self.date_order, |profile| profile.date_order)
+        self.overrides
+            .as_ref()
+            .map_or(self.date_order, |profile| profile.date_order)
     }
 
     pub(crate) fn two_digit_year_max(&self) -> i32 {
@@ -758,7 +774,11 @@ impl Regional {
 
     #[cfg(windows)]
     pub(crate) fn system_date_picture(
-        &self, serial: f64, picture: &[u16], first_day: u32, min_days: u32,
+        &self,
+        serial: f64,
+        picture: &[u16],
+        first_day: u32,
+        min_days: u32,
     ) -> Option<Vec<u16>> {
         if !self.overrides.as_ref()?.system_profile {
             return None;
@@ -835,7 +855,9 @@ impl Regional {
     ) -> Result<String, Fault> {
         #[cfg(windows)]
         if self.hijri.is_none()
-            && let Some(formatted) = self.overrides.as_ref()
+            && let Some(formatted) = self
+                .overrides
+                .as_ref()
                 .and_then(|profile| profile.era_calendar.as_ref())
                 .and_then(|calendar| calendar.format(date, long))
         {
@@ -896,7 +918,11 @@ impl Regional {
             }
             (Language::German, _, false) if self.swiss_german() => "%d.%m.%Y",
             (Language::German, _, false) => "%d/%m/%Y",
-            (Language::Dutch | Language::French | Language::Italian | Language::Swedish, _, true) => {
+            (
+                Language::Dutch | Language::French | Language::Italian | Language::Swedish,
+                _,
+                true,
+            ) => {
                 let weekday = self.weekday_name(date.weekday().num_days_from_sunday(), false);
                 let month = self.month_name(date.month(), false);
                 return Ok(format!("{weekday} {} {month} {}", date.day(), date.year()));
@@ -958,7 +984,8 @@ impl Regional {
                 #[cfg(target_os = "macos")]
                 ('c' | 'd', 5) => {
                     let index = date.weekday().num_days_from_sunday() as usize;
-                    let symbol = &self.overrides.as_ref()?.narrow_weekdays[usize::from(token == 'c')][index];
+                    let symbol =
+                        &self.overrides.as_ref()?.narrow_weekdays[usize::from(token == 'c')][index];
                     if symbol.is_empty() {
                         return None;
                     }
@@ -971,7 +998,8 @@ impl Regional {
                         text.push_str(&self.month_name(month, false));
                     } else {
                         let index = (month - 1) as usize;
-                        let symbol = &self.overrides.as_ref()?.narrow_months[usize::from(token == 'L')][index];
+                        let symbol = &self.overrides.as_ref()?.narrow_months
+                            [usize::from(token == 'L')][index];
                         if symbol.is_empty() {
                             return None;
                         }
@@ -981,7 +1009,8 @@ impl Regional {
                 #[cfg(target_os = "macos")]
                 ('c', 3 | 4) => {
                     let index = date.weekday().num_days_from_sunday();
-                    let name = &self.overrides.as_ref()?.standalone_weekdays[usize::from(width == 3)][index as usize];
+                    let name = &self.overrides.as_ref()?.standalone_weekdays
+                        [usize::from(width == 3)][index as usize];
                     if name.is_empty() {
                         text.push_str(&self.weekday_name(index, width == 3));
                     } else {
@@ -994,7 +1023,12 @@ impl Regional {
                 ('M' | 'L', 1 | 2) => write!(text, "{:0width$}", month).ok()?,
                 // ICU distinguishes contextual M and stand-alone L even
                 // when there is no day. Windows uses M for both forms.
-                ('M', 3 | 4) if self.overrides.as_ref().is_some_and(|s| !s.alternative_months_are_genitive) => {
+                ('M', 3 | 4)
+                    if self
+                        .overrides
+                        .as_ref()
+                        .is_some_and(|s| !s.alternative_months_are_genitive) =>
+                {
                     text.push_str(&self.month_name(month, width == 3));
                 }
                 ('M', 3 | 4) => text.push_str(&self.picture_month(month, width == 3, numeric_day)),
@@ -1037,12 +1071,20 @@ impl Regional {
             if self.hijri.is_some() && picture.gregorian_only {
                 return None;
             }
-            let matches = picture.parser(self.effective_date_order())?.captures(input).ok()??;
+            let matches = picture
+                .parser(self.effective_date_order())?
+                .captures(input)
+                .ok()??;
             let day = matches.name("day")?.as_str().parse().ok()?;
             let year = matches.name("year")?.as_str().parse().ok()?;
             #[cfg(target_os = "macos")]
-            for (field, names) in ["narrow", "standalone"].into_iter().zip(&settings.narrow_months) {
-                let Some(symbol) = matches.name(field) else { continue };
+            for (field, names) in ["narrow", "standalone"]
+                .into_iter()
+                .zip(&settings.narrow_months)
+            {
+                let Some(symbol) = matches.name(field) else {
+                    continue;
+                };
                 let symbol = symbol.as_str();
                 if self.hijri.is_some() {
                     let month = u32::try_from(crate::hijri::named_month(symbol)?).ok()?;
@@ -1050,7 +1092,10 @@ impl Regional {
                 }
                 // Narrow symbols can collide, for example J in English. Do not
                 // silently select January for an ambiguous June or July.
-                let mut candidates = names.iter().enumerate().filter(|(_, name)| name.as_str() == symbol);
+                let mut candidates = names
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, name)| name.as_str() == symbol);
                 let month = candidates.next()?.0 as u32 + 1;
                 return candidates.next().is_none().then_some((year, month, day));
             }
@@ -1146,15 +1191,35 @@ impl Regional {
             "dez.",
         ];
         const SPANISH: [&str; 12] = [
-            "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
-            "septiembre", "octubre", "noviembre", "diciembre",
+            "enero",
+            "febrero",
+            "marzo",
+            "abril",
+            "mayo",
+            "junio",
+            "julio",
+            "agosto",
+            "septiembre",
+            "octubre",
+            "noviembre",
+            "diciembre",
         ];
         const SPANISH_SHORT: [&str; 12] = [
             "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sept", "oct", "nov", "dic",
         ];
         const ITALIAN: [&str; 12] = [
-            "gennaio", "febbraio", "marzo", "aprile", "maggio", "giugno", "luglio", "agosto",
-            "settembre", "ottobre", "novembre", "dicembre",
+            "gennaio",
+            "febbraio",
+            "marzo",
+            "aprile",
+            "maggio",
+            "giugno",
+            "luglio",
+            "agosto",
+            "settembre",
+            "ottobre",
+            "novembre",
+            "dicembre",
         ];
         const ITALIAN_SHORT: [&str; 12] = [
             "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic",
@@ -1192,19 +1257,45 @@ impl Regional {
                 .into(),
             (Language::Chinese(_), _) => format!("{month}月"),
             (Language::Korean, _) => format!("{month}월"),
-            (Language::Dutch, true) => ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"][index].into(),
+            (Language::Dutch, true) => [
+                "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
+            ][index]
+                .into(),
             (Language::Dutch, false) => [
-                "januari", "februari", "maart", "april", "mei", "juni", "juli", "augustus",
-                "september", "oktober", "november", "december",
-            ][index].into(),
+                "januari",
+                "februari",
+                "maart",
+                "april",
+                "mei",
+                "juni",
+                "juli",
+                "augustus",
+                "september",
+                "oktober",
+                "november",
+                "december",
+            ][index]
+                .into(),
             (Language::Swedish, true) => [
                 "jan.", "feb.", "mars", "apr.", "maj", "juni", "juli", "aug.", "sep.", "okt.",
                 "nov.", "dec.",
-            ][index].into(),
+            ][index]
+                .into(),
             (Language::Swedish, false) => [
-                "januari", "februari", "mars", "april", "maj", "juni", "juli", "augusti",
-                "september", "oktober", "november", "december",
-            ][index].into(),
+                "januari",
+                "februari",
+                "mars",
+                "april",
+                "maj",
+                "juni",
+                "juli",
+                "augusti",
+                "september",
+                "oktober",
+                "november",
+                "december",
+            ][index]
+                .into(),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
             (Language::Italian, true) => ITALIAN_SHORT[index].into(),
@@ -1270,7 +1361,8 @@ impl Regional {
 
     pub(crate) fn picture_weekday(&self, date: NaiveDate, abbreviated: bool) -> String {
         if self.language == Language::Japanese && self.hijri.is_some() {
-            date.format(if abbreviated { "%a" } else { "%A" }).to_string()
+            date.format(if abbreviated { "%a" } else { "%A" })
+                .to_string()
         } else {
             self.weekday_name(date.weekday().num_days_from_sunday(), abbreviated)
         }
@@ -1278,7 +1370,13 @@ impl Regional {
 
     pub(crate) fn weekday_name(&self, weekday: u32, abbreviated: bool) -> String {
         const ARABIC: [&str; 7] = [
-            "الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت",
+            "الأحد",
+            "الاثنين",
+            "الثلاثاء",
+            "الأربعاء",
+            "الخميس",
+            "الجمعة",
+            "السبت",
         ];
         const JAPANESE: [&str; 7] = ["日", "月", "火", "水", "木", "金", "土"];
         const GERMAN: [&str; 7] = [
@@ -1307,11 +1405,23 @@ impl Regional {
         const BRAZILIAN_PORTUGUESE_SHORT: [&str; 7] =
             ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."];
         const SPANISH: [&str; 7] = [
-            "domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado",
+            "domingo",
+            "lunes",
+            "martes",
+            "miércoles",
+            "jueves",
+            "viernes",
+            "sábado",
         ];
         const SPANISH_SHORT: [&str; 7] = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"];
         const ITALIAN: [&str; 7] = [
-            "domenica", "lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato",
+            "domenica",
+            "lunedì",
+            "martedì",
+            "mercoledì",
+            "giovedì",
+            "venerdì",
+            "sabato",
         ];
         const ITALIAN_SHORT: [&str; 7] = ["dom", "lun", "mar", "mer", "gio", "ven", "sab"];
         const TURKISH: [&str; 7] = [
@@ -1350,13 +1460,32 @@ impl Regional {
             (Language::Korean, true) => ["일", "월", "화", "수", "목", "금", "토"][index].into(),
             (Language::Dutch, true) => ["zo", "ma", "di", "wo", "do", "vr", "za"][index].into(),
             (Language::Dutch, false) => [
-                "zondag", "maandag", "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag",
-            ][index].into(),
-            (Language::Korean, false) => ["일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"][index].into(),
-            (Language::Swedish, true) => ["sön", "mån", "tis", "ons", "tor", "fre", "lör"][index].into(),
+                "zondag",
+                "maandag",
+                "dinsdag",
+                "woensdag",
+                "donderdag",
+                "vrijdag",
+                "zaterdag",
+            ][index]
+                .into(),
+            (Language::Korean, false) => [
+                "일요일",
+                "월요일",
+                "화요일",
+                "수요일",
+                "목요일",
+                "금요일",
+                "토요일",
+            ][index]
+                .into(),
+            (Language::Swedish, true) => {
+                ["sön", "mån", "tis", "ons", "tor", "fre", "lör"][index].into()
+            }
             (Language::Swedish, false) => [
                 "söndag", "måndag", "tisdag", "onsdag", "torsdag", "fredag", "lördag",
-            ][index].into(),
+            ][index]
+                .into(),
             (Language::Spanish, true) => SPANISH_SHORT[index].into(),
             (Language::Spanish, false) => SPANISH[index].into(),
             (Language::Italian, true) => ITALIAN_SHORT[index].into(),
@@ -1436,13 +1565,11 @@ impl Regional {
 
     pub(crate) fn date_separator(&self) -> &str {
         self.overrides.as_ref().map_or_else(
-            || {
-                match (self.language, self.effective_date_order()) {
-                    (Language::German | Language::Korean | Language::Turkish, _) => ".",
-                    (Language::Dutch | Language::Swedish, _)
-                    | (Language::French, DateOrder::YearMonthDay) => "-",
-                    _ => "/",
-                }
+            || match (self.language, self.effective_date_order()) {
+                (Language::German | Language::Korean | Language::Turkish, _) => ".",
+                (Language::Dutch | Language::Swedish, _)
+                | (Language::French, DateOrder::YearMonthDay) => "-",
+                _ => "/",
             },
             |settings| settings.date_separator.as_str(),
         )
@@ -1455,7 +1582,11 @@ impl Regional {
     }
 
     pub(crate) fn parse_clock_picture(&self, input: &str) -> Option<NaiveTime> {
-        self.overrides.as_ref()?.clock.as_ref()?.parse_picture(input)
+        self.overrides
+            .as_ref()?
+            .clock
+            .as_ref()?
+            .parse_picture(input)
     }
 
     pub(crate) fn format_medium_time(&self, time: NaiveTime) -> String {
@@ -1481,7 +1612,11 @@ impl Regional {
                 (_, false) => "AM",
                 (_, true) => "PM",
             });
-        let width = if self.language == Language::Japanese { 2 } else { 1 };
+        let width = if self.language == Language::Japanese {
+            2
+        } else {
+            1
+        };
         let separator = self.time_separator();
         let minute = time.minute();
         if self.is_chinese() && self.overrides.is_none() {
@@ -1534,15 +1669,20 @@ impl Regional {
     }
 
     pub(crate) fn date_connective(&self, text: &str) -> bool {
-        matches!(self.language, Language::PortugueseBrazil | Language::Spanish)
-            && text.eq_ignore_ascii_case("de")
+        matches!(
+            self.language,
+            Language::PortugueseBrazil | Language::Spanish
+        ) && text.eq_ignore_ascii_case("de")
     }
 
     pub(crate) fn currency_digits(&self) -> u32 {
         if let Some(settings) = &self.overrides {
             return settings.currency_digits;
         }
-        if matches!(self.language, Language::Japanese | Language::Korean | Language::Persian) {
+        if matches!(
+            self.language,
+            Language::Japanese | Language::Korean | Language::Persian
+        ) {
             0
         } else {
             2
@@ -1550,11 +1690,15 @@ impl Regional {
     }
 
     pub(crate) fn number_digits(&self) -> u32 {
-        self.overrides.as_ref().map_or(2, |settings| settings.number_digits)
+        self.overrides
+            .as_ref()
+            .map_or(2, |settings| settings.number_digits)
     }
 
     pub(crate) fn number_leading_zero(&self) -> bool {
-        self.overrides.as_ref().is_none_or(|settings| settings.number_leading_zero)
+        self.overrides
+            .as_ref()
+            .is_none_or(|settings| settings.number_leading_zero)
     }
 
     pub(crate) fn number_negative_sign(&self) -> &str {
@@ -1563,7 +1707,11 @@ impl Regional {
         {
             return &settings.negative_sign;
         }
-        if self.language == Language::Swedish { "−" } else { "-" }
+        if self.language == Language::Swedish {
+            "−"
+        } else {
+            "-"
+        }
     }
 
     pub(crate) fn number_decimal_separator(&self) -> &str {
@@ -1606,21 +1754,32 @@ impl Regional {
                     _ => ['R', 'C'],
                 };
                 let letter = letters[((index - 6) % 2) as usize];
-                text(if index < 8 { letter } else { letter.to_ascii_lowercase() })
+                text(if index < 8 {
+                    letter
+                } else {
+                    letter.to_ascii_lowercase()
+                })
             }
             15 => text(';'),
             17 => Value::Text(self.date_separator().into()),
             18 => Value::Text(self.time_separator().into()),
-            25 => Value::Text(self.overrides.as_ref().map_or_else(
-                || self.currency_symbols.first().copied().unwrap_or_default(),
-                |settings| settings.currency_symbol.as_str(),
-            ).to_owned()),
+            25 => Value::Text(
+                self.overrides
+                    .as_ref()
+                    .map_or_else(
+                        || self.currency_symbols.first().copied().unwrap_or_default(),
+                        |settings| settings.currency_symbol.as_str(),
+                    )
+                    .to_owned(),
+            ),
             27 => Value::Long(self.currency_digits() as i32),
             28 => Value::Long(self.negative_currency_style()),
             29 => Value::Long(self.number_digits() as i32),
             30 | 31 => Value::Long(3),
             32 => Value::Long(match self.effective_date_order() {
-                DateOrder::MonthDayYear => 0, DateOrder::DayMonthYear => 1, DateOrder::YearMonthDay => 2,
+                DateOrder::MonthDayYear => 0,
+                DateOrder::DayMonthYear => 1,
+                DateOrder::YearMonthDay => 2,
             }),
             33 => Value::Boolean(
                 self.overrides
@@ -1638,8 +1797,11 @@ impl Regional {
             36 | 37 => {
                 let money = self.format_worksheet_currency("1");
                 let (left, right) = money.split_once('1')?;
-                Value::Boolean(if index == 37 { !left.trim().is_empty() }
-                    else { left.ends_with(char::is_whitespace) || right.starts_with(char::is_whitespace) })
+                Value::Boolean(if index == 37 {
+                    !left.trim().is_empty()
+                } else {
+                    left.ends_with(char::is_whitespace) || right.starts_with(char::is_whitespace)
+                })
             }
             38 => Value::Boolean(self.negative_currency_style() != 0),
             39 => Value::Boolean(self.currency_digits() > 0),
@@ -1647,9 +1809,16 @@ impl Regional {
             41..=43 => {
                 let sample = NaiveDate::from_ymd_opt(2004, 1, 2)?;
                 let rendered = self.format_date(sample, false).ok()?;
-                Value::Boolean(rendered.contains(match index { 41 => "01", 42 => "02", _ => "2004" }))
+                Value::Boolean(rendered.contains(match index {
+                    41 => "01",
+                    42 => "02",
+                    _ => "2004",
+                }))
             }
-            44 => Value::Boolean(matches!(self.effective_date_order(), DateOrder::MonthDayYear)),
+            44 => Value::Boolean(matches!(
+                self.effective_date_order(),
+                DateOrder::MonthDayYear
+            )),
             45 => Value::Boolean(
                 self.overrides
                     .as_ref()
@@ -1666,14 +1835,23 @@ impl Regional {
 
     fn negative_currency_style(&self) -> i32 {
         let amount = self.format_worksheet_currency("-1");
-        if amount.starts_with('(') { 0 }
-        else if amount.starts_with(self.number_negative_sign()) { 1 }
-        else if amount.ends_with(self.number_negative_sign()) { 3 }
-        else { 2 }
+        if amount.starts_with('(') {
+            0
+        } else if amount.starts_with(self.number_negative_sign()) {
+            1
+        } else if amount.ends_with(self.number_negative_sign()) {
+            3
+        } else {
+            2
+        }
     }
 
     pub(crate) fn format_worksheet_currency(&self, number: &str) -> String {
-        if self.overrides.as_ref().is_some_and(|settings| settings.currency_negative.is_some()) {
+        if self
+            .overrides
+            .as_ref()
+            .is_some_and(|settings| settings.currency_negative.is_some())
+        {
             return self.format_number_with_sign(number, NumberStyle::Currency, true, None, true);
         }
         let parentheses = self.language == Language::English && self.currency_symbols == ["$"];
@@ -1711,7 +1889,8 @@ impl Regional {
                 && let Some(affixes) = &settings.percent_affixes
             {
                 let (prefix, suffix) = &affixes[usize::from(signed)];
-                let mut output = String::with_capacity(rendered.len() + prefix.len() + suffix.len() + 2);
+                let mut output =
+                    String::with_capacity(rendered.len() + prefix.len() + suffix.len() + 2);
                 if negative && !signed {
                     output.push('(');
                 }
@@ -1725,30 +1904,45 @@ impl Regional {
             }
             let pattern = match style {
                 NumberStyle::Percent if signed => settings.percent_negative.and_then(|index| {
-                    ["-n %", "-n%", "-%n", "%-n", "%n-", "n-%", "n%-", "-% n",
-                        "n %-", "% n-", "% -n", "n- %"].get(index).copied()
+                    [
+                        "-n %", "-n%", "-%n", "%-n", "%n-", "n-%", "n%-", "-% n", "n %-", "% n-",
+                        "% -n", "n- %",
+                    ]
+                    .get(index)
+                    .copied()
                 }),
-                NumberStyle::Percent => settings.percent_positive.and_then(|index| {
-                    ["n %", "n%", "%n", "% n"].get(index).copied()
-                }),
+                NumberStyle::Percent => settings
+                    .percent_positive
+                    .and_then(|index| ["n %", "n%", "%n", "% n"].get(index).copied()),
                 _ if !negative || parentheses.is_some() => None,
                 NumberStyle::Currency => settings.currency_negative.and_then(|index| {
-                    ["($n)", "-$n", "$-n", "$n-", "(n$)", "-n$", "n-$", "n$-",
-                        "-n $", "-$ n", "n $-", "$ n-", "$ -n", "n- $", "($ n)", "(n $)", "$- n"]
-                        .get(index).copied()
+                    [
+                        "($n)", "-$n", "$-n", "$n-", "(n$)", "-n$", "n-$", "n$-", "-n $", "-$ n",
+                        "n $-", "$ n-", "$ -n", "n- $", "($ n)", "(n $)", "$- n",
+                    ]
+                    .get(index)
+                    .copied()
                 }),
-                NumberStyle::Number => settings.number_negative.and_then(|index| {
-                    ["(n)", "-n", "- n", "n-", "n -"].get(index).copied()
-                }),
+                NumberStyle::Number => settings
+                    .number_negative
+                    .and_then(|index| ["(n)", "-n", "- n", "n-", "n -"].get(index).copied()),
             };
             if let Some(pattern) = pattern {
-                let mut output = String::with_capacity(rendered.len() + settings.currency_symbol.len() + 8);
+                let mut output =
+                    String::with_capacity(rendered.len() + settings.currency_symbol.len() + 8);
                 if negative && !signed {
                     output.push('(');
                 }
                 for character in pattern.chars() {
                     match character {
-                        'n' => write_number_magnitude(&mut output, whole, fraction, separators, leading, grouping),
+                        'n' => write_number_magnitude(
+                            &mut output,
+                            whole,
+                            fraction,
+                            separators,
+                            leading,
+                            grouping,
+                        ),
                         '$' => output.push_str(&settings.currency_symbol),
                         '%' => output.push_str(&settings.percent_symbol),
                         '-' => output.push_str(self.number_negative_sign()),
@@ -1773,11 +1967,11 @@ impl Regional {
                         Language::Dutch | Language::PortugueseBrazil | Language::Turkish
                     );
                 let space = match (self.language, suffix) {
-                    (Language::German, false) if swiss_money && !sign_after_symbol => Some('\u{a0}'),
-                    (Language::French | Language::Swedish, true)
-                    | (Language::Dutch | Language::PortugueseBrazil, false) => {
+                    (Language::German, false) if swiss_money && !sign_after_symbol => {
                         Some('\u{a0}')
                     }
+                    (Language::French | Language::Swedish, true)
+                    | (Language::Dutch | Language::PortugueseBrazil, false) => Some('\u{a0}'),
                     (_, true) => Some(' '),
                     _ => None,
                 };
@@ -1797,7 +1991,11 @@ impl Regional {
             percent && self.language == Language::Turkish && self.overrides.is_none();
         let mut output = String::with_capacity(rendered.len() + 8);
         if negative && !sign_after_symbol {
-            output.push_str(if parentheses { "(" } else { self.number_negative_sign() });
+            output.push_str(if parentheses {
+                "("
+            } else {
+                self.number_negative_sign()
+            });
         }
         if percent_prefix {
             output.push('%');
@@ -2099,7 +2297,11 @@ impl Regional {
     fn normalize_number<'a>(&self, text: &'a str, currency: bool) -> Result<Cow<'a, str>, Fault> {
         let mut number = text.trim();
         let layout = self.overrides.as_ref().and_then(|settings| {
-            if currency { settings.currency_negative } else { settings.number_negative }
+            if currency {
+                settings.currency_negative
+            } else {
+                settings.number_negative
+            }
         });
         let (negative_parentheses, unwrapped) = if currency || layout == Some(0) {
             number
@@ -2111,7 +2313,8 @@ impl Regional {
         };
         number = unwrapped;
         let strip_minus = |text: &'a str| {
-            text.strip_prefix('-').or_else(|| text.strip_prefix(self.number_negative_sign()))
+            text.strip_prefix('-')
+                .or_else(|| text.strip_prefix(self.number_negative_sign()))
         };
         if negative_parentheses && (strip_minus(number).is_some() || number.starts_with('+')) {
             return Err(MISMATCH);
@@ -2149,7 +2352,10 @@ impl Regional {
             };
             let magnitude = match &self.overrides {
                 Some(settings) => strip(&settings.currency_symbol),
-                None => self.currency_symbols.iter().find_map(|symbol| strip(symbol)),
+                None => self
+                    .currency_symbols
+                    .iter()
+                    .find_map(|symbol| strip(symbol)),
             };
             if let Some(magnitude) = magnitude {
                 number = magnitude.trim();
@@ -2162,7 +2368,8 @@ impl Regional {
                     sign = "-";
                     number = rest.trim_end();
                 }
-                let signed = strip_minus(number).map(|rest| ("-", rest))
+                let signed = strip_minus(number)
+                    .map(|rest| ("-", rest))
                     .or_else(|| number.strip_prefix('+').map(|rest| ("+", rest)));
                 if let Some((prefix, rest)) = signed {
                     if !sign.is_empty() {
@@ -2301,7 +2508,10 @@ mod tests {
         assert_eq!(clock.parse_picture("97545"), None);
         assert_eq!(clock.parse_picture("240000"), None);
         clock.picture = "tt hmmss".into();
-        assert_eq!(clock.parse_picture("PM 91234"), NaiveTime::from_hms_opt(21, 12, 34));
+        assert_eq!(
+            clock.parse_picture("PM 91234"),
+            NaiveTime::from_hms_opt(21, 12, 34)
+        );
         clock.picture = "HHmmss".into();
         assert_eq!(clock.parse_picture("91234"), None);
     }
@@ -2319,10 +2529,7 @@ mod tests {
             "جمعة الجمعة 4:05 م"
         );
         let explicit = crate::date::DatePicture::parse("h:nn AM/PM").unwrap();
-        assert_eq!(
-            explicit.format(serial, &regional, 0, 1).unwrap(),
-            "4:05 PM"
-        );
+        assert_eq!(explicit.format(serial, &regional, 0, 1).unwrap(), "4:05 PM");
         assert_eq!(crate::date::format_medium_time(serial, &regional), "4:05 م");
         assert_eq!(
             crate::date::parse_localized("٤:٠٥:٠٦ م", &regional),
@@ -2350,7 +2557,10 @@ mod tests {
                 .unwrap(),
             "mié 18/sept/2024",
         );
-        assert_eq!(regional.format_medium_date_parts(2024, 9, 18, false), "18-sept-24");
+        assert_eq!(
+            regional.format_medium_date_parts(2024, 9, 18, false),
+            "18-sept-24"
+        );
         let value = regional
             .prepare_conversion(Value::Text("1.234,50 €".into()), &Type::Currency)
             .unwrap()
@@ -2366,7 +2576,10 @@ mod tests {
         regional.overrides = None;
         let date = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
         assert_eq!(regional.format_date(date, false).unwrap(), "18.09.2024");
-        assert_eq!(regional.format_date(date, true).unwrap(), "Mittwoch, 18. September 2024");
+        assert_eq!(
+            regional.format_date(date, true).unwrap(),
+            "Mittwoch, 18. September 2024"
+        );
         assert_eq!(regional.week_defaults(), (1, 4));
         for (rendered, expected, amount) in [
             ("1234.50", "CHF\u{a0}1'234.50", 12_345_000),
@@ -2374,11 +2587,18 @@ mod tests {
         ] {
             let money = regional.format_number(rendered, NumberStyle::Currency, true, false, true);
             assert_eq!(money, expected);
-            let value = regional.prepare_conversion(Value::Text(money.replace('\'', "’")), &Type::Currency)
-                .unwrap().convert(&Type::Currency).unwrap();
+            let value = regional
+                .prepare_conversion(Value::Text(money.replace('\'', "’")), &Type::Currency)
+                .unwrap()
+                .convert(&Type::Currency)
+                .unwrap();
             assert_eq!(value, Value::Currency(amount));
         }
-        assert!(regional.prepare_conversion(Value::Text("-CHF-1.00".into()), &Type::Currency).is_err());
+        assert!(
+            regional
+                .prepare_conversion(Value::Text("-CHF-1.00".into()), &Type::Currency)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2389,7 +2609,10 @@ mod tests {
         let date = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
         let short = regional.format_date(date, false).unwrap();
         assert_eq!(short, "2024-09-18");
-        assert_eq!(regional.format_date(date, true).unwrap(), "mercredi 18 septembre 2024");
+        assert_eq!(
+            regional.format_date(date, true).unwrap(),
+            "mercredi 18 septembre 2024"
+        );
         let serial = crate::date::parse_localized(&short, &regional).unwrap();
         assert_eq!(
             crate::date::DatePicture::parse("ddd yyyy/mm/dd")
@@ -2401,8 +2624,11 @@ mod tests {
         assert_eq!(regional.currency_digits(), 2);
         let money = regional.format_number("1234.50", NumberStyle::Currency, true, false, true);
         assert_eq!(money, "1\u{a0}234,50\u{a0}$");
-        let value = regional.prepare_conversion(Value::Text(money), &Type::Currency).unwrap()
-            .convert(&Type::Currency).unwrap();
+        let value = regional
+            .prepare_conversion(Value::Text(money), &Type::Currency)
+            .unwrap()
+            .convert(&Type::Currency)
+            .unwrap();
         assert_eq!(value, Value::Currency(12_345_000));
     }
 
@@ -2412,7 +2638,10 @@ mod tests {
         let mut regional = Regional::from_locale(Some(&locale));
         regional.overrides = None;
         let day = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
-        assert_eq!(regional.format_date(day, true).unwrap(), "mercoledì 18 settembre 2024");
+        assert_eq!(
+            regional.format_date(day, true).unwrap(),
+            "mercoledì 18 settembre 2024"
+        );
         assert_eq!(regional.format_date(day, false).unwrap(), "18/09/2024");
         let serial = crate::date::parse_localized("18 SETTEMBRE 2024", &regional).unwrap();
         assert_eq!(
@@ -2425,8 +2654,11 @@ mod tests {
         let text = regional.format_number("1234.50", NumberStyle::Currency, true, false, true);
         assert_eq!(text, "1.234,50 €");
         assert_eq!(
-            regional.prepare_conversion(Value::Text(text), &Type::Currency)
-                .unwrap().convert(&Type::Currency).unwrap(),
+            regional
+                .prepare_conversion(Value::Text(text), &Type::Currency)
+                .unwrap()
+                .convert(&Type::Currency)
+                .unwrap(),
             Value::Currency(12_345_000),
         );
         assert_eq!(regional.week_defaults(), (1, 4));
@@ -2438,20 +2670,31 @@ mod tests {
         let mut regional = Regional::from_locale(Some(&locale));
         regional.overrides = None;
         let day = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
-        assert_eq!(regional.format_date(day, true).unwrap(), "woensdag 18 september 2024");
+        assert_eq!(
+            regional.format_date(day, true).unwrap(),
+            "woensdag 18 september 2024"
+        );
         assert_eq!(regional.format_date(day, false).unwrap(), "18-09-2024");
-        assert_eq!(regional.format_medium_date_parts(2024, 9, 18, false), "18 sep 2024");
+        assert_eq!(
+            regional.format_medium_date_parts(2024, 9, 18, false),
+            "18 sep 2024"
+        );
         let serial = crate::date::parse_localized("18 SEPTEMBER 2024", &regional).unwrap();
         assert_eq!(
-            crate::date::DatePicture::parse("ddd dd/mmm/yyyy").unwrap()
-                .format(serial, &regional, 0, 1).unwrap(),
+            crate::date::DatePicture::parse("ddd dd/mmm/yyyy")
+                .unwrap()
+                .format(serial, &regional, 0, 1)
+                .unwrap(),
             "wo 18-sep-2024",
         );
         let text = regional.format_worksheet_currency("-1234.50");
         assert_eq!(text, "€\u{a0}-1.234,50");
         assert_eq!(
-            regional.prepare_conversion(Value::Text(text), &Type::Currency)
-                .unwrap().convert(&Type::Currency).unwrap(),
+            regional
+                .prepare_conversion(Value::Text(text), &Type::Currency)
+                .unwrap()
+                .convert(&Type::Currency)
+                .unwrap(),
             Value::Currency(-12_345_000),
         );
         assert_eq!(regional.negative_currency_style(), 2);
@@ -2464,21 +2707,32 @@ mod tests {
         let mut regional = Regional::from_locale(Some(&locale));
         regional.overrides = None;
         let day = NaiveDate::from_ymd_opt(2024, 9, 18).unwrap();
-        assert_eq!(regional.format_date(day, true).unwrap(), "onsdag 18 september 2024");
+        assert_eq!(
+            regional.format_date(day, true).unwrap(),
+            "onsdag 18 september 2024"
+        );
         assert_eq!(regional.format_date(day, false).unwrap(), "2024-09-18");
-        assert_eq!(regional.format_medium_date_parts(2024, 9, 18, false), "18 sep. 2024");
+        assert_eq!(
+            regional.format_medium_date_parts(2024, 9, 18, false),
+            "18 sep. 2024"
+        );
         let serial = crate::date::parse_localized("18 SEPTEMBER 2024", &regional).unwrap();
         assert_eq!(
-            crate::date::DatePicture::parse("ddd dd/mmm/yyyy").unwrap()
-                .format(serial, &regional, 1, 4).unwrap(),
+            crate::date::DatePicture::parse("ddd dd/mmm/yyyy")
+                .unwrap()
+                .format(serial, &regional, 1, 4)
+                .unwrap(),
             "ons 18-sep.-2024",
         );
         let text = regional.format_worksheet_currency("-1234.50");
         assert_eq!(regional.worksheet_international(28), Some(Value::Long(1)));
         assert_eq!(text, "−1\u{a0}234,50\u{a0}kr");
         assert_eq!(
-            regional.prepare_conversion(Value::Text(text), &Type::Currency)
-                .unwrap().convert(&Type::Currency).unwrap(),
+            regional
+                .prepare_conversion(Value::Text(text), &Type::Currency)
+                .unwrap()
+                .convert(&Type::Currency)
+                .unwrap(),
             Value::Currency(-12_345_000),
         );
         assert_eq!(regional.week_defaults(), (1, 4));
@@ -2600,10 +2854,8 @@ mod tests {
     fn localized_ampm_pictures_round_trip_without_changing_explicit_designators() {
         let picture = crate::date::DatePicture::parse("hh:nn AMPM").unwrap();
         let literal = crate::date::DatePicture::parse("hh:nn am/pm").unwrap();
-        for (locale, morning, evening) in [
-            ("ja-JP", "午前", "午後"),
-            ("nl-NL", "a.m.", "p.m."),
-        ] {
+        for (locale, morning, evening) in [("ja-JP", "午前", "午後"), ("nl-NL", "a.m.", "p.m.")]
+        {
             let mut settings = Regional::from_locale(Some(&locale.parse().unwrap()));
             settings.overrides = None;
             for (serial, hour, local, fixed) in [
@@ -2613,8 +2865,14 @@ mod tests {
             ] {
                 let rendered = picture.format(serial, &settings, 0, 1).unwrap();
                 assert_eq!(rendered, format!("{hour}:00 {local}"));
-                assert_eq!(crate::date::parse_localized(&rendered, &settings), Ok(serial));
-                assert_eq!(literal.format(serial, &settings, 0, 1).unwrap(), format!("{hour}:00 {fixed}"));
+                assert_eq!(
+                    crate::date::parse_localized(&rendered, &settings),
+                    Ok(serial)
+                );
+                assert_eq!(
+                    literal.format(serial, &settings, 0, 1).unwrap(),
+                    format!("{hour}:00 {fixed}")
+                );
             }
         }
     }
@@ -2624,8 +2882,14 @@ mod tests {
         let mut settings = Regional::from_locale(Some(&"ja-JP".parse().unwrap()));
         settings.overrides = None;
         let day = chrono::NaiveDate::from_ymd_opt(2024, 1, 9).unwrap();
-        assert_eq!(settings.format_date_for_host(day, true, false).unwrap(), "2024年1月9日 火曜日");
-        assert_eq!(settings.format_date_for_host(day, true, true).unwrap(), "2024年1月9日");
+        assert_eq!(
+            settings.format_date_for_host(day, true, false).unwrap(),
+            "2024年1月9日 火曜日"
+        );
+        assert_eq!(
+            settings.format_date_for_host(day, true, true).unwrap(),
+            "2024年1月9日"
+        );
         assert_eq!(settings.format_date(day, false).unwrap(), "2024/01/09");
     }
 
@@ -2646,7 +2910,10 @@ mod tests {
             settings.format_medium_date_parts(1445, 7, 7, true),
             "45-07-07"
         );
-        assert_eq!(settings.format_medium_date_parts(1445, 7, 7, false), "07-رجب-45");
+        assert_eq!(
+            settings.format_medium_date_parts(1445, 7, 7, false),
+            "07-رجب-45"
+        );
     }
 
     #[test]
@@ -2860,16 +3127,32 @@ mod tests {
         #[cfg(target_os = "macos")]
         {
             conventions.medium_date_pattern = Some(String::from("yyyy MMM dd").into());
-            assert_eq!(settings.format_medium_date_parts(2024, 1, 19, false), "2024 ene. 19");
-            assert_eq!(settings.format_medium_date_parts(2024, 1, 19, true), "19-ene.-24");
+            assert_eq!(
+                settings.format_medium_date_parts(2024, 1, 19, false),
+                "2024 ene. 19"
+            );
+            assert_eq!(
+                settings.format_medium_date_parts(2024, 1, 19, true),
+                "19-ene.-24"
+            );
             for adjustment in [-2, 0, 2] {
                 settings.hijri = Some(adjustment);
                 let medium = settings.format_medium_date_parts(1445, 12, 9, false);
                 assert_eq!(medium, "1445 Dhu al-Hijjah 09");
                 assert_eq!(settings.parse_profile_date(&medium), Some((1445, 12, 9)));
             }
-            settings.overrides.as_mut().unwrap().medium_date_pattern.as_mut().unwrap().gregorian_only = true;
-            assert_eq!(settings.format_medium_date_parts(1445, 12, 9, false), "09-Dhu al-Hijjah-45");
+            settings
+                .overrides
+                .as_mut()
+                .unwrap()
+                .medium_date_pattern
+                .as_mut()
+                .unwrap()
+                .gregorian_only = true;
+            assert_eq!(
+                settings.format_medium_date_parts(1445, 12, 9, false),
+                "09-Dhu al-Hijjah-45"
+            );
             settings.hijri = None;
             settings.overrides.as_mut().unwrap().medium_date_pattern = None;
         }
@@ -2910,15 +3193,32 @@ mod tests {
         for layout in 0..=16 {
             settings.overrides.as_mut().unwrap().currency_negative = Some(layout);
             let amount = settings.format_worksheet_currency("-1234.50");
-            assert_eq!(settings.normalize_number(&amount, true).unwrap(), "-1234.50", "{layout}: {amount}");
-            assert!(settings.normalize_number(&format!("-{amount}"), true).is_err());
+            assert_eq!(
+                settings.normalize_number(&amount, true).unwrap(),
+                "-1234.50",
+                "{layout}: {amount}"
+            );
+            assert!(
+                settings
+                    .normalize_number(&format!("-{amount}"), true)
+                    .is_err()
+            );
         }
         settings.overrides.as_mut().unwrap().currency_negative = Some(12);
         for layout in 0..=4 {
             settings.overrides.as_mut().unwrap().number_negative = Some(layout);
-            let amount = settings.format_number_with_sign("-12.50", NumberStyle::Number, true, None, true);
-            assert_eq!(settings.normalize_number(&amount, false).unwrap(), "-12.50", "{layout}: {amount}");
-            assert!(settings.normalize_number(&format!("+{amount}"), false).is_err());
+            let amount =
+                settings.format_number_with_sign("-12.50", NumberStyle::Number, true, None, true);
+            assert_eq!(
+                settings.normalize_number(&amount, false).unwrap(),
+                "-12.50",
+                "{layout}: {amount}"
+            );
+            assert!(
+                settings
+                    .normalize_number(&format!("+{amount}"), false)
+                    .is_err()
+            );
         }
         settings.overrides.as_mut().unwrap().percent_affixes = Some([
             ("".into(), "\u{a0}٪".into()),
@@ -2930,7 +3230,13 @@ mod tests {
             ("-12", Some(true), "(12\u{a0}٪)"),
         ] {
             assert_eq!(
-                settings.format_number_with_sign(value, NumberStyle::Percent, true, parentheses, false),
+                settings.format_number_with_sign(
+                    value,
+                    NumberStyle::Percent,
+                    true,
+                    parentheses,
+                    false
+                ),
                 expected
             );
         }
@@ -2938,18 +3244,43 @@ mod tests {
         settings.overrides.as_mut().unwrap().percent_symbol = "％".into();
         for (index, expected) in ["12 ％", "12％", "％12", "％ 12"].iter().enumerate() {
             settings.overrides.as_mut().unwrap().percent_positive = Some(index);
-            assert_eq!(settings.format_number_with_sign("12", NumberStyle::Percent, true, None, false), *expected);
             assert_eq!(
-                settings.format_number_with_sign("-12", NumberStyle::Percent, true, Some(true), false),
+                settings.format_number_with_sign("12", NumberStyle::Percent, true, None, false),
+                *expected
+            );
+            assert_eq!(
+                settings.format_number_with_sign(
+                    "-12",
+                    NumberStyle::Percent,
+                    true,
+                    Some(true),
+                    false
+                ),
                 format!("({expected})")
             );
         }
         for (index, expected) in [
-            "−12 ％", "−12％", "−％12", "％−12", "％12−", "12−％",
-            "12％−", "−％ 12", "12 ％−", "％ 12−", "％ −12", "12− ％",
-        ].iter().enumerate() {
+            "−12 ％",
+            "−12％",
+            "−％12",
+            "％−12",
+            "％12−",
+            "12−％",
+            "12％−",
+            "−％ 12",
+            "12 ％−",
+            "％ 12−",
+            "％ −12",
+            "12− ％",
+        ]
+        .iter()
+        .enumerate()
+        {
             settings.overrides.as_mut().unwrap().percent_negative = Some(index);
-            assert_eq!(settings.format_number_with_sign("-12", NumberStyle::Percent, true, None, false), *expected);
+            assert_eq!(
+                settings.format_number_with_sign("-12", NumberStyle::Percent, true, None, false),
+                *expected
+            );
         }
         settings.overrides.as_mut().unwrap().percent_negative = None;
         settings.overrides.as_mut().unwrap().percent_positive = None;
@@ -2960,7 +3291,10 @@ mod tests {
             alternate.format_number("-12.50", NumberStyle::Percent, true, false, false),
             "minus12.50%"
         );
-        assert_eq!(alternate.normalize_number("minus12.50", false).unwrap(), "-12.50");
+        assert_eq!(
+            alternate.normalize_number("minus12.50", false).unwrap(),
+            "-12.50"
+        );
         alternate.overrides.as_mut().unwrap().negative_sign.clear();
         assert_eq!(
             alternate.format_number_with_sign("-12.50", NumberStyle::Number, true, None, false),
@@ -2978,7 +3312,13 @@ mod tests {
             "¤ −1 234,50"
         );
         assert_eq!(
-            settings.format_number_with_sign("-1234.50", NumberStyle::Currency, true, Some(true), true),
+            settings.format_number_with_sign(
+                "-1234.50",
+                NumberStyle::Currency,
+                true,
+                Some(true),
+                true
+            ),
             "(1 234,50 ¤)"
         );
         assert_eq!(
@@ -3062,18 +3402,27 @@ mod tests {
         let overrides = settings.overrides.as_mut().unwrap();
         overrides.date_separator = "·/·".into();
         overrides.time_separator = "∶.".into();
-        let date_picture = crate::date::DatePicture::parse(r"dd/mm/yyyy hh:mm:ss AMPM \:\/").unwrap();
+        let date_picture =
+            crate::date::DatePicture::parse(r"dd/mm/yyyy hh:mm:ss AMPM \:\/").unwrap();
         assert_eq!(
             date_picture.format(serial, &settings, 0, 1).unwrap(),
             "29·/·02·/·2024 04∶.05∶.06 p.m. :/"
         );
         let numeric_picture = crate::format_picture::NumericPicture::parse(r":0.00/\:\/").unwrap();
         assert_eq!(
-            numeric_picture.format(&Value::Double(1.5), &settings).unwrap(),
+            numeric_picture
+                .format(&Value::Double(1.5), &settings)
+                .unwrap(),
             Some("∶.1.50·/·:/".into())
         );
-        assert_eq!(settings.worksheet_international(17), Some(Value::Text("·/·".into())));
-        assert_eq!(settings.worksheet_international(18), Some(Value::Text("∶.".into())));
+        assert_eq!(
+            settings.worksheet_international(17),
+            Some(Value::Text("·/·".into()))
+        );
+        assert_eq!(
+            settings.worksheet_international(18),
+            Some(Value::Text("∶.".into()))
+        );
         assert_eq!(settings.format_time(time, false), "16∶.05");
         assert_eq!(
             crate::date::parse_localized("29·/·02·/·2024 p.m. 04∶.05∶.06", &settings).unwrap(),
@@ -3166,8 +3515,14 @@ mod tests {
             crate::date::parse_localized(&format!("29·02·2024 {mixed}"), &settings),
             Ok(serial)
         );
-        assert_eq!(crate::date::parse_localized("A.M. 12時 00分 00秒", &settings), Ok(0.));
-        assert_eq!(crate::date::parse_localized("P.M. 12時 00分 00秒", &settings), Ok(0.5));
+        assert_eq!(
+            crate::date::parse_localized("A.M. 12時 00分 00秒", &settings),
+            Ok(0.)
+        );
+        assert_eq!(
+            crate::date::parse_localized("P.M. 12時 00分 00秒", &settings),
+            Ok(0.5)
+        );
         assert!(crate::date::parse_localized("p.m. 14時 05分 06秒", &settings).is_err());
         settings.overrides.as_mut().unwrap().date_patterns =
             ["yyyy-MM-dd", "dddd, d 'de' MMMM 'de' yyyy"].map(|s| s.to_owned().into());
@@ -3217,15 +3572,18 @@ mod tests {
             (r#""d" mmmm"#, "d enero"),
             ("mmm yyyy", "ene. 2024"),
         ] {
-            let result = crate::date::DatePicture::parse(picture).unwrap()
-                .format(crate::date::parse("2024-01-07").unwrap(), &settings, 1, 1).unwrap();
+            let result = crate::date::DatePicture::parse(picture)
+                .unwrap()
+                .format(crate::date::parse("2024-01-07").unwrap(), &settings, 1, 1)
+                .unwrap();
             assert_eq!(result, expected, "{picture}");
         }
         for (windows, expected) in [(true, "07-січ.-24"), (false, "07-січ-24")] {
             let medium = settings.format_medium_date_parts(2024, 1, 7, windows);
             assert_eq!(medium, expected);
             assert_eq!(
-                crate::date::parse_localized(&medium, &settings).and_then(crate::date::calendar_day),
+                crate::date::parse_localized(&medium, &settings)
+                    .and_then(crate::date::calendar_day),
                 Ok(date),
             );
         }
@@ -3289,7 +3647,9 @@ mod tests {
         settings.overrides.as_mut().unwrap().number.grouping = DigitGrouping::parse("3;2").unwrap();
         let picture = crate::format_picture::NumericPicture::parse("#,##0.00").unwrap();
         assert_eq!(
-            picture.format(&Value::Double(12_345_678.5), &settings).unwrap(),
+            picture
+                .format(&Value::Double(12_345_678.5), &settings)
+                .unwrap(),
             Some("123,45,678.50".into())
         );
         assert_eq!(

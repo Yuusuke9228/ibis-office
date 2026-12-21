@@ -48,7 +48,9 @@ pub(crate) fn from_iso_document_date(text: &str) -> Option<f64> {
 
 pub(crate) fn to_iso_document_date(serial: f64) -> Option<String> {
     const TICKS_PER_DAY: f64 = SECONDS_PER_DAY * 10_000_000.;
-    let ticks = (serial.fract().abs() * TICKS_PER_DAY).round().min(TICKS_PER_DAY - 1.) as i64;
+    let ticks = (serial.fract().abs() * TICKS_PER_DAY)
+        .round()
+        .min(TICKS_PER_DAY - 1.) as i64;
     let midnight = calendar_day(serial).ok()?.and_time(NaiveTime::MIN);
     let date = midnight.checked_add_signed(TimeDelta::nanoseconds(ticks * 100))?;
     Some(date.format("%Y-%m-%dT%H:%M:%S%.fZ").to_string())
@@ -267,8 +269,10 @@ fn parse_separated_date(
                 })
             });
             let (month, used) = compound.or_else(|| {
-                regional.and_then(|regional| regional.localized_month(part))
-                    .or_else(|| named_month(part)).map(|month| (month, 1))
+                regional
+                    .and_then(|regional| regional.localized_month(part))
+                    .or_else(|| named_month(part))
+                    .map(|month| (month, 1))
             })?;
             named = Some(month);
             &remaining[used..]
@@ -318,11 +322,14 @@ fn parse_separated_date(
 }
 
 fn parse_time(text: &str, japanese: bool, regional: Option<&Regional>) -> Option<NaiveTime> {
-    parse_separated_time(text, japanese, regional)
-        .or_else(|| regional?.parse_clock_picture(text))
+    parse_separated_time(text, japanese, regional).or_else(|| regional?.parse_clock_picture(text))
 }
 
-fn parse_separated_time(text: &str, japanese: bool, regional: Option<&Regional>) -> Option<NaiveTime> {
+fn parse_separated_time(
+    text: &str,
+    japanese: bool,
+    regional: Option<&Regional>,
+) -> Option<NaiveTime> {
     let text = text.trim().to_lowercase();
     let text = if japanese {
         let (text, meridiem) = [("午前", " am"), ("午後", " pm")]
@@ -834,7 +841,11 @@ pub(crate) fn format_medium_time(serial: f64, regional: &Regional) -> String {
     regional.format_medium_time(time_of_day(serial))
 }
 
-fn format_japanese_era(date: NaiveDate, pattern: &str, windows_formats: bool) -> Result<String, Fault> {
+fn format_japanese_era(
+    date: NaiveDate,
+    pattern: &str,
+    windows_formats: bool,
+) -> Result<String, Fault> {
     // The Japanese era calendar in Windows begins at Meiji 1 on 1868-01-01.
     let eras = [
         ((2019, 5, 1), "R", "令", "令和"),
@@ -857,7 +868,8 @@ fn format_japanese_era(date: NaiveDate, pattern: &str, windows_formats: bool) ->
             "H" => "㍻",
             "R" => "㋿",
             _ => unreachable!("known Japanese era"),
-        }.into(),
+        }
+        .into(),
         "gg" => abbreviated.into(),
         "ggg" => name.into(),
         "e" => year.to_string(),
@@ -943,7 +955,9 @@ impl DatePicture {
         first_day: u32,
         min_days: u32,
     ) -> Result<String, Fault> {
-        let Value::Text(text) = self.format_units(serial, regional, first_day, min_days, cfg!(windows))? else {
+        let Value::Text(text) =
+            self.format_units(serial, regional, first_day, min_days, cfg!(windows))?
+        else {
             return Err(MISMATCH);
         };
         Ok(text)
@@ -969,7 +983,13 @@ impl DatePicture {
         // ddd/mmm. The localized aliases aaa/oooo retain the system names.
         let japanese_picture = regional.uses_japanese_era_pictures();
         let numeric_day = self.0.iter().any(|item| {
-            matches!(item, DatePictureItem::Token { pattern: "d" | "dd", .. })
+            matches!(
+                item,
+                DatePictureItem::Token {
+                    pattern: "d" | "dd",
+                    ..
+                }
+            )
         });
         let mut after_hour = false;
         let mut text = Vec::new();
@@ -995,15 +1015,16 @@ impl DatePicture {
                 "c" => format_datetime(serial, 0, regional)?,
                 "d" => day.to_string(),
                 "dd" => format!("{day:02}"),
-                "ddd" | "dddd" if japanese_picture => {
-                    date.format(if pattern == "ddd" { "%a" } else { "%A" })
-                        .to_string()
-                }
+                "ddd" | "dddd" if japanese_picture => date
+                    .format(if pattern == "ddd" { "%a" } else { "%A" })
+                    .to_string(),
                 "ddd" | "dddd" => regional.picture_weekday(date, pattern == "ddd"),
                 "aaa" | "aaaa" => {
                     regional.weekday_name(date.weekday().num_days_from_sunday(), pattern == "aaa")
                 }
-                "ddddd" | "dddddd" => regional.format_date_for_host(date, pattern == "dddddd", windows_formats)?,
+                "ddddd" | "dddddd" => {
+                    regional.format_date_for_host(date, pattern == "dddddd", windows_formats)?
+                }
                 "w" | "ww" | "q" | "y" => {
                     calendar_part(pattern, serial, first_day, min_days, regional.hijri)?.to_string()
                 }
@@ -1013,25 +1034,44 @@ impl DatePicture {
                 "mm" if after_hour => format!("{:02}", time.minute()),
                 "m" => month.to_string(),
                 "mm" => format!("{month:02}"),
-                "mmm" | "mmmm" if japanese_picture => {
-                    date.format(if pattern == "mmm" { "%b" } else { "%B" })
-                        .to_string()
-                }
+                "mmm" | "mmmm" if japanese_picture => date
+                    .format(if pattern == "mmm" { "%b" } else { "%B" })
+                    .to_string(),
                 "mmm" | "mmmm" => regional.picture_month(month, pattern == "mmm", numeric_day),
                 "oooo" => regional.month_name(month, false),
                 "g" | "gg" | "ggg" | "e" | "ee" if regional.uses_japanese_era_pictures() => {
                     format_japanese_era(date, pattern, windows_formats)?
                 }
                 "g" | "gg" | "ggg" | "e" | "ee" => {
-                    return Err((5, "Japanese era picture requires the Japanese Gregorian locale"));
+                    return Err((
+                        5,
+                        "Japanese era picture requires the Japanese Gregorian locale",
+                    ));
                 }
                 "h" | "hh" => {
                     // A designator changes the nearest preceding hour field and
                     // puts future fields in 12-hour mode. Each following run
                     // ends at the next hour, so the lookahead is linear overall.
-                    let following = self.0[position + 1..].iter()
-                        .take_while(|item| !matches!(item, DatePictureItem::Token { pattern: "h" | "hh", .. }))
-                        .filter(|item| matches!(item, DatePictureItem::Token { pattern: "am/pm" | "a/p" | "ampm", .. }))
+                    let following = self.0[position + 1..]
+                        .iter()
+                        .take_while(|item| {
+                            !matches!(
+                                item,
+                                DatePictureItem::Token {
+                                    pattern: "h" | "hh",
+                                    ..
+                                }
+                            )
+                        })
+                        .filter(|item| {
+                            matches!(
+                                item,
+                                DatePictureItem::Token {
+                                    pattern: "am/pm" | "a/p" | "ampm",
+                                    ..
+                                }
+                            )
+                        })
                         .count();
                     let short = pattern == "h";
                     match following + usize::from(seen_designator) {
@@ -1041,10 +1081,14 @@ impl DatePicture {
                         1 => format!("{:02}", time.hour12().1),
                         // Repeated designators advance into the localized
                         // weekday, month and era fields in Japanese Excel.
-                        3 if japanese_picture => regional.weekday_name(date.weekday().num_days_from_sunday(), short),
+                        3 if japanese_picture => {
+                            regional.weekday_name(date.weekday().num_days_from_sunday(), short)
+                        }
                         4 if japanese_picture && short && windows_formats => month.to_string(),
                         4 if japanese_picture => regional.month_name(month, short),
-                        5 if japanese_picture && short => format_japanese_era(date, "g", windows_formats)?,
+                        5 if japanese_picture && short => {
+                            format_japanese_era(date, "g", windows_formats)?
+                        }
                         _ => return Err((5, "Unsupported repeated clock designators")),
                     }
                 }
@@ -1064,7 +1108,11 @@ impl DatePicture {
                     };
                     let lower = original[0] == u16::from(b'a');
                     text.extend(label.bytes().map(|byte| {
-                        u16::from(if lower { byte.to_ascii_lowercase() } else { byte })
+                        u16::from(if lower {
+                            byte.to_ascii_lowercase()
+                        } else {
+                            byte
+                        })
                     }));
                     after_hour = false;
                     continue;
@@ -1118,8 +1166,13 @@ mod tests {
             let serial = 45300.0 + (hour * 60.0 + 5.0) / 1440.0;
             let picture = DatePicture::parse(mask).unwrap();
             for windows in [true, false] {
-                assert_eq!(picture.format_units(serial, &settings, 0, 1, windows).unwrap(),
-                    Value::Text(expected.into()), "{mask}");
+                assert_eq!(
+                    picture
+                        .format_units(serial, &settings, 0, 1, windows)
+                        .unwrap(),
+                    Value::Text(expected.into()),
+                    "{mask}"
+                );
             }
         }
     }
@@ -1205,16 +1258,26 @@ End Sub
             "2024년 9월 18일 오후 2:05:06",
             "2024년9월18일 오후 2:05:06",
         ] {
-            assert_eq!(parse_localized(local, &regional).unwrap(), serial, "{local}");
+            assert_eq!(
+                parse_localized(local, &regional).unwrap(),
+                serial,
+                "{local}"
+            );
         }
         assert!(parse_localized("2024. 9.. 18.", &regional).is_err());
         let date = calendar_day(serial).unwrap();
         assert_eq!(regional.format_date(date, false).unwrap(), "24. 9. 18.");
         assert_eq!(regional.format_date(date, true).unwrap(), "2024년 9월 18일");
-        assert_eq!(format_medium_date(serial, &regional, false).unwrap(), "2024. 9. 18.");
+        assert_eq!(
+            format_medium_date(serial, &regional, false).unwrap(),
+            "2024. 9. 18."
+        );
         assert_eq!(format_medium_time(serial, &regional), "오후 2:05");
         assert_eq!(
-            DatePicture::parse("mmmm dddd ampm h:nn:ss").unwrap().format(serial, &regional, 0, 1).unwrap(),
+            DatePicture::parse("mmmm dddd ampm h:nn:ss")
+                .unwrap()
+                .format(serial, &regional, 0, 1)
+                .unwrap(),
             "9월 수요일 오후 2:05:06",
         );
         assert_eq!(regional.currency_digits(), 0);

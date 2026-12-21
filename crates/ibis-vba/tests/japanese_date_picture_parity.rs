@@ -24,7 +24,11 @@ fn japanese_vba_date_pictures_render_era_and_localized_tokens() {
         [
             "平成31|令和01",
             "S64|H1",
-            if cfg!(windows) { "大15|昭1" } else { "㍽15|㍼1" },
+            if cfg!(windows) {
+                "大15|昭1"
+            } else {
+                "㍽15|㍼1"
+            },
             "明治45|大正1",
             "日 日曜日 4月|R4 (2022)",
             "g e a o",

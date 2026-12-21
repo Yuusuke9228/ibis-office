@@ -7,16 +7,16 @@ use windows::{
     Win32::Globalization::{
         CAL_GREGORIAN, CAL_ITWODIGITYEARMAX, CAL_JAPAN, CAL_RETURN_NUMBER, CAL_TAIWAN,
         DATE_LONGDATE, DATE_SHORTDATE, DATE_USE_ALT_CALENDAR, ENUM_DATE_FORMATS_FLAGS,
-        GetCalendarInfoEx, GetDateFormatEx,
-        GetLocaleInfoEx, LOCALE_ICALENDARTYPE,
+        GetCalendarInfoEx, GetDateFormatEx, GetLocaleInfoEx, LOCALE_ICALENDARTYPE,
         LOCALE_ICURRDIGITS, LOCALE_ICURRENCY, LOCALE_IDATE, LOCALE_IDIGITS, LOCALE_IFIRSTDAYOFWEEK,
-        LOCALE_ILZERO, LOCALE_INEGCURR, LOCALE_INEGNUMBER, LOCALE_SNEGATIVESIGN,
-        LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ITIME, LOCALE_ITIMEMARKPOSN, LOCALE_ITLZERO, LOCALE_S1159,
-        LOCALE_S2359, LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY,
-        LOCALE_SDATE, LOCALE_SDAYNAME1, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE,
+        LOCALE_IFIRSTWEEKOFYEAR, LOCALE_ILZERO, LOCALE_INEGATIVEPERCENT, LOCALE_INEGCURR,
+        LOCALE_INEGNUMBER, LOCALE_IPOSITIVEPERCENT, LOCALE_ITIME, LOCALE_ITIMEMARKPOSN,
+        LOCALE_ITLZERO, LOCALE_RETURN_GENITIVE_NAMES, LOCALE_S1159, LOCALE_S2359,
+        LOCALE_SABBREVDAYNAME1, LOCALE_SABBREVMONTHNAME1, LOCALE_SCURRENCY, LOCALE_SDATE,
+        LOCALE_SDAYNAME1, LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_SLONGDATE,
         LOCALE_SMONDECIMALSEP, LOCALE_SMONGROUPING, LOCALE_SMONTHNAME1, LOCALE_SMONTHOUSANDSEP,
-        LOCALE_SSHORTDATE, LOCALE_STHOUSAND, LOCALE_STIME, LOCALE_STIMEFORMAT,
-        LOCALE_RETURN_GENITIVE_NAMES, LOCALE_INEGATIVEPERCENT, LOCALE_IPOSITIVEPERCENT, LOCALE_SPERCENT,
+        LOCALE_SNEGATIVESIGN, LOCALE_SPERCENT, LOCALE_SSHORTDATE, LOCALE_STHOUSAND, LOCALE_STIME,
+        LOCALE_STIMEFORMAT,
     },
     core::PCWSTR,
 };
@@ -26,8 +26,10 @@ use super::{ClockConventions, DateOrder, DigitGrouping, LocaleConventions, Separ
 pub(super) fn boolean_picture(enabled: bool, style: &str) -> Option<String> {
     use windows::{
         Win32::System::{
-            Ole::{VarFormat, VARFORMAT_FIRST_DAY_SYSTEMDEFAULT, VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT,
-                VAR_FORMAT_NOSUBSTITUTE},
+            Ole::{
+                VAR_FORMAT_NOSUBSTITUTE, VARFORMAT_FIRST_DAY_SYSTEMDEFAULT,
+                VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT, VarFormat,
+            },
             Variant::{VARIANT, VT_I4},
         },
         core::w,
@@ -46,10 +48,14 @@ pub(super) fn boolean_picture(enabled: bool, style: &str) -> Option<String> {
         data.vt = VT_I4;
         data.Anonymous.lVal = if enabled { -1 } else { 0 };
         VarFormat(
-            &value, picture, VARFORMAT_FIRST_DAY_SYSTEMDEFAULT,
-            VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT, VAR_FORMAT_NOSUBSTITUTE,
+            &value,
+            picture,
+            VARFORMAT_FIRST_DAY_SYSTEMDEFAULT,
+            VARFORMAT_FIRST_WEEK_SYSTEMDEFAULT,
+            VAR_FORMAT_NOSUBSTITUTE,
         )
-    }.ok()?;
+    }
+    .ok()?;
     let result = String::from_utf16(&rendered).ok()?;
     (!result.is_empty() && !result.eq_ignore_ascii_case(style)).then_some(result)
 }
@@ -63,8 +69,10 @@ fn render_date(
 ) -> Option<Vec<u16>> {
     use windows::{
         Win32::System::{
-            Ole::{VarFormat, VARFORMAT_FIRST_DAY, VARFORMAT_FIRST_WEEK, VAR_CALENDAR_HIJRI,
-                VAR_FORMAT_NOSUBSTITUTE},
+            Ole::{
+                VAR_CALENDAR_HIJRI, VAR_FORMAT_NOSUBSTITUTE, VARFORMAT_FIRST_DAY,
+                VARFORMAT_FIRST_WEEK, VarFormat,
+            },
             Variant::{VARIANT, VT_DATE},
         },
         core::PCWSTR,
@@ -82,11 +90,14 @@ fn render_date(
         data.vt = VT_DATE;
         data.Anonymous.date = serial;
         VarFormat(
-            &value, PCWSTR(terminated.as_ptr()), VARFORMAT_FIRST_DAY(first_day),
+            &value,
+            PCWSTR(terminated.as_ptr()),
+            VARFORMAT_FIRST_DAY(first_day),
             VARFORMAT_FIRST_WEEK(first_week),
             VAR_FORMAT_NOSUBSTITUTE | if hijri { VAR_CALENDAR_HIJRI } else { 0 },
         )
-    }.ok()?;
+    }
+    .ok()?;
     Some(rendered.to_vec())
 }
 
@@ -98,11 +109,24 @@ pub(super) fn medium_date(serial: f64, hijri: bool) -> Option<String> {
 }
 
 pub(super) fn date_picture(
-    serial: f64, hijri: bool, picture: &[u16], first_day: u32, min_days: u32,
+    serial: f64,
+    hijri: bool,
+    picture: &[u16],
+    first_day: u32,
+    min_days: u32,
 ) -> Option<Vec<u16>> {
     // The interpreter numbers Sunday as zero. Automation numbers Monday as one.
-    let day = match first_day { 0 => 7, 1..=6 => first_day as i32, _ => return None };
-    let week = match min_days { 1 => 1, 4 => 2, 7 => 3, _ => return None };
+    let day = match first_day {
+        0 => 7,
+        1..=6 => first_day as i32,
+        _ => return None,
+    };
+    let week = match min_days {
+        1 => 1,
+        4 => 2,
+        7 => 3,
+        _ => return None,
+    };
     let result = render_date(serial, hijri, picture, day, week)?;
     // An unchanged unknown format is not evidence of support.
     (!result.is_empty() && result != picture).then_some(result)
@@ -157,7 +181,9 @@ pub(super) struct EraCalendar {
 
 impl EraCalendar {
     pub(super) fn format(&self, date: NaiveDate, long: bool) -> Option<String> {
-        let locale = self.locale_name.as_ref()
+        let locale = self
+            .locale_name
+            .as_ref()
             .map_or_else(PCWSTR::null, |name| PCWSTR::from_raw(name.as_ptr()));
         let date = SYSTEMTIME {
             wYear: u16::try_from(date.year()).ok()?,
@@ -169,13 +195,29 @@ impl EraCalendar {
         let flags = ENUM_DATE_FORMATS_FLAGS(DATE_USE_ALT_CALENDAR.0 | format.0);
         // The date and locale storage stay alive across both calls. The reported
         // length includes the terminator, and the caller owns the output buffer.
-        let length = unsafe { GetDateFormatEx(locale, flags, Some(&date), PCWSTR::null(), None, PCWSTR::null()) };
+        let length = unsafe {
+            GetDateFormatEx(
+                locale,
+                flags,
+                Some(&date),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+            )
+        };
         if !(2..=1024).contains(&length) {
             return None;
         }
         let mut output = vec![0; length as usize];
         let written = unsafe {
-            GetDateFormatEx(locale, flags, Some(&date), PCWSTR::null(), Some(&mut output), PCWSTR::null())
+            GetDateFormatEx(
+                locale,
+                flags,
+                Some(&date),
+                PCWSTR::null(),
+                Some(&mut output),
+                PCWSTR::null(),
+            )
         };
         if written != length || output.pop() != Some(0) {
             return None;
@@ -224,7 +266,9 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
     let era_calendar = text(LOCALE_ICALENDARTYPE)
         .and_then(|calendar| calendar.parse::<u32>().ok())
         .filter(|calendar| matches!(*calendar, CAL_JAPAN | CAL_TAIWAN))
-        .map(|_| EraCalendar { locale_name: locale_name.clone() });
+        .map(|_| EraCalendar {
+            locale_name: locale_name.clone(),
+        });
     Some(LocaleConventions {
         system_profile: locale.is_none(),
         number: separators(
@@ -239,15 +283,22 @@ pub(super) fn conventions(locale: Option<&Locale>) -> Option<LocaleConventions> 
         )?,
         currency_symbol: text(LOCALE_SCURRENCY)?,
         currency_digits,
-        number_digits: text(LOCALE_IDIGITS).and_then(|digits| digits.parse::<u32>().ok()).unwrap_or(2).min(99),
+        number_digits: text(LOCALE_IDIGITS)
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .unwrap_or(2)
+            .min(99),
         number_leading_zero: text(LOCALE_ILZERO).as_deref() != Some("0"),
         number_negative: text(LOCALE_INEGNUMBER).and_then(|pattern| pattern.parse().ok()),
         percent_affixes: None,
         percent_positive: text(LOCALE_IPOSITIVEPERCENT).and_then(|pattern| pattern.parse().ok()),
         percent_negative: text(LOCALE_INEGATIVEPERCENT).and_then(|pattern| pattern.parse().ok()),
-        percent_symbol: text(LOCALE_SPERCENT).filter(|symbol| !symbol.is_empty()).unwrap_or_else(|| "%".into()),
+        percent_symbol: text(LOCALE_SPERCENT)
+            .filter(|symbol| !symbol.is_empty())
+            .unwrap_or_else(|| "%".into()),
         currency_negative: text(LOCALE_INEGCURR).and_then(|pattern| pattern.parse().ok()),
-        negative_sign: text(LOCALE_SNEGATIVESIGN).filter(|sign| !sign.is_empty()).unwrap_or_else(|| "-".into()),
+        negative_sign: text(LOCALE_SNEGATIVESIGN)
+            .filter(|sign| !sign.is_empty())
+            .unwrap_or_else(|| "-".into()),
         currency_suffix: currency_arrangement & 1 != 0,
         currency_space: (currency_arrangement & 2 != 0).then_some(' '),
         date_order,
@@ -300,7 +351,8 @@ fn two_digit_year_max(locale: PCWSTR) -> Option<i32> {
 pub(super) fn worksheet_international(index: i32) -> Option<crate::value::Value> {
     use crate::value::Value;
     use windows::Win32::Globalization::{
-        LOCALE_ICOUNTRY, LOCALE_IDIGITS, LOCALE_ILZERO, LOCALE_IMEASURE, LOCALE_INEGCURR, LOCALE_SLIST,
+        LOCALE_ICOUNTRY, LOCALE_IDIGITS, LOCALE_ILZERO, LOCALE_IMEASURE, LOCALE_INEGCURR,
+        LOCALE_SLIST,
     };
 
     let setting = |kind| locale_text(PCWSTR::null(), kind);
@@ -310,7 +362,11 @@ pub(super) fn worksheet_international(index: i32) -> Option<crate::value::Value>
         28 | 38 => {
             let pattern = setting(LOCALE_INEGCURR)?.parse::<usize>().ok()?;
             let style = *[0, 1, 2, 3, 0, 1, 2, 3, 1, 1, 3, 3, 2, 2, 0, 0].get(pattern)?;
-            if index == 28 { Value::Long(style) } else { Value::Boolean(style != 0) }
+            if index == 28 {
+                Value::Long(style)
+            } else {
+                Value::Boolean(style != 0)
+            }
         }
         29 => Value::Long(setting(LOCALE_IDIGITS)?.parse().ok()?),
         35 => Value::Boolean(setting(LOCALE_IMEASURE)?.as_str() == "0"),
@@ -411,9 +467,15 @@ mod tests {
         let system = super::super::Regional::from_system_locale(None);
         for serial in [2.0, 45_000.0, 45_001.0] {
             let native = super::medium_date(serial, false).unwrap();
-            assert_eq!(crate::date::format_medium_date(serial, &system, true).unwrap(), native);
+            assert_eq!(
+                crate::date::format_medium_date(serial, &system, true).unwrap(),
+                native
+            );
         }
-        assert_ne!(system.system_medium_date(45_000.0), system.system_medium_date(45_001.0));
+        assert_ne!(
+            system.system_medium_date(45_000.0),
+            system.system_medium_date(45_001.0)
+        );
     }
 
     #[test]

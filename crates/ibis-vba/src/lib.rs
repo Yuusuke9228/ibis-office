@@ -4122,9 +4122,14 @@ End Sub
         for (declaration, use_site, token) in [
             ("Dim small As Integer", "small& = 100", "small&"),
             ("Dim names(3) As String", "Debug.Print names%(1)", "names%"),
-            ("Dim amount As Currency", "If False Then Debug.Print amount#", "amount#"),
+            (
+                "Dim amount As Currency",
+                "If False Then Debug.Print amount#",
+                "amount#",
+            ),
         ] {
-            let source = format!("Sub Run()\nOn Error Resume Next\n{use_site}\n{declaration}\nEnd Sub");
+            let source =
+                format!("Sub Run()\nOn Error Resume Next\n{use_site}\n{declaration}\nEnd Sub");
             let error = parse_module(&source).unwrap_err();
             assert!(error.message.contains("Type-declaration character"));
             assert_eq!(&source[error.range.start..error.range.end], token);
@@ -6174,7 +6179,17 @@ End Sub
             .unwrap();
         assert_eq!(
             result.immediate_output,
-            ["04:05 午後", "12:05 午前", "04:05 PM", "2.68", "zero", "zero", "10.00%%", "1230.0%%", "12.3%%"],
+            [
+                "04:05 午後",
+                "12:05 午前",
+                "04:05 PM",
+                "2.68",
+                "zero",
+                "zero",
+                "10.00%%",
+                "1230.0%%",
+                "12.3%%"
+            ],
         );
     }
 
@@ -6317,15 +6332,7 @@ End Sub
                 .invoke("Main", &[])
                 .unwrap()
                 .immediate_output,
-            [
-                "6\t255\t-32768\t2",
-                "0",
-                "0",
-                "3\t1",
-                "1",
-                "6",
-                "11"
-            ]
+            ["6\t255\t-32768\t2", "0", "0", "3\t1", "1", "6", "11"]
         );
     }
 
@@ -12609,7 +12616,8 @@ End Sub
             }
         }
 
-        let standard = parse_module(r#"
+        let standard = parse_module(
+            r#"
 Private count As Long
 Private ranges(1 To 2) As Integer
 Sub Main()
@@ -12620,8 +12628,11 @@ Sub Main()
     item.Run
     Debug.Print count
 End Sub
-"#).unwrap();
-        let class = parse_module(r#"
+"#,
+        )
+        .unwrap();
+        let class = parse_module(
+            r#"
 Private count As Long
 Public Property Get Dangerous() As Long
     Debug.Print 99
@@ -12634,9 +12645,13 @@ Public Sub Run()
     Stop
     Debug.Print Me.count
 End Sub
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         let mut host = Inspect::default();
-        let result = standard.load_with_classes(&[("Probe", class)]).unwrap()
+        let result = standard
+            .load_with_classes(&[("Probe", class)])
+            .unwrap()
             .invoke_with_host("Main", &[], &mut host)
             .unwrap();
         assert_eq!(host.stops, 2);
