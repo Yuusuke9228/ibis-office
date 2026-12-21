@@ -945,8 +945,7 @@ mod tests {
 
     #[test]
     fn a_real_deck_writes_a_page() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/editing/pptx-plan.pptx")).unwrap();
+        let data = std::fs::read(ibis_doc_model::test_fixture::regression("editing/pptx-plan.pptx", "pptx-plan.pptx")).unwrap();
         let p = crate::read(&data).unwrap();
         let html = slides_to_html(&p, "plan", "ja", &Labels::default()).unwrap();
         assert_eq!(html.matches("<section").count(), p.slides.iter().filter(|s| !s.hidden).count());

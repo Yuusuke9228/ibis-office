@@ -5926,11 +5926,9 @@ mod namespace_tests {
 
     #[test]
     fn a_document_without_settings_does_not_compress_punctuation() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
         // characterSpacingControl's default is doNotCompress (ECMA-376 Part 1 17.15.1.18): Word's PDF of a document with no
         // settings part (test/github-issue/54/issue54-symbols.docx) keeps every bracket of （）〔〕 a full em.
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let source = std::fs::read(root.join("test/editing/docx-report.docx")).unwrap();
+        let source = std::fs::read(ibis_doc_model::test_fixture::regression("editing/docx-report.docx", "docx-report.docx")).unwrap();
         let mut package = ibis_ooxml::Package::open(source).unwrap();
         package.set_bytes("word/settings.xml", br#"<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:characterSpacingControl w:val="compressPunctuation"/></w:settings>"#.to_vec());
         let with = package.save(ibis_ooxml::SaveOptions::default()).unwrap();
@@ -5944,9 +5942,7 @@ mod namespace_tests {
     /// model keeps the file's `w`.
     #[test]
     fn a_shape_outline_is_drawn_no_thinner_than_014_pt() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let source = std::fs::read(root.join("test/editing/docx-report.docx")).unwrap();
+        let source = std::fs::read(ibis_doc_model::test_fixture::regression("editing/docx-report.docx", "docx-report.docx")).unwrap();
         let mut package = ibis_ooxml::Package::open(source).unwrap();
         let shape = |id: u32, ln: &str| {
             format!(r#"<w:p><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="{id}" behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="900000" cy="900000"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="{id}" name="s{id}"/><wp:cNvGraphicFramePr/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="900000" cy="900000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/>{ln}</wps:spPr><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#)
@@ -5980,9 +5976,7 @@ mod namespace_tests {
     /// only a paragraph style, give 0.48 pt (Word's PDFs, K0145; the XPS did not part it from 0).
     #[test]
     fn a_tables_side_margins_are_108_with_a_default_table_style_else_0_48_pt() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let source = std::fs::read(root.join("test/editing/docx-report.docx")).unwrap();
+        let source = std::fs::read(ibis_doc_model::test_fixture::regression("editing/docx-report.docx", "docx-report.docx")).unwrap();
         let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
         let normal_table = r#"<w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style>"#;
         let paragraph = r#"<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>"#;
@@ -6014,9 +6008,7 @@ mod namespace_tests {
     /// edge is at the margin (the model's indent 0); a `tblInd` of 0 puts the first cell's text there (the edge 10 pt out).
     #[test]
     fn a_table_without_tbl_ind_has_its_edge_at_the_margin() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let source = std::fs::read(root.join("test/editing/docx-report.docx")).unwrap();
+        let source = std::fs::read(ibis_doc_model::test_fixture::regression("editing/docx-report.docx", "docx-report.docx")).unwrap();
         for (ind, indent) in [("", 0), (r#"<w:tblInd w:w="0" w:type="dxa"/>"#, -200 * EMU_PER_TWIP)] {
             let mut package = ibis_ooxml::Package::open(source.clone()).unwrap();
             package.remove("word/styles.xml");
@@ -6034,9 +6026,8 @@ mod namespace_tests {
 
     #[test]
     fn story_references_require_relationship_namespace() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let source = std::fs::read(root.join("test/editing/docx-report.docx")).unwrap();
+        let source = std::fs::read(ibis_doc_model::test_fixture::regression("editing/docx-report.docx", "docx-report.docx")).unwrap();
         let reference = crate::read_docx(&source).unwrap();
         for variant in 0..3 {
             let data = crate::test_files::docx_with_story_relationship_namespace(&source, variant);
@@ -6060,9 +6051,7 @@ mod namespace_tests {
 
     #[test]
     fn inline_picture_extent_is_unqualified() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test/editing/docx-paste-source.docx");
+        let path = ibis_doc_model::test_fixture::regression("editing/docx-paste-source.docx", "docx-paste-source.docx");
         let data = std::fs::read(path).unwrap();
         let xml = crate::test_files::part_text(&data, "word/document.xml").unwrap();
         let source = Document::parse(&xml).unwrap();
@@ -6093,8 +6082,7 @@ mod namespace_tests {
     /// A Word picture's shadow and reflection (`pic:spPr/a:effectLst`) are read as a slide's picture's are (one reader of DrawingML effects).
     #[test]
     fn a_pictures_shadow_and_reflection_are_read_like_a_slides() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/editing/docx-paste-source.docx");
+        let path = ibis_doc_model::test_fixture::regression("editing/docx-paste-source.docx", "docx-paste-source.docx");
         let data = crate::test_files::docx_with_picture_effects(&std::fs::read(path).unwrap());
         let flow = crate::read_docx(&data).unwrap().flow.unwrap();
         let look = flow

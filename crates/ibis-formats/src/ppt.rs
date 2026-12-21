@@ -2333,14 +2333,9 @@ mod tests {
         ibis_ooxml::cfb::write(&[ibis_ooxml::cfb::Item::stream("PowerPoint Document", doc), ibis_ooxml::cfb::Item::stream("Current User", current), ibis_ooxml::cfb::Item::stream("Pictures", pictures)])
     }
 
-    fn fixture(name: &str) -> Vec<u8> {
-        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/editing").join(name)).unwrap()
-    }
-
     #[test]
     fn a_presentation_with_a_password_is_opened_with_it() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let plain = fixture("pptx-legacy.ppt");
+        let plain = std::fs::read(ibis_doc_model::test_fixture::regression("editing/pptx-legacy.ppt", "pptx-plan.ppt")).unwrap();
         assert!(!is_encrypted(&plain));
         assert!(!cfb::stream(&plain, "Pictures").unwrap_or_default().is_empty(), "the pictures are in the Pictures stream");
         for bits in [40, 128] {

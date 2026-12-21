@@ -1743,8 +1743,7 @@ mod tests {
 
     #[test]
     fn slide_size_without_original_node_preserves_child_order_and_notes() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let data = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/editing/pptx-plan.pptx")).unwrap();
+        let data = std::fs::read(ibis_doc_model::test_fixture::regression("editing/pptx-plan.pptx", "pptx-plan.pptx")).unwrap();
         let mut package = Package::open(data).unwrap();
         let map = SourceMap { presentation: "ppt/presentation.xml".into(), ..Default::default() };
         let doc = package.xml_mut(&map.presentation).unwrap();

@@ -183,7 +183,7 @@ mod tests {
     /// `apps/ios/Info.plist` holds exactly what the generator prints, between its marks.
     #[test]
     fn dt5_the_ios_plist_is_the_generated_one() {
-        let plist = std::fs::read_to_string(root().join("apps/ios/Info.plist")).unwrap();
+        let plist = ibis_doc_model::test_fixture::app_source("ios/Info.plist");
         let begin = plist.find(IOS_BEGIN).expect("begin mark");
         let end = plist.find(IOS_END).expect("end mark");
         let held = &plist[begin + IOS_BEGIN.len()..end];
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn dt7_the_quick_look_types_are_declared() {
         for plist in ["apps/macos/quicklook/Info.plist", "apps/macos/quicklook/Info-thumbnail.plist", "apps/ios/quicklook/Info.plist", "apps/ios/quicklook/Info-thumbnail.plist"] {
-            let text = std::fs::read_to_string(root().join(plist)).unwrap();
+            let text = ibis_doc_model::test_fixture::app_source(plist.strip_prefix("apps/").unwrap());
             for part in text.split("<string>").skip(1) {
                 let value = part.split("</string>").next().unwrap();
                 if let Some(ext) = value.strip_prefix("jp.ne.ibis.ibisOffice.").filter(|e| !e.starts_with("quicklook")) {
@@ -223,8 +223,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dt9_android_manifest_matches_the_open_and_send_lists() {
+        // Android (K0189 T20 + #435 D5 ACTION_SEND).
+        let android = ibis_doc_model::test_fixture::app_source("android/AndroidManifest.xml");
+        let begin = android.find(ANDROID_BEGIN).expect("AndroidManifest.xml missing ANDROID_BEGIN mark");
+        let end = android.find(ANDROID_END).expect("AndroidManifest.xml missing ANDROID_END mark");
+        let held = &android[begin + ANDROID_BEGIN.len()..end];
+        assert_eq!(held.trim(), android_manifest_mimes().trim(), "regenerate: cargo run -p ibis-formats --bin ibis-document-types -- android");
+        let send_begin = android.find(ANDROID_SEND_BEGIN).expect("AndroidManifest.xml missing ANDROID_SEND_BEGIN mark");
+        let send_end = android.find(ANDROID_SEND_END).expect("AndroidManifest.xml missing ANDROID_SEND_END mark");
+        let send_held = &android[send_begin + ANDROID_SEND_BEGIN.len()..send_end];
+        assert_eq!(send_held.trim(), android_send_manifest_mimes().trim(), "regenerate: cargo run -p ibis-formats --bin ibis-document-types -- android-send");
+    }
+
     /// K0185 + K0189 T20: one list for every OS: Linux desktop & shared-MIME, Windows "Open with",
-    /// settings associations table (`ASSOC_FORMATS`), and Android manifest (`ANDROID_BEGIN`..`ANDROID_END`).
+    /// settings associations table (`ASSOC_FORMATS`), with separate Android checks (`ANDROID_BEGIN`..`ANDROID_END`).
     #[test]
     fn dt9_every_os_gets_the_same_list() {
         let read = |p: &str| std::fs::read_to_string(root().join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
@@ -238,16 +252,6 @@ mod tests {
         assert!(read("scripts/bundle-linux.sh").contains("jp.ne.ibis.ibisOffice.mime.xml"), "the AppImage ships the MIME file");
         assert!(read("scripts/bundle-flatpak.sh").contains("jp.ne.ibis.ibisOffice.mime.xml"), "the Flatpak stages the MIME file");
         assert!(read("crates/ibis-office-app/linux/jp.ne.ibis.ibisOffice.yml").contains("share/mime/packages"), "the Flatpak installs the MIME file");
-        // Android (K0189 T20 + #435 D5 ACTION_SEND).
-        let android = read("apps/android/AndroidManifest.xml");
-        let begin = android.find(ANDROID_BEGIN).expect("AndroidManifest.xml missing ANDROID_BEGIN mark");
-        let end = android.find(ANDROID_END).expect("AndroidManifest.xml missing ANDROID_END mark");
-        let held = &android[begin + ANDROID_BEGIN.len()..end];
-        assert_eq!(held.trim(), android_manifest_mimes().trim(), "regenerate: cargo run -p ibis-formats --bin ibis-document-types -- android");
-        let send_begin = android.find(ANDROID_SEND_BEGIN).expect("AndroidManifest.xml missing ANDROID_SEND_BEGIN mark");
-        let send_end = android.find(ANDROID_SEND_END).expect("AndroidManifest.xml missing ANDROID_SEND_END mark");
-        let send_held = &android[send_begin + ANDROID_SEND_BEGIN.len()..send_end];
-        assert_eq!(send_held.trim(), android_send_manifest_mimes().trim(), "regenerate: cargo run -p ibis-formats --bin ibis-document-types -- android-send");
         // Windows.
         let seen: Vec<String> = windows_kinds().into_iter().flat_map(|(_, e)| e).collect();
         for ext in Kind::OPENABLE_EXTENSIONS {

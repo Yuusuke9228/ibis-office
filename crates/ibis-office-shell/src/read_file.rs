@@ -343,7 +343,7 @@ mod sbom_tests {
     #[test]
     fn osv_and_cyclonedx_json_open_as_editable_workbooks() {
         for (name, refreshable) in [("old.osv.json", true), ("old.cdx.json", false)] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/fixtures/sbom-review").join(name);
+            let path = ibis_doc_model::test_fixture::regression(&format!("fixtures/sbom-review/{name}"), name);
             let loaded = super::read_file(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(ibis_formats::Kind::of(&loaded.presentation), ibis_formats::Kind::Workbook, "{name}");
             assert_eq!(ibis_formats::sbom_review::can_refresh(&loaded.presentation), refreshable, "{name}");

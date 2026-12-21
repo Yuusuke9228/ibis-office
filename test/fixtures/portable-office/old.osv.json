@@ -1,0 +1,24 @@
+{
+  "results": [
+    {
+      "source": {
+        "path": "Cargo.lock",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "example-crate",
+            "version": "1.0.0",
+            "ecosystem": "crates.io"
+          },
+          "vulnerabilities": [
+            {
+              "id": "EXAMPLE-001"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

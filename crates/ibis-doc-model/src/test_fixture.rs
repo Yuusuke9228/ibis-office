@@ -19,6 +19,33 @@ fn root() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test")
 }
 
+/// Read a distribution source from the full checkout or a separately supplied
+/// apps directory. Private source checks must fail when the source is absent.
+pub fn app_source(relative: &str) -> String {
+    let apps = root().with_file_name("apps");
+    let base = if apps.try_exists().expect("inspect apps directory") {
+        apps
+    } else {
+        std::env::var_os("IBIS_APPS_DIR").map(PathBuf::from).unwrap_or(apps)
+    };
+    let path = base.join(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!("{}: {error}. Set IBIS_APPS_DIR to the matching distribution apps directory", path.display())
+    })
+}
+
+/// Use the company's original when supplied. Public regressions have independently
+/// authored inputs. Never substitute for an unreadable original or in a strict run.
+pub fn regression(original: &str, public_name: &str) -> PathBuf {
+    let file = root().join(original);
+    if file.try_exists().expect("inspect original test input")
+        || std::env::var_os("IBIS_REQUIRE_FIXTURES").is_some_and(|v| v != "0" && !v.is_empty())
+    {
+        return file;
+    }
+    root().join("fixtures/portable-office").join(public_name)
+}
+
 fn say(relative: &str) {
     // In the tree that has the company's own files (the morning's full run sets `IBIS_REQUIRE_FIXTURES=1`) a test that finds one missing fails: a skip there would go unseen among the passed.
     if std::env::var_os("IBIS_REQUIRE_FIXTURES").is_some_and(|v| v != "0" && !v.is_empty()) {

@@ -1,0 +1,13 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "components": [
+    {
+      "name": "example-crate",
+      "version": "1.0.0",
+      "type": "library",
+      "purl": "pkg:cargo/example-crate@1.0.0"
+    }
+  ]
+}

@@ -246,7 +246,7 @@ mod tests {
         }
         assert_eq!(open_any_staged("x.zzz", sjis).err().as_deref(), Some(UNSUPPORTED_FORMAT_ERROR), "an extension not in the list is refused as before");
         for name in ["docx-encrypted.docx", "xlsx-encrypted.xlsx"] {
-            let path = ibis_doc_model::test_fixture::path(&format!("editing/{name}")).expect("the fixture");
+            let path = ibis_doc_model::test_fixture::regression(&format!("editing/{name}"), name);
             assert_eq!(open_any_staged(name, std::fs::read(path).unwrap()).err(), Some(readable(NEEDS_PASSWORD)), "{name}: a protected document says so");
         }
         // Content of another document format opens as what it is.
@@ -256,8 +256,12 @@ mod tests {
         for (name, bytes) in [("book.docx", book), ("report.xlsx", document)] {
             assert!(open_any_staged(name, bytes).is_ok(), "{name}");
         }
-        for (path, name) in [("editing/legacy-compat.xls", "old.xlsx"), ("editing/docgrid-h-20x25.doc", "old.docx"), ("editing/docgrid-h-20x25.docx", "new.doc")] {
-            let path = ibis_doc_model::test_fixture::path(path).expect("the fixture");
+        for (path, public, name) in [
+            ("editing/legacy-compat.xls", "xls-biff5-sales.xls", "old.xlsx"),
+            ("editing/docgrid-h-20x25.doc", "docx-report.doc", "old.docx"),
+            ("editing/docgrid-h-20x25.docx", "docx-report.docx", "new.doc"),
+        ] {
+            let path = ibis_doc_model::test_fixture::regression(path, public);
             assert!(open_any_staged(name, std::fs::read(path).unwrap()).is_ok(), "{name}");
         }
     }

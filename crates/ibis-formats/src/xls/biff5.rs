@@ -280,8 +280,7 @@ mod tests {
     /// bold and the fill of the header, the width of a column, a number format; the values are what Excel reads from the same file (`xls-biff5-sales.truth.json`).
     #[test]
     fn xls_biff5_t7_values_and_japanese_text() {
-        if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/editing/xls-biff5-sales.xls");
+        let path = ibis_doc_model::test_fixture::regression("editing/xls-biff5-sales.xls", "xls-biff5-sales.xls");
         let data = std::fs::read(path).expect("the BIFF5 test file");
         assert!(crate::cfb::stream(&data, "Book").is_ok() && crate::cfb::stream(&data, "Workbook").is_err(), "a BIFF5 file has the stream Book");
         let xlsx = crate::xls::to_xlsx(&data).expect("a BIFF5 workbook reads");

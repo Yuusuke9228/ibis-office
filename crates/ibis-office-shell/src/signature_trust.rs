@@ -380,8 +380,7 @@ mod tests {
 
     #[cfg(target_os = "macos")] // Only the keychain tests (below) read it.
     fn trust_fixture(name: &str) -> Vec<u8> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        std::fs::read(root.join("test/signature/trust").join(name)).unwrap()
+        std::fs::read(ibis_doc_model::test_fixture::regression(&format!("signature/trust/{name}"), name)).unwrap()
     }
 
     // Procedure for the keychain version of these (the real system store): `tasks/doc/design/232-mac-keychain-test.md`.

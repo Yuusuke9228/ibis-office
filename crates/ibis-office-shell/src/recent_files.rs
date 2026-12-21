@@ -242,9 +242,9 @@ mod tests {
     /// The save goes to the original resolved from that record when the in-memory map is empty (a restarted app).
     #[test]
     fn p08_p09_the_originals_are_kept_across_restarts() {
-        let java = app_source("apps/android/src/jp/ne/ibis/ibisOffice/IbisActivity.java");
+        let java = ibis_doc_model::test_fixture::app_source("android/src/jp/ne/ibis/ibisOffice/IbisActivity.java");
         assert!(java.contains("takePersistableUriPermission") && java.contains("getSharedPreferences(ORIGINALS_PREFS") && java.contains("Uri uri = originalOf(localPath);"));
-        let ios = app_source("apps/ios/main.m");
+        let ios = ibis_doc_model::test_fixture::app_source("ios/main.m");
         assert!(ios.contains("bookmarkDataWithOptions") && ios.contains("URLByResolvingBookmarkData") && ios.contains("NSURL *url = IbisOriginalOf(localPath);"));
     }
 
@@ -252,10 +252,20 @@ mod tests {
     /// it again from the original (the recent list too: the old copy is never opened), a copy that cannot be made says why, and the copy is deleted when the document is closed.
     #[test]
     fn p07_the_copy_is_temporary_and_made_from_the_original_at_each_open() {
-        let java = app_source("apps/android/src/jp/ne/ibis/ibisOffice/IbisActivity.java");
+        let java = ibis_doc_model::test_fixture::app_source("android/src/jp/ne/ibis/ibisOffice/IbisActivity.java");
         assert!(java.contains("public String refreshFromOriginal") && java.contains("public void releaseWorkingCopy") && java.contains("getContentResolver().openInputStream(uri)"));
-        let ios = app_source("apps/ios/main.m");
+        let ios = ibis_doc_model::test_fixture::app_source("ios/main.m");
         assert!(ios.contains("int ibis_ios_refresh_from_original") && ios.contains("void ibis_ios_release_working_copy") && ios.contains("dataWithContentsOfURL:url"));
+        // The copy path is named by the original (a hash), so opening the file again is the same recent item; a window closed by its own button releases the copy too.
+        assert!(java.contains("originalHash(uri)") && ios.contains("CC_SHA1") && ios.contains("static NSString *IbisKey"));
+        // At the start of the app the working copies of an earlier run are deleted (once per process, so a re-created screen with a document open keeps its copy); the originals stay.
+        assert!(java.contains("private static String key(String path)") && java.contains("getCanonicalPath()") && java.contains("sweepWorkingCopies();") && java.contains("workingCopiesSwept") && java.contains("deleteTree(new File(getFilesDir(), \"opened\"))"));
+        assert!(ios.contains("removeItemAtPath:[docs stringByAppendingPathComponent:@\"opened\"]"));
+        assert!(ios.find("removeItemAtPath:[docs stringByAppendingPathComponent:@\"opened\"]").unwrap() < ios.find("[[IbisViewController alloc] init]").unwrap());
+    }
+
+    #[test]
+    fn p07_the_shell_refreshes_and_releases_working_copies() {
         // Every open from the user's side (the recent list included) goes through the refresh, before the document is opened and not at all when it cannot be read.
         let guard = app_source("crates/ibis-office-shell/src/open_guard.rs");
         let refresh = guard.find("working_copy::refresh_from_original(&path)").expect("open_path_or_raise refreshes the copy");
@@ -263,13 +273,7 @@ mod tests {
         assert!(guard.contains("shell.open-original-unreadable"));
         // The copy goes when the document is closed.
         assert!(app_source("crates/ibis-office-shell/src/editor.rs").contains("crate::working_copy::release(&path)"));
-        // The copy path is named by the original (a hash), so opening the file again is the same recent item; a window closed by its own button releases the copy too.
-        assert!(java.contains("originalHash(uri)") && ios.contains("CC_SHA1") && ios.contains("static NSString *IbisKey"));
         assert!(app_source("crates/ibis-office-shell/src/editor.rs").contains("goes with the window"));
-        // At the start of the app the working copies of an earlier run are deleted (once per process, so a re-created screen with a document open keeps its copy); the originals stay.
-        assert!(java.contains("private static String key(String path)") && java.contains("getCanonicalPath()") && java.contains("sweepWorkingCopies();") && java.contains("workingCopiesSwept") && java.contains("deleteTree(new File(getFilesDir(), \"opened\"))"));
-        assert!(ios.contains("removeItemAtPath:[docs stringByAppendingPathComponent:@\"opened\"]"));
-        assert!(ios.find("removeItemAtPath:[docs stringByAppendingPathComponent:@\"opened\"]").unwrap() < ios.find("[[IbisViewController alloc] init]").unwrap());
         // The reason is a sentence of the user's language, in every language.
         for lang in ibis_office_base::i18n::Language::ALL.iter().map(|l| l.code()) {
             let tsv = app_source(&format!("crates/ibis-office-base/i18n/{lang}/shell.tsv"));
