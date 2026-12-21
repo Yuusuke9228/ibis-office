@@ -102,7 +102,36 @@ fn process_start() -> Option<SystemTime> {
     crate::clock::system_now().duration_since(start).ok().filter(|d| *d < Duration::from_secs(60)).map(|_| start)
 }
 
-#[cfg(not(target_os = "macos"))]
+// Include loader work before main, in particular eagerly loaded DLLs.
+#[cfg(windows)]
+fn process_start() -> Option<SystemTime> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the current process pseudo-handle is valid and all outputs are distinct.
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exit, &mut kernel, &mut user) }.ok()?;
+    let start = file_time(created.dwHighDateTime, created.dwLowDateTime)?;
+    crate::clock::system_now().duration_since(start).ok().filter(|d| *d < Duration::from_secs(60)).map(|_| start)
+}
+
+#[cfg(any(windows, test))]
+fn file_time(high: u32, low: u32) -> Option<SystemTime> {
+    // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
+    let ticks = ((u64::from(high) << 32) | u64::from(low)).checked_sub(116_444_736_000_000_000)?;
+    let elapsed = Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+    SystemTime::UNIX_EPOCH.checked_add(elapsed)
+}
+
+#[test]
+fn windows_creation_time_preserves_subseconds_and_rejects_invalid_dates() {
+    let epoch = SystemTime::UNIX_EPOCH;
+    assert_eq!(file_time(0, 0), None);
+    assert_eq!(file_time(0x019db1de, 0xd53e8000), Some(epoch));
+    assert_eq!(file_time(0x019db1de, 0xd53e8001), Some(epoch + Duration::from_nanos(100)));
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn process_start() -> Option<SystemTime> {
     None
 }

@@ -254,6 +254,8 @@ Enables precise instrumentation for measuring launch latency, document parsing, 
 | `--quit-after-first-frame` | Automatically exits the application after the window and document have completed initial rendering (post second-frame stabilization). Ideal for repeated startup benchmarks. |
 
 ### Measured Stages
+On macOS and Windows, timing uses the process creation time when available, including loader work before main. Otherwise the clock starts when timing is enabled.
+
 - `main`: Execution of the `main()` entrypoint.
 - `app`: Application event loop and platform runtime initialized.
 - `window`: Native window created.
@@ -261,6 +263,8 @@ Enables precise instrumentation for measuring launch latency, document parsing, 
 - `second-frame`: Second frame rendered.
 - `read`: File loaded from disk (asynchronous worker thread).
 - `parsed`: OOXML document structure parsed into memory model.
+- `vba-start`: Workbook add-in and VBA project checks begin.
+- `vba-ready`: Checks and any applicable trusted workbook startup have returned. This does not indicate permission to run macros.
 - `loaded`: Layout computed and document mounted in window.
 - `document-frame`: Document content initially drawn.
 - `document-second-frame`: Document content stable draw complete.
