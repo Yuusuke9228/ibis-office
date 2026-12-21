@@ -373,7 +373,7 @@ fn t05_cells() {
     // A link, a merged cell and an error in the selection.
     prepare(&mut s, |sheet| {
         vec![
-            SheetCommand::SetHyperlink { sheet, range: one("C3"), link: Some(ibis_doc_model::sheet::Hyperlink { range: one("C3"), target: Some("https://example.com/".into()), location: None, tooltip: None }) },
+            SheetCommand::SetHyperlink { sheet, range: one("C3"), link: Some(ibis_doc_model::sheet::Hyperlink { display: Default::default(), range: one("C3"), target: Some("https://example.com/".into()), location: None, tooltip: None }) },
             SheetCommand::Merge { sheet, range: CellRange { first_row: 4, last_row: 5, first_column: 2, last_column: 3 }, center: false },
         ]
     });

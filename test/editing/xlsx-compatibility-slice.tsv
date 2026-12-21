@@ -1,0 +1,5 @@
+formula	result	changed
+MID("😀abc",3,1)	a	b
+MID("A😀BCD",2,2)	😀	😀B
+REPLACE("😀abc",3,1,"X")	😀Xbc	😀aXc
+REPLACE("A😀BCD",2,2,"x")	AxBCD	AxCD

@@ -46,6 +46,7 @@ impl BaseEditor {
     pub fn start_menus(&self) -> Vec<(MenuId, Vec<MenuEntry>)> {
         let mut file: Vec<MenuEntry> = new_lines()
             .into_iter()
+            .filter(|(kind, _, _)| crate::format::drivers().iter().any(|(registered, _)| registered == kind))
             .map(|(kind, id, key)| {
                 let line = item(id, crate::format::info(kind).icon).on(move |this, window, cx| this.new_file(kind, window, cx));
                 if key.is_empty() { line.into() } else { line.shortcut(key).into() }

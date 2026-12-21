@@ -584,7 +584,7 @@ fn set_validation(service: &mut Service, args: &Value) -> Result<Value, ToolErro
                     Some((style.to_string(), e.get("title").and_then(Value::as_str).unwrap_or("").to_string(), e.get("text").and_then(Value::as_str).unwrap_or("").to_string()))
                 }
             };
-            Some(Validation {
+            Some(Validation { hide_error: Default::default(), hide_prompt: Default::default(),
                 ranges: ranges.clone(),
                 kind: model_kind.to_string(),
                 operator,
@@ -792,7 +792,7 @@ fn set_auto_filter(service: &mut Service, args: &Value) -> Result<Value, ToolErr
                     columns.push((column, ColumnFilter::Values(values)));
                 }
             }
-            Some(AutoFilter { range, columns })
+            Some(AutoFilter { buttons: Default::default(), range, columns })
         }
         _ => return Err(ToolError::invalid("range is an A1 range, or null")),
     };
@@ -857,14 +857,14 @@ fn set_table(service: &mut Service, args: &Value) -> Result<Value, ToolError> {
                 }
                 n += 1;
             };
-            SheetTable {
+            SheetTable { object_name: Default::default(),
                 name: new_name,
                 range,
                 header_rows: 1,
                 totals_rows: 0,
                 columns,
                 style: Some(TableStyleInfo { name: "TableStyleMedium2".into(), row_stripes: true, ..Default::default() }),
-                filter: Some(AutoFilter { range, columns: Vec::new() }),
+                filter: Some(AutoFilter { buttons: Default::default(), range, columns: Vec::new() }),
                 totals: Vec::new(),
             }
         }
@@ -923,7 +923,7 @@ fn set_hyperlink(service: &mut Service, args: &Value) -> Result<Value, ToolError
     if url.is_none() && location.is_none() && tooltip.is_some() {
         return Err(ToolError::invalid("a tooltip goes with a url or a location"));
     }
-    let link = (url.is_some() || location.is_some()).then(|| Hyperlink { range, target: url, location, tooltip });
+    let link = (url.is_some() || location.is_some()).then(|| Hyperlink { display: Default::default(), range, target: url, location, tooltip });
     let open = service.open_document(id)?;
     let (sheet, _) = sheet_id(open, args.str_arg("sheet")?)?;
     sheet_edit(service, id, vec![SheetCommand::SetHyperlink { sheet, range, link }], json!({}))

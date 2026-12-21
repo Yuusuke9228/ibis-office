@@ -9,6 +9,8 @@
 
 pub(crate) use crate::shell::scenario::*;
 
+#[path = "tests/shell/vba_close.rs"]
+mod vba_close;
 #[path = "tests/shell/dialog_apply.rs"]
 mod dialog_apply;
 #[path = "tests/shell/k0215_rows_everywhere.rs"]
@@ -970,6 +972,7 @@ pub(crate) fn ignored() -> Vec<(&'static str, fn())> {
     #[cfg(windows)]
     out.extend(issue443_shell_new::ignored());
     out.extend(limits_nested_tables::ignored());
+    out.push(("xlsx::workbook_close_veto_preserves_the_project", vba_close::workbook_close_veto_preserves_the_project));
     out.extend(ui_followup::ignored());
     out.extend(issue234_backspace_pages::ignored());
     out.extend(issue104_preview::ignored());

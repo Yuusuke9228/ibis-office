@@ -253,6 +253,7 @@ pub const GROUPS: &[Group] = &[
         entries: &[
             e("xlsx", DocKind::Workbook, Some("org.openxmlformats.spreadsheetml.sheet"), &["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"], F::OOXML_PACKAGE | F::STAGED_WORKBOOK | F::AUDIT_OFFICE, None),
             e("xlsm", DocKind::Workbook, Some("org.openxmlformats.spreadsheetml.sheet.macroenabled"), &["application/vnd.ms-excel.sheet.macroEnabled.12"], F::MACROS | F::OOXML_PACKAGE | F::STAGED_WORKBOOK | F::AUDIT_OFFICE, Some("xlsx")),
+            e("xlam", DocKind::Workbook, Some("org.openxmlformats.spreadsheetml.addin.macroenabled"), &["application/vnd.ms-excel.addin.macroEnabled.12"], F::MACROS | F::OOXML_PACKAGE | F::STAGED_WORKBOOK | F::AUDIT_OFFICE, Some("xlsx")),
             e("xlsb", DocKind::Workbook, Some("com.microsoft.excel.sheet.binary.macroenabled"), &["application/vnd.ms-excel.sheet.binary.macroEnabled.12"], F::NONE, None),
             e("xls", DocKind::Workbook, Some("com.microsoft.excel.xls"), &["application/vnd.ms-excel"], F::SAVE_AS_NEW, None),
             e("xltx", DocKind::Workbook, Some("org.openxmlformats.spreadsheetml.template"), &["application/vnd.openxmlformats-officedocument.spreadsheetml.template"], F::TEMPLATE | F::OOXML_PACKAGE | F::STAGED_WORKBOOK, None),
@@ -421,7 +422,7 @@ pub const GROUPS: &[Group] = &[
 /// Every openable extension (flat slice derived from [`GROUPS`], verified 1-to-1 by tests).
 pub const OPENABLE_EXTENSIONS: &[&str] = &[
     "pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "ppt", "pps", "pot", "odp", "otp",
-    "xlsx", "xlsm", "xlsb", "xls", "ods", "ots", "csv", "tsv", "tab", "xltx", "xltm", "xlk",
+    "xlsx", "xlsm", "xlam", "xlsb", "xls", "ods", "ots", "csv", "tsv", "tab", "xltx", "xltm", "xlk",
     "docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "hwp", "hwpx", "epub", "wpd", "wp6", "eml", "md", "markdown", "jtd", "jtt", "jttc", "oas", "oa2",
     "pdf", "ofd", "xps", "oxps", "xdw", "xbd", "vsdx",
 ];
@@ -454,7 +455,7 @@ pub const ASSOC_FORMATS: &[(&str, &[&str])] = &[
     ("settings.assoc.rtf", &["rtf"]),
     ("settings.assoc.markdown", &["md", "markdown"]),
     ("settings.assoc.text", &["txt"]),
-    ("settings.assoc.xlsx", &["xlsx", "xlsm", "xlsb", "xls", "xltx", "xltm", "xlk"]),
+    ("settings.assoc.xlsx", &["xlsx", "xlsm", "xlam", "xlsb", "xls", "xltx", "xltm", "xlk"]),
     ("settings.assoc.ods", &["ods", "ots"]),
     ("settings.assoc.csv", &["csv", "tsv", "tab"]),
     ("settings.assoc.pptx", &["pptx", "pptm", "ppsx", "ppsm", "potx", "potm", "ppt", "pps", "pot"]),
@@ -503,7 +504,7 @@ pub const SAVE_FORMATS_VSDX: &[(&str, &str)] = &[
 /// All extensions that `save_format::writable_extensions` checks against `choose`.
 pub const WRITABLE_CANDIDATE_EXTENSIONS: &[&str] = &[
     "docx", "docm", "dotx", "dotm", "odt", "md", "markdown", "xml", "lawtext",
-    "xlsx", "xlsm", "xltx", "xltm", "xls", "ods", "csv", "tsv", "tab", "txt",
+    "xlsx", "xlsm", "xlam", "xltx", "xltm", "xls", "ods", "csv", "tsv", "tab", "txt",
     "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "odp",
     "vsdx", "pdf",
 ];
@@ -802,7 +803,7 @@ pub fn choose_save(kind: DocKind, ext_lower: &str, name_lower: &str, law: bool, 
             _ => None,
         },
         DocKind::Workbook => match ext_lower {
-            "xlsx" | "xlsm" => Some(SaveChoice::Package),
+            "xlsx" | "xlsm" | "xlam" => Some(SaveChoice::Package),
             "xltx" | "xltm" => Some(SaveChoice::Template),
             "xls" => Some(SaveChoice::Xls),
             "ods" => Some(SaveChoice::Ods),

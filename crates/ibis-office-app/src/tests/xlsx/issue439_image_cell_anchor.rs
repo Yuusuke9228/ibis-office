@@ -505,13 +505,13 @@ fn t08_autofilter() {
         &mut s,
         SheetCommand::SetAutoFilter {
             sheet: slide_id,
-            filter: Some(AutoFilter { range, columns: vec![(0, ColumnFilter::Values(vec!["Keep".into()]))] }),
+            filter: Some(AutoFilter { buttons: Default::default(), range, columns: vec![(0, ColumnFilter::Values(vec!["Keep".into()]))] }),
         },
     );
     assert_eq!(shape_by_name(&mut s, "Pic_MoveAndSize").1.height, 0, "T08: AutoFilter hides MoveAndSize picture");
     assert!(!is_shown(&mut s, mas_id));
 
-    run_sheet_cmd(&mut s, SheetCommand::SetAutoFilter { sheet: slide_id, filter: Some(AutoFilter { range, columns: Vec::new() }) });
+    run_sheet_cmd(&mut s, SheetCommand::SetAutoFilter { sheet: slide_id, filter: Some(AutoFilter { buttons: Default::default(), range, columns: Vec::new() }) });
     assert_eq!(shape_by_name(&mut s, "Pic_MoveAndSize").1, orig, "T08: clearing AutoFilter restores exact frame");
     assert!(is_shown(&mut s, mas_id));
 }

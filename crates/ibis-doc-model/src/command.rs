@@ -25,6 +25,10 @@ pub enum Command {
     SetDiagram { diagram: crate::diagram::DiagramSnapshot },
     InsertSlide { index: usize, slide: Slide },
     DeleteSlide { slide: SlideId },
+    /// Store the bytes of a new image before inserting its drawing.
+    InsertMedia(crate::model::Media),
+    /// Undo the insertion of a media resource after removing its new drawing.
+    RemoveInsertedMedia(crate::model::MediaId),
     /// Insert shapes at indices, in ascending order (each index is where the shape is once the ones before it are in). Exactly: nothing else
     /// changes. The inverse of [`Command::DeleteShape`].
     InsertShape { slide: SlideId, shapes: Vec<(usize, Shape)> },
@@ -40,6 +44,8 @@ pub enum Command {
     /// Several commands as one (the inverse of an edit that changes several
     /// shapes, such as removing a chart with the shapes drawn over it).
     Batch(Vec<Command>),
+    /// Apply drawing commands to a worksheet outside the visible tab list.
+    EditHiddenWorksheetDrawings { sheet: SlideId, command: Box<Command> },
     /// Move a slide to `index` in the slide order (the index it has after
     /// the move).
     MoveSlide { slide: SlideId, index: usize },
@@ -270,8 +276,12 @@ pub enum EditError {
     Attached(ShapeId),
     /// A cell of a data table, which is changed as a whole.
     DataTablePart,
+    LegacyArrayPart,
+    IncompatibleCommentMove,
     /// The workbook structure is protected.
     WorkbookProtected,
+    /// The worksheet is protected.
+    WorksheetProtected,
     /// テーブルを含むブックではユーザー設定のビューを使用できない.
     CustomViewsDisabledByTable,
     /// 指定された項目が見つからない.
@@ -306,7 +316,10 @@ impl std::fmt::Display for EditError {
             Self::ControlLocked => write!(f, "the content control is locked"),
             Self::Attached(id) => write!(f, "shape {} is part of another shape", id.0),
             Self::DataTablePart => write!(f, "a cell of a data table cannot be changed on its own"),
+            Self::LegacyArrayPart => write!(f, "part of an array formula cannot be changed"),
+            Self::IncompatibleCommentMove => write!(f, "cannot move the threaded comment and legacy notes together safely"),
             Self::WorkbookProtected => write!(f, "workbook structure is protected"),
+            Self::WorksheetProtected => write!(f, "worksheet is protected"),
             Self::CustomViewsDisabledByTable => write!(f, "custom views cannot be used in workbooks that contain tables"),
             Self::NotFound => write!(f, "item not found"),
             Self::TrackingLocked => write!(f, "tracking is locked"),
@@ -368,6 +381,35 @@ impl Presentation {
     // limit-ok: walks a document tree whose nest is kept within MAX_TABLE_NESTING / MAX_PARSE_DEPTH by every reader of a file and by the commands that make one (`container_table_depth`, `valid_groups`)
     fn apply_primitive(&mut self, command: Command) -> Result<Command, EditError> {
         match command {
+            Command::EditHiddenWorksheetDrawings { sheet, command } => {
+                let index = self.workbook.as_ref()
+                    .and_then(|book| book.sheets.iter().position(|entry| entry.worksheet_id() == Some(sheet)))
+                    .ok_or(EditError::NoSuchSlide(sheet))?;
+                let drawing = self.workbook.as_ref().unwrap().sheets[index].hidden.as_ref()
+                    .and_then(|grid| grid.detached_worksheet.as_ref())
+                    .ok_or(EditError::NoSuchSlide(sheet))?;
+                let original = drawing.canvas.clone();
+                self.slides.push(original);
+                let result = self.apply(*command);
+                let canvas = self.slides.pop().expect("drawing commands do not change the sheet list");
+                let reverse = result?;
+                let entry = &mut std::sync::Arc::make_mut(self.workbook.as_mut().unwrap()).sheets[index];
+                let grid = std::sync::Arc::make_mut(entry.hidden.as_mut().unwrap());
+                std::sync::Arc::make_mut(grid.detached_worksheet.as_mut().unwrap()).canvas = canvas;
+                Ok(Command::EditHiddenWorksheetDrawings { sheet, command: Box::new(reverse) })
+            }
+            Command::InsertMedia(media) => {
+                if self.media(media.id).is_some() {
+                    return Err(EditError::DuplicateId);
+                }
+                let id = media.id;
+                self.media.push(media);
+                Ok(Command::RemoveInsertedMedia(id))
+            }
+            Command::RemoveInsertedMedia(id) => {
+                let index = self.media.iter().position(|media| media.id == id).ok_or(EditError::NotFound)?;
+                Ok(Command::InsertMedia(self.media.remove(index)))
+            }
             Command::ShapeStructure {slide,command,groups} => {
                 let target=match &*command {Command::InsertShape {slide,..}|Command::DeleteShape {slide,..}=>Some(*slide),_=>None};
                 if target!=Some(slide) {return Err(EditError::InvalidShapeGroups);}
@@ -1587,6 +1629,19 @@ impl Document {
     /// Tell the document which file it is (`None`: not saved yet).
     pub fn set_file(&mut self, file: Option<String>) {
         self.file = file;
+    }
+
+    /// The saved document's path.
+    pub fn file_path(&self) -> Option<&str> {
+        self.file.as_deref()
+    }
+
+    /// The saved document's file name.
+    pub fn file_name(&self) -> Option<&str> {
+        self.file_path()?
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
     }
 
     pub fn presentation(&self) -> &Presentation {

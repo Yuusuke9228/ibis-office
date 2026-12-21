@@ -76,7 +76,25 @@ pub fn read_file_staged(path: &std::path::Path) -> Result<Loaded, String> {
 /// As `read_file`; `password` opens a protected file (パスワードを使用して暗号化).
 #[cfg(not(target_family = "wasm"))]
 pub fn read_file_with(path: &std::path::Path, password: Option<&str>) -> Result<Loaded, String> {
-    catch_read_panic(path, || read_file_unguarded(path, password))
+    catch_read_panic(path, || {
+        #[cfg(target_os = "macos")]
+        {
+            // GPUI's file reads can run on a macOS dispatch worker with a
+            // smaller stack than Rust threads. Recursive Office XML readers
+            // can exhaust that stack even on an ordinary workbook.
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("ibis-document-reader".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || read_file_unguarded(path, password))
+                    .map_err(|error| error.to_string())?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        read_file_unguarded(path, password)
+    })
 }
 
 /// Run `read` for the file at `path`. One file's reader going wrong must close that file only: every window shares this

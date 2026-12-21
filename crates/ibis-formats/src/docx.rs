@@ -1090,7 +1090,7 @@ fn page_setup(sect: Node) -> PageSetup {
     if let Some(start) = child(sect, "pgNumType").and_then(|n| wattr(n, "start")).and_then(|v| v.parse().ok()) {
         page.first_page = start;
     }
-    page.direction = child(sect, "textDirection").and_then(|n| wattr(n, "val")).map_or_default(ibis_doc_model::CellDirection::from_section_name);
+    page.direction = child(sect, "textDirection").and_then(|n| wattr(n, "val")).map_or_else(Default::default, ibis_doc_model::CellDirection::from_section_name);
     // w:countBy 0 (and a missing one, whose default is 0) is no numbering at all: Word (Microsoft 365) shows no line
     // numbers and reports LineNumbering.Active = 0 for both (GitHub issue #140, tasks/doc/issue140-check-20261110/).
     if let Some(n) = child(sect, "lnNumType").filter(|n| wattr(*n, "countBy").and_then(|v| v.parse::<u32>().ok()).is_some_and(|c| c > 0)) {
@@ -2565,7 +2565,7 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
                     out.push(make(FlowRunKind::NoteMark));
                 }
                 mark @ ("separator" | "continuationSeparator") => {
-                    read.in_run(r, node, 1);
+                    // Saved by write_note_separator, outside the paragraph atom stream.
                     out.push(make(FlowRunKind::NoteSeparatorLine { full: mark == "continuationSeparator" }));
                 }
                 "sym" => {
@@ -4422,7 +4422,7 @@ fn parse_floating_anchor(holder: Node) -> Option<ibis_doc_model::FloatingAnchor>
                 if self.limit_error.is_some() {
                     return None;
                 }
-                cells.push(FlowCell { id: cell_id, own_borders, span, merge, blocks, borders: [None; 4], shading, shading_fill, shading_pattern, shading_color, anchor: CellAnchor::Top, margins, diagonals, style_fill: None, direction: tc_pr.and_then(|p| wval(p, "textDirection")).map_or_default(ibis_doc_model::CellDirection::from_name), no_wrap: tc_pr.and_then(|p| toggle(p, "noWrap")).unwrap_or(false), hide_mark: tc_pr.and_then(|p| toggle(p, "hideMark")).unwrap_or(false) });
+                cells.push(FlowCell { id: cell_id, own_borders, span, merge, blocks, borders: [None; 4], shading, shading_fill, shading_pattern, shading_color, anchor: CellAnchor::Top, margins, diagonals, style_fill: None, direction: tc_pr.and_then(|p| wval(p, "textDirection")).map(ibis_doc_model::CellDirection::from_name).unwrap_or_default(), no_wrap: tc_pr.and_then(|p| toggle(p, "noWrap")).unwrap_or(false), hide_mark: tc_pr.and_then(|p| toggle(p, "hideMark")).unwrap_or(false) });
             }
             // A row inserted or deleted as a tracked change (`w:trPr/w:ins`, `w:trPr/w:del`, #393); deleted wins when a row says both.
             let revision = tr_pr.and_then(|p| child(p, "del").map(|d| (RevisionKind::Delete, d)).or_else(|| child(p, "ins").map(|i| (RevisionKind::Insert, i)))).map(|(kind, e)| ibis_doc_model::flow::Revision {

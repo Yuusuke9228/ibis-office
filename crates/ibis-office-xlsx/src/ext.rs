@@ -80,6 +80,10 @@ pub(crate) use super::error_check::ErrorCheck2Crate as _;
 pub(crate) use super::event_hooks::EventHooksCrate as _;
 pub use super::external_links::ExternalLinks as _;
 pub(crate) use super::external_links::ExternalLinksCrate as _;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use super::vba_inspector::live_form::LiveFormExtCrate as _;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use super::vba_inspector::VbaInspectorExtCrate as _;
 pub use super::fill::XlsxFill as _;
 pub(crate) use super::fill::XlsxFillCrate as _;
 pub use super::filter::Filter as _;
@@ -99,6 +103,7 @@ pub use super::function_dialog::FunctionDialog as _;
 pub(crate) use super::function_dialog::FunctionDialogCrate as _;
 pub use super::goal_seek::GoalSeek as _;
 pub(crate) use super::goal_seek::GoalSeekCrate as _;
+pub(crate) use super::vba_editor::VbaEditorExtCrate as _;
 pub use super::goto_special::GotoSpecial as _;
 pub(crate) use super::goto_special::GotoSpecialCrate as _;
 pub use super::header_footer_edit::HeaderFooterEdit as _;
@@ -111,6 +116,8 @@ pub(crate) use super::infobar_hooks::InfobarHooksCrate as _;
 pub use super::ink_panel::InkPanelExt as _;
 pub(crate) use super::ink_panel::InkPanelExtCrate as _;
 pub use super::Xlsx as _;
+pub(crate) use super::XlsxCrate as _;
+
 pub use super::Xlsx2 as _;
 pub(crate) use super::Xlsx2Crate as _;
 pub(crate) use super::limited_grid_edit::GridEditCrate as _;

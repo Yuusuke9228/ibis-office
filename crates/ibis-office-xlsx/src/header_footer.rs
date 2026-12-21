@@ -13,7 +13,8 @@
 //! the page's foot, rounded down; the ascent and descent each with a third
 //! of the font's line gap, fitted to those PDFs).
 
-use ibis_doc_model::{CellStyle, Rgb, SheetPrint, TextStyle};
+use ibis_calc::formula::{Expr, parse as parse_formula, quote_sheet};
+use ibis_doc_model::{CellStyle, Rgb, SheetPrint, TextStyle, cell_name};
 
 use crate::render::shape_view::Resources;
 
@@ -282,6 +283,188 @@ pub fn page_marks(print: &SheetPrint, default_style: &CellStyle, scale: f32, pag
     out
 }
 
+/// Image marks in header and footer positions, in points from the page origin.
+#[derive(Clone, Copy, Debug)]
+pub struct GraphicMark {
+    pub media: ibis_doc_model::MediaId,
+    pub color: ibis_doc_model::sheet::HeaderFooterPictureColor,
+    pub black_level: i32,
+    pub gain: i32,
+    pub crop: ibis_doc_model::Crop,
+    pub bounds: (f32, f32, f32, f32),
+}
+
+fn has_graphic_field(code: &str) -> bool {
+    let mut chars = code.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '&' {
+            continue;
+        }
+        match chars.next() {
+            Some('G' | 'g') => return true,
+            Some('"') => {
+                for ch in chars.by_ref() {
+                    if ch == '"' {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn page_graphics(print: &SheetPrint, scale: f32, page: u32) -> Vec<GraphicMark> {
+    let header_footer = &print.header_footer;
+    if (header_footer.different_first && page == 1)
+        || (header_footer.different_odd_even && page % 2 == 0)
+    {
+        // Default graphics belong to the odd/default header and footer.
+        return Vec::new();
+    }
+    let pt = ibis_doc_model::EMU_PER_POINT as f32;
+    let (page_width, page_height) = print.page_size();
+    let (page_width, page_height) = (page_width as f32 / pt, page_height as f32 / pt);
+    let scale = if header_footer.scale_with_doc {
+        scale
+    } else {
+        1.
+    };
+    let edges = if header_footer.align_with_margins {
+        (
+            print.margins[0] as f32 / pt,
+            page_width - print.margins[1] as f32 / pt,
+        )
+    } else {
+        (54., page_width - 54.)
+    };
+    let mut pictures = Vec::new();
+    for (footer, code) in [
+        header_footer.odd_header.as_deref(),
+        header_footer.odd_footer.as_deref(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(code) = code else {
+            continue;
+        };
+        let (left, center, right) = split_sections(code);
+        for (index, section) in [left, center, right].into_iter().enumerate() {
+            let Some(graphic) = header_footer.pictures[3 * footer + index].as_ref() else {
+                continue;
+            };
+            if !has_graphic_field(&section) {
+                continue;
+            }
+            let width = graphic.width as f32 / pt * scale;
+            let height = graphic.height as f32 / pt * scale;
+            let x = match index {
+                0 => edges.0,
+                1 => (page_width - width) / 2.,
+                _ => edges.1 - width,
+            };
+            let y = if footer == 0 {
+                print.header_margin as f32 / pt
+            } else {
+                page_height - print.footer_margin as f32 / pt - height
+            };
+            pictures.push(GraphicMark {
+                media: graphic.media,
+                color: graphic.color,
+                black_level: graphic.black_level,
+                gain: graphic.gain,
+                crop: graphic.crop,
+                bounds: (x, y, width, height),
+            });
+        }
+    }
+    pictures
+}
+
+fn adjusted_picture(source: gpui_kit::ImageSource, gain: i32, black_level: i32, bilevel: bool) -> Option<gpui_kit::ImageSource> {
+    use gpui_kit::{ImageSource, RenderImage, SvgRenderer};
+    use std::sync::Arc;
+
+    let image = match source {
+        ImageSource::Render(decoded) => decoded,
+        ImageSource::Image(encoded) => encoded.to_image_data(SvgRenderer::new(Arc::new(()))).ok()?,
+        _ => return None,
+    };
+    // Header and footer graphics are printed as a single image.
+    let size = image.size(0);
+    let width = u32::try_from(size.width.0).ok()?;
+    let height = u32::try_from(size.height.0).ok()?;
+    if u64::from(width) * u64::from(height) > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut pixels = image::RgbaImage::from_raw(width, height, image.as_bytes(0)?.to_vec())?;
+    let gain = gain as f64 / 65_536.;
+    let offset = black_level as f64 * 255. / 65_536.;
+    let levels: [u8; 256] = std::array::from_fn(|i| {
+        ((i as f64 - 127.5) * gain + 127.5 + offset).round() as u8
+    });
+    for pixel in pixels.pixels_mut() {
+        for channel in &mut pixel.0[..3] {
+            *channel = levels[*channel as usize];
+        }
+        if !bilevel {
+            continue;
+        }
+        let [blue, green, red, _] = pixel.0;
+        let luminance = 2126 * u32::from(red) + 7152 * u32::from(green) + 722 * u32::from(blue);
+        let level = if luminance >= 1_280_000 { 255 } else { 0 };
+        pixel.0[..3].fill(level);
+    }
+    Some(ImageSource::Render(Arc::new(RenderImage::new([image::Frame::new(pixels)]))))
+}
+
+pub fn graphic_elements(
+    graphics: &[GraphicMark],
+    point_px: f32,
+    resources: &Resources,
+) -> Vec<gpui_kit::AnyElement> {
+    use gpui_kit::{IntoElement, ObjectFit, ParentElement, Styled, StyledImage, div, img, px};
+    use ibis_doc_model::sheet::HeaderFooterPictureColor;
+
+    graphics
+        .iter()
+        .filter_map(|mark| {
+            let (x, y, width, height) = mark.bounds;
+            let crop = mark.crop;
+            let horizontal = 1. - (crop.left as f32 + crop.right as f32) / 100_000.;
+            let vertical = 1. - (crop.top as f32 + crop.bottom as f32) / 100_000.;
+            if horizontal <= 0. || vertical <= 0. {
+                return None;
+            }
+            let image = resources.picture_at_crop_size(mark.media, width * point_px, height * point_px, crop)?;
+            let image = if mark.color == HeaderFooterPictureColor::BlackAndWhite
+                || mark.black_level != 0 || mark.gain != 65_536
+            {
+                adjusted_picture(image, mark.gain, mark.black_level, mark.color == HeaderFooterPictureColor::BlackAndWhite)?
+            } else {
+                image
+            };
+            let source_width = width * point_px / horizontal;
+            let source_height = height * point_px / vertical;
+            Some(
+                div().absolute()
+                    .left(px(x * point_px)).top(px(y * point_px))
+                    .w(px(width * point_px)).h(px(height * point_px))
+                    .overflow_hidden()
+                    .child(img(image)
+                        .grayscale(mark.color == HeaderFooterPictureColor::Grayscale)
+                        .object_fit(ObjectFit::Fill).absolute()
+                        .left(px(-source_width * crop.left as f32 / 100_000.))
+                        .top(px(-source_height * crop.top as f32 / 100_000.))
+                        .w(px(source_width)).h(px(source_height)))
+                    .into_any_element(),
+            )
+        })
+        .collect()
+}
+
 /// The size (points, unscaled) of printed headings (`printOptions/@headings`):
 /// the row numbers' column as wide as the last row's number and a margin
 /// (23 pt for 2 digits of 11 pt 游ゴシック in Excel for Mac's PDF of
@@ -331,75 +514,130 @@ pub fn heading_marks(cols: &[(u32, i64, i64)], rows: &[(u32, i64, i64)], corner:
 /// The rows and columns of a print titles name (`Sheet1!$1:$2,Sheet1!$A:$B`,
 /// either alone), each as first and last (from 0).
 pub fn parse_titles(formula: &str) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
-    let (mut rows, mut columns) = (None, None);
-    for part in formula.split(',') {
-        let r = part.rsplit_once('!').map_or(part, |(_, r)| r).replace('$', "");
-        let Some((a, b)) = r.trim().split_once(':') else { continue };
-        if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
-            if a > 0 && b >= a {
-                rows = Some((a - 1, b - 1));
+    let titles = PrintTitles::parse(formula, None).unwrap_or_default();
+    (titles.rows, titles.columns)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PrintTitles {
+    pub(crate) rows: Option<(u32, u32)>,
+    pub(crate) columns: Option<(u32, u32)>,
+}
+
+impl PrintTitles {
+    pub(crate) fn parse(formula: &str, sheet: Option<&str>) -> Option<Self> {
+        let formula = formula.trim().trim_start_matches('=');
+        let expression = parse_formula(formula).or_else(|_| parse_formula(&format!("({formula})"))).ok()?;
+        let parts = match expression {
+            Expr::Union(parts) => parts,
+            expression => vec![expression],
+        };
+        let mut titles = Self::default();
+        for part in parts {
+            let Expr::Ref(reference) = part else { return None };
+            if reference.sheet.as_ref().is_some_and(|qualifier| {
+                qualifier.last.is_some()
+                    || qualifier.book.is_some()
+                    || qualifier.path.is_some()
+                    || sheet.is_some_and(|sheet| qualifier.first.to_lowercase() != sheet.to_lowercase())
+            }) {
+                return None;
             }
-        } else if a.chars().all(|c| c.is_ascii_alphabetic()) && b.chars().all(|c| c.is_ascii_alphabetic()) {
-            let col = |s: &str| ibis_calc::formula::parser::parse_cell(&format!("{}1", s.to_uppercase())).map(|c| c.column);
-            if let (Some(a), Some(b)) = (col(a), col(b)) {
-                columns = Some((a.min(b), a.max(b)));
+            let (target, first, last) = if reference.whole_rows {
+                (&mut titles.rows, reference.start.row, reference.end.row)
+            } else if reference.whole_columns {
+                (&mut titles.columns, reference.start.column, reference.end.column)
+            } else {
+                return None;
+            };
+            if target.replace((first.min(last), first.max(last))).is_some() {
+                return None;
             }
         }
+        Some(titles)
     }
-    (rows, columns)
+
+    pub(crate) fn address(self, rows: bool) -> Option<String> {
+        if rows {
+            return self.rows.map(|(a, b)| format!("${}:${}", a + 1, b + 1));
+        }
+        self.columns.map(|(a, b)| {
+            let first = cell_name(a, 0);
+            let last = cell_name(b, 0);
+            format!("${}:${}", first.trim_end_matches('1'), last.trim_end_matches('1'))
+        })
+    }
+
+    pub(crate) fn formula(self, sheet: &str) -> Option<String> {
+        let sheet = quote_sheet(sheet);
+        match (self.address(true), self.address(false)) {
+            (Some(rows), Some(columns)) => Some(format!("{sheet}!{rows},{sheet}!{columns}")),
+            (Some(address), None) | (None, Some(address)) => Some(format!("{sheet}!{address}")),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Split a raw Excel header/footer code string into its Left, Center and Right sections.
 /// Text before any section code belongs to Center.
 /// Escaped ampersands `&&` are preserved.
 pub(crate) fn split_sections(code: &str) -> (String, String, String) {
-    let mut left = String::new();
-    let mut center = String::new();
-    let mut right = String::new();
-    let chars: Vec<char> = code.chars().collect();
-    let mut current_sec = 1; // 0: Left, 1: Center, 2: Right. Defaults to Center.
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '&' && i + 1 < chars.len() {
-            match chars[i + 1] {
-                'L' => {
-                    current_sec = 0;
-                    i += 2;
-                    continue;
-                }
-                'C' => {
-                    current_sec = 1;
-                    i += 2;
-                    continue;
-                }
-                'R' => {
-                    current_sec = 2;
-                    i += 2;
-                    continue;
-                }
-                '&' => {
-                    let target = match current_sec {
-                        0 => &mut left,
-                        1 => &mut center,
-                        _ => &mut right,
-                    };
-                    target.push('&');
-                    target.push('&');
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let target = match current_sec {
-            0 => &mut left,
-            1 => &mut center,
-            _ => &mut right,
-        };
-        target.push(chars[i]);
-        i += 1;
+    let mut fields: [String; 3] = Default::default();
+    for (section, _, body) in section_slices(code) {
+        fields[section].push_str(body);
     }
+    let [left, center, right] = fields;
     (left, center, right)
+}
+
+fn section_slices(mut code: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    let marker = |part: &[u8]| match part {
+        [b'&', b'L', ..] => Some(0),
+        [b'&', b'C', ..] => Some(1),
+        [b'&', b'R', ..] => Some(2),
+        _ => None,
+    };
+    std::iter::from_fn(move || {
+        if code.is_empty() {
+            return None;
+        }
+        let bytes = code.as_bytes();
+        let prefix = marker(bytes);
+        let start = if prefix.is_some() { 2 } else { 0 };
+        let mut end = start;
+        while end < bytes.len() && marker(&bytes[end..]).is_none() {
+            end = match &bytes[end..] {
+                [b'&', b'&', ..] => end + 2,
+                [b'&', b'"', rest @ ..] => rest
+                    .iter()
+                    .position(|&byte| byte == b'"')
+                    .map_or(bytes.len(), |quote| end + quote + 3),
+                _ => end + 1,
+            };
+        }
+        let (whole, rest) = code.split_at(end);
+        code = rest;
+        Some((prefix.unwrap_or(1), whole, &whole[start..]))
+    })
+}
+
+/// Replace one VBA header/footer field while retaining the other raw fields.
+pub(crate) fn replace_section(code: &str, section: usize, body: &str) -> Option<String> {
+    let mut updated = String::new();
+    let mut replacement = Some(body);
+    for (index, raw, _) in section_slices(code) {
+        if index != section {
+            updated.push_str(raw);
+        } else if let Some(body) = replacement.take().filter(|body| !body.is_empty()) {
+            updated.push_str(["&L", "&C", "&R"][section]);
+            updated.push_str(body);
+        }
+    }
+    if let Some(body) = replacement.filter(|body| !body.is_empty()) {
+        updated.push_str(["&L", "&C", "&R"][section]);
+        updated.push_str(body);
+    }
+    (!updated.is_empty()).then_some(updated)
 }
 
 /// Combine Left, Center, and Right section strings into an Excel header/footer code string.
@@ -426,7 +664,27 @@ pub(crate) fn join_sections(left: &str, center: &str, right: &str) -> Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::{Fields, join_sections, parse, parse_titles, split_sections};
+    use super::{Fields, adjusted_picture, join_sections, parse, parse_titles, split_sections};
+
+    #[test]
+    fn header_graphic_black_and_white_preserves_alpha() {
+        use gpui_kit::{ImageSource, RenderImage};
+        use std::sync::Arc;
+
+        let pixels = image::RgbaImage::from_raw(
+            2, 1, vec![32, 32, 240, 150, 0, 220, 200, 255],
+        ).unwrap();
+        let source = ImageSource::Render(Arc::new(RenderImage::new([image::Frame::new(pixels)])));
+        let Some(ImageSource::Render(gray)) = adjusted_picture(source.clone(), 0, -16_384, false) else {
+            panic!("expected rasterized graphic");
+        };
+        assert_eq!(gray.as_bytes(0), Some(&[64, 64, 64, 150, 64, 64, 64, 255][..]));
+        let Some(ImageSource::Render(image)) = adjusted_picture(source, 65_536, 0, true) else {
+            panic!("expected rasterized graphic");
+        };
+        assert_eq!(image.as_bytes(0), Some(&[0, 0, 0, 150, 255, 255, 255, 255][..]));
+    }
+
 
     #[test]
     fn print_titles_are_read() {

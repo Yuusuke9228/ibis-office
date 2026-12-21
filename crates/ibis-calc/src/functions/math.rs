@@ -777,7 +777,8 @@ fn matrix(c: &mut Ctx, e: &Expr) -> Result<(usize, usize, Vec<f64>), CellError> 
     let mut data = Vec::with_capacity(a.data.len());
     for v in a.data.iter() {
         match v {
-            Value::Number(n) => data.push(*n),
+            Value::Number(n) if n.is_finite() => data.push(*n),
+            Value::Number(_) => return Err(CellError::Num),
             Value::Error(e) => return Err(*e),
             _ => return Err(CellError::Value),
         }
@@ -805,14 +806,14 @@ fn mmult(c: &mut Ctx, a: &[Expr]) -> Value {
 
 /// LU decomposition with partial pivoting: the determinant, and the
 /// inverse when asked.
-fn lu(n: usize, m: &[f64], inverse: bool) -> (f64, Option<Vec<f64>>) {
+fn lu(n: usize, m: &[f64], inverse: bool) -> Result<(f64, Option<Vec<f64>>), CellError> {
     let mut a = m.to_vec();
     let mut inv: Vec<f64> = (0..n * n).map(|i| if i / n == i % n { 1.0 } else { 0.0 }).collect();
     let mut det = 1.0;
     for col in 0..n {
         let pivot = (col..n).max_by(|&i, &j| a[i * n + col].abs().partial_cmp(&a[j * n + col].abs()).unwrap()).unwrap();
         if a[pivot * n + col] == 0.0 {
-            return (0.0, None);
+            return Ok((0.0, None));
         }
         if pivot != col {
             for k in 0..n {
@@ -826,6 +827,9 @@ fn lu(n: usize, m: &[f64], inverse: bool) -> (f64, Option<Vec<f64>>) {
         for k in 0..n {
             a[col * n + k] /= p;
             inv[col * n + k] /= p;
+            if !a[col * n + k].is_finite() || (inverse && !inv[col * n + k].is_finite()) {
+                return Err(CellError::Num);
+            }
         }
         for row in 0..n {
             if row != col {
@@ -834,17 +838,23 @@ fn lu(n: usize, m: &[f64], inverse: bool) -> (f64, Option<Vec<f64>>) {
                     for k in 0..n {
                         a[row * n + k] -= f * a[col * n + k];
                         inv[row * n + k] -= f * inv[col * n + k];
+                        if !a[row * n + k].is_finite() || (inverse && !inv[row * n + k].is_finite()) {
+                            return Err(CellError::Num);
+                        }
                     }
                 }
             }
         }
     }
-    (det, inverse.then_some(inv))
+    Ok((det, inverse.then_some(inv)))
 }
 
 fn mdeterm(c: &mut Ctx, a: &[Expr]) -> Value {
     match matrix(c, &a[0]) {
-        Ok((r, cols, m)) if r == cols => number(lu(r, &m, false).0),
+        Ok((r, cols, m)) if r == cols => match lu(r, &m, false) {
+            Ok((det, _)) => number(det),
+            Err(e) => err(e),
+        },
         Ok(_) => err(CellError::Value),
         Err(e) => err(e),
     }
@@ -853,7 +863,7 @@ fn mdeterm(c: &mut Ctx, a: &[Expr]) -> Value {
 fn minverse(c: &mut Ctx, a: &[Expr]) -> Value {
     match matrix(c, &a[0]) {
         Ok((r, cols, m)) if r == cols => match lu(r, &m, true) {
-            (_, Some(inv)) => array_value(r, r, inv.into_iter().map(number).collect()),
+            Ok((_, Some(inv))) => array_value(r, r, inv.into_iter().map(number).collect()),
             _ => err(CellError::Num),
         },
         Ok(_) => err(CellError::Value),

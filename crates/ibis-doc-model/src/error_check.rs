@@ -548,6 +548,7 @@ mod tests {
         ]);
 
         s.tables.push(SheetTable {
+            object_name: None,
             name: "Table1".into(),
             range: CellRange { first_row: 0, last_row: 3, first_column: 1, last_column: 2 },
             header_rows: 1,
@@ -569,6 +570,7 @@ mod tests {
             dropdown: true,
             prompt: None,
             error: None,
+            ..Default::default()
         });
 
         // Whole number validation on A5 (1 <= x <= 10)
@@ -582,6 +584,7 @@ mod tests {
             dropdown: false,
             prompt: None,
             error: None,
+            ..Default::default()
         });
 
         let flagged = flagged_cells(&s);

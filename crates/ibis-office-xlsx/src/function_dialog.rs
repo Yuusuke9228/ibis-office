@@ -215,7 +215,7 @@ impl BaseEditor {
         };
         let slide = self.current_slide;
         let edit = CellEdit { row, column, input };
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits: vec![edit] })]) {
+        if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits: vec![edit] })], cx) {
             if let Some(p) = self.wb_mut().panels.function.as_mut() {
                 p.message = format("edit.refused", &[("error", &err)]);
             }

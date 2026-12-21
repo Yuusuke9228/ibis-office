@@ -1498,6 +1498,11 @@ const WINDOWS_COLORS: [u32; 0x1C] = [
     0xB9D1EA, // 0x1B COLOR_GRADIENTACTIVECAPTION
 ];
 
+/// Default RGB for a Windows system color index.
+pub fn windows_system_color(index: u8) -> Option<u32> {
+    WINDOWS_COLORS.get(usize::from(index)).copied()
+}
+
 /// The system color an `OfficeArtCOLORREF` with fSysIndex names ([MS-ODRAW] 2.2.2: `green:red` is the number).
 ///
 /// PowerPoint's numbers are not the Windows `COLOR_*` numbers: PowerPoint (Microsoft 365, Windows) was asked to draw 28

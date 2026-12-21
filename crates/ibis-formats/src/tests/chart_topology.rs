@@ -2,19 +2,78 @@
 // Copyright (c) ibis inc.
 // Additional terms under AGPL-3.0 section 7(b): see NOTICE.
 use super::*;
-use ibis_doc_model::ShapeKind;
+use crate::{Kind, NewChartKind, blank_file, refs_for_range};
+use ibis_doc_model::{
+    CellEdit, CellInput, CellRange, CellValue, Command, Document, EmuRect, ShapeKind, SheetCommand,
+};
+use ibis_ooxml::Package;
+
 fn fixture() -> (
+    Package,
+    String,
     XmlDocument,
     Chart,
     Vec<super::super::pptx_chart_data::SeriesRefs>,
 ) {
-    let bytes = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test/editing/xlsx-sales.xlsx"
-    ))
-    .unwrap();
-    let opened = crate::open(bytes.clone()).unwrap();
-    let (shape, chart) = opened.presentation.slides[0]
+    let opened = crate::open(blank_file(Kind::Workbook).unwrap()).unwrap();
+    let mut document = Document::new(opened.presentation);
+    let sheet = document.presentation().slides[0].id;
+    let edits = (0..3)
+        .flat_map(|row| {
+            (0..4).map(move |column| {
+                let value = match (row, column) {
+                    (0, column) => {
+                        CellValue::Text(["Month", "April", "May", "June"][column as usize].into())
+                    }
+                    (row, 0) => CellValue::Text(format!("Week {row}")),
+                    (row, column) => CellValue::Number(f64::from(row * 10 + column)),
+                };
+                CellEdit {
+                    row,
+                    column,
+                    input: CellInput::Value(value),
+                }
+            })
+        })
+        .collect();
+    document
+        .execute(vec![Command::Sheet(SheetCommand::SetCells {
+            sheet,
+            edits,
+        })])
+        .unwrap();
+    let range = CellRange {
+        first_row: 0,
+        first_column: 0,
+        last_row: 2,
+        last_column: 3,
+    };
+    let refs = refs_for_range(document.presentation(), "Sheet1", range, true).unwrap();
+    assert_eq!(refs.len(), 3);
+    let shape_id = document.ids().new_shape_id();
+    let shape = opened
+        .source
+        .new_sheet_chart(
+            document.presentation(),
+            sheet,
+            shape_id,
+            EmuRect::new(720_000, 360_000, 3_600_000, 1_800_000),
+            NewChartKind::ClusteredColumn,
+            refs,
+        )
+        .unwrap();
+    document
+        .execute(vec![Command::InsertShape {
+            slide: sheet,
+            shapes: vec![(1, shape)],
+        }])
+        .unwrap();
+    let bytes = opened
+        .source
+        .save(document.presentation(), Default::default())
+        .unwrap();
+    let reopened = crate::open(bytes.clone()).unwrap();
+    let (shape, chart) = reopened.presentation.slides[0]
         .shapes
         .iter()
         .find_map(|s| {
@@ -25,18 +84,20 @@ fn fixture() -> (
             }
         })
         .unwrap();
-    let refs = opened.source.sheet_chart_refs(shape, &chart).unwrap();
-    let package = ibis_ooxml::Package::open(bytes).unwrap();
+    let refs = reopened.source.sheet_chart_refs(shape, &chart).unwrap();
+    let package = Package::open(bytes).unwrap();
     let part = package
         .names()
         .find(|s| s.starts_with("xl/charts/chart") && s.ends_with(".xml"))
-        .unwrap();
-    (package.xml(part).unwrap(), chart, refs)
+        .unwrap()
+        .to_owned();
+    let xml = package.xml(&part).unwrap();
+    (package, part, xml, chart, refs)
 }
 #[test]
 fn duplicate_series_names_preserve_unknown_metadata_by_reference() {
     if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-    let (mut doc, mut chart, mut refs) = fixture();
+    let (_, _, mut doc, mut chart, mut refs) = fixture();
     let root = doc.root_element().unwrap();
     doc.set_attr(root, "xmlns:ibisTest", "urn:ibis:test:chart-preservation");
     let plot = doc.path(root, &["chart", "plotArea"]).unwrap();
@@ -96,7 +157,7 @@ fn duplicate_series_names_preserve_unknown_metadata_by_reference() {
 #[test]
 fn ambiguous_identical_series_do_not_mix_unknown_metadata() {
     if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-    let (mut doc, mut chart, mut refs) = fixture();
+    let (_, _, mut doc, mut chart, mut refs) = fixture();
     let root = doc.root_element().unwrap();
     let plot = doc.path(root, &["chart", "plotArea"]).unwrap();
     let series = doc
@@ -144,7 +205,7 @@ fn ambiguous_identical_series_do_not_mix_unknown_metadata() {
 #[test]
 fn split_group_adds_secondary_axis_and_keeps_chart_settings_supported() {
     if ibis_doc_model::test_fixture::folder("editing").is_none() { return; }
-    let (mut doc, old, mut refs) = fixture();
+    let (mut package, part, mut doc, old, mut refs) = fixture();
     let mut new = old.clone();
     let mut line = new.groups[0].clone();
     line.kind = ChartType::Line;
@@ -164,16 +225,9 @@ fn split_group_adds_secondary_axis_and_keeps_chart_settings_supported() {
     let first = refs.remove(0);
     refs.push(first);
     sync_series(&mut doc, &new, &refs).unwrap();
-    let bytes = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../test/editing/xlsx-sales.xlsx"
-    ))
-    .unwrap();
-    let mut package = ibis_ooxml::Package::open(bytes).unwrap();
-    package.set_xml("xl/charts/chart1.xml", doc);
-    super::super::xlsx::write_chart_settings(&mut package, "xl/charts/chart1.xml", &old, &new)
-        .unwrap();
-    let doc = package.xml("xl/charts/chart1.xml").unwrap();
+    package.set_xml(&part, doc);
+    super::super::xlsx::write_chart_settings(&mut package, &part, &old, &new).unwrap();
+    let doc = package.xml(&part).unwrap();
     let plot = doc
         .path(doc.root_element().unwrap(), &["chart", "plotArea"])
         .unwrap();

@@ -60,6 +60,7 @@ impl ColumnType {
             Self::Date(DateOrder::Dym) => "_xlsx.date-dym",
             Self::Date(DateOrder::Myd) => "_xlsx.date-myd",
             Self::Date(DateOrder::Ydm) => "_xlsx.date-ydm",
+            Self::Date(DateOrder::Emd) => "EMD",
             Self::Skip => "_xlsx.do-not-import-column-skip",
         }
     }
@@ -359,7 +360,7 @@ impl BaseEditor {
         for (range, code) in formats {
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges: vec![range], change: StyleChange::NumberFormat(code) }));
         }
-        if let Err(error) = self.document.execute(commands) {
+        if let Err(error) = self.execute_vba_observed_edit(commands, cx) {
             return self.import_text_message(error.to_string(), cx);
         }
         if new_sheet {

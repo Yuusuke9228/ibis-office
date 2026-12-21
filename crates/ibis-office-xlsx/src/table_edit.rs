@@ -71,11 +71,6 @@ pub(crate) fn headings(texts: &[String]) -> Vec<String> {
     out
 }
 
-/// Whether consecutive cells' formulas are one formula filled down.
-fn filled_down(above: &str, below: &str, rows: i64) -> bool {
-    ibis_calc::formula::shift(above, rows, 0) == below
-}
-
 #[ibis_office_macros::editor_ext(XlsxTableEdit)]
 impl BaseEditor {
     fn theme_colors(&self) -> Vec<(String, ibis_doc_model::Rgb)> {
@@ -231,13 +226,14 @@ impl BaseEditor {
         };
         let table = SheetTable {
             name,
+            object_name: None,
             range,
             header_rows: 1,
             totals_rows: 0,
             columns,
             style: Some(TableStyleInfo { name: "TableStyleMedium2".into(), row_stripes: true, ..Default::default() }),
             // The headings' ▼, as Excel makes a table.
-            filter: Some(ibis_doc_model::AutoFilter { range, columns: Vec::new() }),
+            filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range, columns: Vec::new() }),
             totals: Vec::new(),
         };
         let cells = styled_cells(&sheet, &sheet, &table, &theme, &contents);
@@ -277,10 +273,8 @@ impl BaseEditor {
                 if c == column || sheet.cell(row, c).is_some_and(|x| !x.value.is_empty() || x.formula.is_some()) {
                     continue;
                 }
-                let formulas: Vec<Option<String>> = data.clone().map(|rr| sheet.cell(rr, c).and_then(|x| x.formula.clone())).collect();
-                let calculated = !formulas.is_empty() && formulas.iter().all(Option::is_some) && formulas.windows(2).all(|w| filled_down(w[0].as_ref().unwrap(), w[1].as_ref().unwrap(), 1));
-                if calculated && let Some(Some(last)) = formulas.last() {
-                    contents.push((row, c, CellInput::Formula(ibis_calc::formula::shift(last, 1, 0))));
+                if let Some((first, formula)) = sheet.tables[index].calculated_column_formula(&sheet, c) {
+                    contents.push((row, c, CellInput::Formula(ibis_calc::formula::shift(formula, i64::from(row - first), 0))));
                 }
             }
         } else if column == r.last_column + 1 {
@@ -377,7 +371,7 @@ impl BaseEditor {
         let mut out = Vec::new();
         for c in t.range.first_column..=t.range.last_column {
             let formulas: Vec<Option<String>> = (t.range.first_row + t.header_rows..=last_data).map(|rr| sheet.cell(rr, c).and_then(|x| x.formula.clone())).collect();
-            let calculated = !formulas.is_empty() && formulas.iter().all(Option::is_some) && formulas.windows(2).all(|w| filled_down(w[0].as_ref().unwrap(), w[1].as_ref().unwrap(), 1));
+            let calculated = !formulas.is_empty() && formulas.iter().all(Option::is_some) && formulas.windows(2).all(|w| ibis_calc::formula::shift(w[0].as_ref().unwrap(), 1, 0) == *w[1].as_ref().unwrap());
             if calculated && let Some(Some(last)) = formulas.last() {
                 for k in 1..=count {
                     out.push((last_data + k, c, CellInput::Formula(ibis_calc::formula::shift(last, k as i64, 0))));
@@ -424,7 +418,7 @@ impl BaseEditor {
         let mut table = old.clone();
         table.range.last_row += count;
         if table.header_rows > 0 {
-            table.filter = Some(ibis_doc_model::AutoFilter { range: table.range, columns: old.filter.as_ref().map_or_else(Vec::new, |f| f.columns.clone()) });
+            table.filter = Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: table.range, columns: old.filter.as_ref().map_or_else(Vec::new, |f| f.columns.clone()) });
         }
         let mut cells = ibis_formats::restyled_cells(&sheet, &old, &table, &theme, &formulas);
         // The number formats of the row above carry on (Excel copies the format of the row above).

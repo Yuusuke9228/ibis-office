@@ -353,7 +353,7 @@ fn formula_rule(formula: &str, fill: u32, stop: bool) -> ibis_doc_model::Conditi
         source_index: None,
         ranges: vec![CellRange { first_row: 3, last_row: 7, first_column: 1, last_column: 3 }],
         rules: vec![CfRule { kind: CfKind::Expression(formula.into()), priority: 99, stop,
-            style: Some(CfStyle { fill: Some(Rgb(fill)), bold: Some(false), italic: Some(true), underline: Some(ibis_doc_model::CellUnderline::None), strike: Some(false), color: Some(Rgb(0x9C0006)), number_format: Some("#,##0.00".into()), borders: [Some(ibis_doc_model::Border { line: ibis_doc_model::BorderLine::Double, color: Rgb(0x123456) }), None, None, None], ..Default::default() }) }],
+            style: Some(CfStyle { fill: Some(Rgb(fill)), bold: Some(false), italic: Some(true), underline: Some(ibis_doc_model::CellUnderline::None), strike: Some(false), color: Some(Rgb(0x9C0006)), number_format: Some("#,##0.00".into()), borders: [Some(ibis_doc_model::Border { line: ibis_doc_model::BorderLine::Double, color: Rgb(0x123456), color_source: None }), None, None, None], ..Default::default() }) }],
     }
 }
 
@@ -705,7 +705,7 @@ fn all_border_styles_colors_and_edges_save_and_undo() {
                 let row = expected.len() as u32 / 26;
                 let column = expected.len() as u32 % 26;
                 let range = CellRange { first_row: row, last_row: row, first_column: column, last_column: column };
-                let border = Border { line, color: Rgb(color) };
+                let border = Border { line, color: Rgb(color), color_source: None };
                 commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: s, ranges: vec![range], change: StyleChange::Border(edge, Some(border)) }));
                 expected.push((row, column, edge, border));
             }
@@ -1064,7 +1064,7 @@ fn subtotal_filter_save_and_undo_redo() {
     let mut edits=vec![CellEdit {row:0,column:0,input:CellInput::Value(CellValue::Text("header".into()))}];for (row,n) in [(1,2.0),(2,4.0),(3,6.0)]{edits.push(CellEdit {row,column:0,input:CellInput::Value(CellValue::Number(n))});}
     for (row,code) in [9,109,2,102,3,103].into_iter().enumerate(){edits.push(CellEdit {row:row as u32,column:1,input:CellInput::Formula(format!("SUBTOTAL({code},A2:A4)"))});}
     d.execute(vec![Command::Sheet(SheetCommand::AddSheet {index:1,name:"フィルター集計".into(),sheet:s,shape}),Command::Sheet(SheetCommand::SetCells {sheet:s,edits})]).unwrap();let shown=save(&opened,d.presentation(),"subtotal-filter-shown.xlsx");
-    d.execute(vec![Command::Sheet(SheetCommand::SetHidden {sheet:s,axis:ibis_doc_model::sheet_command::Axis::Rows,first:2,last:2,hidden:true}),Command::Sheet(SheetCommand::SetAutoFilter {sheet:s,filter:Some(ibis_doc_model::AutoFilter {range:CellRange {first_row:0,last_row:3,first_column:0,last_column:0},columns:vec![(0,ibis_doc_model::ColumnFilter::Values(vec!["4".into(),"6".into()]))]})})]).unwrap();
+    d.execute(vec![Command::Sheet(SheetCommand::SetHidden {sheet:s,axis:ibis_doc_model::sheet_command::Axis::Rows,first:2,last:2,hidden:true}),Command::Sheet(SheetCommand::SetAutoFilter {sheet:s,filter:Some(ibis_doc_model::AutoFilter {buttons: Default::default(),range:CellRange {first_row:0,last_row:3,first_column:0,last_column:0},columns:vec![(0,ibis_doc_model::ColumnFilter::Values(vec!["4".into(),"6".into()]))]})})]).unwrap();
     let bytes=save(&opened,d.presentation(),"subtotal-filter.xlsx");assert_reads_back(&bytes,d.presentation());let p=ibis_formats::read(&bytes).unwrap();for (row,n) in [10.0,6.0,2.0,1.0,2.0,1.0].into_iter().enumerate(){assert_eq!(value(&p,"フィルター集計",row as u32,1),CellValue::Number(n));}let sh=sheet_of_slide(p.slide(slide(&p,"フィルター集計")).unwrap()).unwrap();assert_eq!(sh.filtered_rows.iter().copied().collect::<Vec<_>>(),vec![1]);
     assert!(d.undo());assert_eq!(opened.source.save(d.presentation(),SaveOptions::default()).unwrap(),shown);assert!(d.redo());assert_eq!(save(&opened,d.presentation(),"subtotal-filter-redo.xlsx"),bytes);
 }
@@ -1179,7 +1179,7 @@ fn multi_column_sort_options_save_and_undo_redo() {
 #[test]
 fn sort_filtered_rows_retains_applied_state_after_save() {
     if !fixtures_present() { return; }
-    let (_,opened)=open("xlsx-sales.xlsx");let mut d=Document::new(opened.presentation.clone());let (s,shape)=(d.ids().new_slide_id(),d.ids().new_shape_id());d.execute(vec![Command::Sheet(SheetCommand::AddSheet {index:1,name:"並替フィルター".into(),sheet:s,shape})]).unwrap();set(&mut d,s,vec![(0,0,CellInput::Value(CellValue::Text("数".into()))),(1,0,CellInput::Value(CellValue::Number(2.))),(2,0,CellInput::Value(CellValue::Number(4.))),(3,0,CellInput::Value(CellValue::Number(6.))),(0,2,CellInput::Formula("SUBTOTAL(9,A2:A4)".into()))]);let range=CellRange {first_row:0,last_row:3,first_column:0,last_column:0};d.execute(vec![Command::Sheet(SheetCommand::SetAutoFilter {sheet:s,filter:Some(ibis_doc_model::AutoFilter {range,columns:vec![(0,ibis_doc_model::ColumnFilter::Values(vec!["4".into(),"6".into()]))]})})]).unwrap();let unsorted=opened.source.save(d.presentation(),SaveOptions::default()).unwrap();d.execute(vec![Command::Sheet(SheetCommand::Sort {sheet:s,range,keys:vec![(0,false)],header:true})]).unwrap();let bytes=save(&opened,d.presentation(),"sort-filter-state.xlsx");assert_eq!(value(d.presentation(),"並替フィルター",1,0),CellValue::Number(2.0));assert_eq!(value(d.presentation(),"並替フィルター",2,0),CellValue::Number(6.0));assert_eq!(value(d.presentation(),"並替フィルター",3,0),CellValue::Number(4.0));assert!(d.undo());assert_eq!(opened.source.save(d.presentation(),SaveOptions::default()).unwrap(),unsorted);assert!(d.redo());assert_eq!(save(&opened,d.presentation(),"sort-filter-state-redo.xlsx"),bytes);let p=ibis_formats::read(&bytes).unwrap();let before=sheet_of_slide(d.presentation().slide(s).unwrap()).unwrap();let after=sheet_of_slide(p.slide(slide(&p,"並替フィルター")).unwrap()).unwrap();assert_eq!(before.filtered_rows,after.filtered_rows,"applied filtering must not change merely by saving");
+    let (_,opened)=open("xlsx-sales.xlsx");let mut d=Document::new(opened.presentation.clone());let (s,shape)=(d.ids().new_slide_id(),d.ids().new_shape_id());d.execute(vec![Command::Sheet(SheetCommand::AddSheet {index:1,name:"並替フィルター".into(),sheet:s,shape})]).unwrap();set(&mut d,s,vec![(0,0,CellInput::Value(CellValue::Text("数".into()))),(1,0,CellInput::Value(CellValue::Number(2.))),(2,0,CellInput::Value(CellValue::Number(4.))),(3,0,CellInput::Value(CellValue::Number(6.))),(0,2,CellInput::Formula("SUBTOTAL(9,A2:A4)".into()))]);let range=CellRange {first_row:0,last_row:3,first_column:0,last_column:0};d.execute(vec![Command::Sheet(SheetCommand::SetAutoFilter {sheet:s,filter:Some(ibis_doc_model::AutoFilter {buttons: Default::default(),range,columns:vec![(0,ibis_doc_model::ColumnFilter::Values(vec!["4".into(),"6".into()]))]})})]).unwrap();let unsorted=opened.source.save(d.presentation(),SaveOptions::default()).unwrap();d.execute(vec![Command::Sheet(SheetCommand::Sort {sheet:s,range,keys:vec![(0,false)],header:true})]).unwrap();let bytes=save(&opened,d.presentation(),"sort-filter-state.xlsx");assert_eq!(value(d.presentation(),"並替フィルター",1,0),CellValue::Number(2.0));assert_eq!(value(d.presentation(),"並替フィルター",2,0),CellValue::Number(6.0));assert_eq!(value(d.presentation(),"並替フィルター",3,0),CellValue::Number(4.0));assert!(d.undo());assert_eq!(opened.source.save(d.presentation(),SaveOptions::default()).unwrap(),unsorted);assert!(d.redo());assert_eq!(save(&opened,d.presentation(),"sort-filter-state-redo.xlsx"),bytes);let p=ibis_formats::read(&bytes).unwrap();let before=sheet_of_slide(d.presentation().slide(s).unwrap()).unwrap();let after=sheet_of_slide(p.slide(slide(&p,"並替フィルター")).unwrap()).unwrap();assert_eq!(before.filtered_rows,after.filtered_rows,"applied filtering must not change merely by saving");
     let mut reopened=Document::new(p);let rs=slide(reopened.presentation(),"並替フィルター");set(&mut d,s,vec![(3,0,CellInput::Value(CellValue::Number(3.)))]);set(&mut reopened,rs,vec![(3,0,CellInput::Value(CellValue::Number(3.)))]);assert_eq!(value(d.presentation(),"並替フィルター",0,2),value(reopened.presentation(),"並替フィルター",0,2),"the same edit must calculate equally before/after save");
 }
 
@@ -2773,7 +2773,7 @@ fn every_kind_of_filter_is_saved() {
         (6, ColumnFilter::Color { cell: false, color: None }),
         (7, ColumnFilter::Icon { icon_set: "3TrafficLights1".into(), icon_id: 1 }),
     ];
-    let filter = AutoFilter { range: CellRange { first_row: 0, last_row: 4, first_column: 0, last_column: 7 }, columns };
+    let filter = AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, last_row: 4, first_column: 0, last_column: 7 }, columns };
     d.execute(vec![Command::Sheet(SheetCommand::SetAutoFilter { sheet: s, filter: Some(filter.clone()) })]).unwrap();
     let bytes = save(&opened, d.presentation(), "every-filter.xlsx");
     let p = ibis_formats::read(&bytes).unwrap();
@@ -2947,6 +2947,7 @@ fn tables_made_and_grown_are_saved() {
     }
     d.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: s, index: 0, table: Some(grown.clone()), cells: grown_cells })]).unwrap();
     let made = SheetTable {
+        object_name: None,
         name: "テーブル2".into(),
         range: CellRange { first_row: 9, last_row: 11, first_column: 0, last_column: 1 },
         header_rows: 1,
@@ -2954,6 +2955,7 @@ fn tables_made_and_grown_are_saved() {
         columns: vec!["甲".into(), "乙".into()],
         style: Some(TableStyleInfo { name: "TableStyleLight9".into(), row_stripes: true, ..Default::default() }),
         filter: Some(ibis_doc_model::AutoFilter {
+            buttons: Default::default(),
             range: CellRange { first_row: 9, last_row: 11, first_column: 0, last_column: 1 },
             columns: vec![(0, ibis_doc_model::ColumnFilter::Color { cell: false, color: Some(Rgb(0x0088FF)) })],
         }),
@@ -4476,6 +4478,7 @@ fn protected_ranges_save_and_reopen_roundtrip() {
     };
     let pr = ibis_doc_model::ProtectedRange {
         name: "AllowedRange1".into(),
+        source_name: None,
         ranges: vec![CellRange { first_row: 1, first_column: 1, last_row: 9, last_column: 3 }],
         hash: Some(hash),
         legacy: None,
@@ -4746,6 +4749,7 @@ fn pivot_table_source_and_defined_name_source_roundtrip() {
 
     let table_range = original_source.range.unwrap_or(CellRange { first_row: 0, last_row: 10, first_column: 0, last_column: 3 });
     src_sheet.tables.push(ibis_doc_model::SheetTable {
+        object_name: None,
         name: "MySalesTable".to_string(),
         range: table_range,
         header_rows: 1,
@@ -4759,6 +4763,7 @@ fn pivot_table_source_and_defined_name_source_roundtrip() {
     let mut wb = d.presentation().workbook.as_deref().cloned().unwrap_or_default();
     let src_sheet_name = d.presentation().slide(source_slide_id).and_then(|s| s.name.clone()).unwrap_or_else(|| "Sheet1".to_string());
     wb.names.push(ibis_doc_model::DefinedName {
+        source_index: None,
         name: "MyNamedRange".to_string(),
         sheet: None,
         formula: format!("{}!$A${}:$D${}", src_sheet_name, table_range.first_row + 1, table_range.last_row + 1),
@@ -5066,18 +5071,22 @@ fn test_workbook_custom_properties_edit_and_roundtrip() {
         CustomProperty {
             name: "プロジェクト名".to_string(),
             value: CustomPropertyValue::Text("次世代オフィス".to_string()),
+            link_target: None,
         },
         CustomProperty {
             name: "予算".to_string(),
             value: CustomPropertyValue::Number("12000000".to_string()),
+            link_target: None,
         },
         CustomProperty {
             name: "承認済み".to_string(),
             value: CustomPropertyValue::Bool(true),
+            link_target: None,
         },
         CustomProperty {
             name: "目標完了日".to_string(),
             value: CustomPropertyValue::DateTime("2026-12-31T00:00:00Z".to_string()),
+            link_target: None,
         },
     ];
 
@@ -7229,6 +7238,7 @@ fn conditional_databar_negative_and_axis_roundtrip() {
     // 1. データバー規則 2 件（グラデーション負軸付き、単色Midpoint軸付き）を作成
     let rule_gradient = CfRule {
         kind: CfKind::DataBar {
+            show_value: true,
             min: CfValue { kind: "autoMin".into(), value: None, gte: true },
             max: CfValue { kind: "autoMax".into(), value: None, gte: true },
             color: Rgb(0x638EC6),
@@ -7254,6 +7264,7 @@ fn conditional_databar_negative_and_axis_roundtrip() {
 
     let rule_solid = CfRule {
         kind: CfKind::DataBar {
+            show_value: true,
             min: CfValue { kind: "min".into(), value: None, gte: true },
             max: CfValue { kind: "max".into(), value: None, gte: true },
             color: Rgb(0x63C384),

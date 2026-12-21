@@ -70,6 +70,11 @@ pub struct Package {
 }
 
 impl Package {
+    /// SHA-256 of the original package, before any in-memory edits.
+    pub fn source_sha256(&self) -> Option<[u8; 32]> {
+        self.archive.source_sha256()
+    }
+
     pub fn open(data: impl Into<Arc<[u8]>>) -> Result<Self, Error> {
         Self::from_archive(Archive::new(data.into())?)
     }
@@ -106,6 +111,19 @@ impl Package {
 
     fn entry(&self, i: usize) -> &Entry {
         &self.archive.entries()[i]
+    }
+
+    /// Read a binary part without inflating a part that exceeds the caller's limit.
+    pub fn read_binary_limited(&self, name: &str, maximum: usize) -> Result<Vec<u8>, Error> {
+        let size = match &self.part(name)?.content {
+            Content::Original(i) => self.entry(*i).size,
+            Content::Bytes(bytes) => bytes.len(),
+            Content::Xml(_) => return Err(Error::new(format!("{name} is an XML part"))),
+        };
+        if size > maximum {
+            return Err(Error::new(format!("{name} exceeds the {maximum}-byte limit")));
+        }
+        self.read(name)
     }
 
     /// The bytes of part `name`, uncompressed, as they would be saved now.

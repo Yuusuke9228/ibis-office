@@ -111,6 +111,17 @@ pub fn expansion_limit(file_len: usize) -> u64 {
 }
 
 impl Archive {
+    pub(crate) fn source_sha256(&self) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        let len = self.data.len();
+        for start in (0..len).step_by(1024 * 1024) {
+            let end = start.saturating_add(1024 * 1024).min(len);
+            digest.update(self.data.bytes(start..end).ok()?.as_ref());
+        }
+        Some(digest.finalize().into())
+    }
+
     /// An archive in memory (the whole file is held).
     pub fn new(data: Arc<[u8]>) -> Result<Self, Error> {
         let (entries, comment) = entries_of(&data)?;

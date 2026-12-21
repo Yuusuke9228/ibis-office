@@ -968,7 +968,7 @@ fn large_request_and_many_claims() {
             wb.names.clear();
             for i in 0..1000u32 {
                 let row1 = i + 1;
-                wb.names.push(ibis_doc_model::DefinedName {
+                wb.names.push(ibis_doc_model::DefinedName { source_index: Default::default(),
                     name: format!("sd.c_{i:04}"),
                     formula: format!("'{sheet_name}'!$A${row1}"),
                     sheet: sheet_idx,

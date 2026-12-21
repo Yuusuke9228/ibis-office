@@ -1027,7 +1027,7 @@ impl BaseEditor {
         let mut sample = div().relative().w(px(SAMPLE_W + 2.0 * MARGIN)).h(px(SAMPLE_H + 2.0 * MARGIN)).flex_none().overflow_hidden().rounded(px(4.)).border_1().border_color(gpui_kit::rgb(0xc7c7c7)).bg(gpui_kit::rgb(0xffffff));
         // The cell, with the guides of where the inside lines go.
         sample = sample.child(div().absolute().left(px(left)).top(px(top)).w(px(SAMPLE_W)).h(px(SAMPLE_H)).bg(gpui_kit::rgb(0xf6f6f6)));
-        let guide = Border { line: BorderLine::Hair, color: ibis_doc_model::Rgb(0xbfbfbf) };
+        let guide = Border { line: BorderLine::Hair, color: ibis_doc_model::Rgb(0xbfbfbf), color_source: None };
         for (from, to, shown) in [((left, mid_y), (right, mid_y), multi_rows), ((mid_x, top), (mid_x, bottom), multi_columns)] {
             if shown {
                 for piece in sample_line(from, to, guide) {

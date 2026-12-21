@@ -16,7 +16,7 @@ pub(crate) const REL_CHART: &str = "http://schemas.openxmlformats.org/officeDocu
 const REL_PACKAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
 const CT_CHART: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 const CT_CHART_EX: &str = "application/vnd.ms-office.chartex+xml";
-const REL_CHART_EX: &str = "http://schemas.microsoft.com/office/2014/relationships/chartEx";
+pub(super) const REL_CHART_EX: &str = "http://schemas.microsoft.com/office/2014/relationships/chartEx";
 const REL_CHART_STYLE: &str = "http://schemas.microsoft.com/office/2011/relationships/chartStyle";
 const REL_CHART_COLOR_STYLE: &str = "http://schemas.microsoft.com/office/2011/relationships/chartColorStyle";
 const CT_CHART_STYLE: &str = "application/vnd.ms-office.chartstyle+xml";
@@ -286,13 +286,14 @@ fn workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: CATEGORIES.len() as u32, last_column: SERIES.len() as u32 },
         header_rows: 1,
         totals_rows: 0,
         columns: std::iter::once(" ".to_string()).chain(SERIES.iter().map(|s| s.to_string())).collect(),
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: CATEGORIES.len() as u32, last_column: SERIES.len() as u32 }, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: CATEGORIES.len() as u32, last_column: SERIES.len() as u32 }, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -305,13 +306,14 @@ fn pie_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: PIE_CATEGORIES.len() as u32, last_column: PIE_SERIES.len() as u32 },
         header_rows: 1,
         totals_rows: 0,
         columns: std::iter::once(" ".to_string()).chain(PIE_SERIES.iter().map(|s| s.to_string())).collect(),
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: PIE_CATEGORIES.len() as u32, last_column: PIE_SERIES.len() as u32 }, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: PIE_CATEGORIES.len() as u32, last_column: PIE_SERIES.len() as u32 }, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -324,13 +326,14 @@ fn scatter_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 1 },
         header_rows: 1,
         totals_rows: 0,
         columns: vec![" ".to_string(), "系列 1".to_string()],
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 1 }, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 1 }, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -343,13 +346,14 @@ fn bubble_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 2 },
         header_rows: 1,
         totals_rows: 0,
         columns: vec![" ".to_string(), "Y 値".to_string(), "サイズ".to_string()],
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 2 }, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 2 }, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -362,13 +366,14 @@ fn stock_hlc_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 3 },
         header_rows: 1,
         totals_rows: 0,
         columns: std::iter::once(" ".to_string()).chain(STOCK_HLC_SERIES.iter().map(|s| s.to_string())).collect(),
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 3 }, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 3 }, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -381,13 +386,14 @@ fn stock_ohlc_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 4 },
         header_rows: 1,
         totals_rows: 0,
         columns: std::iter::once(" ".to_string()).chain(STOCK_OHLC_SERIES.iter().map(|s| s.to_string())).collect(),
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 4 }, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 4 }, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -400,13 +406,14 @@ fn stock_vhlc_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 4 },
         header_rows: 1,
         totals_rows: 0,
         columns: std::iter::once(" ".to_string()).chain(STOCK_VHLC_SERIES.iter().map(|s| s.to_string())).collect(),
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 4 }, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 4 }, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -419,13 +426,14 @@ fn stock_vohlc_workbook() -> Result<Vec<u8>, Error> {
     let mut doc = ibis_doc_model::Document::new(opened.presentation.clone());
     let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 5 },
         header_rows: 1,
         totals_rows: 0,
         columns: std::iter::once(" ".to_string()).chain(STOCK_VOHLC_SERIES.iter().map(|s| s.to_string())).collect(),
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 5 }, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: 4, last_column: 5 }, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -473,13 +481,14 @@ fn ex_workbook(kind: NewChartKind) -> Result<Vec<u8>, Error> {
     let last_column = if cats.is_empty() { 0 } else { 1 };
     let range = CellRange { first_row: 0, first_column: 0, last_row: values.len() as u32, last_column };
     let table = SheetTable {
+        object_name: None,
         name: "テーブル1".into(),
         range,
         header_rows: 1,
         totals_rows: 0,
         columns: if cats.is_empty() { vec![name.to_string()] } else { vec![" ".to_string(), name.to_string()] },
         style: None,
-        filter: Some(ibis_doc_model::AutoFilter { range, columns: Vec::new() }),
+        filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range, columns: Vec::new() }),
         totals: Vec::new(),
     };
     doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;

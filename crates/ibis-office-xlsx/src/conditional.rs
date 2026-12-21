@@ -489,7 +489,7 @@ pub fn apply(sheet: &Sheet) -> Option<(Sheet, Overlay)> {
                 }
                 Vec::new()
             }
-            CfKind::DataBar { min, max, color, gradient, negative_color, axis_color, axis_position, min_length, max_length, border_color, negative_border_color, direction } => {
+            CfKind::DataBar { show_value, min, max, color, gradient, negative_color, axis_color, axis_position, min_length, max_length, border_color, negative_border_color, direction } => {
                 if let (Some(lo), Some(hi)) = (point(&book, min, &numbers, anchor), point(&book, max, &numbers, anchor)) {
                     let neg_color = negative_color.unwrap_or(Rgb(0xD00000));
                     let ax_color = axis_color.unwrap_or(Rgb(0x000000));
@@ -517,6 +517,10 @@ pub fn apply(sheet: &Sheet) -> Option<(Sheet, Overlay)> {
                             continue;
                         }
                         let Some(v) = number(&value(p)) else { continue };
+
+                        if !show_value {
+                            hide_value.insert(p);
+                        }
 
                         if !has_axis || axis_pos == 0.0 {
                             let t = if hi > lo { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) as f32 } else { 1.0 };
@@ -640,7 +644,7 @@ pub fn apply(sheet: &Sheet) -> Option<(Sheet, Overlay)> {
             }
         }
     }
-    if styles.is_empty() && overlay.bars.is_empty() && overlay.icons.is_empty() {
+    if styles.is_empty() && overlay.bars.is_empty() && overlay.icons.is_empty() && hide_value.is_empty() {
         return None;
     }
     let mut out = sheet.clone();
@@ -669,6 +673,8 @@ pub fn apply(sheet: &Sheet) -> Option<(Sheet, Overlay)> {
         for (_, s) in list.iter().rev() {
             if let Some(c) = s.color {
                 style.color = c;
+                style.color_theme = None;
+                style.font_color_index = None;
             }
             if let Some(b) = s.bold {
                 style.bold = b;
@@ -684,12 +690,16 @@ pub fn apply(sheet: &Sheet) -> Option<(Sheet, Overlay)> {
             }
             if let Some(f) = s.fill {
                 style.fill = Some(f);
+                style.fill_theme = None;
+                style.fill_index = None;
                 style.pattern = None;
                 style.gradient = None;
             }
             if let Some(pat) = &s.pattern {
                 style.pattern = Some(pat.clone());
                 style.fill = None;
+                style.fill_theme = None;
+                style.fill_index = None;
                 style.gradient = None;
             }
             if let Some(grad) = &s.gradient {
@@ -1070,6 +1080,7 @@ mod tests {
                 other: false,
             });
             wb.names.push(DefinedName {
+                source_index: None,
                 name: "_NAME_".into(),
                 sheet: None,
                 formula: "Sheet1!$B$2".into(),
@@ -1176,6 +1187,7 @@ mod tests {
         wb.sheets.push(WorkbookSheet { name: "Sheet1".into(), state: Default::default(), slide: Some(s1_id), hidden: None, other: false });
         wb.sheets.push(WorkbookSheet { name: "OtherSheet".into(), state: Default::default(), slide: Some(s2_id), hidden: None, other: false });
         wb.names.push(DefinedName {
+            source_index: None,
             name: "THRESHOLD".into(),
             sheet: None,
             formula: "OtherSheet!$C$1".into(),

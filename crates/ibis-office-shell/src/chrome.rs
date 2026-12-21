@@ -202,6 +202,7 @@ pub enum MenuId {
     Review,
     PageLayout,
     Formulas,
+    Developer,
     Transitions,
     Animations,
     SlideShow,
@@ -229,6 +230,7 @@ impl MenuId {
             MenuId::Review => "menu.review",
             MenuId::PageLayout => "menu.page-layout",
             MenuId::Formulas => "menu.formulas",
+            MenuId::Developer => "menu.developer",
             MenuId::Transitions => "menu.transitions",
             MenuId::Animations => "menu.animations",
             MenuId::SlideShow => "menu.slide-show",
@@ -4743,6 +4745,9 @@ fn render_dropdown(
                         this.font_size_filtering = false;
                         this.font_size_selected = None;
                         this.toolbar_search_open = Some(id);
+                        if let Some(rows) = options.rows {
+                            this.toolbar_search_spec = Some((id, dropdown::ListSpec {rows:Some(rows),..Default::default()}));
+                        }
                         let items = if let Some(lazy) = &lazy_open {
                             let built = lazy(this);
                             let mut flat = flatten_menu_entries(&built);
@@ -4758,7 +4763,7 @@ fn render_dropdown(
                         // The menu search lists its history and a heading first: nothing is chosen until a key or the pointer does.
                         if id=="menu-search" {crate::menu_search_history::invalidate();}
                         // A mixed value (`Shown::Mixed`) selects nothing, so no row is highlighted either.
-                        let initial=if id=="menu-search" || options.mixed {None} else {items.iter().position(|item|item.checked && item.enabled())
+                        let initial=if id=="menu-search" || options.mixed || options.rows==Some(0) {None} else {items.iter().position(|item|item.checked && item.enabled())
                             .or_else(||items.iter().position(|item|item.enabled()))};
                         this.toolbar_search_popup_items = Some((id, items));
                         this.toolbar_search_selected.insert(id, initial);
@@ -4816,8 +4821,7 @@ fn render_dropdown(
             let below_button = DROPDOWN_BUTTON_BOTTOMS.with(|b| b.borrow().get(&(window.window_handle().window_id(),id)).copied()).map(|bottom| f32::from(window.viewport_size().height) - bottom - 66.0);
             if let Some(below) = below_button && id != "sheet-list" { avail_list_h = avail_list_h.min(below.max(4.0 * options.row_height)); }
             let spec = ed.read(cx).searchable_list_spec(id);
-            let max_rows = spec.rows.unwrap_or_else(|| ((avail_list_h / row_h).floor() as usize).max(8));
-            let visible_rows = all_items.len().clamp(1, max_rows);
+            let visible_rows = spec.visible_rows(all_items.len(), avail_list_h + 214., row_h);
             let fixed_list_height = (visible_rows as f32) * row_h;
             let show_search = options.search && (crate::settings_dialog::list_has_search(id, all_items.len()) || spec.always_search);
             #[cfg(all(feature="scenarios",any(target_os="macos",target_os="linux",windows)))]
@@ -5014,11 +5018,11 @@ fn render_dropdown(
                                         .collect()
                                 }),
                         )
-                        .child(always_visible_scrollbar_overlay(
+                        .when(visible_rows > 0, |list| list.child(always_visible_scrollbar_overlay(
                             SharedString::from(format!("searchable-menu-scrollbar-{id}")),
                             scroll_handle,
                             Some((fixed_list_height, (matched_len as f32) * row_h)),
-                        )),
+                        ))),
                 )
                 .into_any_element()
         })

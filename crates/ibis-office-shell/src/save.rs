@@ -461,6 +461,14 @@ impl BaseEditor {
     /// that has no path yet).
     // limit-ok: not recursion: the match is the word in a comment
     pub fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_current(false, window, cx);
+    }
+
+    pub fn save_from_macro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_current(true, window, cx);
+    }
+
+    fn save_current(&mut self, synchronous: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_foreign_read_only() {
             self.set_status(self.foreign_read_only_message().to_string(), cx);
             return;
@@ -470,7 +478,7 @@ impl BaseEditor {
             return;
         }
         // A signed file that was edited: asked first (キャンセル stops here; OK comes back).
-        if self.confirm_signature_loss(crate::signature::SignatureWay::Save, window, cx, |this, window, cx| this.save(&Save, window, cx)) {
+        if self.confirm_signature_loss(crate::signature::SignatureWay::Save, window, cx, move |this, window, cx| this.save_current(synchronous, window, cx)) {
             return;
         }
         // A host that keeps the file takes the save (`saveFile`, or the file window for a document that is not its own).
@@ -483,7 +491,7 @@ impl BaseEditor {
             let can_overwrite_format = self.file_name.as_deref().is_none_or(|n| ibis_formats::save_format::can_overwrite_name(self.save_facts(), n));
             match self.path.clone().filter(|_| self.can_overwrite_own_file() && can_overwrite_format) {
                 Some(path) => self.after_save_loss_confirmed(path.clone(), window, cx, Box::new(move |this, window, cx| {
-                    this.save_to_then(path, window, cx, |this, result, _, cx| this.report_save(result, cx));
+                    this.save_destination(path, false, false, synchronous, window, cx, |_, _, _| {});
                 })),
                 None => {
                     if !self.ask_save_as_new_format_if_needed(window, cx, Box::new(|this, window, cx| this.save_as(&SaveAs, window, cx))) {
@@ -556,18 +564,8 @@ impl BaseEditor {
                     _ => return,
                 };
                 this.update_in(cx, |this, window, cx| {
-                    let remembered = path.clone();
                     this.after_save_loss_confirmed(path.clone(), window, cx, Box::new(move |this, window, cx| {
-                        this.save_to_then(path, window, cx, move |this, result, window, cx| {
-                            let saved = result.is_ok();
-                            if saved {
-                                crate::save_location::remember_save_folder(&remembered);
-                            }
-                            this.report_save(result, cx);
-                            if saved {
-                                then(this, window, cx);
-                            }
-                        });
+                        this.save_user_path(path, true, window, cx, then);
                     }));
                 })
                 .ok();
@@ -617,10 +615,8 @@ impl BaseEditor {
                 let cell: ThenCell = std::rc::Rc::new(std::cell::RefCell::new(Some(then)));
                 let after = cell.clone();
                 self.after_save_loss_confirmed_then(path.clone(), window, cx, Box::new(move |this, window, cx| {
-                    this.save_to_then(path, window, cx, move |this, result, window, cx| {
-                        let saved = result.is_ok();
-                        this.report_save(result, cx);
-                        if saved && let Some(then) = cell.borrow_mut().take() {
+                    this.save_user_path(path, false, window, cx, move |this, window, cx| {
+                        if let Some(then) = cell.borrow_mut().take() {
                             then(this, window, cx);
                         }
                     });
@@ -717,6 +713,86 @@ impl BaseEditor {
         formats
     }
 
+    /// Dispatch save callbacks for a user-selected destination.
+    #[cfg(not(target_family = "wasm"))]
+    fn save_user_path(
+        &mut self,
+        path: std::path::PathBuf,
+        save_as_ui: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.save_destination(path, save_as_ui, false, false, window, cx, then);
+    }
+
+    /// Publish a macro-selected new file without granting overwrite permission.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn save_new_user_path(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_destination(path, false, true, true, window, cx, |_, _, _| {});
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn save_destination(
+        &mut self,
+        path: std::path::PathBuf,
+        save_as_ui: bool,
+        create_only: bool,
+        synchronous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        match crate::format::with_format!(self, before_user_save(self, save_as_ui, cx)) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.report_save(Err(error), cx);
+                return;
+            }
+        }
+        // A BeforeSave callback can modify a previously unchanged signed document.
+        let then = std::rc::Rc::new(std::cell::RefCell::new(Some(then)));
+        let after_confirmation = then.clone();
+        let after_path = path.clone();
+        if self.confirm_signature_loss(
+            crate::signature::SignatureWay::Save,
+            window,
+            cx,
+            move |this, window, cx| {
+                if let Some(then) = after_confirmation.borrow_mut().take() {
+                    this.finish_user_save(after_path.clone(), save_as_ui, create_only, synchronous, window, cx, then);
+                }
+            },
+        ) {
+            return;
+        }
+        if let Some(then) = then.borrow_mut().take() {
+            self.finish_user_save(path, save_as_ui, create_only, synchronous, window, cx, then);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn finish_user_save(
+        &mut self,
+        path: std::path::PathBuf,
+        save_as_ui: bool,
+        create_only: bool,
+        synchronous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let remembered = save_as_ui.then(|| path.clone());
+        self.save_to_then_mode(path, window, cx, create_only, synchronous, move |this, result, window, cx| {
+            let saved = result.is_ok();
+            if saved && let Some(path) = remembered { crate::save_location::remember_save_folder(&path); }
+            this.report_save(result, cx);
+            crate::format::with_format!(this, after_user_save(this, saved, cx));
+            if saved && !this.is_dirty() { then(this, window, cx); }
+        });
+    }
+
     /// Save to `path`, and make it the file's path. All on this thread (the tests, the command line): the windows' saves are
     /// `save_to_then`, which writes on another thread and shows the box meanwhile.
     #[cfg(not(target_family = "wasm"))]
@@ -726,7 +802,7 @@ impl BaseEditor {
         let serial = self.document.change_serial();
         // Reported to this window's progress as a window's save is (nothing shows it: no box).
         self.progress.begin_save();
-        let written = self.prepare_save(&path).and_then(|job| self.progress.clone().run(|| job.run()));
+        let written = self.prepare_save(&path, false).and_then(|job| self.progress.clone().run(|| job.run()));
         self.progress.end();
         self.finish_save(path, written?, serial, window);
         Ok(())
@@ -736,17 +812,30 @@ impl BaseEditor {
     /// opening with this window's progress (K0200 R1, R10, R12); then `then` with the result, on the window's thread.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_to_then(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, Result<(), String>, &mut Window, &mut Context<Self>) + 'static) {
+        self.save_to_then_mode(path, window, cx, false, false, then);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn save_to_then_mode(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>, create_only: bool, synchronous: bool, then: impl FnOnce(&mut Self, Result<(), String>, &mut Window, &mut Context<Self>) + 'static) {
         self.confirm_rows(None);
         let serial = self.document.change_serial();
         // What is made on this thread (a format's own bytes) is the first half of the save too.
         self.progress.begin_save();
-        let job = match self.prepare_save(&path) {
+        let job = match self.prepare_save(&path, create_only) {
             Ok(job) => job,
             Err(error) => {
                 self.progress.end();
                 return then(self, Err(error), window, cx);
             }
         };
+        // A macro-selected new destination must be visible to the caller
+        // before execution returns. Never replace an existing destination.
+        if synchronous {
+            let result = self.progress.clone().run(|| job.run());
+            self.progress.end();
+            let result = result.map(|written| self.finish_save(path, written, serial, window));
+            return then(self, result, window, cx);
+        }
         let label = busy_label("file.saving-progress", &path);
         self.write_in_background(label, move || job.run(), window, cx, move |this, result, window, cx| {
             let result = result.map(|written| this.finish_save(path, written, serial, window));
@@ -782,7 +871,7 @@ impl BaseEditor {
     /// What the save writes, made on the window's thread (the checks, a format's own bytes for another extension, the backup:
     /// K0200 D5, the first half); the package itself is made by `SaveJob::run` from a copy of the model as it is now.
     #[cfg(not(target_family = "wasm"))]
-    fn prepare_save(&mut self, path: &std::path::Path) -> Result<SaveJob, String> {
+    fn prepare_save(&mut self, path: &std::path::Path, create_only: bool) -> Result<SaveJob, String> {
         if self.is_foreign_read_only() { return Err(self.foreign_read_only_message().to_string()); }
         if self.foreign_source_path.as_deref().is_some_and(|original| same_file(original, path) || path.extension().and_then(|ext| ext.to_str()).is_some_and(ibis_jtd::is_native_extension)) {
             return Err(crate::i18n::text("file.jtd-source-protected").to_string());
@@ -823,10 +912,12 @@ impl BaseEditor {
         let other_kind = self.path.as_deref().and_then(|own| own.extension()).map(|e| e.to_ascii_lowercase()) != path.extension().map(|e| e.to_ascii_lowercase());
         let strip_signatures = self.signature.present && (other_kind || self.is_dirty());
         // 常にバックアップ コピーを作成する: what the file is now is kept, where the format has the option.
-        crate::format::with_format!(self, backup_before_write(self, path));
+        if !create_only {
+            crate::format::with_format!(self, backup_before_write(self, path));
+        }
         // Protected with the password the file has (パスワードを使用して暗号化).
         let password = self.protection_password.clone().filter(|_| may_protect);
-        Ok(SaveJob { path: path.to_path_buf(), made, strip_signatures, password })
+        Ok(SaveJob { create_only, path: path.to_path_buf(), made, strip_signatures, password })
     }
 
     /// The file is written: it is the window's file now, clean as far as it was when the save began (`serial`: what was changed
@@ -954,6 +1045,7 @@ enum Made {
 /// A save, ready to be made and written on any thread (K0200 R10): nothing of the window is in it.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct SaveJob {
+    create_only: bool,
     path: std::path::PathBuf,
     made: Made,
     strip_signatures: bool,
@@ -981,7 +1073,7 @@ impl SaveJob {
         let path = &self.path;
         let bytes = match self.made {
             Made::Package { source, model, streamed } => {
-                if streamed && let Some(hash) = stream_save(&source, &model, path)? {
+                if !self.create_only && streamed && let Some(hash) = stream_save(&source, &model, path)? {
                     return Ok(Written { stamp: Stamp::Hash(hash), signatures_removed: false });
                 }
                 ibis_doc_service::save_bytes::package(&source, &model)?
@@ -990,7 +1082,7 @@ impl SaveJob {
         };
         let (bytes, signatures_removed) = without_signatures_if(bytes, self.strip_signatures);
         let bytes = match &self.password { Some(password) => protect(&bytes, password)?, None => bytes };
-        write_replacing(path, &bytes).map_err(|e| crate::i18n::format("file.cannot-write", &[("path", &path.display()), ("error", &e)]))?;
+        (if self.create_only { write_new(path, &bytes) } else { write_replacing(path, &bytes) }).map_err(|e| crate::i18n::format("file.cannot-write", &[("path", &path.display()), ("error", &e)]))?;
         Ok(Written { stamp: Stamp::Bytes(bytes), signatures_removed })
     }
 }
@@ -1052,6 +1144,20 @@ fn stream_save(source: &ibis_formats::Source, current: &ibis_doc_model::Presenta
     #[cfg(target_os = "ios")]
     gpui_ios::sync_saved_file(path);
     Ok(Some(hash.load(std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// BeforeSave and signature dialogs can run after a macro checked the path.
+/// Publish the completed file only if the destination is still vacant.
+#[cfg(not(target_family = "wasm"))]
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let temporary = path.with_file_name(format!(".ibis-new-{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&temporary)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| std::fs::hard_link(&temporary, path));
+    let _ = std::fs::remove_file(&temporary);
+    result
 }
 
 /// Write `bytes` to a new file next to `path`, then move it over `path`.
@@ -1194,6 +1300,17 @@ mod write_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn macro_save_never_replaces_a_file_created_after_destination_selection() {
+        let dir = folder("macro-create-only");
+        let path = dir.join("output.xlsx");
+        super::write_new(&path, b"other writer").unwrap();
+        assert!(super::write_new(&path, b"macro").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other writer");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1378,9 +1495,20 @@ mod protect_tests {
     /// the result opens again with the password.
     #[test]
     fn a_protected_package_opens_with_its_password() {
-        let package = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/editing/docx-report.docx")).expect("the sample");
+        // The public checkout does not ship the editing corpus. Exercise the
+        // same byte-for-byte round trip with a real DOCX from the format writer.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../test/editing/docx-report.docx");
+        let package = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ibis_formats::blank_file(ibis_formats::Kind::Document).expect("create DOCX")
+            }
+            Err(error) => panic!("reading {path}: {error}"),
+        };
         let locked = super::protect(&package, "ibis123").expect("random bytes from the OS");
         assert_ne!(locked, package);
+        let second = super::protect(&package, "ibis123").expect("fresh random bytes");
+        assert_ne!(second, locked);
         let opened = ibis_formats::decrypt(&locked, "ibis123").expect("opens with the password");
         assert_eq!(opened, package);
         assert!(ibis_formats::decrypt(&locked, "wrong").is_err());

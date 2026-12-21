@@ -438,7 +438,7 @@ pub(crate) fn the_filter_button_and_the_validation_arrow_of_a_right_to_left_shee
         let mut s = if rtl { right_to_left_sheet() } else { super::new_sheet() };
         s.size(1200., 800.);
         let sheet = s.with(|e, _| e.slide().id);
-        let filter = AutoFilter { range: CellRange { first_row: 0, first_column: 0, last_row: 3, last_column: 2 }, columns: Vec::new() };
+        let filter = AutoFilter { buttons: Default::default(), range: CellRange { first_row: 0, first_column: 0, last_row: 3, last_column: 2 }, columns: Vec::new() };
         s.update(move |e, _, cx| e.execute(vec![Command::Sheet(SheetCommand::SetAutoFilter { sheet, filter: Some(filter) })], cx));
         s.draw_once();
         s.draw_once();

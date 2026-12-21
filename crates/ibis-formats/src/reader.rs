@@ -1477,6 +1477,87 @@ pub(crate) fn fill_element<'d, 'i>(parent: Node<'d, 'i>) -> Option<Node<'d, 'i>>
     elements(parent).find(|n| crate::package::is_drawing_ns(n.tag_name().namespace()) && FILL_ELEMENTS.contains(&n.tag_name().name()))
 }
 
+/// Keep native group identities beside the already flattened drawing leaves.
+fn drawing_groups(
+    tree: Node,
+    namespace: &str,
+    paths: &HashMap<Vec<u32>, ibis_doc_model::ShapeId>,
+) -> Vec<ibis_doc_model::ShapeGroup> {
+    use ibis_doc_model::{GroupMember, ShapeGroup, ShapeId};
+
+    fn members(
+        parent: Node, namespace: &str, paths: &HashMap<Vec<u32>, ShapeId>,
+    ) -> Vec<GroupMember> {
+        const MC: &str = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+        const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+        let mut output = Vec::new();
+        for node in elements(parent) {
+            if node.has_tag_name((namespace, "grpSp")) {
+                let properties = namespace_child(node, namespace, "nvGrpSpPr")
+                    .and_then(|nv| namespace_child(nv, namespace, "cNvPr"));
+                let native_id = properties.and_then(|node| unqualified_attribute(node, "id")).unwrap_or("").to_owned();
+                let name = properties.and_then(|node| unqualified_attribute(node, "name")).unwrap_or("").to_owned();
+                let has_unmodelled_children = elements(node).any(|child| {
+                    child.has_tag_name((MC, "AlternateContent"))
+                        || (child.tag_name().namespace() == Some(namespace)
+                            && matches!(child.tag_name().name(), "sp" | "cxnSp" | "pic" | "graphicFrame" | "contentPart")
+                            && !paths.contains_key(&crate::xml::element_path(child)))
+                });
+                // The worksheet copy writer normalizes geometry already applied
+                // to the leaves. Group properties it cannot reproduce stay opaque.
+                let unsupported_worksheet_metadata = if namespace.ends_with("/spreadsheetDrawing") {
+                    let nonvisual = namespace_child(node, namespace, "nvGrpSpPr");
+                    let group_properties = namespace_child(node, namespace, "grpSpPr");
+                    node.attributes().len() != 0
+                        || nonvisual.is_some_and(|node| elements(node).any(|child| {
+                            match child.tag_name().name() {
+                                "cNvPr" => elements(child).next().is_some()
+                                    || child.attributes().any(|attr| !matches!(attr.name(), "id" | "name")),
+                                "cNvGrpSpPr" => elements(child).next().is_some() || child.attributes().len() != 0,
+                                _ => true,
+                            }
+                        }))
+                        || group_properties.is_some_and(|node| {
+                            node.attributes().len() != 0 || elements(node).any(|child| {
+                                match child.tag_name().name() {
+                                    "xfrm" => false,
+                                    "effectLst" => elements(child).any(|effect| effect.tag_name().name() != "softEdge"),
+                                    _ => true,
+                                }
+                            })
+                        })
+                } else {
+                    false
+                };
+                let soft_edge = namespace_child(node, namespace, "grpSpPr")
+                    .and_then(|node| namespace_child(node, DRAWING, "effectLst"))
+                    .and_then(|node| namespace_child(node, DRAWING, "softEdge"))
+                    .and_then(|node| unqualified_attribute(node, "rad"))
+                    .and_then(|radius| radius.parse::<i64>().ok())
+                    .filter(|&radius| radius > 0);
+                output.push(GroupMember::Group(Box::new(ShapeGroup {
+                    native_id, name,
+                    has_unmodelled_children: has_unmodelled_children || unsupported_worksheet_metadata,
+                    soft_edge,
+                    children: members(node, namespace, paths),
+                })));
+            } else if let Some(&id) = paths.get(&crate::xml::element_path(node)) {
+                output.push(GroupMember::Shape(id));
+            } else if node.has_tag_name((MC, "AlternateContent"))
+                && let Some(branch) = namespace_child(node, MC, "Choice").or_else(|| namespace_child(node, MC, "Fallback"))
+            {
+                output.extend(members(branch, namespace, paths));
+            }
+        }
+        output
+    }
+
+    members(tree, namespace, paths).into_iter().filter_map(|member| match member {
+        GroupMember::Group(group) => Some(*group),
+        GroupMember::Shape(_) => None,
+    }).collect()
+}
+
 impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
     fn slide(&mut self, ctx: &SlideCtx<'d, 'i, '_>, id: ibis_doc_model::SlideId) -> Slide {
         let mut slide = Slide::new(id);
@@ -1645,10 +1726,13 @@ impl<'p, 'd, 'i> Reader<'p, 'd, 'i> {
                 .and_then(|nv| child(nv, "cNvPr"))
                 .and_then(|c| attr_bool(c, "hidden"))
                 .unwrap_or(false);
-            // A hidden shape of the slide is read (選択ウィンドウ shows it), not drawn;
-            // hidden groups and frames, shapes in groups, and those of layouts
-            // and masters, are left out.
-            if hidden && !(level == Level::Slide && parent.tag_name().name() == "spTree" && matches!(node.tag_name().name(), "sp" | "cxnSp" | "pic")) {
+            // The worksheet drawing collection includes hidden shapes, as does the slide object list.
+            let regular_shape = matches!(node.tag_name().name(), "sp" | "cxnSp" | "pic");
+            let visible_in_object_list = level == Level::Slide && (
+                (parent.has_tag_name("spTree") && regular_shape)
+                || (ctx.slide.root.has_tag_name("wsDr") && (regular_shape || node.has_tag_name("graphicFrame")))
+            );
+            if hidden && !visible_in_object_list {
                 continue;
             }
             // Layout and master placeholders are templates, not content.
@@ -3513,7 +3597,6 @@ pub(crate) async fn read_xlsx_core(package: &Package<'_>, records: Option<&[Vec<
         .into_iter()
         .flat_map(|s| children(s, "sheet"))
         .enumerate()
-        .filter(|(_, s)| !matches!(attr(*s, "state"), Some("hidden" | "veryHidden")))
         .filter_map(|(index, s)| {
             let rel = attr_rid(s).and_then(|rid| main_rels.get(rid))?;
             (rel.kind == REL_WORKSHEET && !rel.external)
@@ -3679,6 +3762,8 @@ pub(crate) async fn read_xlsx_core(package: &Package<'_>, records: Option<&[Vec<
         let max_iterations = calc_pr.and_then(|p| attr(p, "maxIterations")).and_then(|s| s.parse::<u32>().ok()).unwrap_or(100);
         let max_change = calc_pr.and_then(|p| attr(p, "maxChange")).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.001);
         let mut workbook = ibis_doc_model::Workbook {
+            legacy_palette: sheet_colors.legacy_palette(),
+            is_add_in: package.part_has_content_type(&main, crate::save::XLAM_TYPE),
             compatibility_version,
             date1904: child(root, "workbookPr").and_then(|p| attr_bool(p, "date1904")).unwrap_or(false),
             default_style: styles.formats.first().map(|f| f.style.clone()),
@@ -3748,8 +3833,9 @@ pub(crate) async fn read_xlsx_core(package: &Package<'_>, records: Option<&[Vec<
         workbook.names = child(root, "definedNames")
             .into_iter()
             .flat_map(|d| children(d, "definedName"))
-            .filter_map(|d| {
+            .enumerate().filter_map(|(index,d)| {
                 Some(ibis_doc_model::DefinedName {
+                    source_index: Some(index),
                     name: attr(d, "name")?.to_string(),
                     sheet: attr_i64(d, "localSheetId").map(|i| i.max(0) as usize),
                     formula: ibis_calc::formula::books_by_name(&ibis_calc::formula::from_file(d.text().unwrap_or("")), &book_names),
@@ -3895,13 +3981,29 @@ pub(crate) async fn read_xlsx_core(package: &Package<'_>, records: Option<&[Vec<
         let sheet_root = doc.root_element();
         sheet.print_area = *print_area;
         name_external_books(&mut sheet, &book_names);
-        sheet.tab_color = child(sheet_root, "sheetPr").and_then(|p| child(p, "tabColor")).and_then(|c| sheet_colors.color(c));
+        if let Some(tab) = child(sheet_root, "sheetPr").and_then(|p| child(p, "tabColor")) {
+            sheet.tab_color = sheet_colors.color(tab);
+            sheet.tab_color_index = attr(tab, "indexed").and_then(|v| v.parse::<u8>().ok())
+                .filter(|i| (8..=63).contains(i)).map(|i| i - 7);
+        }
         let outline_pr = child(sheet_root, "sheetPr").and_then(|p| child(p, "outlinePr"));
         sheet.outline_summary_above = outline_pr.and_then(|p| attr_bool(p, "summaryBelow")) == Some(false);
         sheet.outline_summary_left = outline_pr.and_then(|p| attr_bool(p, "summaryRight")) == Some(false);
 
         // The sheet's drawing and the shapes over its charts.
         let sheet_rels = package.relationships(part)?;
+        sheet.data_consolidate = xlsx::read_data_consolidate(sheet_root, |id| {
+            let relation = sheet_rels.get(id)?;
+            if relation.external {
+                return Some(crate::xlsx_external::book_name(&relation.target));
+            }
+            package.relationships(&relation.target).ok()?.into_values()
+                .find(|rel| rel.external && rel.kind.ends_with("/externalLinkPath"))
+                .map(|rel| crate::xlsx_external::book_name(&rel.target))
+        });
+        sheet.print.header_footer.pictures = crate::save::xlsx::read_print_pictures(
+            &package, sheet_root, &sheet_rels, &mut presentation, &mut media,
+        );
         // The slicers on the sheet (their drawing places them below).
         let mut slicer_parts: Vec<&String> = sheet_rels.values().filter(|r| !r.external && r.kind.ends_with("/slicer")).map(|r| &r.target).collect();
         slicer_parts.sort();
@@ -3928,6 +4030,7 @@ pub(crate) async fn read_xlsx_core(package: &Package<'_>, records: Option<&[Vec<
                     target: attr_rid(h).and_then(|rid| sheet_rels.get(rid)).map(|r| r.target.clone()),
                     location: attr(h, "location").map(str::to_string),
                     tooltip: attr(h, "tooltip").map(str::to_string),
+                    display: attr(h, "display").map(str::to_string),
                 })
             })
             .collect();
@@ -4320,6 +4423,14 @@ pub(crate) async fn read_xlsx_core(package: &Package<'_>, records: Option<&[Vec<
                     }
                 }
                 let is_group_anchor = shape.has_tag_name("grpSp");
+                const XDR: &str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+                if shape.has_tag_name((XDR, "grpSp")) {
+                    let paths = slide.shapes[start_shapes..].iter().filter_map(|shape| {
+                        let source = reader.sources.shapes.get(&shape.id)?;
+                        (source.part == ctx.slide.name).then(|| (source.path.clone(), shape.id))
+                    }).collect();
+                    slide.groups.extend(drawing_groups(*anchor, XDR, &paths));
+                }
                 for s in &slide.shapes[start_shapes..] {
                     slide.shape_placements.insert(s.id, placement);
                     slide.shape_prints.insert(s.id, print);
@@ -4627,7 +4738,26 @@ pub(crate) async fn read_xlsx_core(package: &Package<'_>, records: Option<&[Vec<
             last_steps(&mut presentation, step);
         }
     }
-    let changed = presentation.slides.iter().zip(&before).map(|(now, was)| now != was).collect();
+    if let Some(workbook) = &mut presentation.workbook {
+        let workbook = std::sync::Arc::make_mut(workbook);
+        let hidden: HashMap<_, _> = workbook.sheets.iter().enumerate()
+            .filter(|(_, entry)| entry.state != ibis_doc_model::SheetState::Visible)
+            .filter_map(|(index, entry)| Some((entry.slide?, index)))
+            .collect();
+        let mut visible = Vec::with_capacity(presentation.slides.len() - hidden.len());
+        for canvas in std::mem::take(&mut presentation.slides) {
+            if let Some(&index) = hidden.get(&canvas.id) {
+                workbook.sheets[index].detach(canvas);
+            } else {
+                visible.push(canvas);
+            }
+        }
+        presentation.slides = visible;
+        if let Some(size) = presentation.slides.first().and_then(|sheet| sheet.size) {
+            presentation.slide_size = size;
+        }
+    }
+    let changed = presentation.slides.iter().map(|now| before.iter().find(|was| was.id == now.id) != Some(now)).collect();
     let map = make_map(chart_sources, xlsx_shape_sources);
     Ok((presentation, map, changed))
 }
@@ -5114,6 +5244,42 @@ fn read_media_nodes(slide_root: Node, native_ids: &std::collections::HashMap<Str
 #[cfg(test)]
 mod group_turn_tests {
     use super::{EmuRect, MAX_TURNS, Transform, Turn};
+
+    #[test]
+    fn nested_presentation_drawing_group_retains_its_native_members() {
+        use ibis_doc_model::{GroupMember, ShapeId};
+
+        let xml = roxmltree::Document::parse(r#"
+<p:spTree xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+    <p:grpSp>
+        <p:nvGrpSpPr><p:cNvPr id="13" name="Outer"/></p:nvGrpSpPr>
+        <p:grpSpPr><a:effectLst><a:softEdge rad="350"/></a:effectLst></p:grpSpPr>
+        <p:grpSp>
+            <p:nvGrpSpPr><p:cNvPr id="14" name="Inner"/></p:nvGrpSpPr>
+            <p:sp key="known"/>
+            <p:pic key="unknown"/>
+        </p:grpSp>
+        <p:sp key="sibling"/>
+    </p:grpSp>
+</p:spTree>
+"#).unwrap();
+        let tree = xml.root_element();
+        let shape_path = |name| {
+            let node = tree.descendants().find(|node| node.attribute("key") == Some(name)).unwrap();
+            crate::xml::element_path(node)
+        };
+        let paths = [(shape_path("known"), ShapeId(7)), (shape_path("sibling"), ShapeId(8))].into();
+        let groups = super::drawing_groups(tree, tree.tag_name().namespace().unwrap(), &paths);
+        let [outer] = groups.as_slice() else { panic!("expected outer group") };
+        assert_eq!((outer.native_id.as_str(), outer.name.as_str(), outer.soft_edge), ("13", "Outer", Some(350)));
+        let [GroupMember::Group(inner), GroupMember::Shape(ShapeId(8))] = outer.children.as_slice() else {
+            panic!("expected inner group followed by the sibling shape");
+        };
+        assert_eq!((inner.native_id.as_str(), inner.name.as_str()), ("14", "Inner"));
+        assert_eq!(inner.children, [GroupMember::Shape(ShapeId(7))]);
+        assert!(inner.has_unmodelled_children);
+    }
 
     fn turned(turn: Turn) -> Transform {
         let mut t = Transform::IDENTITY;

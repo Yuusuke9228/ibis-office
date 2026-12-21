@@ -4104,6 +4104,7 @@ impl FlowDocument {
 pub enum CustomPropertyValue {
     Text(String),
     Number(String),
+    Integer(i32),
     Bool(bool),
     DateTime(String),
 }
@@ -4113,6 +4114,8 @@ pub enum CustomPropertyValue {
 pub struct CustomProperty {
     pub name: String,
     pub value: CustomPropertyValue,
+    /// The source name recorded in the OOXML custom property linkTarget attribute.
+    pub link_target: Option<String>,
 }
 
 /// Core, extended and custom document properties (`docProps/core.xml`, `docProps/app.xml`, `docProps/custom.xml`).
@@ -6348,6 +6351,7 @@ impl FlowDocument {
                     .map(|p| match &p.value {
                         CustomPropertyValue::Text(s) => s.clone(),
                         CustomPropertyValue::Number(s) => s.clone(),
+                        CustomPropertyValue::Integer(n) => n.to_string(),
                         CustomPropertyValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
                         CustomPropertyValue::DateTime(s) => s.clone(),
                     })

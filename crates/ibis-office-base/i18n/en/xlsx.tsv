@@ -560,6 +560,98 @@ _xlsx.repeat-all-item-labels	Repeat All Item Labels
 _xlsx.for-empty-cells-show	For Empty Cells Show
 _xlsx.for-error-values-show	For Error Values Show
 _xlsx.apply-captions	Apply Captions
+xlsx.vba-editor	VBA Editor…
+xlsx.vba-title	VBA Editor
+xlsx.vba-dock-right	Dock Right
+xlsx.vba-float	Float Editor
+xlsx.vba-source	Source code
+xlsx.vba-procedure	Procedure
+xlsx.vba-go-to-procedure	Go to Procedure
+xlsx.vba-go-to-definition	Go to Definition (F12)
+xlsx.vba-debug-form-waiting	Waiting for the VBA UserForm
+xlsx.vba-debug-input-waiting	Waiting for InputBox.
+xlsx.vba-debug-message-waiting	Waiting for a MsgBox response.
+xlsx.vba-debug-file-dialog-waiting	Waiting for a file to be chosen.
+xlsx.vba-message-abort	Abort
+xlsx.vba-message-retry	Retry
+xlsx.vba-message-ignore	Ignore
+xlsx.vba-debug-expression	Expression using the paused procedure’s local variables
+xlsx.vba-debug-evaluate-expression	Evaluate expression
+xlsx.vba-debug-expression-too-long	The expression exceeds the debugger input limit.
+xlsx.vba-debug-toggle-expression-watch	Toggle Watch Expression
+xlsx.vba-debug-toggle-break-watch	Toggle Break When True
+xlsx.vba-debug-break-watch-added	The debugger will stop when this expression is true.
+xlsx.vba-debug-toggle-break-on-change-watch	Toggle Break When Value Changes
+xlsx.vba-debug-break-on-change-watch-added	The debugger will stop when this expression changes.
+xlsx.vba-debug-watch-removed	Watch removed
+xlsx.vba-debug-watch-limit	Up to 32 expressions can be watched.
+xlsx.vba-debug-run-until-expression	Run Until True
+xlsx.vba-debug-run-until-expression-changes	Run Until Value Changes
+xlsx.vba-debug-condition-met	Condition met: {expression}
+xlsx.vba-debug-condition-error	Condition {expression} raised an error: {error}
+xlsx.vba-project-explorer	Project Explorer
+xlsx.vba-project-documents	Workbook and Sheets
+xlsx.vba-project-standard	Modules
+xlsx.vba-project-classes	Class Modules
+xlsx.vba-project-forms	UserForms
+xlsx.vba-project-other	Other
+xlsx.vba-project-move-left	Move Explorer Left
+xlsx.vba-project-move-right	Move Explorer Right
+xlsx.vba-reset-workspace-layout	Reset Pane Layout
+xlsx.vba-properties	Properties
+xlsx.vba-property-name	Name
+xlsx.vba-property-kind	Type
+xlsx.vba-property-description	Description
+xlsx.vba-rename-module	Save renamed module in workbook copy
+xlsx.vba-save-module-description	Save description in workbook copy
+xlsx.vba-undock-pane	Undock
+xlsx.vba-redock-pane	Redock
+xlsx.vba-redock-at	Dock To…
+xlsx.vba-drag-to-dock	Drag to an editor edge to dock
+xlsx.vba-redock-left	Left
+xlsx.vba-redock-right	Right
+xlsx.vba-redock-top	Top
+xlsx.vba-redock-bottom	Bottom
+xlsx.vba-show-pane-window	Show Window
+xlsx.vba-show-workbook	Show Workbook
+xlsx.vba-export-source-module	Export Module Source
+xlsx.vba-import-source-module	Import Module into Copy
+xlsx.vba-module-exported	VBA module exported.
+xlsx.vba-application-input-invalid	Enter a value of the requested type.
+xlsx.vba-search-project	Find in VBA Project
+xlsx.vba-search-project-empty	No matches in the project.
+xlsx.vba-search-project-truncated	Showing the first 64 matches.
+xlsx.vba-form-toolbox	Add Control to Copy
+xlsx.vba-insert-module-copy	Modules in workbook copy
+xlsx.vba-remove-module-copy	Remove selected module in copy
+xlsx.vba-insert-standard-module	Standard Module
+xlsx.vba-insert-class-module	Class Module
+xlsx.vba-definition-not-found	No definition found for the identifier at the cursor.
+xlsx.vba-no-procedures	No procedures in this draft
+xlsx.vba-go-to-breakpoint	Go to Breakpoint
+xlsx.vba-no-breakpoints	No breakpoints in this draft
+xlsx.vba-output	Output
+xlsx.vba-ran	Execution finished.
+xlsx.vba-read-only	Macros cannot run in a read-only workbook.
+xlsx.vba-draft	Drafts in this window are kept in memory.
+xlsx.vba-addins	Excel add-ins
+xlsx.vba-addin-choose	Add workbook add-in…
+xlsx.vba-addin-registered	Add-in added to the Developer menu. Select it there to install it.
+xlsx.vba-addin-installed	Add-in installed
+xlsx.vba-addin-uninstalled	Add-in uninstalled
+xlsx.vba-addin-approve	Approve and install add-in
+xlsx.vba-addin-approve-detail	Allow macros in this saved file to run when the add-in loads? {file}
+xlsx.vba-record-start	Start Recording Macro
+xlsx.vba-record-relative	Record Macro with Relative References
+xlsx.vba-record-select-origin	Select the starting cell before recording with relative references.
+xlsx.vba-record-stop	Stop Macro Recording
+xlsx.vba-record-started	Recording cell edits and supported formatting in this workbook.
+xlsx.vba-record-added	The recorded macro was added to the VBA draft.
+xlsx.vba-record-empty	There were no cell edits to add to the VBA draft.
+xlsx.vba-record-limit	The recording exceeded its size limit. The VBA draft was kept intact.
+xlsx.vba-record-skipped	Unsupported parts of {count} commands or cell edits were skipped.
+xlsx.vba-record-invalid-draft	Could not add the recording. Fix the VBA draft and stop recording again. {error}
+xlsx.vba-record-debug-active	Stop the VBA debugger before starting or stopping a recording.
 xlsx.goal-seek	Goal Seek…
 goalseek.found	A solution was found that makes cell {formula} {target}: {cell} = {value}
 _xlsx.goal-seek	Goal Seek
@@ -2468,6 +2560,7 @@ _xlsx.col-headers-disabled	Column headers disabled
 _xlsx.pivot-style-applied	Applied PivotTable style "{style}"
 _xlsx.cannot-use-on-multiple-selections	That command cannot be used on multiple selections
 xlsx.selection.overlapping	That command cannot be used on selections that overlap
+xlsx.find-match-byte	Match character width
 xlsx.match-entire-cell	Match entire cell contents
 xlsx.find-all	Find All
 _xlsx.find-matches-count#one	{n} cell found
@@ -3287,3 +3380,265 @@ xlsx.ods-unkept.pivot-tables	PivotTables
 xlsx.xls-unkept.cells-out-of-range	cells past 65,536 rows or 256 columns
 xlsx.xls-unkept.sparklines	sparklines
 xlsx.xls-unkept.tables	tables
+xlsx.vba-view-form-designer	View form designer
+xlsx.vba-view-form-code	View code
+xlsx.vba-inspect	Edit Workbook VBA…
+xlsx.vba-inspect-source	VBA source (read-only)
+xlsx.vba-edit-source	VBA source
+xlsx.vba-show-completions	Completions
+xlsx.vba-find-code	Find code
+xlsx.vba-inspect-empty	This workbook has no VBA modules.
+xlsx.vba-inspect-error	Could not inspect the VBA project: {error}
+xlsx.vba-save-project-copy	Save XLSM Copy…
+xlsx.vba-save-add-in-copy	Save Excel Add-In Copy…
+xlsx.vba-project-copy-saved	Saved the workbook copy.
+xlsx.vba-add-form-copy	Add blank UserForm to copy
+xlsx.vba-events-enable	Enable workbook events
+xlsx.vba-events-disable	Disable workbook events
+xlsx.vba-events-enabled	VBA workbook events enabled for this window.
+xlsx.vba-banner-disabled	This workbook contains macros. Enable them if you trust the file.
+xlsx.vba-banner-enable-once	Enable Macros for This Session
+xlsx.vba-banner-enable-and-trust	Enable and Trust This Saved Version
+xlsx.vba-trust-saved-version	Enable events and trust this saved version
+xlsx.vba-trust-forget	Forget workbook trust
+xlsx.vba-trust-forgotten	Workbook trust was removed and events are disabled.
+xlsx.vba-trust-store-error	Workbook trust could not be saved or removed.
+xlsx.vba-trust-save-first	Save and reopen the VBA project before trusting this version.
+xlsx.vba-trust-saved	VBA events can run automatically when this exact workbook is reopened.
+xlsx.vba-form-match-required	Choose a list item or press Esc to restore the previous value.
+xlsx.vba-form-controls	UserForm controls
+xlsx.vba-form-position	Left and top (pt)
+xlsx.vba-form-move-control	Apply position
+xlsx.vba-form-insert-command-button	Add CommandButton and save a copy
+xlsx.vba-form-insert-label	Add Label and save a copy
+xlsx.vba-form-insert-text-box	Add TextBox and save a copy
+xlsx.vba-form-insert-combo-box	Add ComboBox and save a copy
+xlsx.vba-form-insert-list-box	Add ListBox and save a copy
+xlsx.vba-form-insert-frame	Add Frame and save a copy
+xlsx.vba-form-insert-multi-page	Add MultiPage and save a copy
+xlsx.vba-form-insert-image	Add Image and save a copy
+xlsx.vba-form-pick-image	Choose a picture and save a copy
+xlsx.vba-form-clear-image	Clear the picture and save a copy
+xlsx.vba-form-insert-tab-strip	Add TabStrip and save a copy
+xlsx.vba-form-tab-caption	Tab caption
+xlsx.vba-form-save-tab-control-tip	Save the tab’s ControlTipText in a copy
+xlsx.vba-form-tab-accelerator	Tab accelerator key
+xlsx.vba-form-control-accelerator	Accelerator key
+xlsx.vba-form-save-control-accelerator	Save accelerator key
+xlsx.vba-form-save-tab-accelerator	Save the tab accelerator to a copy
+xlsx.vba-form-tab-visible	Save tab visibility to a copy
+xlsx.vba-form-tab-enabled	Save tab enabled state to a copy
+xlsx.vba-form-tag	Tag
+xlsx.vba-form-control-tip-text	ControlTipText
+xlsx.vba-form-row-source	RowSource (local single-column range or name)
+xlsx.vba-form-save-row-source	Save RowSource to a copy…
+xlsx.vba-form-control-source	ControlSource (local single cell or name)
+xlsx.vba-form-save-control-source	Save ControlSource to a copy…
+xlsx.vba-form-save-site-text	Save the Tag and ControlTipText in a copy
+xlsx.vba-form-control-name	Control name
+xlsx.vba-form-rename-control	Rename and save a copy
+xlsx.vba-form-site-rename-note	After renaming, update the VBA references and event handler names that use this control.
+xlsx.vba-form-insert-into-frame	Add to selected Frame
+xlsx.vba-form-insert-into-page	Add to selected Page
+xlsx.vba-form-add-page	Add MultiPage Page
+xlsx.vba-form-remove-page	Remove Empty Page
+xlsx.vba-form-transition-effect	Page transition effect
+xlsx.vba-form-transition-period	Transition duration (ms)
+xlsx.vba-form-save-page-transition	Save Page Transition
+xlsx.vba-form-transition-period-invalid	Enter a whole number from 0 to 10000 milliseconds.
+xlsx.vba-form-edit-nested-control	Edit a control in this container
+xlsx.vba-form-save-nested-geometry	Save control geometry in a copy
+xlsx.vba-form-save-nested-flags	Save visibility and TabStop in a copy
+xlsx.vba-form-insert-spin-button	Add SpinButton and save a copy
+xlsx.vba-form-insert-scroll-bar	Add ScrollBar and save a copy
+xlsx.vba-form-insert-check-box	Add CheckBox and save a copy
+xlsx.vba-form-insert-option-button	Add OptionButton and save a copy
+xlsx.vba-form-insert-toggle-button	Add ToggleButton and save a copy
+xlsx.vba-form-control-caption	Control caption
+xlsx.vba-form-save-control-caption	Save control caption in a copy
+xlsx.vba-form-text-box-value	Initial TextBox text
+xlsx.vba-form-save-text-box-value	Save TextBox text in a copy
+xlsx.vba-form-input-locked	Locked
+xlsx.vba-form-font-family	Font family
+xlsx.vba-form-font-size	Font size (pt)
+xlsx.vba-form-font-save	Save font to workbook copy
+xlsx.vba-form-font-size-invalid	Enter a positive font size in points.
+xlsx.vba-form-input-auto-tab	AutoTab
+xlsx.vba-form-input-match-required	Match required
+xlsx.vba-form-input-maximum-length	Maximum length (0 for unlimited)
+xlsx.vba-form-input-save	Save text input settings in a copy
+xlsx.vba-form-input-length-invalid	Enter a maximum length from 0 through 2147483647.
+xlsx.vba-form-control-size	Control width and height (pt)
+xlsx.vba-form-tab-index	TabIndex {index}
+xlsx.vba-form-tab-earlier	Move earlier in tab order
+xlsx.vba-form-tab-later	Move later in tab order
+xlsx.vba-form-tab-order-changed	Tab order updated. Save a copy to apply it to a workbook.
+xlsx.vba-form-site-visible	Visible
+xlsx.vba-form-cycle-within	Keep Tab navigation inside this container
+xlsx.vba-form-site-tab-stop	Tab stop
+xlsx.vba-form-make-default-in-copy	Set as default button in copy
+xlsx.vba-form-clear-default-in-copy	Clear default button in copy
+xlsx.vba-form-make-cancel-in-copy	Set as cancel button in copy
+xlsx.vba-form-clear-cancel-in-copy	Clear cancel button in copy
+xlsx.vba-form-site-flags-changed	Control setting updated. Save a copy to apply it to a workbook.
+xlsx.vba-form-save-control-size	Save control size in a copy
+xlsx.vba-form-remove-control	Remove selected control and save a copy
+xlsx.vba-form-position-invalid	Enter a numeric Left and Top.
+xlsx.vba-form-position-changed	Control position updated. Save an XLSM copy to keep it.
+xlsx.vba-form-size	Form width and height (pt)
+xlsx.vba-form-resize	Apply form size
+xlsx.vba-form-size-invalid	Enter a numeric width and height.
+xlsx.vba-form-size-changed	Form size updated. Save an XLSM copy to keep it.
+xlsx.vba-form-show-modal	Show modally (save a copy)
+xlsx.vba-form-caption	Form caption
+xlsx.vba-form-rename-caption	Apply form caption
+xlsx.vba-form-caption-changed	Form caption updated. Save an XLSM copy to keep it.
+xlsx.vba-show-form	Show UserForm
+xlsx.vba-unload-hidden-form	Unload Hidden UserForm
+xlsx.vba-references	Show project references
+xlsx.vba-references-empty	No project references
+xlsx.vba-reference-name	Reference name
+xlsx.vba-reference-libid	Type library identifier (LIBID)
+xlsx.vba-reference-select	All references
+xlsx.vba-reference-add	Add reference to workbook copy
+xlsx.vba-reference-check-resolution	Check reference resolution
+xlsx.vba-reference-status-builtin	ibisOffice provides compatible members
+xlsx.vba-reference-status-registered	Local type library is registered
+xlsx.vba-reference-status-unavailable	No usable local registration for this version
+xlsx.vba-reference-status-platform	Windows type library resolution is unavailable here
+xlsx.vba-reference-status-invalid	Type library identity unavailable
+xlsx.vba-reference-status-external	External VBA project binding unavailable
+xlsx.vba-apply-event-drafts	Apply drafts to events
+xlsx.vba-event-drafts-applied	Applied the drafts and reset VBA variables for this event session.
+xlsx.vba-reference-remove	Remove reference from workbook copy
+xlsx.vba-reference-move-up	Move reference up in workbook copy
+xlsx.vba-reference-move-down	Move reference down in workbook copy
+xlsx.vba-reference-portable-enums	Browse built-in enum metadata for references
+xlsx.vba-reference-types	Browse registered Windows library types
+xlsx.vba-reference-type-name	Browse a selected library by Type, Type.Member, or Library.Type.Member. Search all references by Type, Library.Type, or Library.Type.Member.
+xlsx.vba-trace	Run with trace
+xlsx.vba-trace-call	Call
+xlsx.vba-trace-statement	Line
+xlsx.vba-trace-return	Return
+xlsx.vba-trace-error	Error {number}
+xlsx.vba-trace-truncated	Trace limit reached
+xlsx.vba-debug-copy	Debug in a copy
+xlsx.vba-debug-apply	Debug and apply workbook edits
+xlsx.vba-debug-applied	Workbook edits applied
+xlsx.vba-debug-apply-conflict	The workbook changed while debugging. The debug edits were discarded.
+xlsx.vba-debug-apply-disabled	Enable macros for this workbook to apply debug edits.
+xlsx.vba-debug-starting	Starting debugger
+xlsx.vba-debug-finished	Debug run finished
+xlsx.vba-debug-ended	Debug run ended
+xlsx.vba-debug-toggle-breakpoint	Toggle breakpoint
+xlsx.vba-debug-breakpoints	Breakpoint lines: {lines}
+xlsx.vba-debug-continue	Continue
+xlsx.vba-debug-into	Step Into
+xlsx.vba-debug-over	Step Over
+xlsx.vba-debug-out	Step Out
+xlsx.vba-debug-stop	Stop
+xlsx.vba-debug-break	Break
+xlsx.vba-debug-callers	Callers
+xlsx.vba-debug-suspended-caller	Suspended caller locals
+xlsx.vba-debug-call-stack	Call Stack
+xlsx.vba-debug-watch-local	Break on Local Change
+xlsx.vba-debug-watching	Watching {name}
+xlsx.vba-debug-clear-watch	Clear Local Watch
+xlsx.vba-debug-watch-changed	Watched local {name} changed.
+xlsx.vba-debug-set-next	Set Next Statement
+xlsx.vba-debug-run-to-cursor	Run to Cursor
+xlsx.vba-debug-show-execution	Show execution point
+xlsx.vba-debug-show-caller	Go to caller
+xlsx.vba-debug-invalid-next	Line {line} is outside the current procedure or cannot run from this state.
+xlsx.vba-project-check	Check project
+xlsx.vba-project-check-passed	The supported VBA syntax and type checks passed.
+xlsx.vba-format-code	Format VBA code
+xlsx.vba-wrap-lines	Wrap long lines
+xlsx.vba-unwrap-lines	Turn off line wrapping
+xlsx.vba-import-sql-schema	Load SQL or SQLite schema…
+xlsx.vba-clear-sql-schema	Clear SQL schema
+xlsx.vba-sql-schema-loaded	Loaded {count} tables for SQL completion.
+xlsx.vba-sqlite-invalid	Cannot read the SQLite schema. Check the selected database and access permissions.
+xlsx.vba-sql-schema-invalid	Select a UTF-8 SQL file up to 1 MB.
+xlsx.vba-sql-schema-empty	The SQL file contains no supported table definitions.
+xlsx.vba-form-column-heads	Column headings in copy
+xlsx.vba-form-enable-caption-wrap	Enable caption wrapping in copy
+xlsx.vba-form-disable-caption-wrap	Disable caption wrapping in copy
+xlsx.vba-form-focus-on-click-in-copy	Focus button on click in copy
+xlsx.vba-form-keep-focus-in-copy	Keep current focus on click in copy
+xlsx.vba-debug-change-on-copy	Debug Change event on copy
+xlsx.vba-debug-event-and-apply	Replay event and apply workbook edits
+xlsx.vba-debug-change-and-apply	Replay Change and apply workbook edits
+xlsx.vba-debug-selection-and-apply	Replay SelectionChange and apply workbook edits
+xlsx.vba-debug-calculate-and-apply	Replay Calculate and apply workbook edits
+xlsx.vba-debug-no-change-handler	The selected sheet has no Change handler.
+xlsx.vba-live-event-trace	Live event trace
+xlsx.vba-live-activate-next	Trace next Activate
+xlsx.vba-live-deactivate-next	Trace next Deactivate
+xlsx.vba-live-double-next	Trace next double-click
+xlsx.vba-live-right-next	Trace next right-click
+xlsx.vba-modal-resource	This modal run cannot transfer live objects or open resources. No workbook edits were applied.
+xlsx.vba-live-break-next	Break on next event
+xlsx.vba-live-break-step	Step…
+xlsx.vba-live-into	Step Into
+xlsx.vba-live-more	More…
+xlsx.vba-live-over	Step Over
+xlsx.vba-live-out	Step Out
+xlsx.vba-live-break-keys	Yes = Continue    No = Step    Cancel = Stop
+xlsx.vba-live-depth-keys	Yes = Step Into    No = More    Cancel = Stop
+xlsx.vba-live-return-keys	Yes = Step Over    No = Step Out    Cancel = Stop
+xlsx.vba-live-event-next	Trace live event
+xlsx.vba-live-event-pending	Waiting for event
+xlsx.vba-live-event-cancel	Cancel tracing
+xlsx.vba-live-event-cancelled	Live event tracing canceled.
+xlsx.vba-live-selection-next	Trace next SelectionChange
+xlsx.vba-live-calculate-next	Trace next Calculate
+xlsx.vba-live-selection-armed	Waiting for the next selection change with a handler.
+xlsx.vba-live-calculate-armed	Waiting for the next calculation with a handler.
+xlsx.vba-live-selection-trace	Live SelectionChange trace
+xlsx.vba-live-calculate-trace	Live Calculate trace
+xlsx.vba-live-change-trace-next	Trace next live Change
+xlsx.vba-live-change-trace-cancel	Cancel live Change trace
+xlsx.vba-live-change-trace-armed	The next worksheet edit with a Change handler will be traced as it runs.
+xlsx.vba-live-change-trace-cancelled	Live Change tracing canceled.
+xlsx.vba-live-change-trace	Live Change trace
+xlsx.vba-debug-event-on-copy	Debug event on copy
+xlsx.vba-debug-calculate-on-copy	Debug Calculate event on copy
+xlsx.vba-debug-no-calculate-handler	The selected sheet has no Calculate handler.
+xlsx.vba-debug-double-on-copy	Debug double-click on copy
+xlsx.vba-debug-right-on-copy	Debug right-click on copy
+xlsx.vba-debug-no-click-handler	No handler for this click event.
+xlsx.vba-debug-click-target	Select a cell on the target worksheet.
+xlsx.vba-debug-activate-on-copy	Debug Activate event on copy
+xlsx.vba-debug-no-activate-handler	The selected sheet has no Activate handler.
+xlsx.vba-debug-deactivate-on-copy	Debug Deactivate event on copy
+xlsx.vba-debug-no-deactivate-handler	The selected sheet has no Deactivate handler.
+xlsx.vba-debug-selection-on-copy	Debug SelectionChange event on copy
+xlsx.vba-debug-no-selection-handler	The selected sheet has no SelectionChange handler.
+xlsx.vba-debug-selection-target	Select cells on the worksheet before replaying SelectionChange.
+xlsx.vba-form-input-multiline	Multiple lines
+xlsx.vba-form-input-word-wrap	Wrap text
+xlsx.vba-form-input-enter-key	Enter inserts a new line
+xlsx.vba-form-input-tab-key	Tab inserts a tab character
+xlsx.vba-debug-book-open	Debug Workbook_Open on copy
+xlsx.vba-debug-book-activate	Debug Workbook_Activate on copy
+xlsx.vba-debug-book-deactivate	Debug Workbook_Deactivate on copy
+xlsx.vba-debug-new-sheet	Debug NewSheet on copy
+xlsx.vba-debug-before-delete	Debug SheetBeforeDelete on copy
+xlsx.vba-debug-before-close	Debug BeforeClose on copy
+xlsx.vba-live-new-sheet	Trace next NewSheet
+xlsx.vba-live-before-delete	Trace next SheetBeforeDelete
+xlsx.vba-live-before-close	Trace next BeforeClose
+xlsx.vba-debug-before-print	Debug BeforePrint on copy
+xlsx.vba-live-before-print	Trace next BeforePrint
+xlsx.vba-debug-before-save	Debug BeforeSave (SaveAsUI=False) on copy
+xlsx.vba-live-before-save	Trace next BeforeSave
+xlsx.vba-debug-after-save	Debug AfterSave (Success=True) on copy
+xlsx.vba-live-after-save	Trace next AfterSave
+xlsx.vba-debug-no-book-handler	The workbook has no handler for this event.
+xlsx.vba-debug-before-save-as	Debug BeforeSave (SaveAsUI=True) on copy
+xlsx.vba-debug-after-save-failed	Debug AfterSave (Success=False) on copy
+xlsx.vba-run-isolated	Run in fresh session and apply edits
+xlsx.vba-debug-no-delete-handler	No BeforeDelete or SheetBeforeDelete handler was found.
+xlsx.vba-project-symbols	Project symbols (Ctrl+Shift+O)
+xlsx.vba-project-word	Identifier (Shift+F12)

@@ -60,7 +60,7 @@ impl BaseEditor {
         let slide = self.current_slide;
         if self.split_panes().is_some() {
             self.wb_mut().panels.splits.remove(&slide);
-            if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::Split { sheet: slide, split: None })]) {
+            if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::Split { sheet: slide, split: None })], cx) {
                 log::warn!("un-splitting rejected: {err}");
             }
             return cx.notify();
@@ -88,7 +88,7 @@ impl BaseEditor {
             (column, row)
         };
         if sheet.frozen.is_some() {
-            if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::Freeze { sheet: slide, frozen: None })]) {
+            if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::Freeze { sheet: slide, frozen: None })], cx) {
                 log::warn!("unfreezing rejected: {err}");
             }
         }
@@ -97,7 +97,7 @@ impl BaseEditor {
         let main_lead = Point::default();
         let active_pane = (column >= at.0, row >= at.1);
         self.wb_mut().panels.splits.insert(slide, SplitPanes { at, shift, main_lead, active_pane });
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::Split { sheet: slide, split: Some(at) })]) {
+        if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::Split { sheet: slide, split: Some(at) })], cx) {
             log::warn!("splitting rejected: {err}");
         }
         cx.notify();
@@ -225,7 +225,7 @@ impl BaseEditor {
                     p.at = at;
                 }
             }
-            if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::Split { sheet: slide, split: new_split })]) {
+            if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::Split { sheet: slide, split: new_split })], cx) {
                 log::warn!("split removal rejected: {err}");
             }
             return cx.notify();
@@ -442,7 +442,7 @@ impl BaseEditor {
             self.wb_mut().panels.splits.remove(&slide);
         }
 
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::Split { sheet: slide, split: new_split })]) {
+        if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::Split { sheet: slide, split: new_split })], cx) {
             log::warn!("split move rejected: {err}");
         }
         cx.notify();

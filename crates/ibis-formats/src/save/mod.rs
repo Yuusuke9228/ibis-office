@@ -59,9 +59,16 @@ pub(crate) mod pptx_chart_ex;
 pub use pptx_new_chart::NewChartKind;
 
 #[derive(Clone)]
+pub(crate) enum NewChartPart {
+    Template(NewChartKind),
+    CopiedSheet(String),
+}
+
+#[derive(Clone)]
 pub(crate) struct NewChartEntry {
-    pub(crate) kind: NewChartKind,
+    pub(crate) part: NewChartPart,
     pub(crate) template: Option<ibis_doc_model::Chart>,
+    pub(crate) empty: bool,
     /// A chart of a sheet: where its series take their data from.
     pub(crate) refs: Vec<pptx_chart_data::SeriesRefs>,
     /// A chart pasted from chart `copy_of` of the file (a workbook's): saved as a copy of that chart's part, with the changes
@@ -104,6 +111,8 @@ use ibis_ooxml::Package;
 use ibis_ooxml::zip::{EntryMeta, Writer};
 
 use crate::{Error, Kind};
+
+pub(crate) const XLAM_TYPE: &str = "application/vnd.ms-excel.addin.macroEnabled.main+xml";
 
 /// Reject shapes unsupported by the new-shape writer before destructive edits.
 /// Successful serialization does not establish Office rendering fidelity.
@@ -492,6 +501,204 @@ impl Source {
         &self.package
     }
 
+    /// Identifies the exact imported package used to load a workbook's VBA project.
+    pub fn source_sha256(&self) -> Option<[u8; 32]> {
+        self.package.source_sha256()
+    }
+
+    /// Confirm that the original workbook can preserve a threaded comment edit.
+    pub fn verify_threaded_comment_update(
+        &self,
+        sheet: ibis_doc_model::SlideId,
+        updated: &[ibis_doc_model::ThreadedComment],
+        notes: &[ibis_doc_model::SheetComment],
+        geometry: &ibis_doc_model::Sheet,
+    ) -> Result<(), Error> {
+        let unavailable = || unsupported("元のスレッドコメントの更新");
+        let (SourceMap::Workbook(map), Some(book)) = (&self.map, &self.baseline.workbook) else {
+            return Err(unavailable());
+        };
+        let part = book.sheets.iter().zip(&map.sheet_parts)
+            .find_map(|(entry, part)| (entry.slide == Some(sheet)).then_some(part.as_deref()).flatten())
+            .ok_or_else(unavailable)?;
+        let baseline = self.baseline.slide(sheet)
+            .and_then(ibis_doc_model::sheet_calc::sheet_of_slide).ok_or_else(unavailable)?;
+        let updates = xlsx::threaded_document_updates(baseline, updated).ok_or_else(unavailable)?;
+        xlsx::threaded_placeholders::patch(&self.package, part, baseline, geometry, notes, &updates)?;
+        xlsx::patch_threaded_comments(&self.package, part, updates)?;
+        Ok(())
+    }
+
+    pub fn workbook_has_vba_project(&self) -> Result<bool, Error> {
+        self.workbook_vba_part().map(|part| part.is_some())
+    }
+
+    /// Read the embedded macro project through the workbook's relationship.
+    pub fn workbook_vba_project(&self, maximum: usize) -> Result<Option<Vec<u8>>, Error> {
+        Ok(self.workbook_vba_part()?
+            .map(|part| self.package.read_binary_limited(&part, maximum))
+            .transpose()?)
+    }
+
+    /// The VBA document-module name recorded in workbook.xml.
+    pub fn workbook_vba_code_name(&self) -> Result<Option<String>, Error> {
+        let SourceMap::Workbook(map) = &self.map else { return Ok(None); };
+        let document = self.package.xml(&map.workbook)?;
+        let Some(root) = document.root_element() else { return Ok(None); };
+        Ok(document.child(root, "workbookPr")
+            .and_then(|properties| document.attr_local(properties, "codeName"))
+            .map(str::to_owned))
+    }
+
+    /// Worksheet code names from sheetPr, keyed by original sheet identity.
+    pub fn worksheet_vba_code_names(&self) -> Result<Vec<(ibis_doc_model::SlideId, String)>, Error> {
+        let (SourceMap::Workbook(map), Some(workbook)) = (&self.map, self.baseline.workbook.as_ref()) else { return Ok(Vec::new()); };
+        let mut names = Vec::new();
+        for (sheet, part) in workbook.sheets.iter().zip(&map.sheet_parts) {
+            let (Some(slide), Some(part)) = (sheet.worksheet_id(), part) else { continue };
+            let document = self.package.xml(part)?;
+            if let Some(name) = document.root_element()
+                .and_then(|root| document.child(root, "sheetPr"))
+                .and_then(|properties| document.attr_local(properties, "codeName"))
+            {
+                names.push((slide, name.to_owned()));
+            }
+        }
+        Ok(names)
+    }
+
+    /// Save a copy with a replacement VBA project at the existing relationship target.
+    pub fn save_with_workbook_vba_project(
+        &self,
+        current: &Presentation,
+        project: Vec<u8>,
+        options: SaveOptions,
+    ) -> Result<Vec<u8>, Error> {
+        let part = self.workbook_vba_part()?
+            .ok_or_else(|| Error::new("The workbook has no embedded VBA project"))?;
+        if self.has_signature() || self.package.relationships(&part)?.iter().any(|relation| {
+            relation.kind.to_ascii_lowercase().contains("vbaprojectsignature")
+        }) {
+            return Err(Error::new("VBA editing would invalidate this workbook's digital signature"));
+        }
+        let mut edited = self.clone();
+        edited.package.set_bytes(&part, project);
+        if self.workbook_is_add_in()? {
+            let mut hidden = current.clone();
+            if let Some(book) = &mut hidden.workbook {
+                Arc::make_mut(book).window_hidden = true;
+            }
+            return edited.save(&hidden, options);
+        }
+        edited.save(current, options)
+    }
+
+    /// Save a macro-free XLSX as an XLSM with a newly generated workbook VBA project.
+    pub fn save_with_new_workbook_vba_project(
+        &self,
+        current: &Presentation,
+        create_project: impl FnOnce(&str, &[String]) -> Result<Vec<u8>, Error>,
+    ) -> Result<Vec<u8>, Error> {
+        self.save_new_workbook_vba(current, create_project, false)
+    }
+
+    /// Save a macro-free XLSX as an XLAM with a newly generated workbook VBA project.
+    pub fn save_with_new_workbook_vba_add_in(
+        &self,
+        current: &Presentation,
+        create_project: impl FnOnce(&str, &[String]) -> Result<Vec<u8>, Error>,
+    ) -> Result<Vec<u8>, Error> {
+        self.save_new_workbook_vba(current, create_project, true)
+    }
+
+    /// The workbook's OOXML MIME type from its primary part.
+    pub fn workbook_content_type(&self) -> Result<Option<String>, Error> {
+        let SourceMap::Workbook(map) = &self.map else {
+            return Ok(None);
+        };
+        Ok(self.package.content_type(&map.workbook)?)
+    }
+
+    /// Whether the main part is an Excel add-in regardless of the file name.
+    pub fn workbook_is_add_in(&self) -> Result<bool, Error> {
+        Ok(self.workbook_content_type()?.as_deref() == Some(XLAM_TYPE))
+    }
+
+    fn save_new_workbook_vba(
+        &self,
+        current: &Presentation,
+        create_project: impl FnOnce(&str, &[String]) -> Result<Vec<u8>, Error>,
+        add_in: bool,
+    ) -> Result<Vec<u8>, Error> {
+        const XLSX_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+        const XLSM_TYPE: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
+        if self.has_signature() || self.workbook_vba_part()?.is_some() {
+            return Err(Error::new("The workbook has a digital signature or already contains VBA"));
+        }
+        let options = SaveOptions::default();
+        let mut saved = open(self.save(current, options.clone())?)?.source;
+        let SourceMap::Workbook(map) = &saved.map else {
+            return Err(Error::new("A workbook is required"));
+        };
+        let workbook = map.workbook.clone();
+        if saved.package.content_type(&workbook)?.as_deref() != Some(XLSX_TYPE) {
+            return Err(Error::new("Creating a VBA project requires an XLSX workbook"));
+        }
+        let part = workbook.rsplit_once('/').map_or_else(
+            || "vbaProject.bin".to_owned(),
+            |(parent, _)| format!("{parent}/vbaProject.bin"),
+        );
+        if saved.package.contains(&part) {
+            return Err(Error::new("The workbook already has a VBA part"));
+        }
+        let workbook_name = xlsx::ensure_vba_code_name(
+            saved.package.xml_mut(&workbook)?, "workbookPr", "ThisWorkbook",
+        )?;
+        let mut names = Vec::new();
+        for sheet in map.sheet_parts.iter().flatten() {
+            let document = saved.package.xml_mut(sheet)?;
+            let Some(root) = document.root_element() else {
+                return Err(Error::new("The worksheet XML is empty"));
+            };
+            if document.local_name(root) != "worksheet" {
+                return Err(Error::new("The new VBA project requires worksheet document modules"));
+            }
+            names.push(xlsx::ensure_vba_code_name(document, "sheetPr", &format!("Sheet{}", names.len() + 1))?);
+        }
+        saved.package.set_bytes(&part, create_project(&workbook_name, &names)?);
+        saved.package.set_override(&part, "application/vnd.ms-office.vbaProject")?;
+        saved.package.set_override(&workbook, if add_in { XLAM_TYPE } else { XLSM_TYPE })?;
+        if add_in {
+            xlsx::set_add_in_window_visibility(&mut saved.package, &workbook, true)?;
+        }
+        saved.package.add_relationship(
+            &workbook,
+            "http://schemas.microsoft.com/office/2006/relationships/vbaProject",
+            "vbaProject.bin",
+            false,
+        )?;
+        Ok(saved.package.save(options)?)
+    }
+
+    fn workbook_vba_part(&self) -> Result<Option<String>, Error> {
+        const VBA_REL: &str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject";
+        let SourceMap::Workbook(map) = &self.map else {
+            return Ok(None);
+        };
+        let mut projects = self.package.relationships(&map.workbook)?
+            .into_iter()
+            .filter(|relationship| relationship.kind == VBA_REL);
+        let Some(project) = projects.next() else {
+            return Ok(None);
+        };
+        if projects.next().is_some() {
+            return Err(Error::new("Workbook has more than one VBA project relationship"));
+        }
+        let part = project.target_part(&map.workbook)
+            .ok_or_else(|| Error::new("Workbook VBA project has an external target"))?;
+        Ok(Some(part))
+    }
+
     pub fn kind(&self) -> Kind {
         self.kind
     }
@@ -756,8 +963,12 @@ impl Source {
         };
         let mut s = self.clone();
         let current_type = s.package.content_type(main_part)?.unwrap_or_default();
+        if current_type == XLAM_TYPE {
+            xlsx::set_add_in_window_visibility(&mut s.package, main_part, false)?;
+        }
         if let Some(plain) = current_type.contains("macroEnabled").then(|| {
             current_type
+                .replace(XLAM_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
                 .replace("application/vnd.ms-excel.sheet.macroEnabled.main+xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
                 .replace("application/vnd.ms-excel.template.macroEnabled.main+xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml")
                 .replace("application/vnd.ms-word.document.macroEnabled.main+xml", "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")
@@ -953,7 +1164,7 @@ impl Source {
             SourceMap::Workbook(map) => {
                 let chart_data = self.chart_data.lock().unwrap_or_else(|e| e.into_inner());
                 let new_charts = self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-                xlsx::write_changes(package, map, &self.baseline, current, &chart_data, &new_charts)?
+                xlsx::write_changes(package, &self.package, map, &self.baseline, current, &chart_data, &new_charts)?
             }
             SourceMap::Document(map) => {
                 let chart_data = self.chart_data.lock().unwrap_or_else(|e| e.into_inner());
@@ -1009,7 +1220,7 @@ impl Source {
         let mut changed = current.clone();
         changed.slides[index].shapes.push(ibis_doc_model::Shape { id, frame, rotation: 0, flip_h: false, flip_v: false, kind: ibis_doc_model::ShapeKind::Chart(Box::new(empty)), floating: None });
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: Vec::new(), copy_of: None, foreign: None });
+        lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: None, empty: false, refs: Vec::new(), copy_of: None, foreign: None });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let read = again.slides.get(index).and_then(|s| s.shapes.last()).cloned().ok_or_else(|| Error::new("新しいグラフを読み直せません"))?;
@@ -1020,7 +1231,7 @@ impl Source {
         })();
         match made {
             Ok((chart, shape)) => {
-                lock().insert(id, NewChartEntry { kind, template: Some(chart), refs: Vec::new(), copy_of: None, foreign: None });
+                lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: Some(chart), empty: false, refs: Vec::new(), copy_of: None, foreign: None });
                 Ok(shape)
             }
             Err(e) => {
@@ -1044,7 +1255,7 @@ impl Source {
             SourceMap::Document(_) => true,
         };
         if known {
-            charts.insert(copy, NewChartEntry { kind: NewChartKind::ClusteredColumn, template: None, refs: Vec::new(), copy_of: Some(original), foreign: None });
+            charts.insert(copy, NewChartEntry { part: NewChartPart::Template(NewChartKind::ClusteredColumn), empty: false, template: None, refs: Vec::new(), copy_of: Some(original), foreign: None });
         }
     }
 
@@ -1089,7 +1300,7 @@ impl Source {
     /// Chart `copy` was pasted from another file (`Source::foreign_chart` there): saving copies its part from that file.
     pub fn note_foreign_chart(&self, copy: ibis_doc_model::ShapeId, foreign: ForeignChart) {
         let mut charts = self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        charts.insert(copy, NewChartEntry { kind: NewChartKind::ClusteredColumn, template: None, refs: Vec::new(), copy_of: None, foreign: Some(foreign) });
+        charts.insert(copy, NewChartEntry { part: NewChartPart::Template(NewChartKind::ClusteredColumn), empty: false, template: None, refs: Vec::new(), copy_of: None, foreign: Some(foreign) });
     }
 
     /// Whether chart `id` was inserted (挿入 > グラフ) since the file was opened: only such a chart's changes can be saved.
@@ -1130,7 +1341,7 @@ impl Source {
         let ordinal = before.iter().position(|s| s.id == id).ok_or_else(|| Error::new("ここにはグラフを挿入できません"))?;
         changed.flow = Some(std::sync::Arc::new(doc));
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: Vec::new(), copy_of: None, foreign: None });
+        lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: None, empty: false, refs: Vec::new(), copy_of: None, foreign: None });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let mut read = Vec::new();
@@ -1143,7 +1354,7 @@ impl Source {
         })();
         match made {
             Ok((chart, shape)) => {
-                lock().insert(id, NewChartEntry { kind, template: Some(chart), refs: Vec::new(), copy_of: None, foreign: None });
+                lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: Some(chart), empty: false, refs: Vec::new(), copy_of: None, foreign: None });
                 Ok(shape)
             }
             Err(e) => {
@@ -1159,14 +1370,93 @@ impl Source {
     /// own. Written and read back for its look, then valued from the cells.
     /// Saving writes its chart part and the changes made to it since.
     pub fn new_sheet_chart(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>) -> Result<ibis_doc_model::Shape, Error> {
-        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, None)
+        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, None, false)
+    }
+
+    /// Prepare a new embedded worksheet chart without series or labels.
+    pub fn new_empty_sheet_chart(
+        &self,
+        current: &Presentation,
+        slide: ibis_doc_model::SlideId,
+        id: ibis_doc_model::ShapeId,
+        frame: ibis_doc_model::EmuRect,
+    ) -> Result<ibis_doc_model::Shape, Error> {
+        self.new_sheet_chart_rows(current, slide, id, frame, NewChartKind::ClusteredColumn, Vec::new(), None, true)
+    }
+
+    /// Prepare an embedded chart for same-workbook worksheet duplication.
+    /// A chart read from an XLSX carries its original chart part and drawing assets.
+    pub fn duplicate_sheet_chart(
+        &self,
+        original: ibis_doc_model::ShapeId,
+        shape: ibis_doc_model::ShapeId,
+        chart: &mut ibis_doc_model::Chart,
+        source_sheet: &str,
+        copy_sheet: &str,
+    ) -> Result<bool, Error> {
+        use ibis_doc_model::ShapeKind;
+
+        let unsupported = || Error::new("このグラフをシートと一緒に複製できません");
+        let SourceMap::Workbook(map) = &self.map else { return Err(unsupported()) };
+        let mut entries = self.new_charts.lock().unwrap_or_else(|error| error.into_inner());
+        let mut entry = if let Some(entry) = entries.get(&original) {
+            entry.clone()
+        } else {
+            let Some(part) = map.charts.iter().find(|source| source.shape == original) else {
+                // A model-backed PivotChart is serialized directly by the sheet writer.
+                return if chart.is_pivot_chart() { Ok(false) } else { Err(unsupported()) };
+            };
+            let visible = self.baseline.slides.iter();
+            let hidden = self.baseline.workbook.iter().flat_map(|book| &book.sheets)
+                .filter_map(|sheet| Some(&sheet.hidden.as_ref()?.detached_worksheet.as_ref()?.canvas));
+            let model = visible.chain(hidden).find_map(|slide| {
+                let ShapeKind::Chart(chart) = &slide.shape(original)?.kind else { return None };
+                Some(chart.as_ref().clone())
+            }).ok_or_else(unsupported)?;
+            NewChartEntry {
+                part: NewChartPart::CopiedSheet(part.chart.clone()), copy_of: None, foreign: None,
+                template: Some(model),
+                empty: false,
+                refs: Vec::new(),
+            }
+        };
+        let rename = |reference: &mut Option<String>| {
+            if let Some(reference) = reference {
+                *reference = ibis_calc::formula::rename_sheet(reference, source_sheet, copy_sheet);
+            }
+        };
+        for refs in &mut chart.cell_refs {
+            for reference in [&mut refs.name, &mut refs.categories, &mut refs.values, &mut refs.sizes] {
+                rename(reference);
+            }
+        }
+        if let Some(source) = &chart.ex_source
+            && let Some(mut updated) = source.0.rewrite_references(&|reference| {
+                ibis_calc::formula::rename_sheet(reference, source_sheet, copy_sheet)
+            })
+        {
+            updated.1 = source.1;
+            chart.ex_source = Some(updated);
+        }
+        for refs in &mut entry.refs {
+            for reference in [&mut refs.name, &mut refs.categories, &mut refs.values, &mut refs.sizes] {
+                rename(reference);
+            }
+        }
+        entries.insert(shape, entry);
+        Ok(true)
+    }
+
+    /// Discard a chart prepared during an edit that never entered the document's undo history.
+    pub fn discard_new_sheet_chart(&self, id: ibis_doc_model::ShapeId) {
+        self.new_charts.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
     }
 
     /// [`Source::new_sheet_chart`] for a picture of the chart (the 挿入 > グラフ menu's tiles): the workbook that is
     /// written and read back for the chart's look holds only the rows up to `last_row` of each sheet, so the cost
     /// follows the rows the picture shows and not the size of the sheets (#203). `refs` must lie within them.
     pub fn new_sheet_chart_preview(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: u32) -> Result<ibis_doc_model::Shape, Error> {
-        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, Some(last_row))
+        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, Some(last_row), false)
     }
 
     /// Forget the new chart `id` that `new_sheet_chart_preview` made (a picture that is made, drawn and not inserted: nothing is left of it in the source).
@@ -1174,7 +1464,7 @@ impl Source {
         self.new_charts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
 
-    fn new_sheet_chart_rows(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: Option<u32>) -> Result<ibis_doc_model::Shape, Error> {
+    fn new_sheet_chart_rows(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: Option<u32>, empty_chart: bool) -> Result<ibis_doc_model::Shape, Error> {
         if !matches!(self.map, SourceMap::Workbook(_)) {
             return Err(Error::new("ブックではありません"));
         }
@@ -1217,7 +1507,7 @@ impl Source {
         }
         changed.slides[index].shapes.push(ibis_doc_model::Shape { id, frame, rotation: 0, flip_h: false, flip_v: false, kind: ibis_doc_model::ShapeKind::Chart(Box::new(empty)), floating: None });
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: refs.clone(), copy_of: None, foreign: None });
+        lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: None, empty: empty_chart, refs: refs.clone(), copy_of: None, foreign: None });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let read = again.slides.get(index).and_then(|s| s.shapes.last()).cloned().ok_or_else(|| Error::new("新しいグラフを読み直せません"))?;
@@ -1238,7 +1528,7 @@ impl Source {
                         }
                     }
                 }
-                lock().insert(id, NewChartEntry { kind, template: Some(template), refs, copy_of: None, foreign: None });
+                lock().insert(id, NewChartEntry { part: NewChartPart::Template(kind), template: Some(template), empty: empty_chart, refs, copy_of: None, foreign: None });
                 Ok(ibis_doc_model::Shape { id, kind: ibis_doc_model::ShapeKind::Chart(Box::new(chart)), ..read })
             }
             Err(e) => {
@@ -1564,7 +1854,7 @@ impl Source {
             return Some(d);
         }
         if let Some(entry) = self.new_charts.lock().unwrap_or_else(|e| e.into_inner()).get(&shape)
-            && !entry.kind.is_chart_ex()
+            && !matches!(entry.part, NewChartPart::Template(kind) if kind.is_chart_ex())
         {
             return Some(entry.refs.clone());
         }

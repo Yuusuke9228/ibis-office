@@ -175,33 +175,68 @@ pub(crate) use super::chart_style::{CHART_STYLES,ChartStylePreset};
 pub(crate) use super::chart_insert::COLOR_PALETTES;
 
 /// The primary domain axis: category/date, or a scatter/bubble's horizontal value axis.
-pub(crate) fn category_axis(chart:&Chart)->Option<usize>{
-    let referenced=|i:usize|chart.groups.iter().any(|g|g.axes.contains(&chart.axes[i].id));
-    chart.axes.iter().enumerate().find(|(i,a)|!a.deleted&&a.kind==AxisKind::Category&&referenced(*i)).map(|(i,_)|i)
-        .or_else(||chart.axes.iter().position(|a|!a.deleted&&a.kind==AxisKind::Category))
-        .or_else(||chart.axes.iter().enumerate().find(|(i,a)|!a.deleted&&a.kind==AxisKind::Value&&matches!(a.side,Side::Bottom|Side::Top)&&referenced(*i)).map(|(i,_)|i))
+pub(crate) fn category_axis(chart: &Chart) -> Option<usize> {
+    category_axis_slot(chart, false)
 }
+
+pub(crate) fn category_axis_slot(chart: &Chart, include_deleted: bool) -> Option<usize> {
+    let referenced = |i: usize| chart.groups.iter().any(|g| g.axes.contains(&chart.axes[i].id));
+    let available = |axis: &ibis_doc_model::Axis| include_deleted || !axis.deleted;
+    chart.axes.iter().enumerate()
+        .find(|(i, axis)| available(axis) && axis.kind == AxisKind::Category && referenced(*i))
+        .map(|(i, _)| i)
+        .or_else(|| chart.axes.iter().position(|axis| available(axis) && axis.kind == AxisKind::Category))
+        .or_else(|| chart.axes.iter().enumerate().find(|(i, axis)| {
+            available(axis) && axis.kind == AxisKind::Value
+                && matches!(axis.side, Side::Bottom | Side::Top) && referenced(*i)
+        }).map(|(i, _)| i))
+}
+
 /// The primary range axis connected to the primary domain axis. Both scatter axes are Value.
-pub(crate) fn value_axis(chart:&Chart)->Option<usize>{
-    let domain=category_axis(chart);
-    let domain_id=domain.map(|i|chart.axes[i].id);
-    let horizontal_values=domain.is_some_and(|i|matches!(chart.axes[i].side,Side::Left|Side::Right));
-    let orientation=|a:&ibis_doc_model::chart::Axis|if horizontal_values{matches!(a.side,Side::Bottom|Side::Top)}else{matches!(a.side,Side::Left|Side::Right)};
-    let connected=|a:&ibis_doc_model::chart::Axis|domain_id.is_some_and(|id|a.cross_axis_id==Some(id)||chart.groups.iter().any(|g|g.axes.contains(&id)&&g.axes.contains(&a.id)));
-    chart.axes.iter().enumerate().filter(|(i,a)|Some(*i)!=domain&&!a.deleted&&a.kind==AxisKind::Value)
-        .max_by_key(|(_,a)| (connected(a),orientation(a),matches!(a.side,Side::Left|Side::Bottom)))
-        .map(|(i,_)|i)
+pub(crate) fn value_axis(chart: &Chart) -> Option<usize> {
+    value_axis_slot(chart, false)
 }
+
+pub(crate) fn value_axis_slot(chart: &Chart, include_deleted: bool) -> Option<usize> {
+    let domain = category_axis_slot(chart, include_deleted);
+    let domain_id = domain.map(|i| chart.axes[i].id);
+    let horizontal_values = domain.is_some_and(|i| matches!(chart.axes[i].side, Side::Left | Side::Right));
+    let orientation = |axis: &ibis_doc_model::Axis| {
+        matches!(axis.side, Side::Bottom | Side::Top) == horizontal_values
+    };
+    let connected = |axis: &ibis_doc_model::Axis| domain_id.is_some_and(|id| {
+        axis.cross_axis_id == Some(id)
+            || chart.groups.iter().any(|group| group.axes.contains(&id) && group.axes.contains(&axis.id))
+    });
+    chart.axes.iter().enumerate()
+        .filter(|(i, axis)| Some(*i) != domain && (include_deleted || !axis.deleted) && axis.kind == AxisKind::Value)
+        .max_by_key(|(_, axis)| (connected(axis), orientation(axis), matches!(axis.side, Side::Left | Side::Bottom)))
+        .map(|(i, _)| i)
+}
+
 /// A second range axis, excluding the scatter/bubble's primary X/domain axis.
-pub(crate) fn secondary_value_axis(chart:&Chart)->Option<usize>{
-    let primary=value_axis(chart)?;let domain=category_axis(chart);
-    let vertical=matches!(chart.axes[primary].side,Side::Left|Side::Right);
-    chart.axes.iter().enumerate().find(|(i,a)|*i!=primary&&Some(*i)!=domain&&!a.deleted&&a.kind==AxisKind::Value&&matches!(a.side,Side::Left|Side::Right)==vertical).map(|(i,_)|i)
+pub(crate) fn secondary_value_axis(chart: &Chart) -> Option<usize> {
+    secondary_value_axis_slot(chart, false)
+}
+
+pub(crate) fn secondary_value_axis_slot(chart: &Chart, include_deleted: bool) -> Option<usize> {
+    let primary = value_axis_slot(chart, include_deleted)?;
+    let domain = category_axis_slot(chart, include_deleted);
+    let vertical = matches!(chart.axes[primary].side, Side::Left | Side::Right);
+    chart.axes.iter().enumerate().find(|(i, axis)| {
+        *i != primary && Some(*i) != domain && (include_deleted || !axis.deleted)
+            && axis.kind == AxisKind::Value
+            && matches!(axis.side, Side::Left | Side::Right) == vertical
+    }).map(|(i, _)| i)
 }
 
 /// The chart's series axis (for 3D charts), by index.
 pub(crate) fn series_axis(chart: &Chart) -> Option<usize> {
-    chart.axes.iter().position(|a| a.kind == AxisKind::Series && !a.deleted)
+    series_axis_slot(chart, false)
+}
+
+pub(crate) fn series_axis_slot(chart: &Chart, include_deleted: bool) -> Option<usize> {
+    chart.axes.iter().position(|axis| axis.kind == AxisKind::Series && (include_deleted || !axis.deleted))
 }
 
 fn number_field(n: Option<Number>) -> String {
@@ -1454,6 +1489,9 @@ impl BaseEditor {
                         series.marker = None;
                     } else if let Some(m) = series.marker.as_mut() {
                         m.symbol = symbol;
+                        if let Some(source) = &mut m.source {
+                            source.symbol = Some(symbol.into());
+                        }
                         if m.size == 0 {
                             m.size = 5;
                         }

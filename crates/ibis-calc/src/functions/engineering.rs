@@ -465,7 +465,10 @@ fn besselk(x: f64, n: i32) -> Result<f64, CellError> {
         return Ok(0.0);
     }
     let k0 = if x <= 2.0 {
-        -(x / 2.0).ln() * bessi0(x) + poly(&[-0.57721566, 0.42278420, 0.23069756, 0.03488590, 0.00262698, 0.00010750, 0.00000740], x * x / 4.0)
+        // Keep the rounded coefficient from the fitted polynomial.
+        #[expect(clippy::approx_constant, reason = "coefficient of the Bessel K0 approximation polynomial")]
+        const K0_OFFSET: f64 = -0.57721566;
+        -(x / 2.0).ln() * bessi0(x) + poly(&[K0_OFFSET, 0.42278420, 0.23069756, 0.03488590, 0.00262698, 0.00010750, 0.00000740], x * x / 4.0)
     } else {
         (-x).exp() / x.sqrt() * poly(&[1.25331414, -0.07832358, 0.02189568, -0.01062446, 0.00587872, -0.00251540, 0.00053208], 2.0 / x)
     };

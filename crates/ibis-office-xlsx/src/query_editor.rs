@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use crate::shell::chrome::SidebarPanel;
 use crate::shell::editor::BaseEditor;
 use crate::query_ops::{self, Kind, QOp, Values, TABS};
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState, InputState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -60,7 +60,7 @@ pub(crate) struct QueryEditor {
     pub(crate) message: String,
     pub(crate) ui: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, Bounds<Pixels>>>>,
     /// The M code in the 詳細エディター, edited as text (GitHub issue #173) and read back into the steps by 適用.
-    pub(crate) code: Entity<TextareaState>,
+    pub(crate) code: Entity<EditorState>,
     /// The scroll of the applied steps' pane (GitHub issue #172: with many steps the lower ones were out of reach).
     pub(crate) steps_scroll: ScrollHandle,
 }
@@ -564,6 +564,10 @@ impl BaseEditor {
 
     fn open_query_editor_with_source(&mut self, query: Query, source: QTable, window: &mut Window, cx: &mut Context<Self>) {
         let parameters = self.presentation().workbook.as_ref().map(|w| w.query_parameters.clone()).unwrap_or_default();
+        #[cfg(not(target_family = "wasm"))]
+        let completion = std::rc::Rc::new(crate::query_m_highlighting::SqlCompletions(
+            crate::vba_inspector::embedded_sql::workbook_table_schema(self.presentation()).into(),
+        ));
         let name = input(&query.name, "", window, cx);
         let editor = QueryEditor {
             slide: self.current_slide,
@@ -582,7 +586,18 @@ impl BaseEditor {
             parameter_value: input("", "", window, cx),
             message: String::new(),
             ui: Default::default(),
-            code: cx.new(|cx| TextareaState::new(window, cx)),
+            code: cx.new(|cx| {
+                let mut editor = EditorState::new(window, cx).language("power-query-m").line_number(true);
+                editor.set_highlighter_factory(
+                    crate::code_highlighting::factory("power-query-m", crate::query_m_highlighting::spans),
+                    cx,
+                );
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    editor.lsp_mut().completion_provider = Some(completion);
+                }
+                editor
+            }),
             steps_scroll: ScrollHandle::new(),
         };
         let state = self.wb_mut();
@@ -1236,7 +1251,13 @@ impl BaseEditor {
                 side = side
                     .child(div().font_weight(FontWeight::BOLD).child(text("query.advanced-editor")))
                     .child(div().text_size(px(12.)).child(text("query.code-note")))
-                    .child(div().flex_1().min_h_0().flex().flex_col().child(mark_div("code-text".into(), crate::shell::chrome::text_area_field_fill(&ed.code).tab_indents().into_any_element()).flex_1().min_h_0().flex().flex_col()));
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(mark_div(
+                        "code-text".into(),
+                        Editor::new(&ed.code)
+                            .aria_label(text("query.advanced-editor"))
+                            .h(relative(1.))
+                            .into_any_element(),
+                    ).flex_1().min_h_0().flex().flex_col()));
                 side_footer = Some(
                     crate::shell::chrome::action_bar_host(crate::shell::chrome::action_bar().action(mark_action(
                         "code-apply".into(),

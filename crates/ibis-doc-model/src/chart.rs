@@ -356,6 +356,8 @@ pub struct PointLabel {
     pub show_percent: Option<bool>,
     pub show_category: Option<bool>,
     pub show_series_name: Option<bool>,
+    pub show_legend_key: Option<bool>,
+    pub show_bubble_size: Option<bool>,
     /// Moved from its automatic position, in 100 000ths of the chart frame.
     pub offset: (i32, i32),
     /// Fixed text, with fields for the value and the like.
@@ -372,6 +374,9 @@ pub struct DataLabels {
     pub show_percent: bool,
     pub show_category: bool,
     pub show_series_name: bool,
+    pub show_legend_key: bool,
+    pub show_bubble_size: bool,
+    pub show_leader_lines: Option<bool>,
     /// The text between the parts of a label (`c:separator`); `None` is ", ".
     pub separator: Option<String>,
     pub position: Option<LabelPosition>,
@@ -396,6 +401,47 @@ pub enum MarkerSymbol {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkerSourceSymbol {
     Auto, Circle, Dash, Diamond, Dot, None, Picture, Plus, Square, Star, Triangle, Cross,
+}
+
+impl MarkerSourceSymbol {
+    pub fn as_ooxml_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Circle => "circle",
+            Self::Dash => "dash",
+            Self::Diamond => "diamond",
+            Self::Dot => "dot",
+            Self::None => "none",
+            Self::Picture => "picture",
+            Self::Plus => "plus",
+            Self::Square => "square",
+            Self::Star => "star",
+            Self::Triangle => "triangle",
+            Self::Cross => "x",
+        }
+    }
+
+    pub fn rendering_symbol(self) -> MarkerSymbol {
+        match self {
+            Self::None => MarkerSymbol::None,
+            Self::Square => MarkerSymbol::Square,
+            Self::Diamond => MarkerSymbol::Diamond,
+            Self::Triangle => MarkerSymbol::Triangle,
+            _ => MarkerSymbol::Circle,
+        }
+    }
+}
+
+impl From<MarkerSymbol> for MarkerSourceSymbol {
+    fn from(symbol: MarkerSymbol) -> Self {
+        match symbol {
+            MarkerSymbol::None => Self::None,
+            MarkerSymbol::Circle => Self::Circle,
+            MarkerSymbol::Square => Self::Square,
+            MarkerSymbol::Diamond => Self::Diamond,
+            MarkerSymbol::Triangle => Self::Triangle,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -604,10 +650,22 @@ impl Default for ErrorBars {
     }
 }
 
+/// The literal storage of category labels in a chart part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CategoryLiterals {
+    Text,
+    Numbers {
+        values: Vec<Option<Number>>,
+        format: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Series {
     pub name: String,
     pub categories: Vec<String>,
+    /// The literal representation, separate from the formatted category labels.
+    pub literal_categories: Option<CategoryLiterals>,
     pub values: Vec<Option<Number>>,
     /// Number format code of the values.
     pub format: String,
@@ -649,6 +707,8 @@ pub struct ChartGroup {
     pub kind: ChartType,
     pub of_pie: Option<OfPieSettings>,
     pub grouping: Grouping,
+    /// The default marker setting of a 2D line group (c:marker).
+    pub line_markers: Option<bool>,
     pub series: Vec<Series>,
     /// Ids of the category and value axes, in the file's order.
     pub axes: Vec<u32>,
@@ -824,6 +884,8 @@ pub struct Axis {
     /// The number format follows the cells the chart plots (`c:numFmt sourceLinked="1"`): `format` is then the first series' value cells' format
     /// (`chart_refresh::linked_axis_formats` puts it there on loading and after each edit), and the file's `formatCode` is only what the writer last saw.
     pub source_linked: bool,
+    /// The axis's explicitly recorded OOXML source-link flag.
+    pub format_source_linked: Option<bool>,
     pub show_labels: bool,
     /// Labels sit at the far end of the crossing axis (`tickLblPos="high"`),
     /// such as on the right of a chart for a vertical value axis.

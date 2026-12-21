@@ -74,17 +74,19 @@ fn strip_prefixes(word: &str) -> &str {
     }
 }
 
-/// Strip whitespace outside string literals for Excel OpenXML compatibility.
+/// Strip whitespace outside string literals and quoted names for Excel OpenXML compatibility.
 // limit-ok: sized by the array or the text already held (the cells of the file or of a range), not by a number in an argument
 pub fn strip_formula_spaces(formula: &str) -> String {
     let mut out = String::with_capacity(formula.len());
-    let mut in_str = false;
+    let mut quote = None;
     for c in formula.chars() {
-        if c == '"' {
-            in_str = !in_str;
+        if quote.is_some() || !c.is_whitespace() {
             out.push(c);
-        } else if in_str || !c.is_whitespace() {
-            out.push(c);
+        }
+        match quote {
+            Some(open) if c == open => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => {}
         }
     }
     out
@@ -286,6 +288,38 @@ fn takes_functions(tokens: &[lexer::Spanned], i: usize) -> bool {
         }
     }
     false
+}
+
+/// Translate built-in call names in formula text with invariant separators.
+/// Qualified calls and procedure parameters may be workbook-defined functions.
+pub fn rewrite_builtin_calls<'a>(
+    formula: &str,
+    mut translate: impl FnMut(&str) -> Option<&'a str>,
+) -> String {
+    let (prefix, text) = formula.strip_prefix('=').map_or(("", formula), |text| ("=", text));
+    let Ok(tokens) = tokenize(text) else {
+        return formula.to_string();
+    };
+    let (parameters, _) = lambda_parameters(&tokens);
+    let mut output = String::with_capacity(formula.len());
+    output.push_str(prefix);
+    let mut at = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        let Token::Word(word) = &token.token else { continue };
+        if tokens.get(index + 1).map(|next| &next.token) != Some(&Token::LParen)
+            || index.checked_sub(1).is_some_and(|before| matches!(tokens[before].token, Token::Sheet { .. }))
+            || parameters.iter().any(|parameter| parameter.eq_ignore_ascii_case(word))
+        {
+            continue;
+        }
+        if let Some(translated) = translate(word) {
+            output.push_str(&text[at..token.start]);
+            output.push_str(translated);
+            at = token.end;
+        }
+    }
+    output.push_str(&text[at..]);
+    output
 }
 
 /// Rewrite only parser-recognised @ operators, never @ inside strings or table brackets.
@@ -562,6 +596,20 @@ pub fn transpose(formula: &str, from_row: u32, from_column: u32, row: u32, colum
 /// rest of the text is kept as written.
 // limit-ok: sized by the array or the text already held (the cells of the file or of a range), not by a number in an argument
 pub fn rewrite_references(formula: &str, mut f: impl FnMut(&AreaRef) -> Option<AreaRef>) -> String {
+    rewrite_reference_text(formula, |area, out| match f(area) {
+        Some(new) => out.push_str(&write_reference(&new)),
+        None => {
+            // The sheet stays (`Sheet1!#REF!`), as Excel writes it; a
+            // workbook that is gone does not (its number would mean another).
+            if let Some(s) = area.sheet.as_ref().filter(|s| s.book.is_none()) {
+                out.push_str(&sheet_prefix(s));
+            }
+            out.push_str("#REF!");
+        }
+    })
+}
+
+fn rewrite_reference_text(formula: &str, mut write: impl FnMut(&AreaRef, &mut String)) -> String {
     let Ok(tokens) = tokenize(formula) else { return formula.to_string() };
     let mut out = String::with_capacity(formula.len());
     let mut at = 0;
@@ -611,22 +659,286 @@ pub fn rewrite_references(formula: &str, mut f: impl FnMut(&AreaRef) -> Option<A
         };
         area.sheet = sheet;
         out.push_str(&formula[at..tokens[start].start]);
-        match f(&area) {
-            Some(new) => out.push_str(&write_reference(&new)),
-            None => {
-                // The sheet stays (`Sheet1!#REF!`), as Excel writes it; a
-                // workbook that is gone does not (its number would mean another).
-                if let Some(s) = area.sheet.as_ref().filter(|s| s.book.is_none()) {
-                    out.push_str(&sheet_prefix(s));
-                }
-                out.push_str("#REF!");
-            }
-        }
+        write(&area, &mut out);
         at = tokens[next - 1].end;
         i = next;
     }
     out.push_str(&formula[at..]);
     out
+}
+
+/// Convert A1 references in a formula to R1C1, using the zero-based anchor for relative references.
+pub fn formula_to_r1c1(formula: &str, anchor: Option<(u32, u32)>) -> Option<String> {
+    use std::fmt::Write as _;
+
+    let mut valid = true;
+    let converted = rewrite_reference_text(formula, |area, out| {
+        if let Some(sheet) = &area.sheet {
+            out.push_str(&sheet_prefix(sheet));
+        }
+        let mut corner = |corner: Corner, out: &mut String| {
+            let mut write_axis = |axis, index, fixed, base| {
+                out.push(axis);
+                if fixed {
+                    let _ = write!(out, "{}", index + 1);
+                } else if let Some(base) = base {
+                    let difference = i64::from(index) - i64::from(base);
+                    if difference != 0 {
+                        let _ = write!(out, "[{difference}]");
+                    }
+                } else {
+                    valid = false;
+                }
+            };
+            if !area.whole_columns {
+                write_axis('R', corner.row, corner.row_fixed, anchor.map(|(row, _)| row));
+            }
+            if !area.whole_rows {
+                write_axis('C', corner.column, corner.column_fixed, anchor.map(|(_, column)| column));
+            }
+        };
+        corner(area.start, out);
+        if !area.is_cell() {
+            out.push(':');
+            corner(area.end, out);
+        }
+    });
+    valid.then_some(converted)
+}
+
+/// Convert a single R1C1 reference or range to A1 notation.
+pub fn r1c1_reference_to_a1(reference: &str, anchor: Option<(u32, u32)>) -> Option<String> {
+    convert_r1c1_reference(reference, anchor, false)
+}
+
+fn convert_r1c1_reference(reference: &str, anchor: Option<(u32, u32)>, wrap_offsets: bool) -> Option<String> {
+    let (sheet, body) = reference.rsplit_once('!').map_or((None, reference), |(sheet, body)| (Some(sheet), body));
+    let endpoint = |text: &str| {
+        let upper = text.to_ascii_uppercase();
+        let mut corner = Corner { row: 0, column: 0, row_fixed: false, column_fixed: false };
+        let (mut rest, whole_columns) = if let Some(row) = upper.strip_prefix('R') {
+            let (index, fixed, rest) = r1c1_axis(row, anchor.map(|point| point.0), MAX_ROW, wrap_offsets)?;
+            corner.row = index;
+            corner.row_fixed = fixed;
+            (rest, false)
+        } else {
+            (upper.as_str(), true)
+        };
+        let whole_rows = rest.is_empty() && !whole_columns;
+        if !whole_rows {
+            let (index, fixed, remaining) = r1c1_axis(rest.strip_prefix('C')?, anchor.map(|point| point.1), MAX_COLUMN, wrap_offsets)?;
+            corner.column = index;
+            corner.column_fixed = fixed;
+            rest = remaining;
+        }
+        rest.is_empty().then_some((corner, whole_columns, whole_rows))
+    };
+    let (start, end) = body.split_once(':').unwrap_or((body, body));
+    let (start, whole_columns, whole_rows) = endpoint(start)?;
+    let (mut end, end_whole_columns, end_whole_rows) = endpoint(end)?;
+    if (whole_columns, whole_rows) != (end_whole_columns, end_whole_rows) {
+        return None;
+    }
+    if whole_columns { end.row = MAX_ROW; }
+    if whole_rows { end.column = MAX_COLUMN; }
+    let address = write_reference(&AreaRef { sheet: None, start, end, whole_columns, whole_rows });
+    Some(match sheet {
+        Some(sheet) => format!("{sheet}!{address}"),
+        None => address,
+    })
+}
+
+fn r1c1_axis(text: &str, anchor: Option<u32>, maximum: u32, wrap_offsets: bool) -> Option<(u32, bool, &str)> {
+    let (value, fixed, rest) = r1c1_axis_part(text)?;
+    let index = if fixed {
+        value.checked_sub(1)?
+    } else if wrap_offsets {
+        // Assigning FormulaR1C1 crosses from the first row or column to the last.
+        let length = i64::from(maximum) + 1;
+        (i64::from(anchor?) + value.rem_euclid(length)).rem_euclid(length)
+    } else {
+        i64::from(anchor?).checked_add(value)?
+    };
+    let index = u32::try_from(index).ok().filter(|index| *index <= maximum)?;
+    Some((index, fixed, rest))
+}
+
+fn r1c1_axis_part(text: &str) -> Option<(i64, bool, &str)> {
+    if let Some(offset) = text.strip_prefix('[') {
+        let (offset, rest) = offset.split_once(']')?;
+        return Some((offset.parse().ok()?, false, rest));
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return Some((0, false, text));
+    }
+    Some((text[..digits].parse().ok()?, true, &text[digits..]))
+}
+
+fn r1c1_endpoint_parts(text: &str, [row, column]: [char; 2]) -> Option<(bool, Option<usize>)> {
+    let upper = text.to_ascii_uppercase();
+    let (has_row, rest) = if let Some(row) = upper.strip_prefix(row) {
+        let (_, _, rest) = r1c1_axis_part(row)?;
+        if rest.is_empty() {
+            return Some((true, None));
+        }
+        (true, rest)
+    } else {
+        (false, upper.as_str())
+    };
+    rest.strip_prefix(column)
+        .and_then(r1c1_axis_part)
+        .filter(|(_, _, tail)| tail.is_empty())
+        .map(|_| (has_row, Some(upper.len() - rest.len())))
+}
+
+fn r1c1_endpoint_at(
+    formula: &str,
+    tokens: &[lexer::Spanned],
+    index: usize,
+    letters: [char; 2],
+) -> Option<(usize, usize)> {
+    let first = tokens.get(index)?;
+    if !matches!(&first.token, Token::Word(word) if word.starts_with(|unit: char| letters.contains(&unit.to_ascii_uppercase()))) {
+        return None;
+    }
+    let mut next = index + 1;
+    let mut end = first.end;
+    while let Some(token) = tokens.get(next)
+        && token.start == end
+        && matches!(token.token, Token::Word(_) | Token::Brackets(_))
+    {
+        end = token.end;
+        next += 1;
+    }
+    (r1c1_endpoint_parts(&formula[first.start..end], letters).is_some()
+        && !matches!(tokens.get(next).map(|token| &token.token), Some(Token::LParen)))
+        .then_some((end, next))
+}
+
+/// Exchange R1C1 row and column letters without editing strings or names.
+/// Both alphabets use one ASCII letter for each axis.
+pub fn relabel_r1c1_formula(formula: &str, from: [char; 2], to: [char; 2]) -> Option<String> {
+    if !from.into_iter().chain(to).all(|letter| letter.is_ascii_alphabetic()) {
+        return None;
+    }
+    let from = from.map(|letter| letter.to_ascii_uppercase());
+    let tokens = tokenize(formula).ok()?;
+    let mut output = String::with_capacity(formula.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < tokens.len() {
+        let Some((end, next)) = r1c1_endpoint_at(formula, &tokens, index, from) else {
+            index += 1;
+            continue;
+        };
+        let start = tokens[index].start;
+        let reference = &formula[start..end];
+        let (row, column) = r1c1_endpoint_parts(reference, from)?;
+        output.push_str(&formula[copied..start]);
+        let mut remaining = 0;
+        if row {
+            output.push(to[0]);
+            remaining = 1;
+        }
+        if let Some(column) = column {
+            output.push_str(&reference[remaining..column]);
+            output.push(to[1]);
+            remaining = column + 1;
+        }
+        output.push_str(&reference[remaining..]);
+        copied = end;
+        index = next;
+    }
+    output.push_str(&formula[copied..]);
+    Some(output)
+}
+
+/// Convert a formula from R1C1 to A1 without changing quoted text, function
+/// names, sheet names or structured references. The anchor is zero-based.
+pub fn formula_from_r1c1(formula: &str, anchor: (u32, u32)) -> Option<String> {
+    convert_formula_from_r1c1(formula, Some(anchor))
+}
+
+/// Convert a full R1C1 formula with absolute references and no cell anchor.
+pub fn absolute_formula_from_r1c1(formula: &str) -> Option<String> {
+    convert_formula_from_r1c1(formula, None)
+}
+
+fn convert_formula_from_r1c1(formula: &str, anchor: Option<(u32, u32)>) -> Option<String> {
+    let tokens = tokenize(formula).ok()?;
+    let endpoint = |index: usize| {
+        let (end, next) = r1c1_endpoint_at(formula, &tokens, index, ['R', 'C'])?;
+        Some((&formula[tokens[index].start..end], end, next))
+    };
+
+    let mut output = String::with_capacity(formula.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while index < tokens.len() {
+        let Some((reference, end, next)) = endpoint(index) else {
+            let token = &tokens[index];
+            if matches!(&token.token, Token::Word(word) if parser::parse_cell(word).is_some() && !word.contains('$'))
+                && !matches!(tokens.get(index + 1).map(|token| &token.token),
+                    Some(Token::LParen | Token::Brackets(_)))
+            {
+                // A1-shaped words in an R1C1 formula are names. Preserve that
+                // classification when storing the formula in A1 notation.
+                output.push_str(&formula[copied..token.start]);
+                output.push('\'');
+                output.push_str(&formula[token.start..token.end]);
+                output.push('\'');
+                copied = token.end;
+            }
+            index += 1;
+            continue;
+        };
+        output.push_str(&formula[copied..tokens[index].start]);
+        let other = tokens
+            .get(next)
+            .filter(|token| token.token == Token::Op(Op::Range))
+            .and_then(|_| endpoint(next + 1));
+        if let Some((other, end, next)) = other {
+            output.push_str(&convert_r1c1_reference(&format!("{reference}:{other}"), anchor, true)?);
+            copied = end;
+            index = next;
+        } else {
+            output.push_str(&convert_r1c1_reference(reference, anchor, true)?);
+            copied = end;
+            index = next;
+        }
+    }
+    output.push_str(&formula[copied..]);
+    Some(output)
+}
+
+#[cfg(test)]
+mod r1c1_conversion_tests {
+    use super::{formula_from_r1c1, relabel_r1c1_formula};
+
+    #[test]
+    fn translates_only_actual_references_between_r1c1_alphabets() {
+        let invariant = r#"SUM('R1C1'!R[-1]C2:RC[1],R1:R2,C[-2]:C[2],Table1[R1C1],RC(100))&"RC[-1]""#;
+        let german = r#"SUM('R1C1'!Z[-1]S2:ZS[1],Z1:Z2,S[-2]:S[2],Table1[R1C1],RC(100))&"RC[-1]""#;
+        assert_eq!(relabel_r1c1_formula(invariant, ['R', 'C'], ['Z', 'S']).as_deref(), Some(german));
+        assert_eq!(relabel_r1c1_formula(german, ['z', 's'], ['R', 'C']).as_deref(), Some(invariant));
+        assert!(relabel_r1c1_formula("R1C1", ['日', 'C'], ['R', 'C']).is_none());
+    }
+
+    #[test]
+    fn converts_r1c1_formula_references_without_touching_other_tokens() {
+        let formula = r#"SUM('R2'!R[-1]C2:RC[1],Table1[R1C1],LOG10(100))&"RC[-1]""#;
+        let a1 = r#"SUM('R2'!$B3:E4,Table1[R1C1],LOG10(100))&"RC[-1]""#;
+        assert_eq!(formula_from_r1c1(formula, (3, 3)).as_deref(), Some(a1));
+        assert_eq!(
+            formula_from_r1c1("SUM(R1:R2,C[-1]:C[1])", (3, 3)).as_deref(),
+            Some("SUM($1:$2,C:E)"),
+        );
+        assert_eq!(formula_from_r1c1("R[-1]C[-1]", (0, 0)).as_deref(), Some("XFD1048576"));
+        assert_eq!(formula_from_r1c1("A2+B3", (0, 0)).as_deref(), Some("'A2'+'B3'"));
+        assert_eq!(super::r1c1_reference_to_a1("R[-1]C", Some((0, 0))), None);
+        assert_eq!(formula_from_r1c1("R1C16385", (0, 0)), None);
+    }
 }
 
 /// What Excel makes of a formula typed in when it is entered (#185): the letters of cell and range references, whole columns
@@ -952,7 +1264,8 @@ fn looks_like_r1c1(name: &str) -> bool {
     upper.chars().all(|c| c == 'R' || c == 'C' || c.is_ascii_digit())
 }
 
-fn sheet_prefix(s: &SheetRef) -> String {
+/// The worksheet and optional workbook qualifier, including its trailing exclamation mark.
+pub fn sheet_prefix(s: &SheetRef) -> String {
     let mut name = String::new();
     if let Some(path) = &s.path {
         name.push_str(path);
@@ -975,7 +1288,7 @@ fn sheet_prefix(s: &SheetRef) -> String {
         || quote_sheet(&s.first) != s.first
         || s.last.as_ref().is_some_and(|l| quote_sheet(l) != *l)
         || s.book.as_ref().is_some_and(|b| b.contains(' ') || b.contains('\\') || b.contains('/') || b.contains(':'))
-        || name.contains(' ');
+        || name.contains([' ', '\'']);
     if quoted { format!("'{}'!", name.replace('\'', "''")) } else { format!("{name}!") }
 }
 
@@ -1110,6 +1423,28 @@ mod spill_text_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stripping_formula_spaces_preserves_quoted_names_and_strings() {
+        assert_eq!(
+            super::strip_formula_spaces(r#" 'March, O''Brien'!$1:$2 , "has ""two  spaces""" "#),
+            r#"'March, O''Brien'!$1:$2,"has ""two  spaces""""#,
+        );
+    }
+
+    #[test]
+    fn converts_between_a1_and_r1c1_without_implicit_anchors() {
+        use super::{formula_to_r1c1, r1c1_reference_to_a1};
+        assert_eq!(formula_to_r1c1("SUM($A$1:$C$3)+\"A1\"", None).as_deref(), Some("SUM(R1C1:R3C3)+\"A1\""));
+        assert_eq!(formula_to_r1c1("A1", None), None);
+        assert_eq!(r1c1_reference_to_a1("'My Sheet'!R2C1:R4C3", None).as_deref(), Some("'My Sheet'!$A$2:$C$4"));
+        assert_eq!(r1c1_reference_to_a1("C2:C6", None).as_deref(), Some("$B:$F"));
+        assert_eq!(r1c1_reference_to_a1("R3:R5", None).as_deref(), Some("$3:$5"));
+        assert_eq!(r1c1_reference_to_a1("R[-1]C[2]", Some((2, 1))).as_deref(), Some("D2"));
+        for invalid in ["R0C1", "R1048577C1", "R1C16385", "R1:C2", "R[-1]C", "R[9223372036854775807]C"] {
+            assert_eq!(r1c1_reference_to_a1(invalid, Some((0, 0))), None, "{invalid}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1516,6 +1851,96 @@ pub fn rewrite_name_uses(formula: &str, name: &str, mut f: impl FnMut(Option<&st
     out
 }
 
+/// Rename workbook name references while preserving local formula bindings and written sheet qualifiers.
+/// Returns `None` when a LET or LAMBDA binding would capture a rewritten reference.
+pub fn rename_name_uses(
+    formula: &str,
+    old: &str,
+    new: &str,
+    mut reaches: impl FnMut(Option<&str>) -> bool,
+) -> Option<String> {
+    use parser::function_name;
+
+    let Ok(tokens) = tokenize(formula) else { return Some(formula.to_owned()); };
+    let (old_key, new_key) = (old.to_lowercase(), new.to_lowercase());
+    let mut scope_stack = Vec::new();
+    let mut declaration = vec![false; tokens.len()];
+    let mut captures = vec![0i32; tokens.len() + 1];
+    let mut local = vec![0i32; tokens.len() + 1];
+    for (index, token) in tokens.iter().enumerate() {
+        match token.token {
+            Token::LParen | Token::LBrace => {
+                let kind = tokens.get(index.wrapping_sub(1)).and_then(|previous| match &previous.token {
+                    Token::Word(word) if token.token == Token::LParen => {
+                        let builtin = function_name(word);
+                        (builtin == "LAMBDA" || builtin == "LET").then_some(builtin == "LAMBDA")
+                    }
+                    _ => None,
+                });
+                scope_stack.push(kind.map(|is_lambda| (is_lambda, vec![index + 1])));
+            }
+            Token::Comma => {
+                if let Some(Some((_, arguments))) = scope_stack.last_mut() {
+                    arguments.push(index + 1);
+                }
+            }
+            Token::RParen | Token::RBrace => {
+                let Some(Some((is_lambda, mut arguments))) = scope_stack.pop() else { continue; };
+                arguments.push(index + 1);
+                let result = arguments.len() - 2;
+                for (argument, &first) in arguments.iter().enumerate().take(result) {
+                    if first + 2 != arguments[argument + 1] || (!is_lambda && argument % 2 != 0) {
+                        continue;
+                    }
+                    let binding = match &tokens[first].token {
+                        Token::Word(word) => strip_prefixes(word),
+                        Token::Brackets(raw) if is_lambda => &raw[1..raw.len() - 1],
+                        _ => continue,
+                    }.to_lowercase();
+                    let active = arguments[if is_lambda { result } else { argument + 2 }];
+                    if binding == old_key {
+                        declaration[first] = true;
+                        local[active] += 1;
+                        local[index] -= 1;
+                    }
+                    if binding == new_key {
+                        captures[active] += 1;
+                        captures[index] -= 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut output = String::with_capacity(formula.len());
+    let (mut at, mut local_depth, mut capture_depth) = (0, 0, 0);
+    for (index, token) in tokens.iter().enumerate() {
+        local_depth += local[index];
+        capture_depth += captures[index];
+        let Token::Word(word) = &token.token else { continue; };
+        if word.to_lowercase() != old_key || declaration[index] { continue; }
+        let written = match tokens.get(index.wrapping_sub(1)).map(|token| &token.token) {
+            Some(Token::Sheet { first, last: None, book: None, path: None }) => Some(first.as_str()),
+            Some(Token::Sheet { .. }) => continue,
+            _ if local_depth > 0 => continue,
+            _ => None,
+        };
+        if !reaches(written) { continue; }
+        if written.is_none() {
+            if capture_depth > 0 { return None; }
+            if tokens.get(index + 1).is_some_and(|token| token.token == Token::LParen) {
+                if crate::functions::table::function_info(&function_name(word)).is_some() { continue; }
+                if crate::functions::table::function_info(&function_name(new)).is_some() { return None; }
+            }
+        }
+        output.push_str(&formula[at..token.start]);
+        output.push_str(new);
+        at = token.end;
+    }
+    output.push_str(&formula[at..]);
+    Some(output)
+}
+
 #[cfg(test)]
 mod name_scope_tests {
     use super::*;
@@ -1526,6 +1951,30 @@ mod name_scope_tests {
         assert_eq!(rewrite_name_uses("Rate*2+Other", "rate", to_sheet), "'Data 2'!Rate*2+Other");
         let to_book = |s: Option<&str>| s.map(|_| None);
         assert_eq!(rewrite_name_uses("Sheet1!Rate+Rate+SUM(Sheet1!A1)", "Rate", to_book), "Rate+Rate+SUM(Sheet1!A1)");
+    }
+
+    #[test]
+    fn localized_function_calls_respect_formula_tokens_and_local_names() {
+        let translate = |name: &str| name.eq_ignore_ascii_case("SUM").then_some("SOMME");
+        let formula = r#"=SUM(0.5,'SUM'!A1,Table[SUM],OtherBook!SUM(4),"SUM(2)")"#;
+        assert_eq!(
+            super::rewrite_builtin_calls(formula, translate),
+            r#"=SOMME(0.5,'SUM'!A1,Table[SUM],OtherBook!SUM(4),"SUM(2)")"#,
+        );
+        let scoped = "=LET(SUM,LAMBDA(x,x*2),SUM(4))";
+        assert_eq!(super::rewrite_builtin_calls(scoped, translate), scoped);
+    }
+
+    #[test]
+    fn rename_rewrites_only_workbook_uses_unless_captured_by_a_new_local() {
+        let rename = |source| rename_name_uses(source, "Price", "Cost", |_| true);
+        assert_eq!(
+            rename("Price+LET(Price,Price*2,Price)+LAMBDA(Price,Price+'Data'!Price)(1)+\"Price\""),
+            Some("Cost+LET(Price,Cost*2,Price)+LAMBDA(Price,Price+'Data'!Cost)(1)+\"Price\"".into())
+        );
+        assert_eq!(rename("LET(Cost,1,Price+Cost)"), None);
+        assert_eq!(rename("LET(Cost,Price,Cost)"), Some("LET(Cost,Cost,Cost)".into()));
+        assert_eq!(rename_name_uses("SUM(A1:A3)+SUM", "SUM", "Total", |_| true), Some("SUM(A1:A3)+Total".into()));
     }
 }
 

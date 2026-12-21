@@ -58,7 +58,11 @@ pub enum DialogDrag {
 
 /// The dialogs that keep the size the user gave them (K0045): `(dialog key, width setting, height setting)`. The size is written when a
 /// resize ends and read when the dialog opens; the settings are the app's own (the file on the desktop, the localStorage in the browser).
-const REMEMBERED_SIZE: &[(&str, &str, &str)] = &[("host_file_dialog", "dialog.host-file.width", "dialog.host-file.height")];
+const REMEMBERED_SIZE: &[(&str, &str, &str)] = &[
+    ("host_file_dialog", "dialog.host-file.width", "dialog.host-file.height"),
+    ("vba_editor", "dialog.vba-editor.width", "dialog.vba-editor.height"),
+    ("vba_inspector_panel", "dialog.vba-project.width", "dialog.vba-project.height"),
+];
 
 fn remembered_size_keys(key: Option<&str>) -> Option<(&'static str, &'static str)> {
     let key = key?;

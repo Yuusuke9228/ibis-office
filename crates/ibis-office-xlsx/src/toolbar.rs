@@ -588,6 +588,54 @@ impl BaseEditor {
         !self.protection_refuses_ranges(super::protection::Guarded::Cells, &each, cx)
     }
 
+    pub(crate) fn execute_vba_observed_edit(
+        &mut self,
+        commands: Vec<Command>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), ibis_doc_model::EditError> {
+        let recording = self.vba_record_capture(&commands);
+        self.execute_vba_edit_with_recording(commands, recording, cx)
+    }
+
+    pub(crate) fn execute_vba_edit_with_recording(
+        &mut self,
+        commands: Vec<Command>,
+        recording: Option<(usize, super::vba_editor::recorder::Recording)>,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), ibis_doc_model::EditError> {
+        #[cfg(not(target_family = "wasm"))]
+        let undo_before = self.document.undo_len();
+        #[cfg(not(target_family = "wasm"))]
+        let changes = self.vba_sheet_events_active()
+            .then(|| super::vba_inspector::editor_change_targets(&commands, self.presentation()));
+        #[cfg(not(target_family = "wasm"))]
+        let changes_first = crate::vba_host::changes_before_calculation(&commands);
+        #[cfg(not(target_family = "wasm"))]
+        let mut calculations = self.vba_calculation_targets(&commands);
+        #[cfg(not(target_family = "wasm"))]
+        if self.vba_calculation_events_active() {
+            let (result, recalculated) = ibis_doc_model::sheet_command::observe_sheet_calculations(
+                || self.document.execute(commands),
+            );
+            result?;
+            for sheet in recalculated {
+                if !calculations.contains(&sheet) {
+                    calculations.push(sheet);
+                }
+            }
+        } else {
+            self.document.execute(commands)?;
+        }
+        #[cfg(target_family = "wasm")]
+        self.document.execute(commands)?;
+        self.commit_vba_record_capture(recording);
+        #[cfg(not(target_family = "wasm"))]
+        if self.document.undo_len() > undo_before {
+            self.dispatch_vba_edit_events(calculations, changes, changes_first, _cx);
+        }
+        Ok(())
+    }
+
     pub fn run_sheet(&mut self, commands: Vec<Command>, cx: &mut Context<Self>) {
         if self.is_read_only() {
             // The view settings are `Command::view_change` (one table for the three screens); a sheet's read-only view also lets these through.
@@ -605,7 +653,7 @@ impl BaseEditor {
         }
         super::sheet_view::release_layouts();
         let started = crate::debug_timing::start();
-        let executed = self.document.execute(commands);
+        let executed = self.execute_vba_observed_edit(commands, cx);
         crate::debug_timing::report("sheet edit: execute", started);
         if let Err(err) = executed {
             log::warn!("edit rejected: {err}");
@@ -670,7 +718,7 @@ impl BaseEditor {
         self.commit_cell_edit(cx);
         let Some(r) = self.selected_range() else { return };
         let slide = self.current_slide;
-        let chosen = Border { line: self.wb().border_line, color: self.wb().border_color };
+        let chosen = Border { line: self.wb().border_line, color: self.wb().border_color, color_source: None };
         let line = (!remove).then_some(chosen);
         let edge = |ranges: Vec<CellRange>, e: Edge, b: Option<Border>| Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges, change: StyleChange::Border(e, b) });
         let row = |i: u32| CellRange { first_row: i, last_row: i, ..r };
@@ -949,7 +997,11 @@ impl BaseEditor {
         }
         self.run_sheet(commands, cx);
         if self.presentation().slide(slide).is_some() {
+            #[cfg(not(target_family = "wasm"))]
+            let inserted = self.document.undo_len();
             self.select_slide(slide, window, cx);
+            #[cfg(not(target_family = "wasm"))]
+            self.dispatch_vba_new_sheet(slide, self.document.undo_len() == inserted, cx);
         }
     }
 
@@ -962,6 +1014,10 @@ impl BaseEditor {
         // Asked first, はい or いいえ (the user's K0019).
         let title = self.presentation().slide(slide).and_then(|s| s.name.clone()).unwrap_or_default();
         self.ask_yes_no(title.into(), crate::shell::i18n::text("xlsx.sheet.delete-ask"), std::rc::Rc::new(move |this, cx| {
+            #[cfg(not(target_family = "wasm"))]
+            if this.dispatch_confirmed_vba_sheet_delete(slide, cx) {
+                return;
+            }
             this.run_sheet(vec![Command::Sheet(SheetCommand::DeleteSheet { sheet: slide })], cx);
         }), cx);
     }
@@ -1022,7 +1078,8 @@ impl BaseEditor {
         self.commit_cell_edit(cx);
         let Some(range) = self.selected_range() else { return };
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert })]) {
+        let commands = vec![Command::Sheet(SheetCommand::InsertOrDeleteCells { sheet: slide, range, down, insert })];
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             log::warn!("shifting cells rejected: {err}");
             self.status = Some(crate::shell::i18n::text("_xlsx.cannot-move-part-of-a-merged-cell"));
         }
@@ -1467,7 +1524,8 @@ impl BaseEditor {
             return;
         }
         self.commit_cell_edit(cx);
-        let (slide, shape) = (self.document.ids().new_slide_id(), self.document.ids().new_shape_id());
+        let slide = self.presentation().workbook.as_ref().and_then(|w| w.sheets.get(sheet)).and_then(|entry| entry.worksheet_id()).unwrap_or_else(|| self.document.ids().new_slide_id());
+        let shape = self.document.ids().new_shape_id();
         self.run_sheet(vec![Command::Sheet(SheetCommand::HideSheet { sheet: slide, index: sheet, hidden: false, shape })], cx);
         if self.presentation().slide(slide).is_some() {
             self.select_slide(slide, window, cx);
@@ -1480,11 +1538,11 @@ impl BaseEditor {
             return;
         }
         self.commit_cell_edit(cx);
-        let hidden_indices: Vec<usize> = self
+        let hidden_indices: Vec<_> = self
             .presentation()
             .workbook
             .as_ref()
-            .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.slide.is_none() && s.hidden.is_some() && !s.other).map(|(i, _)| i).collect())
+            .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.state == ibis_doc_model::SheetState::Hidden && s.hidden.is_some() && !s.other).map(|(i, entry)| (i, entry.worksheet_id())).collect())
             .unwrap_or_default();
         if hidden_indices.is_empty() {
             return;
@@ -1492,8 +1550,9 @@ impl BaseEditor {
         let mut last_slide = None;
         let commands: Vec<Command> = hidden_indices
             .into_iter()
-            .map(|sheet| {
-                let (slide, shape) = (self.document.ids().new_slide_id(), self.document.ids().new_shape_id());
+            .map(|(sheet, id)| {
+                let slide = id.unwrap_or_else(|| self.document.ids().new_slide_id());
+                let shape = self.document.ids().new_shape_id();
                 last_slide = Some(slide);
                 Command::Sheet(SheetCommand::HideSheet { sheet: slide, index: sheet, hidden: false, shape })
             })
@@ -2240,7 +2299,7 @@ fn menus_of_sheet(editor: &BaseEditor, menus: &mut Menus) {
         .presentation()
         .workbook
         .as_ref()
-        .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.slide.is_none() && s.hidden.is_some() && !s.other).map(|(i, s)| (i, s.name.clone())).collect())
+        .map(|w| w.sheets.iter().enumerate().filter(|(_, s)| s.state == ibis_doc_model::SheetState::Hidden && s.hidden.is_some() && !s.other).map(|(i, s)| (i, s.name.clone())).collect())
         .unwrap_or_default();
     let mut items: Vec<MenuEntry> = hidden.into_iter().map(|(i, name)| MenuItem::new("xlsx.unhide-sheet", name).on(move |this, window, cx| this.unhide_sheet(i, window, cx)).into()).collect();
     if !items.is_empty() {
@@ -3137,6 +3196,49 @@ fn menus_of_sheet(editor: &BaseEditor, menus: &mut Menus) {
         }
     }
     menus.connect("edit.find-replace", |this, window, cx| this.open_sheet_find(window, cx));
+    menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+        MenuItem::tr("xlsx.vba-editor").on(|this, window, cx| this.open_vba_editor(window, cx)).into(),
+    );
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut entries: Vec<MenuEntry> = vec![MenuItem::tr("xlsx.vba-addin-choose")
+            .on(|this, window, cx| this.choose_workbook_addin(window, cx)).into()];
+        let installed = crate::vba_host::addins::registered();
+        if !installed.is_empty() {
+            entries.push(MenuEntry::Separator);
+        }
+        for (index, title, active) in installed {
+            entries.push(MenuItem::new("xlsx.vba-addin-item", title)
+                .checked(active)
+                .on(move |this, window, cx| this.toggle_workbook_addin(index, !active, window, cx)).into());
+        }
+        menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+            crate::shell::chrome::Submenu::tr("xlsx.vba-addins", "extension", entries).into(),
+        );
+    }
+    let recording_active = editor.vba_is_recording();
+    let recording = if recording_active { "xlsx.vba-record-stop" } else { "xlsx.vba-record-start" };
+    menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+        MenuItem::new("xlsx.vba-record-toggle", crate::shell::i18n::text(recording))
+            .disabled(editor.is_read_only())
+            .on(|this, window, cx| this.toggle_vba_recording(false, window, cx))
+            .into(),
+    );
+    if !recording_active {
+        menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+            MenuItem::tr("xlsx.vba-record-relative")
+                .disabled(editor.is_read_only())
+                .on(|this, window, cx| this.toggle_vba_recording(true, window, cx))
+                .into(),
+        );
+    }
+    #[cfg(not(target_family = "wasm"))]
+    menus.items_mut(crate::shell::chrome::MenuId::Developer).push(
+        MenuItem::tr("xlsx.vba-inspect")
+            .disabled(editor.source.is_none())
+            .on(|this, window, cx| this.open_vba_inspector(window, cx))
+            .into(),
+    );
     // データ > グループ化 and the rest of the outline.
     let data = menus.items_mut(crate::shell::chrome::MenuId::Data);
     data.push(MenuEntry::Separator);

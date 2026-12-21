@@ -39,7 +39,7 @@ pub enum StructureEdit {
     MoveSheet { sheet: usize, to: usize },
     /// The worksheet at `sheet` hidden (its slide goes), or shown again
     /// (on a new slide, with the ids given).
-    HideSheet { sheet: usize, hidden: bool, slide: SlideId, shape: ShapeId },
+    HideSheet { sheet: usize, state: crate::sheet::SheetState, slide: SlideId, shape: ShapeId },
 }
 
 impl StructureEdit {
@@ -134,6 +134,16 @@ fn change_line_ids(sheet: &mut Sheet, axis: Axis, at: u32, count: i64) {
 /// The sheet's own changes: cells, merged ranges, sizes, print settings.
 fn change_sheet(sheet: &mut Sheet, axis: Axis, at: u32, count: i64) {
     change_line_ids(sheet, axis, at, count);
+    if sheet.has_pending_calculation() {
+        sheet.pending_formula_calculations = Arc::new(sheet.pending_formula_calculations.iter()
+            .filter_map(|&(row, column)| {
+                match axis {
+                    Axis::Rows => Some((move_index(row, at, count)?, column)),
+                    Axis::Columns => Some((row, move_index(column, at, count)?)),
+                }
+            })
+            .collect());
+    }
     let mut cells = std::mem::take(&mut sheet.cells);
     cells.retain_mut(|c| {
         let i = if axis == Axis::Rows { c.row } else { c.column };
@@ -190,10 +200,11 @@ fn change_sheet(sheet: &mut Sheet, axis: Axis, at: u32, count: i64) {
         }
         Some(f)
     });
-    if sheet.auto_filter.is_none() {
-        sheet.filtered_rows.clear();
-    } else if axis == Axis::Rows {
-        sheet.filtered_rows = std::mem::take(&mut sheet.filtered_rows).into_iter().filter_map(|row| move_index(row, at, count)).collect();
+    if axis == Axis::Rows {
+        sheet.filtered_rows = std::mem::take(&mut sheet.filtered_rows)
+            .into_iter().filter_map(|row| move_index(row, at, count)).collect();
+        sheet.manual_filter_overlaps.0 = std::mem::take(&mut sheet.manual_filter_overlaps.0)
+            .into_iter().filter_map(|row| move_index(row, at, count)).collect();
     }
     sheet.hyperlinks = std::mem::take(&mut sheet.hyperlinks).into_iter().filter_map(|mut h| {
         h.range = move_range(h.range, axis, at, count)?;
@@ -350,6 +361,10 @@ fn change_sheet(sheet: &mut Sheet, axis: Axis, at: u32, count: i64) {
             Some(t)
         })
         .collect();
+    if sheet.auto_filter.is_none() && sheet.tables.iter().all(|table| table.filter.is_none()) {
+        sheet.filtered_rows.clear();
+        sheet.manual_filter_overlaps.clear();
+    }
     if !new_table_headers.is_empty() {
         sheet.cells.extend(new_table_headers);
         sheet.cells.sort_by_key(|c| (c.row, c.column));
@@ -548,6 +563,11 @@ pub(crate) fn rewrite_formulas(presentation: &mut Presentation, f: &dyn Fn(usize
     for (index, ws) in workbook.sheets.iter().enumerate() {
         let mut apply = |sheet: &mut Sheet| {
             rewrite_conditional(sheet, &|text| f(index, text));
+            for total in sheet.tables.iter_mut().flat_map(|table| &mut table.totals) {
+                if let Some(formula) = &mut total.formula {
+                    *formula = f(index, formula);
+                }
+            }
             for cell in sheet.cells.iter_mut() {
                 if let Some(text) = &cell.formula {
                     let new = f(index, text);
@@ -663,29 +683,22 @@ fn apply_sheet_edit(presentation: &mut Presentation, edit: &StructureEdit) -> Ve
             presentation.slides.sort_by_key(|s| order.iter().position(|id| *id == s.id).unwrap_or(usize::MAX));
             Vec::new()
         }
-        StructureEdit::HideSheet { sheet, hidden, slide, shape } => {
+        StructureEdit::HideSheet { sheet, state, slide, shape } => {
             let Some(ws) = workbook.sheets.get(*sheet) else { return Vec::new() };
-            if *hidden {
-                let Some(id) = ws.slide else { return Vec::new() };
+            if *state != crate::sheet::SheetState::Visible {
+                let Some(id) = ws.slide else {
+                    Arc::make_mut(presentation.workbook.as_mut().unwrap()).sheets[*sheet].state = *state;
+                    return Vec::new();
+                };
                 let Some(i) = presentation.slide_index(id) else { return Vec::new() };
                 let removed = presentation.slides.remove(i);
-                let content = removed.shapes.iter().find_map(|s| match &s.kind {
-                    ShapeKind::Sheet(sheet) => Some(sheet.clone()),
-                    _ => None,
-                });
                 let wb = Arc::make_mut(presentation.workbook.as_mut().unwrap());
                 let entry = &mut wb.sheets[*sheet];
-                entry.slide = None;
-                entry.hidden = content;
-                entry.state = crate::sheet::SheetState::Hidden;
+                entry.detach(removed);
+                entry.state = *state;
             } else {
-                let Some(content) = ws.hidden.clone() else { return Vec::new() };
+                let Some(new) = ws.restored_canvas(*slide, *shape) else { return Vec::new() };
                 let at = workbook.sheets[..*sheet].iter().filter_map(|s| s.slide).filter_map(|id| presentation.slide_index(id)).max().map_or(0, |i| i + 1);
-                let mut new = Slide::new(*slide);
-                new.name = Some(ws.name.clone());
-                let frame = EmuRect::new(0, 0, content.columns.iter().sum(), content.rows.iter().sum());
-                new.size = Some(crate::geometry::EmuSize::new(frame.width.max(1), frame.height.max(1)));
-                new.shapes.push(Shape { id: *shape, frame, rotation: 0, flip_h: false, flip_v: false, kind: ShapeKind::Sheet(content), floating: None });
                 presentation.slides.insert(at.min(presentation.slides.len()), new);
                 let wb = Arc::make_mut(presentation.workbook.as_mut().unwrap());
                 let entry = &mut wb.sheets[*sheet];

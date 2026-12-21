@@ -111,7 +111,7 @@ pub(crate) fn replay(package: &mut Package, map: &mut SourceMap, before: &Presen
         StructureEdit::AddSheet { sheet, name, content, .. } => return add_sheet(package, map, *sheet, name, content),
         StructureEdit::DeleteSheet { sheet } => return delete_sheet(package, map, before, *sheet),
         StructureEdit::RenameSheet { sheet, name } => return rename_sheet(package, map, before, *sheet, name),
-        StructureEdit::HideSheet { sheet, hidden, .. } => return hide_sheet(package, map, *sheet, *hidden),
+        StructureEdit::HideSheet { sheet, state, .. } => return set_sheet_visibility(package, map, *sheet, *state),
         StructureEdit::MoveSheet { sheet, to } => return move_sheet(package, map, *sheet, *to),
         _ => {}
     }
@@ -951,14 +951,16 @@ fn move_sheet(package: &mut Package, map: &mut SourceMap, from: usize, to: usize
 
 /// `sheet/@state` hidden or not; the book's active tab (and first tab
 /// shown) moved off a sheet hidden.
-fn hide_sheet(package: &mut Package, map: &mut SourceMap, index: usize, hidden: bool) -> Result<(), Error> {
+fn set_sheet_visibility(package: &mut Package, map: &mut SourceMap, index: usize, state: ibis_doc_model::SheetState) -> Result<(), Error> {
+    use ibis_doc_model::SheetState;
+    let hidden = state != SheetState::Visible;
     let doc = package.xml_mut(&map.workbook)?;
     let (_, list) = sheet_elements(doc).ok_or_else(|| Error::new("ブックに sheets がありません"))?;
     let element = *list.get(index).ok_or_else(|| Error::new("シートが見つかりません"))?;
-    if hidden {
-        doc.set_attr(element, "state", "hidden");
-    } else {
-        doc.remove_attr(element, "state");
+    match state {
+        SheetState::Visible => doc.remove_attr(element, "state"),
+        SheetState::Hidden => doc.set_attr(element, "state", "hidden"),
+        SheetState::VeryHidden => doc.set_attr(element, "state", "veryHidden"),
     }
     let visible: Vec<usize> = list.iter().enumerate().filter(|(_, e)| doc.attr(**e, "state").is_none_or(|s| s == "visible")).map(|(i, _)| i).collect();
     let Some(&first) = visible.first() else { return Err(unsupported("すべてのシートを非表示にすること")) };

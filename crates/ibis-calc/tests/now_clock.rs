@@ -7,7 +7,7 @@
 //! so they do not depend on the system time.
 use ibis_calc::eval::convert::set_thread_clock;
 use ibis_calc::eval::Book;
-use ibis_calc::recalc::recalculate;
+use ibis_calc::recalc::{DependencyIndex, recalculate};
 use ibis_calc::CellValue;
 use std::cell::Cell;
 
@@ -109,4 +109,73 @@ fn forecast_ets_reads_its_date_argument_once() {
     let fixed = reads_of(&format!("FORECAST.ETS(46006,{rest}"));
     let with_now = reads_of(&format!("FORECAST.ETS(NOW(),{rest}"));
     assert!(with_now <= now, "NOW() read {now}, base {fixed}, with NOW {with_now}");
+}
+
+struct ManualEditBook {
+    clock_reads: Cell<u32>,
+}
+
+impl Book for ManualEditBook {
+    fn sheet_count(&self) -> usize {
+        1
+    }
+
+    fn sheet_name(&self, _sheet: usize) -> &str {
+        "Sheet1"
+    }
+
+    fn value(&self, _sheet: usize, row: u32, column: u32) -> CellValue {
+        match (row, column) {
+            (0, 0) => CellValue::Number(5.0),
+            (0, 1) => CellValue::Number(2.0),
+            _ => CellValue::Empty,
+        }
+    }
+
+    fn formula(&self, _sheet: usize, row: u32, column: u32) -> Option<&str> {
+        match (row, column) {
+            (0, 1) => Some("A1+1"),
+            (0, 2) => Some("B1*10"),
+            (0, 3) => Some("A1+NOW()"),
+            _ => None,
+        }
+    }
+
+    fn for_each_cell(&self, _sheet: usize, _area: (u32, u32, u32, u32), _f: &mut dyn FnMut(u32, u32, &CellValue)) {}
+
+    fn extent(&self, _sheet: usize) -> (u32, u32) {
+        (1, 4)
+    }
+
+    fn defined_name(&self, _name: &str, _sheet: Option<usize>) -> Option<String> {
+        None
+    }
+
+    fn now(&self) -> Option<f64> {
+        self.clock_reads.set(self.clock_reads.get() + 1);
+        Some(46_000.0)
+    }
+}
+
+#[test]
+fn manual_edits_do_not_evaluate_unneeded_volatile_dependents() {
+    let book = ManualEditBook { clock_reads: Cell::new(0) };
+    let [a1, b1, c1, d1] = [0, 1, 2, 3].map(|column| (0, 0, column));
+    let index = DependencyIndex::build(&book, &[b1, c1, d1]);
+
+    let (results, pending) = index.recalculate_edited_formulas(&book, &[a1]);
+    assert!(results.is_empty());
+    assert_eq!(pending, [b1, c1, d1]);
+    assert_eq!(book.clock_reads.get(), 0);
+
+    let (results, pending) = index.recalculate_edited_formulas(&book, &[a1, c1]);
+    assert_eq!(pending, [b1, d1]);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].cell, c1);
+    assert_eq!(results[0].value, CellValue::Number(60.0));
+    assert_eq!(book.clock_reads.get(), 0);
+
+    let results = index.recalculate(&book, &[a1, c1]);
+    assert_eq!(results.iter().find(|cell| cell.cell == d1).unwrap().value, CellValue::Number(46_005.0));
+    assert_eq!(book.clock_reads.get(), 1);
 }

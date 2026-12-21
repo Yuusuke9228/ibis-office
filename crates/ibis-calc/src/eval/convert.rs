@@ -382,6 +382,15 @@ pub fn truncate_to_15_digits(s: &str) -> String {
 }
 
 fn parse_plain_number(t: &str) -> Option<f64> {
+    parse_plain_number_with_options(t, '.', ',', false)
+}
+
+pub(crate) fn parse_plain_number_with_options(
+    t: &str,
+    decimal: char,
+    group: char,
+    trailing_minus: bool,
+) -> Option<f64> {
     // Only spaces are trimmed (a tab or a no-break space is part of the text, and Excel does not read it as a number).
     let mut s = t.trim_matches(' ').to_string();
     let mut negative = false;
@@ -390,6 +399,14 @@ fn parse_plain_number(t: &str) -> Option<f64> {
         negative = true;
         in_parentheses = true;
         s = s[1..s.len() - 1].trim_matches(' ').to_string();
+    }
+    let sign_at_end = trailing_minus && s.ends_with('-');
+    if sign_at_end && let Some(rest) = s.strip_suffix('-') {
+        if negative || rest.starts_with(['+', '-']) {
+            return None;
+        }
+        negative = true;
+        s = rest.trim_end().to_string();
     }
     // One percent sign, after the number (`50%`, `50 %`) or before it (`%5`).
     let mut percent = 0;
@@ -423,6 +440,9 @@ fn parse_plain_number(t: &str) -> Option<f64> {
     sign(&mut s);
     for currency in ["¥", "￥", "$", "\\"] {
         if let Some(rest) = s.strip_prefix(currency) {
+            if sign_at_end && rest.trim_start().starts_with(['+', '-']) {
+                return None;
+            }
             s = rest.trim_start_matches(' ').to_string();
             sign(&mut s);
             break;
@@ -432,17 +452,29 @@ fn parse_plain_number(t: &str) -> Option<f64> {
         return None;
     }
     // Thousands separators: groups of three digits before the point.
-    let (int_part, rest) = match s.find(['.', 'e', 'E']) {
+    let (int_part, rest) = match s.find([decimal, 'e', 'E']) {
         Some(i) => (&s[..i], &s[i..]),
         None => (s.as_str(), ""),
     };
-    if int_part.contains(',') {
-        let groups: Vec<&str> = int_part.split(',').collect();
+    if int_part.contains(group) {
+        let groups: Vec<&str> = int_part.split(group).collect();
         if groups[0].is_empty() || groups[0].len() > 3 || groups[1..].iter().any(|g| g.len() != 3) {
             return None;
         }
     }
-    let cleaned: String = format!("{}{}", int_part.replace(',', ""), rest);
+    let mut cleaned = int_part.replace(group, "");
+    if !cleaned.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    for character in rest.chars() {
+        if character == decimal {
+            cleaned.push('.');
+        } else if character == '.' {
+            return None;
+        } else {
+            cleaned.push(character);
+        }
+    }
     if !cleaned.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')) {
         return None;
     }

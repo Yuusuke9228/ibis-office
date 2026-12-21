@@ -4,6 +4,8 @@
 //! Date and time functions. Dates are serial numbers in the workbook's
 //! date system (see `eval/convert.rs`).
 
+use std::collections::HashSet;
+
 use super::{Func, arg_array, err, number, numeric, numeric_defaults};
 use crate::eval::convert::{date_from_serial, days_in_month, is_leap, serial_from_date};
 use crate::eval::{Ctx, Value, to_number};
@@ -139,8 +141,10 @@ pub(super) fn get(name: &str) -> Option<Func> {
                 };
                 // Serial 0 (1900-01-00) is 1899-12-31.
                 let (y, m, d) = if s == 0 && !d1904 { (1899, 12, 31) } else { date_from_serial(s, d1904) };
-                let total = y * 12 + (m as i64 - 1) + n[1].trunc() as i64;
-                let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
+                let (ny, nm) = match month_offset(y, m, n[1]) {
+                    Ok(date) => date,
+                    Err(error) => return err(error),
+                };
                 let nd = (d as u32).min(days_in_month(ny, nm));
                 let r = serial_from_date(ny, nm as i64, nd.max(1) as i64, d1904);
                 if (!d1904 && ny < 1900) || (d1904 && r < 0) || r as f64 > MAX_SERIAL { err(CellError::Num) } else { number(r as f64) }
@@ -157,8 +161,10 @@ pub(super) fn get(name: &str) -> Option<Func> {
                     Err(e) => return err(e),
                 };
                 let (y, m, _) = date_from_serial(s, d1904);
-                let total = y * 12 + (m as i64 - 1) + n[1].trunc() as i64;
-                let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
+                let (ny, nm) = match month_offset(y, m, n[1]) {
+                    Ok(date) => date,
+                    Err(error) => return err(error),
+                };
                 let r = serial_from_date(ny, nm as i64, days_in_month(ny, nm) as i64, d1904);
                 if (!d1904 && ny < 1900) || (d1904 && r < 0) || r as f64 > MAX_SERIAL {
                     return err(CellError::Num);
@@ -236,6 +242,17 @@ fn make_date(y: f64, m: f64, d: f64, d1904: bool) -> Value {
         return err(CellError::Num);
     }
     number(s)
+}
+
+fn month_offset(year: i64, month: u32, offset: f64) -> Result<(i64, u32), CellError> {
+    let total = (year * 12 + i64::from(month) - 1)
+        .checked_add(offset.trunc() as i64)
+        .ok_or(CellError::Num)?;
+    let year = total.div_euclid(12);
+    if !(1900..=9999).contains(&year) {
+        return Err(CellError::Num);
+    }
+    Ok((year, total.rem_euclid(12) as u32 + 1))
 }
 
 /// A serial number as a whole day, checked.
@@ -465,15 +482,15 @@ fn weekend_of(v: &Value, allow_all_weekend: bool) -> Result<[bool; 7], CellError
     }
 }
 
-fn holidays(c: &mut Ctx, e: Option<&Expr>, d1904: bool) -> Result<Vec<i64>, CellError> {
-    let Some(e) = e.filter(|e| !matches!(e, Expr::Missing)) else { return Ok(Vec::new()) };
+fn holidays(c: &mut Ctx, e: Option<&Expr>, d1904: bool) -> Result<HashSet<i64>, CellError> {
+    let Some(e) = e.filter(|e| !matches!(e, Expr::Missing)) else { return Ok(HashSet::new()) };
     let arr = arg_array(c, e)?;
-    let mut out = Vec::new();
+    let mut out = HashSet::new();
     for v in arr.data.iter() {
         match v {
             Value::Empty => {}
             Value::Error(e) => return Err(*e),
-            v => out.push(serial(to_number(v, d1904)?, d1904)?),
+            v => { out.insert(serial(to_number(v, d1904)?, d1904)?); }
         }
     }
     Ok(out)
@@ -546,7 +563,10 @@ fn workday(c: &mut Ctx, a: &[Expr], intl: bool) -> Value {
         Err(x) => return err(x),
     };
     let step = if days >= 0 { 1 } else { -1 };
-    let mut left = days.abs();
+    let mut left = days.unsigned_abs();
+    if left as f64 > MAX_SERIAL {
+        return err(CellError::Num);
+    }
     let mut d = s;
     while left > 0 {
         d += step;

@@ -4,8 +4,7 @@
 //! Text functions. Positions and lengths use the legacy UTF-16 convention
 //! (a character outside the BMP counts two). LEN/MID/REPLACE/FIND/SEARCH respect
 //! explicit workbook Compatibility Version 2.
-//! The `B` variants count a
-//! double-byte (full-width) character as two, as the Japanese Excel does.
+//! In double-byte editing mode, the `B` variants count full-width characters as two.
 
 use std::rc::Rc;
 
@@ -22,7 +21,7 @@ pub(crate) const MAX_TEXT: usize = 32767;
 pub(super) fn get(name: &str) -> Option<Func> {
     Some(match name {
         "LEN" => |c, a| texts(c, a, |t, c| number(if c.book.compatibility_version() >= 2 { t.chars().count() } else { t.encode_utf16().count() } as f64)),
-        "LENB" => |c, a| texts(c, a, |t, _| number(t.chars().map(byte_width).sum::<usize>() as f64)),
+        "LENB" => |c, a| texts(c, a, |t, c| number(t.chars().map(|ch| byte_width(ch, c.dbcs_text)).sum::<usize>() as f64)),
         "LOWER" => |c, a| texts(c, a, |t, _| Value::Text(t.to_lowercase())),
         "UPPER" => |c, a| texts(c, a, |t, _| Value::Text(t.to_uppercase())),
         "PROPER" => |c, a| texts(c, a, |t, _| Value::Text(proper(&t))),
@@ -83,10 +82,10 @@ pub(super) fn get(name: &str) -> Option<Func> {
                 Value::Text(t.repeat(n as usize))
             })
         },
-        "FIND" => |c, a| find(c, a, true, true),
-        "FINDB" => |c, a| find(c, a, true, false),
-        "SEARCH" => |c, a| find(c, a, false, true),
-        "SEARCHB" => |c, a| find(c, a, false, false),
+        "FIND" => |c, a| find(c, a, true),
+        "FINDB" => |c, a| find_b(c, a, true),
+        "SEARCH" => |c, a| find(c, a, false),
+        "SEARCHB" => |c, a| find_b(c, a, false),
         "SUBSTITUTE" => substitute,
         "CONCATENATE" => |c, a| {
             c.map_args(a, |_, v| {
@@ -100,16 +99,7 @@ pub(super) fn get(name: &str) -> Option<Func> {
                 limit(out)
             })
         },
-        "CONCAT" => |c, a| {
-            let mut out = String::new();
-            for (v, _) in collect_values(c, a, false) {
-                match to_text(&v) {
-                    Ok(t) => out.push_str(&t),
-                    Err(e) => return err(e),
-                }
-            }
-            limit(out)
-        },
+        "CONCAT" => |c, a| join_values(collect_values(c, a, false), &[], false),
         "TEXTJOIN" => textjoin,
         "CHAR" => |c, a| {
             numeric(c, a, |n| {
@@ -235,7 +225,8 @@ pub(super) fn get(name: &str) -> Option<Func> {
                 limit(f.text)
             })
         },
-        "DOLLAR" => dollar,
+        "DOLLAR" => |c, a| dollar(c, a, false),
+        "USDOLLAR" => |c, a| dollar(c, a, true),
         "TEXTBEFORE" => |c, a| text_before_after(c, a, true),
         "TEXTAFTER" => |c, a| text_before_after(c, a, false),
         "TEXTSPLIT" => textsplit,
@@ -304,9 +295,9 @@ fn limit(s: String) -> Value {
 /// Bytes a character takes in the Japanese code page (1 or 2).
 /// A character the code page has no code for is the one byte of `?` (Excel's `LENB` of ❤, U+FE0F, a combining mark and a joiner is 1 each: Excel 365 on a ja-JP Windows, K0121 D01,
 /// `scripts/corpus/excel_cluster_truth_win.ps1`), and a character outside the BMP the two of its surrogates (a family of four emoji and three joiners is 11).
-fn byte_width(ch: char) -> usize {
+fn byte_width(ch: char, dbcs: bool) -> usize {
     let c = ch as u32;
-    if c < 0x80 || (0xFF61..=0xFF9F).contains(&c) {
+    if !dbcs || c < 0x80 || (0xFF61..=0xFF9F).contains(&c) {
         return 1;
     }
     let mut buf = [0u8; 4];
@@ -440,7 +431,7 @@ fn left_right_b(c: &mut Ctx, a: &[Expr], left: bool) -> Value {
             let mut out = String::new();
             let mut cur_bytes = 0;
             for ch in t.chars() {
-                let w = byte_width(ch);
+                let w = byte_width(ch, c.dbcs_text);
                 if cur_bytes + w <= max_bytes {
                     out.push(ch);
                     cur_bytes += w;
@@ -456,7 +447,7 @@ fn left_right_b(c: &mut Ctx, a: &[Expr], left: bool) -> Value {
             let mut collected = Vec::new();
             let mut cur_bytes = 0;
             for ch in t.chars().rev() {
-                let w = byte_width(ch);
+                let w = byte_width(ch, c.dbcs_text);
                 if cur_bytes + w <= max_bytes {
                     collected.push(ch);
                     cur_bytes += w;
@@ -491,11 +482,11 @@ fn midb(c: &mut Ctx, a: &[Expr]) -> Value {
             return Value::Text(String::new());
         }
         let win_start = start as usize;
-        let win_end = win_start + num_bytes - 1;
+        let win_end = win_start.saturating_add(num_bytes - 1);
         let mut out = String::new();
         let mut cur_byte = 1usize;
         for ch in t.chars() {
-            let w = byte_width(ch);
+            let w = byte_width(ch, c.dbcs_text);
             let b_start = cur_byte;
             let b_end = cur_byte + w - 1;
             cur_byte += w;
@@ -533,13 +524,13 @@ fn replaceb(c: &mut Ctx, a: &[Expr]) -> Value {
         }
         let win_start = start as usize;
         let num_bytes = n as usize;
-        let suffix_start = win_start + num_bytes;
+        let suffix_start = win_start.saturating_add(num_bytes);
 
         let mut prefix = String::new();
         let mut suffix = String::new();
         let mut cur_byte = 1usize;
         for ch in t.chars() {
-            let w = byte_width(ch);
+            let w = byte_width(ch, c.dbcs_text);
             let b_start = cur_byte;
             let b_end = cur_byte + w - 1;
             cur_byte += w;
@@ -618,7 +609,7 @@ fn replace(c: &mut Ctx, a: &[Expr], version_sensitive: bool) -> Value {
     })
 }
 
-fn find(c: &mut Ctx, a: &[Expr], case_sensitive: bool, version_sensitive: bool) -> Value {
+fn find(c: &mut Ctx, a: &[Expr], case_sensitive: bool) -> Value {
     let start_given = a.len() > 2;
     c.map_args(a, |c, v| {
         let (needle, hay) = match (to_text(&v[0]), to_text(&v[1])) {
@@ -633,20 +624,14 @@ fn find(c: &mut Ctx, a: &[Expr], case_sensitive: bool, version_sensitive: bool) 
         } else {
             1.0
         };
-        if version_sensitive && c.book.compatibility_version() >= 2 {
+        if c.book.compatibility_version() >= 2 {
             let h: Vec<char> = hay.chars().collect();
             if start < 1.0 || start as usize > h.len() + usize::from(needle.is_empty()) {
                 return err(CellError::Value);
             }
             let from = start as usize - 1;
-            let found = if case_sensitive {
-                let n: Vec<char> = needle.chars().collect();
-                if n.is_empty() { Some(from) }
-                else { (from..=h.len().saturating_sub(n.len())).find(|&i| h.len() >= n.len() && h[i..i + n.len()] == n[..]) }
-            } else {
-                super::wildcard_search_unicode(&needle, &hay, from)
-            };
-            return found.map_or(err(CellError::Value), |i| number(i as f64 + 1.0));
+            return find_chars(&needle, &hay, &h, from, case_sensitive)
+                .map_or(err(CellError::Value), |i| number(i as f64 + 1.0));
         }
         let h = utf16(&hay);
         if start < 1.0 || start as usize > h.len() + usize::from(needle.is_empty()) {
@@ -664,6 +649,53 @@ fn find(c: &mut Ctx, a: &[Expr], case_sensitive: bool, version_sensitive: bool) 
             super::wildcard_search(&needle, &hay, from)
         };
         found.map_or(err(CellError::Value), |i| number(i as f64 + 1.0))
+    })
+}
+
+fn find_chars(needle: &str, hay: &str, chars: &[char], from: usize, case_sensitive: bool) -> Option<usize> {
+    if !case_sensitive {
+        return super::wildcard_search_unicode(needle, hay, from);
+    }
+    let needle: Vec<_> = needle.chars().collect();
+    (from..=chars.len().checked_sub(needle.len())?)
+        .find(|&start| chars[start..start + needle.len()] == needle)
+}
+
+fn find_b(c: &mut Ctx, a: &[Expr], case_sensitive: bool) -> Value {
+    let start_given = a.len() > 2;
+    c.map_args(a, |c, v| {
+        let (needle, hay) = match (to_text(&v[0]), to_text(&v[1])) {
+            (Ok(n), Ok(h)) => (n, h),
+            (Err(e), _) | (_, Err(e)) => return err(e),
+        };
+        let start = if start_given {
+            match to_number(&v[2], c.date1904()) {
+                Ok(s) => s.trunc(),
+                Err(e) => return err(e),
+            }
+        } else {
+            1.0
+        };
+        let chars: Vec<_> = hay.chars().collect();
+        let mut offsets = Vec::with_capacity(chars.len() + 1);
+        let mut position = 1;
+        for &ch in &chars {
+            offsets.push(position);
+            position += byte_width(ch, c.dbcs_text);
+        }
+        offsets.push(position);
+        if start < 1.0 || start as usize >= position + usize::from(needle.is_empty()) {
+            return err(CellError::Value);
+        }
+        // SEARCHB wildcards can start at the second byte of a double-byte
+        // character. Use UTF-16 offsets when they coincide with byte offsets.
+        if !case_sensitive && c.dbcs_text && needle.contains('?') && hay.chars().all(|ch| byte_width(ch,true)==ch.len_utf16()) {
+            return super::wildcard_search(&needle, &hay, start as usize - 1)
+                .map_or(err(CellError::Value), |i| number((i+1) as f64));
+        }
+        let from = offsets.partition_point(|&offset| offset < start as usize);
+        find_chars(&needle, &hay, &chars, from, case_sensitive)
+            .map_or(err(CellError::Value), |index| number(offsets[index] as f64))
     })
 }
 
@@ -727,22 +759,39 @@ fn textjoin(c: &mut Ctx, a: &[Expr]) -> Value {
             Err(e) => return err(e),
         },
     };
-    let mut parts = Vec::new();
-    for (v, _) in collect_values(c, &a[2..], !ignore_empty) {
-        match to_text(&v) {
-            Ok(t) if ignore_empty && t.is_empty() => {}
-            Ok(t) => parts.push(t),
-            Err(e) => return err(e),
-        }
-    }
+    join_values(collect_values(c, &a[2..], !ignore_empty), &delimiters, ignore_empty)
+}
+
+fn join_values(values: Vec<(Value, bool)>, delimiters: &[String], ignore_empty: bool) -> Value {
     let mut out = String::new();
-    for (i, p) in parts.iter().enumerate() {
-        if i > 0 && !delimiters.is_empty() {
-            out.push_str(&delimiters[(i - 1) % delimiters.len()]);
+    let mut remaining = Some(MAX_TEXT);
+    let mut delimiters = std::iter::once("").chain(delimiters.iter().map(String::as_str).cycle());
+    for (value, _) in values {
+        let text = match value {
+            Value::Text(text) => text,
+            value => match to_text(&value) {
+                Ok(text) => text,
+                Err(e) => return err(e),
+            },
+        };
+        // Input errors still take precedence over an oversized result.
+        let Some(budget) = remaining else { continue };
+        if ignore_empty && text.is_empty() {
+            continue;
         }
-        out.push_str(p);
+        let delimiter = delimiters.next().unwrap_or("");
+        let units = delimiter
+            .encode_utf16()
+            .chain(text.encode_utf16())
+            .take(budget + 1)
+            .count();
+        remaining = budget.checked_sub(units);
+        if remaining.is_some() {
+            out.push_str(delimiter);
+            out.push_str(&text);
+        }
     }
-    limit(out)
+    remaining.map_or_else(|| err(CellError::Value), |_| Value::Text(out))
 }
 
 /// CHAR in Windows-1252 and Shift_JIS (Latin-1 and single-byte Katakana).
@@ -988,20 +1037,19 @@ pub(crate) fn with_separators(n: f64, decimals: i32, commas: bool) -> String {
 
 fn fixed(c: &mut Ctx, a: &[Expr]) -> Value {
     let n = a.len();
+    let default_digits = a.get(1).is_none_or(|expr| matches!(expr, Expr::Missing));
     c.map_args(a, |c, v| {
         let x = match to_number(&v[0], c.date1904()) {
             Ok(x) => x,
             Err(e) => return err(e),
         };
-        let d = if n > 1 && !matches!(v[1], Value::Empty) {
+        let d = if default_digits {
+            2.0
+        } else {
             match to_number(&v[1], c.date1904()) {
                 Ok(d) => d.trunc(),
                 Err(e) => return err(e),
             }
-        } else if n > 1 {
-            0.0
-        } else {
-            2.0
         };
         if d > 127.0 {
             return err(CellError::Value);
@@ -1018,19 +1066,21 @@ fn fixed(c: &mut Ctx, a: &[Expr]) -> Value {
     })
 }
 
-fn dollar(c: &mut Ctx, a: &[Expr]) -> Value {
-    let n = a.len();
+fn dollar(c: &mut Ctx, a: &[Expr], us: bool) -> Value {
+    let omitted = a.get(1).is_none_or(|expr| matches!(expr, Expr::Missing));
     c.map_args(a, |c, v| {
         let x = match to_number(&v[0], c.date1904()) {
             Ok(x) => x,
             Err(e) => return err(e),
         };
         // The Japanese locale's currency has no decimals by default.
-        let d = if n > 1 {
+        let d = if !omitted {
             match to_number(&v[1], c.date1904()) {
                 Ok(d) => d.trunc(),
                 Err(e) => return err(e),
             }
+        } else if us {
+            2.0
         } else {
             0.0
         };
@@ -1039,8 +1089,12 @@ fn dollar(c: &mut Ctx, a: &[Expr]) -> Value {
         }
         let s = with_separators(x.abs(), d as i32, true);
         let r = super::math::round_toward(x, d as i32, super::math::Direction::Nearest);
-        // The Japanese currency format: ¥#,##0;¥-#,##0.
-        Value::Text(if r < 0.0 { format!("¥-{s}") } else { format!("¥{s}") })
+        Value::Text(match (us, r < 0.0) {
+            (true, true) => format!("(${s})"),
+            (true, false) => format!("${s}"),
+            (false, true) => format!("¥-{s}"),
+            (false, false) => format!("¥{s}"),
+        })
     })
 }
 
@@ -1760,6 +1814,49 @@ mod tests {
         let mut ctx = Ctx::new(&book, &cells, 0, 0, 0);
         let func = get(name).expect("function not found");
         func(&mut ctx, &args)
+    }
+
+    #[test]
+    fn bounded_join_counts_utf16_units_and_preserves_input_errors() {
+        let boundary = format!("{}x", "😀".repeat(MAX_TEXT / 2));
+        for name in ["CONCAT", "TEXTJOIN"] {
+            let join = |parts: Vec<Expr>| {
+                let mut args = if name == "TEXTJOIN" {
+                    vec![Expr::Text(String::new()), Expr::Bool(true)]
+                } else {
+                    Vec::new()
+                };
+                args.extend(parts);
+                eval_func(name, args)
+            };
+            assert_eq!(join(vec![Expr::Text(boundary.clone())]), Value::Text(boundary.clone()));
+            let oversized = || vec![Expr::Text(boundary.clone()), Expr::Text("y".into())];
+            assert_eq!(join(oversized()), Value::Error(CellError::Value));
+            let mut parts = oversized();
+            parts.extend([Expr::Error(CellError::NA), Expr::Error(CellError::Div0)]);
+            assert_eq!(join(parts), Value::Error(CellError::NA));
+        }
+    }
+
+    #[test]
+    fn bounded_join_cycles_delimiters_after_applying_empty_policy() {
+        let delimiters = Expr::Array(vec![vec![Expr::Text("|".into()), Expr::Text("/".into())]]);
+        let parts = Expr::Array(vec![vec![
+            Expr::Text("A".into()), Expr::Text(String::new()), Expr::Text("B".into()),
+            Expr::Text("C".into()),
+        ]]);
+        for (ignore_empty, expected) in [(true, "A|B/C"), (false, "A|/B|C")] {
+            assert_eq!(
+                eval_func("TEXTJOIN", vec![delimiters.clone(), Expr::Bool(ignore_empty), parts.clone()]),
+                Value::Text(expected.into()),
+            );
+        }
+        let delimiter = Expr::Text("😀".repeat(MAX_TEXT / 2 + 1));
+        let join = |second| eval_func("TEXTJOIN", vec![
+            delimiter.clone(), Expr::Bool(true), Expr::Text("A".into()), Expr::Text(second),
+        ]);
+        assert_eq!(join(String::new()), Value::Text("A".into()));
+        assert_eq!(join("B".into()), Value::Error(CellError::Value));
     }
 
     #[test]

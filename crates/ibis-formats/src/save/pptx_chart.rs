@@ -12,7 +12,7 @@
 //! order (`barChart`, `lineChart`, …, as `chart.rs` reads them) and their
 //! series the `c:ser` of each.
 
-use ibis_doc_model::{Axis, Chart, Number, Series};
+use ibis_doc_model::{Axis, Chart, LabelPiece, Number, PointLabel, Series};
 use ibis_ooxml::{NodeId, Package, XmlDocument};
 
 use crate::Error;
@@ -121,7 +121,7 @@ fn safe_label_pos_str(pos: ibis_doc_model::LabelPosition, chart_kind: &str) -> &
 
 /// A series' data labels (`c:dLbls`): taken out, position / values / categories / percent / series name updated,
 /// or written new.
-pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibis_doc_model::DataLabels>, new: Option<&ibis_doc_model::DataLabels>) -> Result<(), Error> {
+pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, old: Option<&ibis_doc_model::DataLabels>, new: Option<&ibis_doc_model::DataLabels>) -> Result<(), Error> {
     let existing = doc.child(ser, "dLbls");
     let prefix = doc.name(ser).split_once(':').map(|(p, _)| format!("{p}:")).unwrap_or_default();
     let chart_kind = doc.parent(ser).map(|p| doc.local_name(p).to_string()).unwrap_or_default();
@@ -133,6 +133,8 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibi
     };
 
     if let Some(d) = existing {
+        write_label_metadata(doc, d, &prefix, old, b);
+        write_point_labels(doc, d, &prefix, &chart_kind, old.map_or(&[], |old| &old.points), &b.points)?;
         // In-place update of position and boolean visibility flags.
         match b.position {
             Some(pos) => {
@@ -170,15 +172,17 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibi
         }
 
         for (name, on) in [
+            ("showLegendKey", b.show_legend_key),
             ("showVal", b.show_value),
             ("showCatName", b.show_category),
             ("showSerName", b.show_series_name),
             ("showPercent", b.show_percent),
+            ("showBubbleSize", b.show_bubble_size),
         ] {
             if let Some(node) = doc.child(d, name) {
                 doc.set_attr(node, "val", if on { "1" } else { "0" });
             } else {
-                let node = doc.append_element(d, &format!("{prefix}{name}"));
+                let node = ordered_label_child(doc, d, &prefix, name);
                 doc.set_attr(node, "val", if on { "1" } else { "0" });
             }
         }
@@ -189,23 +193,192 @@ pub(crate) fn write_labels(doc: &mut XmlDocument, ser: NodeId, _old: Option<&ibi
     const AFTER: &[&str] = &["trendline", "errBars", "cat", "val", "xVal", "yVal", "smooth", "bubbleSize", "bubble3D", "shape", "extLst"];
     let at = doc.children(ser).iter().position(|&c| doc.is_element(c) && AFTER.contains(&doc.local_name(c))).unwrap_or(doc.children(ser).len());
     let labels = doc.insert_element(ser, at, &format!("{prefix}dLbls"));
+    write_label_metadata(doc, labels, &prefix, None, b);
+    write_point_labels(doc, labels, &prefix, &chart_kind, &[], &b.points)?;
 
     if let Some(pos) = b.position {
-        let p = doc.append_element(labels, &format!("{prefix}dLblPos"));
+        let p = ordered_label_child(doc, labels, &prefix, "dLblPos");
         doc.set_attr(p, "val", safe_label_pos_str(pos, &chart_kind));
     }
     for (name, on) in [
-        ("showLegendKey", false),
+        ("showLegendKey", b.show_legend_key),
         ("showVal", b.show_value),
         ("showCatName", b.show_category),
         ("showSerName", b.show_series_name),
         ("showPercent", b.show_percent),
-        ("showBubbleSize", false),
+        ("showBubbleSize", b.show_bubble_size),
     ] {
-        let n = doc.append_element(labels, &format!("{prefix}{name}"));
+        let n = ordered_label_child(doc, labels, &prefix, name);
         doc.set_attr(n, "val", if on { "1" } else { "0" });
     }
     Ok(())
+}
+
+fn ordered_label_child(doc: &mut XmlDocument, labels: NodeId, prefix: &str, name: &str) -> NodeId {
+    const ORDER: &[&str] = &[
+        "dLbl", "idx", "delete", "layout", "tx", "numFmt", "spPr", "txPr", "dLblPos", "showLegendKey", "showVal",
+        "showCatName", "showSerName", "showPercent", "showBubbleSize", "separator",
+        "showLeaderLines", "leaderLines", "extLst",
+    ];
+    let index = ORDER.iter().position(|&candidate| candidate == name).unwrap();
+    let at = doc.children(labels).iter().position(|&child| {
+        doc.is_element(child) && ORDER[index + 1..].contains(&doc.local_name(child))
+    }).unwrap_or(doc.children(labels).len());
+    doc.insert_element(labels, at, &format!("{prefix}{name}"))
+}
+
+fn write_point_labels(
+    doc: &mut XmlDocument,
+    labels: NodeId,
+    prefix: &str,
+    kind: &str,
+    previous: &[PointLabel],
+    next: &[PointLabel],
+) -> Result<(), Error> {
+    if previous == next {
+        return Ok(());
+    }
+    let previous: std::collections::BTreeMap<_, _> = previous.iter().map(|point| (point.index, point)).collect();
+    let next: std::collections::BTreeMap<_, _> = next.iter().map(|point| (point.index, point)).collect();
+    let existing: std::collections::BTreeMap<_, _> = doc.elements(labels)
+        .filter(|&node| doc.local_name(node) == "dLbl")
+        .filter_map(|node| {
+            let index = doc.attr(doc.child(node, "idx")?, "val")?.parse::<usize>().ok()?;
+            Some((index, node))
+        })
+        .collect();
+    for (&index, &node) in &existing {
+        if previous.contains_key(&index) && !next.contains_key(&index) {
+            doc.detach(node);
+        }
+    }
+    for (&index, &point) in &next {
+        let old = previous.get(&index).copied();
+        if old == Some(point) {
+            continue;
+        }
+        let node = if let Some(&node) = existing.get(&index) {
+            node
+        } else {
+            let node = ordered_label_child(doc, labels, prefix, "dLbl");
+            let idx = doc.append_element(node, &format!("{prefix}idx"));
+            doc.set_attr(idx, "val", &index.to_string());
+            node
+        };
+        if point.deleted {
+            for child in doc.children(node).to_vec() {
+                if doc.is_element(child) && doc.local_name(child) != "idx" {
+                    doc.detach(child);
+                }
+            }
+            let deleted = ordered_label_child(doc, node, prefix, "delete");
+            doc.set_attr(deleted, "val", "1");
+            continue;
+        }
+        if let Some(deleted) = doc.child(node, "delete") {
+            doc.detach(deleted);
+        }
+        for (property, before, after) in [
+            ("showVal", old.and_then(|p| p.show_value), point.show_value),
+            ("showCatName", old.and_then(|p| p.show_category), point.show_category),
+            ("showSerName", old.and_then(|p| p.show_series_name), point.show_series_name),
+            ("showLegendKey", old.and_then(|p| p.show_legend_key), point.show_legend_key),
+            ("showBubbleSize", old.and_then(|p| p.show_bubble_size), point.show_bubble_size),
+            ("showPercent", old.and_then(|p| p.show_percent), point.show_percent),
+        ] {
+            if before != after {
+                point_label_attr(doc, node, prefix, property, after.map(|show| if show { "1" } else { "0" }));
+            }
+        }
+        if old.and_then(|p| p.position) != point.position {
+            point_label_attr(doc, node, prefix, "dLblPos", point.position.map(|pos| safe_label_pos_str(pos, kind)));
+        }
+        if old.and_then(|point| point.text.as_ref()) != point.text.as_ref() {
+            if let Some(tx) = doc.child(node, "tx") {
+                doc.detach(tx);
+            }
+            if let Some(pieces) = &point.text {
+                let text = pieces.iter().map(|piece| match piece {
+                    LabelPiece::Text(text) => Ok(text.as_str()),
+                    _ => Err(unsupported("rewriting dynamic fields in an individual chart label")),
+                }).collect::<Result<String, _>>()?;
+                let tx = ordered_label_child(doc, node, prefix, "tx");
+                let rich = doc.append_element(tx, &format!("{prefix}rich"));
+                doc.set_attr(rich, "xmlns:a", DRAWING_NS);
+                doc.append_element(rich, "a:bodyPr");
+                doc.append_element(rich, "a:lstStyle");
+                for line in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+                    let paragraph = doc.append_element(rich, "a:p");
+                    let run = doc.append_element(paragraph, "a:r");
+                    let content = doc.append_element(run, "a:t");
+                    doc.set_attr(content, "xml:space", "preserve");
+                    doc.set_text(content, line);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn point_label_attr(
+    doc: &mut XmlDocument, node: NodeId, prefix: &str, name: &str, value: Option<&str>,
+) {
+    let existing = doc.child(node, name);
+    if let Some(value) = value {
+        let child = existing.unwrap_or_else(|| ordered_label_child(doc, node, prefix, name));
+        doc.set_attr(child, "val", value);
+    } else if let Some(child) = existing {
+        doc.detach(child);
+    }
+}
+
+fn write_label_metadata(
+    doc: &mut XmlDocument,
+    labels: NodeId,
+    prefix: &str,
+    old: Option<&ibis_doc_model::DataLabels>,
+    new: &ibis_doc_model::DataLabels,
+) {
+    if old.and_then(|old| old.show_leader_lines) != new.show_leader_lines {
+        let existing = doc.child(labels, "showLeaderLines");
+        if let Some(enabled) = new.show_leader_lines {
+            let node = existing.unwrap_or_else(|| {
+                ordered_label_child(doc, labels, prefix, "showLeaderLines")
+            });
+            doc.set_attr(node, "val", if enabled { "1" } else { "0" });
+        } else if let Some(node) = existing {
+            doc.detach(node);
+        }
+    }
+    if old.and_then(|old| old.format.as_ref()) != new.format.as_ref() {
+        match &new.format {
+            Some(code) => {
+                let node = doc.child(labels, "numFmt")
+                    .unwrap_or_else(|| ordered_label_child(doc, labels, prefix, "numFmt"));
+                doc.set_attr(node, "formatCode", code);
+                doc.set_attr(node, "sourceLinked", "0");
+            }
+            None => {
+                if let Some(node) = doc.child(labels, "numFmt") {
+                    doc.detach(node);
+                }
+            }
+        }
+    }
+    if old.and_then(|old| old.separator.as_ref()) != new.separator.as_ref() {
+        match &new.separator {
+            Some(separator) => {
+                let node = doc.child(labels, "separator")
+                    .unwrap_or_else(|| ordered_label_child(doc, labels, prefix, "separator"));
+                doc.set_text(node, separator);
+            }
+            None => {
+                if let Some(node) = doc.child(labels, "separator") {
+                    doc.detach(node);
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn write_trendline(
@@ -389,6 +562,11 @@ pub(crate) fn write_solid_fill(doc: &mut XmlDocument, parent: NodeId, color: ibi
             clr
         }
     };
+    if color.alpha != ibis_doc_model::Alpha::OPAQUE {
+        let alpha = doc.append_element(clr, &format!("{a}:alpha"));
+        let opacity = color.alpha.ooxml();
+        doc.set_attr(alpha, "val", &opacity.to_string());
+    }
     doc.insert(solid, 0, clr);
     place_in_sp_pr(doc, parent, solid, AFTER_FILL);
 }
@@ -435,8 +613,28 @@ fn series_sp_pr(doc: &mut XmlDocument, ser: NodeId, c: &str) -> NodeId {
     p
 }
 
+pub(crate) fn write_line_marker_default(doc: &mut XmlDocument, group: NodeId, enabled: Option<bool>) {
+    let Some(enabled) = enabled else { return };
+    if doc.local_name(group) != "lineChart" {
+        return;
+    }
+    let value = if enabled { "1" } else { "0" };
+    if let Some(marker) = doc.child(group, "marker") {
+        if !matches!((enabled, doc.attr(marker, "val")), (true, Some("1" | "true")) | (false, Some("0" | "false"))) {
+            doc.set_attr(marker, "val", value);
+        }
+    } else {
+        let prefix = doc.name(group).split_once(':').map(|(p, _)| format!("{p}:")).unwrap_or_default();
+        let before = doc.elements(group).find(|&child| matches!(doc.local_name(child), "smooth" | "axId" | "extLst"));
+        let position = before.and_then(|child| doc.children(group).iter().position(|&next| next == child))
+            .unwrap_or_else(|| doc.children(group).len());
+        let marker = doc.insert_element(group, position, &format!("{prefix}marker"));
+        doc.set_attr(marker, "val", value);
+    }
+}
+
 pub(crate) fn write_series_marker(doc: &mut XmlDocument, ser: NodeId, marker: Option<&ibis_doc_model::chart::Marker>, c: &str, a: &str) -> Result<(), Error> {
-    use ibis_doc_model::chart::MarkerSymbol;
+    use ibis_doc_model::chart::{MarkerSourceSymbol, MarkerSymbol};
     // ECMA-376 dml-chart.xsd: marker belongs to Line/Scatter/Radar series (Stock uses LineSer).
     if marker.is_some() && !doc.parent(ser).is_some_and(|p|matches!(doc.local_name(p),"lineChart"|"line3DChart"|"scatterChart"|"radarChart"|"stockChart")) {
         return Err(unsupported("この種類のグラフのマーカー"));
@@ -453,7 +651,7 @@ pub(crate) fn write_series_marker(doc: &mut XmlDocument, ser: NodeId, marker: Op
                 Some(x) => x,
                 None => {
                     let x = detached(doc, &format!("{c}marker"));
-                    let at = doc.elements(ser).find(|&x| ["dPt", "dLbls", "trendline", "errBars", "cat", "val", "smooth", "extLst"].contains(&doc.local_name(x)));
+                    let at = doc.elements(ser).find(|&x| ["dPt", "dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "smooth", "extLst"].contains(&doc.local_name(x)));
                     match at {
                         Some(p) => doc.insert_before(p, x),
                         None => {
@@ -464,31 +662,39 @@ pub(crate) fn write_series_marker(doc: &mut XmlDocument, ser: NodeId, marker: Op
                     x
                 }
             };
-            let sym_str = match m.symbol {
-                MarkerSymbol::None => "none",
-                MarkerSymbol::Circle => "circle",
-                MarkerSymbol::Square => "square",
-                MarkerSymbol::Diamond => "diamond",
-                MarkerSymbol::Triangle => "triangle",
+            let source_symbol = match &m.source {
+                Some(source) => source.symbol,
+                None => Some(MarkerSourceSymbol::from(m.symbol)),
             };
-            match doc.child(node, "symbol") {
-                Some(s) => doc.set_attr(s, "val", sym_str),
-                None => {
-                    let s = detached(doc, &format!("{c}symbol"));
-                    doc.set_attr(s, "val", sym_str);
-                    doc.insert(node, 0, s);
+            if let Some(symbol) = source_symbol {
+                match doc.child(node, "symbol") {
+                    Some(s) => doc.set_attr(s, "val", symbol.as_ooxml_str()),
+                    None => {
+                        let s = detached(doc, &format!("{c}symbol"));
+                        doc.set_attr(s, "val", symbol.as_ooxml_str());
+                        doc.insert(node, 0, s);
+                    }
                 }
             }
-            if m.symbol != MarkerSymbol::None {
+            if m.symbol != MarkerSymbol::None
+                || m.source.as_ref().and_then(|source| source.size).is_some()
+            {
                 match doc.child(node, "size") {
                     Some(s) => doc.set_attr(s, "val", &m.size.to_string()),
                     None => {
                         let s = detached(doc, &format!("{c}size"));
                         doc.set_attr(s, "val", &m.size.to_string());
-                        let at = doc.children(node).len();
-                        doc.insert(node, at, s);
+                        let after = doc.elements(node).find(|&child| matches!(doc.local_name(child), "spPr" | "extLst"));
+                        if let Some(after) = after {
+                            doc.insert_before(after, s);
+                        } else {
+                            let at = doc.children(node).len();
+                            doc.insert(node, at, s);
+                        }
                     }
                 }
+            }
+            if m.symbol != MarkerSymbol::None {
                 if let ibis_doc_model::Fill::Solid(color) = &m.fill {
                     let sp_pr = match doc.child(node, "spPr") {
                         Some(p) => p,
@@ -552,6 +758,56 @@ pub(crate) fn write_series_fill(doc: &mut XmlDocument, ser: NodeId, fill: &ibis_
             place_in_sp_pr(doc, sp_pr, no_fill, AFTER_FILL);
         }
         _ => {}
+    }
+    Ok(())
+}
+
+pub(crate) fn write_point_fills(
+    doc: &mut XmlDocument,
+    series: NodeId,
+    old: &[(usize, ibis_doc_model::Fill)],
+    new: &[(usize, ibis_doc_model::Fill)],
+    c: &str,
+    a: &str,
+) -> Result<(), Error> {
+    use ibis_doc_model::Fill;
+
+    let original: std::collections::BTreeMap<_, _> = old.iter().map(|(index, fill)| (*index, fill)).collect();
+    let current: std::collections::BTreeMap<_, _> = new.iter().map(|(index, fill)| (*index, fill)).collect();
+    let mut nodes = std::collections::BTreeMap::new();
+    for point in doc.children_named(series, "dPt") {
+        let Some(index) = doc.child(point, "idx").and_then(|idx| doc.attr(idx, "val")).and_then(|text| text.parse::<usize>().ok()) else { continue; };
+        if nodes.insert(index, point).is_some() {
+            return Err(unsupported("重複したグラフのデータ要素"));
+        }
+    }
+    let points: std::collections::BTreeSet<_> = original.keys().chain(current.keys()).copied().collect();
+    for index in points {
+        let fill = current.get(&index).copied();
+        if fill == original.get(&index).copied() { continue; }
+        if let Some(fill) = fill {
+            if !matches!(fill, Fill::Solid(_) | Fill::None) {
+                return Err(unsupported("グラフのデータ要素の塗りつぶし"));
+            }
+            let point = nodes.get(&index).copied().unwrap_or_else(|| {
+                let point = detached(doc, &format!("{c}dPt"));
+                let idx = detached(doc, &format!("{c}idx"));
+                doc.set_attr(idx, "val", &index.to_string());
+                doc.insert(point, 0, idx);
+                place_in_sp_pr(doc, series, point, &["dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal", "bubbleSize", "bubble3D", "shape", "smooth", "extLst"]);
+                point
+            });
+            if doc.child(point, "spPr").is_none() {
+                let properties = detached(doc, &format!("{c}spPr"));
+                place_in_sp_pr(doc, point, properties, &["extLst"]);
+            }
+            write_series_fill(doc, point, fill, c, a)?;
+        } else if let Some(properties) = nodes.get(&index).and_then(|&point| doc.child(point, "spPr")) {
+            let fills: Vec<_> = doc.elements(properties).filter(|&node| {
+                doc.namespace(node) == Some(DRAWING_NS) && matches!(doc.local_name(node), "noFill" | "solidFill" | "gradFill" | "blipFill" | "pattFill" | "grpFill")
+            }).collect();
+            for fill in fills { doc.detach(fill); }
+        }
     }
     Ok(())
 }
@@ -638,8 +894,13 @@ pub(crate) fn write_chart(package: &mut Package, part: &str, old: &Chart, new: &
         } else {
             a
         };
-        // The group's own settings (its kind, grouping, axes, …) stay.
-        if a.series.len() != b.series.len() || (ibis_doc_model::ChartGroup { series: b.series.clone(), ..a.clone() }) != *b {
+        if a.line_markers != b.line_markers {
+            write_line_marker_default(doc, node, b.line_markers);
+        }
+        // The group's other settings stay.
+        if a.series.len() != b.series.len() || (ibis_doc_model::ChartGroup {
+            series: b.series.clone(), line_markers: b.line_markers, ..a.clone()
+        }) != *b {
             return Err(refuse("group_settings"));
         }
         let sers: Vec<NodeId> = doc.elements(node).filter(|&n| doc.local_name(n) == "ser").collect();

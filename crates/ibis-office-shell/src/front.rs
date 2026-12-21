@@ -148,3 +148,10 @@ mod tests {
         out
     }
 }
+
+/// Focus an existing tool window without overriding a background launch.
+pub fn focus_tool_window(window: &mut gpui_kit::Window) {
+    if !background() {
+        window.activate_window();
+    }
+}

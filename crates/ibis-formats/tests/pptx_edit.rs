@@ -5384,14 +5384,17 @@ fn test_presentation_properties_and_custom_properties_round_trip() {
         CustomProperty {
             name: "部門".to_string(),
             value: CustomPropertyValue::Text("モバイル開発部".to_string()),
+            link_target: None,
         },
         CustomProperty {
             name: "目標値".to_string(),
             value: CustomPropertyValue::Number("123.45".to_string()),
+            link_target: None,
         },
         CustomProperty {
             name: "社外秘".to_string(),
             value: CustomPropertyValue::Bool(true),
+            link_target: None,
         },
     ];
 
@@ -5508,6 +5511,7 @@ fn test_document_inspection_and_cleaning_round_trip() {
     props.custom.push(CustomProperty {
         name: "SecurityLevel".into(),
         value: CustomPropertyValue::Text("Restricted".into()),
+        link_target: None,
     });
 
     let notes_text = "Private presenter notes: do not share externally.";

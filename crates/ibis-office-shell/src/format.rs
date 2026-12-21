@@ -409,7 +409,7 @@ pub trait FormatEditor {
         false
     }
 
-    /// The screen's own hint for the status bar, in the UI's language: shown while the shell has none of its own (a
+    /// The screen's own display-ready hint for the status bar: shown while the shell has none of its own (a
     /// tool's, a text edit's, a status message). A sheet: the mode of the cell being typed into.
     fn status_hint(_editor: &BaseEditor) -> Option<SharedString> {
         None
@@ -962,7 +962,38 @@ pub trait FormatEditor {
     /// A file the user opened is shown (a presentation opens without its speaker notes). Only the browser's way of opening
     /// (the file picked there and read in the page, `open_file` under wasm) calls it, so the other targets do not use it.
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    fn file_opened(_editor: &mut BaseEditor) {}
+    fn file_opened(_editor: &mut BaseEditor, _cx: &mut Context<BaseEditor>) {}
+
+    /// An explicit save can be cancelled by the active format before the file is written.
+    fn before_user_save(
+        _editor: &mut BaseEditor,
+        _save_as_ui: bool,
+        _cx: &mut Context<BaseEditor>,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// Allow the active format to cancel a user-requested print before preparing its output.
+    fn before_user_print(
+        _editor: &mut BaseEditor,
+        _cx: &mut Context<BaseEditor>,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// Report the result of a user-requested write to the active format.
+    fn after_user_save(_editor: &mut BaseEditor, _success: bool, _cx: &mut Context<BaseEditor>) {}
+
+    /// The last view of a document is closing, before its unsaved changes prompt.
+    fn before_user_close(
+        _editor: &mut BaseEditor,
+        _cx: &mut Context<BaseEditor>,
+    ) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    /// The final view is committed to closing, after any save prompt.
+    fn document_closing(_editor: &mut BaseEditor, _active: bool, _cx: &mut Context<BaseEditor>) {}
 
     /// Why the file cannot be saved for now, in the user's words (`BaseEditor::save_to` gives it as its error): a view
     /// that edits the model in a form that is not the file's is open (a presentation's master view, its notes formatting).
@@ -1661,7 +1692,12 @@ pub trait FormatDriver: Sync {
     fn add_page_blocked(&self, _editor: &BaseEditor) -> bool;
     fn document_loaded(&self, _editor: &mut BaseEditor);
     #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-    fn file_opened(&self, _editor: &mut BaseEditor);
+    fn file_opened(&self, _editor: &mut BaseEditor, _cx: &mut Context<BaseEditor>);
+    fn before_user_save(&self, editor: &mut BaseEditor, save_as_ui: bool, cx: &mut Context<BaseEditor>) -> Result<bool, String>;
+    fn before_user_print(&self, editor: &mut BaseEditor, cx: &mut Context<BaseEditor>) -> Result<bool, String>;
+    fn after_user_save(&self, editor: &mut BaseEditor, success: bool, cx: &mut Context<BaseEditor>);
+    fn before_user_close(&self, editor: &mut BaseEditor, cx: &mut Context<BaseEditor>) -> Result<bool, String>;
+    fn document_closing(&self, editor: &mut BaseEditor, active: bool, cx: &mut Context<BaseEditor>);
     fn save_refused(&self, _editor: &BaseEditor) -> Option<String>;
     fn model_for_save<'a>(&self, _editor: &'a BaseEditor) -> std::borrow::Cow<'a, Presentation>;
     #[cfg(not(target_family = "wasm"))]
@@ -2195,8 +2231,23 @@ impl<F: FormatEditor> FormatDriver for Driver<F> {
     fn document_loaded(&self, _editor: &mut BaseEditor) {
         F::document_loaded(_editor)
     }
-    fn file_opened(&self, _editor: &mut BaseEditor) {
-        F::file_opened(_editor)
+    fn file_opened(&self, _editor: &mut BaseEditor, _cx: &mut Context<BaseEditor>) {
+        F::file_opened(_editor, _cx)
+    }
+    fn before_user_save(&self, editor: &mut BaseEditor, save_as_ui: bool, cx: &mut Context<BaseEditor>) -> Result<bool, String> {
+        F::before_user_save(editor, save_as_ui, cx)
+    }
+    fn before_user_print(&self, editor: &mut BaseEditor, cx: &mut Context<BaseEditor>) -> Result<bool, String> {
+        F::before_user_print(editor, cx)
+    }
+    fn after_user_save(&self, editor: &mut BaseEditor, success: bool, cx: &mut Context<BaseEditor>) {
+        F::after_user_save(editor, success, cx)
+    }
+    fn before_user_close(&self, editor: &mut BaseEditor, cx: &mut Context<BaseEditor>) -> Result<bool, String> {
+        F::before_user_close(editor, cx)
+    }
+    fn document_closing(&self, editor: &mut BaseEditor, active: bool, cx: &mut Context<BaseEditor>) {
+        F::document_closing(editor, active, cx)
     }
     fn save_refused(&self, _editor: &BaseEditor) -> Option<String> {
         F::save_refused(_editor)

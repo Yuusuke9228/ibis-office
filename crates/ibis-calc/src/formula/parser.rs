@@ -647,6 +647,7 @@ impl Parser {
                 let sheet = SheetRef { first, last, book, path };
                 match self.next() {
                     Some(Token::Word(w)) => Ok(word_on_sheet(&w, Some(sheet), self)),
+                    Some(Token::QuotedName(name)) => Ok(Expr::Name { sheet: Some(sheet), name }),
                     Some(Token::Number(n)) => {
                         let e = number_or_rows(n, self);
                         Ok(with_sheet(e, sheet))
@@ -658,6 +659,7 @@ impl Parser {
                     }
                 }
             }
+            Token::QuotedName(name) => Ok(Expr::Name { sheet: None, name }),
             Token::Brackets(spec) => Ok(Expr::Structured { table: String::new(), spec }),
             Token::Word(w) => {
                 if self.peek() == Some(&Token::LParen) {

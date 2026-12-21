@@ -141,6 +141,7 @@ impl BaseEditor {
             p.custom_properties.push(ibis_doc_model::CustomProperty {
                 name,
                 value: ibis_doc_model::CustomPropertyValue::Text(val),
+                link_target: None,
             });
         }
         p.new_custom_name.update(cx, |input, cx| {
@@ -285,6 +286,7 @@ impl BaseEditor {
         let val_str = match &prop.value {
             ibis_doc_model::CustomPropertyValue::Text(s) => s.clone(),
             ibis_doc_model::CustomPropertyValue::Number(s) => s.clone(),
+            ibis_doc_model::CustomPropertyValue::Integer(n) => n.to_string(),
             ibis_doc_model::CustomPropertyValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
             ibis_doc_model::CustomPropertyValue::DateTime(s) => s.clone(),
         };
@@ -513,6 +515,7 @@ impl BaseEditor {
             let val_str = match &prop.value {
                 ibis_doc_model::CustomPropertyValue::Text(s) => s.clone(),
                 ibis_doc_model::CustomPropertyValue::Number(s) => s.clone(),
+                ibis_doc_model::CustomPropertyValue::Integer(n) => n.to_string(),
                 ibis_doc_model::CustomPropertyValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
                 ibis_doc_model::CustomPropertyValue::DateTime(s) => s.clone(),
             };

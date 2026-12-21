@@ -9,12 +9,27 @@ use crate::ext::*;
 
 #[derive(Default)]
 pub struct EditPanels {
+    pub(crate) find_options: super::find::SharedSearchOptions,
     /// データ > 重複の削除.
     pub dedupe: Option<super::dedupe_edit::DedupePanel>,
     /// データ > 区切り位置.
     pub(crate) text_columns: Option<super::text_columns::TextColumnsPanel>,
     /// データ > ブックのリンク…
     pub(crate) external_links: Option<super::external_links::ExternalLinksPanel>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_inspector: Option<super::vba_inspector::VbaInspector>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_events: Option<super::vba_inspector::WorkbookEvents>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_project_available: bool,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_active_cell: Option<super::vba_host::WorkbookSelection>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) vba_previous_selections:
+        std::rc::Rc<std::cell::RefCell<super::vba_host::SelectionHistory>>,
+    pub(crate) vba_status_bar: super::vba_host::VbaStatusBar,
+    /// `ThisWorkbook.Save` / `SaveAs` left by a macro the user ran (`vba_inspector::save_requests`).
+    pub(crate) vba_save_requests: super::vba_host::workbook_save::VbaSaveRequests,
     /// データ > テキスト/CSV から…
     pub import_text: Option<super::import_text::ImportTextPanel>,
     /// データ > テーブルまたは範囲から: the クエリ エディター, which takes the place of the sheet.
@@ -55,6 +70,7 @@ pub struct EditPanels {
     pub(crate) data_table: Option<super::data_table::DataTablePanel>,
     /// データ > What-If 分析 > ゴールシーク.
     pub goal_seek: Option<super::goal_seek::GoalSeekPanel>,
+    pub(crate) vba: Option<super::vba_editor::VbaEditor>,
     /// 関数の挿入・関数の引数 (fx).
     pub(crate) function: Option<super::function_dialog::FunctionPanel>,
     /// ツール > 文字カウント.
@@ -191,12 +207,19 @@ impl EditPanels {
         self.cells_dialog = None;
         self.paste_special_dialog = None;
         self.external_links = None;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(inspector) = &mut self.vba_inspector {
+            inspector.open = false;
+        }
         self.goto_special = None;
         self.protect = None;
         self.protect_workbook = None;
         self.allow_edit_ranges = None;
         self.series = None;
         self.goal_seek = None;
+        if let Some(vba) = &mut self.vba {
+            vba.open = false;
+        }
         self.function = None;
         self.word_count = None;
         self.thesaurus = None;
@@ -269,6 +292,10 @@ impl crate::shell::editor::BaseEditor {
         if let Some(panel) = self.record_sources_panel(cx) {
             return Some(panel.modal_named("record_sources_panel"));
         }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(panel) = self.vba_inspector_panel(cx) {
+            return Some(panel);
+        }
         self.dedupe_panel(cx).map(|panel| panel.modal_named("dedupe_panel"))
             .or_else(|| self.recommended_charts_panel(cx).map(|panel| panel.modal_named("recommended_charts_panel")))
             .or_else(|| self.text_columns_panel(cx).map(|panel| panel.modal_named("text_columns_panel")))
@@ -284,6 +311,7 @@ impl crate::shell::editor::BaseEditor {
             .or_else(|| self.allow_edit_ranges_panel(cx).map(|panel| panel.modal_named("allow_edit_ranges_panel")))
             .or_else(|| self.series_panel(cx).map(|panel| panel.modal_named("series_panel")))
             .or_else(|| self.goal_seek_panel(cx).map(|panel| panel.modal_named("goal_seek_panel")))
+            .or_else(|| self.vba_editor_panel(cx))
             .or_else(|| self.function_panel(cx).map(|panel| panel.modeless_named("function_panel")))
             .or_else(|| self.sheet_word_count_panel(cx).map(|panel| panel.modal_named("sheet_word_count_panel")))
             .or_else(|| self.data_table_panel(cx).map(|panel| panel.modal_named("data_table_panel")))

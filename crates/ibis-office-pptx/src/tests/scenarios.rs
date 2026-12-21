@@ -12518,6 +12518,7 @@ pub(crate) fn inspect_document_and_remove_personal_info() {
         props.custom.push(ibis_doc_model::CustomProperty {
             name: "機密区分".into(),
             value: ibis_doc_model::CustomPropertyValue::Text("社外秘".into()),
+            link_target: None,
         });
         let slide = e.slide().id;
         e.run(vec![

@@ -144,8 +144,8 @@ impl BaseEditor {
         match self.document.execute(vec![Command::Sheet(SheetCommand::AdvancedFilter {
             sheet: slide,
             list_range,
-            criteria_range,
-            copy_to,
+            criteria_range: Some((slide, criteria_range)),
+            copy_to: copy_to.map(|range| (slide, range)),
             unique,
         })]) {
             Ok(_) => {

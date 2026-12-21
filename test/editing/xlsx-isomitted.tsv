@@ -1,0 +1,5 @@
+formula	result
+LAMBDA(x,y,--ISOMITTED(y))(1,)	1
+LAMBDA(x,--ISOMITTED(x))(0)	0
+LAMBDA(x,--ISOMITTED(x))(A2)	0
+LAMBDA(x,LAMBDA(x,--ISOMITTED(x))(1))(A2)	0

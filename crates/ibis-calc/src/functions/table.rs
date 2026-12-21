@@ -514,6 +514,7 @@ pub static FUNCTIONS: &[FunctionInfo] = &[
     FunctionInfo { name: "UNICODE", prefix: "_xlfn.", min_args: 1, max_args: 1, volatile: false },
     FunctionInfo { name: "UNIQUE", prefix: "_xlfn.", min_args: 1, max_args: 3, volatile: false },
     FunctionInfo { name: "UPPER", prefix: "", min_args: 1, max_args: 1, volatile: false },
+    FunctionInfo { name: "USDOLLAR", prefix: "", min_args: 1, max_args: 2, volatile: false },
     FunctionInfo { name: "VALUE", prefix: "", min_args: 1, max_args: 1, volatile: false },
     FunctionInfo { name: "VALUETOTEXT", prefix: "_xlfn.", min_args: 1, max_args: 2, volatile: false },
     FunctionInfo { name: "VAR", prefix: "", min_args: 1, max_args: 255, volatile: false },

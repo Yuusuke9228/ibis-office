@@ -257,7 +257,8 @@ pub(crate) fn read_in(space: Node, colors: &Colors, legacy_border: bool) -> Opti
                 gap_depth: val_f64(node, "gapDepth").map_or(150, |v| v.clamp(0.0, 500.0) as u32),
             }
         });
-        groups.push(ChartGroup { kind, of_pie, grouping: grouping(node), series, axes, three_d });
+        let line_markers = node.has_tag_name("lineChart").then(|| val_bool(node, "marker")).flatten();
+        groups.push(ChartGroup { kind, of_pie, grouping: grouping(node), line_markers, series, axes, three_d });
     }
     if groups.is_empty() {
         return None;
@@ -839,15 +840,27 @@ type LastCategories = Option<((Vec<Option<String>>, Option<String>, bool), Vec<S
 fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &ChartText, colors: &Colors, mono_accent: Option<usize>, last: &mut LastCategories, lang_is_ja: bool) -> Series {
     let name = child(ser, "tx").map(|t| cache_points(t).0.into_iter().flatten().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     // Numeric categories (such as dates) are shown with their format code.
-    let categories = child(ser, "cat")
+    let (categories, literal_categories) = child(ser, "cat")
         .map(|c| {
             let (points, format) = cache_points(c);
             let numeric = c.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "numCache" | "numLit"));
+            let literals = if child(c, "numLit").is_some() {
+                Some(ibis_doc_model::CategoryLiterals::Numbers {
+                    values: points.iter().map(|point| point.as_deref()
+                        .and_then(|text| text.trim().parse::<f64>().ok())
+                        .filter(|value| value.is_finite()).map(Number)).collect(),
+                    format: format.clone().unwrap_or_else(|| "General".into()),
+                })
+            } else if child(c, "strLit").is_some() {
+                Some(ibis_doc_model::CategoryLiterals::Text)
+            } else {
+                None
+            };
             let key = (points, format, numeric);
             if let Some((k, labels)) = last.as_ref()
                 && *k == key
             {
-                return labels.clone();
+                return (labels.clone(), literals);
             }
             let labels: Vec<String> = key
                 .0
@@ -858,7 +871,7 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
                 })
                 .collect();
             *last = Some((key, labels.clone()));
-            labels
+            (labels, literals)
         })
         .unwrap_or_default();
     let (values, format) = child(ser, "val").or_else(|| child(ser, "yVal")).map(cache_points).unwrap_or_default();
@@ -1021,6 +1034,7 @@ fn read_series(ser: Node, index: usize, line_like: bool, vary: bool, base: &Char
     Series {
         name,
         categories,
+        literal_categories,
         values,
         format: format.unwrap_or_else(|| "General".into()),
         fill,
@@ -1103,6 +1117,8 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
     let series_show_percent = val_bool(node, "showPercent").unwrap_or(false);
     let series_show_category = val_bool(node, "showCatName").unwrap_or(false);
     let series_show_series_name = val_bool(node, "showSerName").unwrap_or(false);
+    let series_show_legend_key = val_bool(node, "showLegendKey").unwrap_or(false);
+    let series_show_bubble_size = val_bool(node, "showBubbleSize").unwrap_or(false);
     let points = children(node, "dLbl")
         .filter_map(|d| {
             let index = val_f64(d, "idx")? as usize;
@@ -1123,11 +1139,15 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
             let show_percent = val_bool(d, "showPercent");
             let show_category = val_bool(d, "showCatName");
             let show_series_name = val_bool(d, "showSerName");
+            let show_legend_key = val_bool(d, "showLegendKey");
+            let show_bubble_size = val_bool(d, "showBubbleSize");
             // A point's label may be switched off with showVal = 0 and nothing else.
             let shows_anything = show_value.unwrap_or(series_show_value)
                 || show_percent.unwrap_or(series_show_percent)
                 || show_category.unwrap_or(series_show_category)
-                || show_series_name.unwrap_or(series_show_series_name);
+                || show_series_name.unwrap_or(series_show_series_name)
+                || show_legend_key.unwrap_or(series_show_legend_key)
+                || show_bubble_size.unwrap_or(series_show_bubble_size);
             Some(PointLabel {
                 index,
                 deleted: text.is_none() && !shows_anything,
@@ -1135,6 +1155,8 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
                 show_percent,
                 show_category,
                 show_series_name,
+                show_legend_key,
+                show_bubble_size,
                 offset,
                 text,
                 style: point_style,
@@ -1149,6 +1171,9 @@ fn read_labels_with_range(node: Node, base: &ChartText, colors: &Colors, cell_ra
         show_percent: series_show_percent,
         show_category: series_show_category,
         show_series_name: series_show_series_name,
+        show_legend_key: series_show_legend_key,
+        show_bubble_size: series_show_bubble_size,
+        show_leader_lines: val_bool(node, "showLeaderLines"),
         separator: child(node, "separator").and_then(|s| s.text()).map(str::to_string),
         position: val(node, "dLblPos").map(label_position),
         format,
@@ -1287,6 +1312,7 @@ fn read_axis(node: Node, base: &ChartText, colors: &Colors, legacy: bool, legacy
         display_unit: child(node, "dispUnits").and_then(display_unit).map(Number),
         format: child(node, "numFmt").and_then(|f| attr(f, "formatCode")).unwrap_or("General").to_string(),
         source_linked: child(node, "numFmt").and_then(|f| attr_bool(f, "sourceLinked")).unwrap_or(false),
+        format_source_linked: child(node, "numFmt").and_then(|f| attr_bool(f, "sourceLinked")),
         show_labels: val(node, "tickLblPos") != Some("none"),
         labels_high: val(node, "tickLblPos") == Some("high"),
         labels_low: val(node, "tickLblPos") == Some("low"),

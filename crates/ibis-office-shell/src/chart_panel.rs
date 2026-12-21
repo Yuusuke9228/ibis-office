@@ -974,6 +974,9 @@ pub fn chart_with_preset(mut chart: Chart, preset: ChartPreset) -> Result<Chart,
         _ => kind,
     };
     (group.kind, group.grouping) = (kind, grouping);
+    if kind != ChartType::Line {
+        group.line_markers = None;
+    }
     Ok(chart)
 }
 

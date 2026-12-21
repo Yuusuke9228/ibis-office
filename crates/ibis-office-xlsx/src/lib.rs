@@ -29,6 +29,13 @@ pub(crate) mod touch_cell_handles;
 pub(crate) mod touch_corner;
 /// The extension traits of this folder's `impl BaseEditor` blocks, written by `scripts/gen-editor-ext.py`.
 pub mod ext;
+#[cfg(windows)]
+mod vba_com;
+#[cfg(windows)]
+pub use vba_com::catalog::{Class as AutomationClassGrant, install as install_automation_grants};
+#[cfg(windows)]
+pub mod vba_com_server;
+pub mod vba_host;
 /// The workbook's own lines of the menus.
 pub(crate) mod menu_items;
 /// The screen's rows of the sidebar table.
@@ -64,6 +71,10 @@ pub(crate) mod phonetic;
 pub(crate) mod spelling_panel;
 pub(crate) mod error_check;
 pub(crate) mod external_links;
+#[cfg(not(target_family = "wasm"))]
+mod vba_inspector;
+mod code_highlighting;
+mod query_m_highlighting;
 pub(crate) use crate::shell::xls_note as export_xls;
 pub(crate) mod import_text;
 pub(crate) mod import_delimited;
@@ -78,6 +89,7 @@ pub use crate::shell::legacy_password as password;
 pub(crate) mod protection;
 pub(crate) mod series;
 pub(crate) mod goal_seek;
+mod vba_editor;
 pub(crate) mod data_table;
 pub(crate) mod custom_format;
 pub(crate) mod fill;
@@ -400,6 +412,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         // Typing into cells (cell_edit.rs): F2 edits; Backspace and Delete
         // take a character while typing, else clear the cells.
         KeyBinding::new("f2", EditCell, c),
+        KeyBinding::new("alt-f11", OpenVbaWorkspace, c),
         KeyBinding::new("f4", CycleReference, c),
         KeyBinding::new("backspace", CellBackspace, c),
         KeyBinding::new("delete", CellDelete, c),
@@ -690,9 +703,19 @@ impl BaseEditor {
         }
     }
 
-    /// The selected cell of the current worksheet: (column, row) of the cell
-    /// or of the top-left cell of its merged range.
+    /// The active cell of the current worksheet, in (column, row) order.
     pub fn current_cell(&self) -> Option<(u32, u32)> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(active) = self.sheet_state()?.panels.vba_active_cell.as_ref()
+            && active.worksheet == self.current_slide
+            && active.areas == self.selected_ranges()
+        {
+            return Some((active.column, active.row));
+        }
+        self.selection_anchor()
+    }
+
+    pub(crate) fn selection_anchor(&self) -> Option<(u32, u32)> {
         let (_, sheet) = self.current_sheet()?;
         let (column, row) = self.sheet_state()?.cells.get(&self.current_slide).copied().unwrap_or((0, 0));
         Some(sheet.merge_at(row, column).map_or((column, row), |m| (m.first_column, m.first_row)))
@@ -702,7 +725,7 @@ impl BaseEditor {
     /// corner of the range, grown to take in whole merged ranges.
     pub fn selected_range(&self) -> Option<ibis_doc_model::CellRange> {
         let (_, sheet) = self.current_sheet()?;
-        let (column, row) = self.current_cell()?;
+        let (column, row) = self.selection_anchor()?;
         let (end_column, end_row) = self.sheet_state()?.cell_ends.get(&self.current_slide).copied().unwrap_or((column, row));
         let mut range = ibis_doc_model::CellRange {
             first_row: row.min(end_row),
@@ -748,6 +771,13 @@ fn outer_contexts(state: &crate::shell::menu_context::ContextState) -> Vec<crate
     out
 }
 
+#[cfg(not(target_family = "wasm"))]
+fn calculate_before_save(presentation: &Presentation) -> bool {
+    presentation.workbook.as_deref().is_some_and(|book| {
+        book.calc_mode == ibis_doc_model::sheet::CalcMode::Manual && book.calc_on_save
+    })
+}
+
 impl FormatEditor for Workbook {
     fn note_open_failed(path: &std::path::Path) {
         repair::note_open_failed(path);
@@ -775,7 +805,7 @@ impl FormatEditor for Workbook {
         new_command: "file.new.workbook",
         command_menus: {
             use crate::shell::chrome::MenuId as M;
-            &[M::File, M::Edit, M::View, M::Insert, M::Format, M::Data, M::Tools, M::Window, M::Help]
+            &[M::File, M::Edit, M::View, M::Insert, M::Format, M::Data, M::Developer, M::Tools, M::Window, M::Help]
         },
         icon: "table_chart",
         color: 0x1e8e3e,
@@ -786,7 +816,7 @@ impl FormatEditor for Workbook {
         menus: &crate::shell::menu_layout::SHEET_MENUS,
         fold_order: {
             use crate::shell::chrome::MenuId;
-            &[MenuId::PageLayout, MenuId::Formulas, MenuId::Review, MenuId::Data]
+            &[MenuId::PageLayout, MenuId::Formulas, MenuId::Review, MenuId::Data, MenuId::Developer]
         },
         sidebars: sidebars::SIDEBARS,
         mask: crate::shell::commands::KindMask::XLSX,
@@ -887,7 +917,24 @@ impl FormatEditor for Workbook {
     }
 
     fn document_loaded(editor: &mut BaseEditor) {
+        if let Some(state) = editor.sheet_state_mut() {
+            state.panels.vba_status_bar.clear();
+            #[cfg(not(target_family = "wasm"))]
+            {
+                state.panels.vba_inspector = None;
+                state.panels.vba_events = None;
+                state.panels.vba_project_available = false;
+                *state.panels.vba_previous_selections.borrow_mut() = Default::default();
+            }
+        }
         editor.restore_sheet_views();
+    }
+
+    fn file_opened(editor: &mut BaseEditor, cx: &mut Context<BaseEditor>) {
+        #[cfg(not(target_family = "wasm"))]
+        editor.prepare_workbook_vba(cx);
+        #[cfg(target_family = "wasm")]
+        let _ = (editor, cx);
     }
 
     fn own_edit_open(editor: &BaseEditor) -> bool {
@@ -905,6 +952,19 @@ impl FormatEditor for Workbook {
 
     fn formula_edit_key(editor: &mut BaseEditor, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<BaseEditor>) -> bool {
         editor.sheet_state().is_some() && editor.formula_edit_key(event, window, cx)
+    }
+
+    /// A key a macro assigned with `Application.OnKey` runs its procedure (or does nothing) instead.
+    fn text_key_early(editor: &mut BaseEditor, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<BaseEditor>) -> bool {
+        if !editor.focus_handle.is_focused(window) || editor.sheet_state().is_none() {
+            return false;
+        }
+        if !editor.inspected_vba_form_command_key(&event.keystroke, window, cx) && !editor.run_vba_key_assignment(event, cx) {
+            return false;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        true
     }
 
     fn set_font_size(editor: &mut BaseEditor, pt: f32, _: &mut Window, cx: &mut Context<BaseEditor>) {
@@ -1240,6 +1300,11 @@ impl FormatEditor for Workbook {
     }
 
     fn close_dialog(editor: &mut BaseEditor, window: &mut Window, cx: &mut Context<BaseEditor>) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if editor.dialog.key == Some("vba_userform") {
+            editor.close_inspected_vba_form(window, cx);
+            return true;
+        }
         editor.xlsx_close_dialog(window, cx)
     }
 
@@ -1305,8 +1370,57 @@ impl FormatEditor for Workbook {
         if names.is_empty() { None } else { Some(names.join(", ")) }
     }
 
-    /// バックアップ コピーを作成する: the app's setting, or this workbook's own choice (`xlsx/backup_save_panel.rs`).
+    /// Dispatch BeforeSave before reading the final calculation settings.
     #[cfg(not(target_family = "wasm"))]
+    fn before_user_save(
+        editor: &mut BaseEditor,
+        save_as_ui: bool,
+        cx: &mut Context<BaseEditor>,
+    ) -> Result<bool, String> {
+        let mut cancel = false;
+        editor.dispatch_vba_workbook_callback("Workbook_BeforeSave", Some(save_as_ui), Some(&mut cancel), cx)?;
+        if !cancel && calculate_before_save(editor.presentation()) {
+            let commands = vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::CalculateNow)];
+            let targets = editor.vba_calculation_targets(&commands);
+            editor.document.execute(commands).map_err(|error| error.to_string())?;
+            editor.dispatch_vba_calculation(targets, cx);
+        }
+        Ok(!cancel)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn before_user_print(
+        editor: &mut BaseEditor,
+        cx: &mut Context<BaseEditor>,
+    ) -> Result<bool, String> {
+        let mut cancel = false;
+        editor.dispatch_vba_workbook_callback("Workbook_BeforePrint", None, Some(&mut cancel), cx)?;
+        Ok(!cancel)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn after_user_save(editor: &mut BaseEditor, success: bool, cx: &mut Context<BaseEditor>) {
+        if let Err(error) = editor.dispatch_vba_workbook_callback("Workbook_AfterSave", Some(success), None, cx) {
+            editor.status = Some(error.into());
+            cx.notify();
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn before_user_close(
+        editor: &mut BaseEditor,
+        cx: &mut Context<BaseEditor>,
+    ) -> Result<bool, String> {
+        let mut cancel = false;
+        editor.dispatch_vba_workbook_callback("Workbook_BeforeClose", None, Some(&mut cancel), cx)?;
+        Ok(!cancel)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn document_closing(editor: &mut BaseEditor, active: bool, _cx: &mut Context<BaseEditor>) {
+        editor.close_vba_workbook(active);
+    }
+
     fn backup_before_write(editor: &BaseEditor, path: &std::path::Path) {
         let override_opt = editor.sheet_state().and_then(|s| s.always_create_backup);
         if let Ok(Some(backup_path)) = crate::shell::backup_save::create_backup_copy_if_enabled(path, override_opt) {
@@ -1471,6 +1585,8 @@ impl FormatEditor for Workbook {
         };
         // The pane's input fields show the document's values (Undo, Redo, another cell, an external update).
         editor.sync_format_panel(window, cx);
+        #[cfg(not(target_family = "wasm"))]
+        editor.sync_modeless_control_sources(window, cx);
         let panel = chain(editor, cx);
         // No tabs: the pane shows what is selected (right_pane.rs).
         if editor.sync_right_pane(panel.is_some(), window, cx) { chain(editor, cx) } else { panel }
@@ -1634,11 +1750,13 @@ impl FormatEditor for Workbook {
 
     /// A cell being typed into: Excel's 入力 (Enter) or 編集 (Edit), which the arrows tell apart.
     fn status_hint(editor: &BaseEditor) -> Option<SharedString> {
-        let edit = editor.cell_edit()?;
-        Some(crate::shell::i18n::text(match edit.mode {
-            crate::shell::edit_mode::EditMode::Edit => "xlsx.status.mode-edit",
-            _ => "xlsx.status.mode-enter",
-        }))
+        if let Some(edit) = editor.cell_edit() {
+            return Some(crate::shell::i18n::text(match edit.mode {
+                crate::shell::edit_mode::EditMode::Edit => "xlsx.status.mode-edit",
+                _ => "xlsx.status.mode-enter",
+            }));
+        }
+        editor.sheet_state()?.panels.vba_status_bar.text().map(Into::into)
     }
 
     /// The sheet tabs' scroll: the status bar gives it a scrollbar.
@@ -1848,10 +1966,16 @@ impl FormatEditor for Workbook {
         if editor.cell_edit().is_some() {
             editor.commit_cell_edit(cx);
         }
+        let previous = editor.current_slide;
+        let changed = previous != slide && editor.presentation().slide(slide).is_some();
         editor.set_current_slide(slide);
         editor.set_selection(Vec::new());
         if let Some(index) = editor.presentation().slide_index(slide) {
             editor.list_scroll.scroll_to_item(index);
+        }
+        if changed {
+            editor.dispatch_vba_sheet_activation(previous, false, cx);
+            editor.dispatch_vba_sheet_activation(slide, true, cx);
         }
         true
     }
@@ -2108,6 +2232,10 @@ impl FormatEditor for Workbook {
             .flex_1()
             .min_h_0();
         if let Some(bar) = editor.render_infobar(cx) {
+            body = body.child(bar);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(bar) = editor.render_workbook_vba_banner(cx) {
             body = body.child(bar);
         }
         // K0089/K0164: in a narrow window of a touch device the formula bar is not on top but at the body's lower edge, just above the sheet tabs (the one rule of the

@@ -4596,61 +4596,8 @@ fn text_items_in(cell: &CellText, px_per_point: f32, screen: bool, measure: &dyn
             widths.iter_mut().for_each(|w| *w *= k);
         }
     }
-    // General shows fewer digits (rounded) in a narrow cell, as Excel does.
-    if let Some(v) = cell.general
-        && !wrap_text
-        && widths[0] > room + 0.01
-    {
-        for w in (1..11).rev() {
-            let t = ibis_calc::numfmt::general(v, w);
-            let tw = width(&t, k);
-            if tw <= room + 0.01 {
-                lines[0] = t;
-                widths[0] = tw;
-                break;
-            }
-        }
-    }
-    // The fill of a number format (`_ * #,##0_ `) is the room left over, so it
-    // never makes the number not fit: the long run of spaces the model holds
-    // (counted by the column's characters, not by this font's) is cut down to
-    // what the cell has room for.
-    if kind == CellKind::Number && !wrap_text && widths[0] > room + 0.01 {
-        let bytes = lines[0].as_bytes();
-        let mut best: Option<(usize, usize)> = None;
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b' ' {
-                let start = i;
-                while i < bytes.len() && bytes[i] == b' ' {
-                    i += 1;
-                }
-                if i - start >= 4 && best.is_none_or(|(a, b)| b - a < i - start) {
-                    best = Some((start, i));
-                }
-            } else {
-                i += 1;
-            }
-        }
-        if let Some((start, end)) = best {
-            let without = format!("{}{}", &lines[0][..start], &lines[0][end..]);
-            let without_width = width(&without, k);
-            if without_width <= room + 0.01 {
-                let space = width(" ", k).max(0.1);
-                let count = (((room - without_width) / space).floor().max(0.0) as usize).min(end - start);
-                lines[0] = format!("{}{}{}", &lines[0][..start], " ".repeat(count), &lines[0][end..]);
-                widths[0] = width(&lines[0], k);
-            }
-        }
-    }
-    // A number that does not fit shows as `#` across the cell, as does one
-    // its format cannot show (the model's text is then `#`s).
-    let unshowable = kind == CellKind::Number && !lines[0].is_empty() && lines[0].chars().all(|c| c == '#');
-    if (kind == CellKind::Number && !wrap_text && (widths[0] > room + 0.01 || unshowable)) || (kind == CellKind::Boolean && !wrap_text && cell.checkbox.is_none() && widths[0] > room + 0.01) {
-        let hash = width("#", k).max(0.1);
-        let count = (room / hash).floor().max(0.0) as usize;
-        lines[0] = "#".repeat(count);
-        widths[0] = hash * count as f32;
+    if !wrap_text && (kind == CellKind::Number || (kind == CellKind::Boolean && cell.checkbox.is_none())) {
+        ibis_calc::numfmt::fit_display_number(&mut lines[0], &mut widths[0], room, kind == CellKind::Number, cell.general, |text| width(text, k));
     }
 
     // ECMA-376 §18.18.40: fill on a number is not repeated and displays left-aligned.
@@ -6762,7 +6709,7 @@ ghi".into(), kind: CellKind::Text, general: None,
         use super::{draw_contiguous_borders, Quad};
         use ibis_doc_model::{Border, BorderLine, Rgb};
 
-        let border = Border { line: BorderLine::Thin, color: Rgb(0x000000) };
+        let border = Border { line: BorderLine::Thin, color: Rgb(0x000000), color_source: None };
         let coords = [0.0, 50.0, 100.0, 150.0];
         let mut quads: Vec<Quad> = Vec::new();
 
@@ -6792,8 +6739,8 @@ ghi".into(), kind: CellKind::Text, general: None,
         use super::{draw_contiguous_borders, Quad};
         use ibis_doc_model::{Border, BorderLine, Rgb};
 
-        let b1 = Border { line: BorderLine::Thin, color: Rgb(0x111111) };
-        let b2 = Border { line: BorderLine::Double, color: Rgb(0x222222) };
+        let b1 = Border { line: BorderLine::Thin, color: Rgb(0x111111), color_source: None };
+        let b2 = Border { line: BorderLine::Double, color: Rgb(0x222222), color_source: None };
         let coords = [0.0, 50.0, 100.0, 150.0, 200.0];
         let mut quads: Vec<Quad> = Vec::new();
 
@@ -7178,7 +7125,7 @@ ghi".into(), kind: CellKind::Text, general: None,
         BORDER_DASHES.with(|d| d.borrow_mut().clear());
         PRINT_GRID.with(|g| g.set(printed.then_some((1.0, 0.0, 0.0))));
         let mut quads = Vec::new();
-        let border = ibis_doc_model::Border { line, color: ibis_doc_model::Rgb(0x808080) };
+        let border = ibis_doc_model::Border { line, color: ibis_doc_model::Rgb(0x808080), color_source: None };
         border_quads(&border, horizontal, false, 100.0 * scale, 10.0 * scale, (10.0 + length) * scale, scale, &mut quads);
         PRINT_GRID.with(|g| g.set(None));
         (quads.len(), BORDER_DASHES.with(|d| std::mem::take(&mut *d.borrow_mut())))
@@ -7223,7 +7170,7 @@ ghi".into(), kind: CellKind::Text, general: None,
                 let draw = |line| {
                     PRINT_GRID.with(|g| g.set(Some((scale, 0.0, 0.0))));
                     let mut quads = Vec::new();
-                    let border = ibis_doc_model::Border { line, color: ibis_doc_model::Rgb(0) };
+                    let border = ibis_doc_model::Border { line, color: ibis_doc_model::Rgb(0), color_source: None };
                     // A sheet point is 10 pixels (a 10 times larger picture) so that the thin part is not under a floor.
                     border_quads(&border, horizontal, false, 1000.0, 100.0, 600.0, 10.0, &mut quads);
                     PRINT_GRID.with(|g| g.set(None));
@@ -7299,6 +7246,7 @@ ghi".into(), kind: CellKind::Text, general: None,
         let thin = Border {
             line: BorderLine::Thin,
             color: Rgb(0x000000),
+            color_source: None,
         };
         let to_bounds = |(x, y, w, h): (f32, f32, f32, f32)| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
 

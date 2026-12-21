@@ -26,8 +26,12 @@ pub struct PivotTable {
     /// The file's part it was read from (`xl/pivotTables/pivotTable1.xml`),
     /// for the save to find it; `None` for one made in the app.
     pub part: Option<String>,
+    /// Source definition of a duplicated table, which gets its own part on save.
+    pub copied_part: Option<String>,
     /// The cache's definition part it uses.
     pub cache_part: Option<String>,
+    /// Identity of a new workbook cache shared by unsaved PivotTables.
+    pub pending_cache: Option<String>,
     /// The cells it covers (`location/@ref`), without its page fields.
     pub location: CellRange,
     /// `location`'s offsets: the first row of headers, of data, and the
@@ -1310,9 +1314,17 @@ impl PivotTable {
     /// Build the table from `data` (the source's headings and records), at
     /// the place its definition says.
     pub fn build(&self, data: &PivotData) -> PivotBuilt {
+        self.build_with_limit(data, None).expect("unrestricted pivot build")
+    }
+
+    /// Build the table without expanding a body larger than the caller's cell budget.
+    pub fn build_with_limit(&self, data: &PivotData, limit: Option<usize>) -> Option<PivotBuilt> {
+        if limit == Some(0) {
+            return None;
+        }
         if self.is_empty() {
             let at = CellRange { last_row: self.location.first_row, last_column: self.location.first_column, ..self.location };
-            return PivotBuilt { cells: Vec::new(), location: at, first_header_row: 1, first_data_row: 1, first_data_col: 1, page_range: None, rows: Vec::new(), columns: Vec::new(), label_columns: 1, row_items: Vec::new(), col_items: Vec::new() };
+            return Some(PivotBuilt { cells: Vec::new(), location: at, first_header_row: 1, first_data_row: 1, first_data_col: 1, page_range: None, rows: Vec::new(), columns: Vec::new(), label_columns: 1, row_items: Vec::new(), col_items: Vec::new() });
         }
         // The records the report filters and hidden items leave.
         let page_value = |p: &PivotPageField| p.item.and_then(|i| {
@@ -1398,6 +1410,16 @@ impl PivotTable {
         // table moves down when they have no room above it, as Excel moves it.
         let top = if pages > 0 { self.location.first_row.max(pages + 1) } else { self.location.first_row };
         let left = self.location.first_column;
+        if let Some(limit) = limit {
+            let body_height = row_lines.len().max(1);
+            let body_width = col_lines.len().max(1).saturating_mul(data_count);
+            let area = body_height.saturating_add(header_rows as usize)
+                .saturating_mul(body_width.saturating_add(label_columns as usize))
+                .saturating_add((pages as usize).saturating_mul(2));
+            if area > limit {
+                return None;
+            }
+        }
         let mut cells: Vec<PivotCell> = Vec::new();
         let mut put = |row: u32, column: u32, value: CellValue, role: PivotRole| cells.push(PivotCell { row, column, value, role });
         let item_value = |f: usize, v: &CellValue| {
@@ -1662,7 +1684,7 @@ impl PivotTable {
         let col_items = as_items(&col_lines, &col_levels, several);
         let last_row = first_body + row_lines.len() as u32 - 1;
         let last_column = first_data_col + col_keys.len() as u32 - 1;
-        PivotBuilt {
+        Some(PivotBuilt {
             cells,
             location: CellRange { first_row: top, last_row, first_column: left, last_column },
             first_header_row: 1,
@@ -1674,7 +1696,7 @@ impl PivotTable {
             label_columns,
             row_items,
             col_items,
-        }
+        })
     }
 
     /// The source records contributing to the body cell at (`row`, `column`).
@@ -1824,6 +1846,38 @@ impl PivotTable {
         data_field: &str,
         filter_pairs: &[(&str, &str)],
     ) -> Option<CellValue> {
+        let (row, column, built_cells) = self.find_data_cell(sheet, data_field, filter_pairs, true)?;
+        if let Some(cell) = sheet.cell(row, column).filter(|c| !c.value.is_empty()) {
+            return Some(cell.value.clone());
+        }
+        if let Some(c) = built_cells.as_ref().and_then(|cells| {
+            cells.iter().find(|c| c.row == row && c.column == column)
+        }) {
+            return Some(c.value.clone());
+        }
+        let data = source_data(sheet, self.source.range?);
+        let built = self.build(&data);
+        built.cells.into_iter().find(|c| c.row == row && c.column == column).map(|c| c.value)
+    }
+
+    /// Locate a materialized data item, as PivotTable.GetPivotData returns a Range.
+    pub fn get_pivot_data_address(
+        &self,
+        sheet: &crate::sheet::Sheet,
+        data_field: &str,
+        filter_pairs: &[(&str, &str)],
+    ) -> Option<(u32, u32)> {
+        let (row, column, _) = self.find_data_cell(sheet, data_field, filter_pairs, false)?;
+        Some((row, column))
+    }
+
+    fn find_data_cell(
+        &self,
+        sheet: &crate::sheet::Sheet,
+        data_field: &str,
+        filter_pairs: &[(&str, &str)],
+        allow_rebuild: bool,
+    ) -> Option<(u32, u32, Option<Vec<PivotCell>>)> {
         if self.is_empty() || self.data_fields.is_empty() {
             return None;
         }
@@ -1889,7 +1943,7 @@ impl PivotTable {
         }
 
         // 5. Build/use row and column lines
-        let (row_items_to_use, col_items_to_use, first_data_row, first_data_col, built_cells) = if self.row_items.is_empty() && self.source.range.is_some() {
+        let (row_items_to_use, col_items_to_use, first_data_row, first_data_col, built_cells) = if allow_rebuild && self.row_items.is_empty() && self.source.range.is_some() {
             let range = self.source.range.unwrap();
             let data = source_data(sheet, range);
             let built = self.build(&data);
@@ -2033,27 +2087,7 @@ impl PivotTable {
         let target_row = self.location.first_row + first_data_row + matching_ri as u32;
         let target_col = self.location.first_column + first_data_col + matching_ci as u32;
 
-        if let Some(cell) = sheet.cell(target_row, target_col) {
-            if !cell.value.is_empty() {
-                return Some(cell.value.clone());
-            }
-        }
-
-        if let Some(cells) = &built_cells {
-            if let Some(c) = cells.iter().find(|c| c.row == target_row && c.column == target_col) {
-                return Some(c.value.clone());
-            }
-        }
-
-        if let Some(range) = self.source.range {
-            let data = source_data(sheet, range);
-            let built = self.build(&data);
-            if let Some(c) = built.cells.iter().find(|c| c.row == target_row && c.column == target_col) {
-                return Some(c.value.clone());
-            }
-        }
-
-        None
+        Some((target_row, target_col, built_cells))
     }
 }
 
@@ -2413,7 +2447,9 @@ impl PivotTable {
         PivotTable {
             name: name.to_string(),
             part: None,
+            copied_part: None,
             cache_part: None,
+            pending_cache: None,
             location: CellRange { first_row: row, last_row: row, first_column: column, last_column: column },
             first_header_row: 1,
             first_data_row: 1,
@@ -2524,6 +2560,19 @@ impl PivotTable {
                 self.fields[f].items = items;
             }
         }
+        self.fix_values_place();
+    }
+
+    /// Add a value without changing any row, column, or filter placement.
+    pub fn add_data_field(&mut self, field: usize, caption: &str, function: &str) {
+        let name = if caption.is_empty() { self.value_name(function, field) } else { caption.to_owned() };
+        self.data_fields.push(PivotDataField {
+            field: field as u32,
+            name,
+            function: function.to_owned(),
+            show_as: None,
+            number_format: None,
+        });
         self.fix_values_place();
     }
 
@@ -3235,6 +3284,7 @@ pub fn update_chart_from_pivot(chart: &mut Chart, pivot: &PivotTable, built: &Pi
             inner_shadow: None,
             point_explosions: Vec::new(),
             x_values: Vec::new(),
+            literal_categories: None,
             bubble_sizes: Vec::new(),
             bubble_3d: false,
             has_format: false,
@@ -3261,6 +3311,7 @@ pub fn update_chart_from_pivot(chart: &mut Chart, pivot: &PivotTable, built: &Pi
         kind: chart_type,
         of_pie,
         grouping,
+        line_markers: existing_group.and_then(|group| group.line_markers),
         series: new_series,
         axes: group_axes,
         three_d,
@@ -3288,6 +3339,7 @@ pub fn update_chart_from_pivot(chart: &mut Chart, pivot: &PivotTable, built: &Pi
                 display_unit: None,
                 format: "General".to_string(),
                 source_linked: false,
+                format_source_linked: None,
                 show_labels: true,
                 labels_high: false,
                 labels_low: false,
@@ -3326,6 +3378,7 @@ pub fn update_chart_from_pivot(chart: &mut Chart, pivot: &PivotTable, built: &Pi
                 display_unit: None,
                 format: "General".to_string(),
                 source_linked: false,
+                format_source_linked: None,
                 show_labels: true,
                 labels_high: false,
                 labels_low: false,

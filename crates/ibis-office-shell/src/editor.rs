@@ -1167,6 +1167,7 @@ impl BaseEditor {
         if was_active {
             self.prepare_tab_switch(window, cx);
         }
+        self.notify_tab_closing(closing_id, was_active && window.is_window_active(), cx);
         if let Some(tab) = self.take_tab(index) {
             self.host_on_tab_closed(&tab, cx);
             if let Some(path) = tab.file_path() {
@@ -1191,8 +1192,12 @@ impl BaseEditor {
             self.commit_composition(window, cx);
             crate::text_field_registry::commit_focused_composition(window, cx);
         }
+        let doc_id = self.tabs[index].document_id;
+        if self.with_tab_active(doc_id, |e| e.permit_user_close(cx)) != Some(true) {
+            return;
+        }
+        // A BeforeClose handler may change an otherwise clean workbook.
         if self.tab_needs_close_confirm(index) {
-            let doc_id = self.tabs[index].document_id;
             self.select_tab(index, window, cx);
             self.pending_close = Some(PendingClose::SingleTab(doc_id));
             self.ask_to_save(false, cx);
@@ -1207,11 +1212,11 @@ impl BaseEditor {
         let other_ids: Vec<u64> = self.tabs.iter().filter(|t| t.document_id != keep_id).map(|t| t.document_id).collect();
         for doc_id in other_ids {
             let Some(idx) = self.tab_index_by_document_id(doc_id) else { continue };
-            if self.tab_needs_close_confirm(idx) {
-                self.close_tab(idx, window, cx);
+            self.close_tab(idx, window, cx);
+            if self.tab_index_by_document_id(doc_id).is_some() {
+                // A handler vetoed closing or a save prompt is pending.
                 return;
             }
-            self.remove_tab_now(idx, window, cx);
         }
         if let Some(idx) = self.tab_index_by_document_id(keep_id) {
             self.select_tab(idx, window, cx);
@@ -2105,14 +2110,22 @@ impl BaseEditor {
         self.autorecover_off = false;
         #[cfg(not(target_family = "wasm"))]
         self.start_autorecover_timer(window, cx);
-        // A file with macros (.docm, .xlsm, .pptm) opens and saves with
-        // them as they are; they never run.
+        // Opening an Office file with macros does not authorize running them.
         self.status = self
             .file_name
             .as_ref()
             .and_then(|n| n.rsplit_once('.'))
             .filter(|(_, ext)| ibis_formats::Kind::has_macros(ext))
-            .map(|_| crate::i18n::text("_shell.macros-in-this-file-will-not-run-they-are-preser"));
+            .map(|(_, ext)| {
+                let key = if ibis_formats::Kind::from_extension(ext)
+                    == Some(ibis_formats::Kind::Workbook)
+                {
+                    "_shell.workbook-macro-events-off"
+                } else {
+                    "_shell.macros-in-this-file-will-not-run-they-are-preser"
+                };
+                crate::i18n::text(key)
+            });
         // A presentation opens with the keys on the slide list (Home, End,
         // the arrows move between slides without a click first).
         if self.pages_are_slides() {
@@ -2400,7 +2413,7 @@ impl BaseEditor {
         self.set_loaded_source(std::sync::Arc::new(opened.source));
         self.set_book_rest(rest, window);
         // (A presentation opens without the speaker notes, as a new one does.)
-        with_format!(self, file_opened(self));
+        with_format!(self, file_opened(self, cx));
         if let Some(msg) = build_import_notice(&import_notice) {
             self.set_status(msg, cx);
         }
@@ -2518,7 +2531,7 @@ impl BaseEditor {
                     // The rest of a workbook opened a sheet at a time (#418).
                     this.set_book_rest(loaded.rest, window);
                     // (A presentation opens with its notes pane as the file's normal view left it.)
-                    with_format!(this, file_opened(this));
+                    with_format!(this, file_opened(this, cx));
                     // #377 R2/R7/R8: show non-fatal import notices across every open policy (including AskSaveAs for .wpd/.wp6).
                     if let Some(msg) = build_import_notice(&import_notice) {
                         this.set_status(msg, cx);
@@ -2607,6 +2620,7 @@ impl BaseEditor {
                     if this.is_modify_locked() {
                         this.ask_modify_password_to_unlock(window, cx);
                     }
+                    window.refresh();
                 }
                 // A protected file: its password is asked for.
                 Err(err) if err == crate::read_file::NEEDS_PASSWORD || err == crate::read_file::WRONG_PASSWORD => {
@@ -2773,6 +2787,10 @@ impl BaseEditor {
                 return;
             }
         }
+        self.commit_pending_edit(window, cx);
+        if !self.permit_user_close(cx) {
+            return;
+        }
         // The last window on the file, with edits not saved (any format, a new file too): ask first.
         if self.is_dirty() {
             self.ask_to_save(true, cx);
@@ -2819,6 +2837,45 @@ impl BaseEditor {
         cx.notify();
     }
 
+    pub(crate) fn permit_user_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.has_document {
+            return true;
+        }
+        if self.save_confirm_dialog_open {
+            return false;
+        }
+        match with_format!(self, before_user_close(self, cx)) {
+            Ok(allowed) => allowed,
+            Err(error) => {
+                self.set_status(error, cx);
+                false
+            }
+        }
+    }
+
+    fn notify_tab_closing(&mut self, id: u64, active: bool, cx: &mut Context<Self>) {
+        self.with_tab_active(id, |e| {
+            if e.has_document {
+                with_format!(e, document_closing(e, active, cx));
+            }
+        });
+    }
+
+    fn window_close_ids(&self, cx: &mut Context<Self>) -> Vec<u64> {
+        self.tabs.iter().filter(|tab| {
+            tab.has_document && (tab.file_id == 0
+                || crate::format::info(tab.format.kind()).several_windows.is_none()
+                || Self::find_other_matching_windows(tab.file_id, cx.entity_id(), cx).is_empty())
+        }).map(|tab| tab.document_id).collect()
+    }
+
+    fn notify_window_closing(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let current = self.active_document_id();
+        for id in self.window_close_ids(cx) {
+            self.notify_tab_closing(id, current == id && window.is_window_active(), cx);
+        }
+    }
+
     /// The window's close button (the red button on a Mac, × elsewhere): whether the window may close now.
     /// With edits not saved (or pending AI proposals) in any tab, asks one tab at a time (K0214 D33 / Q9 / Q18).
     pub fn window_should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -2829,21 +2886,17 @@ impl BaseEditor {
             // Already asking: the answer closes it.
             return false;
         }
-        let me = cx.entity_id();
-        let mut to_confirm: Vec<u64> = Vec::new();
-        for idx in 0..self.tabs.len() {
-            if !self.tab_needs_close_confirm(idx) {
-                continue;
-            }
-            let tab = &self.tabs[idx];
-            let shared = crate::format::info(tab.format.kind()).several_windows.is_some()
-                && tab.file_id != 0
-                && !Self::find_other_matching_windows(tab.file_id, me, cx).is_empty();
-            if !shared {
-                to_confirm.push(tab.document_id);
+        let ids = self.window_close_ids(cx);
+        for &id in &ids {
+            if self.with_tab_active(id, |e| e.permit_user_close(cx)) != Some(true) {
+                return false;
             }
         }
+        let mut to_confirm: Vec<_> = ids.into_iter().filter(|&id| {
+            self.tab_index_by_document_id(id).is_some_and(|idx| self.tab_needs_close_confirm(idx))
+        }).collect();
         if to_confirm.is_empty() {
+            self.notify_window_closing(window, cx);
             return true;
         }
         let first = to_confirm.remove(0);
@@ -2896,6 +2949,11 @@ impl BaseEditor {
                     }
                     self.close_window_after_confirm = false;
                     let had_doc = self.tabs.iter().any(|t| t.has_document);
+                    for id in self.window_close_ids(cx) {
+                        if id != self.active_document_id() {
+                            self.notify_tab_closing(id, false, cx);
+                        }
+                    }
                     self.force_close_file(window, cx);
                     crate::app::close_editor_window(had_doc, self.last_visible_window_state, window, cx);
                     return;
@@ -2934,6 +2992,9 @@ impl BaseEditor {
         // K0170: the working copy of a file opened on a phone is a temporary file of the open document: it goes when the document is closed.
         if let Some(path) = self.file_path() {
             crate::working_copy::release(&path);
+        }
+        if self.has_document {
+            with_format!(self, document_closing(self, window.is_window_active(), cx));
         }
         if self.side_by_side {
             if let Some((_, peer_entity)) = self.side_by_side_peer.take() {
@@ -6086,14 +6147,15 @@ impl BaseEditor {
         let spec=self.searchable_list_spec(id);
         let search=crate::settings_dialog::list_has_search(id,items.len())||spec.always_search;
         match key.key.as_str() {
+            "enter"|"up"|"down"|"pageup"|"pagedown" if spec.rows==Some(0)=>true,
             "enter"=>{self.activate_top_toolbar_search_match(id,window,cx);true}
             "escape"=>self.dismiss_toolbar_dropdown(window,cx),
             "up"|"down"|"pageup"|"pagedown"=>{
                 let query=if search {self.toolbar_search_inputs.get(id).map(|i|i.read(cx).value().to_string()).unwrap_or_default()}else{String::new()};
                 let matched=self.search_rows(id,&items,&query);
                 if id=="menu-search" && key.key=="down" && matched.iter().any(|item|item.id!=crate::chrome::MENU_SEARCH_HISTORY_ITEM && item.enabled()) {self.record_menu_search(&query);}
-                let row_h=crate::chrome::dropdown_row_height(id);let max_rows=spec.rows.unwrap_or_else(||(((f32::from(window.viewport_size().height)-214.).max(224.)/row_h).floor() as usize).max(8));
-                let visible=items.len().clamp(1,max_rows);let page=visible.saturating_sub(1).max(1) as isize;
+                let row_h=crate::chrome::dropdown_row_height(id);
+                let visible=spec.visible_rows(items.len(),f32::from(window.viewport_size().height),row_h);let page=visible.saturating_sub(1).max(1) as isize;
                 let delta=match key.key.as_str(){"up"=>-1,"down"=>1,"pageup"=>-page,_=>page};
                 if let Some(index)=crate::chrome::step_enabled_menu_index(&matched,self.toolbar_search_selected.get(id).copied().flatten(),delta){
                     self.toolbar_search_selected.insert(id,Some(index));

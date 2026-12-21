@@ -33,13 +33,7 @@ pub(super) fn get(name: &str) -> Option<Func> {
             let n = collect_values(c, a, false).into_iter().filter(|(v, direct)| *direct || !matches!(v, Value::Empty)).count();
             number(n as f64)
         },
-        "COUNTBLANK" => |c, a| {
-            let arr = match arg_array(c, &a[0]) {
-                Ok(x) => x,
-                Err(e) => return err(e),
-            };
-            number(arr.data.iter().filter(|v| matches!(v, Value::Empty) || matches!(v, Value::Text(t) if t.is_empty())).count() as f64)
-        },
+        "COUNTBLANK" => countblank,
         "AVERAGE" => |c, a| agg(c, a, Collect::Numbers, mean),
         "AVERAGEA" => |c, a| agg(c, a, Collect::NumbersA, mean),
         "MAX" => |c, a| agg(c, a, Collect::Numbers, |v| Ok(v.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x)))).unwrap_or(0.0))),
@@ -278,6 +272,34 @@ pub(super) fn get(name: &str) -> Option<Func> {
         "LOGEST" => |c, a| linest(c, a, true),
         _ => return super::dist::get(name),
     })
+}
+
+fn countblank(c: &mut Ctx, a: &[Expr]) -> Value {
+    let is_blank = |value: &Value| {
+        matches!(value, Value::Empty | Value::Omitted)
+            || matches!(value, Value::Text(text) if text.is_empty())
+    };
+    let blanks = match c.eval_array_preserving_references(&a[0]) {
+        Value::Ref(areas) => {
+            let [area] = areas.as_slice() else {
+                return err(CellError::Value);
+            };
+            if area.sheet != area.last_sheet {
+                return err(CellError::Value);
+            }
+            let mut count = u64::from(area.rows()) * u64::from(area.columns());
+            c.for_each(area, &mut |_, _, _, value| {
+                if !is_blank(&value) {
+                    count -= 1;
+                }
+            });
+            count
+        }
+        Value::Array(values) => values.data.iter().filter(|value| is_blank(value)).count() as u64,
+        Value::Error(error) => return err(error),
+        value => u64::from(is_blank(&value)),
+    };
+    number(blanks as f64)
 }
 
 pub(crate) fn mean(v: &[f64]) -> Result<f64, CellError> {
@@ -1012,6 +1034,9 @@ fn contains_nested_aggregate(formula: &str) -> bool {
 fn subtotal_numbers(c: &mut Ctx, args: &[Expr], skip_hidden: bool, skip_filtered: bool, skip_nested: bool, skip_errors: bool, mode: Collect) -> Result<Vec<f64>, CellError> {
     let mut out = Vec::new();
     for e in args {
+        if matches!(e, Expr::Missing) {
+            continue;
+        }
         match c.eval(e) {
             Value::Ref(areas) => {
                 for area in areas.iter() {
@@ -1182,7 +1207,7 @@ fn aggregate(c: &mut Ctx, a: &[Expr]) -> Value {
         return apply_function(function as u32, &v, counta).map_or_else(err, number);
     }
     // 14–19: an array and k.
-    if a.len() < 4 {
+    if a.len() != 4 || matches!(a[3], Expr::Missing) {
         return err(CellError::Value);
     }
     let v = match c.eval(&a[2]) {

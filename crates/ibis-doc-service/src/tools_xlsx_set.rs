@@ -210,7 +210,7 @@ fn set_borders(service: &mut Service, args: &Value) -> Result<Value, ToolError> 
         None | Some(Value::Null) => Rgb::BLACK,
         Some(v) => rgb_of(open, "color", v, &mut warnings)?,
     };
-    let border = line.map(|line| Border { line, color });
+    let border = line.map(|line| Border { color_source: Default::default(), line, color });
     // `(range, edge)` pairs; the same edge twice is harmless.
     let mut parts: Vec<(CellRange, Edge)> = Vec::new();
     for edge in edges {

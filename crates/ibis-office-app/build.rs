@@ -14,6 +14,15 @@ use std::path::Path;
 fn main() {
     let target = |name: &str| std::env::var(name).unwrap_or_default();
     let os = target("CARGO_CFG_TARGET_OS");
+    if os == "windows" && target("CARGO_CFG_TARGET_ENV") == "gnu" {
+        // The desktop frontend is launched through its executable. MinGW's
+        // implicit DLL exports would exceed the 16-bit PE export ordinal limit.
+        println!("cargo:rustc-link-arg-cdylib=-Wl,--exclude-all-symbols");
+        println!("cargo:rustc-link-arg-bin=ibisOffice=-Wl,--stack,8388608");
+        if std::env::var_os("CARGO_FEATURE_VBA_CLOSE_SCENARIO").is_some() {
+            println!("cargo:rustc-link-arg-bin=vba-close-scenario=-Wl,--stack,8388608");
+        }
+    }
     println!("cargo::rustc-check-cfg=cfg(headless_export)");
     println!("cargo::rustc-check-cfg=cfg(quicklook_export)");
     // iOS: the PDF of a file's first page for the Quick Look extension (K0068), drawn headless as the browser version does (the platform's text system, no renderer).

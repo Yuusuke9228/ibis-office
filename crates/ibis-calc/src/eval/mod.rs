@@ -78,6 +78,10 @@ pub trait Book {
         let b = last.map_or(Some(a), |l| self.sheet_index(l))?;
         Some((a.min(b), a.max(b)))
     }
+    fn sheet_index_in(&self, origin: usize, name: &str) -> Option<usize> {
+        let _ = origin;
+        self.sheet_index(name)
+    }
     /// The index a sheet of an external workbook (its name as in a formula's
     /// `[Book.xlsx]Sheet1!`) has in this book, where its cached cells are read
     /// from; past `sheet_count`. `None`: not known.
@@ -90,6 +94,19 @@ pub trait Book {
         let f = self.external_sheet(book, first)?;
         let l = self.external_sheet(book, last)?;
         Some((f.min(l), f.max(l)))
+    }
+    /// Resolve an external sheet reference with its optional directory qualifier.
+    fn external_reference(&self, source: &SheetRef) -> Option<(usize, usize)> {
+        let book = source.book.as_deref()?;
+        match source.last.as_deref() {
+            Some(last) if !last.eq_ignore_ascii_case(&source.first) => {
+                self.external_sheets(book, &source.first, last)
+            }
+            _ => {
+                let index = self.external_sheet(book, &source.first)?;
+                Some((index, index))
+            }
+        }
     }
     /// The format of a cell and the width of its column, for `CELL`; `None` where the book does not know.
     fn cell_info(&self, _sheet: usize, _row: u32, _column: u32) -> Option<CellInfo> {
@@ -110,6 +127,10 @@ pub trait Book {
     /// The table of that name (case-insensitive), for structured references.
     fn table(&self, _name: &str) -> Option<TableInfo> {
         None
+    }
+    fn table_in(&self, origin: usize, name: &str) -> Option<TableInfo> {
+        let _ = origin;
+        self.table(name)
     }
     /// The table a cell lies in, for a structured reference without a
     /// table's name (`[@Column]`).
@@ -156,6 +177,9 @@ pub trait Book {
     /// Whether a cell's formula is a dynamic array formula (Excel 365's:
     /// an array result spills into the cells beside it).
     fn dynamic(&self, _sheet: usize, _row: u32, _column: u32) -> bool {
+        false
+    }
+    fn legacy_array(&self, _sheet: usize, _row: u32, _column: u32) -> bool {
         false
     }
     /// The area a dynamic array formula's result fills now (first row,
@@ -534,6 +558,8 @@ pub struct Ctx<'a> {
     pub in_array_context: bool,
     /// Whether this is the root operation of the cell's formula.
     pub is_root: bool,
+    /// Whether byte-oriented text functions count full-width characters as two.
+    pub dbcs_text: bool,
     /// Calls deep, against runaway recursion (LAMBDA).
     depth: u32,
     /// Excel gave up on the whole formula: a function value in an array was
@@ -545,7 +571,7 @@ pub struct Ctx<'a> {
 
 impl<'a> Ctx<'a> {
     pub fn new(book: &'a dyn Book, cells: &'a dyn Cells, sheet: usize, row: u32, column: u32) -> Self {
-        Self { book, cells, sheet, row, column, locals: Vec::new(), unsupported: false, image: None, in_array_context: false, is_root: true, depth: 0, aborted: false }
+        Self { book, cells, sheet, row, column, locals: Vec::new(), unsupported: false, image: None, in_array_context: false, is_root: true, dbcs_text: true, depth: 0, aborted: false }
     }
 
     pub fn date1904(&self) -> bool {
@@ -576,8 +602,10 @@ impl<'a> Ctx<'a> {
             let (rows, columns) = self.book.extent(sheet);
             let last_row = if area.last_row == crate::formula::MAX_ROW { area.last_row.min(rows.saturating_sub(1)) } else { area.last_row };
             let last_column = if area.last_column == crate::formula::MAX_COLUMN { area.last_column.min(columns.saturating_sub(1)) } else { area.last_column };
-            if (rows == 0 || columns == 0 || area.first_row > last_row || area.first_column > last_column)
-                && (area.last_row == crate::formula::MAX_ROW && area.last_column == crate::formula::MAX_COLUMN)
+            if area.first_row > last_row || area.first_column > last_column
+                || ((rows == 0 || columns == 0)
+                    && area.last_row == crate::formula::MAX_ROW
+                    && area.last_column == crate::formula::MAX_COLUMN)
             {
                 continue;
             }
@@ -623,7 +651,7 @@ impl<'a> Ctx<'a> {
         }
         match v {
             Value::Ref(areas) => {
-                let v = if self.book.dynamic(self.sheet,self.row,self.column) {
+                let v = if self.in_array_context || self.book.dynamic(self.sheet,self.row,self.column) {
                     match self.ref_to_array(&areas) {
                         Value::Array(a) => a.data.first().cloned().unwrap_or(Value::Empty),
                         other => other,
@@ -833,7 +861,7 @@ impl<'a> Ctx<'a> {
                     // In a formula without the dynamic flag the reference is intersected with the cell first (Excel shows `+@B2#*2`).
                     // A reference to one cell is that cell's value, never an array (`TYPE(+A1)` is the cell's type, not 64; GitHub #169).
                     Value::Ref(r) if r.len() == 1 && r[0].sheet == r[0].last_sheet && r[0].is_cell() => self.deref_implicit(&r),
-                    Value::Ref(r) if r.len() == 1 && r[0].sheet == r[0].last_sheet && !self.book.dynamic(self.sheet, self.row, self.column) => self.deref_implicit(&r),
+                    Value::Ref(r) if r.len() == 1 && r[0].sheet == r[0].last_sheet && !self.in_array_context && !self.book.dynamic(self.sheet, self.row, self.column) => self.deref_implicit(&r),
                     Value::Ref(r) if r.len() == 1 && r[0].sheet == r[0].last_sheet => self.ref_to_array(&r),
                     v => v,
                 }
@@ -979,13 +1007,18 @@ impl<'a> Ctx<'a> {
     /// Evaluate where an array is wanted: a reference becomes the array
     /// of its cells.
     pub fn eval_array(&mut self, e: &Expr) -> Value {
-        let prev = self.in_array_context;
-        self.in_array_context = true;
-        let v = match self.eval(e) {
+        match self.eval_array_preserving_references(e) {
             Value::Ref(r) => self.ref_to_array(&r),
             Value::Omitted => Value::Empty,
             v => v,
-        };
+        }
+    }
+
+    /// Evaluate in array context and leave references available for sparse inspection.
+    pub(crate) fn eval_array_preserving_references(&mut self, e: &Expr) -> Value {
+        let prev = self.in_array_context;
+        self.in_array_context = true;
+        let v = self.eval(e);
         self.in_array_context = prev;
         v
     }
@@ -1076,20 +1109,15 @@ impl<'a> Ctx<'a> {
     fn resolve_sheet(&self, sheet: Option<&SheetRef>) -> Result<(usize, usize), CellError> {
         match sheet {
             None => Ok((self.sheet, self.sheet)),
-            Some(s) if s.book.is_some() => {
-                let book = s.book.as_deref().unwrap_or("");
-                let (first, last) = match &s.last {
-                    Some(l) if !l.eq_ignore_ascii_case(&s.first) => {
-                        self.book.external_sheets(book, &s.first, l).ok_or(CellError::Ref)?
-                    }
-                    _ => {
-                        let idx = self.book.external_sheet(book, &s.first).ok_or(CellError::Ref)?;
-                        (idx, idx)
-                    }
+            Some(s) if s.book.is_some() => self.book.external_reference(s).ok_or(CellError::Ref),
+            Some(s) => {
+                let first = self.book.sheet_index_in(self.sheet, &s.first).ok_or(CellError::Ref)?;
+                let last = match &s.last {
+                    Some(l) => self.book.sheet_index_in(self.sheet, l).ok_or(CellError::Ref)?,
+                    None => first,
                 };
-                Ok((first, last))
+                Ok((first.min(last), first.max(last)))
             }
-            Some(s) => self.book.sheet_range(&s.first, s.last.as_deref()).ok_or(CellError::Ref),
         }
     }
 
@@ -1108,7 +1136,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn resolve_structured(&self, table: &str, spec: &str) -> Value {
-        let info = if table.is_empty() { self.book.table_at(self.sheet, self.row, self.column) } else { self.book.table(table) };
+        let info = if table.is_empty() { self.book.table_at(self.sheet, self.row, self.column) } else { self.book.table_in(self.sheet, table) };
         let Some(info) = info else {
             return Value::Error(if table.is_empty() { CellError::Ref } else { CellError::Name });
         };
@@ -1124,14 +1152,11 @@ impl<'a> Ctx<'a> {
         {
             return v.clone();
         }
-        let scope = match sheet {
-            Some(s) => match self.book.sheet_range(&s.first, s.last.as_deref()) {
-                Some((i, _)) => Some(i),
-                None => return Value::Error(CellError::Ref),
-            },
-            None => Some(self.sheet),
+        let scope = match self.resolve_sheet(sheet) {
+            Ok((first, last)) if first == last => first,
+            _ => return Value::Error(CellError::Ref),
         };
-        let Some(formula) = self.book.defined_name(name, scope) else {
+        let Some(formula) = self.book.defined_name(name, Some(scope)) else {
             // A function's name alone is that function, to give to BYROW, GROUPBY and the like.
             let bare = name.trim_start_matches("_xleta.").to_uppercase();
             if sheet.is_none() && crate::functions::table::function_value_info(&bare).is_some() && crate::functions::lookup(&bare).is_some() {
@@ -1146,8 +1171,13 @@ impl<'a> Ctx<'a> {
             return Value::Error(CellError::Name);
         };
         self.depth += 1;
+        let previous_sheet = self.sheet;
+        if sheet.is_some_and(|qualifier| qualifier.book.is_some()) {
+            self.sheet = scope;
+        }
         // A name's relative references are relative to A1.
         let v = self.eval(&expr);
+        self.sheet = previous_sheet;
         self.depth -= 1;
         v
     }

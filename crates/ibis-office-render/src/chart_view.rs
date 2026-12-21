@@ -66,6 +66,7 @@ pub(crate) enum Anchor {
 }
 
 pub(crate) struct Label {
+    pub(crate) key: Option<Hsla>,
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) text: String,
@@ -77,7 +78,7 @@ pub(crate) struct Label {
 
 impl Label {
     pub(crate) fn plain(x: f32, y: f32, text: String, style: ChartText, anchor: Anchor) -> Self {
-        Self { x, y, text, style, anchor, fill: Fill::None, border: None }
+        Self { x, y, text, style, anchor, key: None, fill: Fill::None, border: None }
     }
 }
 
@@ -731,6 +732,18 @@ fn whole_percentages(values: &[Option<ibis_doc_model::Number>]) -> Option<Vec<Op
 
 /// Whether a pie's data label, with no `c:separator`, stands on two lines: a category name with the percentage and nothing else (PowerPoint 16.0.20527.20088's PDFs of every
 /// pair and triple of category name, value, percentage and series name, at bestFit, outEnd and ctr: all the others are joined with ", ").
+fn pie_leader_edge(
+    rim: (f32, f32),
+    center: (f32, f32),
+    width: f32,
+    height: f32,
+) -> Option<(f32, f32)> {
+    let dx = center.0 - rim.0;
+    let dy = center.1 - rim.1;
+    let distance = (dx.abs() / (width / 2.).max(1.)).max(dy.abs() / (height / 2.).max(1.));
+    (distance > 1.).then(|| (center.0 - dx / distance, center.1 - dy / distance))
+}
+
 fn pie_label_on_two_lines(labels: &ibis_doc_model::DataLabels) -> bool {
     labels.separator.is_none() && labels.show_category && labels.show_percent && !labels.show_value && !labels.show_series_name
 }
@@ -1723,12 +1736,12 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                             let a = k as f32 / 48.0 * std::f32::consts::TAU;
                             (x + r * a.cos(), y + r * a.sin())
                         }).collect();
-                        if let Some(bg) = background(point_fill(series, i)) {
+                        if r > 0.0 && let Some(bg) = background(point_fill(series, i)) {
                             marks.push(Mark::Fill(circle.clone(), bg));
                         }
                         // A sphere: the edge shaded, and a highlight of lighter discs, each smaller than the
                         // one before and further up and to the left.
-                        if series.bubble_3d
+                        if r > 0.0 && series.bubble_3d
                             && let Some(color) = background_color(point_fill(series, i))
                         {
                             for k in 1..=4 {
@@ -1742,7 +1755,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                                 marks.push(Mark::Fill(disc, lighter.into()));
                             }
                         }
-                        if let Some(stroke) = point_stroke(series, i) {
+                        if r > 0.0 && let Some(stroke) = point_stroke(series, i) {
                             let mut outline = circle.clone();
                             outline.push(circle[0]);
                             push_stroke(&mut marks, outline, stroke.width as f32 * scale, stroke);
@@ -1807,7 +1820,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                     } else { 0.0 };
                     let radius = radius / (1.0 + most);
                     let label_radius = label_radius / (1.0 + most);
-                    let mut angle = first_angle as f32;
+                    let mut angle = tilt.map_or(first_angle as f32, |view| view.rot_y as f32);
                     for (ci, value) in series.values.iter().enumerate() {
                         let Some(value) = value.map(|n| n.0).filter(|v| *v > 0.0) else { continue };
                         let sweep = (value / total) as f32 * 360.0;
@@ -1878,7 +1891,25 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                             };
                             (cx + r * mid.cos(), cy + r * yk * mid.sin(), Anchor::Center)
                         };
+                        let label_index = labels.len();
                         push_label(&mut labels, series, ci, value, total, LabelPosition::BestFit, (w, h, plot), px_per_point, res, place);
+                        if matches!(group.kind, ChartType::Pie { .. })
+                            && series.labels.as_ref().is_some_and(|labels| {
+                                labels.show_leader_lines == Some(true)
+                                    && labels.points.iter().any(|point| point.index == ci && point.offset != (0, 0))
+                            })
+                            && let Some(label) = labels.get(label_index)
+                        {
+                            let rim = (cx + radius * mid.cos(), cy + radius * yk * mid.sin());
+                            let text_width = text_width(&label.text, &label.style, px_per_point);
+                            let text_height = label_line(&label.text, &label.style, px_per_point, res)
+                                * label.text.lines().count().max(1) as f32;
+                            let outside = (label.x - cx).hypot((label.y - cy) / yk.max(0.01)) > radius;
+                            if outside && let Some(edge) = pie_leader_edge(rim, (label.x, label.y), text_width, text_height) {
+                                let gray = hsla(ibis_doc_model::Color::opaque(ibis_doc_model::Rgb(0x808080)));
+                                marks.push(Mark::Stroke(vec![rim, edge], 0.75 * px_per_point, gray));
+                            }
+                        }
                         angle += sweep;
                     }
                 }
@@ -1954,7 +1985,7 @@ pub fn chart_element(chart: &Chart, frame: EmuRect, scale: f32, res: &Resources)
                     .filter_map(|(_, v)| v.as_ref().map(|n| n.0.max(0.0)))
                     .sum();
 
-                let second_size_pct = op.and_then(|o| o.second_size).unwrap_or(75).clamp(30, 200) as f32;
+                let second_size_pct = op.and_then(|o| o.second_size).unwrap_or(75).clamp(5, 200) as f32;
                 let size_ratio = second_size_pct / 100.0;
                 let gap_pct = op.and_then(|o| o.gap_width).unwrap_or(100).clamp(20, 400) as f32;
                 let gap_ratio = gap_pct / 100.0;
@@ -3453,7 +3484,7 @@ fn automatic_plot(chart: &Chart, w: f32, h: f32, px_per_point: f32, res: &Resour
     };
     let pie_outside_labels = chart.groups.iter().filter(|g| matches!(g.kind, ChartType::Pie { .. })).flat_map(|g| &g.series).any(|s| {
         s.labels.as_ref().is_some_and(|l| {
-            (l.show_value || l.show_category || l.show_series_name || l.show_percent)
+            (l.show_value || l.show_category || l.show_series_name || l.show_percent || l.show_legend_key)
                 && matches!(l.position, None | Some(LabelPosition::OutsideEnd | LabelPosition::BestFit))
         })
     });
@@ -4685,6 +4716,16 @@ fn text_height(style: &ChartText, px_per_point: f32) -> f32 {
     style.size as f32 / 100.0 * px_per_point * 1.2
 }
 
+fn data_label_key(series: &Series, index: usize) -> Option<Hsla> {
+    let labels = series.labels.as_ref()?;
+    let point = labels.points.iter().find(|p| p.index == index);
+    if point.is_some_and(|p| p.deleted) || !point.and_then(|p| p.show_legend_key).unwrap_or(labels.show_legend_key) {
+        return None;
+    }
+    let fill = series.marker.as_ref().map_or_else(|| point_fill(series, index), |marker| marker_fill(series, index, marker));
+    background_color(fill).or_else(|| series_color(series))
+}
+
 /// Add the data label of point `index` of `series`, if it has one.
 /// `place` maps a label position, the text's height and a width estimate to
 /// the label's anchor point.
@@ -4707,10 +4748,12 @@ fn push_label(
     if point.is_some_and(|p| p.deleted) {
         return;
     }
+    let key = data_label_key(series, index);
     let show_series_name = point.and_then(|p| p.show_series_name).unwrap_or(settings.show_series_name);
     let show_category = point.and_then(|p| p.show_category).unwrap_or(settings.show_category);
     let show_value = point.and_then(|p| p.show_value).unwrap_or(settings.show_value);
     let show_percent = point.and_then(|p| p.show_percent).unwrap_or(settings.show_percent);
+    let show_bubble_size = point.and_then(|p| p.show_bubble_size).unwrap_or(settings.show_bubble_size);
     let piece_text = |piece: &LabelPiece| match piece {
         LabelPiece::Text(t) => t.clone(),
         // The labels' format is for the percentage when it is a percent
@@ -4749,7 +4792,10 @@ fn push_label(
             if show_percent {
                 parts.push(piece_text(&LabelPiece::Percent));
             }
-            if parts.is_empty() {
+            if show_bubble_size && let Some(Some(size)) = series.bubble_sizes.get(index) {
+                parts.push(format_number(size.0, settings.format.as_deref().unwrap_or("General")));
+            }
+            if parts.is_empty() && key.is_none() {
                 return;
             }
             parts.join(settings.separator.as_deref().unwrap_or(", "))
@@ -4761,7 +4807,8 @@ fn push_label(
     let position = point.and_then(|p| p.position).or(settings.position).unwrap_or(default);
     let lines = text.lines().count().max(1) as f32;
     let text_h = label_line(&text, &style, px_per_point, res) * lines;
-    let text_w = text_width(&text, &style, px_per_point);
+    let key_width = if key.is_some() { text_h / lines } else { 0.0 };
+    let text_w = text_width(&text, &style, px_per_point) + key_width;
     let (x, y, anchor) = place(position, text_h, text_w);
     // PowerPoint keeps data labels inside the plot area: a label outside a
     // bar's end before it is moved, any other label where it stays. A label
@@ -4777,7 +4824,7 @@ fn push_label(
     let (x, y) = (x + dx as f32 / 100_000.0 * move_w, y + dy as f32 / 100_000.0 * move_h);
     // A label moved by hand may leave the plot area.
     let y = if (dx, dy) == (0, 0) { inside(y) } else { y };
-    labels.push(Label { x, y, text, style, anchor, fill, border });
+    labels.push(Label { x, y, text, style, anchor, key, fill, border });
 }
 
 /// The side on which a value axis places its tick labels (`c:tickLblPos`). "Low" is the low end of the crossing axis, which is at the top (or the right) when that
@@ -4966,6 +5013,10 @@ fn label_element(label: Label, px_per_point: f32, res: &Resources) -> Option<Div
                 Anchor::Center => d.justify_center().text_center(),
                 Anchor::Start => d.justify_start().text_left(),
                 Anchor::End => d.justify_end().text_right(),
+            })
+            .when_some(label.key, |d, color| {
+                let side = line * 0.72;
+                d.items_center().child(div().flex_shrink_0().size(px(side)).mr(px(line - side)).bg(color))
             })
             .child(text),
     )
@@ -6313,6 +6364,13 @@ mod plot_left_tests {
     use super::gap_em;
     use crate::font_metrics::office_metrics;
 
+    #[test]
+    fn pie_leader_line_stops_at_the_label_edge() {
+        assert_eq!(super::pie_leader_edge((8., 10.), (30., 10.), 12., 8.), Some((24., 10.)));
+        assert_eq!(super::pie_leader_edge((10., 8.), (10., 30.), 12., 8.), Some((10., 26.)));
+        assert_eq!(super::pie_leader_edge((28., 10.), (30., 10.), 12., 8.), None);
+    }
+
     /// Windows PowerPoint's gap between the category labels and the axis of a horizontal bar chart, in ems of its size (the measured value over the size; 18 typefaces x 3 sizes in
     /// `tasks/doc/requests/2026-11-19-098-gapr-fonts-result.md`, the first column of each pair): the formula from the typeface's Windows ascent and descent gives it to 0.002 em.
     #[test]
@@ -6393,10 +6451,20 @@ mod marker_tests {
             fill: blue, stroke: None, point_fills: vec![(1, green.clone()), (2, Fill::None)],
             point_strokes: vec![], explosion: 0, point_explosions: vec![], marker: Some(marker.clone()), labels: None, trendline: None, error_bars: None, x_values: vec![], bubble_sizes: vec![], bubble_3d: false, has_format: true, has_outline: true,
             inner_shadow: None,
+            literal_categories: None,
         };
         assert_eq!(marker_fill(&series, 0, &marker), &red);
         assert_eq!(marker_fill(&series, 1, &marker), &green);
         assert_eq!(marker_fill(&series, 2, &marker), &Fill::None);
+        let mut series = series;
+        assert!(super::data_label_key(&series, 0).is_none());
+        series.labels = Some(ibis_doc_model::DataLabels {
+            show_legend_key: true,
+            points: vec![ibis_doc_model::PointLabel { index: 0, show_legend_key: Some(false), ..Default::default() }],
+            ..Default::default()
+        });
+        assert!(super::data_label_key(&series, 0).is_none());
+        assert_eq!(super::data_label_key(&series, 1), super::background_color(&green));
         let unfilled = Marker { fill: Fill::None, ..marker };
         assert_eq!(marker_fill(&series, 0, &unfilled), &Fill::None);
     }

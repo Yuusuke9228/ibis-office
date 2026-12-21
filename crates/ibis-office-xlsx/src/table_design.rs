@@ -124,7 +124,7 @@ impl BaseEditor {
             Err(message) => return self.table_message(message, cx),
         };
         let cells = ibis_formats::restyled_cells(&sheet, &old, &table, &theme, &contents);
-        self.status = match self.document.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index, table: Some(table), cells })]) {
+        self.status = match self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index, table: Some(table), cells })], cx) {
             Ok(_) => None,
             Err(err) => Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
         };
@@ -153,40 +153,11 @@ impl BaseEditor {
         }, cx);
     }
 
-    /// 集計行 on (a row under the table: 集計 in its first column, the last
-    /// column's SUBTOTAL — 合計 of numbers, else 個数) or off.
+    /// Show or hide the totals row for the selected table.
     pub(crate) fn toggle_totals_row(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.change_sheet_table(index, |sheet, t| {
-            let r = t.range;
-            if t.totals_rows > 0 {
-                let row = r.last_row;
-                t.range.last_row -= t.totals_rows;
-                t.totals_rows = 0;
-                t.totals.clear();
-                return Ok((r.first_column..=r.last_column).map(|c| (row, c, CellInput::Clear)).collect());
-            }
-            let row = r.last_row + 1;
-            if row as usize >= sheet.rows.len() || (r.first_column..=r.last_column).any(|c| sheet.cell(row, c).is_some_and(|x| !x.value.is_empty() || x.formula.is_some())) {
-                return Err(text("_xlsx.the-cells-just-below-the-table-are-not-empty-so").to_string());
-            }
-            let last = r.last_column;
-            let numbers = ((r.first_row + t.header_rows)..=r.last_row).any(|row| matches!(sheet.cell(row, last).map(|c| &c.value), Some(CellValue::Number(_))));
-            let (function, code) = if numbers { ("sum", 109) } else { ("count", 103) };
-            let column = t.columns.last().cloned().unwrap_or_default();
-            t.range.last_row = row;
-            t.totals_rows = 1;
-            t.totals = (0..t.columns.len()).map(|_| TableTotal::default()).collect();
-            let mut contents = vec![(row, last, CellInput::Formula(format!("SUBTOTAL({code},{}[{}])", t.name, escape_column(&column))))];
-            if let Some(tt) = t.totals.last_mut() {
-                tt.function = Some(function.into());
-            }
-            if r.first_column != last {
-                contents.push((row, r.first_column, CellInput::Value(CellValue::Text(text("_xlsx.summarize").to_string()))));
-                if let Some(tt) = t.totals.first_mut() {
-                    tt.label = Some(text("_xlsx.summarize").to_string());
-                }
-            }
-            Ok(contents)
+        self.change_sheet_table(index, |sheet, table| {
+            let show = table.totals_rows == 0;
+            change_table_totals_visibility(sheet, index, table, show)
         }, cx);
     }
 
@@ -286,7 +257,7 @@ impl BaseEditor {
             let name = t.columns.get(column).cloned().unwrap_or_default();
             let input = match function.and_then(|f| TOTALS.iter().find(|x| x.0 == f)) {
                 Some((f, code, _)) => {
-                    t.totals[column] = TableTotal { function: Some((*f).into()), label: None };
+                    t.totals[column] = TableTotal { function: Some((*f).into()), ..TableTotal::default() };
                     CellInput::Formula(format!("SUBTOTAL({code},{}[{}])", t.name, escape_column(&name)))
                 }
                 None => {
@@ -318,7 +289,7 @@ impl BaseEditor {
             let row = r.first_row - 1;
             t.range.first_row = row;
             t.header_rows = 1;
-            t.filter = Some(ibis_doc_model::AutoFilter { range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() });
+            t.filter = Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() });
             Ok(t.columns.iter().enumerate().map(|(i, name)| (row, r.first_column + i as u32, CellInput::Value(CellValue::Text(name.clone())))).collect())
         }, cx);
     }
@@ -331,7 +302,7 @@ impl BaseEditor {
             }
             t.filter = match t.filter {
                 Some(_) => None,
-                None => Some(ibis_doc_model::AutoFilter { range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() }),
+                None => Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() }),
             };
             Ok(Vec::new())
         }, cx);
@@ -457,16 +428,10 @@ impl BaseEditor {
             4 => (r.first_column, row, r.last_column, row),
             _ => (r.first_column, r.first_row, r.last_column, r.last_row),
         };
-        let slide = self.current_slide;
-        let state = self.wb_mut();
-        state.cells.insert(slide, (first_col, first_row));
-        if first_col == last_col && first_row == last_row {
-            state.cell_ends.remove(&slide);
-        } else {
-            state.cell_ends.insert(slide, (last_col, last_row));
-        }
         self.status = Some(text("_xlsx.table-selected"));
-        cx.notify();
+        self.select_ranges_from_command(&[ibis_doc_model::CellRange {
+            first_row, last_row, first_column: first_col, last_column: last_col,
+        }], cx);
     }
 
     /// 選択中セルの列の集計行関数を設定（集計行がオフで関数が指定された場合は集計行も自動で有効化）
@@ -625,6 +590,7 @@ impl BaseEditor {
             }
             if t.header_rows > 0 {
                 t.filter = Some(ibis_doc_model::AutoFilter {
+                    buttons: Default::default(),
                     range: CellRange {
                         last_row: t.range.last_row - t.totals_rows,
                         ..t.range
@@ -703,6 +669,7 @@ impl BaseEditor {
                     t.range.last_row += count;
                     if t.header_rows > 0 {
                         t.filter = Some(ibis_doc_model::AutoFilter {
+                            buttons: t.filter.as_ref().map_or_else(Default::default, |f| f.buttons.clone()),
                             range: CellRange {
                                 last_row: t.range.last_row - t.totals_rows,
                                 ..t.range
@@ -797,6 +764,7 @@ impl BaseEditor {
                     }
                     if t.header_rows > 0 {
                         t.filter = Some(ibis_doc_model::AutoFilter {
+                            buttons: t.filter.as_ref().map_or_else(Default::default, |f| f.buttons.clone()),
                             range: CellRange {
                                 last_row: t.range.last_row - t.totals_rows,
                                 ..t.range
@@ -1013,9 +981,91 @@ pub(crate) struct NewTableStylePanel {
     pub(crate) ui: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, Bounds<Pixels>>>>,
 }
 
+pub(crate) fn table_total_input(table: &SheetTable, column: usize) -> CellInput {
+    let Some(total) = table.totals.get(column) else { return CellInput::Clear; };
+    if let Some(text) = &total.label {
+        return CellInput::Value(CellValue::Text(text.clone()));
+    }
+    if let Some(formula) = &total.formula {
+        return CellInput::Formula(formula.trim_start_matches('=').to_owned());
+    }
+    if let Some((_, code, _)) = TOTALS.iter().find(|entry| Some(entry.0) == total.function.as_deref()) {
+        return CellInput::Formula(format!("SUBTOTAL({code},{}[{}])", table.name, escape_column(&table.columns[column])));
+    }
+    CellInput::Clear
+}
+
+pub(crate) fn change_table_totals_visibility(
+    sheet: &Sheet,
+    index: usize,
+    table: &mut SheetTable,
+    show: bool,
+) -> Result<Vec<(u32, u32, CellInput)>, String> {
+    if show == (table.totals_rows != 0) {
+        return Ok(Vec::new());
+    }
+    let range = table.range;
+    if !show {
+        let row = range.last_row;
+        table.totals.resize(table.columns.len(), TableTotal::default());
+        for (ordinal, total) in table.totals.iter_mut().enumerate() {
+            let column = range.first_column + ordinal as u32;
+            if let Some(cell) = sheet.cell(row, column) {
+                if total.function.as_deref().is_none_or(|function| matches!(function, "none" | "custom"))
+                    && let Some(formula) = &cell.formula
+                {
+                    total.function = Some("custom".into());
+                    total.label = None;
+                    total.formula = Some(formula.trim_start_matches('=').to_owned());
+                } else if cell.formula.is_none() && let CellValue::Text(label) = &cell.value {
+                    total.function = None;
+                    total.formula = None;
+                    total.label = Some(label.clone());
+                }
+            }
+        }
+        table.range.last_row -= table.totals_rows;
+        table.totals_rows = 0;
+        return Ok((table.range.last_row + 1..=range.last_row).flat_map(|row| {
+            (range.first_column..=range.last_column).map(move |column| (row, column, CellInput::Clear))
+        }).collect());
+    }
+
+    let row = range.last_row.checked_add(1)
+        .filter(|&row| (row as usize) < sheet.rows.len())
+        .ok_or_else(|| text("_xlsx.the-cells-just-below-the-table-are-not-empty-so").to_string())?;
+    let added = CellRange { first_row: row, last_row: row, ..range };
+    let occupied = (range.first_column..=range.last_column).any(|column| {
+        sheet.cell(row, column).is_some_and(|cell| !cell.value.is_empty() || cell.formula.is_some())
+    });
+    if occupied || sheet.tables.iter().enumerate().any(|(other, table)| other != index && table.range.intersection(added).is_some())
+        || sheet.merges.iter().any(|merge| merge.intersection(added).is_some())
+    {
+        return Err(text("_xlsx.the-cells-just-below-the-table-are-not-empty-so").to_string());
+    }
+    table.totals.resize(table.columns.len(), TableTotal::default());
+    if table.totals.iter().all(|total| *total == TableTotal::default()) {
+        let last = range.last_column;
+        let first = range.first_row + table.header_rows;
+        let has_numbers = first <= range.last_row && sheet.cells_in_rows(first, range.last_row).iter()
+            .any(|cell| cell.column == last && matches!(cell.value, CellValue::Number(_)));
+        if let Some(total) = table.totals.last_mut() {
+            total.function = Some(if has_numbers { "sum" } else { "count" }.into());
+        }
+        if range.first_column != last && let Some(total) = table.totals.first_mut() {
+            total.label = Some(text("_xlsx.summarize").to_string());
+        }
+    }
+    table.range.last_row = row;
+    table.totals_rows = 1;
+    Ok((0..table.columns.len()).map(|index| {
+        (row, range.first_column + index as u32, table_total_input(table, index))
+    }).collect())
+}
+
 /// A column's name inside a structured reference (`[` `]` `#` `'` escaped
 /// with `'`).
-fn escape_column(name: &str) -> String {
+pub(crate) fn escape_column(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
         if matches!(c, '[' | ']' | '#' | '\'') {

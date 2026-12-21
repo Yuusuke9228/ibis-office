@@ -4,10 +4,10 @@
 //! A workbook's model as the calculation engine sees it (`ibis_calc`'s
 //! [`Book`]), and recalculating after cells change.
 
-use std::cell::OnceCell;
+use std::{cell::OnceCell, path::Path};
 
-use ibis_calc::eval::Book;
-use ibis_calc::recalc::{CellId, Recalculated};
+use ibis_calc::{eval::Book, formula::SheetRef};
+use ibis_calc::recalc::{CellId, DependencyIndex, Recalculated};
 
 use crate::model::{Presentation, ShapeKind, SlideId};
 use crate::sheet::{CellValue, DefinedName, Sheet};
@@ -33,6 +33,16 @@ struct BookSheet<'a> {
     extent: OnceCell<(u32, u32)>,
     /// A sheet of an external workbook: its cached cells.
     external: Option<(&'a str, &'a crate::sheet::ExternalSheet)>,
+    /// A worksheet in an already-open workbook.
+    opened: Option<OpenedWorksheet<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct OpenedWorksheet<'a> {
+    name: &'a str,
+    path: &'a Path,
+    index: usize,
+    names: &'a [DefinedName],
 }
 
 /// The worksheet shape of a slide.
@@ -40,6 +50,29 @@ pub fn sheet_of_slide(slide: &crate::model::Slide) -> Option<&std::sync::Arc<She
     slide.shapes.iter().find_map(|s| match &s.kind {
         ShapeKind::Sheet(sheet) => Some(sheet),
         _ => None,
+    })
+}
+
+/// Worksheet collection order, including hidden tabs and slides awaiting workbook metadata.
+pub fn worksheet_tabs(presentation: &Presentation) -> impl Iterator<Item = (Option<SlideId>, &str)> {
+    let workbook = presentation.workbook.as_ref();
+    let tabs = workbook.into_iter().flat_map(|book| &book.sheets)
+        .filter(|entry| !entry.other)
+        .map(|entry| (entry.worksheet_id(), entry.name.as_str()));
+    let listed: std::collections::HashSet<_> = workbook.into_iter().flat_map(|book| &book.sheets)
+        .filter_map(|entry| entry.slide).collect();
+    let slides = presentation.slides.iter()
+        .filter(move |slide| !listed.contains(&slide.id) && sheet_of_slide(slide).is_some())
+        .map(|slide| (Some(slide.id), slide.name.as_deref().unwrap_or("")));
+    tabs.chain(slides)
+}
+
+/// Locate a worksheet by its document identity, including sheets without a visible tab.
+pub fn worksheet_by_id(presentation: &Presentation, id: SlideId) -> Option<&std::sync::Arc<Sheet>> {
+    presentation.slide(id).and_then(sheet_of_slide).or_else(|| {
+        presentation.workbook.as_ref()?.sheets.iter()
+            .filter_map(|entry| entry.hidden.as_ref())
+            .find(|sheet| sheet.detached_slide == Some(id))
     })
 }
 
@@ -58,14 +91,14 @@ impl<'a> BookView<'a> {
                         Some(id) => presentation.slide(id).and_then(sheet_of_slide).map(|a| &**a),
                         None => s.hidden.as_deref(),
                     };
-                    sheets.push(BookSheet { name: s.name.clone(), slide: s.slide, sheet, extent: OnceCell::new(), external: None });
+                    sheets.push(BookSheet { name: s.name.clone(), slide: s.slide, sheet, extent: OnceCell::new(), external: None, opened: None });
                 }
             }
             None => {
                 for (i, slide) in presentation.slides.iter().enumerate() {
                     if let Some(sheet) = sheet_of_slide(slide) {
                         let name = slide.name.clone().unwrap_or_else(|| format!("Sheet{}", i + 1));
-                        sheets.push(BookSheet { name, slide: Some(slide.id), sheet: Some(sheet), extent: OnceCell::new(), external: None });
+                        sheets.push(BookSheet { name, slide: Some(slide.id), sheet: Some(sheet), extent: OnceCell::new(), external: None, opened: None });
                     }
                 }
             }
@@ -76,7 +109,7 @@ impl<'a> BookView<'a> {
         if let Some(wb) = presentation.workbook.as_deref() {
             for book in &wb.external_books {
                 for sheet in &book.sheets {
-                    sheets.push(BookSheet { name: sheet.name.clone(), slide: None, sheet: None, extent: OnceCell::new(), external: Some((book.name.as_str(), sheet)) });
+                    sheets.push(BookSheet { name: sheet.name.clone(), slide: None, sheet: None, extent: OnceCell::new(), external: Some((book.name.as_str(), sheet)), opened: None });
                 }
             }
         }
@@ -89,19 +122,52 @@ impl<'a> BookView<'a> {
         Self { sheets, real_sheets, names, date1904, compatibility_version, iterate, max_iterations, max_change, calc_index }
     }
 
+    /// Add cells from an already-open workbook to external reference lookup.
+    /// Sheet IDs remain local to the workbook that owns them.
+    pub fn attach_open_workbook(&mut self, name: &'a str, path: &'a Path, model: &'a Presentation) {
+        let Some(workbook) = &model.workbook else { return };
+        // Attached workbooks are transient. A dependency index built against
+        // their sheet numbers must never replace the document's own index.
+        self.calc_index = None;
+        for (index, tab) in workbook.sheets.iter().enumerate() {
+            let sheet = match tab.slide {
+                Some(id) => model.slide(id).and_then(sheet_of_slide).map(|sheet| &**sheet),
+                None => tab.hidden.as_deref(),
+            };
+            self.sheets.push(BookSheet {
+                name: tab.name.clone(),
+                slide: None,
+                sheet,
+                extent: OnceCell::new(),
+                external: None,
+                opened: Some(OpenedWorksheet { name, path, index, names: &workbook.names }),
+            });
+        }
+    }
+
+    pub fn open_workbook_sheet(&self, index: usize) -> Option<(&'a str, usize)> {
+        let sheet = self.sheets.get(index)?.opened?;
+        Some((sheet.name, sheet.index))
+    }
+
     /// The index of the sheet on `slide`.
     pub fn index_of_slide(&self, slide: SlideId) -> Option<usize> {
-        self.sheets.iter().position(|s| s.slide == Some(slide))
+        self.sheets[..self.real_sheets].iter().position(|s| s.slide.or_else(|| s.sheet?.detached_slide) == Some(slide))
     }
 
     pub fn slide_of(&self, index: usize) -> Option<SlideId> {
         self.sheets.get(index).and_then(|s| s.slide)
     }
 
+    pub fn worksheet_id(&self, index: usize) -> Option<SlideId> {
+        let entry = self.sheets[..self.real_sheets].get(index)?;
+        entry.slide.or_else(|| entry.sheet?.detached_slide)
+    }
+
     /// Every formula cell of the workbook.
     pub fn formula_cells(&self) -> Vec<CellId> {
         let mut out = Vec::new();
-        for (i, s) in self.sheets.iter().enumerate() {
+        for (i, s) in self.sheets[..self.real_sheets].iter().enumerate() {
             if let Some(sheet) = s.sheet {
                 out.extend(sheet.cells.iter().filter(|c| c.formula.is_some()).map(|c| (i, c.row, c.column)));
             }
@@ -184,31 +250,84 @@ impl<'a> BookView<'a> {
         }
     }
 
-    /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
-    pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
+    fn with_dependency_index<T>(&self, action: impl FnOnce(&DependencyIndex) -> T) -> T {
         if let Some(calc_index) = &self.calc_index {
             let mut guard = calc_index.0.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(calc_index.build(self, &self.formula_cells()));
-            }
-            guard.as_ref().unwrap().calculate_only(self, cells)
+            let index = guard.get_or_insert_with(|| calc_index.build(self, &self.formula_cells()));
+            action(index)
         } else {
-            ibis_calc::recalc::DependencyIndex::build(self, &self.formula_cells()).calculate_only(self, cells)
+            action(&DependencyIndex::build(self, &self.formula_cells()))
         }
+    }
+
+    /// Return formula coordinates affected by an edit, without evaluating
+    /// the formulas. External runtimes can reuse the workbook dependency index.
+    pub fn dirty_formula_cells(&self, changed: &[CellId]) -> std::collections::HashSet<CellId> {
+        self.with_dependency_index(|index| index.find_dirty(changed))
+    }
+
+    /// Trace a newly published spill during an existing calculation.
+    pub fn spill_dependents(&self, changed: &[CellId]) -> std::collections::HashSet<CellId> {
+        self.with_dependency_index(|index| index.find_dependents(changed, false))
+    }
+
+    /// Find the first recalculation frontier for a large rectangular edit
+    /// without expanding whole rows or columns into individual addresses.
+    pub fn formula_roots_in_edit(&self, sheet: usize, area: crate::CellRange) -> Vec<CellId> {
+        self.with_dependency_index(|index| {
+            index.parsed.keys().copied().filter(|&(tab, row, col)| {
+                (tab == sheet && area.contains_cell(row, col))
+                    || index.deps.get(&(tab, row, col)).is_some_and(|deps| {
+                        deps.volatile || deps.areas.iter().any(|&(first, last, top, left, bottom, right)| {
+                            (first..=last).contains(&sheet)
+                                && top <= area.last_row && bottom >= area.first_row
+                                && left <= area.last_column && right >= area.first_column
+                        })
+                    })
+            }).collect()
+        })
+    }
+
+    /// Pass numbers for external functions, in the caller's original order.
+    pub fn external_formula_passes(&self, cells: &[CellId], include_dependents: bool) -> Option<Vec<usize>> {
+        self.with_dependency_index(|index| index.external_passes(cells, include_dependents))
+    }
+
+    /// Keep cyclic components separate for a caller that supports iteration.
+    pub fn external_formula_schedule(&self, cells: &[CellId], include_dependents: bool) -> Option<Vec<(usize, Option<usize>)>> {
+        self.with_dependency_index(|index| index.external_schedule(cells, include_dependents))
+    }
+
+    /// Report native cycle members for interleaving with external functions.
+    pub fn external_formula_schedule_with_peers(
+        &self, cells: &[CellId], peer: impl FnMut(CellId, usize, usize),
+    ) -> Option<Vec<(usize, Option<usize>)>> {
+        self.with_dependency_index(|index| index.external_schedule_with_peers(cells, true, peer))
+    }
+
+    /// Order reads of array children after their external owner.
+    pub fn external_array_schedule(
+        &self, cells: &[CellId], include_dependents: bool, children: &[(CellId, CellId)],
+        peer: impl FnMut(CellId, usize, usize),
+    ) -> Option<Vec<(usize, Option<usize>)>> {
+        self.with_dependency_index(|index| index.external_array_schedule(cells, include_dependents, children, peer))
+    }
+
+    /// Calculate exactly `cells` (see `DependencyIndex::calculate_only`).
+    pub fn calculate_only(&self, cells: &[CellId]) -> Vec<Recalculated> {
+        self.with_dependency_index(|index| index.calculate_only(self, cells))
     }
 
     /// Calculate again what depends on `changed` (cells of this book).
     pub fn recalculate(&self, changed: &[CellId]) -> Vec<Recalculated> {
-        if let Some(calc_index) = &self.calc_index {
-            let mut guard = calc_index.0.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(calc_index.build(self, &self.formula_cells()));
-            }
-            guard.as_ref().unwrap().recalculate(self, changed)
-        } else {
-            ibis_calc::recalc::recalculate(self, changed, &self.formula_cells())
-        }
+        self.with_dependency_index(|index| index.recalculate(self, changed))
     }
+
+    /// Evaluate only the edited formulas' results and identify deferred cells.
+    pub(crate) fn recalculate_edited_formulas(&self, changed: &[CellId]) -> (Vec<Recalculated>, Vec<CellId>) {
+        self.with_dependency_index(|index| index.recalculate_edited_formulas(self, changed))
+    }
+
 }
 
 impl BookView<'_> {
@@ -269,10 +388,69 @@ impl Book for BookView<'_> {
         Some((min, max))
     }
 
+    fn sheet_index_in(&self, origin: usize, name: &str) -> Option<usize> {
+        let Some(workbook) = self.sheets.get(origin).and_then(|sheet| sheet.opened) else {
+            return self.sheet_index(name);
+        };
+        self.sheets.iter().position(|sheet| {
+            sheet.opened.is_some_and(|candidate| candidate.path == workbook.path)
+                && (sheet.name.eq_ignore_ascii_case(name)
+                    || sheet.name.to_lowercase() == name.to_lowercase())
+        })
+    }
+
+    fn external_reference(&self, source: &SheetRef) -> Option<(usize, usize)> {
+        let name = source.book.as_deref()?;
+        let same_name = |sheet: OpenedWorksheet<'_>| {
+            sheet.name.eq_ignore_ascii_case(name) || sheet.name.to_lowercase() == name.to_lowercase()
+        };
+        let available = |sheet: OpenedWorksheet<'_>| {
+            same_name(sheet)
+                && source.path.as_deref().is_none_or(|directory| {
+                    Path::new(directory).join(sheet.name) == sheet.path
+                })
+        };
+        if self.sheets.iter().any(|sheet| sheet.opened.is_some_and(same_name)) {
+            let find = |name: &str| {
+                self.sheets.iter().position(|sheet| {
+                    sheet.opened.is_some_and(available)
+                        && sheet.sheet.is_some()
+                        && (sheet.name.eq_ignore_ascii_case(name)
+                            || sheet.name.to_lowercase() == name.to_lowercase())
+                })
+            };
+            let first = find(&source.first)?;
+            let last = source.last.as_deref().map_or(Some(first), find)?;
+            return Some((first.min(last), first.max(last)));
+        }
+        match source.last.as_deref() {
+            Some(last) if !last.eq_ignore_ascii_case(&source.first) => {
+                self.external_sheets(name, &source.first, last)
+            }
+            _ => {
+                let index = self.external_sheet(name, &source.first)?;
+                Some((index, index))
+            }
+        }
+    }
+
     fn table(&self, name: &str) -> Option<ibis_calc::eval::TableInfo> {
-        self.sheets.iter().enumerate().find_map(|(i, s)| {
+        self.sheets[..self.real_sheets].iter().enumerate().find_map(|(i, s)| {
             let t = s.sheet?.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))?;
             Some(self.table_info(i, t))
+        })
+    }
+
+    fn table_in(&self, origin: usize, name: &str) -> Option<ibis_calc::eval::TableInfo> {
+        let Some(workbook) = self.sheets.get(origin).and_then(|sheet| sheet.opened) else {
+            return self.table(name);
+        };
+        self.sheets.iter().enumerate().find_map(|(i, sheet)| {
+            if sheet.opened.is_none_or(|candidate| candidate.path != workbook.path) {
+                return None;
+            }
+            let table = sheet.sheet?.tables.iter().find(|table| table.name.eq_ignore_ascii_case(name))?;
+            Some(self.table_info(i, table))
         })
     }
 
@@ -363,13 +541,20 @@ impl Book for BookView<'_> {
     }
 
     fn defined_name(&self, name: &str, sheet: Option<usize>) -> Option<String> {
+        let (names, local_sheet) = match sheet {
+            Some(index) if index >= self.real_sheets => {
+                let opened = self.sheets.get(index)?.opened?;
+                (opened.names, Some(opened.index))
+            }
+            _ => (self.names, sheet),
+        };
         let matches = |d: &&DefinedName| d.name.eq_ignore_ascii_case(name);
-        if let Some(s) = sheet
-            && let Some(d) = self.names.iter().filter(matches).find(|d| d.sheet == Some(s))
+        if let Some(index) = local_sheet
+            && let Some(d) = names.iter().filter(matches).find(|d| d.sheet == Some(index))
         {
             return Some(d.formula.clone());
         }
-        self.names.iter().filter(matches).find(|d| d.sheet.is_none()).map(|d| d.formula.clone())
+        names.iter().filter(matches).find(|d| d.sheet.is_none()).map(|d| d.formula.clone())
     }
 
     fn date1904(&self) -> bool {
@@ -408,6 +593,10 @@ impl Book for BookView<'_> {
 
     fn dynamic(&self, sheet: usize, row: u32, column: u32) -> bool {
         self.sheets.get(sheet).and_then(|s| s.sheet).is_some_and(|s| s.spills.contains_key(&(row, column)))
+    }
+
+    fn legacy_array(&self, sheet: usize, row: u32, column: u32) -> bool {
+        self.sheets.get(sheet).and_then(|s| s.sheet).is_some_and(|s| s.legacy_array_regions.contains_key(&(row, column)))
     }
 
     fn spill_area(&self, sheet: usize, row: u32, column: u32) -> Option<(u32, u32, u32, u32)> {

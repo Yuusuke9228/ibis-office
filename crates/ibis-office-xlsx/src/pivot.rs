@@ -213,6 +213,8 @@ impl BaseEditor {
         let default_size = work.workbook.as_ref().and_then(|w| w.default_style.as_ref()).map_or(11.0, |s| s.font_size as f32 / 100.0);
         let ts = cx.text_system().clone();
         let mut changed: Vec<SlideId> = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
+        let mut updated_reports = Vec::new();
         for (slide, index) in targets {
             let Some(mut sheet) = ibis_formats::refreshed_pivot(&work, slide, index) else { continue };
             let before = work.slide(slide).and_then(|s| s.shapes.iter().find_map(|sh| if let ShapeKind::Sheet(s) = &sh.kind { Some(s.clone()) } else { None }));
@@ -220,10 +222,12 @@ impl BaseEditor {
                 return self.refuse_overlap(cx);
             }
             let fitted_widths = fitted_for(&sheet, &[index], default_size, &self.resources, &ts);
-        set_fitted_widths(&mut sheet, fitted_widths);
+            set_fitted_widths(&mut sheet, fitted_widths);
             if let Some(s) = work.slide_mut(slide)
                 && let Some(ShapeKind::Sheet(target)) = s.shapes.iter_mut().map(|sh| &mut sh.kind).find(|k| matches!(k, ShapeKind::Sheet(_)))
             {
+                #[cfg(not(target_family = "wasm"))]
+                updated_reports.push((slide, sheet.pivots[index].name.clone()));
                 *target = Arc::new(sheet);
             }
             if !changed.contains(&slide) {
@@ -246,10 +250,14 @@ impl BaseEditor {
                 }
             }
         }
-        self.status = match self.document.execute(commands) {
-            Ok(_) => None,
-            Err(err) => Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
-        };
+        match self.document.execute(commands) {
+            Ok(_) => {
+                self.status = None;
+                #[cfg(not(target_family = "wasm"))]
+                self.dispatch_vba_pivot_updates(updated_reports, cx);
+            }
+            Err(err) => self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
+        }
         cx.notify();
     }
 
@@ -961,10 +969,9 @@ impl BaseEditor {
                 (p.location.first_column, p.location.first_row, p.location.last_column, p.location.last_row)
             }
         };
-        let slide = self.current_slide;
-        self.wb_mut().cells.insert(slide, (c1, r1));
-        self.wb_mut().cell_ends.insert(slide, (c2, r2));
-        cx.notify();
+        self.select_ranges_from_command(&[ibis_doc_model::CellRange {
+            first_row: r1, last_row: r2, first_column: c1, last_column: c2,
+        }], cx);
     }
 
     /// ピボットテーブルを別のセルへ移動
@@ -1411,50 +1418,28 @@ impl BaseEditor {
         set_fitted_widths(&mut sheet, fitted_widths);
         }
         let mut commands = vec![Command::Sheet(SheetCommand::ReplaceSheet { sheet: slide, replacement: Box::new(sheet.clone()) })];
+        #[cfg(not(target_family = "wasm"))]
+        let mut updated_reports = Vec::new();
         if let Some(p) = sheet.pivots.get(index) {
             commands.extend(self.sync_pivot_charts_commands(slide, &sheet, p));
+            #[cfg(not(target_family = "wasm"))]
+            updated_reports.push((slide, p.name.clone()));
         }
-        self.status = match self.document.execute(commands) {
-            Ok(_) => None,
-            Err(err) => Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
-        };
+        match self.document.execute(commands) {
+            Ok(_) => {
+                self.status = None;
+                #[cfg(not(target_family = "wasm"))]
+                self.dispatch_vba_pivot_updates(updated_reports, cx);
+            }
+            Err(err) => self.status = Some(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into()),
+        }
         let message = self.status.clone().unwrap_or_default();
         self.pivot_message(message, cx);
     }
 
     /// Build `SetKind` commands to update all PivotCharts in the workbook linked to `pivot` on `pivot_slide`.
     fn sync_pivot_charts_commands(&self, pivot_slide: SlideId, sheet: &Sheet, pivot: &PivotTable) -> Vec<Command> {
-        let pivot_sheet_name = self.sheet_name_of(pivot_slide);
-        // Most tables have no PivotChart: building the table again only for the charts would be for nothing.
-        let linked = |c: &ibis_doc_model::Chart| ibis_doc_model::pivot::pivot_source_matches(c.pivot_source.as_deref(), pivot_sheet_name.as_deref(), &pivot.name);
-        if !self.presentation().slides.iter().flat_map(|s| &s.shapes).any(|sh| matches!(&sh.kind, ShapeKind::Chart(c) if linked(c))) {
-            return Vec::new();
-        }
-        let Some(data) = ibis_formats::pivot_source(self.presentation(), sheet, pivot) else {
-            return Vec::new();
-        };
-        let built = pivot.build(&data);
-        let theme_fonts = self.presentation().effective_theme_fonts().cloned();
-        let mut commands = Vec::new();
-        for s in &self.presentation().slides {
-            for sh in &s.shapes {
-                if let ShapeKind::Chart(c) = &sh.kind {
-                    if ibis_doc_model::pivot::pivot_source_matches(c.pivot_source.as_deref(), pivot_sheet_name.as_deref(), &pivot.name) {
-                        let mut updated_chart = (**c).clone();
-                        ibis_doc_model::pivot::update_chart_from_pivot(&mut updated_chart, pivot, &built);
-                        updated_chart.retheme_fonts(theme_fonts.as_ref());
-                        if &updated_chart != c.as_ref() {
-                            commands.push(Command::SetShapeKind {
-                                slide: s.id,
-                                shape: sh.id,
-                                kind: Box::new(ShapeKind::Chart(Box::new(updated_chart))),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        commands
+        pivot_chart_commands(self.presentation(), pivot_slide, sheet, pivot)
     }
 
     /// Insert a PivotChart linked to the pivot table at `target` (slide, pivot_index).
@@ -1637,6 +1622,45 @@ fn subtotals_of(p: &PivotTable) -> Subtotals {
     }
 }
 
+/// Updates the charts linked to a newly rebuilt pivot table.
+pub(crate) fn pivot_chart_commands(
+    presentation: &ibis_doc_model::Presentation,
+    pivot_slide: SlideId,
+    sheet: &Sheet,
+    pivot: &PivotTable,
+) -> Vec<Command> {
+    let pivot_sheet_name = ibis_doc_model::sheet_calc::worksheet_tabs(presentation)
+        .find_map(|(id, name)| (id == Some(pivot_slide)).then_some(name));
+    // Most tables have no PivotChart: building the table again only for the charts would be for nothing.
+    let linked = |c: &ibis_doc_model::Chart| ibis_doc_model::pivot::pivot_source_matches(c.pivot_source.as_deref(), pivot_sheet_name.as_deref(), &pivot.name);
+    if !presentation.slides.iter().flat_map(|s| &s.shapes).any(|sh| matches!(&sh.kind, ShapeKind::Chart(c) if linked(c))) {
+        return Vec::new();
+    }
+    let Some(data) = ibis_formats::pivot_source(presentation, sheet, pivot) else {
+        return Vec::new();
+    };
+    let built = pivot.build(&data);
+    let mut commands = Vec::new();
+    for s in &presentation.slides {
+        for sh in &s.shapes {
+            if let ShapeKind::Chart(c) = &sh.kind {
+                if ibis_doc_model::pivot::pivot_source_matches(c.pivot_source.as_deref(), pivot_sheet_name.as_deref(), &pivot.name) {
+                    let mut updated_chart = (**c).clone();
+                    ibis_doc_model::pivot::update_chart_from_pivot(&mut updated_chart, pivot, &built);
+                    if &updated_chart != c.as_ref() {
+                        commands.push(Command::SetShapeKind {
+                            slide: s.id,
+                            shape: sh.id,
+                            kind: Box::new(ShapeKind::Chart(Box::new(updated_chart))),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    commands
+}
+
 /// The cells a pivot table covers: its place and its report filters'.
 fn pivot_area(p: &ibis_doc_model::PivotTable) -> Vec<ibis_doc_model::CellRange> {
     let loc = p.location;
@@ -1651,7 +1675,7 @@ fn pivot_area(p: &ibis_doc_model::PivotTable) -> Vec<ibis_doc_model::CellRange> 
 /// Whether table `index` as built on `new` would cover cells of `old`
 /// with something in them that are not its own (Excel will not write a
 /// pivot table over them).
-fn covers_others(old: &Sheet, new: &Sheet, index: usize) -> bool {
+pub(crate) fn covers_others(old: &Sheet, new: &Sheet, index: usize) -> bool {
     let Some(p) = new.pivots.get(index) else { return false };
     let inside = |areas: &[ibis_doc_model::CellRange], r: u32, c: u32| areas.iter().any(|a| (a.first_row..=a.last_row).contains(&r) && (a.first_column..=a.last_column).contains(&c));
     let area = pivot_area(p);

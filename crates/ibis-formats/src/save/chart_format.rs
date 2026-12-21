@@ -41,7 +41,69 @@ pub(crate) fn area(
     }
     Ok(())
 }
+
+pub(crate) fn gridlines(
+    doc: &mut XmlDocument,
+    parent: NodeId,
+    old: Option<&Stroke>,
+    stroke: &Stroke,
+    c: &str,
+    a: &str,
+) -> Result<(), Error> {
+    if old.is_none_or(|old| {
+        old.color != stroke.color || old.fill != stroke.fill || old.width != stroke.width
+    }) || doc.path(parent, &["spPr", "ln"]).is_none()
+    {
+        area(doc, parent, None, Some(Some(stroke)), c, a, &[])?;
+    }
+    let dash = super::pptx_new::dash_name(stroke);
+    if old.and_then(super::pptx_new::dash_name) != dash {
+        let line = doc
+            .path(parent, &["spPr", "ln"])
+            .ok_or_else(|| Error::new("グラフの目盛線"))?;
+        let existing: Vec<_> = doc
+            .elements(line)
+            .filter(|&node| matches!(doc.local_name(node), "prstDash" | "custDash"))
+            .collect();
+        for node in existing {
+            doc.detach(node);
+        }
+        if let Some(dash) = dash {
+            let node = ensure(
+                doc,
+                line,
+                &format!("{a}:prstDash"),
+                &["round", "bevel", "miter", "headEnd", "tailEnd", "extLst"],
+            );
+            doc.set_attr(node, "val", dash);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn text(doc: &mut XmlDocument, parent: NodeId, style: &ChartText, c: &str, a: &str) {
+    write_text(doc, parent, None, style, c, a);
+}
+
+pub(crate) fn update_text(
+    doc: &mut XmlDocument,
+    parent: NodeId,
+    old: &ChartText,
+    style: &ChartText,
+    c: &str,
+    a: &str,
+) {
+    write_text(doc, parent, Some(old), style, c, a);
+}
+
+fn write_text(
+    doc: &mut XmlDocument,
+    parent: NodeId,
+    old: Option<&ChartText>,
+    style: &ChartText,
+    c: &str,
+    a: &str,
+) {
     let body = if let Some(rich) = doc.path(parent, &["tx", "rich"]) {
         rich
     } else {
@@ -86,24 +148,30 @@ pub(crate) fn text(doc: &mut XmlDocument, parent: NodeId, style: &ChartText, c: 
         .filter(|&n| matches!(doc.local_name(n), "rPr" | "defRPr" | "endParaRPr"))
         .collect();
     for props in properties {
-        doc.set_attr(props, "sz", &style.size.to_string());
-        doc.set_attr(props, "b", if style.bold { "1" } else { "0" });
-        if let Some(color) = style.color {
-            super::pptx_chart::write_solid_fill(doc, props, color, a);
-        } else {
-            for n in doc
-                .elements(props)
-                .filter(|&n| matches!(doc.local_name(n), "solidFill" | "noFill" | "gradFill"))
-                .collect::<Vec<_>>()
-            {
-                doc.detach(n);
+        if old.is_none_or(|old| old.size != style.size) {
+            doc.set_attr(props, "sz", &style.size.to_string());
+        }
+        if old.is_none_or(|old| old.bold != style.bold) {
+            doc.set_attr(props, "b", if style.bold { "1" } else { "0" });
+        }
+        if old.is_none_or(|old| old.color != style.color) {
+            if let Some(color) = style.color {
+                super::pptx_chart::write_solid_fill(doc, props, color, a);
+            } else {
+                for n in doc
+                    .elements(props)
+                    .filter(|&n| matches!(doc.local_name(n), "solidFill" | "noFill" | "gradFill"))
+                    .collect::<Vec<_>>()
+                {
+                    doc.detach(n);
+                }
+                ensure(
+                    doc,
+                    props,
+                    &format!("{a}:noFill"),
+                    &["latin", "ea", "cs", "extLst"],
+                );
             }
-            ensure(
-                doc,
-                props,
-                &format!("{a}:noFill"),
-                &["latin", "ea", "cs", "extLst"],
-            );
         }
         for (kind, font, source) in [
             ("latin", &style.font, style.font_source),
@@ -133,5 +201,39 @@ pub(crate) fn text(doc: &mut XmlDocument, parent: NodeId, style: &ChartText, c: 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gridlines;
+    use ibis_doc_model::{Color, LineDash, Rgb, Stroke};
+    use ibis_ooxml::XmlDocument;
+
+    #[test]
+    fn gridline_color_preserves_a_custom_dash_until_the_dash_changes() {
+        let mut doc = XmlDocument::parse(
+            br#"<c:majorGridlines xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+                xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                <c:spPr><a:ln w="12700"><a:solidFill><a:srgbClr val="123456"/></a:solidFill>
+                <a:custDash><a:ds d="150000" sp="100000"/></a:custDash></a:ln></c:spPr>
+                </c:majorGridlines>"#,
+        )
+        .unwrap();
+        let root = doc.root_element().unwrap();
+        let line = doc.path(root, &["spPr", "ln"]).unwrap();
+        let old = Stroke::solid(Color::opaque(Rgb(0x123456)), 12_700);
+        let recolored = Stroke::solid(Color::opaque(Rgb(0xabcdef)), 12_700);
+        gridlines(&mut doc, root, Some(&old), &recolored, "c:", "a").unwrap();
+        assert!(doc.child(line, "custDash").is_some());
+        let point = doc.path(line, &["solidFill", "srgbClr"]).unwrap();
+        assert_eq!(doc.attr(point, "val"), Some("ABCDEF"));
+        let mut dashed = recolored.clone();
+        dashed.dashed = true;
+        dashed.dash = LineDash::Dash;
+        gridlines(&mut doc, root, Some(&recolored), &dashed, "c:", "a").unwrap();
+        assert!(doc.child(line, "custDash").is_none());
+        let dash = doc.child(line, "prstDash").unwrap();
+        assert_eq!(doc.attr(dash, "val"), Some("dash"));
     }
 }

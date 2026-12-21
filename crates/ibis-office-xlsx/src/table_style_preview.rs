@@ -50,6 +50,7 @@ fn preview(info: &TableStyleInfo, theme: &[(String, Rgb)]) -> Preview {
     let cells = (0..ROWS).flat_map(|row| (0..COLUMNS).map(move |column| SheetCell { runs: None, phonetic: None, row, column, value: CellValue::Text("x".into()), text: "x".into(), kind: CellKind::Text, formula: None, style: 0 })).collect::<Vec<_>>();
     let sheet = Sheet { cells: cells.into(), styles: vec![CellStyle::default()], ..Default::default() };
     let table = SheetTable {
+        object_name: None,
         name: "preview".into(),
         range: CellRange { first_row: 0, first_column: 0, last_row: ROWS - 1, last_column: COLUMNS - 1 },
         header_rows: 1,

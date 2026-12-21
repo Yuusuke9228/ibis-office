@@ -164,6 +164,98 @@ xlsx.theme-lighter	{name}、白 + 基本色 {n}%
 xlsx.theme-darker	{name}、黒 + 基本色 {n}%
 xlsx.theme-palette	テーマの配色
 xlsx.theme-colors	テーマの色とフォント…
+xlsx.vba-editor	VBA エディター…
+xlsx.vba-title	VBA エディター
+xlsx.vba-dock-right	右側にドッキング
+xlsx.vba-float	フローティング表示
+xlsx.vba-source	ソースコード
+xlsx.vba-procedure	プロシージャ
+xlsx.vba-go-to-procedure	プロシージャに移動
+xlsx.vba-go-to-definition	定義に移動 (F12)
+xlsx.vba-debug-form-waiting	VBA UserForm の操作を待っています
+xlsx.vba-debug-input-waiting	InputBox への入力を待っています。
+xlsx.vba-debug-message-waiting	MsgBox への応答を待っています。
+xlsx.vba-debug-file-dialog-waiting	ファイルの選択を待っています。
+xlsx.vba-message-abort	中止
+xlsx.vba-message-retry	再試行
+xlsx.vba-message-ignore	無視
+xlsx.vba-debug-expression	停止中のプロシージャのローカル変数を使った式
+xlsx.vba-debug-evaluate-expression	式を評価
+xlsx.vba-debug-expression-too-long	式がデバッガーの入力上限を超えています。
+xlsx.vba-debug-toggle-expression-watch	ウォッチ式を追加・削除
+xlsx.vba-debug-toggle-break-watch	条件付きウォッチを追加・削除
+xlsx.vba-debug-break-watch-added	この式が真の場合に一時停止します。
+xlsx.vba-debug-toggle-break-on-change-watch	値の変化で停止するウォッチを追加・削除
+xlsx.vba-debug-break-on-change-watch-added	この式の値が変わったときに一時停止します。
+xlsx.vba-debug-watch-removed	ウォッチ式を削除しました
+xlsx.vba-debug-watch-limit	登録できるウォッチ式は32件までです。
+xlsx.vba-debug-run-until-expression	条件が真になるまで実行
+xlsx.vba-debug-run-until-expression-changes	値が変わるまで実行
+xlsx.vba-debug-condition-met	停止条件を満たしました。{expression}
+xlsx.vba-debug-condition-error	停止条件 {expression} の評価エラー。{error}
+xlsx.vba-project-explorer	プロジェクト エクスプローラー
+xlsx.vba-project-documents	ブックとシート
+xlsx.vba-project-standard	標準モジュール
+xlsx.vba-project-classes	クラス モジュール
+xlsx.vba-project-forms	UserForm
+xlsx.vba-project-other	その他
+xlsx.vba-project-move-left	エクスプローラーを左に移動
+xlsx.vba-project-move-right	エクスプローラーを右に移動
+xlsx.vba-reset-workspace-layout	ペイン配置をリセット
+xlsx.vba-properties	プロパティ
+xlsx.vba-property-name	名前
+xlsx.vba-property-kind	種類
+xlsx.vba-property-description	説明
+xlsx.vba-rename-module	名前を変更したコピーを保存
+xlsx.vba-save-module-description	説明をブックのコピーに保存
+xlsx.vba-undock-pane	切り離す
+xlsx.vba-redock-pane	元に戻す
+xlsx.vba-redock-at	ドッキング位置…
+xlsx.vba-drag-to-dock	エディタの端にドラッグしてドッキング
+xlsx.vba-redock-left	左
+xlsx.vba-redock-right	右
+xlsx.vba-redock-top	上
+xlsx.vba-redock-bottom	下
+xlsx.vba-show-pane-window	ウィンドウを表示
+xlsx.vba-show-workbook	ブックを表示
+xlsx.vba-export-source-module	モジュールのソースを書き出す
+xlsx.vba-import-source-module	コピーにモジュールを読み込む
+xlsx.vba-module-exported	VBA モジュールを書き出しました。
+xlsx.vba-application-input-invalid	指定された型に合う値を入力してください。
+xlsx.vba-search-project	VBA プロジェクト内を検索
+xlsx.vba-search-project-empty	プロジェクト内に一致する箇所がありません。
+xlsx.vba-search-project-truncated	最初の 64 件を表示しています。
+xlsx.vba-form-toolbox	コントロールをコピーに追加
+xlsx.vba-insert-module-copy	コピー内のモジュール操作
+xlsx.vba-remove-module-copy	選択したモジュールをコピーから削除
+xlsx.vba-insert-standard-module	標準モジュール
+xlsx.vba-insert-class-module	クラス モジュール
+xlsx.vba-definition-not-found	カーソル位置の識別子の定義が見つかりません。
+xlsx.vba-no-procedures	下書きにプロシージャがありません
+xlsx.vba-go-to-breakpoint	ブレークポイントに移動
+xlsx.vba-no-breakpoints	下書きにブレークポイントがありません
+xlsx.vba-output	出力
+xlsx.vba-ran	実行しました。
+xlsx.vba-read-only	読み取り専用のブックではマクロを実行できません。
+xlsx.vba-draft	このウィンドウの下書きはブックに保存されません。
+xlsx.vba-addins	Excel アドイン
+xlsx.vba-addin-choose	ブック アドインを追加…
+xlsx.vba-addin-registered	開発メニューにアドインを追加しました。メニューから選んでインストールしてください。
+xlsx.vba-addin-installed	アドインをインストールしました
+xlsx.vba-addin-uninstalled	アドインをアンインストールしました
+xlsx.vba-addin-approve	アドインを許可してインストール
+xlsx.vba-addin-approve-detail	この保存済みファイルを読み込むときにマクロの実行を許可しますか？ {file}
+xlsx.vba-record-start	マクロの記録を開始
+xlsx.vba-record-relative	相対参照でマクロを記録
+xlsx.vba-record-select-origin	開始セルを選択してから相対参照で記録してください。
+xlsx.vba-record-stop	マクロの記録を停止
+xlsx.vba-record-started	このブックでセルの編集と対応する書式変更を記録しています。
+xlsx.vba-record-added	記録したマクロをVBAの下書きに追加しました。
+xlsx.vba-record-empty	VBAの下書きに追加できるセル編集がありませんでした。
+xlsx.vba-record-limit	記録がサイズの上限を超えました。VBAの下書きは変更していません。
+xlsx.vba-record-skipped	{count}件の操作またはセル編集で未対応の部分を記録から除外しました。
+xlsx.vba-record-invalid-draft	記録を追加できませんでした。VBAの下書きを修正し、再度記録を停止してください。{error}
+xlsx.vba-record-debug-active	記録を開始・停止するにはVBAデバッガーを終了してください。
 xlsx.goal-seek	ゴールシーク…
 goalseek.found	セル {formula} の値を {target} にする解が見つかりました：{cell} = {value}
 xlsx.data-table	データ テーブル…
@@ -2450,6 +2542,7 @@ _xlsx.col-headers-disabled	列の見出しスタイルを無効にしました
 _xlsx.pivot-style-applied	ピボットテーブル スタイル「{style}」を適用しました
 _xlsx.cannot-use-on-multiple-selections	その操作は複数の選択範囲に対しては実行できません
 xlsx.selection.overlapping	その操作は重なり合う選択範囲に対しては実行できません
+xlsx.find-match-byte	全角と半角を区別する
 xlsx.match-entire-cell	セル内容が完全に同一であるものを検索
 xlsx.find-all	すべて検索
 _xlsx.find-matches-count#other	{n} 件見つかりました
@@ -3255,3 +3348,265 @@ xlsx.ods-unkept.pivot-tables	ピボットテーブル
 xlsx.xls-unkept.cells-out-of-range	65,536 行または 256 列を超えるセル
 xlsx.xls-unkept.sparklines	スパークライン
 xlsx.xls-unkept.tables	テーブル
+xlsx.vba-view-form-designer	フォーム デザイナーの表示
+xlsx.vba-view-form-code	コードの表示
+xlsx.vba-inspect	ブックの VBA を編集…
+xlsx.vba-inspect-source	VBA ソース（読み取り専用）
+xlsx.vba-edit-source	VBA ソース
+xlsx.vba-show-completions	補完候補
+xlsx.vba-find-code	コードを検索
+xlsx.vba-inspect-empty	このブックには VBA モジュールがありません。
+xlsx.vba-inspect-error	VBA プロジェクトを読み取れませんでした。{error}
+xlsx.vba-save-project-copy	XLSM のコピーを保存…
+xlsx.vba-save-add-in-copy	Excel アドインのコピーを保存…
+xlsx.vba-project-copy-saved	ブックのコピーを保存しました。
+xlsx.vba-add-form-copy	空の UserForm をコピーに追加
+xlsx.vba-events-enable	ブックの VBA イベントを有効にする
+xlsx.vba-events-disable	ブックの VBA イベントを無効にする
+xlsx.vba-events-enabled	このウィンドウでブックの VBA イベントを有効にしました。
+xlsx.vba-banner-disabled	このブックにはマクロが含まれています。信頼できるファイルの場合に有効にしてください。
+xlsx.vba-banner-enable-once	今回だけマクロを有効にする
+xlsx.vba-banner-enable-and-trust	マクロを有効にし、この保存版を信頼する
+xlsx.vba-trust-saved-version	VBA イベントを有効にし、この保存版を信頼する
+xlsx.vba-trust-forget	ブックの信頼設定を解除する
+xlsx.vba-trust-forgotten	ブックの信頼設定を解除し、イベントを無効にしました。
+xlsx.vba-trust-store-error	ブックの信頼設定を保存または解除できませんでした。
+xlsx.vba-trust-save-first	この版を信頼するには、VBA プロジェクトを保存して開き直してください。
+xlsx.vba-trust-saved	同じ版のブックを開き直すと、VBA イベントが自動で実行されます。
+xlsx.vba-form-match-required	一覧の項目を選ぶか、Esc キーで前の値に戻してください。
+xlsx.vba-form-controls	UserForm のコントロール
+xlsx.vba-form-position	左・上の位置（pt）
+xlsx.vba-form-move-control	位置を適用
+xlsx.vba-form-insert-command-button	CommandButton を追加してコピーを保存
+xlsx.vba-form-insert-label	Label を追加してコピーを保存
+xlsx.vba-form-insert-text-box	TextBox を追加してコピーを保存
+xlsx.vba-form-insert-combo-box	ComboBox を追加してコピーを保存
+xlsx.vba-form-insert-list-box	ListBox を追加してコピーを保存
+xlsx.vba-form-insert-frame	Frame を追加してコピーを保存
+xlsx.vba-form-insert-multi-page	MultiPage を追加してコピーを保存
+xlsx.vba-form-insert-image	Image を追加してコピーを保存
+xlsx.vba-form-pick-image	画像を選択してコピーを保存
+xlsx.vba-form-clear-image	画像を消去してコピーを保存
+xlsx.vba-form-insert-tab-strip	TabStrip を追加してコピーを保存
+xlsx.vba-form-tab-caption	タブのキャプション
+xlsx.vba-form-save-tab-control-tip	タブの ControlTipText をコピーに保存
+xlsx.vba-form-tab-accelerator	タブのアクセスキー
+xlsx.vba-form-control-accelerator	アクセスキー
+xlsx.vba-form-save-control-accelerator	アクセスキーを保存
+xlsx.vba-form-save-tab-accelerator	タブのアクセスキーをコピーに保存
+xlsx.vba-form-tab-visible	タブの表示状態をコピーに保存
+xlsx.vba-form-tab-enabled	タブの有効状態をコピーに保存
+xlsx.vba-form-tag	Tag
+xlsx.vba-form-control-tip-text	ControlTipText
+xlsx.vba-form-row-source	RowSource（ブック内の単一列範囲または名前）
+xlsx.vba-form-save-row-source	RowSource をコピーに保存…
+xlsx.vba-form-control-source	ControlSource（ブック内の単一セルまたは名前）
+xlsx.vba-form-save-control-source	ControlSource をコピーに保存…
+xlsx.vba-form-save-site-text	Tag と ControlTipText をコピーに保存
+xlsx.vba-form-control-name	コントロール名
+xlsx.vba-form-rename-control	名前を変更してコピーを保存
+xlsx.vba-form-site-rename-note	名前の変更後は、このコントロールを使う VBA の参照とイベントハンドラー名を更新してください。
+xlsx.vba-form-insert-into-frame	選択した Frame に追加
+xlsx.vba-form-insert-into-page	選択したページに追加
+xlsx.vba-form-add-page	MultiPage にページを追加
+xlsx.vba-form-remove-page	空のページを削除
+xlsx.vba-form-transition-effect	ページ切り替え効果
+xlsx.vba-form-transition-period	切り替え時間 (ms)
+xlsx.vba-form-save-page-transition	ページ切り替え設定を保存
+xlsx.vba-form-transition-period-invalid	0 から 10000 ミリ秒の整数を入力してください。
+xlsx.vba-form-edit-nested-control	コンテナー内のコントロールを編集
+xlsx.vba-form-save-nested-geometry	コントロールの位置とサイズをコピーに保存
+xlsx.vba-form-save-nested-flags	表示状態と TabStop をコピーに保存
+xlsx.vba-form-insert-spin-button	SpinButton を追加してコピーを保存
+xlsx.vba-form-insert-scroll-bar	ScrollBar を追加してコピーを保存
+xlsx.vba-form-insert-check-box	CheckBox を追加してコピーを保存
+xlsx.vba-form-insert-option-button	OptionButton を追加してコピーを保存
+xlsx.vba-form-insert-toggle-button	ToggleButton を追加してコピーを保存
+xlsx.vba-form-control-caption	コントロールの表示文字列
+xlsx.vba-form-save-control-caption	コントロールの表示文字列をコピーに保存
+xlsx.vba-form-text-box-value	TextBox の初期文字列
+xlsx.vba-form-save-text-box-value	TextBox の初期文字列をコピーに保存
+xlsx.vba-form-input-locked	ロック
+xlsx.vba-form-font-family	フォント名
+xlsx.vba-form-font-size	フォントサイズ（pt）
+xlsx.vba-form-font-save	フォントをブックのコピーに保存
+xlsx.vba-form-font-size-invalid	ポイント単位で正のフォントサイズを入力してください。
+xlsx.vba-form-input-auto-tab	入力上限で次のコントロールへ移動
+xlsx.vba-form-input-match-required	リスト項目との一致を必須にする
+xlsx.vba-form-input-maximum-length	最大文字数（0 は無制限）
+xlsx.vba-form-input-save	入力設定をブックのコピーに保存
+xlsx.vba-form-input-length-invalid	最大文字数には 0〜2147483647 の整数を入力してください。
+xlsx.vba-form-control-size	コントロールの幅と高さ (pt)
+xlsx.vba-form-tab-index	TabIndex {index}
+xlsx.vba-form-tab-earlier	タブ順を前へ
+xlsx.vba-form-tab-later	タブ順を後ろへ
+xlsx.vba-form-tab-order-changed	タブ順を変更しました。ブックに反映するにはコピーを保存してください。
+xlsx.vba-form-site-visible	表示する
+xlsx.vba-form-cycle-within	Tab キーでの移動をこのコンテナー内に限定
+xlsx.vba-form-site-tab-stop	Tab キーで選択可能
+xlsx.vba-form-make-default-in-copy	コピーで既定のボタンに設定
+xlsx.vba-form-clear-default-in-copy	コピーで既定のボタンの設定を解除
+xlsx.vba-form-make-cancel-in-copy	コピーでキャンセルボタンに設定
+xlsx.vba-form-clear-cancel-in-copy	コピーでキャンセルボタンの設定を解除
+xlsx.vba-form-site-flags-changed	コントロールの設定を変更しました。ブックに反映するにはコピーを保存してください。
+xlsx.vba-form-save-control-size	コントロールのサイズをコピーに保存
+xlsx.vba-form-remove-control	選択中のコントロールを削除してコピーを保存
+xlsx.vba-form-position-invalid	左・上の位置を数値で入力してください。
+xlsx.vba-form-position-changed	コントロールの位置を変更しました。XLSM のコピーに保存できます。
+xlsx.vba-form-size	フォームの幅・高さ（pt）
+xlsx.vba-form-resize	フォームのサイズを適用
+xlsx.vba-form-size-invalid	幅・高さを数値で入力してください。
+xlsx.vba-form-size-changed	フォームのサイズを変更しました。XLSM のコピーに保存できます。
+xlsx.vba-form-show-modal	モーダルで表示（コピーに保存）
+xlsx.vba-form-caption	フォームのタイトル
+xlsx.vba-form-rename-caption	フォームのタイトルを適用
+xlsx.vba-form-caption-changed	フォームのタイトルを変更しました。XLSM のコピーに保存できます。
+xlsx.vba-show-form	UserForm を表示
+xlsx.vba-unload-hidden-form	非表示の UserForm をアンロード
+xlsx.vba-references	プロジェクトの参照設定を表示
+xlsx.vba-references-empty	プロジェクトに参照設定がありません
+xlsx.vba-reference-name	参照名
+xlsx.vba-reference-libid	タイプ ライブラリ識別子 (LIBID)
+xlsx.vba-reference-select	すべての参照
+xlsx.vba-reference-add	ブックのコピーに参照を追加
+xlsx.vba-reference-check-resolution	参照の解決状況を確認
+xlsx.vba-reference-status-builtin	ibisOffice互換メンバーあり
+xlsx.vba-reference-status-registered	ローカル型ライブラリ登録あり
+xlsx.vba-reference-status-unavailable	指定バージョンの有効なローカル登録なし
+xlsx.vba-reference-status-platform	この環境ではWindows用型ライブラリを解決できません
+xlsx.vba-reference-status-invalid	型ライブラリの識別子を取得できません
+xlsx.vba-reference-status-external	外部VBAプロジェクトのバインディング未対応
+xlsx.vba-apply-event-drafts	イベントに下書きを反映
+xlsx.vba-event-drafts-applied	下書きを反映し、イベントセッションの VBA 変数を初期化しました。
+xlsx.vba-reference-remove	ブックのコピーから参照を削除
+xlsx.vba-reference-move-up	ブックのコピーで参照の優先順位を上げる
+xlsx.vba-reference-move-down	ブックのコピーで参照の優先順位を下げる
+xlsx.vba-reference-portable-enums	参照先の列挙型を表示（内蔵の型情報）
+xlsx.vba-reference-types	Windowsに登録されたライブラリの型を表示
+xlsx.vba-reference-type-name	選択したライブラリでは型名、型名.メンバー名、ライブラリ名.型名.メンバー名を入力します。すべての参照を検索する場合は型名、ライブラリ名.型名、ライブラリ名.型名.メンバー名を入力します。
+xlsx.vba-trace	トレース付きで実行
+xlsx.vba-trace-call	呼び出し
+xlsx.vba-trace-statement	実行行
+xlsx.vba-trace-return	復帰
+xlsx.vba-trace-error	エラー {number}
+xlsx.vba-trace-truncated	トレースの記録上限に達しました
+xlsx.vba-debug-copy	コピーでデバッグ
+xlsx.vba-debug-apply	デバッグしてブックに反映
+xlsx.vba-debug-applied	ブックに編集結果を反映しました
+xlsx.vba-debug-apply-conflict	デバッグ中にブックが変更されたため、デバッグ時の編集結果を破棄しました。
+xlsx.vba-debug-apply-disabled	デバッグ時の編集結果を反映するには、このブックのマクロを有効にしてください。
+xlsx.vba-debug-starting	デバッガーを起動中
+xlsx.vba-debug-finished	デバッグ実行が終了しました
+xlsx.vba-debug-ended	デバッグ実行が中断されました
+xlsx.vba-debug-toggle-breakpoint	ブレークポイント切り替え
+xlsx.vba-debug-breakpoints	ブレークポイントの行: {lines}
+xlsx.vba-debug-continue	続行
+xlsx.vba-debug-into	ステップ イン
+xlsx.vba-debug-over	ステップ オーバー
+xlsx.vba-debug-out	ステップ アウト
+xlsx.vba-debug-stop	停止
+xlsx.vba-debug-break	一時停止
+xlsx.vba-debug-callers	呼び出し元
+xlsx.vba-debug-suspended-caller	停止中の呼び出し元のローカル変数
+xlsx.vba-debug-call-stack	呼び出し履歴
+xlsx.vba-debug-watch-local	ローカル変数の変更で中断
+xlsx.vba-debug-watching	監視中 {name}
+xlsx.vba-debug-clear-watch	ローカル変数の監視を解除
+xlsx.vba-debug-watch-changed	監視中のローカル変数 {name} が変更されました。
+xlsx.vba-debug-set-next	次のステートメントの設定
+xlsx.vba-debug-run-to-cursor	カーソル行まで実行
+xlsx.vba-debug-show-execution	実行位置を表示
+xlsx.vba-debug-show-caller	呼び出し元へ移動
+xlsx.vba-debug-invalid-next	{line} 行目は現在のプロシージャ外か、現在の状態では実行できません。
+xlsx.vba-project-check	プロジェクトを検査
+xlsx.vba-project-check-passed	対応範囲のVBA構文と型検査を通過しました。
+xlsx.vba-format-code	VBAコードを整形
+xlsx.vba-wrap-lines	長い行を折り返す
+xlsx.vba-unwrap-lines	行の折り返しを解除
+xlsx.vba-import-sql-schema	SQLまたはSQLiteのスキーマを読み込む…
+xlsx.vba-clear-sql-schema	SQLスキーマをクリア
+xlsx.vba-sql-schema-loaded	SQL補完にテーブル{count}件を読み込みました。
+xlsx.vba-sqlite-invalid	SQLiteのスキーマを読み込めません。選択したデータベースと読み取り権限を確認してください。
+xlsx.vba-sql-schema-invalid	1 MB以下のUTF-8のSQLファイルを選んでください。
+xlsx.vba-sql-schema-empty	SQLファイルに対応するテーブル定義がありません。
+xlsx.vba-form-column-heads	コピーで列見出しを表示
+xlsx.vba-form-enable-caption-wrap	コピーでキャプションを折り返す
+xlsx.vba-form-disable-caption-wrap	コピーでキャプションの折り返しを解除
+xlsx.vba-form-focus-on-click-in-copy	コピーではクリック時にボタンにフォーカス
+xlsx.vba-form-keep-focus-in-copy	コピーではクリック時にフォーカスを維持
+xlsx.vba-debug-change-on-copy	コピーでChangeイベントをデバッグ
+xlsx.vba-debug-event-and-apply	イベントを再現してブックに反映
+xlsx.vba-debug-change-and-apply	Changeを再現してブックに反映
+xlsx.vba-debug-selection-and-apply	SelectionChangeを再現してブックに反映
+xlsx.vba-debug-calculate-and-apply	Calculateを再現してブックに反映
+xlsx.vba-debug-no-change-handler	選択したシートにChangeイベントハンドラーがありません。
+xlsx.vba-live-event-trace	実行時のイベントトレース
+xlsx.vba-live-activate-next	次のActivateを記録
+xlsx.vba-live-deactivate-next	次のDeactivateを記録
+xlsx.vba-live-double-next	次のダブルクリックを記録
+xlsx.vba-live-right-next	次の右クリックを記録
+xlsx.vba-modal-resource	使用中のオブジェクトや開いているファイルをモーダル実行に引き継げません。ブックへの変更は適用していません。
+xlsx.vba-live-break-next	次のイベントで中断
+xlsx.vba-live-break-step	ステップ実行…
+xlsx.vba-live-into	ステップ イン
+xlsx.vba-live-more	その他…
+xlsx.vba-live-over	ステップ オーバー
+xlsx.vba-live-out	ステップ アウト
+xlsx.vba-live-break-keys	はい ＝ 続行　いいえ ＝ ステップ実行　キャンセル ＝ 停止
+xlsx.vba-live-depth-keys	はい ＝ ステップ イン　いいえ ＝ その他　キャンセル ＝ 停止
+xlsx.vba-live-return-keys	はい ＝ ステップ オーバー　いいえ ＝ ステップ アウト　キャンセル ＝ 停止
+xlsx.vba-live-event-next	実行時のイベントを記録
+xlsx.vba-live-event-pending	イベント待機中
+xlsx.vba-live-event-cancel	記録を取り消す
+xlsx.vba-live-event-cancelled	イベントの記録を取り消しました。
+xlsx.vba-live-selection-next	次のSelectionChangeを記録
+xlsx.vba-live-calculate-next	次のCalculateを記録
+xlsx.vba-live-selection-armed	次に選択を変更したときにハンドラーを記録します。
+xlsx.vba-live-calculate-armed	次のシート再計算時にハンドラーを記録します。
+xlsx.vba-live-selection-trace	選択変更時のトレース
+xlsx.vba-live-calculate-trace	再計算時のトレース
+xlsx.vba-live-change-trace-next	次の実編集のChangeを記録
+xlsx.vba-live-change-trace-cancel	Changeの記録を取り消す
+xlsx.vba-live-change-trace-armed	次にシートを編集したとき、実際に動くChangeハンドラーを記録します。
+xlsx.vba-live-change-trace-cancelled	Changeの記録を取り消しました。
+xlsx.vba-live-change-trace	実編集時のChangeトレース
+xlsx.vba-debug-event-on-copy	コピーでイベントをデバッグ
+xlsx.vba-debug-calculate-on-copy	コピーでCalculateイベントをデバッグ
+xlsx.vba-debug-no-calculate-handler	選択したシートにCalculateイベントハンドラーがありません。
+xlsx.vba-debug-double-on-copy	コピーでダブルクリックをデバッグ
+xlsx.vba-debug-right-on-copy	コピーで右クリックをデバッグ
+xlsx.vba-debug-no-click-handler	対象のクリックイベントのハンドラーがありません。
+xlsx.vba-debug-click-target	対象シートのセルを選択してください。
+xlsx.vba-debug-activate-on-copy	コピーでActivateイベントをデバッグ
+xlsx.vba-debug-no-activate-handler	選択したシートにActivateイベントハンドラーがありません。
+xlsx.vba-debug-deactivate-on-copy	コピーでDeactivateイベントをデバッグ
+xlsx.vba-debug-no-deactivate-handler	選択したシートにDeactivateイベントハンドラーがありません。
+xlsx.vba-debug-selection-on-copy	コピーでSelectionChangeイベントをデバッグ
+xlsx.vba-debug-no-selection-handler	選択したシートにSelectionChangeイベントハンドラーがありません。
+xlsx.vba-debug-selection-target	SelectionChangeを再現する前に、対象のシートでセルを選択してください。
+xlsx.vba-form-input-multiline	複数行を入力
+xlsx.vba-form-input-word-wrap	文字列を折り返す
+xlsx.vba-form-input-enter-key	Enter キーで改行を挿入
+xlsx.vba-form-input-tab-key	Tab キーでタブ文字を挿入
+xlsx.vba-debug-book-open	コピーで Workbook_Open をデバッグ
+xlsx.vba-debug-book-activate	コピーで Workbook_Activate をデバッグ
+xlsx.vba-debug-book-deactivate	コピーで Workbook_Deactivate をデバッグ
+xlsx.vba-debug-new-sheet	コピーで NewSheet をデバッグ
+xlsx.vba-debug-before-delete	コピーで SheetBeforeDelete をデバッグ
+xlsx.vba-debug-before-close	コピーで BeforeClose をデバッグ
+xlsx.vba-live-new-sheet	次の NewSheet をトレース
+xlsx.vba-live-before-delete	次の SheetBeforeDelete をトレース
+xlsx.vba-live-before-close	次の BeforeClose をトレース
+xlsx.vba-debug-before-print	コピーで BeforePrint をデバッグ
+xlsx.vba-live-before-print	次の BeforePrint をトレース
+xlsx.vba-debug-before-save	コピーで BeforeSave (SaveAsUI=False) をデバッグ
+xlsx.vba-live-before-save	次の BeforeSave をトレース
+xlsx.vba-debug-after-save	コピーで AfterSave (Success=True) をデバッグ
+xlsx.vba-live-after-save	次の AfterSave をトレース
+xlsx.vba-debug-no-book-handler	このイベントに対応するブックの処理がありません。
+xlsx.vba-debug-before-save-as	コピーで BeforeSave (SaveAsUI=True) をデバッグ
+xlsx.vba-debug-after-save-failed	コピーで AfterSave (Success=False) をデバッグ
+xlsx.vba-run-isolated	別セッションで実行して編集を反映
+xlsx.vba-debug-no-delete-handler	削除前のイベント ハンドラーがありません。
+xlsx.vba-project-symbols	プロシージャ検索 ⇧⌘O
+xlsx.vba-project-word	識別子検索 Shift+F12

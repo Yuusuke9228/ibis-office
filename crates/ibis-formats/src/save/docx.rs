@@ -900,7 +900,8 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
                 chart_rels.insert(id.0, rel);
                 continue;
             }
-            let (rel, chart_part) = super::pptx_new_chart::add_chart_part_at(package, &part, entry.kind, "word/charts/chart1.xml", "word/embeddings/Microsoft_Excel_Worksheet1.xlsx")?;
+            let super::NewChartPart::Template(kind) = entry.part else { return Err(unsupported("このグラフの追加")) };
+            let (rel, chart_part) = super::pptx_new_chart::add_chart_part_at(package, &part, kind, "word/charts/chart1.xml", "word/embeddings/Microsoft_Excel_Worksheet1.xlsx")?;
             if let Some(template) = &entry.template {
                 super::pptx_shapes::write_chart_changes(package, &chart_part, template, after, super::pptx_chart_data::matching(chart_data, *id, after))?;
             }
@@ -9827,7 +9828,11 @@ pub(crate) fn write_custom_properties(
 
     let mut pid = 2u32;
     for prop in custom_props {
-        xml.push_str(&format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="{}" name="{}">"#, pid, xml_escape(&prop.name)));
+        xml.push_str(&format!(r#"<property fmtid="{{D5CDD505-2E9C-101B-9397-08002B2CF9AE}}" pid="{}" name="{}""#, pid, xml_escape(&prop.name)));
+        if let Some(link_target) = &prop.link_target {
+            xml.push_str(&format!(r#" linkTarget="{}""#, xml_escape(link_target)));
+        }
+        xml.push('>');
         match &prop.value {
             ibis_doc_model::CustomPropertyValue::Text(s) => {
                 xml.push_str("<vt:lpwstr>");
@@ -9838,6 +9843,11 @@ pub(crate) fn write_custom_properties(
                 xml.push_str("<vt:r8>");
                 xml.push_str(&xml_escape(s));
                 xml.push_str("</vt:r8>");
+            }
+            ibis_doc_model::CustomPropertyValue::Integer(n) => {
+                xml.push_str("<vt:i4>");
+                xml.push_str(&n.to_string());
+                xml.push_str("</vt:i4>");
             }
             ibis_doc_model::CustomPropertyValue::Bool(b) => {
                 xml.push_str("<vt:bool>");

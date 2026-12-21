@@ -69,6 +69,12 @@ impl BaseEditor {
             "external_links_panel" => { state.panels.external_links = None; }
             "table_dialog" => { state.table_dialog = None; }
             "goto_dialog" => { state.jump.goto_open = false; }
+            #[cfg(not(target_family = "wasm"))]
+            "vba_inspector_panel" => {
+                if let Some(panel) = &mut state.panels.vba_inspector {
+                    panel.hide();
+                }
+            }
             "goto_special_panel" => { state.panels.goto_special = None; }
             "paste_names_panel" => { state.panels.paste_names = None; state.panels.sheet_in = None; }
             "sheet_transfer_panel" => { state.panels.sheet_transfer = None; }
@@ -77,6 +83,11 @@ impl BaseEditor {
             "allow_edit_ranges_panel" => { state.panels.allow_edit_ranges = None; }
             "series_panel" => { state.panels.series = None; }
             "goal_seek_panel" => { state.panels.goal_seek = None; }
+            "vba_editor" => {
+                if let Some(editor) = &mut state.panels.vba {
+                    editor.open = false;
+                }
+            }
             "function_panel" => { state.panels.function = None; }
             "sheet_word_count_panel" => { state.panels.word_count = None; }
             "data_table_panel" => { state.panels.data_table = None; }

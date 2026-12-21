@@ -43,6 +43,8 @@ actions!(
     [
         /// Open the ジャンプ dialog (Excel's Go To).
         GoTo,
+        /// Open the VBA workspace for the active workbook (Alt/Option+F11).
+        OpenVbaWorkspace,
         /// Open テーブルの作成 (Excel's ⌘T).
         InsertTable,
         /// グループ化 of the selected rows or columns (Excel's Alt+Shift+→; ⌘+Shift+K on a Mac).
@@ -2240,7 +2242,9 @@ impl BaseEditor {
                         .child(crate::shell::chrome::icon("arrow_drop_down", 18., rgb(0x333333).into())),
                 );
             }
-            if let Some((title, text)) = rule.prompt.clone() {
+            if rule.shows_prompt() && let Some((title, text)) = rule.prompt.clone()
+                && (!title.is_empty() || !text.is_empty())
+            {
                 parts = parts.child(
                     v_flex()
                         .absolute()
@@ -2662,6 +2666,10 @@ impl BaseEditor {
         }
         if event.click_count >= 2 && !event.modifiers.shift {
             self.set_cell(column, row);
+            #[cfg(not(target_family = "wasm"))]
+            if self.dispatch_vba_before_sheet_click(super::vba_inspector::SheetClickEvent::Double, row, column, cx) {
+                return cx.notify();
+            }
             if self.show_pivot_details(column, row, cx) {
                 return;
             }
@@ -2677,6 +2685,8 @@ impl BaseEditor {
         if event.click_count==1&&!event.modifiers.shift&&!adding{
             if let Some((c,r))=self.link_cell_under(event.position){self.set_cell(c,r);if self.follow_cell_link(window,cx){return;}}
         }
+        #[cfg(not(target_family = "wasm"))]
+        self.track_vba_grid_selection();
         // Ctrl+click (⌘ on a Mac) on a linked cell follows the link; elsewhere it adds a
         // range to those selected (Excel's Ctrl+クリック), or deselects if already selected.
         if adding && !event.modifiers.shift {
@@ -3359,9 +3369,13 @@ impl BaseEditor {
         let next = step(column, range.first_column, range.last_column, dx, &columns, cap_columns)
             .zip(step(row, range.first_row, range.last_row, dy, &rows, cap_rows));
         let Some((column, row)) = next else { return };
+        #[cfg(not(target_family = "wasm"))]
+        let selection_before = self.vba_selection_snapshot();
         self.set_selection(Vec::new());
         self.set_cell(column, row);
         self.scroll_cell_into_view();
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
     }
 
@@ -3444,9 +3458,13 @@ impl BaseEditor {
                 self.commit_cell_edit(cx);
                 if self.cell_edit().is_some() { return; }
                 if row + 1 < self.grid_caps().1 {
+                    #[cfg(not(target_family = "wasm"))]
+                    let selection_before = self.vba_selection_snapshot();
                     self.set_selection(Vec::new());
                     self.set_cell(start, row + 1);
                     self.scroll_cell_into_view();
+                    #[cfg(not(target_family = "wasm"))]
+                    self.dispatch_vba_selection_change(selection_before, cx);
                 }
                 cx.notify();
             }
@@ -3542,6 +3560,8 @@ impl BaseEditor {
         let next_col = if whole_rows && dx > 0 { far_column } else { step(far_column, dx, &sheet.columns, cap_columns) };
         let next_row = if whole_cols && dy > 0 { far_row } else { step(far_row, dy, &sheet.rows, cap_rows) };
         let end = (next_col, next_row);
+        #[cfg(not(target_family = "wasm"))]
+        let selection_before = self.vba_selection_snapshot();
         let was_kept = self.selected_ranges().len() > 1;
         if end == (column, row) {
             let slide = self.current_slide;
@@ -3552,6 +3572,8 @@ impl BaseEditor {
         }
         self.extra_ranges_follow(was_kept);
         self.scroll_selection_end_into_view_for_extension(prev_end, end);
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
     }
 
@@ -3561,9 +3583,13 @@ impl BaseEditor {
         let Some((_, sheet)) = self.current_sheet() else { return };
         let cell = sheet.merge_at(row, column).map_or((column, row), |m| (m.first_column, m.first_row));
         let slide = self.current_slide;
-        self.wb_mut().cells.insert(slide, cell);
-        let slide = self.current_slide;
-        self.wb_mut().cell_ends.remove(&slide);
+        let state = self.wb_mut();
+        state.cells.insert(slide, cell);
+        state.cell_ends.remove(&slide);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            state.panels.vba_active_cell = None;
+        }
     }
 
     /// Scroll the workspace so the selected cell is in view, clear of the headers.
@@ -3696,6 +3722,14 @@ impl BaseEditor {
     }
 
     pub(crate) fn scroll_given_range_into_view_axes(&mut self, range: CellRange, top_left: bool, scroll_x: bool, scroll_y: bool) {
+        self.scroll_range_with_alignment(range, top_left, scroll_x, scroll_y, false);
+    }
+    pub(crate) fn scroll_range_to_origin(&mut self) {
+        if let Some(range) = self.selected_range() {
+            self.scroll_range_with_alignment(range, true, true, true, true);
+        }
+    }
+    fn scroll_range_with_alignment(&mut self, range: CellRange, top_left: bool, scroll_x: bool, scroll_y: bool, align_visible: bool) {
         if !scroll_x && !scroll_y {
             return;
         }
@@ -3748,7 +3782,7 @@ impl BaseEditor {
         // `visible` is the scrolled-away amount; the view shows content from
         // `visible + head` to `visible + view`.
         let axis = |visible: f32, (start, end): (f32, f32), head: f32, view: f32, content: f32| {
-            let visible = if start - head < visible {
+            let visible = if align_visible || start - head < visible {
                 start - head
             } else if end > visible + view - SCROLLBAR_ROOM && top_left {
                 start - head
@@ -4314,6 +4348,7 @@ impl BaseEditor {
             .on_action(cx.listener(|this, _: &OpenSheetFind, window, cx| this.open_sheet_find(window, cx)))
             .on_action(cx.listener(|this, _: &crate::shell::find::OpenReplace, window, cx| this.open_sheet_find_as(true, window, cx)))
             .on_action(cx.listener(|this, _: &SheetFindNext, window, cx| this.sheet_find_shortcut(true, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenVbaWorkspace, window, cx| this.open_vba_workspace(window, cx)))
             .on_action(cx.listener(|this, _: &SheetFindPrevious, window, cx| this.sheet_find_shortcut(false, window, cx)))
             .on_action(cx.listener(|this, _: &CycleReference, _, cx| {
                 if this.cell_edit().is_some() { this.cycle_reference(cx); }
@@ -4614,9 +4649,13 @@ impl BaseEditor {
             return false;
         };
         self.commit_edit(window, cx);
+        #[cfg(not(target_family = "wasm"))]
+        let previous = self.vba_current_selection();
         if slide != self.current_slide {
             self.select_slide(slide, window, cx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let selection_before = self.vba_selection_snapshot();
         self.set_selection(Vec::new());
         self.set_cell(range.first_column, range.first_row);
         if (range.last_column, range.last_row) != (range.first_column, range.first_row) {
@@ -4628,6 +4667,12 @@ impl BaseEditor {
             self.wb_mut().jump.pending_scroll = true;
         }
         self.status = None;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(previous) = previous {
+            self.wb().panels.vba_previous_selections.borrow_mut().remember(previous);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.dispatch_vba_selection_change(selection_before, cx);
         cx.notify();
         true
     }

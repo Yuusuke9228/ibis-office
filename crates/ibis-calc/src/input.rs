@@ -5,6 +5,7 @@
 //! (with the number format Excel gives it: `1,234` → `#,##0`, `50%` →
 //! `0%`, `2026/9/30` → `yyyy/m/d`…), a logical value, an error, or text.
 
+use crate::eval::convert::{parse_number_text, parse_plain_number_with_options};
 use crate::value::{CellError, CellValue};
 
 /// Typed text read.
@@ -89,9 +90,25 @@ pub fn parse_program_text(text: &str) -> Typed {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ImportNumberOptions {
+    pub decimal: char,
+    pub group: char,
+    pub trailing_minus: bool,
+}
+
+/// Read an import field using the caller's numeric separators and trailing-sign convention.
+pub fn parse_imported_with_numbers(text: &str, date1904: bool, numbers: ImportNumberOptions) -> Typed {
+    parse_input_inner(text, date1904, InputSource::Imported, Some(numbers))
+}
+
 /// Read `text` as Excel does for an entrance of kind `source`.
 // limit-ok: one step: the text is rewritten with half-width characters, which has none left to rewrite
 pub fn parse_input_from(text: &str, date1904: bool, source: InputSource) -> Typed {
+    parse_input_inner(text, date1904, source, None)
+}
+
+fn parse_input_inner(text: &str, date1904: bool, source: InputSource, numbers: Option<ImportNumberOptions>) -> Typed {
     // Full-width digits, signs, `％`, `．`, `，`, `＝`…typed (not read from a file): Excel takes what they spell as a number, a
     // date, a time or a formula, and puts it in as the half-width text (#240). Text they do not spell as one stays as it was typed.
     // The digits of Arabic-Indic and Devanagari are numbers as the digits they are (the cell keeps the number, not the script).
@@ -107,7 +124,7 @@ pub fn parse_input_from(text: &str, date1904: bool, source: InputSource) -> Type
         if source == InputSource::Typed && let Some(f) = narrow.strip_prefix('@').filter(|f| !f.is_empty()) {
             return Typed::Formula(f.to_string());
         }
-        match parse_input_from(&narrow, date1904, source) {
+        match parse_input_inner(&narrow, date1904, source, numbers) {
             Typed::Formula(f) if narrow.starts_with('=') => return Typed::Formula(f),
             // `＋１＋２` is `=1+2`, `－１＋２` is `=-1+2` (Excel takes a leading `+` of a formula away).
             Typed::Formula(f) if source == InputSource::Typed => return Typed::Formula(f.strip_prefix('+').map_or(f.clone(), str::to_string)),
@@ -152,20 +169,30 @@ pub fn parse_input_from(text: &str, date1904: bool, source: InputSource) -> Type
     }
     // Plain numbers and their decorations.
     let plain = t.trim_start_matches(['+', '-', '(']);
-    if plain.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '¥' || c == '￥' || c == '$' || c == '%')
+    let decimal = numbers.map_or('.', |numbers| numbers.decimal);
+    let group = numbers.map_or(',', |numbers| numbers.group);
+    let parse_number = |text| match numbers {
+        Some(numbers) => parse_plain_number_with_options(text, numbers.decimal, numbers.group, numbers.trailing_minus),
+        None => parse_number_text(text, date1904),
+    };
+    if plain.starts_with(|c: char| c.is_ascii_digit() || c == decimal || c == '¥' || c == '￥' || c == '$' || c == '%')
         && !t.contains(['/', ':', '年', '月', '日'])
-        && let Some(n) = crate::eval::convert::parse_plain_number_text(t)
+        && let Some(n) = parse_number(t)
     {
+        let t = match numbers.filter(|numbers| numbers.trailing_minus) {
+            Some(_) => t.strip_suffix('-').map_or(t, str::trim_end),
+            None => t,
+        };
         let format = if t.contains('%') {
-            Some(if t.contains('.') { "0.00%" } else { "0%" })
+            Some(if t.contains(decimal) { "0.00%" } else { "0%" })
         } else if t.contains(['¥', '￥']) {
-            Some(if t.contains('.') { "\"¥\"#,##0.00;\"¥\"\\-#,##0.00" } else { "\"¥\"#,##0;\"¥\"\\-#,##0" })
+            Some(if t.contains(decimal) { "\"¥\"#,##0.00;\"¥\"\\-#,##0.00" } else { "\"¥\"#,##0;\"¥\"\\-#,##0" })
         } else if t.contains('$') {
-            Some(if t.contains('.') { "\"$\"#,##0.00_);\\(\"$\"#,##0.00\\)" } else { "\"$\"#,##0_);\\(\"$\"#,##0\\)" })
+            Some(if t.contains(decimal) { "\"$\"#,##0.00_);\\(\"$\"#,##0.00\\)" } else { "\"$\"#,##0_);\\(\"$\"#,##0\\)" })
         } else if t.contains(['e', 'E']) {
             Some("0.00E+00")
-        } else if t.contains(',') {
-            Some(if t.contains('.') { "#,##0.00" } else { "#,##0" })
+        } else if group != decimal && t.contains(group) {
+            Some(if t.contains(decimal) { "#,##0.00" } else { "#,##0" })
         } else {
             None
         };
@@ -333,6 +360,8 @@ pub enum DateOrder {
     Dym,
     Myd,
     Ydm,
+    /// Taiwanese era year, month and day.
+    Emd,
 }
 
 impl DateOrder {
@@ -346,6 +375,7 @@ impl DateOrder {
             Self::Dym => "DYM",
             Self::Myd => "MYD",
             Self::Ydm => "YDM",
+            Self::Emd => "EMD",
         }
     }
 }
@@ -354,6 +384,46 @@ impl DateOrder {
 /// as a serial number; `None` when it is not a date in that order. A year
 /// of two digits is 2000-2029 or 1930-1999.
 pub fn parse_date_in_order(text: &str, order: DateOrder, date1904: bool) -> Option<f64> {
+    if order == DateOrder::Emd {
+        const ERA_OFFSET: u16 = 1911;
+        let text = text.trim();
+        let text = text.strip_prefix("民國").unwrap_or(text).trim();
+        let (year, month, day) = if text.bytes().all(|byte| byte.is_ascii_digit()) {
+            if !(5..=7).contains(&text.len()) {
+                return None;
+            }
+            let year_end = text.len() - 4;
+            (
+                &text[..year_end],
+                &text[year_end..year_end + 2],
+                &text[year_end + 2..],
+            )
+        } else {
+            let mut parts = text.trim_end_matches('日')
+                .split(['/', '-', '.', '年', '月', ' '])
+                .filter(|part| !part.is_empty());
+            let date = (parts.next()?, parts.next()?, parts.next()?);
+            if parts.next().is_some() {
+                return None;
+            }
+            date
+        };
+        if [year, month, day]
+            .iter()
+            .any(|part| !part.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            return None;
+        }
+        let era_year = year.parse::<u16>().ok()?;
+        if !(1..=9999 - ERA_OFFSET).contains(&era_year) {
+            return None;
+        }
+        return parse_date_in_order(
+            &format!("{}/{month}/{day}", era_year + ERA_OFFSET),
+            DateOrder::Ymd,
+            date1904,
+        );
+    }
     let t = text.trim();
     let digits: Vec<i64>;
     let mut widths = Vec::new();
@@ -370,6 +440,7 @@ pub fn parse_date_in_order(text: &str, order: DateOrder, date1904: bool) -> Opti
             DateOrder::Ymd | DateOrder::Ydm => (year_width, 2, 2),
             DateOrder::Mdy | DateOrder::Dmy => (2, 2, year_width),
             DateOrder::Dym | DateOrder::Myd => (2, year_width, 2),
+            DateOrder::Emd => unreachable!("era years are converted before splitting"),
         };
         a = cut(0, wa)?;
         b = cut(wa, wb)?;
@@ -391,6 +462,7 @@ pub fn parse_date_in_order(text: &str, order: DateOrder, date1904: bool) -> Opti
         DateOrder::Dmy => (digits[2], digits[1], digits[0], widths[2]),
         DateOrder::Myd => (digits[1], digits[0], digits[2], widths[1]),
         DateOrder::Dym => (digits[1], digits[2], digits[0], widths[1]),
+        DateOrder::Emd => unreachable!("era years are converted before reordering"),
     };
     let y = if year_width <= 2 { if y < 30 { 2000 + y } else { 1900 + y } } else { y };
     if !(1..=12).contains(&m) || d < 1 || y < 1900 || y > 9999 {
@@ -416,6 +488,19 @@ mod tests {
         }
         for t in ["=", "1,234", "2026/9/30", "50%", "TRUE", "'x", "-x", "plain"] {
             assert_eq!(parse_program_text(t), text(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn taiwanese_era_dates_follow_the_workbook_epoch_and_leap_year() {
+        for date1904 in [false, true] {
+            let expected = parse_date_in_order("2024/02/29", DateOrder::Ymd, date1904).unwrap();
+            for text in ["1130229", "113/2/29", "民國113年2月29日"] {
+                assert_eq!(parse_date_in_order(text, DateOrder::Emd, date1904), Some(expected));
+            }
+        }
+        for text in ["0/1/1", "112/2/29", "8089/1/1", "113/2/29/1", "113/13/1"] {
+            assert_eq!(parse_date_in_order(text, DateOrder::Emd, false), None);
         }
     }
 

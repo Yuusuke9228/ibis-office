@@ -2773,10 +2773,11 @@ pub fn export(doc: &FlowDocument, media: &[Media]) -> Result<Vec<u8>, Error> {
     // The custom properties, each with its type (a document marked as final has the property `_MarkAsFinal`, as Word keeps it).
     let mut custom = p.custom.clone();
     if doc.mark_as_final && !custom.iter().any(|c| c.name == "_MarkAsFinal") {
-        custom.push(ibis_doc_model::CustomProperty { name: "_MarkAsFinal".into(), value: ibis_doc_model::CustomPropertyValue::Bool(true) });
+        custom.push(ibis_doc_model::CustomProperty { link_target: None, name: "_MarkAsFinal".into(), value: ibis_doc_model::CustomPropertyValue::Bool(true) });
     }
     for c in custom.iter().filter(|c| !matches!(c.name.as_str(), "Category" | "Company" | "Manager")) {
         let (kind, v) = match &c.value {
+            ibis_doc_model::CustomPropertyValue::Integer(n) => ("float", n.to_string()),
             ibis_doc_model::CustomPropertyValue::Text(t) => ("string", t.clone()),
             ibis_doc_model::CustomPropertyValue::Number(n) => ("float", n.clone()),
             ibis_doc_model::CustomPropertyValue::Bool(b) => ("boolean", b.to_string()),

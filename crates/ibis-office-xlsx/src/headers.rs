@@ -466,13 +466,18 @@ impl BaseEditor {
         }
         match self.document.execute(commands) {
             Err(err) => log::warn!("fitting rejected: {err}"),
-            Ok(_) if axis == Axis::Columns => {
-                self.fit_rows_of_columns(spans, cx);
-                if let (Some(&(first, _)), Some(&(_, last))) = (spans.first(), spans.last()) {
-                    self.scroll_columns_horizontally_into_view(first, last);
+            Ok(_) => {
+                #[cfg(not(target_family = "wasm"))]
+                for &(first, last) in spans {
+                    self.vba_record_auto_fit(axis, first, last);
+                }
+                if axis == Axis::Columns {
+                    self.fit_rows_of_columns(spans, cx);
+                    if let (Some(&(first, _)), Some(&(_, last))) = (spans.first(), spans.last()) {
+                        self.scroll_columns_horizontally_into_view(first, last);
+                    }
                 }
             }
-            Ok(_) => {}
         }
         cx.notify();
     }

@@ -203,20 +203,21 @@ pub(super) fn conditional(
                     }
                     rules.push_str("</calcext:color-scale>");
                 }
-                CfKind::DataBar { min, max, color, negative_color, axis_color, axis_position, min_length, max_length, gradient, .. } => {
+                CfKind::DataBar { show_value, min, max, color, negative_color, axis_color, axis_position, min_length, max_length, gradient, .. } => {
                     let axis = match axis_position {
                         Some(DataBarAxisPosition::Midpoint) => "middle",
                         Some(DataBarAxisPosition::None) => "none",
                         _ => "automatic",
                     };
                     rules.push_str(&format!(
-                        "<calcext:data-bar calcext:min-length=\"{}\" calcext:max-length=\"{}\" calcext:negative-color=\"{}\" calcext:axis-position=\"{axis}\" calcext:positive-color=\"{}\" calcext:axis-color=\"{}\"{}>{}{}</calcext:data-bar>",
+                        "<calcext:data-bar calcext:min-length=\"{}\" calcext:max-length=\"{}\" calcext:negative-color=\"{}\" calcext:axis-position=\"{axis}\" calcext:positive-color=\"{}\" calcext:axis-color=\"{}\"{}{}>{}{}</calcext:data-bar>",
                         min_length.unwrap_or(10),
                         max_length.unwrap_or(90),
                         hex(negative_color.unwrap_or(ibis_doc_model::Rgb(0xFF0000))),
                         hex(*color),
                         hex(axis_color.unwrap_or(ibis_doc_model::Rgb(0))),
                         if *gradient { "" } else { " calcext:gradient=\"false\"" },
+                        if *show_value { "" } else { " calcext:show-value=\"false\"" },
                         entry("formatting-entry", min, None),
                         entry("formatting-entry", max, None)
                     ));

@@ -132,8 +132,8 @@ pub mod save_format;
 mod style;
 mod table_style;
 pub use table_style::{restyled_cells, styled_cells, styled_with_table};
-pub use xlsx_external::{link_display, link_path, new_external_book, read_external_book, refreshed_sheets};
-pub use xlsx_pivot::{pivot_data, pivot_source, rebuilt_pivot, refreshed_pivot};
+pub use xlsx_external::{link_display, link_path, new_external_book, read_external_book, refreshed_sheets, replacement_sheets};
+pub use xlsx_pivot::{pivot_data, pivot_source, pivot_source_range, rebuilt_pivot, rebuilt_pivot_with_limit, refreshed_pivot};
 #[doc(hidden)]
 pub mod test_files;
 pub mod svg_convert;
@@ -255,7 +255,8 @@ pub fn apply_pageless_default_view(opened: &mut Opened) {
     }
 }
 pub use reader::script_pieces;
-pub use save::pptx_chart_data::{ChartData, SeriesRefs, bubble_refs_for_range, chart_from_data, sheet_chart_from_data, format_ref, grown_refs, parse_ref, quote_sheet, refs_for_range, preferred_series_columns, leading_line_is_time_axis, refs_range, scatter_refs_for_range, sheet_of, stock_refs_for_range};
+pub use save::pptx_chart_data::empty_sheet_chart_series;
+pub use save::pptx_chart_data::{ChartData, SeriesRefs, bubble_refs_for_range, chart_from_data, sheet_chart_data_range, sheet_chart_from_data, format_ref, grown_refs, parse_ref, quote_sheet, refs_for_range, preferred_series_columns, leading_line_is_time_axis, refs_range, scatter_refs_for_range, sheet_of, stock_refs_for_range};
 pub use svg_convert::convert_svg_to_shapes;
 
 /// Why a file could not be read. The message is for the user.
@@ -478,7 +479,7 @@ pub use xlsb::to_xlsx as xlsb_to_xlsx;
 pub use xls::to_xlsx as xls_to_xlsx;
 pub use cell_style::{
     PresetCellStyle, preset_cell_styles, preset_cell_styles_of, preset_cell_styles_with_theme, tinted,
-    document_theme_colors, workbook_theme_colors, workbook_theme_colors_from_slice,
+    document_theme_colors, workbook_theme_colors, workbook_theme_colors_from_slice, workbook_theme_palette,
 };
 
 /// An empty document of `kind`, as a new one looks: one blank slide, an

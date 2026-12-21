@@ -222,6 +222,15 @@ impl BaseEditor {
         let name=self.sheet_state().and_then(|s|s.chart_edit.as_ref()).and_then(|p|p.series_editor.as_ref()).is_some_and(|e|e.name==input);
         self.start_sheet_range_pick_with_options(input,name,name,true,window,cx);
     }
+    pub(crate) fn start_local_sheet_range_pick(
+        &mut self,
+        input: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_sheet_range_pick_with_options(input, false, false, false, window, cx);
+    }
+
     fn start_sheet_range_pick_with_options(&mut self,input:Entity<InputState>,single_cell:bool,formula:bool,qualified:bool,window:&mut Window,cx:&mut Context<Self>) {
         if !self.is_workbook() {
             return;

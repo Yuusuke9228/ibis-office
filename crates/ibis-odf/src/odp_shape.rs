@@ -1039,26 +1039,10 @@ fn emf_plus_dpi(data: &[u8]) -> Option<(f64, f64)> {
     (x > 0 && y > 0).then(|| (f64::from(x), f64::from(y)))
 }
 
-/// The pixel size of a picture file (PNG, EMF, TIFF and JPEG), and the density if it says one, as the picture's size in points.
+/// Natural size of embedded PNG, EMF, TIFF and JPEG images for OpenDocument cropping.
 pub(crate) fn picture_size(data: &[u8]) -> Option<(f64, f64)> {
-    if data.starts_with(b"\x89PNG") {
-        let w = u32::from_be_bytes(data.get(16..20)?.try_into().ok()?) as f64;
-        let h = u32::from_be_bytes(data.get(20..24)?.try_into().ok()?) as f64;
-        // The physical size, when given (pHYs: pixels per metre).
-        let mut at = 8;
-        while at + 12 <= data.len() {
-            let len = u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize;
-            if data.get(at + 4..at + 8)? == b"pHYs" {
-                let ppx = u32::from_be_bytes(data.get(at + 8..at + 12)?.try_into().ok()?) as f64;
-                let ppy = u32::from_be_bytes(data.get(at + 12..at + 16)?.try_into().ok()?) as f64;
-                let unit = *data.get(at + 16)?;
-                if unit == 1 && ppx > 0.0 && ppy > 0.0 {
-                    return Some((w / ppx * 72.0 / 0.0254, h / ppy * 72.0 / 0.0254));
-                }
-            }
-            at += 12 + len;
-        }
-        return Some((w * 0.75, h * 0.75));
+    if !data.starts_with(b"\x89PNG") && !data.starts_with(&[0xff, 0xd8]) {
+        return None;
     }
     // An EMF: PowerPoint takes the frame rectangle (0.01 mm) at the header's reference device (`szlDevice` pixels over `szlMillimeters`), plus one
     // pixel, as the picture's size in pixels. The pixels are of the EMF+ header's logical dpi when the second record is an EMF+ header, else of
@@ -1080,36 +1064,7 @@ pub(crate) fn picture_size(data: &[u8]) -> Option<(f64, f64)> {
     if let Some(size) = tiff_size(data) {
         return Some(size);
     }
-    if data.starts_with(&[0xFF, 0xD8]) {
-        let mut at = 2;
-        let mut density: Option<(f64, f64)> = None;
-        while at + 9 < data.len() {
-            if data[at] != 0xFF {
-                at += 1;
-                continue;
-            }
-            let marker = data[at + 1];
-            let len = usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]]));
-            if marker == 0xE0 && data.get(at + 4..at + 9) == Some(b"JFIF\0") {
-                let unit = *data.get(at + 11)?;
-                let dx = f64::from(u16::from_be_bytes([*data.get(at + 12)?, *data.get(at + 13)?]));
-                let dy = f64::from(u16::from_be_bytes([*data.get(at + 14)?, *data.get(at + 15)?]));
-                density = match unit {
-                    1 if dx > 0.0 && dy > 0.0 => Some((72.0 / dx, 72.0 / dy)),
-                    2 if dx > 0.0 && dy > 0.0 => Some((72.0 / 2.54 / dx, 72.0 / 2.54 / dy)),
-                    _ => None,
-                };
-            }
-            if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-                let h = f64::from(u16::from_be_bytes([data[at + 5], data[at + 6]]));
-                let w = f64::from(u16::from_be_bytes([data[at + 7], data[at + 8]]));
-                let (px, py) = density.unwrap_or((0.75, 0.75));
-                return Some((w * px, h * py));
-            }
-            at += 2 + len;
-        }
-    }
-    None
+    ibis_doc_model::raster_size_points(data)
 }
 
 fn picture(cx: &mut Cx, frame: Node, image: Node, mut g: Geom, chain: &[(&'static str, String)], out: &mut String) {

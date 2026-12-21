@@ -13,7 +13,7 @@ pub use ibis_calc::{CellError, CellValue};
 use crate::drawing::{Color, Fill, GradientPath, GradientStop, Rgb};
 use crate::flow::VerticalPosition;
 use crate::geometry::Emu;
-use crate::model::SlideId;
+use crate::model::{Shape, ShapeId, ShapeKind, Slide, SlideId};
 
 /// Horizontal alignment of a cell's text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -96,6 +96,23 @@ impl BorderLine {
 pub struct Border {
     pub line: BorderLine,
     pub color: Rgb,
+    pub color_source: Option<BorderColor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BorderColor {
+    Theme(ThemeColor),
+    TintedRgb { base: Rgb, tint: i32 },
+    Indexed { index: u8, base: Rgb, tint: i32 },
+}
+
+impl BorderColor {
+    pub fn tint(self) -> i32 {
+        match self {
+            Self::Theme(color) => color.tint,
+            Self::TintedRgb { tint, .. } | Self::Indexed { tint, .. } => tint,
+        }
+    }
 }
 
 /// SpreadsheetML font underline variants.
@@ -159,9 +176,13 @@ pub struct CellStyle {
     /// The theme colour `color` is (`theme` and `tint` of the font's colour):
     /// saved as such, and `color` is that colour of the theme.
     pub color_theme: Option<ThemeColor>,
+    /// SpreadsheetML indexed font colour; 64 is the system foreground.
+    pub font_color_index: Option<u8>,
     pub fill: Option<Rgb>,
     /// The theme colour a solid `fill` is.
     pub fill_theme: Option<ThemeColor>,
+    /// SpreadsheetML indexed foreground of a solid fill, including system background 65.
+    pub fill_index: Option<u8>,
     /// A gradient fill (`gradientFill`).
     pub gradient: Option<CellGradient>,
     pub left: Option<Border>,
@@ -219,8 +240,10 @@ impl Default for CellStyle {
             strike: false,
             color: Rgb::BLACK,
             color_theme: None,
+            font_color_index: None,
             fill: None,
             fill_theme: None,
+            fill_index: None,
             gradient: None,
             left: None,
             right: None,
@@ -281,6 +304,16 @@ impl CellStyle {
         if let Some(ct) = self.color_theme {
             if let Some(rgb) = ct.resolve(colors) {
                 self.color = rgb;
+            }
+        }
+        for border in [
+            &mut self.left, &mut self.right, &mut self.top, &mut self.bottom,
+            &mut self.diagonal_up, &mut self.diagonal_down,
+        ].into_iter().flatten() {
+            if let Some(BorderColor::Theme(theme)) = border.color_source
+                && let Some(rgb) = theme.resolve(colors)
+            {
+                border.color = rgb;
             }
         }
     }
@@ -464,7 +497,13 @@ impl CalcIndex {
     /// Invalidate the cached dependency index. The formulas it had parsed
     /// are kept for the next one (a row inserted changes few of the formulas'
     /// texts: parsing them all again took seconds in a big workbook).
-    pub fn invalidate(&self) {
+    pub fn invalidate(&mut self) {
+        // A cloned workbook can still use the old formula coordinates.
+        // Detach the index before the edited workbook builds a new one.
+        if std::sync::Arc::strong_count(&self.0) > 1 {
+            self.0 = Default::default();
+            return;
+        }
         if let Ok(mut guard) = self.0.lock() {
             if let Some(mut old) = guard.take()
                 && let Ok(mut kept) = self.1.lock()
@@ -489,6 +528,14 @@ impl PartialEq for CalcIndex {
 
 impl Eq for CalcIndex {}
 
+/// The 56 entries of Excel's default legacy workbook palette, in ColorIndex order.
+pub const DEFAULT_LEGACY_PALETTE: [u32; 56] = [
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
+    0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, 0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
+    0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99, 0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
+    0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
+];
+
 /// A workbook's own things, beside its worksheets (which are the slides):
 /// every sheet in order, including hidden ones and chart sheets, and the
 /// defined names. Formulas refer to sheets by these names.
@@ -511,6 +558,8 @@ pub struct Workbook {
     /// The theme's colours by name (`dk1`, `accent1`, …), for formats made
     /// in the app from the theme (a new table's style).
     pub theme_colors: Vec<(String, crate::drawing::Rgb)>,
+    /// The workbook palette at the legacy ColorIndex values 1 through 56.
+    pub legacy_palette: Option<[Rgb; 56]>,
     /// The theme's fonts (`majorFont` and `minorFont`).
     pub theme_fonts: Option<crate::text::ThemeFonts>,
     /// User-defined custom cell styles (`<cellStyles>` and `<cellStyleXfs>`).
@@ -538,6 +587,8 @@ pub struct Workbook {
     pub custom_views: Vec<CustomWorkbookView>,
     /// ウィンドウの非表示状態 (`<bookViews><workbookView visibility="hidden"/>`).
     pub window_hidden: bool,
+    /// The workbook package has the Excel add-in main part content type.
+    pub is_add_in: bool,
     /// The sheet shown when the file was left (`bookViews/workbookView/@activeTab`): its index in [`Workbook::sheets`], hidden
     /// sheets counted. The editor opens at it and hands the present sheet back when it saves.
     pub active_tab: usize,
@@ -577,6 +628,29 @@ pub struct ExternalSheet {
 }
 
 impl Workbook {
+    /// Look up a one-based Excel ColorIndex, including the standard palette when absent.
+    pub fn legacy_color(&self, index: usize) -> Option<Rgb> {
+        let offset = index.checked_sub(1)?;
+        if let Some(palette) = &self.legacy_palette {
+            palette.get(offset).copied()
+        } else {
+            DEFAULT_LEGACY_PALETTE.get(offset).copied().map(Rgb)
+        }
+    }
+
+    /// Return the one-based palette slot for an RGB solid fill.
+    pub fn nearest_legacy_color(&self, color: Rgb) -> Option<usize> {
+        let [_, r, g, b] = color.0.to_be_bytes();
+        (1..=56).filter_map(|index| {
+            let [_, red, green, blue] = self.legacy_color(index)?.0.to_be_bytes();
+            let non_gray = r == g && g == b && (red != green || green != blue);
+            let distance = u16::from(r.abs_diff(red))
+                + u16::from(g.abs_diff(green))
+                + u16::from(b.abs_diff(blue));
+            Some((non_gray, distance, index))
+        }).min().map(|(_, _, index)| index)
+    }
+
     /// Whether any hidden sheet stored in the workbook contains an Excel table (`<table>`).
     pub fn has_tables(&self) -> bool {
         self.sheets.iter().any(|ws| ws.hidden.as_ref().map_or(false, |s| !s.tables.is_empty()))
@@ -593,6 +667,7 @@ impl Default for Workbook {
             default_style: None,
             structure: Vec::new(),
             theme_colors: Vec::new(),
+            legacy_palette: None,
             theme_fonts: None,
             custom_cell_styles: Vec::new(),
             calc_mode: CalcMode::Auto,
@@ -606,6 +681,7 @@ impl Default for Workbook {
             calc_index: CalcIndex::default(),
             custom_views: Vec::new(),
             window_hidden: false,
+            is_add_in: false,
             active_tab: 0,
             selected_tabs: Vec::new(),
             external_books: Vec::new(),
@@ -651,7 +727,10 @@ impl CustomCellStyle {
             changes.push(StyleChange::Italic(self.format.italic));
             changes.push(StyleChange::UnderlineKind(self.format.underline));
             changes.push(StyleChange::Strikethrough(self.format.strike));
-            changes.push(StyleChange::Color(self.format.color));
+            changes.push(match self.format.font_color_index {
+                Some(index) => StyleChange::ColorIndexed(self.format.color, index),
+                None => StyleChange::Color(self.format.color),
+            });
             if let Some(theme) = self.format.color_theme {
                 changes.push(StyleChange::ColorTheme(self.format.color, theme));
             }
@@ -664,6 +743,9 @@ impl CustomCellStyle {
         }
         if self.include_fill {
             changes.push(StyleChange::Fill(self.format.fill));
+            if let (Some(index), Some(rgb)) = (self.format.fill_index, self.format.fill) {
+                changes.push(StyleChange::FillIndexed(rgb, index));
+            }
             if let Some(theme) = self.format.fill_theme {
                 if let Some(c) = self.format.fill {
                     changes.push(StyleChange::FillTheme(c, theme));
@@ -704,15 +786,86 @@ pub struct WorkbookSheet {
     pub other: bool,
 }
 
+impl WorkbookSheet {
+    /// Detach a worksheet canvas while keeping its cells and drawing metadata.
+    pub fn detach(&mut self, mut canvas: Slide) {
+        let grid_position = canvas.shapes.iter().position(|shape| matches!(shape.kind, ShapeKind::Sheet(_)));
+        self.slide = None;
+        self.hidden = grid_position.map(|grid_position| {
+            let grid = canvas.shapes.remove(grid_position);
+            let ShapeKind::Sheet(mut sheet) = grid.kind else { unreachable!() };
+            let payload = Arc::make_mut(&mut sheet);
+            payload.detached_slide = Some(canvas.id);
+            payload.detached_worksheet = Some(Arc::new(DetachedWorksheet {
+                canvas,
+                grid_shape: grid.id,
+                grid_position,
+            }));
+            sheet
+        });
+    }
+
+    /// Assemble the canvas for a hidden worksheet, using its current grid.
+    pub fn restored_canvas(&self, id: SlideId, fallback_grid: ShapeId) -> Option<Slide> {
+        use crate::geometry::{EmuRect, EmuSize};
+
+        let mut content = self.hidden.clone()?;
+        let data = Arc::make_mut(&mut content);
+        data.detached_slide = None;
+        let (mut canvas, grid_id, position) = data.detached_worksheet.take()
+            .map_or_else(|| (Slide::new(id), fallback_grid, 0), |detached| {
+                (detached.canvas.clone(), detached.grid_shape, detached.grid_position)
+            });
+        canvas.id = id;
+        canvas.name = Some(self.name.clone());
+        let frame = EmuRect::new(0, 0, content.columns.iter().sum(), content.rows.iter().sum());
+        let size = canvas.size.unwrap_or(EmuSize::new(1, 1));
+        canvas.size = Some(EmuSize::new(size.width.max(frame.width), size.height.max(frame.height)));
+        canvas.shapes.insert(position, Shape {
+            id: grid_id, frame, rotation: 0, flip_h: false, flip_v: false,
+            kind: ShapeKind::Sheet(content), floating: None,
+        });
+        Some(canvas)
+    }
+
+    /// Worksheet identity in either the visible slide list or the hidden-sheet store.
+    pub fn worksheet_id(&self) -> Option<SlideId> {
+        self.slide.or_else(|| self.hidden.as_ref()?.detached_slide)
+    }
+}
+
 /// A defined name (`definedName`): a name for a range, a constant or a formula.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DefinedName {
+    /// Original workbook XML record, used to retain attributes when changing a name or its scope.
+    pub source_index: Option<usize>,
     pub name: String,
     /// The sheet (index in [`Workbook::sheets`]) it belongs to, if it is local.
     pub sheet: Option<usize>,
     /// What it stands for, without `=`.
     pub formula: String,
     pub hidden: bool,
+}
+
+/// Validate an Excel defined name.
+pub fn valid_defined_name(text: &str) -> bool {
+    let Some(first) = text.chars().next() else { return false };
+    if !(first.is_alphabetic() || first == '_' || first == '\\') || text.chars().count() > 255 {
+        return false;
+    }
+    if !text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '?')) {
+        return false;
+    }
+    let upper = text.to_ascii_uppercase();
+    if matches!(upper.as_str(), "TRUE" | "FALSE" | "R" | "C") {
+        return false;
+    }
+    let letters = upper.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+    let digits = &upper[letters..];
+    if letters > 0 && letters <= 3 && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    !(upper.starts_with('R') && upper[1..].chars().all(|c| c.is_ascii_digit() || c == 'C'))
 }
 
 impl Workbook {
@@ -734,6 +887,42 @@ pub fn cell_name(column: u32, row: u32) -> String {
     format!("{letters}{}", row + 1)
 }
 
+/// The cells' places merged into ranges: runs along each row, then runs of
+/// rows with the same column runs.
+pub fn ranges_from_cells(mut cells: Vec<(u32, u32)>) -> Vec<CellRange> {
+    cells.sort();
+    cells.dedup();
+    // Runs along rows.
+    let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+    for (row, column) in cells {
+        match runs.last_mut() {
+            Some((r, _, last)) if *r == row && last.checked_add(1) == Some(column) => *last = column,
+            _ => runs.push((row, column, column)),
+        }
+    }
+    // Each column run remembers its latest matching rectangle.
+    let mut latest = std::collections::BTreeMap::new();
+    let mut out: Vec<CellRange> = Vec::new();
+    for (row, first, last) in runs {
+        let index = latest.entry((first, last)).or_insert(out.len());
+        if let Some(previous) = out.get_mut(*index)
+            && previous.last_row.checked_add(1) == Some(row)
+        {
+            previous.last_row = row;
+        } else {
+            *index = out.len();
+            out.push(CellRange {
+                first_row: row,
+                last_row: row,
+                first_column: first,
+                last_column: last,
+            });
+        }
+    }
+    out.sort_by_key(|r| (r.first_row, r.first_column));
+    out
+}
+
 /// A merged range, inclusive, 0-based.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CellRange {
@@ -741,6 +930,23 @@ pub struct CellRange {
     pub first_column: u32,
     pub last_row: u32,
     pub last_column: u32,
+}
+
+impl CellRange {
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let area = Self {
+            first_row: self.first_row.max(other.first_row),
+            last_row: self.last_row.min(other.last_row),
+            first_column: self.first_column.max(other.first_column),
+            last_column: self.last_column.min(other.last_column),
+        };
+        (area.first_row <= area.last_row && area.first_column <= area.last_column).then_some(area)
+    }
+
+    pub fn contains_cell(self, row: u32, column: u32) -> bool {
+        (self.first_row..=self.last_row).contains(&row)
+            && (self.first_column..=self.last_column).contains(&column)
+    }
 }
 
 fn next_sheet_content_id() -> usize {
@@ -993,7 +1199,19 @@ pub struct SheetViewPosition {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetachedWorksheet {
+    // The canvas keeps the drawing IDs, order, and metadata. The grid is
+    // stored separately so edits to hidden cells still have one source of truth.
+    pub canvas: Slide,
+    grid_shape: ShapeId,
+    grid_position: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sheet {
+    /// Document-local identity retained while this worksheet has no visible slide.
+    pub detached_slide: Option<SlideId>,
+    pub detached_worksheet: Option<Arc<DetachedWorksheet>>,
     /// Column widths, in EMU (0 for a hidden column).
     pub columns: Vec<Emu>,
     /// Row heights, in EMU (0 for a hidden row).
@@ -1010,6 +1228,8 @@ pub struct Sheet {
     pub widened_columns: std::collections::BTreeSet<u32>,
     /// Cells with a value or a visible format, in row-major order.
     pub cells: Cells,
+    /// Formula coordinates awaiting calculation in this workbook session.
+    pub pending_formula_calculations: Arc<std::collections::BTreeSet<(u32, u32)>>,
     pub styles: Vec<CellStyle>,
     pub merges: Vec<CellRange>,
     /// Whether to draw the grid lines between cells.
@@ -1027,6 +1247,8 @@ pub struct Sheet {
     pub outline_summary_above: bool,
     /// The totals of the column groups are at the left of their details (`outlinePr/@summaryRight="0"`).
     pub outline_summary_left: bool,
+    /// One-based legacy palette slot when the tab was assigned an indexed color.
+    pub tab_color_index: Option<u8>,
     /// Frozen panes: the columns and rows (counts from the top left) that
     /// stay in view while the rest scrolls.
     pub frozen: Option<(u32, u32)>,
@@ -1143,6 +1365,8 @@ pub struct Sheet {
     /// the cell shows `#SPILL!`, that area was blocked and holds nothing
     /// of it; otherwise its other cells hold the result's values.
     pub spills: std::collections::BTreeMap<(u32, u32), CellRange>,
+    /// Legacy array-formula regions loaded from worksheet XML, by anchor (row, column).
+    pub legacy_array_regions: std::collections::BTreeMap<(u32, u32), CellRange>,
     /// Conditional formats (`conditionalFormatting`), in the file's order.
     pub conditional: Vec<ConditionalFormat>,
     /// Rules only Excel 2010 has (`x14:cfRule` in the sheet's `extLst` that no rule of 2007 names: the icon sets
@@ -1162,10 +1386,16 @@ pub struct Sheet {
     /// when the outer one is shown).
     pub collapsed_rows: std::collections::BTreeSet<u32>,
     pub collapsed_columns: std::collections::BTreeSet<u32>,
+    /// Placement of the summary relative to its detail rows and columns.
+    pub outline_summary_below: bool,
+    pub outline_summary_right: bool,
     /// The filter over a table (`autoFilter`), if one is set.
     pub auto_filter: Option<AutoFilter>,
     /// Rows excluded when the filter was applied; edits do not reapply it.
     pub filtered_rows: std::collections::BTreeSet<u32>,
+    /// Rows known to have been hidden independently of their current filter exclusion.
+    /// XLSX stores a single hidden flag, so this overlap is tracked only in memory.
+    pub manual_filter_overlaps: Unsaved<std::collections::BTreeSet<u32>>,
     /// The tables (`tableParts`) on the sheet, for their structured
     /// references (`Table1[Column]`).
     pub tables: Vec<SheetTable>,
@@ -1219,9 +1449,12 @@ pub struct Sheet {
 impl Default for Sheet {
     fn default() -> Self {
         Self {
+            detached_slide: None,
+            detached_worksheet: None,
             columns: Vec::new(),
             rows: Vec::new(),
             cells: Cells::default(),
+            pending_formula_calculations: Arc::default(),
             styles: Vec::new(),
             merges: Vec::new(),
             grid_lines: false,
@@ -1231,6 +1464,7 @@ impl Default for Sheet {
             tab_color: None,
             outline_summary_above: false,
             outline_summary_left: false,
+            tab_color_index: None,
             frozen: None,
             split: None,
             protection: None,
@@ -1273,6 +1507,7 @@ impl Default for Sheet {
             widened_columns: std::collections::BTreeSet::new(),
             hidden_columns: std::collections::BTreeMap::new(),
             spills: std::collections::BTreeMap::new(),
+            legacy_array_regions: std::collections::BTreeMap::new(),
             conditional: Vec::new(),
             conditional_x14: Vec::new(),
             validations: Vec::new(),
@@ -1282,8 +1517,11 @@ impl Default for Sheet {
             outline_columns: std::collections::BTreeMap::new(),
             collapsed_rows: std::collections::BTreeSet::new(),
             collapsed_columns: std::collections::BTreeSet::new(),
+            outline_summary_below: true,
+            outline_summary_right: true,
             auto_filter: None,
             filtered_rows: std::collections::BTreeSet::new(),
+            manual_filter_overlaps: Unsaved::default(),
             tables: Vec::new(),
             sparklines: Vec::new(),
             threads: Vec::new(),
@@ -1439,6 +1677,8 @@ pub struct CustomSheetView {
     pub auto_filter: Option<Option<AutoFilter>>,
     /// フィルター除外行 (`includeHidden` が true の場合にスナップショット保存).
     pub filtered_rows: Option<std::collections::BTreeSet<u32>>,
+    /// In-memory visibility provenance for the saved filters.
+    pub manual_filter_overlaps: Unsaved<std::collections::BTreeSet<u32>>,
     /// 数式の表示 (`showFormulas`).
     pub show_formulas: bool,
     /// ゼロ値の表示 (`showZeros`, 既定 true).
@@ -1464,6 +1704,7 @@ impl Default for CustomSheetView {
             hidden_columns: None,
             auto_filter: None,
             filtered_rows: None,
+            manual_filter_overlaps: Unsaved::default(),
             show_formulas: false,
             show_zeros: true,
         }
@@ -1759,6 +2000,8 @@ impl Default for SparklineGroup {
 pub struct SheetTable {
     /// The name formulas use (`displayName`).
     pub name: String,
+    /// Distinct object-model name (`name`) when it differs from the display name.
+    pub object_name: Option<String>,
     pub range: CellRange,
     pub header_rows: u32,
     pub totals_rows: u32,
@@ -1773,6 +2016,35 @@ pub struct SheetTable {
     pub totals: Vec<TableTotal>,
 }
 
+impl SheetTable {
+    pub fn object_name(&self) -> &str {
+        self.object_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The first data row and its formula when the column is filled down consistently.
+    pub fn calculated_column_formula<'a>(&self, sheet: &'a Sheet, column: u32) -> Option<(u32, &'a str)> {
+        if !(self.range.first_column..=self.range.last_column).contains(&column) {
+            return None;
+        }
+        let first_row = self.range.first_row + self.header_rows;
+        let last_row = self.range.last_row.checked_sub(self.totals_rows)?;
+        if first_row > last_row {
+            return None;
+        }
+        let first = sheet.cell(first_row, column)?.formula.as_deref()?.trim_start_matches('=');
+        if first.is_empty() {
+            return None;
+        }
+        for row in (first_row + 1)..=last_row {
+            let formula = sheet.cell(row, column)?.formula.as_deref()?.trim_start_matches('=');
+            if ibis_calc::formula::shift(first, i64::from(row - first_row), 0) != formula {
+                return None;
+            }
+        }
+        Some((first_row, first))
+    }
+}
+
 /// A column's cell of a table's 集計行: its function (`sum`, `average`,
 /// `count`, `countNums`, `max`, `min`, `stdDev`, `var`, `custom`) or its
 /// label.
@@ -1780,6 +2052,8 @@ pub struct SheetTable {
 pub struct TableTotal {
     pub function: Option<String>,
     pub label: Option<String>,
+    /// The table column's custom totals formula, including while the row is hidden.
+    pub formula: Option<String>,
 }
 
 /// A table's style (`tableStyleInfo`): the style's name and which of its
@@ -1839,6 +2113,14 @@ pub struct ThreadedComment {
     pub done: bool,
 }
 
+impl ThreadedComment {
+    /// MS-XLSX 2.3.7.3 identifies the legacy compatibility note by its author.
+    pub fn matches_legacy_placeholder(&self, note: &SheetComment) -> bool {
+        self.row == note.row && self.column == note.column && !self.id.is_empty()
+            && note.author.strip_prefix("tc=").is_some_and(|id| id.eq_ignore_ascii_case(&self.id))
+    }
+}
+
 /// One post of a thread: who (the person's display name), when (`dT`, as
 /// written), and the text.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1854,6 +2136,42 @@ pub struct ThreadPost {
 pub struct AutoFilter {
     pub range: CellRange,
     pub columns: Vec<(u32, ColumnFilter)>,
+    /// Non-default button flags, keyed by absolute worksheet column.
+    pub buttons: std::collections::BTreeMap<u32, FilterButton>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FilterButton {
+    pub hidden: bool,
+    pub suppressed: bool,
+}
+
+impl AutoFilter {
+    pub fn button_visible(&self, column: u32) -> bool {
+        self.buttons.get(&column).is_none_or(|button| !button.hidden && !button.suppressed)
+    }
+
+    pub fn set_button_hidden(&mut self, column: u32, hidden: bool) {
+        let mut button = self.buttons.get(&column).copied().unwrap_or_default();
+        button.hidden = hidden;
+        if button == FilterButton::default() {
+            self.buttons.remove(&column);
+        } else {
+            self.buttons.insert(column, button);
+        }
+    }
+
+    pub fn remap_columns(&mut self, map: impl Fn(u32) -> Option<u32>) {
+        self.columns.retain_mut(|(column, _)| {
+            let Some(new) = map(*column) else { return false };
+            *column = new;
+            true
+        });
+        self.buttons = std::mem::take(&mut self.buttons)
+            .into_iter()
+            .filter_map(|(column, button)| Some((map(column)?, button)))
+            .collect();
+    }
 }
 
 /// What a filtered column keeps.
@@ -1907,6 +2225,8 @@ pub struct Hyperlink {
     /// A place in the workbook (`Sheet1!A1`, a name).
     pub location: Option<String>,
     pub tooltip: Option<String>,
+    /// Optional display text persisted independently from the linked cell.
+    pub display: Option<String>,
 }
 
 /// A data validation rule (`dataValidation`) over its ranges.
@@ -1929,9 +2249,30 @@ pub struct Validation {
     /// The message for a value it refuses, if shown (style `stop`,
     /// `warning`, `information`; title; text).
     pub error: Option<(String, String, String)>,
+    /// Suppress the prompt without discarding its title or text.
+    pub hide_prompt: bool,
+    /// Suppress the error alert without discarding its style or message.
+    pub hide_error: bool,
 }
 
 impl Validation {
+    pub fn shows_prompt(&self) -> bool {
+        self.prompt.is_some() && !self.hide_prompt
+    }
+
+    pub fn shows_error(&self) -> bool {
+        self.error.is_some() && !self.hide_error
+    }
+
+    /// Whether two validations enforce the same kind of input and bounds.
+    pub fn same_criteria(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.operator == other.operator
+            && self.formula1 == other.formula1
+            && self.formula2 == other.formula2
+            && self.allow_blank == other.allow_blank
+    }
+
     /// The cell the rule's relative references count from: the top-left corner of the rectangle that
     /// holds all of its ranges, whatever their order in `sqref` (Excel writes `sqref="C1:C5 A1:A5"` with
     /// a formula relative to A1; measured with Excel 16.0 build 20527). `None` for a rule with no range.
@@ -1988,6 +2329,7 @@ pub enum CfKind {
     /// Colours at two or three points.
     ColorScale(Vec<(CfValue, crate::drawing::Rgb)>),
     DataBar {
+        show_value: bool,
         min: CfValue,
         max: CfValue,
         color: crate::drawing::Rgb,
@@ -2038,7 +2380,7 @@ impl CfIcon {
 
     /// Whether this icon slot represents "no icon".
     pub fn is_no_icon(&self) -> bool {
-        self.id < 0 || self.set == "NoIcon"
+        self.id < 0 || matches!(self.set.as_str(), "NoIcon" | "NoIcons")
     }
 }
 
@@ -2068,6 +2410,7 @@ impl CfKind {
     /// Create a standard data bar rule with default settings.
     pub fn data_bar(min: CfValue, max: CfValue, color: crate::drawing::Rgb, gradient: bool) -> Self {
         Self::DataBar {
+            show_value: true,
             min,
             max,
             color,
@@ -2123,6 +2466,33 @@ pub struct CfStyle {
     pub number_format: Option<String>,
 }
 
+/// VML color transformations supported by printable worksheet graphics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeaderFooterPictureColor {
+    #[default]
+    Automatic,
+    Grayscale,
+    BlackAndWhite,
+}
+
+/// Embedded image for an Excel header or footer position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SheetHeaderFooterPicture {
+    pub media: crate::model::MediaId,
+    pub width: Emu,
+    pub height: Emu,
+    pub lock_aspect_ratio: bool,
+    pub color: HeaderFooterPictureColor,
+    /// VML blacklevel in signed 16.16 units, neutral at zero.
+    pub black_level: i32,
+    /// VML gain in 16.16 units, neutral at 65536.
+    pub gain: i32,
+    /// Cropped fractions of the original image, in thousandths of a percent.
+    pub crop: crate::model::Crop,
+    /// File name used to insert the picture during this editing session.
+    pub filename: Option<String>,
+}
+
 /// Header and footer settings for printing a sheet (`<headerFooter>`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetHeaderFooter {
@@ -2140,6 +2510,9 @@ pub struct SheetHeaderFooter {
     pub even_footer: Option<String>,
     pub first_header: Option<String>,
     pub first_footer: Option<String>,
+    /// Left, centre and right positions of the default header, then the footer.
+    pub pictures: [Option<SheetHeaderFooterPicture>; 6],
+
 }
 
 impl SheetHeaderFooter {
@@ -2170,6 +2543,7 @@ impl Default for SheetHeaderFooter {
             even_footer: None,
             first_header: None,
             first_footer: None,
+            pictures: Default::default(),
         }
     }
 }
@@ -2178,14 +2552,18 @@ impl Default for SheetHeaderFooter {
 /// (`pageSetup`, `pageMargins`, `printOptions`, `headerFooter`, `rowBreaks`, `colBreaks`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SheetPrint {
-    /// The paper's width and height, upright.
+    /// The paper dimensions before the sheet's landscape orientation is applied.
     pub paper: (Emu, Emu),
+    /// The explicit Excel paper size code. Several codes have identical dimensions.
+    pub paper_size_code: Option<i32>,
     pub landscape: bool,
     /// The scale in percent.
     pub scale: u32,
     /// Shrunk to fit this many pages across and down (0: as many as it
     /// takes), instead of `scale`.
     pub fit_to: Option<(u32, u32)>,
+    /// Page counts saved while percentage zoom is active.
+    pub inactive_fit_to: Option<(u32, u32)>,
     /// Left, right, top and bottom margins.
     pub margins: [Emu; 4],
     /// Header and footer margins.
@@ -2201,6 +2579,8 @@ pub struct SheetPrint {
     pub black_and_white: bool,
     /// Draft quality printing (`draft="1"`).
     pub draft: bool,
+    /// Explicit horizontal and vertical printer resolution in dots per inch.
+    pub print_dpi: [Option<u32>; 2],
     /// How cell errors are printed: "displayed", "blank", "dash", "NA".
     pub cell_errors: Option<String>,
     /// Starting page number for the sheet (`firstPageNumber="N"`).
@@ -2238,6 +2618,95 @@ impl SheetPrint {
     pub const HAGAKI: (Emu, Emu) = (100 * 36_000, 148 * 36_000);
     /// 往復はがき (200 x 148 mm).
     pub const OFUKU_HAGAKI: (Emu, Emu) = (200 * 36_000, 148 * 36_000);
+
+    /// Maximum page count on either axis in Excel's print settings.
+    pub const MAX_FIT_PAGES: u32 = 32_767;
+
+    pub fn fit_page_counts(&self) -> (u32, u32) {
+        self.fit_to.or(self.inactive_fit_to).unwrap_or((1, 1))
+    }
+
+    pub fn set_scale_percent(&mut self, scale: u32) {
+        if let Some(pages) = self.fit_to.take() {
+            self.inactive_fit_to = Some(pages);
+        }
+        self.scale = scale;
+    }
+
+    const EXCEL_PAPERS: [(i32, (Emu, Emu)); 43] = {
+        let inch = crate::geometry::EMU_PER_INCH;
+        let letter = (17 * inch / 2, 11 * inch);
+        let tabloid = (11 * inch, 17 * inch);
+        [
+            (1, letter),
+            (2, letter),
+            (3, tabloid),
+            (4, (tabloid.1, tabloid.0)),
+            (5, (17 * inch / 2, 14 * inch)),
+            (6, (11 * inch / 2, 17 * inch / 2)),
+            (7, (29 * inch / 4, 21 * inch / 2)),
+            (8, (297 * 36_000, 420 * 36_000)),
+            (9, Self::A4),
+            (10, Self::A4),
+            (11, (148 * 36_000, 210 * 36_000)),
+            (12, (257 * 36_000, 364 * 36_000)),
+            (13, (182 * 36_000, 257 * 36_000)),
+            (14, (17 * inch / 2, 13 * inch)),
+            (15, (215 * 36_000, 275 * 36_000)),
+            (16, (10 * inch, 14 * inch)),
+            (17, tabloid),
+            (18, letter),
+            (19, (31 * inch / 8, 71 * inch / 8)),
+            (20, (33 * inch / 8, 19 * inch / 2)),
+            (21, (9 * inch / 2, 83 * inch / 8)),
+            (22, (19 * inch / 4, 11 * inch)),
+            (23, (5 * inch, 23 * inch / 2)),
+            (24, (17 * inch, 22 * inch)),
+            (25, (22 * inch, 34 * inch)),
+            (26, (34 * inch, 44 * inch)),
+            (27, (110 * 36_000, 220 * 36_000)),
+            (28, (162 * 36_000, 229 * 36_000)),
+            (29, (324 * 36_000, 458 * 36_000)),
+            (30, (229 * 36_000, 324 * 36_000)),
+            (31, (114 * 36_000, 162 * 36_000)),
+            (32, (114 * 36_000, 229 * 36_000)),
+            (33, (250 * 36_000, 353 * 36_000)),
+            (34, (176 * 36_000, 250 * 36_000)),
+            (35, (176 * 36_000, 125 * 36_000)),
+            (36, (110 * 36_000, 230 * 36_000)),
+            (37, (31 * inch / 8, 15 * inch / 2)),
+            (38, (29 * inch / 8, 13 * inch / 2)),
+            (39, (119 * inch / 8, 11 * inch)),
+            (40, (17 * inch / 2, 12 * inch)),
+            (41, (17 * inch / 2, 13 * inch)),
+            (43, Self::HAGAKI),
+            (69, Self::OFUKU_HAGAKI),
+        ]
+    };
+
+    pub fn paper_for_excel_code(code: i32) -> Option<(Emu, Emu)> {
+        Self::EXCEL_PAPERS
+            .iter()
+            .find_map(|&(id, paper)| (id == code).then_some(paper))
+    }
+
+    pub fn excel_paper_code(&self) -> Option<i32> {
+        let millimeters = |(width, height): (Emu, Emu)| {
+            (
+                (width as f64 / 36_000.0).round() as i64,
+                (height as f64 / 36_000.0).round() as i64,
+            )
+        };
+        self.paper_size_code.or_else(|| {
+            let (width, height) = millimeters(self.paper);
+            let find = |size| {
+                Self::EXCEL_PAPERS
+                    .iter()
+                    .find_map(|&(id, paper)| (size == millimeters(paper)).then_some(id))
+            };
+            find((width, height)).or_else(|| find((height, width)))
+        })
+    }
 
     /// The paper's width and height as printed (turned when landscape).
     pub fn page_size(&self) -> (Emu, Emu) {
@@ -2434,9 +2903,11 @@ impl Default for SheetPrint {
         let inch = crate::geometry::EMU_PER_INCH;
         Self {
             paper: Self::A4,
+            paper_size_code: None,
             landscape: false,
             scale: 100,
             fit_to: None,
+            inactive_fit_to: None,
             margins: [inch * 7 / 10, inch * 7 / 10, inch * 3 / 4, inch * 3 / 4],
             header_margin: inch * 3 / 10,
             footer_margin: inch * 3 / 10,
@@ -2445,6 +2916,7 @@ impl Default for SheetPrint {
             headings: false,
             black_and_white: false,
             draft: false,
+            print_dpi: [None; 2],
             cell_errors: None,
             first_page_number: None,
             use_first_page_number: false,
@@ -2543,9 +3015,109 @@ impl Sheet {
         copy
     }
 
+    /// The last validation rule that applies to the cell.
+    pub fn validation_at(&self, row: u32, column: u32) -> Option<&Validation> {
+        self.validations.iter().rev().find(|rule| {
+            rule.ranges.iter().any(|part| {
+                (part.first_row..=part.last_row).contains(&row)
+                    && (part.first_column..=part.last_column).contains(&column)
+            })
+        })
+    }
+
     /// The cell at a row and column, if it holds a value or a format.
     pub fn cell(&self, row: u32, column: u32) -> Option<&SheetCell> {
         self.cells.binary_search_by_key(&(row, column), |c| (c.row, c.column)).ok().map(|i| &self.cells[i])
+    }
+
+    /// From A1 through the last row and column holding a value, formula or format.
+    pub fn used_range(&self) -> CellRange {
+        let last_row = self.cells.iter().map(|c| c.row).max().unwrap_or(0);
+        let last_column = self.cells.iter().map(|c| c.column).max().unwrap_or(0);
+        CellRange { first_row: 0, last_row, first_column: 0, last_column }
+    }
+
+    /// Expand a cell to the surrounding data until the bordering rows and columns are empty.
+    pub fn current_region(&self, row: u32, column: u32) -> CellRange {
+        use ibis_calc::formula::{MAX_COLUMN, MAX_ROW};
+        use std::collections::BTreeSet;
+
+        // Index both directions so expansion only checks the newly exposed borders.
+        let rows: BTreeSet<_> = self
+            .cells
+            .iter()
+            .filter(|cell| !cell.value.is_empty() || cell.formula.is_some())
+            .map(|cell| (cell.row, cell.column))
+            .collect();
+        let columns: BTreeSet<_> = rows.iter().map(|&(row, column)| (column, row)).collect();
+        let filled_merges: Vec<_> = self
+            .merges
+            .iter()
+            .filter(|merge| rows.contains(&(merge.first_row, merge.first_column)))
+            .collect();
+        let extend = |region: &mut CellRange, occupied: CellRange| {
+            region.first_row = region.first_row.min(occupied.first_row);
+            region.last_row = region.last_row.max(occupied.last_row);
+            region.first_column = region.first_column.min(occupied.first_column);
+            region.last_column = region.last_column.max(occupied.last_column);
+        };
+        let contains = |lines: &BTreeSet<_>, line, first: u32, last: u32| {
+            lines
+                .range((line, first.saturating_sub(1))..=(line, last.saturating_add(1)))
+                .next()
+                .is_some()
+        };
+        let mut region = CellRange {
+            first_row: row,
+            last_row: row,
+            first_column: column,
+            last_column: column,
+        };
+        loop {
+            let old = region;
+            // Include the corner cells of each bordering line so diagonal data
+            // remains in the same region.
+            if old.first_row > 0
+                && contains(&rows, old.first_row - 1, old.first_column, old.last_column)
+            {
+                region.first_row -= 1;
+            }
+            if old.last_row < MAX_ROW
+                && contains(&rows, old.last_row + 1, old.first_column, old.last_column)
+            {
+                region.last_row += 1;
+            }
+            if old.first_column > 0
+                && contains(&columns, old.first_column - 1, old.first_row, old.last_row)
+            {
+                region.first_column -= 1;
+            }
+            if old.last_column < MAX_COLUMN
+                && contains(&columns, old.last_column + 1, old.first_row, old.last_row)
+            {
+                region.last_column += 1;
+            }
+            // A populated merged cell occupies the whole merged rectangle.
+            let neighbors = CellRange {
+                first_row: old.first_row.saturating_sub(1),
+                last_row: (old.last_row + 1).min(MAX_ROW),
+                first_column: old.first_column.saturating_sub(1),
+                last_column: (old.last_column + 1).min(MAX_COLUMN),
+            };
+            for merge in &filled_merges {
+                if neighbors.intersection(**merge).is_some() {
+                    extend(&mut region, **merge);
+                }
+            }
+            if old == region {
+                // An empty merged cell expands the returned selection only
+                // when it contains the starting cell.
+                if let Some(merge) = self.merge_at(row, column) {
+                    extend(&mut region, merge);
+                }
+                return region;
+            }
+        }
     }
 
     /// The cells (in row-major order) of rows `first_row..=last_row`: found by bisection, so the cost follows the rows asked for
@@ -2554,6 +3126,40 @@ impl Sheet {
         let start = self.cells.partition_point(|c| c.row < first_row);
         let end = self.cells.partition_point(|c| c.row <= last_row);
         &self.cells[start..end.max(start)]
+    }
+
+    /// Move cell annotations using the same replacement rules as the cells.
+    pub fn move_cell_annotations(&mut self, source: CellRange, target: CellRange) -> Result<(), crate::EditError> {
+        if source == target {
+            return Ok(());
+        }
+        let affected = |row, column| source.contains_cell(row, column) || target.contains_cell(row, column);
+        let mut has_placeholder = false;
+        for thread in self.threads.iter().filter(|thread| affected(thread.row, thread.column)) {
+            if let Some(note) = self.comment_at(thread.row, thread.column) {
+                if !thread.matches_legacy_placeholder(note) {
+                    return Err(crate::EditError::IncompatibleCommentMove);
+                }
+                has_placeholder = true;
+            }
+        }
+        if has_placeholder && self.comments.iter().any(|note| {
+            affected(note.row, note.column) && self.thread_at(note.row, note.column).is_none()
+        }) {
+            return Err(crate::EditError::IncompatibleCommentMove);
+        }
+        let move_anchor = |row: &mut u32, column: &mut u32| {
+            if source.contains_cell(*row, *column) {
+                *row = target.first_row + (*row - source.first_row);
+                *column = target.first_column + (*column - source.first_column);
+                true
+            } else {
+                !target.contains_cell(*row, *column)
+            }
+        };
+        self.comments.retain_mut(|note| move_anchor(&mut note.row, &mut note.column));
+        self.threads.retain_mut(|thread| move_anchor(&mut thread.row, &mut thread.column));
+        Ok(())
     }
 
     /// The comment at a row and column, if one exists.
@@ -3004,6 +3610,8 @@ pub struct SheetProtection {
 pub struct ProtectedRange {
     /// Title / name of the range (e.g. "Range1").
     pub name: String,
+    /// Name of the original workbook XML element, if the entry came from the file.
+    pub source_name: Option<String>,
     /// The cell ranges covered.
     pub ranges: Vec<CellRange>,
     /// Password hash (SHA-512, etc.), if password-protected.

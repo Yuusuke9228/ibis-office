@@ -19,19 +19,10 @@ use roxmltree::Node;
 use crate::theme::Theme;
 use crate::xml::{attr, attr_bool, attr_i64, child, children, elements};
 
-/// Excel's legacy colour palette (`indexed` colours 0–63).
-const PALETTE: [u32; 64] = [
-    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x000000, 0xFFFFFF, 0xFF0000,
-    0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF, 0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080,
-    0xC0C0C0, 0x808080, 0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF, 0x000080,
-    0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF, 0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99,
-    0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99, 0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699,
-    0x969696, 0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
-];
+use ibis_doc_model::sheet::DEFAULT_LEGACY_PALETTE;
 
 /// Theme colour names in the order of SpreadsheetML's `theme` index.
-const THEME_ORDER: [&str; 12] =
-    ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"];
+const THEME_ORDER: [&str; 12] = ibis_doc_model::ThemeColor::NAMES;
 
 /// Built-in number formats (the Japanese locale's).
 pub(crate) fn builtin_format(id: i64) -> Option<&'static str> {
@@ -47,7 +38,7 @@ pub(crate) fn builtin_format_id(code: &str) -> Option<u32> {
 pub(crate) struct SheetColors<'t> {
     theme: &'t Theme,
     /// A custom palette (`styles.xml` `colors/indexedColors`).
-    palette: Vec<Rgb>,
+    palette: Vec<Option<Rgb>>,
 }
 
 impl<'t> SheetColors<'t> {
@@ -55,9 +46,17 @@ impl<'t> SheetColors<'t> {
         let palette = styles
             .and_then(|s| child(s, "colors"))
             .and_then(|c| child(c, "indexedColors"))
-            .map(|list| children(list, "rgbColor").filter_map(|c| attr(c, "rgb").and_then(argb)).collect())
+            .map(|list| children(list, "rgbColor").take(66).map(|c| attr(c, "rgb").and_then(argb)).collect())
             .unwrap_or_default();
         Self { theme, palette }
+    }
+
+    pub(crate) fn legacy_palette(&self) -> Option<[Rgb; 56]> {
+        (!self.palette.is_empty()).then(|| {
+            std::array::from_fn(|offset| {
+                self.palette.get(offset + 8).copied().flatten().unwrap_or(Rgb(DEFAULT_LEGACY_PALETTE[offset]))
+            })
+        })
     }
 
     /// The font a scheme font (`<scheme val="minor|major"/>`) is shown in:
@@ -84,23 +83,30 @@ impl<'t> SheetColors<'t> {
 
     /// The colour of a `color` / `fgColor` element; `None` for automatic.
     pub(crate) fn color(&self, node: Node) -> Option<Rgb> {
-        let base = if let Some(rgb) = attr(node, "rgb") {
-            argb(rgb)?
-        } else if let Some(index) = attr_i64(node, "theme") {
-            let name = THEME_ORDER.get(index.max(0) as usize)?;
-            self.theme.color(name)?
-        } else if let Some(index) = attr_i64(node, "indexed") {
-            let index = index.max(0) as usize;
-            self.palette.get(index).copied().or_else(|| match index {
-                64 => Some(Rgb::BLACK),
-                65 => Some(Rgb::WHITE),
-                _ => PALETTE.get(index).map(|v| Rgb(*v)),
-            })?
-        } else {
-            return None;
-        };
+        let base = self.color_base(node)?;
         let tint = attr(node, "tint").and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
         Some(if tint == 0.0 { base } else { apply_tint(base, tint) })
+    }
+
+    fn color_base(&self, node: Node) -> Option<Rgb> {
+        if let Some(rgb) = attr(node, "rgb") {
+            argb(rgb)
+        } else if let Some(index) = attr_i64(node, "theme") {
+            let index = usize::try_from(index).ok()?;
+            let name = THEME_ORDER.get(index)?;
+            Some(self.theme.color(name).unwrap_or_else(|| crate::workbook_theme_palette(&[])[index]))
+        } else if let Some(index) = attr_i64(node, "indexed") {
+            let index = index.max(0) as usize;
+            self.palette.get(index).copied().flatten().or_else(|| match index {
+                0..=7 => Some(Rgb(DEFAULT_LEGACY_PALETTE[index])),
+                8..=63 => Some(Rgb(DEFAULT_LEGACY_PALETTE[index - 8])),
+                64 => Some(Rgb::BLACK),
+                65 => Some(Rgb::WHITE),
+                _ => None,
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -251,10 +257,35 @@ fn parse_border_edge(b: Node, name: &str, colors: &SheetColors) -> Option<Border
         return None;
     }
     let line = BorderLine::from_ooxml(name).unwrap_or(BorderLine::Thin);
-    Some(Border {
+    Some(read_border_color(e, line, colors))
+}
+
+pub(crate) fn read_border_color(edge: Node, line: BorderLine, colors: &SheetColors) -> Border {
+    use ibis_doc_model::BorderColor;
+    let color = child(edge, "color");
+    let color_source = color.and_then(|node| {
+        if let Some(theme) = colors.theme_color(node) {
+            return Some(BorderColor::Theme(theme));
+        }
+        let tint = attr(node, "tint").and_then(|tint| tint.parse::<f64>().ok()).unwrap_or(0.).clamp(-1., 1.);
+        let tint = (tint * 1_000_000.).round() as i32;
+        let automatic = attr_bool(node, "auto") == Some(true);
+        let base = colors.color_base(node).or(automatic.then_some(Rgb::BLACK))?;
+        if attr(node, "rgb").is_none()
+            && let Some(index) = attr(node, "indexed").and_then(|index| index.parse::<u8>().ok())
+        {
+            return Some(BorderColor::Indexed { index, base, tint });
+        }
+        if automatic {
+            return Some(BorderColor::Indexed { index: 64, base, tint });
+        }
+        (tint != 0).then_some(BorderColor::TintedRgb { base, tint })
+    });
+    Border {
         line,
-        color: child(e, "color").and_then(|c| colors.color(c)).unwrap_or(Rgb::BLACK),
-    })
+        color: color.and_then(|node| colors.color(node)).unwrap_or(Rgb::BLACK),
+        color_source,
+    }
 }
 
 fn parse_dxf(d: Node, colors: &SheetColors) -> ibis_doc_model::CfStyle {
@@ -405,6 +436,7 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
         strike: bool,
         color: Rgb,
         color_theme: Option<ibis_doc_model::ThemeColor>,
+        color_index: Option<u8>,
         vert_align: VerticalPosition,
     }
     let flag = |n: Node, name: &str| child(n, name).is_some_and(|c| attr_bool(c, "val").unwrap_or(true));
@@ -424,6 +456,11 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
             strike: flag(f, "strike"),
             color: child(f, "color").and_then(|c| colors.color(c)).unwrap_or(Rgb::BLACK),
             color_theme: child(f, "color").and_then(|c| colors.theme_color(c)),
+            color_index: child(f, "color").and_then(|c| {
+                if attr_bool(c, "auto") == Some(true) { return Some(64); }
+                if attr(c, "tint").and_then(|value| value.parse::<f64>().ok()).is_some_and(|v| v != 0.) { return None; }
+                attr(c, "indexed")?.parse().ok()
+            }),
             vert_align: match child(f, "vertAlign").and_then(|v| attr(v, "val")) {
                 Some("superscript") => VerticalPosition::Superscript,
                 Some("subscript") => VerticalPosition::Subscript,
@@ -481,6 +518,15 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
             (attr(pattern, "patternType") == Some("solid")).then(|| child(pattern, "fgColor").and_then(|c| colors.theme_color(c))).flatten()
         })
         .collect();
+    let fill_indices: Vec<Option<u8>> = child(root, "fills").into_iter()
+        .flat_map(|n| children(n, "fill"))
+        .map(|f| {
+            let pattern = child(f, "patternFill")?;
+            if attr(pattern, "patternType") != Some("solid") { return None; }
+            let fg = child(pattern, "fgColor")?;
+            if attr(fg, "tint").and_then(|v| v.parse::<f64>().ok()).is_some_and(|v| v != 0.) { return None; }
+            attr(fg, "indexed")?.parse().ok()
+        }).collect();
     // Gradient fills (linear and path), by fill index.
     let gradients: Vec<Option<CellGradient>> = child(root, "fills")
         .into_iter()
@@ -526,9 +572,11 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
             style.strike = font.strike;
             style.color = font.color;
             style.color_theme = font.color_theme;
+            style.font_color_index = font.color_index;
             style.vert_align = font.vert_align;
         }
         style.fill = fills.get(index("fillId")).copied().flatten();
+        style.fill_index = fill_indices.get(index("fillId")).copied().flatten();
         style.fill_theme = fill_themes.get(index("fillId")).copied().flatten();
         style.gradient = gradients.get(index("fillId")).cloned().flatten();
         style.pattern = patterns.get(index("fillId")).cloned().flatten();
@@ -639,7 +687,10 @@ pub(crate) fn read_styles(root: Option<Node>, colors: &SheetColors) -> Styles {
     Styles { formats, date1904: false, default_font, font_sizes, font_names, dxfs, rich_errors: HashMap::new(), rich_images: HashMap::new(), custom_cell_styles, normal_named }
 }
 
-fn read_data_consolidate(root: Node) -> Option<ibis_doc_model::DataConsolidate> {
+pub(crate) fn read_data_consolidate(
+    root: Node,
+    mut linked_book: impl FnMut(&str) -> Option<String>,
+) -> Option<ibis_doc_model::DataConsolidate> {
     let dc = child(root, "dataConsolidate")?;
     let function = attr(dc, "function").and_then(ibis_doc_model::ConsolidateFunction::from_ooxml).unwrap_or_default();
     let left_labels = attr_bool(dc, "leftLabels").unwrap_or(false);
@@ -648,7 +699,25 @@ fn read_data_consolidate(root: Node) -> Option<ibis_doc_model::DataConsolidate> 
     let data_refs = child(dc, "dataRefs")
         .into_iter()
         .flat_map(|refs| children(refs, "dataRef"))
-        .filter_map(|r| attr(r, "ref").map(str::to_string))
+        .filter_map(|source| {
+            let reference = attr(source, "ref")?;
+            let id = source.attributes().find(|a| a.name() == "id" && a.namespace().is_some()).map(|a| a.value());
+            if let Some(id) = id {
+                let book = linked_book(id)?;
+                let sheet = attr(source, "sheet")?;
+                let qualifier = ibis_calc::formula::sheet_prefix(&ibis_calc::formula::SheetRef {
+                    first: sheet.to_owned(),
+                    last: None,
+                    book: Some(book),
+                    path: None,
+                });
+                return Some(format!("{qualifier}{reference}"));
+            }
+            Some(match attr(source, "sheet").filter(|_| !reference.contains('!')) {
+                Some(sheet) => format!("{}!{reference}", ibis_calc::formula::quote_sheet(sheet)),
+                None => reference.to_owned(),
+            })
+        })
         .collect();
     Some(ibis_doc_model::DataConsolidate {
         function,
@@ -764,7 +833,7 @@ pub(crate) fn read_custom_sheet_views(root: Node) -> Vec<ibis_doc_model::CustomS
             };
             let auto_filter = child(v, "autoFilter").and_then(|f| {
                 let range = attr(f, "ref").and_then(parse_range)?;
-                Some(ibis_doc_model::AutoFilter { range, columns: Vec::new() })
+                Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range, columns: Vec::new() })
             });
             let show_formulas = attr_bool(v, "showFormulas").unwrap_or(false);
             let show_zeros = attr_bool(v, "showZeros").unwrap_or(true);
@@ -785,6 +854,7 @@ pub(crate) fn read_custom_sheet_views(root: Node) -> Vec<ibis_doc_model::CustomS
                 hidden_columns: None,
                 auto_filter: auto_filter.map(Some),
                 filtered_rows: None,
+                manual_filter_overlaps: Default::default(),
                 show_formulas,
                 show_zeros,
             }
@@ -798,10 +868,29 @@ pub(crate) fn read_custom_sheet_views(root: Node) -> Vec<ibis_doc_model::CustomS
 fn read_auto_filter(root: Node, dxfs: &[ibis_doc_model::CfStyle]) -> Option<ibis_doc_model::AutoFilter> {
     let f = child(root, "autoFilter")?;
     let range = attr(f, "ref").and_then(parse_range)?;
-    let columns = children(f, "filterColumn")
-        .filter_map(|fc| Some((range.first_column + attr_i64(fc, "colId")?.max(0) as u32, column_filter(fc, dxfs)?)))
-        .collect();
-    Some(ibis_doc_model::AutoFilter { range, columns })
+    Some(decode_auto_filter(f, range, dxfs))
+}
+
+fn decode_auto_filter(f: Node, range: CellRange, dxfs: &[ibis_doc_model::CfStyle]) -> ibis_doc_model::AutoFilter {
+    let mut filter = ibis_doc_model::AutoFilter { range, columns: Vec::new(), buttons: Default::default() };
+    for element in children(f, "filterColumn") {
+        let Some(column) = attr_i64(element, "colId")
+            .and_then(|id| u32::try_from(id).ok())
+            .and_then(|id| range.first_column.checked_add(id))
+            .filter(|&column| column <= range.last_column)
+        else {
+            continue;
+        };
+        let hidden = matches!(attr(element, "hiddenButton"), Some("1" | "true"));
+        let suppressed = matches!(attr(element, "showButton"), Some("0" | "false"));
+        if hidden || suppressed {
+            filter.buttons.insert(column, ibis_doc_model::sheet::FilterButton { hidden, suppressed });
+        }
+        if let Some(criteria) = column_filter(element, dxfs) {
+            filter.columns.push((column, criteria));
+        }
+    }
+    filter
 }
 
 /// One `filterColumn`'s filter, if it is one the model has.
@@ -860,6 +949,10 @@ fn read_validations(root: Node) -> Vec<ibis_doc_model::Validation> {
     const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
     let read = |v: Node, formula: &dyn Fn(Node, &str) -> Option<String>, sqref: Option<String>| {
         let text = |name: &str| attr(v, name).unwrap_or("").to_string();
+        let show_prompt = attr_bool(v, "showInputMessage");
+        let show_error = attr_bool(v, "showErrorMessage");
+        let has_prompt = attr(v, "promptTitle").is_some() || attr(v, "prompt").is_some();
+        let has_error = ["errorStyle", "errorTitle", "error"].iter().any(|name| attr(v, name).is_some());
         ibis_doc_model::Validation {
             ranges: sqref.or_else(|| attr(v, "sqref").map(str::to_string)).unwrap_or_default().split_whitespace().filter_map(parse_range).collect(),
             kind: attr(v, "type").unwrap_or("none").to_string(),
@@ -868,8 +961,10 @@ fn read_validations(root: Node) -> Vec<ibis_doc_model::Validation> {
             formula2: formula(v, "formula2"),
             allow_blank: attr_bool(v, "allowBlank").unwrap_or(false),
             dropdown: !attr_bool(v, "showDropDown").unwrap_or(false),
-            prompt: attr_bool(v, "showInputMessage").unwrap_or(false).then(|| (text("promptTitle"), text("prompt"))).filter(|(t, p)| !t.is_empty() || !p.is_empty()),
-            error: attr_bool(v, "showErrorMessage").unwrap_or(false).then(|| (attr(v, "errorStyle").unwrap_or("stop").to_string(), text("errorTitle"), text("error"))),
+            prompt: (show_prompt == Some(true) || has_prompt).then(|| (text("promptTitle"), text("prompt"))),
+            error: (show_error == Some(true) || has_error).then(|| (attr(v, "errorStyle").unwrap_or("stop").to_string(), text("errorTitle"), text("error"))),
+            hide_prompt: show_prompt.map_or(has_prompt, |show| !show),
+            hide_error: show_error.map_or(has_error, |show| !show),
         }
     };
     let plain = |v: Node, name: &str| child(v, name).and_then(|f| f.text()).map(ibis_calc::formula::from_file);
@@ -909,7 +1004,7 @@ fn read_conditional_x14_only(root: Node, colors: &SheetColors) -> Vec<ibis_doc_m
         let ranges: Vec<CellRange> = child(group, "sqref").and_then(|s| s.text()).unwrap_or("").split_whitespace().filter_map(parse_range).collect();
         let mut rules = Vec::new();
         for r in children(group, "cfRule") {
-            if r.attribute("id").is_some_and(|id| named.contains(id.trim())) {
+            if r.attribute("id").is_some_and(|id| named.contains(id.trim()) || r.attribute("priority").is_none()) {
                 continue;
             }
             let formulas: Vec<String> = children(r, "f")
@@ -993,6 +1088,7 @@ fn read_conditional_x14_only(root: Node, colors: &SheetColors) -> Vec<ibis_doc_m
                         })
                     };
                     CfKind::DataBar {
+                        show_value: attr_bool(db, "showValue").unwrap_or(true),
                         min: at(0),
                         max: at(1),
                         color,
@@ -1015,7 +1111,7 @@ fn read_conditional_x14_only(root: Node, colors: &SheetColors) -> Vec<ibis_doc_m
                         .map(|ci| {
                             let s = attr(ci, "iconSet").unwrap_or("NoIcon").to_string();
                             let id = attr_i64(ci, "iconId").unwrap_or(-1) as i32;
-                            Some(if id < 0 || s == "NoIcon" {
+                            Some(if id < 0 || matches!(s.as_str(), "NoIcon" | "NoIcons") {
                                 ibis_doc_model::CfIcon::no_icon()
                             } else {
                                 ibis_doc_model::CfIcon::new(s, id)
@@ -1151,6 +1247,8 @@ fn read_conditional(root: Node, styles: &Styles, colors: &SheetColors) -> Vec<ib
 
                                 let at = |i: usize| points.get(i).cloned().unwrap_or(CfValue { kind: if i == 0 { "min".into() } else { "max".into() }, value: None, gte: true });
                                 CfKind::DataBar {
+                                    show_value: x14_db.and_then(|node| attr_bool(node, "showValue"))
+                                        .or_else(|| attr_bool(db, "showValue")).unwrap_or(true),
                                     min: at(0),
                                     max: at(1),
                                     color,
@@ -1180,7 +1278,7 @@ fn read_conditional(root: Node, styles: &Styles, colors: &SheetColors) -> Vec<ib
                                         .map(|ci| {
                                             let s = attr(ci, "iconSet").unwrap_or("NoIcon").to_string();
                                             let id = attr_i64(ci, "iconId").unwrap_or(-1) as i32;
-                                            if id < 0 || s == "NoIcon" {
+                                            if id < 0 || matches!(s.as_str(), "NoIcon" | "NoIcons") {
                                                 Some(ibis_doc_model::CfIcon::no_icon())
                                             } else {
                                                 Some(ibis_doc_model::CfIcon::new(s, id))
@@ -1193,7 +1291,9 @@ fn read_conditional(root: Node, styles: &Styles, colors: &SheetColors) -> Vec<ib
                                 };
                                 CfKind::IconSet {
                                     set,
-                                    values: children(is, "cfvo").map(cfvo).collect(),
+                                    values: x14_is.map(|node| children(node, "cfvo").map(cfvo).collect::<Vec<_>>())
+                                        .filter(|values| !values.is_empty())
+                                        .unwrap_or_else(|| children(is, "cfvo").map(cfvo).collect()),
                                     reverse,
                                     show_value,
                                     custom,
@@ -2057,6 +2157,7 @@ const READ_SHEET_STEP_BYTES: usize = 1 << 20;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strings: &[String], extras: &SharedExtras, digit: f64, colors: &SheetColors<'_>, dynamic_metadata: &HashSet<u32>, staged: bool) -> Sheet {
     let format = child(root, "sheetFormatPr");
+    let outline = child(root, "sheetPr").and_then(|properties| child(properties, "outlinePr"));
     let default_row_pt = default_row_height(format, (&styles.default_font.0, styles.default_font.1));
     // What the estimates of the rows read from the file are made against: the height the file declares.
     let stored_row_pt = default_row_height_stored(format, (&styles.default_font.0, styles.default_font.1));
@@ -2084,6 +2185,7 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
     let mut col_chars: HashMap<u32, f64> = HashMap::new();
     let mut hidden_columns = std::collections::BTreeMap::new();
     let mut spills = std::collections::BTreeMap::new();
+    let mut legacy_array_regions = std::collections::BTreeMap::new();
     let mut data_tables: Vec<ibis_doc_model::DataTable> = Vec::new();
     let mut outline_rows = std::collections::BTreeMap::new();
     let mut outline_columns = std::collections::BTreeMap::new();
@@ -2141,6 +2243,7 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
     }
 
     let mut cells = Vec::new();
+    let mut pending_calculation = std::collections::BTreeSet::new();
     let mut phonetic_shown: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
     let mut cell_images: Vec<ibis_doc_model::CellImage> = Vec::new();
     let mut heights: HashMap<u32, Emu> = HashMap::new();
@@ -2333,17 +2436,21 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
                 text = String::new();
             }
             let kind = CellKind::of(&value);
-            // A dynamic array formula (`cm` with an array formula): the area its result fills.
-            if unqualified_attr(c, "cm").and_then(metadata_index).is_some_and(|index| dynamic_metadata.contains(&index))
-                && c.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "c"))
+            // Dynamic and legacy array formulas share the same <f> type; dynamic arrays carry cell metadata.
+            if c.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "c"))
                 && let Some(f) = elements(c).find(|n| n.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f")))
-                && f.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f"))
                 && unqualified_attr(f, "t") == Some("array")
                 && let Some(range) = unqualified_attr(f, "ref").and_then(parse_range)
             {
-                spills.insert((row_index, column), range);
+                let metadata = unqualified_attr(c, "cm");
+                if metadata.and_then(metadata_index).is_some_and(|index| dynamic_metadata.contains(&index)) {
+                    spills.insert((row_index, column), range);
+                } else if metadata.is_none() && (range.first_row, range.first_column) == (row_index, column) {
+                    legacy_array_regions.insert((row_index, column), range);
+                }
             }
-            if value == CellValue::Error(CellError::Spill) {
+            // A legacy array formula can cache an error propagated by another formula.
+            if value == CellValue::Error(CellError::Spill) && !legacy_array_regions.contains_key(&(row_index, column)) {
                 spills.entry((row_index, column)).or_insert(CellRange {
                     first_row: row_index,
                     first_column: column,
@@ -2363,7 +2470,8 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
             // A formula the file keeps as a plain one (no `cm` of dynamic arrays, not an array formula): Excel 365 shows it with the `@` where a range is wanted as one value (GitHub issue #345).
             let plain_formula = !unqualified_attr(c, "cm").and_then(metadata_index).is_some_and(|index| dynamic_metadata.contains(&index))
                 && !elements(c).any(|n| n.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f")) && matches!(unqualified_attr(n, "t"), Some("array" | "dataTable")));
-            let formula = elements(c).find(|n| n.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f"))).and_then(|f| {
+            let formula_node = elements(c).find(|n| n.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "f")));
+            let formula = formula_node.and_then(|f| {
                 let own = f.text().map(ibis_calc::formula::from_file).filter(|t| !t.is_empty());
                 if unqualified_attr(f, "t") != Some("shared") {
                     return own;
@@ -2382,6 +2490,11 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
             })
             .map(|text| if plain_formula { ibis_calc::formula::legacy_display(&text, &|n| gives_many(&extras.multi_names, n)) } else { text });
             let style = format.map(|f| f.style.clone()).unwrap_or_default();
+            if formula.is_some()
+                && formula_node.is_some_and(|f| matches!(unqualified_attr(f, "ca"), Some("1" | "true")))
+            {
+                pending_calculation.insert((row_index, column));
+            }
             let visible = formula.is_some()
                 // Typed empty text and values hidden by number formats still
                 // establish Excel's print extent (Windows Office controls:
@@ -2649,6 +2762,8 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
         0
     };
     let mut sheet = Sheet {
+        detached_slide: None,
+        detached_worksheet: None,
         columns,
         rows,
         cells: cells.into(),
@@ -2661,6 +2776,7 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
         tab_color: None,
         outline_summary_above: false,
         outline_summary_left: false,
+        tab_color_index: None,
         frozen,
         split,
         protection: read_protection(root),
@@ -2717,6 +2833,7 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
         widened_columns: Default::default(),
         hidden_columns,
         spills,
+        legacy_array_regions,
         conditional: read_conditional(root, styles, colors),
         conditional_x14: read_conditional_x14_only(root, colors),
         validations: read_validations(root),
@@ -2726,14 +2843,17 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
         outline_columns,
         collapsed_rows,
         collapsed_columns,
+        outline_summary_below: outline.and_then(|node| attr_bool(node, "summaryBelow")).unwrap_or(true),
+        outline_summary_right: outline.and_then(|node| attr_bool(node, "summaryRight")).unwrap_or(true),
         auto_filter: read_auto_filter(root, &styles.dxfs),
         filtered_rows: Default::default(),
+        manual_filter_overlaps: Default::default(),
         tables: Vec::new(),
         sparklines: read_sparklines(root, colors),
         threads: Vec::new(),
         pivots: Vec::new(),
         data_tables,
-        data_consolidate: read_data_consolidate(root),
+        data_consolidate: None,
         scenarios: read_scenarios(root),
         custom_views: read_custom_sheet_views(root),
         show_phonetic,
@@ -2748,6 +2868,7 @@ pub(crate) async fn read_sheet_staged(root: Node<'_, '_>, styles: &Styles, strin
         hide_ink: false,
         view: view_position,
         book_context: Default::default(),
+        pending_formula_calculations: pending_calculation.into(),
     };
     if let Some(f) = &sheet.auto_filter {
         sheet.filtered_rows = ibis_doc_model::sheet_command::filtered_rows(&sheet, f, styles.date1904).into_iter().filter(|&row| sheet.rows.get(row as usize) == Some(&0)).collect();
@@ -2850,8 +2971,10 @@ pub(crate) fn apply_tables(sheet: &mut Sheet, table_xmls: &[&str], dxfs: &[ibis_
             .unwrap_or_else(|| if attr(root, "totalsRowShown") == Some("1") { 1 } else { 0 });
 
         // Its name and columns, for structured references (`Table1[Column]`).
+        let display_name = attr(root, "displayName").or_else(|| attr(root, "name")).unwrap_or_default();
         sheet.tables.push(ibis_doc_model::SheetTable {
-            name: attr(root, "displayName").or_else(|| attr(root, "name")).unwrap_or_default().to_string(),
+            object_name: attr(root, "name").filter(|&name| name != display_name).map(str::to_owned),
+            name: display_name.to_owned(),
             range,
             header_rows: header_row_count,
             totals_rows: totals_row_count,
@@ -2864,16 +2987,17 @@ pub(crate) fn apply_tables(sheet: &mut Sheet, table_xmls: &[&str], dxfs: &[ibis_
                 let totals: Vec<ibis_doc_model::TableTotal> = child(root, "tableColumns")
                     .into_iter()
                     .flat_map(|tc| children(tc, "tableColumn"))
-                    .map(|col| ibis_doc_model::TableTotal { function: attr(col, "totalsRowFunction").filter(|f| *f != "none").map(str::to_string), label: attr(col, "totalsRowLabel").map(str::to_string) })
+                    .map(|col| ibis_doc_model::TableTotal {
+                        function: attr(col, "totalsRowFunction").map(str::to_string),
+                        label: attr(col, "totalsRowLabel").map(str::to_string),
+                        formula: child(col, "totalsRowFormula").and_then(|formula| formula.text()).map(str::to_string),
+                    })
                     .collect();
                 if totals.iter().all(|t| *t == Default::default()) { Vec::new() } else { totals }
             },
             filter: child(root, "autoFilter").map(|f| {
                 let r = attr(f, "ref").and_then(parse_range).map(close).unwrap_or(CellRange { last_row: range.last_row.saturating_sub(totals_row_count), ..range });
-                ibis_doc_model::AutoFilter {
-                    range: r,
-                    columns: children(f, "filterColumn").filter_map(|fc| Some((r.first_column + attr_i64(fc, "colId")?.max(0) as u32, column_filter(fc, dxfs)?))).collect(),
-                }
+                decode_auto_filter(f, r, dxfs)
             }),
             style: child(root, "tableStyleInfo").map(|i| {
                 let flag = |n: &str| matches!(attr(i, n), Some("1" | "true"));
@@ -3298,39 +3422,43 @@ fn read_print(root: Node, show_grid_lines: bool) -> SheetPrint {
         let region = if EXCEL_METRICS == ExcelMetrics::Windows { crate::locale_paper::default_paper_size() } else { 1 };
         let letter_on_a4 = EXCEL_METRICS == ExcelMetrics::Windows && region == 9 && named.unwrap_or(1) == 1;
         let missing = if letter_on_a4 { 9 } else { region };
-        let known = |n: i64| -> Option<(Emu, Emu)> {
-            Some(match n {
-                1 | 2 => (inches(8.5), inches(11.0)),
-                5 => (inches(8.5), inches(14.0)),
-                8 => (297 * 36_000, 420 * 36_000),
-                11 => (148 * 36_000, 210 * 36_000),
-                12 => (257 * 36_000, 364 * 36_000),
-                13 => (182 * 36_000, 257 * 36_000),
-                43 => SheetPrint::HAGAKI,
-                44 => SheetPrint::OFUKU_HAGAKI,
-                3 => (inches(11.0), inches(17.0)),
-                6 => (inches(5.5), inches(8.5)),
-                7 => (inches(7.25), inches(10.5)),
-                14 => (inches(8.5), inches(13.0)),
-                9 | 10 => SheetPrint::A4,
-                _ => return None,
-            })
+        let known = |code: i64| {
+            // Earlier ibisOffice builds used 44 for the double postcard.
+            if code == 44 {
+                Some(SheetPrint::OFUKU_HAGAKI)
+            } else {
+                i32::try_from(code).ok().and_then(SheetPrint::paper_for_excel_code)
+            }
         };
         // A number the table does not know (257, a custom size) prints on the machine's default paper in Excel for
         // Windows (A4 in the Japanese PC's PDF of 151; Excel for the web's was Letter), on A4 in the Mac's.
         print.paper = known(if letter_on_a4 { 9 } else { named.unwrap_or(missing) }).unwrap_or_else(|| if EXCEL_METRICS == ExcelMetrics::Windows { known(missing).unwrap_or((inches(8.5), inches(11.0))) } else { SheetPrint::A4 });
+        print.paper_size_code = named.and_then(|code| i32::try_from(code).ok()).filter(|&code| code > 0);
         print.landscape = attr(setup, "orientation") == Some("landscape");
         print.scale = attr_i64(setup, "scale").filter(|s| (10..=400).contains(s)).unwrap_or(100) as u32;
         print.over_then_down = attr(setup, "pageOrder") == Some("overThenDown");
         print.black_and_white = attr_bool(setup, "blackAndWhite").unwrap_or(false);
         print.draft = attr_bool(setup, "draft").unwrap_or(false);
+        print.print_dpi = ["horizontalDpi", "verticalDpi"].map(|name| {
+            attr(setup, name).and_then(|value| value.parse::<u32>().ok()).filter(|&value| value > 0)
+        });
         print.cell_errors = attr(setup, "errors").map(str::to_string);
         print.first_page_number = attr_i64(setup, "firstPageNumber").map(|n| n.max(0) as u32);
         print.use_first_page_number = attr_bool(setup, "useFirstPageNumber").unwrap_or(false);
         let fit = child(root, "sheetPr").and_then(|p| child(p, "pageSetUpPr")).and_then(|p| attr_bool(p, "fitToPage")).unwrap_or(false);
+        let pages = |name| attr_i64(setup, name).map(|pages| pages.clamp(0, i64::from(SheetPrint::MAX_FIT_PAGES)) as u32);
+        let (width, height) = (pages("fitToWidth"), pages("fitToHeight"));
+        let counts = (width.unwrap_or(1), height.unwrap_or(1));
         if fit {
-            let pages = |name: &str| attr_i64(setup, name).unwrap_or(1).max(0) as u32;
-            print.fit_to = Some((pages("fitToWidth"), pages("fitToHeight")));
+            print.fit_to = Some(counts);
+        } else {
+            if width.is_some() || height.is_some() {
+                print.inactive_fit_to = Some(counts);
+            }
+            // A sheet that names Letter on an A4 printer is laid out in pages of Letter's size and drawn smaller on the A4 paper
+            // (the page's `letter_on_a4`: see `print_sheet`); not when it is fitted to pages (Excel's PDFs: paper1fit prints
+            // as paper9 does).
+            print.letter_on_a4 = letter_on_a4;
         }
         // A sheet that names Letter on an A4 printer is laid out in pages of Letter's size and drawn smaller on the A4 paper (the page's
         // `letter_on_a4`: see `print_sheet`); `letter_on_a4_factor` says whether it is (not when fitted to pages).
@@ -3880,7 +4008,7 @@ mod tests {
                 <tableColumn id="1" name="Name" dataDxfId="2"/>
             </tableColumns>
         </table>"#;
-        let thin_border = Border { line: BorderLine::Thin, color: Rgb::BLACK };
+        let thin_border = Border { line: BorderLine::Thin, color: Rgb::BLACK, color_source: None };
         let dxfs = vec![
             ibis_doc_model::CfStyle { borders: [Some(thin_border), Some(thin_border), Some(thin_border), Some(thin_border)], ..Default::default() },
             ibis_doc_model::CfStyle { borders: [None, None, None, Some(thin_border)], ..Default::default() },
@@ -3905,7 +4033,7 @@ mod tests {
         let mut sheet = Sheet { styles: vec![CellStyle::default()], ..Default::default() };
         let columns: String = (1..=300).map(|i| format!(r#"<tableColumn id="{i}" name="c{i}"/>"#)).collect();
         let plain = format!(r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ref="5:679" displayName="t"><autoFilter ref="5:679"/><tableColumns count="300">{columns}</tableColumns></table>"#);
-        let thin = Border { line: BorderLine::Thin, color: Rgb::BLACK };
+        let thin = Border { line: BorderLine::Thin, color: Rgb::BLACK, color_source: None };
         let dxfs = vec![ibis_doc_model::CfStyle { borders: [Some(thin), Some(thin), Some(thin), Some(thin)], ..Default::default() }];
         let bordered = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ref="2:3" displayName="u" tableBorderDxfId="0"><tableColumns count="2"><tableColumn id="1" name="a"/><tableColumn id="2" name="b"/></tableColumns></table>"#;
         apply_tables(&mut sheet, &[plain.as_str(), bordered], &dxfs);
@@ -4140,7 +4268,10 @@ pub(crate) fn read_protected_ranges(root: Node) -> Vec<ibis_doc_model::Protected
             _ => None,
         };
         let legacy = attr(p, "password").map(str::to_string);
-        Some(ibis_doc_model::ProtectedRange { name, ranges, hash, legacy })
+        Some(ibis_doc_model::ProtectedRange {
+            source_name: attr(p, "name").map(str::to_owned),
+            name, ranges, hash, legacy,
+        })
     }).collect()
 }
 
@@ -4192,7 +4323,7 @@ pub(crate) fn read_workbook_window_hidden(root: Node) -> bool {
     child(root, "bookViews")
         .into_iter()
         .flat_map(|bv| children(bv, "workbookView"))
-        .any(|v| attr(v, "visibility") == Some("hidden"))
+        .any(|v| matches!(attr(v, "visibility"), Some("hidden" | "veryHidden")))
 }
 
 

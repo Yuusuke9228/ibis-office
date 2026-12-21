@@ -29,82 +29,10 @@ fn esc(s: &str) -> String {
     out
 }
 
-/// A column's letters (`AB`) as its index (0-based).
-fn column_index(letters: &str) -> Option<u32> {
-    let mut n = 0u32;
-    for b in letters.bytes() {
-        n = n.checked_mul(26)?.checked_add(u32::from(b - b'A') + 1)?;
-    }
-    n.checked_sub(1)
-}
-
-/// A formula of A1 references (`A2*2`, `SUM($B$1:B3)`, `Sheet2!C4`) in R1C1, for the cell at `row`, `column` (0-based):
-/// a relative row or column as its distance (`R[-1]`, `C[2]`), an absolute one as its number (`R1`, `C3`), the same row or
-/// column as nothing (`RC[-1]`). Text in quotes and the names of functions are left as they are.
+/// Write an A1 formula in SpreadsheetML's R1C1 reference style.
 pub(crate) fn a1_to_r1c1(formula: &str, row: u32, column: u32) -> String {
-    let chars: Vec<char> = formula.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        // Text and quoted sheet names are copied whole.
-        if c == '"' || c == '\'' {
-            let q = c;
-            out.push(c);
-            i += 1;
-            while i < chars.len() {
-                out.push(chars[i]);
-                if chars[i] == q {
-                    if chars.get(i + 1) == Some(&q) {
-                        out.push(q);
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        let word_before = i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '.');
-        if (c == '$' || c.is_ascii_uppercase()) && !word_before {
-            // [$]LETTERS[$]DIGITS, not followed by a letter, a digit, '(' or '!'.
-            let mut j = i;
-            let col_abs = chars.get(j) == Some(&'$');
-            if col_abs {
-                j += 1;
-            }
-            let ls = j;
-            while j < chars.len() && chars[j].is_ascii_uppercase() && j - ls < 3 {
-                j += 1;
-            }
-            let letters: String = chars[ls..j].iter().collect();
-            let row_abs = chars.get(j) == Some(&'$');
-            let mut k = if row_abs { j + 1 } else { j };
-            let ds = k;
-            while k < chars.len() && chars[k].is_ascii_digit() {
-                k += 1;
-            }
-            let digits: String = chars[ds..k].iter().collect();
-            let after_ok = chars.get(k).is_none_or(|n| !(n.is_alphanumeric() || *n == '_' || *n == '(' || *n == '!' || *n == '.'));
-            if !letters.is_empty() && !digits.is_empty() && after_ok
-                && let (Some(col), Ok(r)) = (column_index(&letters), digits.parse::<u32>())
-                && r >= 1
-            {
-                let r = r - 1;
-                let rpart = if row_abs { format!("R{}", r + 1) } else if r == row { "R".to_string() } else { format!("R[{}]", r as i64 - row as i64) };
-                let cpart = if col_abs { format!("C{}", col + 1) } else if col == column { "C".to_string() } else { format!("C[{}]", col as i64 - column as i64) };
-                out.push_str(&rpart);
-                out.push_str(&cpart);
-                i = k;
-                continue;
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
+    ibis_calc::formula::formula_to_r1c1(formula, Some((row, column)))
+        .unwrap_or_else(|| formula.to_owned())
 }
 
 fn color(rgb: Rgb) -> String {
@@ -401,5 +329,6 @@ mod tests {
         assert_eq!(a1_to_r1c1("A2*2", 1, 1), "RC[-1]*2");
         assert_eq!(a1_to_r1c1("SUM($B$1:B3)+LOG10(4)", 1, 1), "SUM(R1C2:R[1]C)+LOG10(4)");
         assert_eq!(a1_to_r1c1("\"A1\"&'My Sheet'!C4", 1, 1), "\"A1\"&'My Sheet'!R[2]C[1]");
+        assert_eq!(a1_to_r1c1("SUM($a:$c,$2:$5)+a2", 1, 1), "SUM(C1:C3,R2:R5)+RC[-1]");
     }
 }

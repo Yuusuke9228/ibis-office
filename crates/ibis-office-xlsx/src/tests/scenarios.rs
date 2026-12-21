@@ -355,6 +355,7 @@ pub(crate) fn ignored() -> Vec<(&'static str, fn())> {
 
 pub(crate) fn all() -> Vec<(&'static str, fn())> {
     let mut all: Vec<(&'static str, fn())> = vec![
+        ("xlsx::vba_inspector_dock_and_reopen", crate::vba_inspector::scenarios::dock_and_reopen_keeps_the_inspector_draft),
         ("xlsx::issue96_hidden_group_box_takes_no_click",issue96_hidden_group_box::hidden_group_box_takes_no_click),
         ("xlsx::sheet_tab_selection_reveals_neighbour",sheet_tab_visibility::selected_tab_reveals_neighbour),
         ("xlsx::sheet_tab_double_click_requires_same_sheet",sheet_tab_visibility::double_click_requires_same_sheet),
@@ -9485,6 +9486,7 @@ fn options006_error_check() {
     s.update(|e, _, cx| {
         let slide = e.current_slide;
         let table = ibis_doc_model::SheetTable {
+            object_name: None,
             name: "SalesTable".into(),
             range: ibis_doc_model::CellRange { first_row: 9, last_row: 12, first_column: 2, last_column: 3 },
             header_rows: 1,
@@ -9528,6 +9530,7 @@ fn options006_error_check() {
             dropdown: true,
             prompt: None,
             error: None,
+            ..Default::default()
         };
         e.run_sheet(vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetValidation { sheet: slide, ranges: rule.ranges.clone(), rule: Some(rule) })], cx);
     });
@@ -11811,7 +11814,7 @@ fn xsc13_border_styles() {
             s.toolbar_menu("borders", line.ooxml());
             s.toolbar_menu("borders", &crate::shell::i18n::text(label));
             s.toolbar_menu("borders", "xlsx.border-bottom");
-            let border = Some(Border { line, color: Rgb(color) });
+            let border = Some(Border { line, color: Rgb(color), color_source: None });
             assert_eq!(style_at(&mut s, &address).bottom, border);
             s.key("cmd-z"); assert_eq!(style_at(&mut s, &address).bottom, None);
             s.key("cmd-shift-z"); assert_eq!(style_at(&mut s, &address).bottom, border);
@@ -16848,6 +16851,7 @@ fn pivot001_table_source() {
     s.update(|e, _, _| {
         let mut wb = e.presentation().workbook.as_deref().cloned().unwrap_or_default();
         wb.names.push(ibis_doc_model::DefinedName {
+            source_index: None,
             name: "売上データ".to_string(),
             sheet: None,
             formula: "ピボット!$J$1:$P$41".to_string(),
@@ -17336,6 +17340,7 @@ fn cf012_databar_negative_and_axis() {
         ranges: vec![ibis_doc_model::CellRange { first_row: 0, last_row: 4, first_column: 0, last_column: 0 }],
         rules: vec![ibis_doc_model::CfRule {
             kind: ibis_doc_model::CfKind::DataBar {
+                show_value: true,
                 min: ibis_doc_model::CfValue { kind: "min".into(), value: None, gte: true },
                 max: ibis_doc_model::CfValue { kind: "max".into(), value: None, gte: true },
                 color: ibis_doc_model::Rgb(0x00FF00),
@@ -17794,6 +17799,7 @@ fn view016_custom_views_register_show_delete_and_table_exclusion() {
     s.update(|e, _, cx| {
         let slide = e.current_slide;
         let table = ibis_doc_model::SheetTable {
+            object_name: None,
             name: "Table1".into(),
             range: ibis_doc_model::CellRange {
                 first_row: 0,
@@ -19665,6 +19671,7 @@ fn file013_compatibility_check() {
 
     // (B) テーブル（Table）を追加 (Minor loss)
     let table = ibis_doc_model::SheetTable {
+        object_name: None,
         name: "SalesTable".into(),
         range: ibis_doc_model::CellRange { first_row: 2, last_row: 5, first_column: 0, last_column: 1 },
         header_rows: 1,
@@ -24686,7 +24693,7 @@ fn mark_as_final_infobar() {
     let mark = |s: &mut Scenario| {
         s.update(|e, _, _| {
             let mut properties = e.presentation().workbook.as_deref().unwrap().properties.clone();
-            properties.custom.push(CustomProperty { name: "_MarkAsFinal".into(), value: CustomPropertyValue::Bool(true) });
+            properties.custom.push(CustomProperty { name: "_MarkAsFinal".into(), value: CustomPropertyValue::Bool(true), link_target: None });
             e.document.execute(vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetDocumentProperties(properties))]).unwrap();
         });
     };
@@ -25486,7 +25493,7 @@ fn sheet012_paste_special_dialog_and_options() {
     // G1 に太枠罫線（Thick）を設定
     s.click_cell("G1");
     s.update(|e, _, cx| {
-        let border = Some(ibis_doc_model::Border { line: ibis_doc_model::BorderLine::Thick, color: ibis_doc_model::Rgb(0x000000) });
+        let border = Some(ibis_doc_model::Border { line: ibis_doc_model::BorderLine::Thick, color: ibis_doc_model::Rgb(0x000000), color_source: None });
         e.format_cells(ibis_doc_model::StyleChange::Border(ibis_doc_model::Edge::Top, border), cx);
     });
     // E1（背景色あり、罫線なし）をコピーし、G1 に AllExceptBorders を適用
@@ -27920,6 +27927,7 @@ fn options001_format_as_table_find_select_and_scale_to_fit() {
                         dropdown: false,
                         prompt: None,
                         error: Some(("stop".into(), String::new(), String::new())),
+                        ..Default::default()
                     }),
                 }),
             ])
@@ -29130,6 +29138,7 @@ fn cf019_validation015_audit005_context_menus_and_quick_actions() {
             formula2: Some("100".into()),
             prompt: None,
             error: Some(("stop".into(), String::new(), String::new())),
+            ..Default::default()
         };
         e.run_sheet(
             vec![ibis_doc_model::Command::Sheet(ibis_doc_model::SheetCommand::SetValidation {
@@ -29157,19 +29166,13 @@ fn cf019_validation015_audit005_context_menus_and_quick_actions() {
     });
     assert_eq!(i5_max.as_deref(), Some("200"));
 
-    // 右クリックメニュー「同じ入力規則のセルを選択」で I2:I5 を包含する範囲が選択されることを確認
+    // I4 has no validation and must stay outside the selection.
     s.click_cell("I2");
     call_cell(&mut s, "xlsx.cell-validation-select-same");
-    let sel_range = s.with(|e, _| e.selected_range());
-    assert_eq!(
-        sel_range,
-        Some(ibis_doc_model::CellRange {
-            first_row: 1,
-            last_row: 4,
-            first_column: 8,
-            last_column: 8,
-        })
-    );
+    assert_eq!(s.with(|e, _| e.selected_ranges()), [
+        ibis_doc_model::CellRange { first_row: 1, last_row: 2, first_column: 8, last_column: 8 },
+        ibis_doc_model::CellRange { first_row: 4, last_row: 4, first_column: 8, last_column: 8 },
+    ]);
 
     // I3 (col=8, row=2) に範囲外の数式値 =500 を設定し、A1 から「次の無効データへジャンプ」を実行
     s.update(|e, _, cx| {

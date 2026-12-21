@@ -39,7 +39,7 @@ pub fn set_named_grid(workbook: &mut Workbook, index: usize, columns: u32, rows:
     let rows = rows.clamp(1, MAX_GRID_ROWS);
     let Some(sheet_name) = workbook.sheets.get(index).map(|s| s.name.clone()) else { return };
     workbook.names.retain(|n| !(n.name.eq_ignore_ascii_case(GRID_NAME) && n.sheet == Some(index)));
-    workbook.names.push(DefinedName { name: GRID_NAME.into(), sheet: Some(index), formula: grid_formula(&sheet_name, columns, rows), hidden: true });
+    workbook.names.push(DefinedName { source_index: None, name: GRID_NAME.into(), sheet: Some(index), formula: grid_formula(&sheet_name, columns, rows), hidden: true });
 }
 
 #[cfg(test)]

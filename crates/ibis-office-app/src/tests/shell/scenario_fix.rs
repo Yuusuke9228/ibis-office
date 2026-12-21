@@ -4032,6 +4032,7 @@ fn fix_xlsx_sec021_accessibility_check() {
             if let ibis_doc_model::ShapeKind::Sheet(sheet_arc) = &mut shape.kind {
                 let sheet = std::sync::Arc::make_mut(sheet_arc);
                 sheet.tables.push(ibis_doc_model::sheet::SheetTable {
+                    object_name: None,
                     name: "Table_NoHeader".into(),
                     range: ibis_doc_model::sheet::CellRange {
                         first_row: 10,
@@ -4068,6 +4069,7 @@ fn fix_xlsx_sec021_accessibility_check() {
                     target: Some("https://example.com".into()),
                     location: None,
                     tooltip: None,
+                    display: None,
                 });
                 break;
             }

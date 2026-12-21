@@ -112,7 +112,7 @@ impl BaseEditor {
             let range = CellRange { first_row: row, first_column: column, last_row: row, last_column: column };
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges: vec![range], change: StyleChange::NumberFormat(code) }));
         }
-        if let Err(err) = self.document.execute(commands) {
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             log::warn!("auto function rejected: {err}");
         }
         cx.notify();

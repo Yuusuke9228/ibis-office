@@ -591,6 +591,7 @@ pub(crate) fn write_dynamic_workbook(
         sheet.frozen = Some((0, 1));
         if last_row > 0 && headers.len() > 1 {
             sheet.auto_filter = Some(AutoFilter {
+                buttons: Default::default(),
                 range: CellRange {
                     first_row: 0,
                     first_column: 0,

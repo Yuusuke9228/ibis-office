@@ -48,6 +48,16 @@ fn width_chars(size: Emu, digit: f64) -> f64 {
 pub(crate) fn write_sizes(doc: &mut XmlDocument, old: &Sheet, new: &Sheet, digit: f64) -> Result<(), Error> {
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
     let prefix = prefix_of(doc, root);
+    let default_changed = old.default_column != new.default_column;
+    if default_changed {
+        let format = doc.child(root, "sheetFormatPr").unwrap_or_else(|| {
+            let format = detached(doc, &format!("{prefix}sheetFormatPr"));
+            place(doc, root, format, &["cols", "sheetData"]);
+            doc.set_attr(format, "defaultRowHeight", &number(new.default_row as f64 / EMU_PER_POINT as f64));
+            format
+        });
+        doc.set_attr(format, "defaultColWidth", &number(width_chars(new.default_column, digit)));
+    }
     // Columns: runs of changed columns with the same new width. Every change the user made is saved (a width fixed by hand with
     // `customWidth`, one fitted to the contents, a column hidden or shown again) except a width the sheet chose by itself (a number
     // entered wider than the column), so the file opens with that column as it was (as Excel's); a fixed width given back to the sheet
@@ -60,6 +70,11 @@ pub(crate) fn write_sizes(doc: &mut XmlDocument, old: &Sheet, new: &Sheet, digit
         }
         let w = new.columns[c as usize];
         let (fixed, was_fixed) = (new.custom_columns.contains(&c), old.custom_columns.contains(&c));
+        if default_changed && !fixed && !was_fixed && !old.column_chars.contains_key(&c)
+            && old.columns[c as usize] == old.default_column && w == new.default_column
+        {
+            continue;
+        }
         let changed = old.columns[c as usize] != w || fixed != was_fixed;
         if !changed || (w != 0 && new.widened_columns.contains(&c) && !was_fixed) {
             continue;
@@ -424,11 +439,11 @@ pub(crate) fn write_validations(doc: &mut XmlDocument, rules: &[ibis_doc_model::
         if r.kind == "list" && !r.dropdown {
             doc.set_attr(v, "showDropDown", "1");
         }
-        if r.prompt.is_some() {
-            doc.set_attr(v, "showInputMessage", "1");
+        if r.shows_prompt() || r.hide_prompt {
+            doc.set_attr(v, "showInputMessage", if r.hide_prompt { "0" } else { "1" });
         }
-        if r.error.is_some() {
-            doc.set_attr(v, "showErrorMessage", "1");
+        if r.shows_error() || r.hide_error {
+            doc.set_attr(v, "showErrorMessage", if r.hide_error { "0" } else { "1" });
         }
         if let Some((_, title, text)) = &r.error {
             if !title.is_empty() {
@@ -466,6 +481,30 @@ pub(crate) fn write_validations(doc: &mut XmlDocument, rules: &[ibis_doc_model::
 /// Outline levels (グループ化): `row/@outlineLevel` (rows made if need be),
 /// `col/@outlineLevel` (col elements split as for widths), and
 /// `sheetFormatPr/@outlineLevelRow`・`@outlineLevelCol`.
+pub(crate) fn write_outline_position(doc: &mut XmlDocument, old: &Sheet, new: &Sheet) -> Result<(), Error> {
+    let root = doc.root_element().ok_or_else(|| Error::new("シートが空です"))?;
+    let prefix = prefix_of(doc, root);
+    let properties = if let Some(properties) = doc.child(root, "sheetPr") {
+        properties
+    } else {
+        doc.insert_element(root, 0, &format!("{prefix}sheetPr"))
+    };
+    let outline = if let Some(outline) = doc.child(properties, "outlinePr") {
+        outline
+    } else {
+        let index = doc.children(properties).iter().position(|&node| doc.local_name(node) == "pageSetUpPr")
+            .unwrap_or_else(|| doc.children(properties).len());
+        doc.insert_element(properties, index, &format!("{prefix}outlinePr"))
+    };
+    if old.outline_summary_below != new.outline_summary_below {
+        doc.set_attr(outline, "summaryBelow", if new.outline_summary_below { "1" } else { "0" });
+    }
+    if old.outline_summary_right != new.outline_summary_right {
+        doc.set_attr(outline, "summaryRight", if new.outline_summary_right { "1" } else { "0" });
+    }
+    Ok(())
+}
+
 pub(crate) fn write_outline(doc: &mut XmlDocument, old: &Sheet, new: &Sheet, digit: f64) -> Result<(), Error> {
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
     let prefix = prefix_of(doc, root);
@@ -591,6 +630,71 @@ pub(crate) fn write_outline(doc: &mut XmlDocument, old: &Sheet, new: &Sheet, dig
     Ok(())
 }
 
+/// Excel places the collapsed marker on the summary row that follows a
+/// group of hidden detail rows. Recompute markers when linked consolidation
+/// creates or expands a group, preserving unrelated outline attributes.
+pub(crate) fn write_consolidation_outline(doc: &mut XmlDocument, old: &Sheet, new: &Sheet) {
+    use std::collections::BTreeSet;
+
+    fn summaries(sheet: &Sheet) -> BTreeSet<u32> {
+        if !sheet.data_consolidate.as_ref().is_some_and(|settings| settings.link) {
+            return BTreeSet::new();
+        }
+        let mut result = BTreeSet::new();
+        let mut hidden = true;
+        for (&row, &level) in &sheet.outline_rows {
+            if level == 0 {
+                continue;
+            }
+            hidden &= sheet.rows.get(row as usize) == Some(&0);
+            let next = row + 1;
+            if sheet.outline_rows.get(&next).copied().unwrap_or(0) == 0 {
+                if hidden && (next as usize) < sheet.rows.len() {
+                    result.insert(next + 1);
+                }
+                hidden = true;
+            }
+        }
+        result
+    }
+
+    let old = summaries(old);
+    let new = summaries(new);
+    if old == new {
+        return;
+    }
+    let Some(data) = doc.root_element().and_then(|root| doc.child(root, "sheetData")) else { return };
+    let changed: Vec<_> = doc.children_named(data, "row").filter_map(|row| {
+        let number = doc.attr(row, "r")?.parse::<u32>().ok()?;
+        (old.contains(&number) != new.contains(&number)).then(|| (row, new.contains(&number)))
+    }).collect();
+    for (row, collapsed) in changed {
+        if collapsed {
+            doc.set_attr(row, "collapsed", "1");
+        } else {
+            doc.remove_attr(row, "collapsed");
+        }
+    }
+    let prefix = prefix_of(doc, data);
+    for &number in new.difference(&old) {
+        let rows = doc.children_named(data, "row");
+        let next = rows.filter_map(|row| Some((doc.attr(row, "r")?.parse::<u32>().ok()?, row)))
+            .find(|&(index, _)| index >= number);
+        if next.is_some_and(|(index, _)| index == number) {
+            continue;
+        }
+        let summary = detached(doc, &format!("{prefix}row"));
+        doc.set_attr(summary, "r", &number.to_string());
+        doc.set_attr(summary, "collapsed", "1");
+        if let Some((_, next)) = next {
+            doc.insert_before(next, summary);
+        } else {
+            let at = doc.children(data).len();
+            doc.insert(data, at, summary);
+        }
+    }
+}
+
 /// Print settings: `pageMargins`, `pageSetup` (paper, orientation, scale
 /// or fit to pages), `sheetPr/pageSetUpPr/@fitToPage`, `printOptions`
 /// (centred) and `rowBreaks`/`colBreaks`, as the model has them.
@@ -645,18 +749,7 @@ pub(crate) fn write_print(doc: &mut XmlDocument, print: &ibis_doc_model::SheetPr
     doc.set_attr(m, "header", &inches(print.header_margin));
     doc.set_attr(m, "footer", &inches(print.footer_margin));
     let setup = element(doc, "pageSetup");
-    let mm = |e: Emu| (e as f64 / 36_000.0).round() as i64;
-    let paper = match (mm(print.paper.0), mm(print.paper.1)) {
-        (216, 279) | (279, 216) => 1,
-        (216, 356) | (356, 216) => 5,
-        (297, 420) | (420, 297) => 8,
-        (148, 210) | (210, 148) => 11,
-        (257, 364) | (364, 257) => 12,
-        (182, 257) | (257, 182) => 13,
-        (100, 148) | (148, 100) => 43,
-        (200, 148) | (148, 200) => 44,
-        _ => 9,
-    };
+    let paper = print.excel_paper_code().unwrap_or(9);
     doc.set_attr(setup, "paperSize", &paper.to_string());
     doc.set_attr(setup, "orientation", if print.landscape { "landscape" } else { "portrait" });
     if print.scale != 100 {
@@ -664,7 +757,7 @@ pub(crate) fn write_print(doc: &mut XmlDocument, print: &ibis_doc_model::SheetPr
     } else {
         doc.remove_attr(setup, "scale");
     }
-    match print.fit_to {
+    match print.fit_to.or(print.inactive_fit_to) {
         Some((w, h)) => {
             doc.set_attr(setup, "fitToWidth", &w.to_string());
             doc.set_attr(setup, "fitToHeight", &h.to_string());
@@ -688,6 +781,13 @@ pub(crate) fn write_print(doc: &mut XmlDocument, print: &ibis_doc_model::SheetPr
         doc.set_attr(setup, "draft", "1");
     } else {
         doc.remove_attr(setup, "draft");
+    }
+    for (attribute, dpi) in ["horizontalDpi", "verticalDpi"].into_iter().zip(print.print_dpi) {
+        if let Some(dpi) = dpi {
+            doc.set_attr(setup, attribute, &dpi.to_string());
+        } else {
+            doc.remove_attr(setup, attribute);
+        }
     }
     if let Some(errors) = &print.cell_errors {
         doc.set_attr(setup, "errors", errors);
@@ -1055,7 +1155,7 @@ pub(crate) fn write_page_break_preview(doc: &mut XmlDocument, mode: Option<&str>
 }
 
 /// `sheetPr/tabColor` (first in sheetPr), or none.
-pub(crate) fn write_tab_color(doc: &mut XmlDocument, color: Option<ibis_doc_model::Rgb>) -> Result<(), Error> {
+pub(crate) fn write_tab_color(doc: &mut XmlDocument, color: Option<ibis_doc_model::Rgb>, index: Option<u8>) -> Result<(), Error> {
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
     let prefix = prefix_of(doc, root);
     let sheet_pr = match doc.child(root, "sheetPr") {
@@ -1074,7 +1174,11 @@ pub(crate) fn write_tab_color(doc: &mut XmlDocument, color: Option<ibis_doc_mode
     }
     if let Some(c) = color {
         let e = detached(doc, &format!("{prefix}tabColor"));
-        doc.set_attr(e, "rgb", &format!("FF{:06X}", c.0 & 0xFFFFFF));
+        if let Some(i) = index {
+            doc.set_attr(e, "indexed", &(u16::from(i) + 7).to_string());
+        } else {
+            doc.set_attr(e, "rgb", &format!("FF{:06X}", c.0 & 0xFFFFFF));
+        }
         doc.insert(sheet_pr, 0, e);
     }
     Ok(())
@@ -1119,7 +1223,30 @@ pub(crate) fn write_outline_summary(doc: &mut XmlDocument, above: bool, left: bo
 }
 
 /// The sheet's `dataConsolidate`, or none.
-pub(crate) fn write_data_consolidate(doc: &mut XmlDocument, consolidate: Option<&ibis_doc_model::DataConsolidate>) -> Result<(), Error> {
+pub(crate) fn write_data_consolidate(
+    package: &mut ibis_ooxml::Package,
+    part: &str,
+    consolidate: Option<&ibis_doc_model::DataConsolidate>,
+    books: &[ibis_doc_model::ExternalBook],
+) -> Result<(), Error> {
+    const LINK_PATH: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath";
+    const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let mut external_ids = std::collections::HashMap::new();
+    for source in consolidate.into_iter().flat_map(|settings| &settings.data_refs) {
+        let Some(reference) = ibis_doc_model::sheet_command::consolidation_external_reference(source) else { continue };
+        let name = reference.book.as_deref().unwrap_or_default();
+        let Some(book) = books.iter().find(|book| !book.broken && book.name.eq_ignore_ascii_case(name)) else {
+            return Err(Error::new(format!("Missing consolidation workbook {name}")));
+        };
+        let previous = package.relationships(part)?.into_iter()
+            .find(|rel| rel.kind == LINK_PATH && rel.external && rel.target == book.path);
+        let id = match previous {
+            Some(rel) => rel.id,
+            None => package.add_relationship(part, LINK_PATH, &book.path, true)?,
+        };
+        external_ids.insert(source, (reference.first, id));
+    }
+    let doc = package.xml_mut(part)?;
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
     let prefix = prefix_of(doc, root);
     if let Some(old) = doc.child(root, "dataConsolidate") {
@@ -1142,7 +1269,20 @@ pub(crate) fn write_data_consolidate(doc: &mut XmlDocument, consolidate: Option<
         doc.set_attr(refs, "count", &c.data_refs.len().to_string());
         for r in &c.data_refs {
             let item = detached(doc, &format!("{prefix}dataRef"));
-            doc.set_attr(item, "ref", r);
+            if let Some((sheet, id)) = external_ids.get(r) {
+                let (_, address) = r.rsplit_once('!').ok_or_else(|| Error::new("Invalid consolidation reference"))?;
+                doc.set_attr(item, "xmlns:r", REL_NS);
+                doc.set_attr(item, "r:id", id);
+                doc.set_attr(item, "sheet", sheet);
+                doc.set_attr(item, "ref", &address.replace('$', ""));
+            } else if let Some((sheet, address)) = r.rsplit_once('!') {
+                let name = sheet.strip_prefix('\'').and_then(|name| name.strip_suffix('\''))
+                    .map_or_else(|| sheet.to_owned(), |name| name.replace("''", "'"));
+                doc.set_attr(item, "sheet", &name);
+                doc.set_attr(item, "ref", &address.replace('$', ""));
+            } else {
+                doc.set_attr(item, "ref", r);
+            }
             let n = doc.children(refs).len();
             doc.insert(refs, n, item);
         }
@@ -1178,16 +1318,34 @@ pub(crate) fn fill_auto_filter(doc: &mut XmlDocument, e: NodeId, f: &ibis_doc_mo
     let r = f.range;
     doc.set_attr(e, "ref", &format!("{}:{}", cell_name(r.first_column, r.first_row), cell_name(r.last_column, r.last_row)));
     // In column order, as Excel writes them.
-    let mut columns: Vec<&(u32, ColumnFilter)> = f.columns.iter().collect();
-    columns.sort_by_key(|(c, _)| *c);
+    let mut columns: std::collections::BTreeMap<_, _> =
+        f.columns.iter().map(|(column, filter)| (*column, Some(filter))).collect();
+    for &column in f.buttons.keys() {
+        columns.entry(column).or_insert(None);
+    }
     let element = |doc: &mut XmlDocument, name: &str| detached(doc, &format!("{prefix}{name}"));
     let append = |doc: &mut XmlDocument, parent: NodeId, child: NodeId| {
         let n = doc.children(parent).len();
         doc.insert(parent, n, child);
     };
     for (column, filter) in columns {
+        if !(r.first_column..=r.last_column).contains(&column) {
+            continue;
+        }
         let fc = element(doc, "filterColumn");
         doc.set_attr(fc, "colId", &(column - r.first_column).to_string());
+        if let Some(button) = f.buttons.get(&column) {
+            if button.hidden {
+                doc.set_attr(fc, "hiddenButton", "1");
+            }
+            if button.suppressed {
+                doc.set_attr(fc, "showButton", "0");
+            }
+        }
+        let Some(filter) = filter else {
+            append(doc, e, fc);
+            continue;
+        };
         let inner = match filter {
             ColumnFilter::Values(values) | ColumnFilter::Dates { values, .. } => {
                 let list = element(doc, "filters");
@@ -1252,7 +1410,7 @@ pub(crate) fn fill_auto_filter(doc: &mut XmlDocument, e: NodeId, f: &ibis_doc_mo
             }
             ColumnFilter::Color { cell, .. } => {
                 let c = element(doc, "colorFilter");
-                if let Some(id) = colors.get(column) {
+                if let Some(id) = colors.get(&column) {
                     doc.set_attr(c, "dxfId", &id.to_string());
                 }
                 if !*cell {
@@ -1314,6 +1472,141 @@ pub(crate) fn conditional_origins(old: &[ibis_doc_model::ConditionalFormat], new
     }).collect()
 }
 
+const CONDITIONAL_FORMATS_EXTENSION: &str = "{78C0D931-6437-407D-A8EE-F0AAD7539E65}";
+const CONDITIONAL_RULE_ID_EXTENSION: &str = "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}";
+const X14_NAMESPACE: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+
+fn append_xml(doc: &mut XmlDocument, parent: NodeId, name: &str) -> NodeId {
+    let node = detached(doc, name);
+    doc.insert(parent, doc.children(parent).len(), node);
+    node
+}
+
+fn detach_icon_set_rule(doc: &mut XmlDocument, root: NodeId, rule: NodeId) -> Result<(), Error> {
+    const STANDARD: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let old = doc.child(rule, "iconSet").filter(|&node| doc.namespace(node) == Some(STANDARD))
+        .ok_or_else(|| Error::new("元のアイコンセットがありません"))?;
+    let links: Vec<_> = doc.child(rule, "extLst").into_iter()
+        .flat_map(|list| doc.children_named(list, "ext"))
+        .filter(|&external| doc.attr(external, "uri") == Some(CONDITIONAL_RULE_ID_EXTENSION))
+        .filter_map(|external| doc.child(external, "id").filter(|&node| doc.namespace(node) == Some(X14_NAMESPACE))
+            .map(|node| (external, doc.text(node))))
+        .collect();
+    if let [(link, id)] = links.as_slice() {
+        let linked: Vec<_> = doc.child(root, "extLst").into_iter()
+            .flat_map(|list| doc.descendants(list))
+            .filter(|&node| doc.local_name(node) == "cfRule" && doc.namespace(node) == Some(X14_NAMESPACE))
+            .filter(|&node| doc.attr(node, "id").is_some_and(|current| current.eq_ignore_ascii_case(id.trim())))
+            .collect();
+        let [mate] = linked.as_slice() else { return Err(Error::new("拡張アイコンセットのIDが一意ではありません")); };
+        if doc.attr(*mate, "type") != Some("iconSet") {
+            return Err(Error::new("別形式の規則を参照するアイコンセットは更新できません"));
+        }
+        let group = doc.parent(*mate);
+        doc.detach(*mate);
+        if let Some(group) = group.filter(|&node| doc.children_named(node, "cfRule").next().is_none()) {
+            doc.detach(group);
+        }
+        doc.detach(*link);
+    } else if !links.is_empty() {
+        return Err(Error::new("複数の拡張を参照するアイコンセットは更新できません"));
+    }
+    doc.detach(old);
+    Ok(())
+}
+
+fn write_icon_set_rule(doc: &mut XmlDocument, root: NodeId, rule: NodeId, prefix: &str, sqref: &str, kind: &ibis_doc_model::CfKind) -> Result<(), Error> {
+    let ibis_doc_model::CfKind::IconSet { set, values, show_value, reverse, custom, icons } = kind else {
+        return Err(Error::new("アイコンセットの規則が必要です"));
+    };
+    let fallback = match set.as_str() {
+        "3Stars" => "3Symbols2",
+        "3Triangles" => "3Arrows",
+        "5Boxes" => "5Rating",
+        set => set,
+    };
+    let attributes = |doc: &mut XmlDocument, node, set: &str| {
+        doc.set_attr(node, "iconSet", set);
+        if *reverse { doc.set_attr(node, "reverse", "1"); }
+        if !show_value { doc.set_attr(node, "showValue", "0"); }
+    };
+    let standard = detached(doc, &format!("{prefix}iconSet"));
+    if let Some(extensions) = doc.child(rule, "extLst") {
+        doc.insert_before(extensions, standard);
+    } else {
+        doc.insert(rule, doc.children(rule).len(), standard);
+    }
+    attributes(doc, standard, fallback);
+    for value in values {
+        let threshold = append_xml(doc, standard, &format!("{prefix}cfvo"));
+        doc.set_attr(threshold, "type", &value.kind);
+        if let Some(text) = &value.value {
+            doc.set_attr(threshold, "val", &ibis_calc::formula::to_file(text));
+        }
+        if !value.gte { doc.set_attr(threshold, "gte", "0"); }
+    }
+    if !custom && icons.is_empty() && set == fallback {
+        return Ok(());
+    }
+    let extensions = doc.child(root, "extLst")
+        .unwrap_or_else(|| append_xml(doc, root, &format!("{prefix}extLst")));
+    let formats = doc.children_named(extensions, "ext")
+        .find_map(|extension| doc.child(extension, "conditionalFormattings")
+            .filter(|&node| doc.namespace(node) == Some(X14_NAMESPACE)));
+    let formats = formats.unwrap_or_else(|| {
+        let extension = append_xml(doc, extensions, &format!("{prefix}ext"));
+        doc.set_attr(extension, "uri", CONDITIONAL_FORMATS_EXTENSION);
+        let formats = append_xml(doc, extension, "x14:conditionalFormattings");
+        doc.set_attr(formats, "xmlns:x14", X14_NAMESPACE);
+        formats
+    });
+    let used: std::collections::HashSet<_> = doc.children_named(formats, "conditionalFormatting")
+        .flat_map(|group| doc.children_named(group, "cfRule"))
+        .filter_map(|rule| doc.attr(rule, "id").map(str::to_ascii_uppercase))
+        .collect();
+    let id = (1..=used.len() + 1).map(|index| format!("{{43DDE43C-78AC-42EB-9DC6-{index:012X}}}"))
+        .find(|candidate| !used.contains(candidate))
+        .expect("there are more ID candidates than used IDs");
+    let group = append_xml(doc, formats, "x14:conditionalFormatting");
+    doc.set_attr(group, "xmlns:x14", X14_NAMESPACE);
+    doc.set_attr(group, "xmlns:xm", "http://schemas.microsoft.com/office/excel/2006/main");
+    let extended_rule = append_xml(doc, group, "x14:cfRule");
+    doc.set_attr(extended_rule, "id", &id);
+    doc.set_attr(extended_rule, "type", "iconSet");
+    let extended = append_xml(doc, extended_rule, "x14:iconSet");
+    attributes(doc, extended, set);
+    if *custom { doc.set_attr(extended, "custom", "1"); }
+    for value in values {
+        let threshold = append_xml(doc, extended, "x14:cfvo");
+        doc.set_attr(threshold, "type", &value.kind);
+        if !value.gte { doc.set_attr(threshold, "gte", "0"); }
+        if let Some(text) = &value.value {
+            let formula = append_xml(doc, threshold, "xm:f");
+            doc.set_text(formula, &ibis_calc::formula::to_file(text));
+        }
+    }
+    for point in 0..values.len() {
+        if !custom && icons.is_empty() { break; }
+        let (name, id) = match icons.get(point).and_then(Option::as_ref) {
+            Some(icon) if !icon.is_no_icon() => (icon.set.as_str(), icon.id as usize),
+            Some(_) => ("NoIcons", 0),
+            None => (set.as_str(), point),
+        };
+        let icon = append_xml(doc, extended, "x14:cfIcon");
+        doc.set_attr(icon, "iconSet", name);
+        doc.set_attr(icon, "iconId", &id.to_string());
+    }
+    let ranges = append_xml(doc, group, "xm:sqref");
+    doc.set_text(ranges, sqref);
+    let list = doc.child(rule, "extLst").unwrap_or_else(|| append_xml(doc, rule, &format!("{prefix}extLst")));
+    let extension = append_xml(doc, list, &format!("{prefix}ext"));
+    doc.set_attr(extension, "uri", CONDITIONAL_RULE_ID_EXTENSION);
+    let link = append_xml(doc, extension, "x14:id");
+    doc.set_attr(link, "xmlns:x14", X14_NAMESPACE);
+    doc.set_text(link, &id);
+    Ok(())
+}
+
 /// `conditionalFormatting` elements written again (after `mergeCells`),
 /// each rule with its `dxfId` from `ids`.
 pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_model::ConditionalFormat], formats: &[ibis_doc_model::ConditionalFormat], ids: &[Vec<Option<u32>>]) -> Result<(), Error> {
@@ -1360,6 +1653,16 @@ pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_m
             if rules.len()!=f.rules.len() || rules.len()!=old_formats[i].rules.len() { return Err(Error::new("条件付き書式の元規則数が異なります")); }
             doc.set_attr(cf,"sqref",&f.ranges.iter().map(text).collect::<Vec<_>>().join(" "));
             for (((node,old),new),id) in rules.into_iter().zip(&old_formats[i].rules).zip(&f.rules).zip(rule_ids) {
+                if matches!((&old.kind, &new.kind), (CfKind::IconSet { .. }, CfKind::IconSet { .. })) {
+                    let sqref = f.ranges.iter().map(text).collect::<Vec<_>>().join(" ");
+                    if old.kind != new.kind || old_formats[i].ranges != f.ranges {
+                        detach_icon_set_rule(doc, root, node)?;
+                        write_icon_set_rule(doc, root, node, &prefix, &sqref, &new.kind)?;
+                    }
+                    doc.set_attr(node, "priority", &new.priority.max(1).to_string());
+                    if new.stop { doc.set_attr(node, "stopIfTrue", "1"); } else { doc.remove_attr(node, "stopIfTrue"); }
+                    continue;
+                }
                 let expected=match old.kind {CfKind::Expression(_)=>"expression",CfKind::CellIs {..}=>"cellIs",_=>return Err(Error::new("この種類の条件付き書式更新は未対応です"))};
                 if doc.attr(node,"type")!=Some(expected) {return Err(Error::new("元の種類を変換する条件付き書式更新は未対応です"));}
                 let (kind,operator,formulas)=match &new.kind {CfKind::Expression(s)=>("expression",None,vec![s.as_str()]),CfKind::CellIs {operator,formulas}=>("cellIs",Some(operator.as_str()),formulas.iter().map(String::as_str).collect()),_=>return Err(Error::new("この種類の条件付き書式更新は未対応です"))};
@@ -1463,8 +1766,11 @@ pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_m
                         doc.set_attr(x, "rgb", &rgb(*c));
                     }
                 }
-                CfKind::DataBar { min, max, color, gradient, negative_color, axis_color, axis_position, min_length, max_length, border_color, negative_border_color, direction } => {
+                CfKind::DataBar { show_value, min, max, color, gradient, negative_color, axis_color, axis_position, min_length, max_length, border_color, negative_border_color, direction } => {
                     let db = add(doc, e, "dataBar");
+                    if !show_value {
+                        doc.set_attr(db, "showValue", "0");
+                    }
                     if let Some(min_l) = min_length {
                         doc.set_attr(db, "minLength", &min_l.to_string());
                     }
@@ -1478,6 +1784,9 @@ pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_m
 
                     if !gradient || negative_color.is_some() || axis_color.is_some() || axis_position.is_some() || border_color.is_some() || *direction != ibis_doc_model::DataBarDirection::Context {
                         let mut x14_attrs = String::new();
+                        if !show_value {
+                            x14_attrs.push_str(r#" showValue="0""#);
+                        }
                         if !gradient {
                             x14_attrs.push_str(r#" gradient="0""#);
                         }
@@ -1529,64 +1838,9 @@ pub(crate) fn write_conditional(doc: &mut XmlDocument, old_formats: &[ibis_doc_m
                         }
                     }
                 }
-                CfKind::IconSet { set, values, reverse, show_value, custom, icons } => {
-                    let is = add(doc, e, "iconSet");
-                    doc.set_attr(is, "iconSet", set);
-                    if *reverse {
-                        doc.set_attr(is, "reverse", "1");
-                    }
-                    if !show_value {
-                        doc.set_attr(is, "showValue", "0");
-                    }
-                    if *custom {
-                        doc.set_attr(is, "custom", "1");
-                    }
-                    for v in values {
-                        cfvo(doc, is, v);
-                    }
-
-                    if *custom || !icons.is_empty() {
-                        let ext_lst = add(doc, e, "extLst");
-                        let ext = add(doc, ext_lst, "ext");
-                        doc.set_attr(ext, "uri", "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}");
-                        let x14_is = add(doc, ext, "x14:iconSet");
-                        doc.set_attr(x14_is, "xmlns:x14", "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main");
-                        doc.set_attr(x14_is, "xmlns:xm", "http://schemas.microsoft.com/office/excel/2006/main");
-                        doc.set_attr(x14_is, "iconSet", set);
-                        if *custom {
-                            doc.set_attr(x14_is, "custom", "1");
-                        }
-                        if *reverse {
-                            doc.set_attr(x14_is, "reverse", "1");
-                        }
-                        if !show_value {
-                            doc.set_attr(x14_is, "showValue", "0");
-                        }
-                        for v in values {
-                            let x14_cfvo = add(doc, x14_is, "x14:cfvo");
-                            let k = if v.kind == "min" { "autoMin" } else if v.kind == "max" { "autoMax" } else { &v.kind };
-                            doc.set_attr(x14_cfvo, "type", k);
-                            if let Some(val) = &v.value {
-                                let xm_f = add(doc, x14_cfvo, "xm:f");
-                                doc.set_text(xm_f, val);
-                            }
-                        }
-                        for opt_icon in icons {
-                            let cf_icon = add(doc, x14_is, "x14:cfIcon");
-                            if let Some(icon) = opt_icon {
-                                if icon.is_no_icon() {
-                                    doc.set_attr(cf_icon, "iconSet", "NoIcon");
-                                    doc.set_attr(cf_icon, "iconId", "-1");
-                                } else {
-                                    doc.set_attr(cf_icon, "iconSet", &icon.set);
-                                    doc.set_attr(cf_icon, "iconId", &icon.id.to_string());
-                                }
-                            } else {
-                                doc.set_attr(cf_icon, "iconSet", "NoIcon");
-                                doc.set_attr(cf_icon, "iconId", "-1");
-                            }
-                        }
-                    }
+                CfKind::IconSet { .. } => {
+                    let sqref = f.ranges.iter().map(text).collect::<Vec<_>>().join(" ");
+                    write_icon_set_rule(doc, root, e, &prefix, &sqref, &r.kind)?;
                 }
                 _ => {}
             }
@@ -1649,39 +1903,92 @@ pub(crate) fn write_protection(doc: &mut XmlDocument, protection: Option<&ibis_d
 }
 
 /// 範囲の編集の許可: `protectedRanges` as the model has it, or none.
-pub(crate) fn write_protected_ranges(doc: &mut XmlDocument, protected_ranges: &[ibis_doc_model::ProtectedRange]) -> Result<(), Error> {
+pub(crate) fn write_protected_ranges(
+    doc: &mut XmlDocument,
+    previous: &[ibis_doc_model::ProtectedRange],
+    current: &[ibis_doc_model::ProtectedRange],
+) -> Result<(), Error> {
     let root = doc.root_element().ok_or_else(|| Error::new("シートの XML が空です"))?;
-    if let Some(old) = doc.child(root, "protectedRanges") {
-        doc.detach(old);
-    }
-    if protected_ranges.is_empty() { return Ok(()); }
     let prefix = prefix_of(doc, root);
-    let e = detached(doc, &format!("{prefix}protectedRanges"));
-    for pr in protected_ranges {
-        let node = detached(doc, &format!("{prefix}protectedRange"));
-        doc.set_attr(node, "name", &pr.name);
-        let sqref: Vec<String> = pr.ranges.iter().map(|r| {
-            if r.first_row == r.last_row && r.first_column == r.last_column {
-                ibis_doc_model::cell_name(r.first_column, r.first_row)
-            } else {
-                format!("{}:{}", ibis_doc_model::cell_name(r.first_column, r.first_row), ibis_doc_model::cell_name(r.last_column, r.last_row))
-            }
-        }).collect();
-        doc.set_attr(node, "sqref", &sqref.join(" "));
-        if let Some(h) = &pr.hash {
-            doc.set_attr(node, "algorithmName", &h.algorithm);
-            doc.set_attr(node, "hashValue", &h.hash);
-            doc.set_attr(node, "saltValue", &h.salt);
-            doc.set_attr(node, "spinCount", &h.spin_count.to_string());
-        } else if let Some(legacy) = &pr.legacy {
-            doc.set_attr(node, "password", legacy);
+    let group = if let Some(group) = doc.child(root, "protectedRanges") {
+        group
+    } else if current.is_empty() {
+        return Ok(());
+    } else {
+        let group = detached(doc, &format!("{prefix}protectedRanges"));
+        let after = ["scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr", "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing", "legacyDrawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"];
+        place(doc, root, group, &after);
+        group
+    };
+    let mut original = std::collections::BTreeMap::new();
+    for child in doc.children_named(group, "protectedRange") {
+        if let Some(title) = doc.attr(child, "name")
+            && original.insert(title.to_owned(), child).is_some()
+        {
+            return Err(Error::new("重複した保護範囲のタイトルがあります"));
         }
-        let n = doc.children(e).len();
-        doc.insert(e, n, node);
     }
-    let after = ["scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr", "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing", "legacyDrawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"];
-    place(doc, root, e, &after);
+    let modeled: std::collections::BTreeSet<_> =
+        previous.iter().filter_map(|range| range.source_name.as_deref()).collect();
+    if current.iter().any(|range| original.contains_key(&range.name) && !modeled.contains(range.name.as_str())) {
+        return Err(Error::new("元のファイルとの保護範囲のタイトルが重複しています"));
+    }
+    let mut wanted = Vec::with_capacity(current.len());
+    for range in current {
+        let source = range.source_name.as_deref();
+        let was = source.and_then(|name| previous.iter().find(|old| old.source_name.as_deref() == Some(name)));
+        let existing = source.and_then(|name| original.remove(name));
+        if was.is_some() && existing.is_none() {
+            return Err(Error::new("元の保護範囲が見つかりません"));
+        }
+        let node = existing.unwrap_or_else(|| detached(doc, &format!("{prefix}protectedRange")));
+        if was != Some(range) || existing.is_none() {
+            write_protected_range(doc, node, range);
+        }
+        // Moving the original XML element retains user permissions and extensions the model doesn't expose.
+        wanted.push(node);
+    }
+    for (title, node) in original {
+        if modeled.contains(title.as_str()) {
+            doc.detach(node);
+        }
+    }
+    for node in wanted {
+        doc.detach(node);
+        doc.insert(group, doc.children(group).len(), node);
+    }
+    if doc.elements(group).next().is_none() {
+        doc.detach(group);
+    }
     Ok(())
+}
+
+fn write_protected_range(
+    doc: &mut XmlDocument,
+    node: NodeId,
+    range: &ibis_doc_model::ProtectedRange,
+) {
+    doc.set_attr(node, "name", &range.name);
+    let sqref = range.ranges.iter().map(|area| {
+        let first = ibis_doc_model::cell_name(area.first_column, area.first_row);
+        if area.first_row == area.last_row && area.first_column == area.last_column {
+            first
+        } else {
+            format!("{first}:{}", ibis_doc_model::cell_name(area.last_column, area.last_row))
+        }
+    }).collect::<Vec<_>>();
+    doc.set_attr(node, "sqref", &sqref.join(" "));
+    for field in ["algorithmName", "hashValue", "saltValue", "spinCount", "password"] {
+        doc.remove_attr(node, field);
+    }
+    if let Some(hash) = &range.hash {
+        doc.set_attr(node, "algorithmName", &hash.algorithm);
+        doc.set_attr(node, "hashValue", &hash.hash);
+        doc.set_attr(node, "saltValue", &hash.salt);
+        doc.set_attr(node, "spinCount", &hash.spin_count.to_string());
+    } else if let Some(legacy) = &range.legacy {
+        doc.set_attr(node, "password", legacy);
+    }
 }
 
 /// シナリオの登録と管理: `scenarios` as the model has it, or none.

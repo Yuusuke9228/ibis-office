@@ -754,6 +754,7 @@ fn materialize_native_chart(
                         .map(|rgb| Fill::Solid(Color::opaque(rgb)))
                         .unwrap_or(Fill::None);
                     Series {
+                        literal_categories: None,
                         name: name.clone(),
                         categories: spec.categories.clone(),
                         values: values.clone(),
@@ -779,6 +780,7 @@ fn materialize_native_chart(
                 .collect();
             let temp_chart = Chart {
                 groups: vec![ChartGroup {
+                    line_markers: None,
                     kind: ChartType::Bar {
                         horizontal: spec.horizontal,
                         gap_width: 150,

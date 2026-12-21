@@ -141,6 +141,7 @@ struct Recalc<'b> {
     formulas: RefCell<Formulas>,
     results: RefCell<HashMap<CellId, (CellValue, bool)>>,
     spills: RefCell<HashMap<CellId, (usize, usize, Vec<CellValue>)>>,
+    legacy_arrays: RefCell<HashMap<CellId, (usize, usize, Vec<CellValue>)>>,
     in_progress: RefCell<HashSet<CellId>>,
     iter_values: RefCell<HashMap<CellId, CellValue>>,
     cache: RefCell<HashMap<String, Option<Arc<Expr>>>>,
@@ -158,6 +159,38 @@ struct Recalc<'b> {
 }
 
 impl Recalc<'_> {
+    fn new(
+        dirty: HashSet<CellId>,
+        parsed: HashMap<CellId, Option<Arc<Expr>>>,
+        cache: HashMap<String, Option<Arc<Expr>>>,
+    ) -> Self {
+        Self {
+            dirty,
+            formulas: RefCell::new(Formulas { parsed }),
+            results: RefCell::new(HashMap::new()),
+            spills: RefCell::new(HashMap::new()),
+            legacy_arrays: RefCell::new(HashMap::new()),
+            in_progress: RefCell::new(HashSet::new()),
+            iter_values: RefCell::new(HashMap::new()),
+            cache: RefCell::new(cache),
+            arrays: RefCell::new(HashMap::new()),
+            spill_version: std::cell::Cell::new(0),
+            cycle_detected: std::cell::Cell::new(false),
+            tainted: RefCell::new(HashSet::new()),
+            read_tainted: std::cell::Cell::new(false),
+            _book: std::marker::PhantomData,
+            images: Default::default(),
+        }
+    }
+
+    fn evaluated_cell(&self, book: &dyn Book, cell: CellId) -> Recalculated {
+        let (value, unsupported) = self.calculate(book, cell);
+        let spill = self.spills.borrow().get(&cell).cloned()
+            .or_else(|| self.legacy_arrays.borrow().get(&cell).cloned());
+        let image = self.images.borrow().get(&cell).cloned();
+        Recalculated { cell, value, unsupported, spill, image }
+    }
+
     fn expr(&self, book: &dyn Book, cell: CellId) -> Option<Arc<Expr>> {
         if let Some(e) = self.formulas.borrow().parsed.get(&cell) {
             return e.clone();
@@ -176,6 +209,8 @@ impl Recalc<'_> {
                 self.in_progress.borrow_mut().insert(cell);
                 let prev_cycle = self.cycle_detected.replace(false);
                 let mut ctx = Ctx::new(book, self, cell.0, cell.1, cell.2);
+                let is_legacy_array = book.legacy_array(cell.0, cell.1, cell.2);
+                ctx.in_array_context = is_legacy_array;
                 let prev_read = self.read_tainted.replace(false);
                 let v = ctx.eval(&expr);
                 let read = self.read_tainted.replace(prev_read);
@@ -190,12 +225,16 @@ impl Recalc<'_> {
                 // A reference that goes to the bottom of the sheet (`A.:A`: the leading blanks trimmed, the end not) has no room to spill from a
                 // cell below the first row: #SPILL! (Excel: ROWS(A.:A) is 1048574, the formula in E21 is #SPILL!; GitHub issue #258).
                 let v = if is_dynamic && ctx.spill_overflows_the_sheet(&v) { crate::eval::Value::Error(CellError::Spill) } else { v };
-                if is_dynamic
+                if (is_dynamic || is_legacy_array)
                     && !ctx.aborted
                     && let Some(spill) = ctx.spill_result(&v)
                 {
-                    self.spills.borrow_mut().insert(cell, spill);
-                    self.spill_version.set(self.spill_version.get() + 1);
+                    if is_legacy_array {
+                        self.legacy_arrays.borrow_mut().insert(cell, spill);
+                    } else {
+                        self.spills.borrow_mut().insert(cell, spill);
+                        self.spill_version.set(self.spill_version.get() + 1);
+                    }
                 }
                 let value = if had_cycle && !book.iterate() {
                     CellValue::Number(0.0)
@@ -614,6 +653,11 @@ impl DependencyIndex {
 
     /// Identify dirty formula cells affected by `changed` cells.
     pub fn find_dirty(&self, changed: &[CellId]) -> HashSet<CellId> {
+        self.find_dependents(changed, true)
+    }
+
+    /// A spill discovered mid-pass does not start a new volatile calculation.
+    pub fn find_dependents(&self, changed: &[CellId], include_volatile: bool) -> HashSet<CellId> {
         if self.parsed.is_empty() {
             return HashSet::new();
         }
@@ -622,7 +666,7 @@ impl DependencyIndex {
             return dirty;
         }
         let mut frontier: Vec<CellId> = changed.to_vec();
-        let mut first_round = true;
+        let mut first_round = include_volatile;
 
         while !frontier.is_empty() {
             let mut next = Vec::new();
@@ -684,7 +728,7 @@ impl DependencyIndex {
     /// Calculate again what depends on `changed` cells using the precomputed index.
     pub fn recalculate(&self, book: &dyn Book, changed: &[CellId]) -> Vec<Recalculated> {
         let dirty = self.find_dirty(changed);
-        self.recalculate_set(book, dirty)
+        self.recalculate_set(book, dirty, None)
     }
 
     /// Calculate exactly `cells` (each after the cells it refers to), not what
@@ -692,7 +736,7 @@ impl DependencyIndex {
     /// of the book being as the file has it.
     pub fn calculate_only(&self, book: &dyn Book, cells: &[CellId]) -> Vec<Recalculated> {
         let dirty: HashSet<CellId> = cells.iter().copied().filter(|c| self.parsed.contains_key(c)).collect();
-        self.recalculate_set(book, dirty)
+        self.recalculate_set(book, dirty, None)
     }
 
     /// The groups of `cells` that depend on each other (a lone cell, or the cells of a cycle), each after the groups it refers to, and the
@@ -736,31 +780,176 @@ impl DependencyIndex {
         self.dirty_sccs(&dirty).1
     }
 
-    fn recalculate_set(&self, book: &dyn Book, dirty: HashSet<CellId>) -> Vec<Recalculated> {
+    /// For a manual edit, calculate the edited formulas and return the other
+    /// affected cells as pending without publishing new values for them.
+    pub fn recalculate_edited_formulas(
+        &self,
+        book: &dyn Book,
+        changed: &[CellId],
+    ) -> (Vec<Recalculated>, Vec<CellId>) {
+        let dirty = self.find_dirty(changed);
+        let mut edited: Vec<_> = changed.iter().copied().filter(|cell| dirty.contains(cell)).collect();
+        edited.sort_unstable();
+        edited.dedup();
+        let mut pending: Vec<_> = dirty.iter().copied()
+            .filter(|cell| edited.binary_search(cell).is_err())
+            .collect();
+        pending.sort_unstable();
+        let results = if edited.is_empty() {
+            Vec::new()
+        } else {
+            self.recalculate_set(book, dirty, Some(edited))
+        };
+        (results, pending)
+    }
+
+    fn precedents(
+        &self,
+        ordered: &std::collections::BTreeSet<CellId>,
+        mut worklist: Vec<CellId>,
+        restricted: bool,
+    ) -> HashMap<CellId, Vec<CellId>> {
+        let mut adj: HashMap<CellId, Vec<CellId>> = HashMap::with_capacity(worklist.len());
+        while let Some(cell) = worklist.pop() {
+            if adj.contains_key(&cell) {
+                continue;
+            }
+            let mut neighbors = Vec::new();
+            if let Some(d) = self.deps.get(&cell) {
+                for &(s0, s1, r0, c0, r1, c1) in &d.areas {
+                    for sheet in s0..=s1.min(sheet_count_hint(ordered)) {
+                        for &other in ordered.range((sheet, r0, 0)..=(sheet, r1, u32::MAX)) {
+                            if (c0..=c1).contains(&other.2) {
+                                neighbors.push(other);
+                            }
+                        }
+                    }
+                }
+                neighbors.sort_unstable();
+                neighbors.dedup();
+            }
+            if restricted {
+                worklist.extend(neighbors.iter().copied());
+            }
+            adj.insert(cell, neighbors);
+        }
+        adj
+    }
+
+    /// Group externally evaluated formulas so completed results are visible
+    /// to later callers. Ordinary formulas between them do not add a pass.
+    /// An external cycle cannot be resolved by a single evaluation per cell.
+    pub fn external_passes(&self, inputs: &[CellId], include_dependents: bool) -> Option<Vec<usize>> {
+        self.external_schedule(inputs, include_dependents)?.into_iter()
+            .map(|(level, cycle)| cycle.is_none().then_some(level)).collect()
+    }
+
+    /// Return the dependency level and the identity of each cyclic component.
+    /// Independent components at the same depth must converge independently.
+    pub fn external_schedule(&self, inputs: &[CellId], include_dependents: bool) -> Option<Vec<(usize, Option<usize>)>> {
+        self.external_schedule_with_peers(inputs, include_dependents, |_, _, _| {})
+    }
+
+    /// Report native cells in the same strongly connected component as a
+    /// supplied formula. Native bridges outside a cycle stay engine-owned.
+    pub fn external_schedule_with_peers(
+        &self, inputs: &[CellId], include_dependents: bool,
+        peer: impl FnMut(CellId, usize, usize),
+    ) -> Option<Vec<(usize, Option<usize>)>> {
+        self.external_array_schedule(inputs, include_dependents, &[], peer)
+    }
+
+    /// Map reads of published array children back to their formula anchor.
+    /// Children are dependencies, never independent iteration participants.
+    pub fn external_array_schedule(
+        &self, inputs: &[CellId], include_dependents: bool, children: &[(CellId, CellId)],
+        mut peer: impl FnMut(CellId, usize, usize),
+    ) -> Option<Vec<(usize, Option<usize>)>> {
+        let external: HashSet<_> = inputs.iter().copied().collect();
+        let mut ordered: std::collections::BTreeSet<_> = external.iter().copied().collect();
+        let mut owners = HashMap::with_capacity(children.len());
+        for &(child, anchor) in children {
+            if !external.contains(&anchor) || external.contains(&child) || owners.insert(child, anchor).is_some() {
+                return None;
+            }
+            ordered.insert(child);
+        }
+        if include_dependents {
+            if children.is_empty() {
+                ordered.extend(self.find_dirty(inputs));
+            } else {
+                ordered.extend(self.find_dirty(&ordered.iter().copied().collect::<Vec<_>>()));
+            }
+        }
+        let mut adj = self.precedents(&ordered, inputs.to_vec(), true);
+        if !owners.is_empty() {
+            for deps in adj.values_mut() {
+                for dep in deps.iter_mut() {
+                    if let Some(&owner) = owners.get(dep) {
+                        *dep = owner;
+                    }
+                }
+                deps.sort_unstable();
+                deps.dedup();
+            }
+        }
+        let mut passes = HashMap::new();
+        let mut cycles = HashMap::new();
+        for (id, group) in find_sccs(inputs, &adj).into_iter().enumerate() {
+            let supplied = group.iter().any(|cell| external.contains(cell));
+            if supplied && (group.len() > 1 || adj[&group[0]].contains(&group[0])) {
+                cycles.extend(group.iter().map(|&cell| (cell, id)));
+            }
+            let level = group.iter()
+                .flat_map(|cell| adj[cell].iter())
+                .filter_map(|dep| passes.get(dep).copied())
+                .max().unwrap_or(0_usize);
+            if supplied && include_dependents && group.len() > 1 {
+                for &cell in &group {
+                    if !external.contains(&cell) {
+                        peer(cell, level, id);
+                    }
+                }
+            }
+            for cell in group {
+                passes.insert(cell, level + usize::from(supplied));
+            }
+        }
+        inputs.iter().map(|cell| Some((passes.get(cell)?.checked_sub(1)?, cycles.get(cell).copied()))).collect()
+    }
+
+    fn recalculate_set(
+        &self,
+        book: &dyn Book,
+        dirty: HashSet<CellId>,
+        edited: Option<Vec<CellId>>,
+    ) -> Vec<Recalculated> {
         if dirty.is_empty() {
             return Vec::new();
         }
 
-        let recalc = Recalc {
-            dirty: dirty.clone(),
-            formulas: RefCell::new(Formulas { parsed: self.parsed.clone() }),
-            results: RefCell::new(HashMap::new()),
-            spills: RefCell::new(HashMap::new()),
-            in_progress: RefCell::new(HashSet::new()),
-            iter_values: RefCell::new(HashMap::new()),
-            cache: RefCell::new(self.ast_cache.clone()),
-            arrays: RefCell::new(HashMap::new()),
-            spill_version: std::cell::Cell::new(0),
-            cycle_detected: std::cell::Cell::new(false),
-            tainted: RefCell::new(HashSet::new()),
-            read_tainted: std::cell::Cell::new(false),
-            _book: std::marker::PhantomData,
-            images: Default::default(),
+        // A dirty spill can change cells outside the static dependency graph.
+        // Retain full calculation order for spills and iterative dynamic
+        // references so edited formulas see the same unpublished values.
+        let restricted = edited.is_some() && !dirty.iter().any(|&(sheet, row, column)| {
+            book.dynamic(sheet, row, column) || book.legacy_array(sheet, row, column)
+                || book.iterate() && self.deps.get(&(sheet, row, column)).is_some_and(|deps| deps.volatile)
+        });
+        let ordered: std::collections::BTreeSet<CellId> = dirty.iter().copied().collect();
+        let worklist = if restricted {
+            edited.as_ref().unwrap().clone()
+        } else {
+            ordered.iter().copied().collect()
         };
+        let recalc = Recalc::new(dirty, self.parsed.clone(), self.ast_cache.clone());
 
-        let mut dirty_cells: Vec<CellId> = dirty.iter().copied().collect();
-        dirty_cells.sort();
-        let (adj, sccs) = self.dirty_sccs(&dirty_cells);
+        // An edited formula may read dirty precedents. Include only the
+        // necessary graph in the ordinary manual case, retaining SCC handling.
+        let adj = self.precedents(&ordered, worklist, restricted);
+        let mut dirty_cells: Vec<_> = adj.keys().copied().collect();
+        dirty_cells.sort_unstable();
+
+        let sccs = find_sccs(&dirty_cells, &adj);
 
         for mut scc in sccs {
             scc.sort();
@@ -819,18 +1008,29 @@ impl DependencyIndex {
             }
         }
 
-        let mut cells: Vec<CellId> = recalc.dirty.iter().copied().collect();
-        cells.sort();
-        cells
+        edited.unwrap_or(dirty_cells)
             .into_iter()
-            .map(|cell| {
-                let (value, unsupported) = recalc.calculate(book, cell);
-                let spill = recalc.spills.borrow().get(&cell).cloned();
-                let image = recalc.images.borrow().get(&cell).cloned();
-                Recalculated { cell, value, unsupported, spill, image }
-            })
+            .map(|cell| recalc.evaluated_cell(book, cell))
             .collect()
     }
+}
+
+/// Calculate selected formulas in sheet, row and column order. A formula
+/// reads new results only from cells already visited by this calculation.
+pub fn calculate_row_major(book: &dyn Book, cells: &[CellId]) -> Vec<Recalculated> {
+    let mut recalc = Recalc::new(HashSet::new(), HashMap::new(), HashMap::new());
+    let ordered: std::collections::BTreeSet<_> = cells.iter().copied().collect();
+    let mut results = Vec::with_capacity(ordered.len());
+    for cell in ordered {
+        if book.formula(cell.0, cell.1, cell.2).is_none() {
+            continue;
+        }
+        recalc.dirty.insert(cell);
+        results.push(recalc.evaluated_cell(book, cell));
+        // Arrays made during this step may include cells just recalculated.
+        recalc.arrays.get_mut().clear();
+    }
+    results
 }
 
 /// Calculate again what depends on the `changed` cells (whose new values
@@ -853,6 +1053,14 @@ pub fn evaluate(book: &dyn Book, cell: CellId, formula: &str) -> (CellValue, boo
         }
         Err(_) => (CellValue::Error(CellError::Name), false),
     }
+}
+
+/// Resolve a reference-producing expression without materializing its cells.
+pub fn evaluate_area(book: &dyn Book, cell: CellId, expr: &Expr) -> Option<Area> {
+    let mut ctx = Ctx::new(book, &crate::eval::Stored, cell.0, cell.1, cell.2);
+    let crate::eval::Value::Ref(areas) = ctx.eval(expr) else { return None };
+    let [area] = areas.as_slice() else { return None };
+    (!ctx.unsupported && !ctx.aborted && area.sheet == area.last_sheet).then_some(*area)
 }
 
 /// The values a formula gives for a cell, as a list (a range's or an array's values row by row; one value as

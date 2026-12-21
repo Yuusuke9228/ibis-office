@@ -108,8 +108,15 @@ struct Palette {
 }
 
 impl Palette {
-    fn new() -> Self {
-        Self { colors: crate::xls::DEFAULT_PALETTE.to_vec(), used: vec![false; 56] }
+    fn new(imported: Option<&[ibis_doc_model::Rgb; 56]>) -> Self {
+        let default = &crate::xls::DEFAULT_PALETTE;
+        match imported {
+            Some(palette) => Self {
+                colors: palette.iter().map(|color| color.0).collect(),
+                used: palette.iter().zip(default).map(|(color, &standard)| color.0 != standard).collect(),
+            },
+            None => Self { colors: default.to_vec(), used: vec![false; 56] },
+        }
     }
 
     /// The colour number (8 to 63) of `rgb`: the palette's own, or one of its colours changed to it.
@@ -207,8 +214,8 @@ struct Book {
 const FIRST_XF: u16 = 15;
 
 impl Book {
-    fn new(default: &CellStyle) -> Self {
-        let mut b = Self { default_font: default.font.clone().unwrap_or_else(|| "Arial".into()), fonts: Vec::new(), font_index: HashMap::new(), formats: Vec::new(), xfs: Vec::new(), xf_index: HashMap::new(), palette: Palette::new() };
+    fn new(default: &CellStyle, palette: Option<&[ibis_doc_model::Rgb; 56]>) -> Self {
+        let mut b = Self { default_font: default.font.clone().unwrap_or_else(|| "Arial".into()), fonts: Vec::new(), font_index: HashMap::new(), formats: Vec::new(), xfs: Vec::new(), xf_index: HashMap::new(), palette: Palette::new(palette) };
         // The default font is the first (BIFF8 numbers the fonts 0 to 3, then from 5: it is also used for 1 to 3).
         let key = b.font_key(default);
         b.font_index.insert(key.clone(), 0);
@@ -302,7 +309,10 @@ impl Book {
         // All attributes are this format's own (number, font, alignment, borders, pattern, protection).
         x.push(0xFC);
         let side = |b: &Option<ibis_doc_model::Border>| b.as_ref().map(|b| border_style(b.line)).unwrap_or(0);
-        let icv = |b: &Option<ibis_doc_model::Border>, pal: &mut Palette| b.as_ref().map(|b| pal.index(b.color.0)).unwrap_or(0);
+        let icv = |b: &Option<ibis_doc_model::Border>, pal: &mut Palette| b.as_ref().map(|b| match b.color_source {
+            Some(ibis_doc_model::BorderColor::Indexed { index, tint: 0, .. }) => u16::from(index),
+            _ => pal.index(b.color.0),
+        }).unwrap_or(0);
         let borders = u16::from(side(&st.left)) | u16::from(side(&st.right)) << 4 | u16::from(side(&st.top)) << 8 | u16::from(side(&st.bottom)) << 12;
         x.extend(borders.to_le_bytes());
         let (l, r) = (icv(&st.left, &mut self.palette), icv(&st.right, &mut self.palette));
@@ -310,7 +320,7 @@ impl Book {
         x.extend((l | r << 7 | diag).to_le_bytes());
         let (t, b) = (icv(&st.top, &mut self.palette), icv(&st.bottom, &mut self.palette));
         let diagonal = st.diagonal_up.as_ref().or(st.diagonal_down.as_ref());
-        let (dc, dg) = diagonal.map(|d| (self.palette.index(d.color.0), border_style(d.line))).unwrap_or((0, 0));
+        let (dc, dg) = diagonal.map(|d| (icv(&Some(*d), &mut self.palette), border_style(d.line))).unwrap_or((0, 0));
         // The fill: a solid colour, or a pattern of two.
         let (fls, fore, back) = match (&st.pattern, st.fill) {
             (Some((name, fg, bg)), _) if pattern_number(name) > 0 => (pattern_number(name), self.palette.index(fg.0), self.palette.index(bg.0)),
@@ -583,13 +593,25 @@ fn sheet_stream(shared: &mut Shared, number: u16, sheet: &Sheet, pictures: &Pict
         o.rec(id, &(sheet.print.margins[k] as f64 / 914_400.0).to_le_bytes());
     }
     let mut setup = Vec::new();
-    setup.extend(paper_code(sheet.print.paper).to_le_bytes());
+    let paper = sheet.print.excel_paper_code().and_then(|code| u16::try_from(code).ok())
+        .unwrap_or_else(|| paper_code(sheet.print.paper));
+    setup.extend(paper.to_le_bytes());
     setup.extend((sheet.print.scale.clamp(10, 400) as u16).to_le_bytes());
     setup.extend((sheet.print.first_page_number.unwrap_or(1) as u16).to_le_bytes());
-    let (fw, fh) = sheet.print.fit_to.unwrap_or((1, 1));
-    setup.extend((fw as u16).to_le_bytes());
-    setup.extend((fh as u16).to_le_bytes());
-    let grbit: u16 = (if sheet.print.landscape { 0x2 } else { 0 }) | 0x4 | (if sheet.print.black_and_white { 0x8 } else { 0 }) | (if sheet.print.draft { 0x10 } else { 0 }) | (if sheet.print.use_first_page_number { 0x80 } else { 0 });
+    let (fw, fh) = sheet.print.fit_page_counts();
+    let page_count = |pages: u32| pages.min(ibis_doc_model::SheetPrint::MAX_FIT_PAGES) as u16;
+    setup.extend(page_count(fw).to_le_bytes());
+    setup.extend(page_count(fh).to_le_bytes());
+    let explicit_layout = sheet.print.scale != 100
+        || sheet.print.paper_size_code.is_some()
+        || sheet.print.paper != ibis_doc_model::SheetPrint::A4
+        || sheet.print.landscape;
+    // BIFF ignores the scale, paper and orientation when fNoPls is set.
+    let grbit = u16::from(!sheet.print.landscape) << 1
+        | u16::from(!explicit_layout) << 2
+        | u16::from(sheet.print.black_and_white) << 3
+        | u16::from(sheet.print.draft) << 4
+        | u16::from(sheet.print.use_first_page_number) << 7;
     setup.extend(grbit.to_le_bytes());
     setup.extend(600u16.to_le_bytes());
     setup.extend(600u16.to_le_bytes());
@@ -919,7 +941,7 @@ pub fn write_report(presentation: &Presentation) -> Result<(Vec<u8>, Report), Er
         drawings: Vec::new(),
         blips: Vec::new(),
         digit: crate::xlsx::EXCEL_METRICS.digit_pt(default_style.font.as_deref(), default_style.font_size as f64 / 100.0),
-        book: Book::new(&default_style),
+        book: Book::new(&default_style, workbook.legacy_palette.as_ref()),
         strings: Strings::default(),
         refs: Refs { sheets: sheets.iter().enumerate().map(|(i, s)| (s.0.to_lowercase(), i as u16)).collect(), names: HashMap::new(), xti: Vec::new() },
         report: Report::default(),

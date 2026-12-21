@@ -251,7 +251,7 @@ impl BaseEditor {
             let t = &sheet.tables[index];
             let filter = match t.filter {
                 Some(_) => None,
-                None => Some(AutoFilter { range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() }),
+                None => Some(AutoFilter { buttons: Default::default(), range: CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range }, columns: Vec::new() }),
             };
             if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetTableFilter { sheet: slide, index, filter })]) {
                 log::warn!("filter rejected: {err}");
@@ -268,7 +268,7 @@ impl BaseEditor {
                         None => return,
                     },
                 };
-                Some(AutoFilter { range, columns: Vec::new() })
+                Some(AutoFilter { buttons: Default::default(), range, columns: Vec::new() })
             }
         };
         if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetAutoFilter { sheet: slide, filter })]) {
@@ -420,7 +420,7 @@ impl BaseEditor {
         let Some(f) = self.target_filter(target) else { return };
         let Some((_, sheet)) = self.current_sheet() else { return };
         // The rows the other columns' filters leave, as Excel lists them.
-        let others = AutoFilter { range: f.range, columns: f.columns.iter().filter(|(c, _)| *c != column).cloned().collect() };
+        let others = AutoFilter { buttons: Default::default(), range: f.range, columns: f.columns.iter().filter(|(c, _)| *c != column).cloned().collect() };
         let hidden_by_others = ibis_doc_model::sheet_command::filtered_rows(sheet, &others, d1904);
         let last = f.range.last_row.min(sheet.rows.len().saturating_sub(1) as u32);
         let rows: Vec<u32> = ((f.range.first_row + 1)..=last).filter(|r| !hidden_by_others.contains(r)).collect();
@@ -613,7 +613,7 @@ impl BaseEditor {
         let (Some(f), Some((_, sheet))) = (self.target_filter(target), self.current_sheet()) else { return HashSet::new() };
         let mut columns: Vec<(u32, ColumnFilter)> = f.columns.iter().filter(|(c, _)| *c != column).cloned().collect();
         columns.extend(condition.map(|x| (column, x.clone())));
-        let hidden = ibis_doc_model::sheet_command::filtered_rows(sheet, &AutoFilter { range: f.range, columns }, self.book_date1904());
+        let hidden = ibis_doc_model::sheet_command::filtered_rows(sheet, &AutoFilter { buttons: Default::default(), range: f.range, columns }, self.book_date1904());
         let last = f.range.last_row.min(sheet.rows.len().saturating_sub(1) as u32);
         ((f.range.first_row + 1)..=last).filter(|r| !hidden.contains(r)).map(|r| sheet.cell(r, column).map_or(String::new(), |c| c.text.clone())).collect()
     }

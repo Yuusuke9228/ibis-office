@@ -299,6 +299,7 @@ pub(crate) fn write_changes<'a>(package: &mut Package, map: &SourceMap, baseline
             custom_props.push(ibis_doc_model::CustomProperty {
                 name: format!("_FontSub_{target}"),
                 value: ibis_doc_model::CustomPropertyValue::Text(sub.clone()),
+                link_target: None,
             });
         }
         super::docx::write_custom_properties(package, &custom_props, current.mark_as_final)?;
@@ -786,7 +787,7 @@ pub(crate) fn write_changes<'a>(package: &mut Package, map: &SourceMap, baseline
 
 /// `noChangeAspect` of the locks next to `c_nv_pr` (`cNvPr` of a shape):
 /// set, or taken away (an empty locks element goes too).
-fn write_aspect_lock(doc: &mut XmlDocument, c_nv_pr: NodeId, locked: bool) {
+pub(super) fn write_aspect_lock(doc: &mut XmlDocument, c_nv_pr: NodeId, locked: bool) {
     let Some(parent) = doc.parent(c_nv_pr) else { return };
     let Some(props) = doc.elements(parent).find(|&n| doc.local_name(n).starts_with("cNv") && doc.local_name(n) != "cNvPr") else { return };
     let existing = doc.elements(props).find(|&n| doc.local_name(n).ends_with("Locks"));
@@ -803,6 +804,7 @@ fn write_aspect_lock(doc: &mut XmlDocument, c_nv_pr: NodeId, locked: bool) {
                 "cNvPicPr" => "picLocks",
                 "cNvGraphicFramePr" => "graphicFrameLocks",
                 "cNvCxnSpPr" => "cxnSpLocks",
+                "cNvGrpSpPr" => "grpSpLocks",
                 _ => "spLocks",
             };
             let prefix = doc.lookup_prefix(props, "http://schemas.openxmlformats.org/drawingml/2006/main").map(|p| format!("{p}:")).unwrap_or_default();
@@ -1091,7 +1093,7 @@ fn write_slide_list<'a>(
                 if original.layout != slide.layout || original.background != slide.background {
                     return Err(unsupported("複製したスライドのレイアウト・背景の変更"));
                 }
-                copy_slide_part(package, &source.part, &part)?;
+                copy_part_tree(package, None, &source.part, &part)?;
                 targets[index] = Target { part: part.clone(), lookup: Some(source.part.clone()), old: &original.shapes, old_groups: &original.groups, old_layout: None };
             }
             None => {
@@ -1265,12 +1267,12 @@ fn owned_kind(kind: &str) -> bool {
     )
 }
 
-/// Copy slide part `from` to `to`, with its relationships: notes, charts
-/// and the like copied, pictures and the layout shared.
-fn copy_slide_part(package: &mut Package, from: &str, to: &str) -> Result<(), Error> {
+/// Copy a part and its owned relationships. A pristine source may be supplied
+/// when the source part has already been changed in the output package.
+pub(super) fn copy_part_tree(package: &mut Package, source: Option<&Package>, from: &str, to: &str) -> Result<(), Error> {
     let mut copies: HashMap<String, String> = HashMap::new();
     copies.insert(from.to_string(), to.to_string());
-    copy_part(package, from, to, &mut copies)
+    copy_part(package, source, from, to, &mut copies)
 }
 
 /// Part `from` copied to a new part named like it, with the parts only it relates to (a chart's style, colors, workbook) copied too.
@@ -1278,7 +1280,7 @@ pub(crate) fn copy_owned_part(package: &mut Package, from: &str) -> Result<Strin
     let to = next_part_name(package, from);
     let mut copies: HashMap<String, String> = HashMap::new();
     copies.insert(from.to_string(), to.clone());
-    copy_part(package, from, &to, &mut copies)?;
+    copy_part(package, None, from, &to, &mut copies)?;
     Ok(to)
 }
 
@@ -1286,19 +1288,19 @@ pub(crate) fn copy_owned_part(package: &mut Package, from: &str) -> Result<Strin
 /// Targets of owned relationships are copied too (once, by `copies`); a
 /// relationship back to a part being copied points to its copy.
 // limit-ok: walks the parts of a package that `Package::read` checked
-fn copy_part(package: &mut Package, from: &str, to: &str, copies: &mut HashMap<String, String>) -> Result<(), Error> {
-    let bytes = package.read(from)?;
+fn copy_part(package: &mut Package, source: Option<&Package>, from: &str, to: &str, copies: &mut HashMap<String, String>) -> Result<(), Error> {
+    let input = source.unwrap_or(package);
+    let bytes = input.read(from)?;
+    let content_type = input.content_type(from)?;
+    let rels = relationships_part(from);
+    let relationships = input.contains(&rels).then(|| input.xml(&rels)).transpose()?;
     package.set_bytes(to, bytes);
-    if let Some(ct) = package.content_type(from)?
+    if let Some(ct) = content_type
         && package.content_type(to)?.as_deref() != Some(ct.as_str())
     {
         package.set_override(to, &ct)?;
     }
-    let rels = relationships_part(from);
-    if !package.contains(&rels) {
-        return Ok(());
-    }
-    let mut doc = package.xml(&rels)?;
+    let Some(mut doc) = relationships else { return Ok(()) };
     let root = doc.root_element().ok_or_else(|| Error::new(format!("{rels} が空です")))?;
     let entries: Vec<NodeId> = doc.children_named(root, "Relationship").collect();
     for r in entries {
@@ -1309,10 +1311,10 @@ fn copy_part(package: &mut Package, from: &str, to: &str, copies: &mut HashMap<S
         let target_part = resolve(dir_of(from), &target);
         let copy = match copies.get(&target_part) {
             Some(copy) => copy.clone(),
-            None if owned_kind(&kind) && package.contains(&target_part) => {
+            None if owned_kind(&kind) && source.unwrap_or(package).contains(&target_part) => {
                 let copy = next_part_name(package, &target_part);
                 copies.insert(target_part.clone(), copy.clone());
-                copy_part(package, &target_part, &copy, copies)?;
+                copy_part(package, source, &target_part, &copy, copies)?;
                 copy
             }
             None => continue,

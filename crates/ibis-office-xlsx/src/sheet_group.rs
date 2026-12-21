@@ -27,6 +27,7 @@ fn refused_in_group(command: &SheetCommand) -> bool {
             | SheetCommand::ClearDataTable { .. }
             | SheetCommand::Sort { .. }
             | SheetCommand::SortByKeys { .. }
+            | SheetCommand::SortColumnsByKeys { .. }
             | SheetCommand::RemoveDuplicates { .. }
             // Greyed out in Excel while several sheets are selected (the Windows check of #238, 2026-11-20): hyperlinks, comments, input
             // rules, conditional formats, filters, sheet protection and the What-If scenarios.
@@ -112,6 +113,7 @@ fn for_sheet(command: &SheetCommand, to: SlideId) -> Option<SheetCommand> {
         | SheetCommand::SetRuns { .. }
         | SheetCommand::SetFormat { .. }
         | SheetCommand::SetColumnWidthAuto { .. }
+        | SheetCommand::AddConditionals { .. }
         | SheetCommand::PasteCells { .. }
         | SheetCommand::ClearFormats { .. }
         | SheetCommand::SetSize { .. }
@@ -128,6 +130,7 @@ fn for_sheet(command: &SheetCommand, to: SlideId) -> Option<SheetCommand> {
         | SheetCommand::ClearFormats { sheet, .. }
         | SheetCommand::SetSize { sheet, .. }
         | SheetCommand::SetColumnWidthAuto { sheet, .. }
+        | SheetCommand::AddConditionals { sheet, .. }
         | SheetCommand::Insert { sheet, .. }
         | SheetCommand::Delete { sheet, .. }
         | SheetCommand::InsertOrDeleteCells { sheet, .. } => *sheet = to,
@@ -170,6 +173,7 @@ pub(crate) fn sheet_target(command: &SheetCommand) -> Option<SlideId> {
         | SheetCommand::ClearFormats { sheet, .. }
         | SheetCommand::SetSize { sheet, .. }
         | SheetCommand::SetColumnWidthAuto { sheet, .. }
+        | SheetCommand::AddConditionals { sheet, .. }
         | SheetCommand::Insert { sheet, .. }
         | SheetCommand::Delete { sheet, .. }
         | SheetCommand::InsertOrDeleteCells { sheet, .. } => Some(*sheet),

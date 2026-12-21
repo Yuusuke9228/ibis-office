@@ -182,13 +182,23 @@ impl BaseEditor {
         let old_print = print.clone();
         let old_area = self.current_sheet().and_then(|(_, s)| s.print_area);
         change(&mut print);
+        if print.fit_to.is_some() {
+            print.inactive_fit_to = None;
+        }
+        if print.paper != old_print.paper {
+            print.paper_size_code = None;
+            print.letter_on_a4 = false;
+        }
         if print == old_print && (area.is_none() || area == Some(old_area)) {
             return;
         }
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetPrint { sheet: slide, print, area })]) {
+        let commands = vec![Command::Sheet(SheetCommand::SetPrint { sheet: slide, print, area })];
+        let recording = self.vba_record_capture(&commands);
+        if let Err(err) = self.document.execute(commands) {
             log::warn!("page setup rejected: {err}");
         }
+        self.commit_vba_record_capture(recording);
         cx.notify();
     }
 
@@ -197,11 +207,15 @@ impl BaseEditor {
     pub(crate) fn set_print_fit_width(&mut self, pages: u32, cx: &mut Context<Self>) {
         self.set_print(
             move |p| {
-                p.fit_to = match (pages, p.fit_to) {
+                let previous = p.fit_to;
+                p.fit_to = match (pages, previous) {
                     (0, Some((_, 0)) | None) => None,
                     (w, Some((_, h))) => Some((w, h)),
                     (w, None) => Some((w, 0)),
                 };
+                if previous.is_some() && p.fit_to.is_none() {
+                    p.inactive_fit_to = Some((0, 0));
+                }
             },
             None,
             cx,
@@ -213,11 +227,15 @@ impl BaseEditor {
     pub(crate) fn set_print_fit_height(&mut self, pages: u32, cx: &mut Context<Self>) {
         self.set_print(
             move |p| {
-                p.fit_to = match (pages, p.fit_to) {
+                let previous = p.fit_to;
+                p.fit_to = match (pages, previous) {
                     (0, Some((0, _)) | None) => None,
                     (h, Some((w, _))) => Some((w, h)),
                     (h, None) => Some((0, h)),
                 };
+                if previous.is_some() && p.fit_to.is_none() {
+                    p.inactive_fit_to = Some((0, 0));
+                }
             },
             None,
             cx,
@@ -229,10 +247,7 @@ impl BaseEditor {
     pub(crate) fn set_print_scale_percent(&mut self, scale: u32, cx: &mut Context<Self>) {
         let clamped = scale.clamp(10, 400);
         self.set_print(
-            move |p| {
-                p.fit_to = None;
-                p.scale = clamped;
-            },
+            move |p| p.set_scale_percent(clamped),
             None,
             cx,
         );
@@ -299,18 +314,10 @@ impl BaseEditor {
         self.commit_cell_edit(cx);
         let Some(wb) = self.presentation().workbook.clone() else { return };
         let Some(index) = wb.sheets.iter().position(|s| s.slide == Some(self.current_slide)) else { return };
-        let sheet = ibis_calc::formula::quote_sheet(&wb.sheets[index].name);
+        let sheet = &wb.sheets[index].name;
         let old = wb.names.iter().find(|n| n.sheet == Some(index) && n.name.eq_ignore_ascii_case("_xlnm.Print_Titles"));
         let columns = old.and_then(|n| super::header_footer::parse_titles(&n.formula).1);
-        let column = |c: u32| ibis_doc_model::cell_name(c, 0).trim_end_matches('1').to_string();
-        let mut parts = Vec::new();
-        if let Some((a, b)) = rows {
-            parts.push(format!("{sheet}!${}:${}", a + 1, b + 1));
-        }
-        if let Some((a, b)) = columns {
-            parts.push(format!("{sheet}!${}:${}", column(a), column(b)));
-        }
-        let formula = (!parts.is_empty()).then(|| parts.join(","));
+        let formula = super::header_footer::PrintTitles { rows, columns }.formula(sheet);
         if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetName { name: "_xlnm.Print_Titles".into(), sheet: Some(index), formula })]) {
             log::warn!("print titles rejected: {err}");
         }
@@ -331,18 +338,10 @@ impl BaseEditor {
         self.commit_cell_edit(cx);
         let Some(wb) = self.presentation().workbook.clone() else { return };
         let Some(index) = wb.sheets.iter().position(|s| s.slide == Some(self.current_slide)) else { return };
-        let sheet = ibis_calc::formula::quote_sheet(&wb.sheets[index].name);
+        let sheet = &wb.sheets[index].name;
         let old = wb.names.iter().find(|n| n.sheet == Some(index) && n.name.eq_ignore_ascii_case("_xlnm.Print_Titles"));
         let rows = old.and_then(|n| super::header_footer::parse_titles(&n.formula).0);
-        let column = |c: u32| ibis_doc_model::cell_name(c, 0).trim_end_matches('1').to_string();
-        let mut parts = Vec::new();
-        if let Some((a, b)) = rows {
-            parts.push(format!("{sheet}!${}:${}", a + 1, b + 1));
-        }
-        if let Some((a, b)) = columns {
-            parts.push(format!("{sheet}!${}:${}", column(a), column(b)));
-        }
-        let formula = (!parts.is_empty()).then(|| parts.join(","));
+        let formula = super::header_footer::PrintTitles { rows, columns }.formula(sheet);
         if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetName { name: "_xlnm.Print_Titles".into(), sheet: Some(index), formula })]) {
             log::warn!("print titles rejected: {err}");
         }

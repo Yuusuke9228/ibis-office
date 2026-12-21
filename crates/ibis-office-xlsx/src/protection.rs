@@ -537,9 +537,10 @@ impl BaseEditor {
         let Some((_, sheet)) = self.current_sheet() else { return };
         let mut new_prs = sheet.protected_ranges.clone();
         if let Some(pos) = new_prs.iter().position(|r| r.name == title) {
-            new_prs[pos] = ProtectedRange { name: title, ranges, hash, legacy: None };
+            let source_name = new_prs[pos].source_name.clone();
+            new_prs[pos] = ProtectedRange { name: title, source_name, ranges, hash, legacy: None };
         } else {
-            new_prs.push(ProtectedRange { name: title, ranges, hash, legacy: None });
+            new_prs.push(ProtectedRange { name: title, source_name: None, ranges, hash, legacy: None });
         }
         if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetProtectedRanges { sheet: slide, ranges: new_prs })]) {
             return self.allow_edit_ranges_message(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into(), cx);

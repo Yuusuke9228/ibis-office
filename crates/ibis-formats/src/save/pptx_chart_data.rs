@@ -63,6 +63,10 @@ pub fn format_ref(sheet: &str, range: CellRange) -> String {
 /// The sheet named `sheet` (as a reference writes it) of `workbook`.
 pub fn sheet_of<'a>(workbook: &'a Presentation, sheet: &str) -> Option<&'a Sheet> {
     let name = sheet.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).map_or_else(|| sheet.to_string(), |s| s.replace("''", "'"));
+    if let Some(book) = workbook.workbook.as_ref() {
+        let entry = book.sheets.get(book.sheet_index(&name)?)?;
+        return ibis_doc_model::sheet_calc::worksheet_by_id(workbook, entry.worksheet_id()?).map(|grid| grid.as_ref());
+    }
     workbook.slides.iter().find(|s| s.name.as_deref() == Some(name.as_str())).and_then(|s| {
         s.shapes.iter().find_map(|sh| match &sh.kind {
             ShapeKind::Sheet(sheet) => Some(&**sheet),
@@ -73,7 +77,12 @@ pub fn sheet_of<'a>(workbook: &'a Presentation, sheet: &str) -> Option<&'a Sheet
 
 /// The cells of reference `formula`, in order (down a column, then across).
 pub(super) fn cells<'a>(workbook: &'a Presentation, formula: &str) -> Option<Vec<Option<&'a SheetCell>>> {
-    let (sheet, range) = parse_ref(formula)?;
+    let (sheet, range) = parse_ref(formula).or_else(|| {
+        let (sheet, range, _) = ibis_doc_model::chart_refresh::resolve_series_name(
+            workbook, formula,
+        )?;
+        Some((crate::quote_sheet(sheet), range))
+    })?;
     let sheet = sheet_of(workbook, &sheet)?;
     let mut out = Vec::new();
     for column in range.first_column..=range.last_column {
@@ -163,13 +172,14 @@ pub(crate) fn workbook_from_chart(chart: &Chart) -> Result<ChartData, Error> {
         let slide = doc.presentation().slides.first().map(|s| s.id).ok_or_else(|| Error::new("ブックを作れません"))?;
         let range = CellRange { first_row: 0, first_column: 0, last_row: last, last_column: series.len() as u32 };
         let table = SheetTable {
+            object_name: None,
             name: "テーブル1".into(),
             range,
             header_rows: 1,
             totals_rows: 0,
             columns: headings,
             style: None,
-            filter: Some(ibis_doc_model::AutoFilter { range, columns: Vec::new() }),
+            filter: Some(ibis_doc_model::AutoFilter { buttons: Default::default(), range, columns: Vec::new() }),
             totals: Vec::new(),
         };
         doc.execute(vec![Command::Sheet(SheetCommand::SetTable { sheet: slide, index: 0, table: Some(table), cells: Vec::new() })]).map_err(|e| Error::new(format!("ブックに表を作れません: {e:?}")))?;
@@ -315,6 +325,7 @@ fn blank_series_for_group(kind: &ibis_doc_model::ChartType, workbook: &Presentat
     let is_line = matches!(kind, ibis_doc_model::ChartType::Line | ibis_doc_model::ChartType::Radar { style: Some(ibis_doc_model::RadarStyle::Standard | ibis_doc_model::RadarStyle::Marker) | None });
     let is_scatter = matches!(kind, ibis_doc_model::ChartType::Scatter { .. });
     ibis_doc_model::Series {
+        literal_categories: None,
         name: String::new(),
         categories: Vec::new(),
         values: Vec::new(),
@@ -370,6 +381,13 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
             group.series.len().min(max_for_this).max(1)
         };
         left = left.saturating_sub(want);
+        if group.series.is_empty() {
+            if !follow || groups != 1 || want == 0 {
+                continue;
+            }
+            let line_markers = group.line_markers == Some(true);
+            group.series.extend((0..want).map(|index| empty_sheet_chart_series(workbook, index, line_markers)));
+        }
         while group.series.len() < want {
             let extra = if let Some(last) = group.series.last().cloned() {
                 let mut extra = last;
@@ -403,11 +421,17 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
                 series.x_values = cells.into_iter().map(|c| number(c).map(Number)).collect();
             } else {
                 series.categories = cells.into_iter().map(shown).collect();
+                if follow {
+                    series.literal_categories = None;
+                }
             }
         } else if is_scatter {
             series.x_values.clear();
         } else {
             series.categories.clear();
+            if follow {
+                series.literal_categories = None;
+            }
         }
         if let Some(cells) = r.values.as_deref().and_then(|f| cells(workbook, f)) {
             series.values = cells.into_iter().map(|c| number(c).map(Number)).collect();
@@ -423,6 +447,48 @@ fn chart_from_cells(chart: &Chart, workbook: &Presentation, refs: &[SeriesRefs],
     out
 }
 
+/// A blank worksheet chart series with its ordinal's default name and theme accent.
+pub fn empty_sheet_chart_series(
+    workbook: &Presentation, index: usize, line_markers: bool,
+) -> ibis_doc_model::Series {
+    const OFFICE_ACCENTS: [u32; 6] = [0x4472c4, 0xed7d31, 0xa5a5a5, 0xffc000, 0x5b9bd5, 0x70ad47];
+    let accent = index % OFFICE_ACCENTS.len();
+    let key = format!("accent{}", accent + 1);
+    let accent = workbook.theme_colors.iter().find(|(name, _)| name == &key)
+        .map_or(ibis_doc_model::Rgb(OFFICE_ACCENTS[accent]), |(_, color)| *color);
+    ibis_doc_model::Series {
+        has_format: true, has_outline: false,
+        name: if crate::english_names() { format!("Series{}", index + 1) } else { format!("系列{}", index + 1) },
+        categories: Vec::new(),
+        literal_categories: None,
+        values: Vec::new(),
+        format: String::new(),
+        fill: ibis_doc_model::Fill::Solid(ibis_doc_model::Color::opaque(accent)),
+        stroke: None,
+        point_fills: Vec::new(),
+        point_strokes: Vec::new(),
+        explosion: 0,
+        inner_shadow: None,
+        point_explosions: Vec::new(),
+        marker: line_markers.then(|| ibis_doc_model::Marker {
+            edge: None,
+            source: Some(ibis_doc_model::MarkerSource {
+                symbol: Some(ibis_doc_model::MarkerSourceSymbol::Auto),
+                size: Some(5),
+            }),
+            symbol: ibis_doc_model::MarkerSymbol::Circle,
+            size: 5,
+            fill: ibis_doc_model::Fill::Solid(ibis_doc_model::Color::opaque(accent)),
+        }),
+        labels: None,
+        trendline: None,
+        error_bars: None,
+        x_values: Vec::new(),
+        bubble_sizes: Vec::new(),
+        bubble_3d: false,
+    }
+}
+
 /// A chart's series references, as the model keeps them.
 pub fn refs_of(chart: &Chart) -> Vec<SeriesRefs> {
     chart.cell_refs.iter().map(|r| SeriesRefs { name: r.name.clone(), categories: r.categories.clone(), values: r.values.clone(), sizes: r.sizes.clone() }).collect()
@@ -434,7 +500,7 @@ pub(crate) fn data_differs(a: &Chart, b: &Chart) -> bool {
         return true;
     }
     let (sa, sb): (Vec<_>, Vec<_>) = (a.groups.iter().flat_map(|g| &g.series).collect(), b.groups.iter().flat_map(|g| &g.series).collect());
-    sa.len() == sb.len() && sa.iter().zip(&sb).any(|(x, y)| x.name != y.name || x.categories != y.categories || x.values != y.values || x.x_values != y.x_values || x.bubble_sizes != y.bubble_sizes)
+    sa.len() == sb.len() && sa.iter().zip(&sb).any(|(x, y)| x.name != y.name || x.categories != y.categories || x.literal_categories != y.literal_categories || x.values != y.values || x.x_values != y.x_values || x.bubble_sizes != y.bubble_sizes)
 }
 
 /// The `prefix:` of `node`'s name.
@@ -455,6 +521,10 @@ fn write_str_ref(doc: &mut XmlDocument, parent: NodeId, p: &str, formula: &str, 
     let f = doc.append_element(reference, &format!("{p}f"));
     doc.set_text(f, formula);
     let cache = doc.append_element(reference, &format!("{p}strCache"));
+    write_str_data(doc, cache, p, texts);
+}
+
+fn write_str_data(doc: &mut XmlDocument, cache: NodeId, p: &str, texts: &[String]) {
     let count = doc.append_element(cache, &format!("{p}ptCount"));
     doc.set_attr(count, "val", &texts.len().to_string());
     for (i, t) in texts.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
@@ -471,6 +541,10 @@ fn write_num_ref(doc: &mut XmlDocument, parent: NodeId, p: &str, formula: &str, 
     let f = doc.append_element(reference, &format!("{p}f"));
     doc.set_text(f, formula);
     let cache = doc.append_element(reference, &format!("{p}numCache"));
+    write_num_data(doc, cache, p, format, values);
+}
+
+fn write_num_data(doc: &mut XmlDocument, cache: NodeId, p: &str, format: &str, values: &[Option<f64>]) {
     let code = doc.append_element(cache, &format!("{p}formatCode"));
     doc.set_text(code, format);
     let count = doc.append_element(cache, &format!("{p}ptCount"));
@@ -728,6 +802,11 @@ pub fn refs_range(refs: &[SeriesRefs]) -> Option<(String, CellRange, bool)> {
         true
     };
     Some((sheet?, all?, by_columns))
+}
+
+/// Current worksheet data bounds and series orientation of a linked chart.
+pub fn sheet_chart_data_range(chart: &Chart) -> Option<(String, CellRange, bool)> {
+    refs_range(&refs_of(chart))
 }
 
 /// The series of a chart over `range` of `sheet` (as written), the first row
@@ -1056,6 +1135,10 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
         if old.is_none_or(|o| o.marker != model.marker) {
             super::pptx_chart::write_series_marker(doc,ser,model.marker.as_ref(),&p,&drawing_prefix)?;
         }
+        super::pptx_chart::write_point_fills(
+            doc, ser, old.map_or(&[], |series| series.point_fills.as_slice()),
+            &model.point_fills, &p, &drawing_prefix,
+        )?;
         if old.is_none_or(|o| o.labels != model.labels) {
             super::pptx_chart::write_labels(doc,ser,None,model.labels.as_ref())?;
             if let (Some(node), Some(labels)) = (doc.child(ser, "dLbls"), model.labels.as_ref())
@@ -1082,18 +1165,25 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
         }
         // A scatter chart's X values (`xVal`) and Y values (`yVal`).
         if doc.parent(ser).is_some_and(|g| matches!(doc.local_name(g), "scatterChart" | "bubbleChart")) {
-            if let Some(f) = &r.categories {
+            if r.categories.is_some() || !model.x_values.is_empty() {
                 let x = series_child(doc, ser, "xVal", &["yVal", "bubbleSize", "smooth", "extLst"]);
-                let format = format_code(doc, x).unwrap_or_else(|| "General".into());
-                clear(doc, x);
-                write_num_ref(doc, x, &p, f, &format, &model.x_values.iter().map(|v| v.map(|n| n.0)).collect::<Vec<_>>());
+                if r.categories.is_some() || doc.child(x, "numRef").is_some()
+                    || old.is_none_or(|old| old.x_values != model.x_values)
+                {
+                    let format = format_code(doc, x).unwrap_or_else(|| "General".into());
+                    clear(doc, x);
+                    let points = model.x_values.iter().map(|value| value.map(|number| number.0)).collect::<Vec<_>>();
+                    if let Some(f) = &r.categories {
+                        write_num_ref(doc, x, &p, f, &format, &points);
+                    } else {
+                        let literal = doc.append_element(x, &format!("{p}numLit"));
+                        write_num_data(doc, literal, &p, &format, &points);
+                    }
+                }
+            } else if old.is_none() && model.x_values.is_empty() && let Some(x) = doc.child(ser, "xVal") {
+                doc.detach(x);
             }
-            if let Some(f) = &r.values {
-                let y = series_child(doc, ser, "yVal", &["bubbleSize", "smooth", "bubble3D", "extLst"]);
-                let format = format_code(doc, y).unwrap_or_else(|| if model.format.is_empty() { "General".into() } else { model.format.clone() });
-                clear(doc, y);
-                write_num_ref(doc, y, &p, f, &format, &model.values.iter().map(|v| v.map(|n| n.0)).collect::<Vec<_>>());
-            }
+            write_sheet_series_values(doc, ser, ("yVal", &["bubbleSize", "smooth", "bubble3D", "extLst"]), &p, r, model, old);
             if let Some(f) = &r.sizes {
                 let z = series_child(doc, ser, "bubbleSize", &["bubble3D", "extLst"]);
                 let format = format_code(doc, z).unwrap_or_else(|| "General".into());
@@ -1105,28 +1195,79 @@ pub(crate) fn write_sheet_chart_series(package: &mut Package, chart_part: &str, 
         if let Some(f) = &r.categories {
             let cat = series_child(doc, ser, "cat", AFTER_CAT);
             if doc.descendants(cat).into_iter().any(|n| doc.local_name(n) == "multiLvlStrRef") {
-                return Err(unsupported("複数レベルの項目のデータの編集"));
-            }
-            let numbers: Vec<Option<f64>> = model.categories.iter().map(|c| c.trim().parse::<f64>().ok()).collect();
-            let numeric = doc.descendants(cat).into_iter().any(|n| matches!(doc.local_name(n), "numRef" | "numLit")) && model.categories.iter().zip(&numbers).all(|(c, n)| c.is_empty() || n.is_some());
-            let format = format_code(doc, cat).unwrap_or_else(|| "General".into());
-            clear(doc, cat);
-            if numeric {
-                write_num_ref(doc, cat, &p, f, &format, &numbers);
+                let same_formula = doc.path(cat, &["multiLvlStrRef", "f"])
+                    .is_some_and(|formula| doc.text(formula) == *f);
+                if !same_formula || old.is_none_or(|old| old.categories != model.categories) {
+                    return Err(unsupported("複数レベルの項目のデータの編集"));
+                }
             } else {
-                write_str_ref(doc, cat, &p, f, &model.categories);
+                let numbers: Vec<Option<f64>> = model.categories.iter().map(|c| c.trim().parse::<f64>().ok()).collect();
+                let numeric = doc.descendants(cat).into_iter().any(|n| matches!(doc.local_name(n), "numRef" | "numLit")) && model.categories.iter().zip(&numbers).all(|(c, n)| c.is_empty() || n.is_some());
+                let format = format_code(doc, cat).unwrap_or_else(|| "General".into());
+                clear(doc, cat);
+                if numeric {
+                    write_num_ref(doc, cat, &p, f, &format, &numbers);
+                } else {
+                    write_str_ref(doc, cat, &p, f, &model.categories);
+                }
             }
-        } else if let Some(cat) = doc.child(ser, "cat") {
+        } else if let Some(literals) = &model.literal_categories {
+            let cat = series_child(doc, ser, "cat", AFTER_CAT);
+            let node_name = match literals {
+                ibis_doc_model::CategoryLiterals::Text => "strLit",
+                ibis_doc_model::CategoryLiterals::Numbers { .. } => "numLit",
+            };
+            if old.is_none_or(|old| old.categories != model.categories || old.literal_categories != model.literal_categories)
+                || doc.child(cat, node_name).is_none()
+            {
+                clear(doc, cat);
+                let node = doc.append_element(cat, &format!("{p}{node_name}"));
+                match literals {
+                    ibis_doc_model::CategoryLiterals::Text => write_str_data(doc, node, &p, &model.categories),
+                    ibis_doc_model::CategoryLiterals::Numbers { values, format } => {
+                        let values = values.iter().map(|value| value.map(|number| number.0)).collect::<Vec<_>>();
+                        write_num_data(doc, node, &p, format, &values);
+                    }
+                }
+            }
+        } else if model.categories.is_empty() && let Some(cat) = doc.child(ser, "cat") {
             doc.detach(cat);
         }
-        if let Some(f) = &r.values {
-            let val = series_child(doc, ser, "val", AFTER_VAL);
-            let format = format_code(doc, val).unwrap_or_else(|| if model.format.is_empty() { "General".into() } else { model.format.clone() });
-            clear(doc, val);
-            write_num_ref(doc, val, &p, f, &format, &model.values.iter().map(|v| v.map(|n| n.0)).collect::<Vec<_>>());
-        }
+        write_sheet_series_values(doc, ser, ("val", AFTER_VAL), &p, r, model, old);
     }
     Ok(())
+}
+
+fn write_sheet_series_values(
+    doc: &mut XmlDocument,
+    ser: NodeId,
+    (name, before): (&str, &[&str]),
+    prefix: &str,
+    refs: &SeriesRefs,
+    new: &ibis_doc_model::Series,
+    old: Option<&ibis_doc_model::Series>,
+) {
+    let existing = doc.child(ser, name);
+    if refs.values.is_none()
+        && existing.is_none_or(|node| doc.child(node, "numRef").is_none())
+        && (old.is_some_and(|old| old.values == new.values) || new.values.is_empty() && existing.is_none())
+    {
+        return;
+    }
+    let node = series_child(doc, ser, name, before);
+    let format = format_code(doc, node).unwrap_or_else(|| {
+        if new.format.is_empty() { "General".into() } else { new.format.clone() }
+    });
+    clear(doc, node);
+    let values = new.values.iter()
+        .map(|value| value.map(|number| number.0))
+        .collect::<Vec<_>>();
+    if let Some(formula) = &refs.values {
+        write_num_ref(doc, node, prefix, formula, &format, &values);
+    } else {
+        let literal = doc.append_element(node, &format!("{prefix}numLit"));
+        write_num_data(doc, literal, prefix, &format, &values);
+    }
 }
 
 /// Write a PivotChart's series (`c:ser`) into `chart_part` from `after.groups`,

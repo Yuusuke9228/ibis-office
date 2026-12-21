@@ -242,7 +242,7 @@ impl BaseEditor {
             }
             if !cells.is_empty() {
                 let slide = self.current_slide;
-                if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::PasteCells { sheet: slide, cells })]) {
+                if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::PasteCells { sheet: slide, cells })], cx) {
                     return self.series_message(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into(), cx);
                 }
             }
@@ -313,7 +313,7 @@ impl BaseEditor {
             if let Some(code) = first.filter(|c| c != "General") {
                 commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges: vec![range], change: ibis_doc_model::StyleChange::NumberFormat(code) }));
             }
-            if let Err(err) = self.document.execute(commands) {
+            if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
                 return self.series_message(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into(), cx);
             }
             self.wb_mut().panels.series = None;
@@ -383,7 +383,7 @@ impl BaseEditor {
         if let Some(code) = first.filter(|c| c != "General") {
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: slide, ranges: vec![range], change: ibis_doc_model::StyleChange::NumberFormat(code) }));
         }
-        if let Err(err) = self.document.execute(commands) {
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             return self.series_message(crate::shell::i18n::format("edit.refused", &[("error", &err)]).into(), cx);
         }
         self.wb_mut().panels.series = None;

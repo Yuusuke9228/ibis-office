@@ -69,7 +69,7 @@ pub(crate) fn menus(editor: &BaseEditor) -> Menus {
             ],
             MenuId::Window => window_menu(editor),
             // The tabs of the redesigned bar (`menu_layout.rs`) have no section of their own in the commands' source.
-            MenuId::Design | MenuId::Layout | MenuId::References | MenuId::Mailings | MenuId::Review | MenuId::PageLayout | MenuId::Formulas | MenuId::Transitions | MenuId::Animations | MenuId::SlideShow => Vec::new(),
+            MenuId::Design | MenuId::Layout | MenuId::References | MenuId::Mailings | MenuId::Review | MenuId::PageLayout | MenuId::Formulas | MenuId::Developer | MenuId::Transitions | MenuId::Animations | MenuId::SlideShow => Vec::new(),
             MenuId::Help => {
                 let mut entries: Vec<MenuEntry> = vec![
                     item("help.search", "search").shortcut("⌥/").on(|this, window, cx| this.open_toolbar_menu_search(window, cx)).into(),

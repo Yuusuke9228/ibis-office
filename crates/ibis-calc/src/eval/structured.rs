@@ -181,6 +181,56 @@ fn unescape(s: &str) -> String {
     out
 }
 
+/// Rewrite column specifiers while preserving range separators, row items and whitespace.
+pub fn rename_column(spec: &str, old: &str, new: &str) -> Option<String> {
+    let mut spans = Vec::new();
+    let mut openings = Vec::new();
+    let mut characters = spec.char_indices();
+    while let Some((offset, character)) = characters.next() {
+        match character {
+            '\'' => { characters.next(); }
+            '[' => {
+                if let Some(parent) = openings.last_mut() {
+                    *parent = None;
+                }
+                openings.push(Some(offset + 1));
+            }
+            ']' => {
+                let root = openings.len() == 1;
+                let Some(start) = openings.pop()? else { continue };
+                let inner = &spec[start..offset];
+                let mut caption = inner.trim_start();
+                if root {
+                    caption = caption.strip_prefix('@').unwrap_or(caption).trim_start();
+                }
+                let first = start + inner.len() - caption.len();
+                let caption = caption.trim_end();
+                if caption.is_empty() || caption.starts_with('#') || unescape(caption).to_lowercase() != old.trim().to_lowercase() {
+                    continue;
+                }
+                spans.push((first, first + caption.len(), root));
+            }
+            _ => {}
+        }
+    }
+    if spans.is_empty() || !openings.is_empty() {
+        return None;
+    }
+    let mut escaped = String::new();
+    for character in new.chars() {
+        if matches!(character, '\'' | '[' | ']' | '#' | '@') {
+            escaped.push('\'');
+        }
+        escaped.push(character);
+    }
+    let mut result = spec.to_string();
+    let bracketed = format!("[{escaped}]");
+    for (first, last, root) in spans.into_iter().rev() {
+        result.replace_range(first..last, if root { &bracketed } else { &escaped });
+    }
+    Some(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +264,14 @@ mod tests {
         assert_eq!(area(&t, "[[#This Row],[Item]]", 4), Ok((4, 0, 4, 0)));
         // Outside the data rows: #VALUE!.
         assert_eq!(area(&t, "[@Qty]", 0), Err(CellError::Value));
+    }
+
+    #[test]
+    fn renaming_columns_preserves_items_and_escapes_special_characters() {
+        let name = "#Net [€]";
+        assert_eq!(rename_column("[@ Qty ]", "qty", name).as_deref(), Some("[@ ['#Net '[€']] ]"));
+        assert_eq!(rename_column("[[#All], [Qty]:[Stock]]", "Qty", name).as_deref(), Some("[[#All], ['#Net '[€']]:[Stock]]"));
+        assert_eq!(rename_column("[[#All], ['#All]]", "#All", "Total").as_deref(), Some("[[#All], [Total]]"));
+        assert_eq!(rename_column("[Quantity]", "Qty", "Total"), None);
     }
 }

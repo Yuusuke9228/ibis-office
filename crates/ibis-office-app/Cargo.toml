@@ -1,5 +1,6 @@
 [package]
 name = "ibis-office-app"
+default-run = "ibisOffice"
 description = "ibisOffice presentation editor front end (GPUI + gpui-component)."
 license = "AGPL-3.0-only"
 version.workspace = true
@@ -12,6 +13,12 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "ibisOffice"
 path = "src/main.rs"
+
+[[bin]]
+name = "vba-close-scenario"
+path = "src/tests/vba_close_main.rs"
+required-features = ["vba-close-scenario"]
+test = false
 
 [dependencies]
 # The AIアシスタント's tools (the catalog of the MCP server), in the browser too (K0110).
@@ -119,6 +126,7 @@ gpui-pre-windows = { version = "=0.3.6", features = ["test-support"], optional =
 ibis-secret-store.workspace = true
 
 [features]
+vba-close-scenario = ["ibis-office-shell/scenarios"]
 default = ["export"]
 # The browser version only (scripts/build-web.sh --test-hooks): `test_run_command`, which runs a menu command by its id, for the browser tests (scripts/test-web-browser.mjs).
 # Not in any distributed build.

@@ -563,7 +563,7 @@ pub(crate) fn names_that_are_no_size_are_ignored() {
             let wb = std::sync::Arc::make_mut(p.workbook.as_mut().unwrap());
             let index = wb.sheets.iter().position(|x| x.slide == Some(e.current_slide)).unwrap();
             wb.names.retain(|n| n.name != "_ibis_grid");
-            wb.names.push(ibis_doc_model::DefinedName { name: "_ibis_grid".into(), sheet: Some(index), formula: formula.into(), hidden: true });
+            wb.names.push(ibis_doc_model::DefinedName { source_index: Default::default(), name: "_ibis_grid".into(), sheet: Some(index), formula: formula.into(), hidden: true });
             named_grid(p.workbook.as_deref().unwrap(), index)
         });
         assert_eq!(got, want, "{formula:?}");

@@ -337,6 +337,7 @@ _shell.insert-chart	Insert Chart
 _shell.functions	Functions
 _shell.chart-editor	Chart Editor
 _shell.macros-in-this-file-will-not-run-they-are-preser	Macros in this file will not run (they are preserved when you save)
+_shell.workbook-macro-events-off	Workbook VBA events are disabled.
 _shell.loading	Loading...
 _shell.document-1-docx	Document1.docx
 _shell.presentation-1-pptx	Presentation1.pptx
@@ -993,6 +994,7 @@ menu.layout	Layout
 menu.references	References
 menu.mailings	Mailings
 menu.review	Review
+menu.developer	Developer
 menu.page-layout	Page Layout
 menu.formulas	Formulas
 menu.transitions	Transitions

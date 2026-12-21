@@ -50,7 +50,7 @@ fn intersects(a: &CellRange, b: &CellRange) -> bool {
 }
 
 /// The cells of the report filters (a row each, two columns), without the blank row under them.
-fn page_block(p: &PivotTable) -> Option<CellRange> {
+pub(crate) fn page_block(p: &PivotTable) -> Option<CellRange> {
     let pages = p.page_fields.len() as u32;
     (pages > 0).then(|| {
         let first = p.location.first_row.saturating_sub(pages + 1);
@@ -59,7 +59,7 @@ fn page_block(p: &PivotTable) -> Option<CellRange> {
 }
 
 /// The whole of a table: its place and its report filters with the blank row under them.
-fn area(p: &PivotTable) -> CellRange {
+pub(crate) fn area(p: &PivotTable) -> CellRange {
     let pages = p.page_fields.len() as u32;
     let top = if pages > 0 { p.location.first_row.saturating_sub(pages + 1) } else { p.location.first_row };
     CellRange { first_row: top, ..p.location }

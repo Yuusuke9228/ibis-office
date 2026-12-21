@@ -659,7 +659,7 @@ fn t39_fix_contrast_three_screens() {
                         ranges: vec![r_c1],
                         change: StyleChange::Border(
                             Edge::Bottom,
-                            Some(Border { line: BorderLine::Thin, color: Rgb(0xE0E0E0) }),
+                            Some(Border { color_source: Default::default(), line: BorderLine::Thin, color: Rgb(0xE0E0E0) }),
                         ),
                     }),
                 ])],

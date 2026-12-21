@@ -120,6 +120,8 @@ fn same_validation_settings(a: &Validation, b: &Validation) -> bool {
         && a.dropdown == b.dropdown
         && a.prompt == b.prompt
         && a.error == b.error
+        && a.hide_prompt == b.hide_prompt
+        && a.hide_error == b.hide_error
 }
 
 /// A list's drop-down (or another small menu by the cells), open.
@@ -153,7 +155,7 @@ pub(crate) struct ValidationWarning {
 
 /// The rule over a cell (the last one listed wins, as Excel keeps one).
 pub(crate) fn rule_at(sheet: &Sheet, row: u32, column: u32) -> Option<&Validation> {
-    sheet.validations.iter().rev().find(|v| v.ranges.iter().any(|r| (r.first_row..=r.last_row).contains(&row) && (r.first_column..=r.last_column).contains(&column)))
+    sheet.validation_at(row, column)
 }
 
 /// A list rule's items: the text in quotes split at commas, or the
@@ -395,22 +397,11 @@ impl BaseEditor {
             }
             matched.extend(v.ranges.iter().copied());
         }
-        let Some(first) = matched.first().copied() else { return false };
-        let min_r = matched.iter().map(|r| r.first_row).min().unwrap_or(first.first_row);
-        let max_r = matched.iter().map(|r| r.last_row).max().unwrap_or(first.last_row);
-        let min_c = matched.iter().map(|r| r.first_column).min().unwrap_or(first.first_column);
-        let max_c = matched.iter().map(|r| r.last_column).max().unwrap_or(first.last_column);
-        let slide = self.current_slide;
-        if let Some(s) = self.sheet_state_mut() {
-            s.cells.insert(slide, (min_c, min_r));
-            if min_c != max_c || min_r != max_r {
-                s.cell_ends.insert(slide, (max_c, max_r));
-            } else {
-                s.cell_ends.remove(&slide);
-            }
+        if matched.is_empty() {
+            return false;
         }
+        self.select_ranges_from_command(&crate::goto_special::merge_overlapping(matched), cx);
         self.scroll_range_into_view(false);
-        cx.notify();
         true
     }
 
@@ -431,8 +422,12 @@ impl BaseEditor {
         if let Some(s) = self.sheet_state_mut() {
             s.validation_circles = true;
         }
+        #[cfg(not(target_family = "wasm"))]
+        let before = self.vba_selection_snapshot();
         self.set_cell(next.0, next.1);
         self.scroll_range_into_view(false);
+        #[cfg(not(target_family = "wasm"))]
+        self.dispatch_vba_selection_change(before, cx);
         cx.notify();
         Some(next)
     }
@@ -571,7 +566,10 @@ impl BaseEditor {
     pub(crate) fn check_entry(&self, row: u32, column: u32, value: &CellValue) -> Result<Option<(String, bool)>, String> {
         let Some((_, sheet)) = self.current_sheet() else { return Ok(None) };
         let Some(rule) = rule_at(sheet, row, column) else { return Ok(None) };
-        if rule.kind == "list" && !self.keeps_validation_in_book(rule, value, row, column) {
+        if rule.hide_error {
+            return Ok(None);
+        }
+        if rule.kind == "list" && rule.error.is_none() && !self.keeps_validation_in_book(rule, value, row, column) {
             return Err("データ入力規則の制約があります。リストから選択してください。".to_string()); // i18n-ok: requested validation message
         }
         let Some((style, title, text)) = &rule.error else { return Ok(None) };
@@ -631,9 +629,10 @@ impl BaseEditor {
                                 ibis_calc::input::Typed::Value(v, _) => CellInput::Value(v),
                                 ibis_calc::input::Typed::Formula(_) => CellInput::Value(CellValue::Text(text.clone())),
                             };
-                            if let Err(err) = this.document.execute(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits: vec![CellEdit { row, column, input }] })]) {
-                                log::warn!("choosing from the list rejected: {err}");
-                            }
+                            this.run_sheet(vec![Command::Sheet(SheetCommand::SetCells {
+                                sheet: slide,
+                                edits: vec![CellEdit { row, column, input }],
+                            })], cx);
                             if let Some(s) = this.sheet_state_mut() {
                                 s.list_popup = None;
                             }
@@ -851,10 +850,10 @@ impl BaseEditor {
             allow_blank: r.allow_blank,
             dropdown: r.dropdown,
             apply_to_same: false,
-            show_prompt: r.prompt.is_some(),
+            show_prompt: r.shows_prompt(),
             prompt_title: input("_shell.title", prompt_title, window, cx),
             prompt: input("fix.validation.input-message-optional", prompt_text, window, cx),
-            show_error: r.error.is_some() || rule.is_none(),
+            show_error: r.shows_error() || rule.is_none(),
             style: STYLES.iter().map(|(k, _)| *k).find(|k| *k == style).unwrap_or("stop"),
             error_title: input("_shell.title", error_title, window, cx),
             error_text: input("fix.validation.error-alert", error_text, window, cx),
@@ -936,6 +935,8 @@ impl BaseEditor {
             self.require_ibis_extensions_asking("xlsx.validation.list-needs-extension", |this, cx| this.apply_validation_panel(None, cx), cx);
             return;
         }
+        let prompt = (value(&p.prompt_title), value(&p.prompt));
+        let error = (p.style.to_string(), value(&p.error_title), value(&p.error_text));
         let rule = Validation {
             kind: kind.into(),
             operator: if matches!(kind, "list" | "custom" | "none") { "between".into() } else { p.operator.into() },
@@ -943,17 +944,22 @@ impl BaseEditor {
             formula2,
             allow_blank: p.allow_blank,
             dropdown: p.dropdown,
-            prompt: p.show_prompt.then(|| (value(&p.prompt_title), value(&p.prompt))).filter(|(t, m)| !t.is_empty() || !m.is_empty()),
-            error: p.show_error.then(|| (p.style.to_string(), value(&p.error_title), value(&p.error_text))),
+            prompt: (p.show_prompt || !prompt.0.is_empty() || !prompt.1.is_empty()).then_some(prompt),
+            error: (p.show_error || error.0 != "stop" || !error.1.is_empty() || !error.2.is_empty()).then_some(error),
+            hide_prompt: !p.show_prompt,
+            hide_error: !p.show_error,
             ..Default::default()
         };
         let (slide, ranges) = (self.current_slide, self.target_validation_ranges(apply_to_same));
         if ranges.is_empty() {
             return;
         }
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges, rule: Some(rule) })]) {
+        let commands = vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges, rule: Some(rule) })];
+        let capture = self.vba_record_capture(&commands);
+        if let Err(err) = self.document.execute(commands) {
             return self.validation_message(err.to_string(), cx);
         }
+        self.commit_vba_record_capture(capture);
         self.status=Some(crate::shell::i18n::text("fix.validation.validation-rule-set").into());
         self.wb_mut().validation=None;
         match window {
@@ -980,9 +986,12 @@ impl BaseEditor {
             ..Default::default()
         };
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges: vec![range], rule: Some(rule) })]) {
+        let commands = vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges: vec![range], rule: Some(rule) })];
+        let capture = self.vba_record_capture(&commands);
+        if let Err(err) = self.document.execute(commands) {
             log::warn!("validation rejected: {err}");
         }
+        self.commit_vba_record_capture(capture);
         cx.notify();
     }
 
@@ -997,9 +1006,17 @@ impl BaseEditor {
             return;
         }
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetValidation { sheet: slide, ranges, rule: None })]) {
+        let commands = vec![Command::Sheet(SheetCommand::SetValidation {
+            sheet: slide,
+            ranges,
+            rule: None,
+        })];
+        let capture = self.vba_record_capture(&commands);
+        if let Err(err) = self.document.execute(commands) {
             log::warn!("validation rejected: {err}");
+            return self.validation_message(err.to_string(), cx);
         }
+        self.commit_vba_record_capture(capture);
         self.validation_message(crate::shell::i18n::text("fix.validation.validation-rules-cleared").into(), cx);
     }
 

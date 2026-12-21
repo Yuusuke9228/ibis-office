@@ -504,7 +504,7 @@ impl BaseEditor {
                     commands.push(Command::Sheet(SheetCommand::MoveName { name: old_name.clone(), from: *old_sheet, to: sheet }));
                 }
                 if old_name != name {
-                    commands.push(Command::Sheet(SheetCommand::SetName { name: old_name, sheet, formula: None }));
+                    commands.push(Command::Sheet(SheetCommand::RenameName { name: old_name, sheet, new: name.clone() }));
                 }
             }
         }

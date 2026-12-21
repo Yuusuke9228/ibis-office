@@ -218,7 +218,8 @@ pub(super) fn conditional_xml(table: Node, own: &dyn Fn(&str) -> Option<Format>,
                             (Some(a), Some(b)) if (a, b) != ("10", "90") => format!(" minLength=\"{}\" maxLength=\"{}\"", esc(a), esc(b)),
                             _ => String::new(),
                         };
-                        rules.push_str(&format!("<cfRule type=\"dataBar\" priority=\"{priority}\"><dataBar{lengths}>{lo}{hi}<color rgb=\"FF{color}\"/></dataBar></cfRule>"));
+                        let show = if attr(item, CALCEXT, "show-value") == Some("false") { " showValue=\"0\"" } else { "" };
+                        rules.push_str(&format!("<cfRule type=\"dataBar\" priority=\"{priority}\"><dataBar{lengths}{show}>{lo}{hi}<color rgb=\"FF{color}\"/></dataBar></cfRule>"));
                         priority += 1;
                     }
                     "icon-set" => {

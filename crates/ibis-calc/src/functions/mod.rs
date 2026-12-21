@@ -28,6 +28,7 @@ mod name_match;
 pub(crate) mod math;
 pub(crate) mod stat;
 mod text;
+mod width;
 pub use text::to_half_width;
 pub(crate) mod xml;
 
@@ -325,6 +326,164 @@ fn fold_units(s: &str) -> Vec<u16> {
 
 fn pattern(p: &str) -> Vec<Pat<u16>> {
     pattern_units(&fold_units(p), b'~' as u16, b'?' as u16, b'*' as u16)
+}
+
+/// Excel wildcard criteria compiled for repeated worksheet searches.
+pub struct WorksheetSearchPattern {
+    pattern: Vec<Pat<u16>>,
+    case_sensitive: bool,
+    ignore_width: bool,
+    whole: bool,
+}
+
+/// Replacement text would exceed the caller's output budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorksheetReplacementLimit;
+
+impl WorksheetSearchPattern {
+    pub fn new(needle: &str, whole: bool, case_sensitive: bool) -> Self {
+        let mut pattern = if case_sensitive {
+            let units: Vec<_> = needle.encode_utf16().collect();
+            pattern_units(&units, b'~' as u16, b'?' as u16, b'*' as u16)
+        } else {
+            pattern(needle)
+        };
+        if !whole {
+            pattern.insert(0, Pat::Any);
+            pattern.push(Pat::Any);
+        }
+        Self { pattern, case_sensitive, ignore_width: false, whole }
+    }
+
+    pub fn new_ignoring_width(needle: &str, whole: bool, case_sensitive: bool) -> Self {
+        let mut result = Self::new(needle, whole, case_sensitive);
+        result.ignore_width = true;
+        if needle.chars().any(width::is_width_variant) {
+            result.pattern = width::normalize_literals(&result.pattern);
+        }
+        result
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        let normalized;
+        let text = if self.ignore_width {
+            normalized = width::normalize(text);
+            normalized.as_ref()
+        } else {
+            text
+        };
+        let units = if self.case_sensitive {
+            text.encode_utf16().collect()
+        } else {
+            fold_units(text)
+        };
+        matches_at(&self.pattern, &units, false)
+    }
+
+    /// Replace nonempty, nonoverlapping matches, choosing the longest match
+    /// at each starting point. The limit bounds the output in UTF-8 bytes.
+    pub fn replace(&self, text: &str, replacement: &str, limit: usize) -> Result<Option<String>, WorksheetReplacementLimit> {
+        if self.whole {
+            return if self.matches(text) {
+                if replacement.len() > limit { Err(WorksheetReplacementLimit) } else { Ok(Some(replacement.into())) }
+            } else {
+                Ok(None)
+            };
+        }
+        let pattern = &self.pattern[1..self.pattern.len() - 1];
+        if pattern.is_empty() || text.is_empty() {
+            return Ok(None);
+        }
+        let mut units = Vec::new();
+        let mut boundaries = vec![Some(0)];
+        let mut chars = text.char_indices().peekable();
+        while let Some((offset, character)) = chars.next() {
+            let mut end = offset + character.len_utf8();
+            if self.ignore_width
+                && width::is_width_variant(character)
+                && let Some(&(_, next @ ('\u{ff9e}' | '\u{ff9f}'))) = chars.peek()
+            {
+                chars.next();
+                end += next.len_utf8();
+            }
+            let cluster = &text[offset..end];
+            let normalized = if self.ignore_width { width::normalize(cluster) } else { std::borrow::Cow::Borrowed(cluster) };
+            let first = units.len();
+            if self.case_sensitive {
+                units.extend(normalized.encode_utf16());
+            } else {
+                units.extend(fold_units(&normalized));
+            }
+            boundaries.resize(units.len() + 1, None);
+            if units.len() > first {
+                boundaries[units.len()] = Some(end);
+            }
+        }
+        // For every possible start, record the furthest valid end while
+        // processing the pattern backwards. UTF-16 matches may only replace
+        // complete UTF-8 characters in the original source.
+        let mut ends = boundaries.iter().enumerate().map(|(index, offset)| offset.map(|_| index)).collect::<Vec<_>>();
+        let mut next = vec![None; ends.len()];
+        for token in pattern.iter().rev() {
+            next[units.len()] = if matches!(token, Pat::Any) { ends[units.len()] } else { None };
+            for index in (0..units.len()).rev() {
+                next[index] = match *token {
+                    Pat::Any => ends[index].max(next[index + 1]),
+                    Pat::One => ends[index + 1],
+                    Pat::Unit(unit) if unit == units[index] => ends[index + 1],
+                    Pat::Unit(_) => None,
+                };
+            }
+            std::mem::swap(&mut ends, &mut next);
+        }
+        let mut output = String::new();
+        let mut consumed = 0;
+        for (index, &start) in boundaries.iter().enumerate() {
+            if let (Some(start), Some(end)) = (start, ends[index])
+                && start >= consumed && end > index
+            {
+                let Some(end) = boundaries[end] else { continue };
+                if output.len().saturating_add(start - consumed).saturating_add(replacement.len()) > limit {
+                    return Err(WorksheetReplacementLimit);
+                }
+                output.push_str(&text[consumed..start]);
+                output.push_str(replacement);
+                consumed = end;
+            }
+        }
+        if consumed == 0 {
+            return Ok(None);
+        }
+        if output.len().saturating_add(text.len() - consumed) > limit {
+            return Err(WorksheetReplacementLimit);
+        }
+        output.push_str(&text[consumed..]);
+        Ok(Some(output))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn worksheet_replacement_uses_nonoverlapping_utf16_matches() {
+    let pattern = WorksheetSearchPattern::new_ignoring_width("a?b", false, false);
+    assert_eq!(
+        pattern.replace("A1b Ａ2Ｂ a😀b", "c", 32),
+        Ok(Some("c c a😀b".into())),
+    );
+    assert_eq!(
+        pattern.replace("a1b", "wide", 3),
+        Err(WorksheetReplacementLimit),
+    );
+    let literal_asterisk = WorksheetSearchPattern::new("~*", false, false);
+    assert_eq!(
+        literal_asterisk.replace("a*b*c", "!", 32),
+        Ok(Some("a!b!c".into())),
+    );
+    let wildcard = WorksheetSearchPattern::new("a*b", false, false);
+    assert_eq!(
+        wildcard.replace("x a1b a2b end", "y", 32),
+        Ok(Some("x y end".into())),
+    );
 }
 
 // limit-ok: sized by the array or the text already held (the cells of the file or of a range), not by a number in an argument

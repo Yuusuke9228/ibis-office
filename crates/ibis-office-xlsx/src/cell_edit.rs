@@ -836,7 +836,7 @@ impl BaseEditor {
             && let Some(target) = link_target_of_typed(t)
         {
             let range = CellRange { first_row: edit.row, first_column: edit.column, last_row: edit.row, last_column: edit.column };
-            let link = ibis_doc_model::Hyperlink { range, target: Some(target), location: None, tooltip: None };
+            let link = ibis_doc_model::Hyperlink { range, target: Some(target), location: None, tooltip: None, display: None };
             commands.push(Command::Sheet(SheetCommand::SetHyperlink { sheet: edit.slide, range, link: Some(link) }));
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: edit.slide, ranges: vec![range], change: StyleChange::Color(ibis_doc_model::Rgb(0x0563C1)) }));
             commands.push(Command::Sheet(SheetCommand::SetFormat { sheet: edit.slide, ranges: vec![range], change: StyleChange::Underline(true) }));
@@ -876,7 +876,22 @@ impl BaseEditor {
         let is_merged = sheet.is_some_and(|sh| sh.merge_at(edit.row, edit.column).is_some_and(|m| m.first_row != m.last_row || m.first_column != m.last_column));
         let row_is_fixed = sheet.is_some_and(|sh| sh.custom_rows.contains(&edit.row));
         let grouped = self.group_commands(commands.clone());
-        let mut result = self.document.execute(grouped);
+        let grouped = grouped;
+        let recording = self.vba_record_capture(&grouped);
+        #[cfg(not(target_family = "wasm"))]
+        let undo_before = self.document.undo_len();
+        #[cfg(not(target_family = "wasm"))]
+        let changes = self.vba_sheet_events_active().then(|| super::vba_inspector::sheet_change_targets(&grouped));
+        #[cfg(not(target_family = "wasm"))]
+        let observe_calculation = self.vba_calculation_events_active();
+        let execute = |editor: &mut Self, commands| {
+            #[cfg(not(target_family = "wasm"))]
+            if observe_calculation {
+                return ibis_doc_model::sheet_command::observe_sheet_calculations(|| editor.document.execute(commands));
+            }
+            (editor.document.execute(commands), Vec::<ibis_doc_model::SlideId>::new())
+        };
+        let (mut result, mut _calculated) = execute(self, grouped);
         if !is_merged && !row_is_fixed && (newly_broken || taller) && result.is_ok() && edit.slide == self.current_slide {
             let ts = cx.text_system().clone();
             let rows = self.current_sheet().map(|(_, s)| s.rows.get(edit.row as usize).copied().unwrap_or(0)).unwrap_or(0);
@@ -889,7 +904,7 @@ impl BaseEditor {
                 self.document.undo();
                 commands.extend(fit);
                 let grouped = self.group_commands(commands.clone());
-                result = self.document.execute(grouped);
+                (result, _calculated) = execute(self, grouped);
             }
         }
         // A number entered that is wider than its column widens the column, unless the width was set by hand (as in Excel).
@@ -900,15 +915,20 @@ impl BaseEditor {
             self.document.undo();
             commands.push(widen);
             let grouped = self.group_commands(commands);
-            result = self.document.execute(grouped);
+            (result, _calculated) = execute(self, grouped);
         }
         match result {
             Ok(_) => {
+                self.commit_vba_record_capture(recording);
                 // A row whose height is not fixed by hand follows its wrapping cells (Excel fits it on the entry): in the entry's undo step.
                 if edit.slide == self.current_slide {
                     self.fit_wrapped_rows(CellRange { first_row: edit.row, last_row: edit.row, first_column: 0, last_column: u32::MAX }, cx);
                 }
                 self.after_table_entry(edit.slide, edit.row, edit.column, &input, cx);
+                #[cfg(not(target_family = "wasm"))]
+                if self.document.undo_len() > undo_before {
+                    self.dispatch_vba_edit_events(_calculated, changes, false, cx);
+                }
                 self.sync_shape_formulas(cx);
             }
             Err(err) => log::warn!("cell entry rejected: {err}"),
@@ -966,8 +986,7 @@ impl BaseEditor {
             return;
         }
         let slide = self.current_slide;
-        let grouped = self.group_commands(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits })]);
-        if let Err(err) = self.document.execute(grouped) {
+        if let Err(err) = self.execute_vba_observed_edit(self.group_commands(vec![Command::Sheet(SheetCommand::SetCells { sheet: slide, edits })]), cx) {
             log::warn!("clearing rejected: {err}");
         } else {
             // The rows not fixed by hand follow what is left in them, as Excel's do when cells are cleared (in the same undo step).

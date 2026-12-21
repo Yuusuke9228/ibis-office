@@ -44,6 +44,10 @@ impl BaseEditor {
         if !within {
             self.set_cell(column, row);
         }
+        #[cfg(not(target_family = "wasm"))]
+        if self.dispatch_vba_before_sheet_click(super::vba_inspector::SheetClickEvent::Right, row, column, cx) {
+            return cx.notify();
+        }
         let entries = self.cell_menu();
         self.open_popup_menu(entries, event.position, window, cx);
     }

@@ -14,7 +14,7 @@
 //! style sheet; its second `cellStyleXfs/xf` is the style.
 
 use ibis_doc_model::sheet_command::{Edge, StyleChange};
-use ibis_doc_model::{Border, BorderLine, CellUnderline};
+use ibis_doc_model::{BorderLine, CellUnderline};
 use roxmltree::Node;
 
 use crate::theme::Theme;
@@ -143,17 +143,16 @@ pub fn preset_cell_styles_of(source: Option<&crate::Source>) -> Vec<PresetCellSt
 
 /// The colours of the theme in SpreadsheetML's order (lt1, dk1, lt2, dk2, accent1–6).
 pub fn workbook_theme_colors_from_slice(colors: &[(String, ibis_doc_model::Rgb)]) -> [ibis_doc_model::Rgb; 10] {
-    let office = crate::new_file::theme_365_ten();
-    let names = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"];
-    std::array::from_fn(|i| colors.iter().find(|(n, _)| n == names[i]).map(|(_, c)| *c).unwrap_or(office[i]))
+    let palette = workbook_theme_palette(colors);
+    std::array::from_fn(|index| palette[index])
 }
 
-/// The colours of a document's (or presentation's) theme in the colour pickers' order (lt1, dk1, lt2, dk2, accent1–6): the theme's own, Microsoft 365's "Office" for a colour it
-/// lacks (a new file's theme; GitHub issue #290: the pickers show the document's theme, not the 2013 colours).
-pub fn document_theme_colors(colors: &[(String, ibis_doc_model::Rgb)]) -> [ibis_doc_model::Rgb; 10] {
-    let office = crate::new_file::theme_365_ten();
-    let names = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"];
-    std::array::from_fn(|i| colors.iter().find(|(n, _)| n.eq_ignore_ascii_case(names[i])).map(|(_, c)| *c).unwrap_or(office[i]))
+/// All theme roles, including hyperlink colors that are not shown in the palette grid.
+pub fn workbook_theme_palette(colors: &[(String, ibis_doc_model::Rgb)]) -> [ibis_doc_model::Rgb; 12] {
+    use ibis_doc_model::Rgb;
+    let office = [0xFFFFFF, 0x000000, 0xE7E6E6, 0x44546A, 0x4472C4, 0xED7D31, 0xA5A5A5, 0xFFC000, 0x5B9BD5, 0x70AD47, 0x0563C1, 0x954F72];
+    let names = ibis_doc_model::ThemeColor::NAMES;
+    std::array::from_fn(|i| colors.iter().find(|(n, _)| n == names[i]).map(|(_, c)| *c).unwrap_or(Rgb(office[i])))
 }
 
 /// The colours of the workbook's theme in SpreadsheetML's order (lt1, dk1,
@@ -234,7 +233,7 @@ fn style_changes(sheet: Node, colors: &SheetColors, normal: bool) -> Vec<StyleCh
         for (name, edge) in [("left", Edge::Left), ("right", Edge::Right), ("top", Edge::Top), ("bottom", Edge::Bottom)] {
             let side = border.and_then(|b| child(b, name)).and_then(|e| {
                 let line = BorderLine::from_ooxml(attr(e, "style")?)?;
-                Some(Border { line, color: child(e, "color").and_then(|c| colors.color(c)).unwrap_or(ibis_doc_model::Rgb::BLACK) })
+                Some(crate::xlsx::read_border_color(e, line, colors))
             });
             out.push(StyleChange::Border(edge, side));
         }
@@ -280,4 +279,12 @@ mod tests {
         let t2013 = crate::new_file::theme();
         assert_eq!(accent1(Some(&t2013)), Some(Rgb(0x4472C4)), "a workbook of 2013's colours is filled with them");
     }
+}
+
+/// The colours of a document's (or presentation's) theme in the colour pickers' order (lt1, dk1, lt2, dk2, accent1–6): the theme's own, Microsoft 365's "Office" for a colour it
+/// lacks (a new file's theme; GitHub issue #290: the pickers show the document's theme, not the 2013 colours).
+pub fn document_theme_colors(colors: &[(String, ibis_doc_model::Rgb)]) -> [ibis_doc_model::Rgb; 10] {
+    let office = crate::new_file::theme_365_ten();
+    let names = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6"];
+    std::array::from_fn(|i| colors.iter().find(|(n, _)| n.eq_ignore_ascii_case(names[i])).map(|(_, c)| *c).unwrap_or(office[i]))
 }

@@ -57,3 +57,76 @@ fn a_chain_of_a_million_cells_is_calculated_on_a_small_stack() {
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn external_formula_cycles_keep_distinct_convergence_groups_across_native_bridges() {
+    use ibis_calc::recalc::DependencyIndex;
+
+    // A2 and A3 form one cycle. A4 is independent and references itself.
+    // Native A5 connects both to A6, the last external function.
+    let book = Running {
+        formulas: ["Custom(A3)", "Custom(A2)", "Custom(A4)", "A3+A4", "Custom(A5)"]
+            .map(String::from)
+            .to_vec(),
+    };
+    let cells = (1..=5).map(|row| (0, row, 0)).collect::<Vec<_>>();
+    let index = DependencyIndex::build(&book, &cells);
+    for order in [[4, 2, 1, 0], [0, 1, 2, 4]] {
+        let inputs = order.map(|i| cells[i]);
+        let schedule = index.external_schedule(&inputs, true).unwrap();
+        let at = |row: usize| schedule[order.iter().position(|&i| i == row - 2).unwrap()];
+        assert_eq!(at(2), at(3));
+        assert!(at(2).1.is_some() && at(4).1.is_some());
+        assert_ne!(at(2).1, at(4).1);
+        assert_eq!((at(2).0, at(4).0), (0, 0));
+        assert_eq!(at(6), (1, None));
+        assert_eq!(index.external_passes(&inputs, true), None);
+    }
+    assert_eq!(index.external_schedule(&[], true), Some(Vec::new()));
+}
+
+#[test]
+fn external_schedule_reports_only_native_members_of_the_same_cycle() {
+    use ibis_calc::recalc::DependencyIndex;
+    let book = Running {
+        formulas: ["Custom(A4)", "A2+1", "A3+1", "A4*2", "Custom(A5)"].map(String::from).to_vec(),
+    };
+    let cells = (1..=5).map(|row| (0, row, 0)).collect::<Vec<_>>();
+    let index = DependencyIndex::build(&book, &cells);
+    let mut peers = Vec::new();
+    let plan = index.external_schedule_with_peers(&[cells[0], cells[4]], true, |cell, level, id| {
+        peers.push((cell, level, Some(id)));
+    }).unwrap();
+    peers.sort();
+    let id = plan[0].1;
+    assert!(id.is_some());
+    assert_eq!(peers, [(cells[1], 0, id), (cells[2], 0, id)]);
+    assert_eq!(plan[1], (1, None));
+}
+
+#[test]
+fn external_array_children_alias_the_anchor_but_never_become_peers() {
+    use ibis_calc::recalc::DependencyIndex;
+
+    let book = Running {
+        formulas: ["Pair(A3)", "B2+1", "Custom(B2)"].map(String::from).to_vec(),
+    };
+    let cells = [(0, 1, 0), (0, 2, 0), (0, 3, 0)];
+    let inputs = [cells[0], cells[2]];
+    let child = (0, 1, 1);
+    let index = DependencyIndex::build(&book, &cells);
+    let mut peers = Vec::new();
+    let plan = index.external_array_schedule(&inputs, true, &[(child, cells[0])], |cell, _, _| {
+        peers.push(cell);
+    }).unwrap();
+    assert!(plan[0].1.is_some());
+    assert_eq!(peers, [cells[1]]);
+    assert_eq!(plan[1], (1, None));
+    for invalid in [
+        vec![(child, cells[1])],
+        vec![(cells[2], cells[0])],
+        vec![(child, cells[0]), (child, cells[2])],
+    ] {
+        assert!(index.external_array_schedule(&inputs, true, &invalid, |_, _, _| {}).is_none());
+    }
+}

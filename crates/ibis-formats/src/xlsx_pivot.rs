@@ -256,9 +256,11 @@ pub(crate) fn read_pivot(table: Node, cache: Option<Node>, part: &str, cache_par
     let text = |name: &str| attr(table, name).map(str::to_string);
     let aliases = aliases_of(table, &fields);
     Some(PivotTable {
+        copied_part: None,
         name: attr(table, "name").unwrap_or("").to_string(),
         part: Some(part.to_string()),
         cache_part: cache_part.map(str::to_string),
+        pending_cache: None,
         location,
         first_header_row: attr_i64(loc, "firstHeaderRow").unwrap_or(1).max(0) as u32,
         first_data_row: attr_i64(loc, "firstDataRow").unwrap_or(1).max(0) as u32,
@@ -382,10 +384,20 @@ mod tests {
 /// The data of `pivot`'s source: a range on its sheet (by name) or on
 /// `sheet` itself, or from a table's or defined name's source.
 pub fn pivot_source(presentation: &ibis_doc_model::Presentation, sheet: &ibis_doc_model::Sheet, pivot: &PivotTable) -> Option<ibis_doc_model::pivot::PivotData> {
+    let (sheet, range) = pivot_source_range(presentation, sheet, pivot)?;
+    Some(ibis_doc_model::pivot::source_data(sheet, range))
+}
+
+/// The sheet and extent that will be read to build the table's cache.
+pub fn pivot_source_range<'a>(
+    presentation: &'a ibis_doc_model::Presentation,
+    sheet: &'a ibis_doc_model::Sheet,
+    pivot: &PivotTable,
+) -> Option<(&'a ibis_doc_model::Sheet, ibis_doc_model::CellRange)> {
     if let Some(name) = &pivot.source.name {
         // 1. Look for a table matching `name` across all sheets
         for slide in &presentation.slides {
-            if let Some(source_sheet) = slide.shapes.iter().find_map(|sh| if let ibis_doc_model::ShapeKind::Sheet(s) = &sh.kind { Some(s.clone()) } else { None }) {
+            if let Some(source_sheet) = slide.shapes.iter().find_map(|sh| if let ibis_doc_model::ShapeKind::Sheet(s) = &sh.kind { Some(s.as_ref()) } else { None }) {
                 if let Some(tbl) = source_sheet.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
                     let range = ibis_doc_model::CellRange {
                         first_row: tbl.range.first_row,
@@ -393,7 +405,7 @@ pub fn pivot_source(presentation: &ibis_doc_model::Presentation, sheet: &ibis_do
                         first_column: tbl.range.first_column,
                         last_column: tbl.range.last_column,
                     };
-                    return Some(ibis_doc_model::pivot::source_data(&source_sheet, range));
+                    return Some((source_sheet, range));
                 }
             }
         }
@@ -406,12 +418,12 @@ pub fn pivot_source(presentation: &ibis_doc_model::Presentation, sheet: &ibis_do
                     if let Some((sh_name, _)) = trimmed.split_once('!') {
                         let clean_sh = sh_name.trim().trim_matches('\'');
                         if let Some(slide) = presentation.slides.iter().find(|s| s.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(clean_sh))) {
-                            if let Some(source_sheet) = slide.shapes.iter().find_map(|sh| if let ibis_doc_model::ShapeKind::Sheet(s) = &sh.kind { Some(s.clone()) } else { None }) {
-                                return Some(ibis_doc_model::pivot::source_data(&source_sheet, range));
+                            if let Some(source_sheet) = slide.shapes.iter().find_map(|sh| if let ibis_doc_model::ShapeKind::Sheet(s) = &sh.kind { Some(s.as_ref()) } else { None }) {
+                                return Some((source_sheet, range));
                             }
                         }
                     }
-                    return Some(ibis_doc_model::pivot::source_data(sheet, range));
+                    return Some((sheet, range));
                 }
             }
         }
@@ -421,10 +433,10 @@ pub fn pivot_source(presentation: &ibis_doc_model::Presentation, sheet: &ibis_do
     match &pivot.source.sheet {
         Some(name) => {
             let slide = presentation.slides.iter().find(|s| s.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
-            let source = slide.shapes.iter().find_map(|sh| if let ibis_doc_model::ShapeKind::Sheet(s) = &sh.kind { Some(s.clone()) } else { None })?;
-            Some(ibis_doc_model::pivot::source_data(&source, range))
+            let source = slide.shapes.iter().find_map(|sh| if let ibis_doc_model::ShapeKind::Sheet(s) = &sh.kind { Some(s.as_ref()) } else { None })?;
+            Some((source, range))
         }
-        None => Some(ibis_doc_model::pivot::source_data(sheet, range)),
+        None => Some((sheet, range)),
     }
 }
 
@@ -446,6 +458,26 @@ pub fn refreshed_pivot(presentation: &ibis_doc_model::Presentation, slide: ibis_
 /// (a new one when `index` is past the sheet's; `None`: as it is), built
 /// from its source in its style, marked as built again for the save.
 pub fn rebuilt_pivot(presentation: &ibis_doc_model::Presentation, slide: ibis_doc_model::SlideId, index: usize, pivot: Option<PivotTable>) -> Option<ibis_doc_model::Sheet> {
+    rebuild_pivot(presentation, slide, index, pivot, None)
+}
+
+pub fn rebuilt_pivot_with_limit(
+    presentation: &ibis_doc_model::Presentation,
+    slide: ibis_doc_model::SlideId,
+    index: usize,
+    pivot: Option<PivotTable>,
+    limit: usize,
+) -> Option<ibis_doc_model::Sheet> {
+    rebuild_pivot(presentation, slide, index, pivot, Some(limit))
+}
+
+fn rebuild_pivot(
+    presentation: &ibis_doc_model::Presentation,
+    slide: ibis_doc_model::SlideId,
+    index: usize,
+    pivot: Option<PivotTable>,
+    limit: Option<usize>,
+) -> Option<ibis_doc_model::Sheet> {
     let s = presentation.slide(slide)?;
     let sheet = s.shapes.iter().find_map(|sh| if let ibis_doc_model::ShapeKind::Sheet(s) = &sh.kind { Some(s.clone()) } else { None })?;
     let mut out = (*sheet).clone();
@@ -462,7 +494,7 @@ pub fn rebuilt_pivot(presentation: &ibis_doc_model::Presentation, slide: ibis_do
     let mut pivot = out.pivots.get(index)?.clone();
     let data = pivot_source(presentation, &out, &pivot)?;
     pivot.fill_shared(&data);
-    let built = pivot.build(&data);
+    let built = pivot.build_with_limit(&data, limit)?;
     let workbook = presentation.workbook.as_ref();
     let base = workbook.and_then(|w| w.default_style.clone()).unwrap_or_default();
     let date1904 = workbook.is_some_and(|w| w.date1904);

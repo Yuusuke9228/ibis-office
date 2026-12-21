@@ -482,7 +482,7 @@ fn indirect(c: &mut Ctx, a: &[Expr]) -> Value {
             Err(e) => return err(e),
         },
     };
-    let formula = if a1 { text.trim().to_string() } else { match r1c1_to_a1(text.trim(), c.row, c.column) {
+    let formula = if a1 { text.trim().to_string() } else { match crate::formula::r1c1_reference_to_a1(text.trim(), Some((c.row, c.column))) {
         Some(t) => t,
         None => return err(CellError::Ref),
     } };
@@ -494,57 +494,6 @@ fn indirect(c: &mut Ctx, a: &[Expr]) -> Value {
         },
         _ => err(CellError::Ref),
     }
-}
-
-/// An R1C1 reference (`R2C3`, `R[-1]C`, `Sheet1!R1C1:R2C2`) in A1 form.
-fn r1c1_to_a1(text: &str, row: u32, column: u32) -> Option<String> {
-    let (sheet, rest) = match text.rsplit_once('!') {
-        Some((s, r)) => (Some(s), r),
-        None => (None, text),
-    };
-    let corner = |part: &str| -> Option<String> {
-        let upper = part.to_ascii_uppercase();
-        let b = upper.as_str();
-        let rest = b.strip_prefix('R')?;
-        let (r, rest) = parse_offset(rest, row)?;
-        let rest = rest.strip_prefix('C')?;
-        let (col, rest) = parse_offset(rest, column)?;
-        if !rest.is_empty() {
-            return None;
-        }
-        let corner = Corner { row: r.0, column: col.0, row_fixed: r.1, column_fixed: col.1 };
-        Some(write_reference(&AreaRef { sheet: None, start: corner, end: corner, whole_columns: false, whole_rows: false }))
-    };
-    let body = match rest.split_once(':') {
-        Some((x, y)) => format!("{}:{}", corner(x)?, corner(y)?),
-        None => corner(rest)?,
-    };
-    Some(match sheet {
-        Some(s) => format!("{s}!{body}"),
-        None => body,
-    })
-}
-
-/// `5`, `[-1]` or nothing after R or C: the 0-based index and whether fixed.
-fn parse_offset(s: &str, base: u32) -> Option<((u32, bool), &str)> {
-    if let Some(rest) = s.strip_prefix('[') {
-        let end = rest.find(']')?;
-        let n: i64 = rest[..end].parse().ok()?;
-        let v = base as i64 + n;
-        if v < 0 {
-            return None;
-        }
-        return Some(((v as u32, false), &rest[end + 1..]));
-    }
-    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 {
-        return Some(((base, false), s));
-    }
-    let n: u32 = s[..digits].parse().ok()?;
-    if n == 0 {
-        return None;
-    }
-    Some(((n - 1, true), &s[digits..]))
 }
 
 /// Excel's equality for lookups: case-insensitive, wildcards when asked.

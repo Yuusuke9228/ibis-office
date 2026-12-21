@@ -18,7 +18,7 @@ use crate::shell::editor::BaseEditor;
 use crate::ext::*;
 
 /// Excel's 「ハイパーリンク」 style colour (the Office theme's hyperlink).
-const LINK_COLOR: u32 = 0x0563C1;
+pub(crate) const LINK_COLOR: u32 = 0x0563C1;
 
 pub struct LinkPanel {
     pub address: Entity<InputState>,
@@ -84,8 +84,8 @@ impl BaseEditor {
         }
         let tip = tooltip.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let link = match address.strip_prefix('#') {
-            Some(place) => Hyperlink { range, target: None, location: Some(place.to_string()), tooltip: tip },
-            None => Hyperlink { range, target: Some(address.to_string()), location: None, tooltip: tip },
+            Some(place) => Hyperlink { range, target: None, location: Some(place.to_string()), tooltip: tip, display: None },
+            None => Hyperlink { range, target: Some(address.to_string()), location: None, tooltip: tip, display: None },
         };
         let slide = self.current_slide;
         let mut commands = vec![
@@ -116,7 +116,7 @@ impl BaseEditor {
             }];
             commands.push(Command::Sheet(SheetCommand::SetCells { sheet: slide, edits }));
         }
-        if let Err(err) = self.document.execute(commands) {
+        if let Err(err) = self.execute_vba_observed_edit(commands, cx) {
             log::warn!("link rejected: {err}");
         }
         cx.notify();
@@ -133,7 +133,7 @@ impl BaseEditor {
     pub(crate) fn remove_cell_link(&mut self, cx: &mut Context<Self>) {
         let Some(range) = self.selected_range() else { return };
         let slide = self.current_slide;
-        if let Err(err) = self.document.execute(vec![Command::Sheet(SheetCommand::SetHyperlink { sheet: slide, range, link: None })]) {
+        if let Err(err) = self.execute_vba_observed_edit(vec![Command::Sheet(SheetCommand::SetHyperlink { sheet: slide, range, link: None })], cx) {
             log::warn!("removing a link rejected: {err}");
         }
         cx.notify();

@@ -191,6 +191,27 @@ pub(crate) fn fitted_height_pt(sheet: &ibis_doc_model::Sheet, res: &Resources, n
     let line = |font: Option<&str>, size: u32| -> Option<f32> {
         line_pt(res, normal, font, size).or_else(|| fallback.then(|| default_pt * if size > 0 { size } else { normal.1 } as f32 / normal.1.max(1) as f32))
     };
+    let ruby = sheet.phonetic_info.rows.get(&row).map_or(0.0, |(font, size, estimate)| ruby_line_pt(res, normal, font.as_deref(), *size).unwrap_or(*estimate as f32 / 100.0));
+    fitted_height_with(Some((res, normal)), sheet, row, text, data_floor_pt, line, ruby, |cell, style| {
+        if style.wrap {
+            drawn.get(&(cell.row, cell.column)).copied().unwrap_or(1)
+        } else {
+            cell.text.split('\n').count()
+        }
+    })
+}
+
+pub(crate) fn fitted_height_with(
+    metrics: Option<(&Resources, &(String, u32))>,
+    sheet: &ibis_doc_model::Sheet,
+    row: u32,
+    text: bool,
+    data_floor_pt: Option<f32>,
+    line: impl Fn(Option<&str>, u32) -> Option<f32>,
+    ruby: f32,
+    line_count: impl Fn(&ibis_doc_model::SheetCell, &ibis_doc_model::CellStyle) -> usize,
+) -> Option<f32> {
+    let default_pt = sheet.default_row as f32 / ibis_doc_model::EMU_PER_POINT as f32;
     // A row with nothing in it is the sheet's default row (Excel's: `APP_DEFAULT_ROW_PT`); one with cells is at least the row of the fonts
     // of its unwritten cells (the Normal font, the columns' fonts: `data_floor_pt`).
     let has_data = row_has_data(sheet, row, text);
@@ -210,7 +231,7 @@ pub(crate) fn fitted_height_pt(sheet: &ibis_doc_model::Sheet, res: &Resources, n
     // The lines at the bottom of their cells stand on one baseline (`ibis_formats::font_digit::screen_row_parts`, GitHub issue #189): the row is at least the tallest part of
     // them over it and the tallest under it. The cells no one wrote are among them when their format is at the bottom: the row's style, or `cellXfs[0]` in the Normal font (the
     // columns' styles are not: not measured).
-    let parts = |font: Option<&str>, size: u32| row_parts(res, font.unwrap_or(&normal.0), if size > 0 { size } else { normal.1 });
+    let parts = |font: Option<&str>, size: u32| metrics.and_then(|(res, normal)| row_parts(res, font.unwrap_or(&normal.0), if size > 0 { size } else { normal.1 }));
     let mut baseline = (0, 0);
     match sheet.row_fonts.get(&row) {
         Some((font, size, true)) => stand(&mut baseline, parts(font.as_deref(), *size)),
@@ -233,7 +254,6 @@ pub(crate) fn fitted_height_pt(sheet: &ibis_doc_model::Sheet, res: &Resources, n
     // the text, `tasks/doc/m121-xlsx-phonetic.md`). The formula for P is not known; the row of that font stands for it (it is 1 px over at 6,
     // 12 and 14 pt and 2 px at 18 pt for 游ゴシック), and the reader's estimate where the typeface cannot be measured. A row with
     // `customHeight` is not fitted, so it never gets it.
-    let ruby = sheet.phonetic_info.rows.get(&row).map_or(0.0, |(font, size, estimate)| ruby_line_pt(res, normal, font.as_deref(), *size).unwrap_or(*estimate as f32 / 100.0));
     if !text {
         return Some(height + ruby);
     }
@@ -261,7 +281,7 @@ pub(crate) fn fitted_height_pt(sheet: &ibis_doc_model::Sheet, res: &Resources, n
         height = height.max(one + thick);
         own = own.max(one);
         // One line at the bottom stands on the row's baseline (a text of more lines is measured by its lines, as before: not measured).
-        let one_line_of_text = if style.wrap { drawn.get(&(cell.row, cell.column)).copied().unwrap_or(1) <= 1 } else { !cell.text.contains('\n') };
+        let one_line_of_text = if style.wrap { line_count(cell, style) <= 1 } else { !cell.text.contains('\n') };
         if style.on_the_baseline() && one_line_of_text {
             stand(&mut baseline, parts(style.font.as_deref(), size));
             let stacked = (baseline.0 + baseline.1) as f32 * PIXEL_PT;
@@ -283,7 +303,7 @@ pub(crate) fn fitted_height_pt(sheet: &ibis_doc_model::Sheet, res: &Resources, n
             continue;
         }
         // A turned text (1 to 180: 1 to 90 up, 91 to 180 down), not wrapped, is as high as its turned extent (`rotated_text_height_px`).
-        if (1..=180).contains(&style.rotation) && !style.wrap {
+        if (1..=180).contains(&style.rotation) && !style.wrap && let Some((res, normal)) = metrics {
             let turned = rotated_text_height_px(res, normal, style, &cell.text, size, one / PIXEL_PT).map_or(0.0, |px| px as f32 * PIXEL_PT);
             height = height.max(turned + thick);
             own = own.max(turned);
@@ -292,13 +312,13 @@ pub(crate) fn fitted_height_pt(sheet: &ibis_doc_model::Sheet, res: &Resources, n
         // A wrapped text turned 90 degrees (either way) or stacked lays its lines side by side across the column (`wrapped_turned_height_pt`).
         if style.wrap && matches!(style.rotation, 90 | 180 | 255) {
             let column_px = sheet.columns.get(cell.column as usize).copied().filter(|&w| w > 0).unwrap_or(sheet.default_column) as f32 / EMU_PER_PIXEL;
-            if let Some(turned) = wrapped_turned_height_pt(res, normal, style, &cell.text, size, column_px, one) {
+            if let Some((res, normal)) = metrics && let Some(turned) = wrapped_turned_height_pt(res, normal, style, &cell.text, size, column_px, one) {
                 height = height.max(turned + thick);
                 own = own.max(turned);
                 continue;
             }
         }
-        let lines = if style.wrap { drawn.get(&(cell.row, cell.column)).copied().unwrap_or(1) } else { cell.text.split('\n').count() };
+        let lines = line_count(cell, style);
         height = height.max(one * lines.max(1) as f32 + thick);
         own = own.max(one * lines.max(1) as f32);
     }
@@ -986,12 +1006,11 @@ mod tests {
         assert_eq!(pixels_from_metrics(&calibri, 700), None);
     }
 
-    /// xlsx-sales.xlsx (Mac Excel's file): the rows Microsoft Excel 365 measured 20.25 pt against 19.5 pt (COM, `tasks/doc/m72-xlsx-sales-row-heights.md`)
-    /// are the ones whose bottom edge is a medium line: row 9 by its own cells, row 2 (no cell) by row 3's top border.
+    /// Reproduces the two border cases from the Excel height measurement:
+    /// row 9 has its own medium bottom border and blank row 2 shares row 3's top border.
     #[test]
     fn a_medium_line_under_a_row_is_found_in_its_cells_or_the_next_rows_top() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/editing/xlsx-sales.xlsx");
-        let presentation = ibis_formats::read(&std::fs::read(path).unwrap()).unwrap();
+        let presentation = ibis_formats::read(include_bytes!("fixtures/row-fit-shared-border.xlsx")).unwrap();
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&presentation.slides[0]).unwrap();
         let thick: Vec<u32> = (0..12).filter(|&r| super::thick_bottom(sheet, r)).collect();
         assert_eq!(thick, vec![1, 8], "rows 2 and 9");

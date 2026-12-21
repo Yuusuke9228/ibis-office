@@ -285,11 +285,12 @@ pub fn chart_to_xml(chart: &Chart) -> Result<String, Error> {
             if let Some(l) = &ser.labels {
                 let pos = l.position.map(|p| safe_label_pos_str(p, tag)).map(|p| format!("<c:dLblPos val=\"{p}\"/>")).unwrap_or_default();
                 out.push_str(&format!(
-                    "<c:dLbls><c:showVal val=\"{}\"/><c:showCatName val=\"{}\"/><c:showSerName val=\"{}\"/><c:showPercent val=\"{}\"/>{pos}</c:dLbls>",
+                    "<c:dLbls>{pos}<c:showVal val=\"{}\"/><c:showCatName val=\"{}\"/><c:showSerName val=\"{}\"/><c:showPercent val=\"{}\"/><c:showBubbleSize val=\"{}\"/></c:dLbls>",
                     if l.show_value { 1 } else { 0 },
                     if l.show_category { 1 } else { 0 },
                     if l.show_series_name { 1 } else { 0 },
-                    if l.show_percent { 1 } else { 0 }
+                    if l.show_percent { 1 } else { 0 },
+                    if l.show_bubble_size { 1 } else { 0 }
                 ));
             }
 

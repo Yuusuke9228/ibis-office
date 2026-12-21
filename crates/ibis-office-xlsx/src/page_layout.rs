@@ -257,6 +257,8 @@ impl BaseEditor {
                         .into_any_element()
                 })
                 .collect();
+            let graphics = crate::header_footer::page_graphics(&sheet.print, 1., b.index as u32 + 1);
+            let graphics = crate::header_footer::graphic_elements(&graphics, point_px, &self.resources);
             let (wx, wy, ww, wh) = b.window;
             let headings = if sheet.headings { self.page_headings(b, geometry.cell_scale, px_, py_) } else { Vec::new() };
             let inner = SlideLayout { origin: point(px(0.0), px(0.0)), scale: geometry.cell_scale, mirror: None };
@@ -271,6 +273,7 @@ impl BaseEditor {
                     .bg(rgb(0xffffff))
                     .shadow_md()
                     .children(texts)
+                    .children(graphics)
                     .children(headings)
                     .child(Self::header_footer_zone(b.index, true, pw, margin_top, cx))
                     .child(Self::header_footer_zone(b.index, false, pw, margin_bottom, cx))

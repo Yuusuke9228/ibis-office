@@ -39,6 +39,11 @@ use crate::Error;
 
 #[path = "xlsx_structure.rs"]
 mod structure;
+#[path = "xlsx_print_pictures.rs"]
+mod print_pictures;
+pub(crate) use print_pictures::read as read_print_pictures;
+#[path = "xlsx_custom_properties.rs"]
+mod custom_properties;
 #[path = "xlsx_sizes.rs"]
 pub(crate) mod sizes;
 #[path = "xlsx_pivot.rs"]
@@ -54,6 +59,8 @@ pub(crate) fn link_number(package: &mut Package, workbook_part: &str, book: &ibi
 }
 #[path = "xlsx_shapes.rs"]
 mod shape_edits;
+#[path = "xlsx_threaded_placeholders.rs"]
+pub(super) mod threaded_placeholders;
 
 /// Where the things of a workbook's model came from.
 #[derive(Clone, Debug, Default)]
@@ -137,7 +144,35 @@ fn conditional_source_ids(p: &Presentation) -> Vec<Option<Vec<Option<usize>>>> {
     }).collect()).unwrap_or_default()
 }
 
-pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &Presentation, current: &Presentation, chart_data: &super::pptx_chart_data::ChartDataEdits, new_charts: &HashMap<ibis_doc_model::ShapeId, super::NewChartEntry>) -> Result<(), Error> {
+// Package writers treat all worksheet drawings alike. Attach hidden canvases
+// only in the comparison copies, after replaying the visibility changes.
+fn with_hidden_canvases(presentation: &Presentation) -> Option<Presentation> {
+    let book = presentation.workbook.as_deref()?;
+    if !book.sheets.iter().any(|entry| {
+        entry.hidden.as_ref().is_some_and(|sheet| sheet.detached_worksheet.is_some())
+    }) {
+        return None;
+    }
+    let mut comparison = presentation.clone();
+    let book = std::sync::Arc::make_mut(comparison.workbook.as_mut()?);
+    for entry in &mut book.sheets {
+        if let Some(sheet) = entry.hidden.as_ref()
+            && sheet.detached_worksheet.is_some()
+            && let Some(id) = sheet.detached_slide
+            && let Some(canvas) = entry.restored_canvas(id, ibis_doc_model::ShapeId(0))
+        {
+            entry.slide = Some(id);
+            entry.hidden = None;
+            comparison.slides.push(canvas);
+        }
+    }
+    let order: HashMap<_, _> = book.sheets.iter().enumerate()
+        .filter_map(|(index, entry)| Some((entry.slide?, index))).collect();
+    comparison.slides.sort_by_key(|slide| order.get(&slide.id).copied().unwrap_or(usize::MAX));
+    Some(comparison)
+}
+
+pub(crate) fn write_changes(package: &mut Package, original: &Package, map: &SourceMap, baseline: &Presentation, current: &Presentation, chart_data: &super::pptx_chart_data::ChartDataEdits, new_charts: &HashMap<ibis_doc_model::ShapeId, super::NewChartEntry>) -> Result<(), Error> {
     shape_edits::begin_foreign_links();
     let has_svg = current.media.iter().any(|m| m.format == ibis_doc_model::MediaFormat::Svg)
         || package.names().any(|n| n.ends_with(".svg"));
@@ -164,11 +199,12 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
                 // empty, so the model as read gets it empty too, and the
                 // cells, sizes and merged ranges are written as changes.
                 let edit = match edit {
-                    ibis_doc_model::sheet_ops::StructureEdit::AddSheet { sheet, name, slide, shape, content } if !content.cells.is_empty() || !content.merges.is_empty() => {
+                    ibis_doc_model::sheet_ops::StructureEdit::AddSheet { sheet, name, slide, shape, content } if !content.cells.is_empty() || !content.merges.is_empty() || !content.pivots.is_empty() => {
                         let blank = Sheet {
                             cells: Default::default(),
                             styles: Vec::new(),
                             merges: Vec::new(),
+                            pivots: Vec::new(),
                             // limit-ok: sized by what is already in memory (a length of something read, not a number the file declares)
                             columns: vec![content.default_column; content.columns.len()],
                             // limit-ok: sized by what is already in memory (a length of something read, not a number the file declares)
@@ -179,6 +215,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
             widened_columns: Default::default(),
                             hidden_columns: Default::default(),
                             spills: Default::default(),
+                            legacy_array_regions: Default::default(),
                             validations: Vec::new(),
                             hyperlinks: Vec::new(),
                             outline_rows: Default::default(),
@@ -236,6 +273,14 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
             write_calc_mode(package, &map.workbook, mode, on_save, full_precision, iterate, max_iterations, max_change.0)?;
         }
     }
+    let date1904 = |p: &Presentation| p.workbook.as_deref().is_some_and(|book| book.date1904);
+    let date_system_changed = date1904(baseline) != date1904(current);
+    if date_system_changed {
+        let doc = package.xml_mut(&map.workbook)?;
+        let root = doc.root_element().ok_or_else(|| Error::new("ブックの XML が空です"))?;
+        let properties = get_or_create_workbook_pr(doc, root);
+        doc.set_attr(properties, "date1904", if date1904(current) { "1" } else { "0" });
+    }
     let protection = |p: &Presentation| p.workbook.as_deref().and_then(|w| w.protection.clone());
     if protection(baseline) != protection(current) {
         write_workbook_protection(package, &map.workbook, protection(current).as_ref())?;
@@ -245,12 +290,15 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
         write_custom_workbook_views(package, &map.workbook, &custom_views(current))?;
     }
     let properties = |p: &Presentation| p.workbook.as_ref().map(|w| w.properties.clone());
-    if properties(baseline) != properties(current) {
-        if let Some(props) = properties(current) {
+    if let Some(mut props) = properties(current) {
+        let mut old = properties(baseline).unwrap_or_default();
+        let previous_custom = std::mem::take(&mut old.custom);
+        let new_custom = std::mem::take(&mut props.custom);
+        if old != props {
             super::docx::write_core_properties(package, &props)?;
             super::docx::write_app_properties(package, &props)?;
-            super::docx::write_custom_properties(package, &props.custom, false)?;
         }
+        custom_properties::save_workbook_custom_properties(package, &previous_custom, &new_custom)?;
     }
     let theme_colors = |p: &Presentation| p.workbook.as_ref().map(|w| w.theme_colors.clone()).unwrap_or_default();
     let theme_fonts = |p: &Presentation| p.workbook.as_ref().and_then(|w| w.theme_fonts.clone());
@@ -265,8 +313,40 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     if queries(baseline) != queries(current) {
         write_queries(package, &map.workbook, &queries(current))?;
     }
-    let without_names = |p: &Presentation| p.workbook.as_deref().map(|w| ibis_doc_model::Workbook { names: Vec::new(), compatibility_version: None, custom_cell_styles: Vec::new(), calc_mode: ibis_doc_model::CalcMode::Auto, calc_on_save: true, full_precision: true, iterate: false, max_iterations: 100, max_change: ibis_doc_model::SheetFloat(0.001), protection: None, properties: Default::default(), theme_colors: Vec::new(), theme_fonts: None, custom_views: Vec::new(), window_hidden: false, active_tab: 0, selected_tabs: Vec::new(), external_books: Vec::new(), queries: Vec::new(), query_parameters: Vec::new(), ..w.clone() });
-    if without_names(baseline) != without_names(current) {
+    let unsupported_fields = |p: &Presentation| {
+        p.workbook.as_deref().map(|workbook| {
+            let mut book = ibis_doc_model::Workbook {
+                names: Vec::new(),
+                compatibility_version: None,
+                custom_cell_styles: Vec::new(),
+                date1904: false,
+                calc_mode: ibis_doc_model::CalcMode::Auto,
+                calc_on_save: true,
+                full_precision: true,
+                iterate: false,
+                max_iterations: 100,
+                max_change: ibis_doc_model::SheetFloat(0.001),
+                protection: None,
+                properties: Default::default(),
+                theme_colors: Vec::new(),
+                theme_fonts: None,
+                custom_views: Vec::new(),
+                window_hidden: false,
+                active_tab: 0,
+                selected_tabs: Vec::new(),
+                external_books: Vec::new(),
+                queries: Vec::new(),
+                query_parameters: Vec::new(),
+                ..workbook.clone()
+            };
+            // Hidden worksheets have their own parts, validated and written below.
+            for entry in &mut book.sheets {
+                entry.hidden = None;
+            }
+            book
+        })
+    };
+    if unsupported_fields(baseline) != unsupported_fields(current) {
         return Err(unsupported("ブック（シート名・名前の定義など）の変更"));
     }
     if let Some(old_wb)=baseline.workbook.as_deref() && let Some(new_wb)=current.workbook.as_deref() {
@@ -275,11 +355,33 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
                 && !sizes::conditional_sources_eq(&a.conditional,&b.conditional) {return Err(unsupported("非表示シートの条件付き書式の元XML対応変更"));}
         }
     }
+    let old_canvases = with_hidden_canvases(baseline);
+    let new_canvases = with_hidden_canvases(current);
+    let baseline = old_canvases.as_ref().unwrap_or(baseline);
+    let current = new_canvases.as_ref().unwrap_or(current);
+    if ids(baseline) != ids(current) {
+        return Err(unsupported("非表示シートの描画対応"));
+    }
     let workbook = current.workbook.as_deref().ok_or_else(|| unsupported("このブックの変更"))?;
     let multi_names: HashSet<String> = workbook.names.iter().filter(|n| n.formula.contains(':') || n.formula.contains(',')).map(|n| n.name.to_lowercase()).chain(crate::xlsx::sheets_with_colon(current.slides.iter().filter_map(|s| s.name.as_deref()))).collect();
     let mut moved_chart_ids = move_chart_drawings(package, map, baseline, current, chart_data)?;
-    moved_chart_ids.extend(shape_edits::write_shape_edits(package, map, baseline, current, &moved_chart_ids.clone(), new_charts, chart_data)?);
-    let mut writer = Writer { package, map, baseline, styles: None, new_styles: None, strings: None, calc: CalcChanges::default(), multi_names, names: defined_names(current), books: external_book_names(current) };
+    moved_chart_ids.extend(shape_edits::write_shape_edits(package, original, map, baseline, current, &moved_chart_ids.clone(), new_charts, chart_data)?);
+    let mut writer = Writer { package, original: Some(original), map, baseline, styles: None, new_styles: None, strings: None, calc: CalcChanges::default(), multi_names, names: defined_names(current), books: external_book_names(current), pivot_caches: pivots::NewCaches::default() };
+    if let Some(old_book) = baseline.workbook.as_deref() {
+        for (index, (old, new)) in old_book.sheets.iter().zip(&workbook.sheets).enumerate() {
+            let (old, new_sheet) = match (old.hidden.as_deref(), new.hidden.as_deref()) {
+                (None, None) => continue,
+                (Some(old), Some(current)) => (old, current),
+                _ => return Err(unsupported("非表示シートの変更")),
+            };
+            if old != new_sheet {
+                let part = writer.map.sheet_parts.get(index).cloned().flatten()
+                    .ok_or_else(|| unsupported("このシートの変更"))?;
+                let sheet_id = writer.map.sheet_ids.get(index).copied().unwrap_or(index as u32 + 1);
+                writer.write_sheet(&part, sheet_id, &new.name, old, new_sheet, current)?;
+            }
+        }
+    }
     for (old_slide, new_slide) in baseline.slides.iter().zip(&current.slides) {
         if old_slide == new_slide && sheet_of(old_slide).zip(sheet_of(new_slide)).is_none_or(|(a,b)| sizes::conditional_sources_eq(&a.conditional,&b.conditional)) {
             continue;
@@ -295,6 +397,8 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
         // Slicers, timelines, and form controls deleted: their parts go (below); the rest is compared.
         let removed: Vec<ibis_doc_model::Shape> = old_shapes.iter().filter(|s| matches!(s.kind, ShapeKind::Slicer(_) | ShapeKind::Timeline(_) | ShapeKind::Control(_)) && !new_shapes.iter().any(|n| n.id == s.id)).cloned().collect();
         let mut old_shapes: Vec<ibis_doc_model::Shape> = old_shapes.into_iter().filter(|s| !removed.iter().any(|r| r.id == s.id)).collect();
+        let positions: HashMap<_, _> = new_shapes.iter().enumerate().map(|(index, shape)| (shape.id, index)).collect();
+        old_shapes.sort_by_key(|shape| positions.get(&shape.id).copied().unwrap_or(usize::MAX));
         if theme_fonts(baseline) != theme_fonts(current) {
             let cur_fonts = theme_fonts(current);
             for s in &mut old_shapes {
@@ -326,7 +430,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
             let gone_ctrl: Vec<_> = removed.iter().filter_map(control_of).collect();
             write_control_removals(writer.package, &part, &gone_ctrl)?;
         }
-        writer.write_sheet(&part, sheet_id, sheet_name, old, new)?;
+        writer.write_sheet(&part, sheet_id, sheet_name, old, new, current)?;
     }
     writer.finish()?;
     slicers::write_slicer_selection(package, &map.workbook, baseline, current)?;
@@ -334,7 +438,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
     slicers::write_timeline_settings_and_state(package, map, baseline, current)?;
     externals::write_external_links(package, &map.workbook, &map.external_parts, baseline, current)?;
     shape_edits::link_foreign_charts(package, &map.workbook, current)?;
-    if compatibility_changed || stale_formulas(baseline, current) {
+    if compatibility_changed || date_system_changed || stale_formulas(baseline, current) {
         full_calculation_on_load(package, &map.workbook)?;
     }
     if let Some(wb) = current.workbook.as_deref() {
@@ -381,8 +485,14 @@ fn write_theme(package: &mut Package, workbook: &str, colors: &[(String, Rgb)], 
             }
         }
     }
-    if parts.is_empty() && package.contains("xl/theme/theme1.xml") {
-        parts.push("xl/theme/theme1.xml".to_string());
+    if parts.is_empty() {
+        let part = "xl/theme/theme1.xml";
+        if !package.contains(part) {
+            package.set_bytes(part, crate::new_file::theme().into_bytes());
+            package.set_override(part, "application/vnd.openxmlformats-officedocument.theme+xml")?;
+        }
+        package.add_relationship(workbook, crate::package::REL_THEME, &super::pptx::relative(workbook, part), false)?;
+        parts.push(part.to_owned());
     }
     for part in parts {
         let doc = package.xml_mut(&part)?;
@@ -481,17 +591,40 @@ fn write_names(package: &mut Package, workbook: &str, old: &[ibis_doc_model::Def
         let no_spaces = ibis_calc::formula::strip_formula_spaces(&qualified);
         to_file(&ibis_calc::formula::books_by_index(&no_spaces, books))
     };
+    let previous_by_key: std::collections::BTreeMap<_, _> = old.iter().map(|n| (key(n), n)).collect();
+    let current_by_key: std::collections::BTreeMap<_, _> = new.iter().enumerate().map(|(i, n)| (key(n), (i, n))).collect();
+    let current_by_origin: std::collections::BTreeMap<_, _> = new.iter().enumerate()
+        .filter_map(|(i, n)| n.source_index.map(|origin| (origin, (i, n)))).collect();
+    let mut written = std::collections::BTreeSet::new();
     for (e, k) in &elements {
-        match new.iter().find(|n| key(n) == *k) {
+        let Some(previous) = previous_by_key.get(k) else { continue; };
+        let replacement = match previous.source_index {
+            Some(index) => current_by_origin.get(&index),
+            None => current_by_key.get(k),
+        }.copied();
+        match replacement {
             None => doc.detach(*e),
-            Some(n) => {
-                if old.iter().find(|o| key(o) == *k).is_none_or(|o| o.formula != n.formula) {
+            Some((index, n)) => {
+                if !written.insert(index) {
+                    return Err(Error::new("定義名の元XML対応が重複しています"));
+                }
+                let old = previous;
+                if old.name != n.name { doc.set_attr(*e, "name", &n.name); }
+                if old.sheet != n.sheet {
+                    if let Some(sheet) = n.sheet { doc.set_attr(*e, "localSheetId", &sheet.to_string()); }
+                    else { doc.remove_attr(*e, "localSheetId"); }
+                }
+                if old.hidden != n.hidden {
+                    if n.hidden { doc.set_attr(*e, "hidden", "1"); }
+                    else { doc.remove_attr(*e, "hidden"); }
+                }
+                if old.formula != n.formula || old.sheet != n.sheet {
                     doc.set_text(*e, &format_formula(n));
                 }
             }
         }
     }
-    for n in new.iter().filter(|n| !elements.iter().any(|(_, k)| *k == key(n))) {
+    for (_, n) in new.iter().enumerate().filter(|(index, _)| !written.contains(index)) {
         let e = detached(doc, &format!("{prefix}definedName"));
         doc.set_attr(e, "name", &n.name);
         if let Some(i) = n.sheet {
@@ -671,6 +804,44 @@ fn write_calc_mode(
         doc.remove_attr(calc, "maxChange");
     }
     Ok(())
+}
+
+fn get_or_create_workbook_pr(doc: &mut XmlDocument, root: NodeId) -> NodeId {
+    if let Some(properties) = doc.child(root, "workbookPr") {
+        return properties;
+    }
+    let prefix = prefix_of(doc, root);
+    let properties = detached(doc, &format!("{prefix}workbookPr"));
+    let anchor = doc.elements(root).find(|&element| {
+        !matches!(doc.local_name(element), "fileVersion" | "fileSharing")
+    });
+    if let Some(anchor) = anchor {
+        doc.insert_before(anchor, properties);
+    } else {
+        doc.insert(root, doc.children(root).len(), properties);
+    }
+    properties
+}
+
+pub(super) fn ensure_vba_code_name(
+    document: &mut XmlDocument, property: &str, default: &str,
+) -> Result<String, Error> {
+    let root = document.root_element().ok_or_else(|| Error::new("The workbook XML is empty"))?;
+    let properties = match document.child(root, property) {
+        Some(properties) => properties,
+        None if property == "workbookPr" => get_or_create_workbook_pr(document, root),
+        None => {
+            let prefix = prefix_of(document, root);
+            let properties = detached(document, &format!("{prefix}{property}"));
+            document.insert(root, 0, properties);
+            properties
+        }
+    };
+    if let Some(name) = document.attr_local(properties, "codeName") {
+        return Ok(name.to_owned());
+    }
+    document.set_attr(properties, "codeName", default);
+    Ok(default.to_owned())
 }
 
 /// ブックの保護: `workbookProtection` as the model has it, or none.
@@ -867,6 +1038,28 @@ fn write_workbook_window_hidden(package: &mut Package, workbook: &str, hidden: b
     Ok(())
 }
 
+pub(super) fn set_add_in_window_visibility(
+    package: &mut Package,
+    workbook: &str,
+    add_in: bool,
+) -> Result<(), Error> {
+    let doc = package.xml_mut(workbook)?;
+    if add_in {
+        workbook_view_of(doc)?;
+    }
+    let Some(views) = doc.root_element().and_then(|root| doc.child(root, "bookViews")) else {
+        return Ok(());
+    };
+    for view in doc.children_named(views, "workbookView").collect::<Vec<_>>() {
+        if add_in {
+            doc.set_attr(view, "visibility", "veryHidden");
+        } else {
+            doc.remove_attr(view, "visibility");
+        }
+    }
+    Ok(())
+}
+
 /// The sheet shown when the file is left: `workbookView/@activeTab` (left out for the first sheet, as Excel does), and `tabSelected` on the
 /// sheets selected: the present sheet alone, or the group the editor has (`selected_tabs`: sheets selected together, a second sheet with the
 /// attribute is what makes a group). Written only when the file says something else.
@@ -957,7 +1150,7 @@ fn repair_legacy_formulas(package: &mut Package, map: &SourceMap, baseline: &Pre
         return Ok(());
     }
     let vm = {
-        let mut writer = Writer { package, map, baseline, styles: None, new_styles: None, strings: None, calc: CalcChanges::default(), multi_names: HashSet::new(), names: HashSet::new(), books: Vec::new() };
+        let mut writer = Writer { package, original: None, map, baseline, styles: None, new_styles: None, strings: None, calc: CalcChanges::default(), multi_names: HashSet::new(), names: HashSet::new(), books: Vec::new(), pivot_caches: pivots::NewCaches::default() };
         writer.rich_spill_metadata().unwrap_or(None)
     };
     let Some(vm) = vm else { return Ok(()) };
@@ -978,6 +1171,7 @@ fn repair_legacy_formulas(package: &mut Package, map: &SourceMap, baseline: &Pre
 
 struct Writer<'a> {
     package: &'a mut Package,
+    original: Option<&'a Package>,
     map: &'a SourceMap,
     baseline: &'a Presentation,
     styles: Option<StylesWriter>,
@@ -985,6 +1179,7 @@ struct Writer<'a> {
     new_styles: Option<String>,
     strings: Option<StringsWriter>,
     calc: CalcChanges,
+    pivot_caches: pivots::NewCaches,
     /// The defined names that stand for more than one cell (lower case),
     /// for telling a dynamic array formula from a plain one.
     multi_names: HashSet<String>,
@@ -1039,13 +1234,15 @@ fn changed_cells<'s>(old: &'s Sheet, new: &'s Sheet) -> Vec<Change<'s>> {
 }
 
 impl Writer<'_> {
-    fn write_sheet(&mut self, part: &str, sheet_id: u32, sheet_name: &str, old: &Sheet, new: &Sheet) -> Result<(), Error> {
+    fn write_sheet(&mut self, part: &str, sheet_id: u32, sheet_name: &str, old: &Sheet, new: &Sheet, current: &Presentation) -> Result<(), Error> {
         // Cells, formats, sizes (hidden rows and columns too) and merged ranges can be saved so far.
         let bare = |s: &Sheet| Sheet {
             cells: Default::default(),
+            pending_formula_calculations: Default::default(),
             styles: Vec::new(),
             columns: Vec::new(),
             rows: Vec::new(),
+            default_column: 0,
             // What the app measured when it opened the sheet, not saved (`Sheet::measured_rows`).
             default_row: 0,
             measured_rows: Default::default(),
@@ -1080,6 +1277,7 @@ impl Writer<'_> {
             widened_columns: Default::default(),
             hidden_columns: Default::default(),
             spills: Default::default(),
+            legacy_array_regions: Default::default(),
             frozen: None,
             split: None,
             protection: None,
@@ -1091,6 +1289,8 @@ impl Writer<'_> {
             outline_columns: Default::default(),
             collapsed_rows: Default::default(),
             collapsed_columns: Default::default(),
+            outline_summary_below: true,
+            outline_summary_right: true,
             print: Default::default(),
             print_area: None,
             grid_lines: true,
@@ -1103,8 +1303,10 @@ impl Writer<'_> {
             tab_color: None,
             outline_summary_above: false,
             outline_summary_left: false,
+            tab_color_index: None,
             auto_filter: None,
             filtered_rows: Default::default(),
+            manual_filter_overlaps: Default::default(),
             conditional: Vec::new(),
             tables: Vec::new(),
             pivots: Vec::new(),
@@ -1130,14 +1332,29 @@ impl Writer<'_> {
         if bare(old) != bare(new) {
             return Err(unsupported("表示・印刷などシートの設定の変更"));
         }
+        if old.outline_summary_below != new.outline_summary_below
+            || old.outline_summary_right != new.outline_summary_right
+        {
+            sizes::write_outline_position(self.package.xml_mut(part)?, old, new)?;
+        }
         if old.outline_rows != new.outline_rows || old.outline_columns != new.outline_columns || old.collapsed_rows != new.collapsed_rows || old.collapsed_columns != new.collapsed_columns {
             let digit = self.map.digit;
             let doc = self.package.xml_mut(part)?;
             sizes::write_outline(doc, old, new, digit)?;
         }
+        if (old.data_consolidate.as_ref().is_some_and(|settings| settings.link)
+            || new.data_consolidate.as_ref().is_some_and(|settings| settings.link))
+            && (old.outline_rows != new.outline_rows || old.hidden_rows != new.hidden_rows)
+        {
+            sizes::write_consolidation_outline(self.package.xml_mut(part)?, old, new);
+        }
         if old.print != new.print {
             let doc = self.package.xml_mut(part)?;
             sizes::write_print(doc, &new.print)?;
+        }
+        if old.print.header_footer.pictures != new.print.header_footer.pictures {
+            print_pictures::write(self.package, part, current,
+                &old.print.header_footer.pictures, &new.print.header_footer.pictures)?;
         }
         if old.ignored_errors != new.ignored_errors {
             let doc = self.package.xml_mut(part)?;
@@ -1149,23 +1366,46 @@ impl Writer<'_> {
         }
         if old.protected_ranges != new.protected_ranges {
             let doc = self.package.xml_mut(part)?;
-            sizes::write_protected_ranges(doc, &new.protected_ranges)?;
+            sizes::write_protected_ranges(doc, &old.protected_ranges, &new.protected_ranges)?;
         }
         if old.hyperlinks != new.hyperlinks {
             write_hyperlinks(self.package, part, &new.hyperlinks)?;
         }
-        if old.comments != new.comments {
+        let thread_updates = if old.threads != new.threads {
+            threaded_document_updates(old, &new.threads)
+        } else {
+            None
+        };
+        let placeholder_patch = if let Some(updates) = &thread_updates {
+            threaded_placeholders::patch(self.package, part, old, new, &new.comments, updates)?
+        } else {
+            None
+        };
+        if let Some(patch) = placeholder_patch {
+            patch.apply(self.package, part)?;
+        } else if old.comments != new.comments {
             write_comments(self.package, part, &old.comments, new)?;
         }
         if old.threads != new.threads {
-            write_threaded_comments(self.package, &self.map.workbook, part, &new.threads)?;
+            if let Some(updates) = thread_updates {
+                match patch_threaded_comments(self.package, part, updates)? {
+                    ThreadedCommentsPatch::Replace { target, doc } => self.package.set_xml(&target, doc),
+                    ThreadedCommentsPatch::Remove { target, relationship } => {
+                        self.package.remove(&target);
+                        self.package.remove_override(&target)?;
+                        self.package.remove_relationship(part, &relationship)?;
+                    }
+                }
+            } else {
+                write_threaded_comments(self.package, &self.map.workbook, part, &new.threads)?;
+            }
         }
         if old.tables != new.tables || !table_calculated_formulas_eq(old, new) {
             write_tables(self.package, self.map.styles.as_deref(), part, old, new)?;
         }
         if old.pivots != new.pivots {
             let workbook = self.map.workbook.clone();
-            pivots::write_pivots(self.package, part, &workbook, &old.pivots, &new.pivots)?;
+            pivots::write_pivots(self.package, self.original, part, &workbook, &old.pivots, &new.pivots, &mut self.pivot_caches)?;
         }
         if old.validations != new.validations {
             let doc = self.package.xml_mut(part)?;
@@ -1189,8 +1429,8 @@ impl Writer<'_> {
             sizes::write_auto_filter(doc, new.auto_filter.as_ref(), &colors)?;
         }
         if old.data_consolidate != new.data_consolidate {
-            let doc = self.package.xml_mut(part)?;
-            sizes::write_data_consolidate(doc, new.data_consolidate.as_ref())?;
+            let books = current.workbook.as_ref().map_or(&[][..], |book| book.external_books.as_slice());
+            sizes::write_data_consolidate(self.package, part, new.data_consolidate.as_ref(), books)?;
         }
         if old.scenarios != new.scenarios {
             let doc = self.package.xml_mut(part)?;
@@ -1200,9 +1440,9 @@ impl Writer<'_> {
             let doc = self.package.xml_mut(part)?;
             sizes::write_sparklines(doc, sheet_name, &new.sparklines)?;
         }
-        if old.tab_color != new.tab_color {
+        if old.tab_color != new.tab_color || old.tab_color_index != new.tab_color_index {
             let doc = self.package.xml_mut(part)?;
-            sizes::write_tab_color(doc, new.tab_color)?;
+            sizes::write_tab_color(doc, new.tab_color, new.tab_color_index)?;
         }
         if (old.outline_summary_above, old.outline_summary_left) != (new.outline_summary_above, new.outline_summary_left) {
             let doc = self.package.xml_mut(part)?;
@@ -1264,13 +1504,21 @@ impl Writer<'_> {
                 }
             }
         }
-        if old.columns != new.columns || old.rows != new.rows || old.merges != new.merges {
+        if old.columns != new.columns || old.default_column != new.default_column || old.rows != new.rows || old.merges != new.merges {
             let digit = self.map.digit;
             let doc = self.package.xml_mut(part)?;
             sizes::write_sizes(doc, old, new, digit)?;
             sizes::write_merges(doc, &new.merges);
         }
         let mut changes = changed_cells(old, new);
+        for &(row, column) in old.legacy_array_regions.keys().chain(new.legacy_array_regions.keys()) {
+            let anchor = (row, column);
+            if old.legacy_array_regions.get(&anchor) != new.legacy_array_regions.get(&anchor)
+                && !changes.iter().any(|c| (c.0, c.1) == anchor)
+            {
+                changes.push((row, column, old.cell(row, column), new.cell(row, column)));
+            }
+        }
         // A table taken off (範囲に変換) leaves its look in its cells: they are
         // written with it as their own formats.
         let gone: Vec<CellRange> = old.tables.iter().filter(|o| !new.tables.iter().any(|n| n.name.eq_ignore_ascii_case(&o.name))).map(|t| t.range).collect();
@@ -1286,7 +1534,8 @@ impl Writer<'_> {
         changes.sort_by_key(|c| (c.0, c.1));
         // Dynamic arrays whose area changed (their cells may not have).
         let respilled: Vec<(u32, u32)> = new.spills.iter().filter(|(a, r)| old.spills.get(a) != Some(r)).map(|(a, _)| *a).filter(|a| !changes.iter().any(|c| (c.0, c.1) == *a)).collect();
-        if changes.is_empty() && respilled.is_empty() && old.data_tables == new.data_tables {
+        let pending_changed = old.pending_formula_calculations != new.pending_formula_calculations;
+        if changes.is_empty() && respilled.is_empty() && !pending_changed && old.data_tables == new.data_tables {
             return Ok(());
         }
         // Single-cell dynamic results must keep their calculation mode: a
@@ -1314,7 +1563,9 @@ impl Writer<'_> {
         // must retain unrelated records attached to the same cell.
         let mut literal_metadata = HashMap::new();
         for &(row, column, before, after) in &changes {
-            if before.is_some_and(|c| c.formula.is_some()) && after.is_some_and(|c| c.formula.is_none()) {
+            if before.is_some_and(|c| c.formula.is_some()) && after.is_some_and(|c| c.formula.is_none())
+                || old.spills.contains_key(&(row, column)) && new.legacy_array_regions.contains_key(&(row, column))
+            {
                 let doc = self.package.xml(part)?;
                 let existing = doc.root_element().and_then(|root| doc.descendants(root).into_iter().find(|&c|
                     doc.local_name(c)=="c" && doc.namespace(c)==Some(MAIN_NS) && doc.attr(c,"r")==Some(cell_name(column,row).as_str())))
@@ -1379,7 +1630,9 @@ impl Writer<'_> {
                         xf => sheet.doc.set_attr(c, "s", &xf.to_string()),
                     }
                     let spill_changed = old.spills.get(&(row, column)) != new.spills.get(&(row, column));
-                    if formula_changed || spill_changed {
+                    let legacy_area = new.legacy_array_regions.get(&(row, column));
+                    let legacy_changed = old.legacy_array_regions.get(&(row, column)) != legacy_area;
+                    if formula_changed || spill_changed || legacy_changed {
                         if let Some(formula) = &cell.formula {
                             // Keep the existing formula's unmodeled attributes and
                             // the cell's recognized composite metadata reference.
@@ -1388,9 +1641,21 @@ impl Writer<'_> {
                             // A formula that does not spill is saved as Excel 365 saves one edited: where it shows the `@` it would have shown as a plain formula, the plain form (`A1:A3`, not `_xlfn.SINGLE(A1:A3)`).
                             let written = if new.spills.contains_key(&(row, column)) { std::borrow::Cow::Borrowed(formula.as_str()) } else { ibis_calc::formula::legacy_original(formula, &|n| crate::xlsx::gives_many(&self.multi_names, n)).map_or(std::borrow::Cow::Borrowed(formula.as_str()), std::borrow::Cow::Owned) };
                             sheet.doc.set_text(f, &file_formula_in(&self.books, &written, table_at(new, row, column), &self.names)?);
-                            if !new.spills.contains_key(&(row, column)) { sheet.doc.remove_attr(c, "cm"); }
-                            if let Some(index) = activated_metadata.get(&(row,column)) { sheet.doc.set_attr(c,"cm",index); }
-                            write_dynamic(&mut sheet, c, f, new, row, column, cm.as_deref(), &self.multi_names);
+                            if let Some(area) = legacy_area {
+                                let start = cell_name(area.first_column, area.first_row);
+                                let end = cell_name(area.last_column, area.last_row);
+                                let reference = if start == end { start } else { format!("{start}:{end}") };
+                                sheet.doc.set_attr(f, "t", "array");
+                                sheet.doc.set_attr(f, "ref", &reference);
+                                if let Some(index) = literal_metadata.get(&(row, column)) {
+                                    if let Some(index) = index { sheet.doc.set_attr(c, "cm", index); }
+                                    else { sheet.doc.remove_attr(c, "cm"); }
+                                }
+                            } else {
+                                if !new.spills.contains_key(&(row, column)) { sheet.doc.remove_attr(c, "cm"); }
+                                if let Some(index) = activated_metadata.get(&(row,column)) { sheet.doc.set_attr(c,"cm",index); }
+                                write_dynamic(&mut sheet, c, f, new, row, column, cm.as_deref(), &self.multi_names);
+                            }
                         } else {
                             if let Some(f) = sheet.formula(c) { sheet.doc.detach(f); }
                             if let Some(Some(index)) = literal_metadata.get(&(row,column)) { sheet.doc.set_attr(c,"cm",index); }
@@ -1418,6 +1683,21 @@ impl Writer<'_> {
                 self.calc.removed.push((sheet_id, cell_name(column, row)));
             } else if has && !had {
                 self.calc.added.push((sheet_id, cell_name(column, row)));
+            }
+        }
+        if pending_changed {
+            let changes = old.pending_formula_calculations
+                .symmetric_difference(&new.pending_formula_calculations);
+            for &(row, column) in changes {
+                let Some(cell) = sheet.find_cell(row, column) else { continue; };
+                let Some(formula) = sheet.formula(cell) else { continue; };
+                if new.formula_calculation_is_pending(row, column) {
+                    sheet.doc.set_attr(formula, "ca", "1");
+                } else if !new.cell(row, column).is_some_and(|cell| {
+                    cell.value == CellValue::Error(ibis_doc_model::CellError::Spill)
+                }) {
+                    sheet.doc.remove_attr(formula, "ca");
+                }
             }
         }
         for (row, column) in respilled {
@@ -2083,6 +2363,7 @@ impl<'d> SheetXml<'d> {
             Some("shared") => {}
             // A dynamic array formula is a formula of its own cell.
             Some("array") if self.doc.attr(c, "cm").is_some() => return Ok(()),
+            Some("array") if old.legacy_array_regions.contains_key(&(row, column)) => return Ok(()),
             Some("array") => return Err(unsupported("配列数式の変更")),
             _ => return Ok(()),
         }
@@ -2471,13 +2752,18 @@ fn patch_conditional_fill(doc: &mut XmlDocument, dxf: NodeId, color: Rgb, prefix
 /// same target used again).
 fn write_hyperlinks(package: &mut Package, part: &str, links: &[ibis_doc_model::Hyperlink]) -> Result<(), Error> {
     const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
-    let existing = package.relationships(part)?;
+    let mut existing: HashMap<_, _> = package.relationships(part)?.into_iter()
+        .filter(|relationship| relationship.kind == REL && relationship.external)
+        .map(|relationship| (relationship.target, relationship.id))
+        .collect();
     let mut ids: Vec<Option<String>> = Vec::new();
     for l in links {
         ids.push(match &l.target {
-            Some(t) => Some(match existing.iter().find(|r| r.kind == REL && &r.target == t) {
-                Some(r) => r.id.clone(),
-                None => package.add_relationship(part, REL, t, true)?,
+            Some(t) => Some(match existing.entry(t.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(package.add_relationship(part, REL, t, true)?).clone()
+                }
             }),
             None => None,
         });
@@ -2510,6 +2796,9 @@ fn write_hyperlinks(package: &mut Package, part: &str, links: &[ibis_doc_model::
         if let Some(t) = &l.tooltip {
             doc.set_attr(e, "tooltip", t);
         }
+        if let Some(display) = &l.display {
+            doc.set_attr(e, "display", display);
+        }
         let n = doc.children(list).len();
         doc.insert(list, n, e);
     }
@@ -2536,7 +2825,26 @@ fn grid_changed(old: &Sheet, new: &Sheet) -> bool {
         || old.rows.iter().zip(&new.rows).enumerate().any(|(r, (o, n))| o != n && new.fitted_rows.get(&(r as u32)) != Some(n))
 }
 
-/// Write alternative text (`cNvPr/@descr`, `@title`) and shape names (`cNvPr/@name`)
+// A near-quarter-turn shape has a swapped worksheet anchor around the same center.
+fn worksheet_anchor_frame(shape: &ibis_doc_model::Shape) -> ibis_doc_model::EmuRect {
+    let frame = shape.frame;
+    let rotation = shape.rotation.rem_euclid(21_600_000);
+    if (2_700_000..8_100_000).contains(&rotation) || (13_500_000..18_900_000).contains(&rotation) {
+        return ibis_doc_model::EmuRect::new(
+            frame.x + frame.width / 2 - frame.height / 2,
+            frame.y + frame.height / 2 - frame.width / 2,
+            frame.height,
+            frame.width,
+        );
+    }
+    frame
+}
+
+fn has_regular_anchor(shape: &ibis_doc_model::Shape) -> bool {
+    matches!(shape.kind, ShapeKind::Auto(_) | ShapeKind::Picture(_) | ShapeKind::TextBox(_) | ShapeKind::Line(_))
+}
+
+/// Write alternative text, names and visibility from `cNvPr`
 /// of shapes / pictures / charts on the sheet if changed.
 fn write_sheet_shape_labels(
     package: &mut Package,
@@ -2557,17 +2865,19 @@ fn write_sheet_shape_labels(
                     ibis_doc_model::ObjectPlacement::MoveOnly | ibis_doc_model::ObjectPlacement::Free
                 )
         });
-    let has_shape_geometry_change = old_slide.shapes.iter().zip(&new_slide.shapes).any(|(o, n)| {
-        match (&o.kind, &n.kind) {
-            (ShapeKind::Auto(oa), ShapeKind::Auto(na)) => oa.geometry != na.geometry,
+    let has_shape_geometry_change = new_slide.shapes.iter().any(|new| {
+        match (old_slide.shape(new.id).map(|old| &old.kind), &new.kind) {
+            (Some(ShapeKind::Auto(old)), ShapeKind::Auto(new)) => old.geometry != new.geometry,
             _ => false,
         }
     });
     let has_visual_change = new_slide.shapes.iter().any(|n| old_slide.shapes.iter().find(|o| o.id == n.id).is_some_and(|o| super::pptx_shapes::visuals_differ(o, n)));
     let has_rotation_change = new_slide.shapes.iter().any(|n| old_slide.shapes.iter().find(|o| o.id == n.id).is_some_and(|o| o.rotation != n.rotation && !matches!(n.kind, ShapeKind::Chart(_))));
     let has_formula_change = old_slide.shape_formulas != new_slide.shape_formulas;
-    let has_warp_change = old_slide.shapes.iter().zip(&new_slide.shapes).any(|(o, n)| {
-        o.text_body().and_then(|b| b.warp.as_deref()) != n.text_body().and_then(|b| b.warp.as_deref())
+    let has_warp_change = new_slide.shapes.iter().any(|new| {
+        old_slide.shape(new.id).is_some_and(|old| {
+            old.text_body().and_then(|body| body.warp.as_deref()) != new.text_body().and_then(|body| body.warp.as_deref())
+        })
     });
     let has_picture_effects_change = new_slide.shapes.iter().any(|shape| {
         match (
@@ -2581,18 +2891,25 @@ fn write_sheet_shape_labels(
         }
     });
 
+    let has_frame_change = new_slide.shapes.iter().any(|shape| {
+        has_regular_anchor(shape)
+            && old_slide.shape(shape.id).is_some_and(|old| worksheet_anchor_frame(old) != worksheet_anchor_frame(shape))
+    });
     if old_slide.shape_alt_texts == new_slide.shape_alt_texts
         && old_slide.shape_names == new_slide.shape_names
+        && old_slide.hidden_shapes == new_slide.hidden_shapes
         && old_slide.shape_placements == new_slide.shape_placements
         && old_slide.shape_anchors == new_slide.shape_anchors
         && old_slide.shape_prints == new_slide.shape_prints
         && !has_two_cell_grid_resync
+        && old_slide.aspect_locked == new_slide.aspect_locked
         && !has_shape_geometry_change
         && !has_formula_change
         && !has_warp_change
         && !has_picture_effects_change
         && !has_visual_change
         && !has_rotation_change
+        && !has_frame_change
     {
         return Ok(());
     }
@@ -2600,8 +2917,9 @@ fn write_sheet_shape_labels(
     struct ShapeMetaChange {
         c_nv_pr_id: String,
         name: Option<String>,
+        hidden: Option<bool>,
         alt: Option<Option<ibis_doc_model::AltText>>,
-        placement: Option<ibis_doc_model::ObjectPlacement>,
+        placement: Option<(ibis_doc_model::ObjectPlacement, ibis_doc_model::EmuRect)>,
         /// Updated non-destructive anchor (or frame/rotation for fallback) when placement or anchor changed (#439).
         anchor: Option<(ibis_doc_model::SheetAnchor, ibis_doc_model::EmuRect, i32)>,
         /// Effective placement of this shape (used to keep `twoCellAnchor editAs="oneCell"|"absolute"` corners in sync with grid visibility, #439 T17).
@@ -2610,6 +2928,8 @@ fn write_sheet_shape_labels(
         resync_two_cell_for_grid: bool,
         is_chart: bool,
         print: Option<bool>,
+        aspect_locked: Option<bool>,
+        changed_frames: Option<(ibis_doc_model::EmuRect, ibis_doc_model::EmuRect)>,
         geometry_preset: Option<String>,
         formula: Option<Option<String>>,
         warp: Option<Option<String>>,
@@ -2629,6 +2949,12 @@ fn write_sheet_shape_labels(
         let name = new_slide.shape_names.get(&shape.id);
         let old_name = old_slide.shape_names.get(&shape.id);
         let name_change = (name != old_name).then(|| name.cloned().unwrap_or_default());
+        let hidden = new_slide.hidden_shapes.contains(&shape.id);
+        let hidden_change = (hidden != old_slide.hidden_shapes.contains(&shape.id)).then_some(hidden);
+
+        let aspect_locked = new_slide.aspect_locked.contains(&shape.id);
+        let aspect_change = (aspect_locked != old_slide.aspect_locked.contains(&shape.id))
+            .then_some(aspect_locked);
 
         let alt = new_slide.shape_alt_texts.get(&shape.id);
         let old_alt = old_slide.shape_alt_texts.get(&shape.id);
@@ -2636,7 +2962,13 @@ fn write_sheet_shape_labels(
 
         let placement = new_slide.shape_placements.get(&shape.id).copied().unwrap_or_default();
         let old_placement = old_slide.shape_placements.get(&shape.id).copied().unwrap_or_default();
-        let placement_change = (placement != old_placement).then_some(placement);
+        let anchor_frame = if has_regular_anchor(shape) { worksheet_anchor_frame(shape) } else { shape.frame };
+        let placement_change = (placement != old_placement).then_some((placement, anchor_frame));
+        let frame_change = has_regular_anchor(shape)
+            .then(|| old_slide.shape(shape.id))
+            .flatten()
+            .filter(|old| worksheet_anchor_frame(old) != anchor_frame)
+            .map(|_| anchor_frame);
 
         let is_chart = matches!(shape.kind, ShapeKind::Chart(_));
         let old_anchor = old_slide.shape_anchors.get(&shape.id).copied();
@@ -2697,12 +3029,15 @@ fn write_sheet_shape_labels(
         let rotation_change = old_slide.shapes.iter().find(|s| s.id == shape.id).filter(|old| old.rotation != shape.rotation && !matches!(shape.kind, ShapeKind::Chart(_))).map(|_| shape.rotation);
 
         if name_change.is_none()
+            && hidden_change.is_none()
             && rotation_change.is_none()
             && visual_change.is_none()
             && alt_change.is_none()
             && placement_change.is_none()
             && anchor_change.is_none()
             && print_change.is_none()
+            && aspect_change.is_none()
+            && frame_change.is_none()
             && geometry_preset_change.is_none()
             && formula_change.is_none()
             && warp_change.is_none()
@@ -2725,6 +3060,7 @@ fn write_sheet_shape_labels(
             changes_by_drawing.entry(drawing).or_default().push(ShapeMetaChange {
                 c_nv_pr_id,
                 name: name_change,
+                hidden: hidden_change,
                 alt: alt_change,
                 placement: placement_change,
                 anchor: anchor_change,
@@ -2732,6 +3068,8 @@ fn write_sheet_shape_labels(
                 resync_two_cell_for_grid,
                 is_chart,
                 print: print_change,
+                aspect_locked: aspect_change,
+                changed_frames: frame_change.map(|anchor| (anchor, shape.frame)),
                 geometry_preset: geometry_preset_change,
                 formula: formula_change,
                 warp: warp_change,
@@ -2739,6 +3077,8 @@ fn write_sheet_shape_labels(
                 visual: visual_change,
                 rotation: rotation_change,
             });
+        } else if frame_change.is_some() {
+            return Err(unsupported("この図形の位置"));
         }
     }
 
@@ -2756,6 +3096,16 @@ fn write_sheet_shape_labels(
             let Some(&node) = found.get(&item.c_nv_pr_id) else { continue };
             if let Some(name) = item.name {
                 doc.set_attr(node, "name", &name);
+            }
+            if let Some(hidden) = item.hidden {
+                if hidden {
+                    doc.set_attr(node, "hidden", "1");
+                } else {
+                    doc.remove_attr(node, "hidden");
+                }
+            }
+            if let Some(locked) = item.aspect_locked {
+                super::pptx::write_aspect_lock(doc, node, locked);
             }
             if let Some(alt_val) = item.alt {
                 match alt_val {
@@ -2777,7 +3127,7 @@ fn write_sheet_shape_labels(
                     }
                 }
             }
-            if item.placement.is_some() || item.anchor.is_some() || item.print.is_some() {
+            if item.placement.is_some() || item.anchor.is_some() || item.print.is_some() || item.changed_frames.is_some() {
                 let mut curr = doc.parent(node);
                 let mut anchor = None;
                 while let Some(p) = curr {
@@ -2789,7 +3139,9 @@ fn write_sheet_shape_labels(
                 }
                 if let Some(mut a) = anchor {
                     let local = doc.local_name(a).to_string();
-                    if let Some(placement) = item.placement {
+                    if let Some((placement, frame)) = item.placement && item.anchor.is_none() {
+                        write_shape_placement(doc, a, new_sheet, frame, placement);
+                    } else if let Some((placement, _)) = item.placement {
                         let edit_as_val = match placement {
                             ibis_doc_model::ObjectPlacement::MoveAndSize => "twoCell",
                             ibis_doc_model::ObjectPlacement::MoveOnly => "oneCell",
@@ -2809,6 +3161,9 @@ fn write_sheet_shape_labels(
                             };
                             a = replace_anchor_with_two_cell(doc, a, edit_as_val, from_pt, to_pt);
                         }
+                    }
+                    if item.anchor.is_none() && let Some((anchor_frame, _)) = item.changed_frames {
+                        update_drawing_anchor(doc, a, new_sheet, anchor_frame, None, None);
                     }
                     if !item.is_chart
                         && let Some((anch, frame, rot)) = item.anchor
@@ -3223,7 +3578,8 @@ fn move_chart_drawings(
 
         if let (ShapeKind::Chart(ca), ShapeKind::Chart(cb)) = (&old_shape.kind, &new_shape.kind) {
             if ca != cb {
-                let edit = chart_data.get(&shape_id).and_then(|edits| edits.iter().rev().find(|(c, _)| c.groups == cb.groups)).map(|(_, d)| d);
+                let edit = chart_data.get(&shape_id).filter(|_| cb.cell_refs.is_empty())
+                    .and_then(|edits| edits.iter().rev().find(|(c, _)| c.groups == cb.groups)).map(|(_, d)| d);
                 // A chartEx chart: made from its cells; the settings in its XML are written when they changed.
                 if ca.ex.is_some() && cb.ex.is_some() {
                     write_chart_ex(package, &map.charts[source_idx].chart, ca, cb)?;
@@ -3271,6 +3627,7 @@ fn pivot_chart_base(ca: &ibis_doc_model::Chart, cb: &ibis_doc_model::Chart) -> i
             kind: ca_g.kind,
             three_d: ca_g.three_d,
             grouping: ca_g.grouping,
+            line_markers: ca_g.line_markers,
             of_pie: ca_g.of_pie.clone(),
             axes: cb_g.axes.clone(),
             series: cb_g
@@ -3401,14 +3758,16 @@ fn write_charts(package: &mut Package, sources: &[ChartSource], sheet: &Sheet, s
         }
         let old_anchor = old_slide.shape_anchors.get(&b.id).copied();
         let new_anchor = new_slide.shape_anchors.get(&b.id).copied();
-        let anchor_moved = old_anchor != new_anchor || (old_anchor.is_none() && a.frame != b.frame) || chart_grid_resync;
+        let anchor_moved = old_anchor != new_anchor || a.frame != b.frame || chart_grid_resync;
         if anchor_moved {
             let grid_resync = chart_grid_resync.then(|| new_slide.shape_placements.get(&b.id).copied().unwrap_or_default());
-            write_anchor(package, source, sheet, b.frame, new_anchor, grid_resync)?;
+            let preserved = if a.frame != b.frame && old_anchor == new_anchor { None } else { new_anchor };
+            write_anchor(package, source, sheet, b.frame, preserved, grid_resync)?;
         }
         if ca != cb {
             // A chart whose data range was changed (データ範囲・行列の切り替え): its series written from the references recorded with the edit, then the rest.
-            let edit = chart_data.get(&b.id).and_then(|edits| edits.iter().rev().find(|(c, _)| c.groups == cb.groups)).map(|(_, d)| d);
+            let edit = chart_data.get(&b.id).filter(|_| cb.cell_refs.is_empty())
+                .and_then(|edits| edits.iter().rev().find(|(c, _)| c.groups == cb.groups)).map(|(_, d)| d);
             if ca.ex.is_some() && cb.ex.is_some() {
                 write_chart_ex(package, &source.chart, ca, cb)?;
             } else if cb.is_pivot_chart() && ca.groups != cb.groups {
@@ -3583,6 +3942,54 @@ fn set_control_tx_body(doc: &mut XmlDocument, sp: NodeId, c: &ibis_doc_model::Fo
     doc.set_text(t, &c.text);
 }
 
+fn write_shape_placement(
+    doc: &mut XmlDocument,
+    anchor: NodeId,
+    sheet: &Sheet,
+    frame: ibis_doc_model::EmuRect,
+    placement: ibis_doc_model::ObjectPlacement,
+) {
+    use ibis_doc_model::ObjectPlacement;
+
+    if placement == ObjectPlacement::Free {
+        let prefix = prefix_of(doc, anchor);
+        if doc.local_name(anchor) != "absoluteAnchor" {
+            doc.rename(anchor, &format!("{prefix}absoluteAnchor"));
+            doc.remove_attr(anchor, "editAs");
+            for coordinate in ["from", "to", "ext"] {
+                if let Some(node) = doc.child(anchor, coordinate) {
+                    doc.detach(node);
+                }
+            }
+            doc.insert_element(anchor, 0, &format!("{prefix}pos"));
+            doc.insert_element(anchor, 1, &format!("{prefix}ext"));
+        }
+        update_drawing_anchor(doc, anchor, sheet, frame, None, None);
+        return;
+    }
+    if doc.local_name(anchor) != "twoCellAnchor" {
+        let prefix = prefix_of(doc, anchor);
+        doc.rename(anchor, &format!("{prefix}twoCellAnchor"));
+        for coordinate in ["pos", "ext"] {
+            if let Some(node) = doc.child(anchor, coordinate) {
+                doc.detach(node);
+            }
+        }
+        let from = doc.child(anchor, "from")
+            .unwrap_or_else(|| doc.insert_element(anchor, 0, &format!("{prefix}from")));
+        let after_from = doc.children(anchor).iter().position(|&child| child == from)
+            .map_or(1, |index| index + 1);
+        doc.insert_element(anchor, after_from, &format!("{prefix}to"));
+        update_two_cell_corners(doc, anchor, sheet, frame);
+    }
+    let mode = match placement {
+        ObjectPlacement::MoveAndSize => "twoCell",
+        ObjectPlacement::MoveOnly => "oneCell",
+        ObjectPlacement::Free => "absolute",
+    };
+    doc.set_attr(anchor, "editAs", mode);
+}
+
 fn set_anchor_corner(doc: &mut XmlDocument, anchor: NodeId, corner_name: &str, pt: ibis_doc_model::CellAnchorPoint) {
     let pfx = prefix_of(doc, anchor);
     let corner = if let Some(c) = doc.child(anchor, corner_name) {
@@ -3618,6 +4025,11 @@ fn replace_anchor_with_two_cell(
     let pfx = prefix_of(doc, old_anchor);
     let Some(parent) = doc.parent(old_anchor) else { return old_anchor };
     let new_anchor = doc.append_element(parent, &format!("{pfx}twoCellAnchor"));
+    for attr in doc.attributes(old_anchor).to_vec() {
+        if attr.name == "xmlns" || attr.name.starts_with("xmlns:") {
+            doc.set_attr(new_anchor, &attr.name, &attr.value);
+        }
+    }
     doc.set_attr(new_anchor, "editAs", edit_as);
     doc.detach(new_anchor);
     doc.insert_before(old_anchor, new_anchor);
@@ -4104,6 +4516,25 @@ fn write_anchor(package: &mut Package, source: &ChartSource, sheet: &Sheet, fram
     });
     let anchor = frame_node.and_then(|n| doc.parent(n)).filter(|&a| matches!(doc.local_name(a), "twoCellAnchor" | "oneCellAnchor" | "absoluteAnchor"));
     let Some(anchor) = anchor else { return Err(unsupported("このグラフの位置")) };
+    update_drawing_anchor(doc, anchor, sheet, frame, preserved_anchor, grid_resync);
+    // The frame's own size (`xfrm`), which Excel keeps as the anchor's.
+    if let Some(x) = frame_node.and_then(|n| doc.child(n, "xfrm"))
+        && let Some(e) = doc.child(x, "ext")
+    {
+        doc.set_attr(e, "cx", &frame.width.to_string());
+        doc.set_attr(e, "cy", &frame.height.to_string());
+    }
+    Ok(())
+}
+
+fn update_drawing_anchor(
+    doc: &mut XmlDocument,
+    anchor: NodeId,
+    sheet: &Sheet,
+    frame: ibis_doc_model::EmuRect,
+    preserved_anchor: Option<ibis_doc_model::SheetAnchor>,
+    grid_resync: Option<ibis_doc_model::ObjectPlacement>,
+) {
     let ext_of = |doc: &mut XmlDocument, a: NodeId, w: i64, h: i64| {
         if let Some(e) = doc.child(a, "ext") {
             doc.set_attr(e, "cx", &w.max(0).to_string());
@@ -4141,14 +4572,6 @@ fn write_anchor(package: &mut Package, source: &ChartSource, sheet: &Sheet, fram
             ext_of(doc, anchor, w, h);
         }
     }
-    // The frame's own size (`xfrm`), which Excel keeps as the anchor's.
-    if let Some(x) = frame_node.and_then(|n| doc.child(n, "xfrm"))
-        && let Some(e) = doc.child(x, "ext")
-    {
-        doc.set_attr(e, "cx", &frame.width.to_string());
-        doc.set_attr(e, "cy", &frame.height.to_string());
-    }
-    Ok(())
 }
 
 fn write_chart_title_text(doc: &mut XmlDocument, title: NodeId, text: &str, a: &str, c: &str) {
@@ -4254,7 +4677,7 @@ fn write_chart_ex(package: &mut Package, part: &str, old: &ibis_doc_model::Chart
 }
 
 /// The references the series of `chart` read: its own, or (when it no longer follows the cells) those of its part.
-fn chart_refs_of(package: &Package, part: &str, chart: &ibis_doc_model::Chart) -> Result<Vec<super::pptx_chart_data::SeriesRefs>, Error> {
+pub(super) fn chart_refs_of(package: &Package, part: &str, chart: &ibis_doc_model::Chart) -> Result<Vec<super::pptx_chart_data::SeriesRefs>, Error> {
     if !chart.cell_refs.is_empty() {
         return Ok(super::pptx_chart_data::refs_of(chart));
     }
@@ -4295,7 +4718,10 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
         e.major_unit = n.major_unit;
         e.minor_unit = n.minor_unit;
         e.display_unit = n.display_unit;
+        e.format = n.format.clone();
+        e.format_source_linked = n.format_source_linked;
         e.log_base = n.log_base;
+        e.deleted = n.deleted;
         e.gridlines = n.gridlines.clone();
         e.minor_gridlines = n.minor_gridlines.clone();
         e.title = n.title.clone();
@@ -4327,6 +4753,14 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
         if let (ibis_doc_model::ChartType::Radar { .. }, ibis_doc_model::ChartType::Radar { style: n_style }) = (&eg.kind, &ng.kind) {
             eg.kind = ibis_doc_model::ChartType::Radar { style: *n_style };
         }
+        if matches!(
+            (eg.kind, ng.kind),
+            (ibis_doc_model::ChartType::Pie { .. }, ibis_doc_model::ChartType::Pie { .. })
+                | (ibis_doc_model::ChartType::Doughnut { .. }, ibis_doc_model::ChartType::Doughnut { .. })
+                | (ibis_doc_model::ChartType::Bubble { .. }, ibis_doc_model::ChartType::Bubble { .. })
+        ) {
+            eg.kind = ng.kind;
+        }
         if let (ibis_doc_model::ChartType::OfPie { .. }, ibis_doc_model::ChartType::OfPie { kind: n_kind }) = (&eg.kind, &ng.kind) {
             eg.kind = ibis_doc_model::ChartType::OfPie { kind: *n_kind };
             if let (Some(eo), Some(no)) = (eg.of_pie.as_mut(), ng.of_pie.as_ref()) {
@@ -4349,6 +4783,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
         }
         for (es, ns) in eg.series.iter_mut().zip(&ng.series) {
             es.fill = ns.fill.clone();
+            es.point_fills = ns.point_fills.clone();
             es.labels = ns.labels.clone();
             es.marker = ns.marker.clone();
             es.stroke = ns.stroke.clone();
@@ -4468,19 +4903,23 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                         node
                     }
                 };
-                let set_or_insert = |doc: &mut XmlDocument, parent: NodeId, name: &str, val: &str, order: &[&str]| {
-                    if let Some(child) = doc.child(parent, name) {
-                        doc.set_attr(child, "val", val);
+                const VIEW3D_ORDER: &[&str] = &["rotX", "hPercent", "rotY", "depthPercent", "rAngAx", "perspective", "extLst"];
+                let mut update = |index: usize, old: Option<i32>, new: i32| {
+                    if old == Some(new) {
+                        return;
+                    }
+                    let name = VIEW3D_ORDER[index];
+                    if let Some(child) = doc.child(v, name) {
+                        doc.set_attr(child, "val", &new.to_string());
                     } else {
-                        let child = valued(doc, name, val);
-                        place(doc, parent, child, order);
+                        let child = valued(doc, name, &new.to_string());
+                        place(doc, v, child, &VIEW3D_ORDER[index + 1..]);
                     }
                 };
-                const VIEW3D_ORDER: &[&str] = &["rotX", "hPercent", "rotY", "depthPercent", "rAngAx", "perspective", "extLst"];
-                set_or_insert(doc, v, "rotX", &v3d.rot_x.to_string(), VIEW3D_ORDER);
-                set_or_insert(doc, v, "rotY", &v3d.rot_y.to_string(), VIEW3D_ORDER);
-                set_or_insert(doc, v, "rAngAx", if v3d.right_angle_axes { "1" } else { "0" }, VIEW3D_ORDER);
-                set_or_insert(doc, v, "depthPercent", &v3d.depth_percent.to_string(), VIEW3D_ORDER);
+                update(0, old_v3d.map(|view| view.rot_x), v3d.rot_x);
+                update(2, old_v3d.map(|view| view.rot_y), v3d.rot_y);
+                update(3, old_v3d.map(|view| view.depth_percent as i32), v3d.depth_percent as i32);
+                update(4, old_v3d.map(|view| i32::from(view.right_angle_axes)), i32::from(v3d.right_angle_axes));
             }
             None => {
                 if let Some(node) = existing {
@@ -4521,8 +4960,12 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                         x
                     }
                 };
-                write_chart_title_text(doc, title, &t.text, &a, &c);
-                super::chart_format::text(doc,title,&t.style,&c,&a);
+                if let Some(previous) = old.title.as_ref().filter(|previous| previous.text == t.text) {
+                    super::chart_format::update_text(doc, title, &previous.style, &t.style, &c, &a);
+                } else {
+                    write_chart_title_text(doc, title, &t.text, &a, &c);
+                    super::chart_format::text(doc, title, &t.style, &c, &a);
+                }
             }
         }
     }
@@ -4545,7 +4988,11 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                         x
                     }
                 };
-                super::chart_format::text(doc,legend,&l.text,&c,&a);
+                if let Some(previous) = &old.legend {
+                    super::chart_format::update_text(doc, legend, &previous.text, &l.text, &c, &a);
+                } else {
+                    super::chart_format::text(doc, legend, &l.text, &c, &a);
+                }
                 let code = match l.source_position {
                     Some(ibis_doc_model::LegendPosition::Bottom) => "b",
                     Some(ibis_doc_model::LegendPosition::Left) => "l",
@@ -4608,7 +5055,8 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
     if old.plot_border!=new.plot_border {super::chart_format::area(doc,plot,None,Some(new.plot_border.as_ref()),&c,&a,&["txPr","extLst"])?;}
     for (o, n) in old.axes.iter().zip(&new.axes) {
         if (o.min, o.max, o.major_unit, o.minor_unit, o.display_unit, o.log_base, &o.gridlines, &o.minor_gridlines, &o.title, o.reversed, o.crosses, o.crosses_at) == (n.min, n.max, n.major_unit, n.minor_unit, n.display_unit, n.log_base, &n.gridlines, &n.minor_gridlines, &n.title, n.reversed, n.crosses, n.crosses_at)
-            && o.date == n.date && o.text==n.text && o.line==n.line
+            && o.date == n.date && o.text==n.text && o.line==n.line && o.deleted == n.deleted
+            && o.format == n.format && o.format_source_linked == n.format_source_linked
         {
             continue;
         }
@@ -4616,7 +5064,35 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
             matches!(doc.local_name(x), "valAx" | "catAx" | "dateAx" | "serAx") && doc.child(x, "axId").and_then(|i| doc.attr(i, "val")).and_then(|v| v.parse::<u32>().ok()) == n.source_id
         });
         let Some(axis) = axis else { return Err(unsupported("このグラフの軸")) };
-        if o.text!=n.text {super::chart_format::text(doc,axis,&n.text,&c,&a);}
+        if o.deleted != n.deleted {
+            let value = if n.deleted { "1" } else { "0" };
+            if let Some(delete) = doc.child(axis, "delete") {
+                doc.set_attr(delete, "val", value);
+            } else {
+                let delete = valued(doc, "delete", value);
+                place(doc, axis, delete, &["axPos"]);
+            }
+        }
+
+        if o.format != n.format || o.format_source_linked != n.format_source_linked {
+            let format = match doc.child(axis, "numFmt") {
+                Some(node) => node,
+                None => {
+                    let node = new_el(doc, "numFmt");
+                    place(doc, axis, node, &["majorTickMark", "minorTickMark", "tickLblPos", "spPr", "txPr", "crossAx", "extLst"]);
+                    node
+                }
+            };
+            doc.set_attr(format, "formatCode", &n.format);
+            if let Some(linked) = n.format_source_linked {
+                doc.set_attr(format, "sourceLinked", if linked { "1" } else { "0" });
+            } else {
+                doc.remove_attr(format, "sourceLinked");
+            }
+        }
+        if o.text != n.text {
+            super::chart_format::update_text(doc, axis, &o.text, &n.text, &c, &a);
+        }
         if o.line!=n.line {super::chart_format::area(doc,axis,None,Some(n.line.as_ref()),&c,&a,&["txPr","crossAx","crosses","crossesAt","extLst"])?;}
         if o.date != n.date {
             let tag = if n.date { "dateAx" } else { "catAx" };
@@ -4713,7 +5189,11 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 _ => {}
             }
         }
-        if o.gridlines!=n.gridlines {if let (Some(node),Some(stroke))=(doc.child(axis,"majorGridlines"),n.gridlines.as_ref()){super::chart_format::area(doc,node,None,Some(Some(stroke)),&c,&a,&[])?;}}
+        if o.gridlines != n.gridlines
+            && let (Some(node), Some(stroke)) = (doc.child(axis, "majorGridlines"), n.gridlines.as_ref())
+        {
+            super::chart_format::gridlines(doc, node, o.gridlines.as_ref(), stroke, &c, &a)?;
+        }
         if o.minor_gridlines.is_some() != n.minor_gridlines.is_some() {
             match (doc.child(axis, "minorGridlines"), n.minor_gridlines.is_some()) {
                 (Some(g), false) => doc.detach(g),
@@ -4723,6 +5203,11 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 }
                 _ => {}
             }
+        }
+        if o.minor_gridlines != n.minor_gridlines
+            && let (Some(node), Some(stroke)) = (doc.child(axis, "minorGridlines"), n.minor_gridlines.as_ref())
+        {
+            super::chart_format::gridlines(doc, node, o.minor_gridlines.as_ref(), stroke, &c, &a)?;
         }
         if o.title != n.title {
             let existing = doc.child(axis, "title");
@@ -4769,7 +5254,7 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
             }
         }
     }
-    // Update gapWidth, overlap, and data labels for each group / series if changed.
+    // Update layout settings and data labels for each group and series.
     let mut old_series = old.groups.iter().flat_map(|g| &g.series);
     let mut new_series = new.groups.iter().flat_map(|g| &g.series);
     let group_elements: Vec<NodeId> = doc.elements(plot).filter(|&x| {
@@ -4786,6 +5271,9 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 }) {
                     g_el = new_el;
                 }
+            }
+            if old_g.line_markers != new_g.line_markers {
+                super::pptx_chart::write_line_marker_default(doc, g_el, new_g.line_markers);
             }
             if let (ibis_doc_model::ChartType::Bar { gap_width: o_gap, overlap: o_ov, .. }, ibis_doc_model::ChartType::Bar { gap_width: n_gap, overlap: n_ov, .. }) = (&old_g.kind, &new_g.kind) {
                 if o_gap != n_gap {
@@ -4804,6 +5292,33 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                         place(doc, g_el, e, &["serLines", "axId", "extLst"]);
                     }
                 }
+            }
+            let mut update_layout_value = |name, old, new: u32, before: &[&str]| {
+                if old == new {
+                    return;
+                }
+                if let Some(element) = doc.child(g_el, name) {
+                    doc.set_attr(element, "val", &new.to_string());
+                } else {
+                    let element = valued(doc, name, &new.to_string());
+                    place(doc, g_el, element, before);
+                }
+            };
+            use ibis_doc_model::ChartType::{Bubble, Doughnut, Pie};
+            match (old_g.kind, new_g.kind) {
+                (Pie { first_angle: old }, Pie { first_angle: new })
+                    if new_g.three_d.is_none() =>
+                {
+                    update_layout_value("firstSliceAng", old, new, &["extLst"]);
+                }
+                (Doughnut { first_angle: old, hole: old_hole }, Doughnut { first_angle: new, hole: new_hole }) => {
+                    update_layout_value("firstSliceAng", old, new, &["holeSize", "extLst"]);
+                    update_layout_value("holeSize", old_hole, new_hole, &["extLst"]);
+                }
+                (Bubble { scale: old }, Bubble { scale: new }) => {
+                    update_layout_value("bubbleScale", old, new, &["showNegBubbles", "sizeRepresents", "axId", "extLst"]);
+                }
+                _ => {}
             }
             if let (ibis_doc_model::ChartType::Radar { style: o_style }, ibis_doc_model::ChartType::Radar { style: n_style }) = (&old_g.kind, &new_g.kind) {
                 if o_style != n_style {
@@ -4957,6 +5472,9 @@ pub(super) fn write_chart_settings(package: &mut Package, part: &str, old: &ibis
                 if o.fill != n.fill {
                     crate::save::pptx_chart::write_series_fill(doc, ser, &n.fill, &c, &a)?;
                 }
+                if o.point_fills != n.point_fills {
+                    crate::save::pptx_chart::write_point_fills(doc, ser, &o.point_fills, &n.point_fills, &c, &a)?;
+                }
                 if o.labels != n.labels {
                     crate::save::pptx_chart::write_labels(doc, ser, o.labels.as_ref(), n.labels.as_ref())?;
                     if let (Some(node),Some(labels))=(doc.child(ser,"dLbls"),n.labels.as_ref()){super::chart_format::text(doc,node,&labels.style,&c,&a);}
@@ -4997,36 +5515,52 @@ pub(crate) fn number_text(v: f64) -> String {
 /// part (`xl/tables/tableN.xml`, with `tableParts` in the sheet), one whose
 /// range or columns changed rewritten there. Taking a table off
 /// (範囲に変換) is not saved yet.
-/// The calculated column formula for column `col_index` of `table` in `sheet`,
-/// when all data rows of that column have formulas that are vertical shifts of
-/// the first data row's formula (as Excel's `calculatedColumnFormula`).
-fn calculated_column_formula(sheet: &Sheet, table: &ibis_doc_model::SheetTable, col_index: usize) -> Option<String> {
-    let col = table.range.first_column + col_index as u32;
-    let first_row = table.range.first_row + table.header_rows;
-    let last_row = table.range.last_row.checked_sub(table.totals_rows)?;
-    if first_row > last_row {
-        return None;
-    }
-    let first = sheet.cell(first_row, col)?.formula.as_deref()?.trim_start_matches('=');
-    if first.is_empty() {
-        return None;
-    }
-    for row in (first_row + 1)..=last_row {
-        let f = sheet.cell(row, col)?.formula.as_deref()?.trim_start_matches('=');
-        if ibis_calc::formula::shift(first, (row - first_row) as i64, 0) != f {
-            return None;
-        }
-    }
-    Some(first.to_string())
-}
 
 fn table_calculated_formulas(sheet: &Sheet, table: &ibis_doc_model::SheetTable) -> Vec<Option<String>> {
-    (0..table.columns.len()).map(|i| calculated_column_formula(sheet, table, i)).collect()
+    (0..table.columns.len()).map(|i| {
+        table.calculated_column_formula(sheet, table.range.first_column + i as u32)
+            .map(|(_, formula)| formula.to_owned())
+    }).collect()
 }
 
 fn table_calculated_formulas_eq(old: &Sheet, new: &Sheet) -> bool {
     old.tables.len() == new.tables.len()
         && old.tables.iter().zip(&new.tables).all(|(o, n)| table_calculated_formulas(old, o) == table_calculated_formulas(new, n))
+}
+
+fn write_table_style(
+    doc: &mut XmlDocument,
+    root: NodeId,
+    style: Option<&ibis_doc_model::TableStyleInfo>,
+) {
+    let prefix = prefix_of(doc, root);
+    match (style, doc.child(root, "tableStyleInfo")) {
+        (Some(st), e) => {
+            let e = match e {
+                Some(e) => e,
+                None => {
+                    let e = detached(doc, &format!("{prefix}tableStyleInfo"));
+                    let at = doc.elements(root).find(|&c| doc.local_name(c) == "extLst");
+                    match at {
+                        Some(a) => doc.insert_before(a, e),
+                        None => {
+                            let n = doc.children(root).len();
+                            doc.insert(root, n, e);
+                        }
+                    }
+                    e
+                }
+            };
+            let b = |v: bool| if v { "1" } else { "0" };
+            doc.set_attr(e, "name", &st.name);
+            doc.set_attr(e, "showFirstColumn", b(st.first_column));
+            doc.set_attr(e, "showLastColumn", b(st.last_column));
+            doc.set_attr(e, "showRowStripes", b(st.row_stripes));
+            doc.set_attr(e, "showColumnStripes", b(st.column_stripes));
+        }
+        (None, Some(e)) => doc.detach(e),
+        (None, None) => {}
+    }
 }
 
 fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, old_sheet: &Sheet, new_sheet: &Sheet) -> Result<(), Error> {
@@ -5092,6 +5626,16 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
         }
         let part_name = before.map_or(t.name.as_str(), |b| b.name.as_str());
         if let Some((_, target)) = parts.iter().find(|(n, _)| n.eq_ignore_ascii_case(part_name)) {
+            if calc_before == calc_after && let Some(before) = before {
+                let mut expected = before.clone();
+                expected.style.clone_from(&t.style);
+                if &expected == t {
+                    let doc = package.xml_mut(target)?;
+                    let root = doc.root_element().ok_or_else(|| Error::new("テーブルの XML が空です"))?;
+                    write_table_style(doc, root, t.style.as_ref());
+                    continue;
+                }
+            }
             let filter_colors = match t.filter.as_ref().filter(|f| f.columns.iter().any(|(_, x)| matches!(x, ibis_doc_model::ColumnFilter::Color { .. }))) {
                 Some(f) => {
                     let styles = styles_part.ok_or_else(|| unsupported("書式のないブックの色フィルター"))?;
@@ -5106,8 +5650,10 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
             let prefix = prefix_of(doc, root);
             doc.set_attr(root, "ref", &area(t.range));
             if before.is_some_and(|b| b.name != t.name) {
-                doc.set_attr(root, "name", &t.name);
                 doc.set_attr(root, "displayName", &t.name);
+            }
+            if before.is_some_and(|b| b.object_name() != t.object_name()) {
+                doc.set_attr(root, "name", t.object_name());
             }
             if t.header_rows == 0 {
                 doc.set_attr(root, "headerRowCount", "0");
@@ -5124,33 +5670,7 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
                 }
             }
             if before.is_some_and(|b| b.style != t.style) {
-                match (&t.style, doc.child(root, "tableStyleInfo")) {
-                    (Some(st), e) => {
-                        let e = match e {
-                            Some(e) => e,
-                            None => {
-                                let e = detached(doc, &format!("{prefix}tableStyleInfo"));
-                                let at = doc.elements(root).find(|&c| doc.local_name(c) == "extLst");
-                                match at {
-                                    Some(a) => doc.insert_before(a, e),
-                                    None => {
-                                        let n = doc.children(root).len();
-                                        doc.insert(root, n, e);
-                                    }
-                                }
-                                e
-                            }
-                        };
-                        let b = |v: bool| if v { "1" } else { "0" };
-                        doc.set_attr(e, "name", &st.name);
-                        doc.set_attr(e, "showFirstColumn", b(st.first_column));
-                        doc.set_attr(e, "showLastColumn", b(st.last_column));
-                        doc.set_attr(e, "showRowStripes", b(st.row_stripes));
-                        doc.set_attr(e, "showColumnStripes", b(st.column_stripes));
-                    }
-                    (None, Some(e)) => doc.detach(e),
-                    (None, None) => {}
-                }
+                write_table_style(doc, root, t.style.as_ref());
             }
             // The filter: its ▼ and what it keeps.
             match (&t.filter, doc.child(root, "autoFilter")) {
@@ -5169,19 +5689,42 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
             }
             if let Some(list) = doc.child(root, "tableColumns") {
                 let existing: Vec<NodeId> = doc.children_named(list, "tableColumn").collect();
-                let existing_len = existing.len();
-                let mut next = existing.iter().filter_map(|&c| doc.attr(c, "id")?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
-                for name in t.columns.iter().skip(existing_len) {
-                    let c = detached(doc, &format!("{prefix}tableColumn"));
-                    doc.set_attr(c, "id", &next.to_string());
-                    doc.set_attr(c, "name", name);
-                    next += 1;
-                    let n = doc.children(list).len();
-                    doc.insert(list, n, c);
+                let mut names: HashMap<String, (usize, NodeId)> = existing.iter().enumerate()
+                    .filter_map(|(index, &node)| doc.attr(node, "name").map(|name| (name.to_lowercase(), (index, node))))
+                    .collect();
+                let mut next = existing.iter().filter_map(|&c| doc.attr(c, "id")?.parse::<u32>().ok()).max().unwrap_or(0);
+                let preserve_positions = before.is_some_and(|prior| prior.columns.len() == t.columns.len())
+                    && existing.len() == t.columns.len()
+                    && t.columns.iter().enumerate().all(|(index, name)| {
+                        names.get(&name.to_lowercase()).is_none_or(|(previous, _)| *previous == index)
+                    });
+                let insert_at = existing.first().and_then(|first| doc.children(list).iter().position(|child| child == first))
+                    .unwrap_or_else(|| doc.children(list).len());
+                for &column in &existing {
+                    doc.detach(column);
                 }
-                let count = doc.children_named(list, "tableColumn").count();
-                doc.set_attr(list, "count", &count.to_string());
-                let cols: Vec<NodeId> = doc.children_named(list, "tableColumn").collect();
+                let mut cols = Vec::with_capacity(t.columns.len());
+                let mut old_positions = Vec::with_capacity(t.columns.len());
+                for (index, name) in t.columns.iter().enumerate() {
+                    let reused = if preserve_positions {
+                        Some((index, existing[index]))
+                    } else {
+                        names.remove(&name.to_lowercase())
+                    };
+                    let (source_index, column) = if let Some((previous, column)) = reused {
+                        (Some(previous), column)
+                    } else {
+                        next = next.checked_add(1).ok_or_else(|| Error::new("Table column ID limit exceeded"))?;
+                        let column = detached(doc, &format!("{prefix}tableColumn"));
+                        doc.set_attr(column, "id", &next.to_string());
+                        (None, column)
+                    };
+                    doc.set_attr(column, "name", name);
+                    doc.insert(list, insert_at + index, column);
+                    cols.push(column);
+                    old_positions.push(source_index);
+                }
+                doc.set_attr(list, "count", &cols.len().to_string());
                 // The 集計行's function or label of each column.
                 if before.is_some_and(|b| b.totals != t.totals) {
                     for (i, &c) in cols.iter().enumerate() {
@@ -5194,11 +5737,30 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
                             Some(l) => doc.set_attr(c, "totalsRowLabel", l),
                             None => doc.remove_attr(c, "totalsRowLabel"),
                         }
+                        let previous = old_positions[i].and_then(|index| before.and_then(|table| table.totals.get(index)));
+                        if previous.and_then(|total| total.formula.as_ref()) != total.formula.as_ref() {
+                            let original = doc.child(c, "totalsRowFormula");
+                            if let Some(formula) = &total.formula {
+                                let node = original.unwrap_or_else(|| {
+                                    let node = detached(doc, &format!("{prefix}totalsRowFormula"));
+                                    let at = doc.elements(c).find(|&child| matches!(doc.local_name(child), "xmlColumnPr" | "extLst"));
+                                    if let Some(at) = at {
+                                        doc.insert_before(at, node);
+                                    } else {
+                                        doc.insert(c, doc.children(c).len(), node);
+                                    }
+                                    node
+                                });
+                                doc.set_text(node, formula.trim_start_matches('='));
+                            } else if let Some(node) = original {
+                                doc.detach(node);
+                            }
+                        }
                     }
                 }
                 // Calculated column formulas (`<calculatedColumnFormula>`).
                 for (i, &c) in cols.iter().enumerate() {
-                    if i < existing_len && calc_before.get(i) == calc_after.get(i) {
+                    if old_positions[i].is_some_and(|previous| calc_before.get(previous) == calc_after.get(i)) {
                         continue;
                     }
                     match calc_after.get(i).and_then(Option::as_deref) {
@@ -5260,7 +5822,8 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
         let filter_area = CellRange { last_row: t.range.last_row - t.totals_rows, ..t.range };
         let mut xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<table xmlns="{MAIN_NS}" id="{id}" name="{name}" displayName="{name}" ref="{area}"{header}{totals}>"#,
+<table xmlns="{MAIN_NS}" id="{id}" name="{object_name}" displayName="{name}" ref="{area}"{header}{totals}>"#,
+            object_name = esc(t.object_name()),
             name = esc(&t.name),
             area = area(t.range),
             header = if t.header_rows == 0 { r#" headerRowCount="0""# } else { "" },
@@ -5279,13 +5842,16 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
             if let Some(f) = &total.function {
                 extra += &format!(r#" totalsRowFunction="{}""#, esc(f));
             }
-            if let Some(formula) = calc_after.get(i).and_then(Option::as_deref) {
-                xml.push_str(&format!(
-                    r#"<tableColumn id="{}" name="{}"{extra}><calculatedColumnFormula>{}</calculatedColumnFormula></tableColumn>"#,
-                    i + 1,
-                    esc(c),
-                    esc(formula)
-                ));
+            let calculated = calc_after.get(i).and_then(Option::as_deref);
+            if calculated.is_some() || total.formula.is_some() {
+                xml.push_str(&format!(r#"<tableColumn id="{}" name="{}"{extra}>"#, i + 1, esc(c)));
+                if let Some(formula) = calculated {
+                    xml.push_str(&format!("<calculatedColumnFormula>{}</calculatedColumnFormula>", esc(formula)));
+                }
+                if let Some(formula) = &total.formula {
+                    xml.push_str(&format!("<totalsRowFormula>{}</totalsRowFormula>", esc(formula.trim_start_matches('='))));
+                }
+                xml.push_str("</tableColumn>");
             } else {
                 xml.push_str(&format!(r#"<tableColumn id="{}" name="{}"{extra}/>"#, i + 1, esc(c)));
             }
@@ -5722,6 +6288,169 @@ fn ensure_persons(package: &mut Package, workbook: &str, authors: &[String]) -> 
         package.set_xml(&person_part, doc);
     }
     Ok(person_map)
+}
+
+pub(super) enum ThreadDocumentUpdate<'a> {
+    Text {
+        thread: &'a ibis_doc_model::ThreadedComment,
+        post: usize,
+        text: &'a str,
+    },
+    Move {
+        thread: &'a ibis_doc_model::ThreadedComment,
+        row: u32,
+        column: u32,
+    },
+    Remove(&'a ibis_doc_model::ThreadedComment),
+}
+
+/// Isolate changes that can preserve the original threaded comment nodes.
+pub(super) fn threaded_document_updates<'a>(
+    old: &'a Sheet,
+    new: &'a [ibis_doc_model::ThreadedComment],
+) -> Option<Vec<ThreadDocumentUpdate<'a>>> {
+    if new.len() > old.threads.len() {
+        return None;
+    }
+    let mut updates = Vec::new();
+    let mut remaining = new.iter().peekable();
+    for before in &old.threads {
+        let legacy = old.comment_at(before.row, before.column);
+        let Some(after) = remaining.next_if(|after| after.id == before.id) else {
+            if legacy.is_some_and(|note| !before.matches_legacy_placeholder(note)) {
+                return None;
+            }
+            updates.push(ThreadDocumentUpdate::Remove(before));
+            continue;
+        };
+        if before.done != after.done || before.posts.len() != after.posts.len() {
+            return None;
+        }
+        if before.row != after.row || before.column != after.column {
+            updates.push(ThreadDocumentUpdate::Move {
+                thread: before, row: after.row, column: after.column,
+            });
+        }
+        for (index, (prior, next)) in before.posts.iter().zip(&after.posts).enumerate() {
+            if prior.author != next.author || prior.date != next.date {
+                return None;
+            }
+            if prior.text != next.text {
+                if legacy.is_some() {
+                    return None;
+                }
+                updates.push(ThreadDocumentUpdate::Text {
+                    thread: before,
+                    post: index,
+                    text: &next.text,
+                });
+            }
+        }
+    }
+    remaining.next().is_none().then_some(updates)
+}
+
+pub(super) enum ThreadedCommentsPatch {
+    Replace { target: String, doc: XmlDocument },
+    Remove { target: String, relationship: String },
+}
+
+pub(super) fn patch_threaded_comments(
+    package: &Package,
+    part: &str,
+    updates: Vec<ThreadDocumentUpdate<'_>>,
+) -> Result<ThreadedCommentsPatch, Error> {
+    let unavailable = || unsupported("元のスレッドコメントの更新");
+    let mut relationships = package.relationships(part)?
+        .into_iter()
+        .filter(|rel| rel.kind == REL_THREADED_COMMENTS && !rel.external);
+    let relationship = relationships.next().ok_or_else(unavailable)?;
+    let target = relationship.target_part(part).ok_or_else(unavailable)?;
+    if relationships.next().is_some() {
+        return Err(unavailable());
+    }
+    let mut doc = package.xml(&target)?;
+    let root = doc.root_element().ok_or_else(unavailable)?;
+    let mut changes = Vec::with_capacity(updates.len());
+    let mut anchors = Vec::new();
+    let mut removed = Vec::new();
+    for update in updates {
+        let thread = match &update {
+            ThreadDocumentUpdate::Text { thread, .. } | ThreadDocumentUpdate::Move { thread, .. }
+            | ThreadDocumentUpdate::Remove(thread) => {
+                *thread
+            }
+        };
+        let reference = cell_name(thread.column, thread.row);
+        let posts: Vec<_> = doc.children_named(root, "threadedComment").filter(|&comment| {
+            doc.attr(comment, "parentId").map_or_else(
+                || doc.attr(comment, "id") == Some(thread.id.as_str()),
+                |parent| parent == thread.id,
+            )
+        }).collect();
+        if posts.len() != thread.posts.len() {
+            return Err(unavailable());
+        }
+        for (index, (comment, stored)) in posts.into_iter().zip(&thread.posts).enumerate() {
+            let replacement = match &update {
+                ThreadDocumentUpdate::Text { post, text, .. } if *post == index => Some(*text),
+                ThreadDocumentUpdate::Text { .. } => continue,
+                ThreadDocumentUpdate::Remove(_) | ThreadDocumentUpdate::Move { .. } => None,
+            };
+            let text = doc.child(comment, "text");
+            if doc.attr(comment, "id").is_none_or(str::is_empty)
+                || doc.attr(comment, "ref").is_some_and(|cell| cell != reference)
+                || doc.attr(comment, "dT").unwrap_or_default() != stored.date
+                || text.map_or_else(String::new, |text| doc.text(text)) != stored.text
+            {
+                return Err(unavailable());
+            }
+            if let Some(replacement) = replacement {
+                let text = text.ok_or_else(unavailable)?;
+                if doc.child(comment, "mentions").is_some()
+                    || doc.children(text).iter().any(|&node| !matches!(
+                        doc.kind(node), ibis_ooxml::xml::NodeKind::Text | ibis_ooxml::xml::NodeKind::CData
+                    ))
+                {
+                    return Err(unavailable());
+                }
+                changes.push((text, replacement));
+            } else if let ThreadDocumentUpdate::Move { row, column, .. } = &update {
+                anchors.push((comment, cell_name(*column, *row)));
+            } else {
+                removed.push(comment);
+            }
+        }
+    }
+    for (text, replacement) in changes {
+        doc.set_text(text, replacement);
+    }
+    for (comment, destination) in anchors {
+        doc.set_attr(comment, "ref", &destination);
+    }
+    if !removed.is_empty() {
+        let removed_ids = removed.iter().filter_map(|&post| doc.attr(post, "id")).collect::<HashSet<_>>();
+        if doc.children_named(root, "threadedComment").any(|post| {
+            !removed.contains(&post)
+                && doc.attr(post, "parentId").is_some_and(|parent| removed_ids.contains(parent))
+        }) {
+            return Err(unavailable());
+        }
+        for post in removed {
+            doc.detach(post);
+        }
+        if doc.children_named(root, "threadedComment").next().is_none() {
+            // MS-XLSX 2.1.17 requires a threaded comments part to contain a comment.
+            if doc.elements(root).next().is_some() {
+                return Err(unavailable());
+            }
+            return Ok(ThreadedCommentsPatch::Remove {
+                target,
+                relationship: relationship.id,
+            });
+        }
+    }
+    Ok(ThreadedCommentsPatch::Replace { target, doc })
 }
 
 /// Write threaded comments of a worksheet.
@@ -6178,6 +6907,16 @@ fn copy_item(doc: &mut XmlDocument, list: NodeId, local: &str, index: usize, pre
 }
 
 /// A colour element naming a theme colour (`theme`, and `tint` unless 0).
+fn set_solid_fill_color(doc: &mut XmlDocument, fg: NodeId, style: &ibis_doc_model::CellStyle, color: Rgb) {
+    if let Some(theme) = style.fill_theme {
+        set_theme_color(doc, fg, theme);
+    } else if let Some(index) = style.fill_index {
+        doc.set_attr(fg, "indexed", &index.to_string());
+    } else {
+        doc.set_attr(fg, "rgb", &argb(color));
+    }
+}
+
 fn set_theme_color(doc: &mut XmlDocument, e: NodeId, t: ibis_doc_model::ThemeColor) {
     doc.set_attr(e, "theme", &t.index.to_string());
     if t.tint != 0 {
@@ -6260,7 +6999,7 @@ fn new_xf(doc: &mut XmlDocument, base_xf: u32, base: &CellStyle, style: &CellSty
     let xf = copy_item(doc, cell_xfs, "xf", base_xf as usize, &prefix);
     let index_of = |doc: &XmlDocument, attr: &str| doc.attr(xf, attr).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
 
-    let font_of = |s: &CellStyle| (s.font.clone(), s.font_size, s.bold, s.italic, s.underline, s.strike, s.color, s.color_theme, s.vert_align);
+    let font_of = |s: &CellStyle| (s.font.clone(), s.font_size, s.bold, s.italic, s.underline, s.strike, s.color, s.color_theme, s.font_color_index, s.vert_align);
     if font_of(style) != font_of(base) {
         let fonts = styles_list(doc, root, "fonts", &["fills", "borders", "cellStyleXfs", "cellXfs"]);
         let at = index_of(doc, "fontId");
@@ -6271,7 +7010,7 @@ fn new_xf(doc: &mut XmlDocument, base_xf: u32, base: &CellStyle, style: &CellSty
         doc.set_attr(xf, "applyFont", "1");
     }
 
-    if style.fill != base.fill || style.pattern != base.pattern || style.fill_theme != base.fill_theme || style.gradient != base.gradient {
+    if style.fill != base.fill || style.fill_index != base.fill_index || style.pattern != base.pattern || style.fill_theme != base.fill_theme || style.gradient != base.gradient {
         let fills = styles_list(doc, root, "fills", &["borders", "cellStyleXfs", "cellXfs"]);
         let id = match (&style.gradient, &style.pattern, style.fill) {
             (Some(gradient), _, _) => write_gradient_fill(doc, fills, gradient, &prefix),
@@ -6293,10 +7032,7 @@ fn new_xf(doc: &mut XmlDocument, base_xf: u32, base: &CellStyle, style: &CellSty
                 let p = doc.append_element(fill, &format!("{prefix}patternFill"));
                 doc.set_attr(p, "patternType", "solid");
                 let fg = doc.append_element(p, &format!("{prefix}fgColor"));
-                match style.fill_theme {
-                    Some(t) => set_theme_color(doc, fg, t),
-                    None => doc.set_attr(fg, "rgb", &argb(color)),
-                }
+                set_solid_fill_color(doc, fg, style, color);
                 let bg = doc.append_element(p, &format!("{prefix}bgColor"));
                 doc.set_attr(bg, "indexed", "64");
                 append_item(doc, fills, fill, "fill")
@@ -6487,14 +7223,16 @@ fn write_font(doc: &mut XmlDocument, font: NodeId, base: &CellStyle, style: &Cel
         let e = element(doc, "sz");
         doc.set_attr(e, "val", &number_to_xml(style.font_size as f64 / 100.0));
     }
-    if style.color != base.color || style.color_theme != base.color_theme {
+    if style.color != base.color || style.color_theme != base.color_theme || style.font_color_index != base.font_color_index {
         let e = element(doc, "color");
         for a in ["theme", "tint", "indexed", "auto", "rgb"] {
             doc.remove_attr(e, a);
         }
-        match style.color_theme {
-            Some(t) => set_theme_color(doc, e, t),
-            None => doc.set_attr(e, "rgb", &argb(style.color)),
+        match (style.color_theme, style.font_color_index) {
+            (Some(t), _) => set_theme_color(doc, e, t),
+            (_, Some(64)) => doc.set_attr(e, "auto", "1"),
+            (_, Some(index)) => doc.set_attr(e, "indexed", &index.to_string()),
+            _ => doc.set_attr(e, "rgb", &argb(style.color)),
         }
     }
     if style.font != base.font
@@ -6538,7 +7276,22 @@ fn write_border(doc: &mut XmlDocument, border: NodeId, base: &CellStyle, style: 
             Some(b) => {
                 doc.set_attr(e, "style", border_style(b.line));
                 let c = doc.append_element(e, &format!("{prefix}color"));
-                doc.set_attr(c, "rgb", &argb(b.color));
+                match b.color_source {
+                    Some(ibis_doc_model::BorderColor::Theme(theme)) => set_theme_color(doc, c, theme),
+                    Some(ibis_doc_model::BorderColor::TintedRgb { base, tint }) => {
+                        doc.set_attr(c, "rgb", &argb(base));
+                        if tint != 0 {
+                            doc.set_attr(c, "tint", &number_to_xml(f64::from(tint) / 1_000_000.));
+                        }
+                    }
+                    Some(ibis_doc_model::BorderColor::Indexed { index, tint, .. }) => {
+                        doc.set_attr(c, "indexed", &index.to_string());
+                        if tint != 0 {
+                            doc.set_attr(c, "tint", &number_to_xml(f64::from(tint) / 1_000_000.));
+                        }
+                    }
+                    None => doc.set_attr(c, "rgb", &argb(b.color)),
+                }
             }
         }
     };
@@ -6666,10 +7419,7 @@ fn write_custom_cell_styles(package: &mut Package, styles_part: Option<&str>, st
                     let p = doc.append_element(fill, &format!("{prefix}patternFill"));
                     doc.set_attr(p, "patternType", "solid");
                     let fg = doc.append_element(p, &format!("{prefix}fgColor"));
-                    match s.format.fill_theme {
-                        Some(t) => set_theme_color(doc, fg, t),
-                        None => doc.set_attr(fg, "rgb", &argb(color)),
-                    }
+                    set_solid_fill_color(doc, fg, &s.format, color);
                     let bg = doc.append_element(p, &format!("{prefix}bgColor"));
                     doc.set_attr(bg, "indexed", "64");
                     append_item(doc, fills, fill, "fill")

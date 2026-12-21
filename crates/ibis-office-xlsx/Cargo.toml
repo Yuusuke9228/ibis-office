@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 ibis-calc.workspace = true
+ibis-vba.workspace = true
 ibis-office-base.workspace = true
 ibis-office-render.workspace = true
 ibis-office-shell.workspace = true
@@ -22,9 +23,33 @@ log = "0.4"
 ibis-vc = { path = "../ibis-vc" }
 zeroize = "1"
 
-# The pictures the checks make and read (src/tests/): the same declaration as ibis-office-app's.
-[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
-image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "tiff"], optional = true }
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff"] }
+lsp-types = "0.97"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "limits"] }
+serde_json = "1"
+regex = "1.13"
+ropey = "=2.0.0-beta.1"
+cfb = "0.10"
+sha2 = "0.10"
+codepage = "0.1"
+ovba = "=0.7.1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+core-graphics = "0.24"
+core-text = "21"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_ClrHosting", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.62.2"
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 js-sys = "0.3"
@@ -32,14 +57,16 @@ wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 
 [features]
+vba-native-focus = []
 # As ibis-office-shell's (the code that reads and writes pictures through the export's libraries; build.rs sets
 # `cfg(headless_export)` with it, and the page break lines are asked of the app's exporter with it).
 default = ["export"]
 export = ["ibis-office-shell/export", "ibis-office-render/export"]
 # The scenario tests (src/tests/) and the driver they run on (ibis-office-shell's `scenario.rs`); ibis-office-app's `scenarios` turns it on.
-scenarios = ["dep:image", "ibis-office-shell/scenarios", "ibis-office-base/scenarios", "ibis-office-render/scenarios"]
+scenarios = ["ibis-office-shell/scenarios", "ibis-office-base/scenarios", "ibis-office-render/scenarios"]
 # The browser version's test build (ibis-office-app's `web-test`): the probe calls of the formula bar and the sheet tabs, for the heights of the parts.
 web-test = ["ibis-office-shell/web-test"]
 
 [dev-dependencies]
 ibis-office-base = { workspace = true, features = ["test-user-data"] }
+ibis-ooxml.workspace = true

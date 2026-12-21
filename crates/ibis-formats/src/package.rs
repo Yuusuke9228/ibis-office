@@ -199,6 +199,30 @@ impl<'a> Package<'a> {
         String::from_utf8(bytes).map_err(|_| Error::new(format!("{part} が UTF-8 ではありません")))
     }
 
+    pub(crate) fn part_has_content_type(&self, part: &str, expected: &str) -> bool {
+        let Ok(xml) = self.read_xml("[Content_Types].xml") else {
+            return false;
+        };
+        let Ok(types) = roxmltree::Document::parse(&xml) else {
+            return false;
+        };
+        let root = types.root_element();
+        if let Some(found) = root.children().find(|node| {
+            node.has_tag_name("Override")
+                && node.attribute("PartName").and_then(|name| name.strip_prefix('/')) == Some(part)
+        }) {
+            return found.attribute("ContentType") == Some(expected);
+        }
+        let Some((_, extension)) = part.rsplit_once('.') else {
+            return false;
+        };
+        root.children().any(|node| {
+            node.has_tag_name("Default")
+                && node.attribute("Extension").is_some_and(|name| name.eq_ignore_ascii_case(extension))
+                && node.attribute("ContentType") == Some(expected)
+        })
+    }
+
     /// Relationships of `part` ("" for the package itself), by id.
     pub(crate) fn relationships(&self, part: &str) -> Result<HashMap<String, Relationship>, Error> {
         let (dir, file) = split_part(part);
@@ -323,16 +347,21 @@ pub(crate) fn read_doc_properties(package: &Package) -> ibis_doc_model::DocPrope
             for node in doc.root_element().children().filter(|n| n.is_element() && n.tag_name().name() == "property") {
                 if let Some(name) = node.attribute("name") {
                     if let Some(val_node) = node.children().find(|n| n.is_element()) {
-                        let text = val_node.text().unwrap_or("").trim().to_string();
+                        use ibis_doc_model::CustomPropertyValue;
+                        let raw = val_node.text().unwrap_or("");
+                        let text = raw.trim();
                         let value = match val_node.tag_name().name() {
-                            "bool" => ibis_doc_model::CustomPropertyValue::Bool(text == "true" || text == "1"),
-                            "r8" | "i4" | "int" | "r4" | "ui4" | "i8" | "ui8" => ibis_doc_model::CustomPropertyValue::Number(text),
-                            "filetime" | "date" => ibis_doc_model::CustomPropertyValue::DateTime(text),
-                            _ => ibis_doc_model::CustomPropertyValue::Text(text),
+                            "bool" => CustomPropertyValue::Bool(text == "true" || text == "1"),
+                            "i4" | "int" => text.parse::<i32>().map(CustomPropertyValue::Integer)
+                                .unwrap_or_else(|_| CustomPropertyValue::Number(text.to_owned())),
+                            "r8" | "r4" | "ui4" | "i8" | "ui8" => CustomPropertyValue::Number(text.to_owned()),
+                            "filetime" | "date" => CustomPropertyValue::DateTime(text.to_owned()),
+                            _ => CustomPropertyValue::Text(raw.to_owned()),
                         };
                         properties.custom.push(ibis_doc_model::CustomProperty {
                             name: name.to_string(),
                             value,
+                            link_target: node.attribute("linkTarget").map(str::to_owned),
                         });
                     }
                 }

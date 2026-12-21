@@ -1414,7 +1414,7 @@ mod tests {
 
         #[test]
         fn the_list_in_the_repository_is_a_valid_list_and_starts_with_ipamj_mincho() {
-            let list = parse_list(include_str!("../../../publish/docs/font-list.txt"));
+            let list = parse_list(include_str!("../../../docs/font-list.txt"));
             // IPAmj Mincho, then the Digital Agency's Add Character_GJMincho (the characters MJ lacks, #158), then the PDF stand-ins BIZ UDGothic / BIZ UDMincho
             // the Korean stand-ins Noto Sans / Serif CJK KR (K0136, #297), and the Japanese, Simplified and Traditional Chinese
             // Noto Sans / Serif CJK (#362, for a PDF whose CJK fonts are not embedded): twelve fonts, and the full edition of the variant dictionary (#257).
