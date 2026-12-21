@@ -11246,7 +11246,13 @@ impl Host for WorksheetHost<'_> {
                 }
                 ("opentext", _) => {
                     let code_page = self.ansi_code_page();
-                    self.ranges.opened_workbooks.open_text(self.book_path.as_deref(), arguments, code_page).map(|_| Some(Value::Empty))
+                    let local = address_flag(arguments.get(17), false)?;
+                    let numbers = local.then(|| ibis_calc::input::ImportNumberOptions {
+                        decimal: international::separator(self, 3, '.'),
+                        group: international::separator(self, 4, ','),
+                        trailing_minus: false,
+                    });
+                    self.ranges.opened_workbooks.open_text(self.book_path.as_deref(), arguments, code_page, numbers).map(|_| Some(Value::Empty))
                 }
                 ("count", []) => {
                     if let Some(caller) = &mut self.caller {

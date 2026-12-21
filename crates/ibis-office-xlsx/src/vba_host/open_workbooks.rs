@@ -505,6 +505,7 @@ impl OpenWorkbooks {
         workbook_path: Option<&str>,
         arguments: &[Value],
         ansi_code_page: u16,
+        local_numbers: Option<ibis_calc::input::ImportNumberOptions>,
     ) -> Result<Value, HostError> {
         if arguments.len() > OPEN_TEXT_PARAMETERS.len() {
             return Err(HostError::new(450, "Too many Workbooks.OpenText arguments"));
@@ -542,10 +543,10 @@ impl OpenWorkbooks {
             }
             split
         };
-        if present(13).is_some() || address_flag(present(17), false)? {
-            return Err(HostError::new(1004, "Unsupported OpenText layout or local settings"));
+        if !matches!(range_geometry_argument(present(13))?, None | Some(1 | 2)) {
+            return Err(HostError::new(1004, "Invalid OpenText layout"));
         }
-        let numbers = range_text_columns::number_options(arguments.get(3..).unwrap_or_default(), None)?;
+        let numbers = range_text_columns::number_options(arguments.get(3..).unwrap_or_default(), local_numbers)?;
         let encoding = open_text_encoding(present(1), ansi_code_page)?;
         let format = if Path::new(name).extension().is_some_and(|value| value.eq_ignore_ascii_case("csv")) {
             XL_CSV
@@ -3893,6 +3894,121 @@ End Sub"#);
 "#,
             &["$C$5"],
         );
+    }
+
+    fn run_local_import(document: &mut Document, source: &str, locale: &'static str) {
+        use super::super::{WorkbookEventRuntime, WorkbookExecution, WorkbookMacro};
+        let sheet = document.presentation().slides[0].id;
+        let mut runner = WorkbookMacro::load(source).unwrap();
+        let mut runtime = WorkbookEventRuntime::default();
+        runtime.set_regional_test_profile(locale, true);
+        runtime.dispatch(
+            document,
+            sheet,
+            WorkbookExecution::Procedure {
+                runner: &mut runner,
+                procedure: "ReadLocalFields",
+                form: None,
+                arguments: &mut [],
+            },
+            &mut Default::default(),
+            None,
+            &mut true,
+        ).unwrap();
+    }
+
+    #[test]
+    fn vba_local_import_uses_the_host_decimal_and_respects_explicit_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        fs::write(root.join("LocalFields.txt"), b"12,5\t12.5\r\n").unwrap();
+        let source = r#"
+Sub ReadLocalFields()
+    Dim path As String, results As Worksheet
+    Set results = ThisWorkbook.Worksheets(1)
+    path = ThisWorkbook.Path & Application.PathSeparator & "LocalFields.txt"
+    Workbooks.OpenText FileName:=path, Tab:=True, Local:=True
+    results.Range("A1").Value2 = ActiveSheet.Range("A1").Value2
+    ActiveWorkbook.Close False
+    Workbooks.OpenText FileName:=path, Tab:=True, Local:=True, DecimalSeparator:=".", ThousandsSeparator:=","
+    results.Range("A2").Value2 = ActiveSheet.Range("B1").Value2
+    ActiveWorkbook.Close False
+End Sub
+"#;
+        let mut document = Document::new(blank(Kind::Workbook));
+        document.set_file(Some(root.join("Book.xlsm").to_string_lossy().into_owned()));
+        run_local_import(&mut document, source, "fr-CA");
+        let sheet = sheet_of_slide(&document.presentation().slides[0]).unwrap();
+        for row in 0..2 {
+            assert_eq!(sheet.cell(row, 0).unwrap().value, ibis_doc_model::CellValue::Number(12.5));
+        }
+    }
+
+    #[test]
+    fn vba_opentext_local_and_layout_native_probe() {
+        use ibis_doc_model::CellValue::{Empty, Number, Text};
+        let directory = tempfile::tempdir().unwrap();
+        let path = std::env::var_os("IBIS_VBA_LOCALE_IMPORT_PATH")
+            .map(PathBuf::from).unwrap_or_else(|| directory.path().join("LocalImport.xlsm"));
+        let root = std::fs::canonicalize(path.parent().unwrap()).unwrap();
+        let mut file = fs::File::create_new(root.join("LocalFields.txt")).unwrap();
+        std::io::Write::write_all(&mut file, b"1.234,5\t1,234.5\t12,5\t12.5\r\n").unwrap();
+        drop(file);
+        let source = r#"
+Public Sub ReadLocalFields()
+    Dim path As String, results As Worksheet
+    On Error GoTo Failed
+    Set results = ThisWorkbook.Worksheets(1)
+    path = ThisWorkbook.Path & Application.PathSeparator & "LocalFields.txt"
+    Workbooks.OpenText FileName:=path, Origin:=65001, Tab:=True, Local:=True
+    results.Range("A1").Value2 = TypeName(ActiveSheet.Range("A1").Value2)
+    results.Range("A2").Value2 = ActiveSheet.Range("B1").Value2
+    results.Range("A3").Value2 = TypeName(ActiveSheet.Range("C1").Value2)
+    results.Range("A4").Value2 = ActiveSheet.Range("D1").Value2
+    ActiveWorkbook.Close False
+    Workbooks.OpenText FileName:=path, Origin:=65001, Tab:=True, Local:=True, DecimalSeparator:=",", ThousandsSeparator:="."
+    results.Range("A5").Value2 = ActiveSheet.Range("A1").Value2
+    results.Range("A6").Value2 = TypeName(ActiveSheet.Range("B1").Value2)
+    results.Range("A7").Value2 = ActiveSheet.Range("C1").Value2
+    ActiveWorkbook.Close False
+    ProbeLayout path, 1, 8
+    ProbeLayout path, 2, 9
+    ProbeLayout path, 3, 10
+    ProbeLayout path, 0, 11
+    Exit Sub
+Failed:
+    results.Range("A12").Value2 = Err.Number
+End Sub
+
+Private Sub ProbeLayout(ByVal path As String, ByVal layout As Long, ByVal rowIndex As Long)
+    On Error GoTo Failed
+    Workbooks.OpenText FileName:=path, Origin:=65001, Tab:=True, TextVisualLayout:=layout
+    ThisWorkbook.Worksheets(1).Cells(rowIndex, 1).Value2 = ActiveSheet.Range("B1").Value2
+    ActiveWorkbook.Close False
+    Exit Sub
+Failed:
+    ThisWorkbook.Worksheets(1).Cells(rowIndex, 1).Value2 = Err.Number
+End Sub
+"#;
+        let blank = ibis_formats::open(blank_file(Kind::Workbook).unwrap()).unwrap();
+        crate::vba_inspector::save_new_project_copy(&blank.source, &blank.presentation, source, &path).unwrap();
+        let mut document = Document::new(blank.presentation);
+        document.set_file(Some(path.to_string_lossy().into_owned()));
+        run_local_import(&mut document, source, "ja-JP");
+        let read = |book: &Presentation| {
+            let sheet = sheet_of_slide(&book.slides[0]).unwrap();
+            std::array::from_fn::<_, 12, _>(|row| sheet.cell(row as u32, 0).map_or(Empty, |cell| cell.value.clone()))
+        };
+        let result = read(document.presentation());
+        if let Some(path) = std::env::var_os("IBIS_VBA_LOCALE_IMPORT_RESULT") {
+            let native = ibis_formats::open(fs::read(path).unwrap()).unwrap();
+            assert_eq!(read(&native.presentation), result);
+        }
+        assert_eq!(result, [
+            Text("String".into()), Number(1234.5), Text("String".into()), Number(12.5),
+            Number(1234.5), Text("String".into()), Number(12.5),
+            Number(1234.5), Number(1234.5), Number(1004.), Number(1004.), Empty,
+        ]);
     }
 
     #[test]
