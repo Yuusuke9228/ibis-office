@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Opt in with cargo --config scripts/vba-compact.toml build --release ...
+# Allow LLVM to share code across the modules of each crate without
+# changing the optimization level or enabling workspace-wide LTO.
+[profile.release.package.ibis-vba]
+codegen-units = 1
+
+[profile.release.package.ibis-office-xlsx]
+codegen-units = 1
