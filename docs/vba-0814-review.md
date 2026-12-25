@@ -35,3 +35,34 @@ End Sub
 - J5, J7 and N2 exercise normal hidden worksheets. Check the active sheet, undo, save and reopen. Very-hidden writes, hidden structural edits and protected-sheet changes are outside this path.
 - J6 requires explicit read-only mode. The runtime accepts a sibling XLSX of at most 16 MiB and the host limits the decoded snapshot to 65,536 stored cells. This is a read-only snapshot, not Excel's full workbook lifecycle. No link refresh, editing or saving of the second workbook. The limit on cells applies after the normal package reader has decoded the file.
 - The macro range scenarios are not native Excel results. Compare separately on Windows and Linux. The public tree lacks the Windows Excel oracle `test/fixtures/issue252-vba/excel.windows.tsv` for the separate OpenText origin test. Do not generate its expected data from ibisOffice.
+
+## Excel round trip for arrays, shifts, charts and pivot refresh
+
+Build the matching shared library and host. Optional callback 106 lets the runtime
+read the result of a pivot refresh before committing the macro's edits. Older
+hosts cannot provide this preview. The tests exercise the desktop boundary.
+
+1. In Windows PowerShell with Excel installed, use an empty directory and run
+   `./scripts/compare-vba-252.ps1 -OutputDirectory C:\temp\ibis252`. Keep both
+   XLSX files together. The script uses its own Excel instance and refuses to
+   overwrite existing outputs.
+2. Generate the ordinary range fixtures above. Set `IBIS_NATIVE_252` to the
+   absolute directory containing the two Excel files on the machine being tested.
+   Set `IBIS_VBA_DLL_PATH` to the built runtime. Run
+   `cargo test --locked -p ibis-office-app --test scenarios -- issue252_native252`.
+   Require one case with no skips. It compares the worksheet snapshot with the
+   Excel result, checks undo and reopens the saved output. The shift sequence
+   runs separately on a plain sheet to avoid shifting through a pivot.
+3. Copy the scenario's `ibis252.xlsx` to Windows and run
+   `./scripts/compare-vba-252.ps1 -Reopen C:\temp\ibis252\ibis252.xlsx`.
+   This checks the array group, chart and named pivot in Excel, both before and
+   after refreshing the pivot. Editing B3 in memory must recalculate C3 to 18.
+   The read-only copy closes without saving.
+
+The tested scope is rectangular legacy CSE formulas (up to 65,536 cells and
+255 formula characters), directional cell shifts, embedded charts and a
+worksheet-backed pivot. The shift path rejects intersections with merged
+ranges, tables, arrays or pivots. It does not implement every CopyOrigin mode.
+Do not infer dynamic-array support, arbitrary chart types, pivot layout
+editing or external data refresh from these checks. The native oracle uses
+Excel Automation. It does not exercise the Windows ibisOffice GUI.

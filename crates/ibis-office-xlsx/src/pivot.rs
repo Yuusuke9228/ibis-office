@@ -1651,7 +1651,7 @@ fn pivot_area(p: &ibis_doc_model::PivotTable) -> Vec<ibis_doc_model::CellRange> 
 /// Whether table `index` as built on `new` would cover cells of `old`
 /// with something in them that are not its own (Excel will not write a
 /// pivot table over them).
-fn covers_others(old: &Sheet, new: &Sheet, index: usize) -> bool {
+pub(crate) fn covers_others(old: &Sheet, new: &Sheet, index: usize) -> bool {
     let Some(p) = new.pivots.get(index) else { return false };
     let inside = |areas: &[ibis_doc_model::CellRange], r: u32, c: u32| areas.iter().any(|a| (a.first_row..=a.last_row).contains(&r) && (a.first_column..=a.last_column).contains(&c));
     let area = pivot_area(p);

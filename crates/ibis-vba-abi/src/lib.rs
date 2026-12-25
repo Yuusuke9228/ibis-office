@@ -101,6 +101,8 @@ pub const HOST_OP_REQUEST_EXTERNAL_ADODB: u32 = 103;
 pub const HOST_OP_MEASURE_TEXT: u32 = 104;
 /// Decode a sandbox-approved XLSX byte buffer as a read-only snapshot. No paths or macros.
 pub const HOST_OP_READ_XLSX: u32 = 105;
+/// Calculate a pending PivotTable refresh without changing the open document.
+pub const HOST_OP_PIVOT_PREVIEW: u32 = 106;
 /// Test-only op: deliberately panics inside the dynamic library to verify `catch_unwind` isolation (T05).
 pub const OP_TEST_PANIC: u32 = 0x7FFF_0001;
 /// Test-only op: allocates a deterministic buffer of `u32 LE` length (up to 16 MiB) to verify

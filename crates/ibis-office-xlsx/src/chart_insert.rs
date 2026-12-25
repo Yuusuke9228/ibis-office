@@ -234,7 +234,12 @@ ibis_tls::thread_local! {
 
 /// The cells a new chart of `kind` is read from, as the series it shows (as 挿入 > グラフ inserts it, and the
 /// recommended-charts panel and the menu's pictures draw it).
-fn refs_for_new_chart(current: &ibis_doc_model::Presentation, sheet: &str, range: CellRange, kind: NewChartKind) -> Vec<ibis_formats::SeriesRefs> {
+pub(crate) fn refs_for_new_chart(
+    current: &ibis_doc_model::Presentation,
+    sheet: &str,
+    range: CellRange,
+    kind: NewChartKind,
+) -> Vec<ibis_formats::SeriesRefs> {
     // Prefer the orientation supported by the cell types, then point count.
     let scatter = matches!(kind, NewChartKind::Scatter | NewChartKind::ScatterSmooth | NewChartKind::ScatterLines);
     // X-Y charts and stock charts read their own layout (X column, date, high, low, close), so Excel's rule applies: in columns unless the range is wider than tall.

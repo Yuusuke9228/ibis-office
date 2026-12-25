@@ -127,15 +127,10 @@ impl Obj {
     fn not_applied(&self, name: &str, set: bool, arguments: bool) -> Option<&'static str> {
         Some(match (self, name) {
             (Obj::ListObject { .. }, _) if set => "Changing a table",
-            (Obj::Chart { .. } | Obj::ChartTitle { .. }, _) if set => "Changing a chart",
             (Obj::Shape { .. } | Obj::ShapeCharacters { .. }, _) if set => "Changing a shape",
             (Obj::PageSetup { .. }, _) if set => "Changing PageSetup",
-            (Obj::Range { .. }, "formulaarray") if set => "Setting Range.FormulaArray",
             _ if set => return None,
             (Obj::ListObjects { .. }, "add") => "ListObjects.Add",
-            (Obj::ChartObjects { .. }, "add") => "ChartObjects.Add",
-            (Obj::Chart { .. }, "setsourcedata") => "Chart.SetSourceData",
-            (Obj::PivotTable { .. }, "refreshtable") => "PivotTable.RefreshTable",
             (Obj::Shapes { .. }, "addshape" | "addtextbox") => "Adding a shape",
             (Obj::Shape { .. }, "delete") => "Shape.Delete",
             (Obj::Range { .. }, "autofilter") => "Range.AutoFilter",
@@ -374,6 +369,20 @@ impl ExcelHost {
         c2: u32,
     ) -> Result<(), HostError> {
         self.ensure_shown(wb, sheet)?;
+        if self.workbooks[wb].sheets[sheet]
+            .cells
+            .iter()
+            .filter_map(|cell| cell.array_bounds)
+            .any(|(a, b, c, d)| {
+                a <= r2
+                    && b <= c2
+                    && c >= r1
+                    && d >= c1
+                    && !(r1 <= a && c1 <= b && r2 >= c && c2 >= d)
+            })
+        {
+            return Err(HostError::new(1004, "Cannot change part of an array"));
+        }
         let book = self
             .workbooks
             .get(wb)
@@ -775,6 +784,7 @@ impl ExcelHost {
             cell.formula = None;
             cell.formula_hidden = false;
             cell.array_formula = false;
+            cell.array_bounds = None;
             cell.dynamic_array = false;
             cell.spill_size = None;
         }
@@ -873,6 +883,7 @@ impl ExcelHost {
                 cell.formula_hidden = false;
                 cell.dynamic_array = dynamic;
                 cell.array_formula = false;
+                cell.array_bounds = None;
             }
             self.record(
                 wb,
@@ -1195,6 +1206,22 @@ impl ExcelHost {
                 let total = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
                 Ok(Some(if count == 0 || count == total { Value::Boolean(count != 0) } else { Value::Null }))
             }
+            "currentarray" => {
+                let bounds = self.workbooks[wb].sheets[sheet]
+                    .cells
+                    .iter()
+                    .find(|c| (c.row, c.col) == (r1, c1))
+                    .and_then(|c| c.array_bounds);
+                let (r1, c1, r2, c2) = bounds.unwrap_or((r1, c1, r1, c1));
+                Ok(Some(self.alloc(Obj::Range {
+                    wb,
+                    sheet,
+                    r1,
+                    c1,
+                    r2,
+                    c2,
+                })?))
+            }
             "hasarray" => {
                 let has = self.workbooks[wb].sheets[sheet]
                     .cells
@@ -1425,6 +1452,7 @@ impl ExcelHost {
                             cell.formula = None;
                             cell.formula_hidden = false;
                             cell.array_formula = false;
+                            cell.array_bounds = None;
                             cell.dynamic_array = false;
                             cell.spill_size = None;
                         }
@@ -1472,6 +1500,9 @@ impl ExcelHost {
                 };
                 self.paste_rect(wb, sheet, (r1, c1, r2, c2), &rect, paste, flag(2), flag(3))?;
                 Ok(Some(Value::Empty))
+            }
+            "insert" | "delete" if !(c1 == 0 && c2 == 16_383 || r1 == 0 && r2 == 1_048_575) => {
+                self.shift_band(rect, name == "insert", args)
             }
             "insert" => {
                 self.ensure_sheet_structure_writable(wb, sheet)?;
@@ -1740,10 +1771,19 @@ impl ExcelHost {
                 } else {
                     format!("={}", raw.trim())
                 };
+                if formula.encode_utf16().count() > 255
+                    || u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) > 65536
+                {
+                    return Err(HostError::new(
+                        1004,
+                        "Array formula exceeds supported limits",
+                    ));
+                }
                 // Evaluate as array across the target range (r1..=r2, c1..=c2).
                 let eval_res =
                     eval_formula_in_workbook(&self.workbooks[wb], sheet, r1, c1, &formula, true);
-                let (scalar, arr_opt) = eval_res.unwrap_or((ibis_calc::CellValue::Empty, None));
+                let (scalar, arr_opt) =
+                    eval_res.map_err(|_| HostError::new(1004, "Invalid array formula"))?;
                 for r in r1..=r2 {
                     for c in c1..=c2 {
                         let dr = r - r1;
@@ -1763,6 +1803,9 @@ impl ExcelHost {
                         let cell = get_or_insert_cell_mut(sh, r, c);
                         cell.formula = Some(formula.clone());
                         cell.array_formula = true;
+                        cell.array_bounds = Some((r1, c1, r2, c2));
+                        cell.dynamic_array = false;
+                        cell.spill_size = None;
                         cell.value = val;
                     }
                 }
@@ -2205,6 +2248,182 @@ impl ExcelHost {
             return Err(HostError::new(1004, "Cannot move a hidden, array or spill formula"));
         }
         Ok(())
+    }
+
+    fn shift_band(
+        &mut self,
+        rect: RangeRect,
+        insert: bool,
+        args: &[Value],
+    ) -> Result<Option<Value>, HostError> {
+        let RangeRect {
+            wb,
+            sheet,
+            r1,
+            c1,
+            r2,
+            c2,
+        } = rect;
+        self.ensure_sheet_structure_writable(wb, sheet)?;
+        let fail = || {
+            HostError::new(
+                1004,
+                "Invalid shift or range intersects a protected structure",
+            )
+        };
+        if args.iter().skip(1).any(|v| !matches!(v, Value::Missing)) {
+            return Err(fail());
+        }
+        let down = match args.first() {
+            None | Some(Value::Missing) => c2 - c1 >= r2 - r1,
+            Some(v) => match (insert, value_to_i32(v)?) {
+                (true, -4121) | (false, -4162) => true,
+                (true, -4161) | (false, -4159) => false,
+                _ => return Err(fail()),
+            },
+        };
+        let (axis, at, n, limit) = if down {
+            (Axis::Rows, r1, r2 - r1 + 1, 1_048_576)
+        } else {
+            (Axis::Columns, c1, c2 - c1 + 1, 16_384)
+        };
+        let affected = |r: u32, c: u32| {
+            if down {
+                r >= r1 && (c1..=c2).contains(&c)
+            } else {
+                c >= c1 && (r1..=r2).contains(&r)
+            }
+        };
+        let sh = &mut self.workbooks[wb].sheets[sheet];
+        let overlaps = |top: u32, left: u32, bottom: u32, right: u32| {
+            if down {
+                bottom >= r1 && left <= c2 && right >= c1
+            } else {
+                right >= c1 && top <= r2 && bottom >= r1
+            }
+        };
+        if sh.merged.iter().any(|&(a, b, c, d)| overlaps(a, b, c, d))
+            || sh.tables.iter().any(|t| overlaps(t.r1, t.c1, t.r2, t.c2))
+            || sh.pivots.iter().any(|t| overlaps(t.r1, t.c1, t.r2, t.c2))
+            || sh.cells.iter().any(|c| {
+                affected(c.row, c.col)
+                    && (c.array_formula
+                        || c.formula_hidden
+                        || c.dynamic_array
+                        || insert && (if down { c.row } else { c.col }) >= limit - n)
+            })
+        {
+            return Err(fail());
+        }
+        sh.cells.retain_mut(|cell| {
+            if !affected(cell.row, cell.col) {
+                return true;
+            }
+            let p = if down { &mut cell.row } else { &mut cell.col };
+            if insert {
+                *p += n;
+            } else if *p < at + n {
+                return false;
+            } else {
+                *p -= n;
+            }
+            true
+        });
+        let delta = if insert { i64::from(n) } else { -i64::from(n) };
+        for obj in &mut self.objects {
+            if !obj.sheet_mut().is_some_and(|(w, s)| (w, *s) == (wb, sheet)) {
+                continue;
+            }
+            let fits = match obj {
+                Obj::Range {
+                    r1: a,
+                    c1: b,
+                    r2: c,
+                    c2: d,
+                    ..
+                }
+                | Obj::Font {
+                    r1: a,
+                    c1: b,
+                    r2: c,
+                    c2: d,
+                    ..
+                }
+                | Obj::Interior {
+                    r1: a,
+                    c1: b,
+                    r2: c,
+                    c2: d,
+                    ..
+                }
+                | Obj::Borders {
+                    r1: a,
+                    c1: b,
+                    r2: c,
+                    c2: d,
+                    ..
+                } => {
+                    if down {
+                        *b >= c1 && *d <= c2
+                    } else {
+                        *a >= r1 && *c <= r2
+                    }
+                }
+                Obj::Characters { row, col, .. } | Obj::Comment { row, col, .. } => {
+                    affected(*row, *col)
+                }
+                _ => false,
+            };
+            if fits && !obj.move_cells(axis, at, delta) {
+                *obj = Obj::Deleted;
+            }
+        }
+        let target = self.sheet_name(wb, sheet);
+        let book = &mut self.workbooks[wb];
+        let names: Vec<_> = book.sheets.iter().map(|s| s.name.clone()).collect();
+        let rewrite = |f: &str, own: &str, named: bool| {
+            formula::rewrite_references_in(f, &names, |a| {
+                let fits = if down {
+                    !a.whole_rows
+                        && a.start.column.min(a.end.column) >= c1
+                        && a.start.column.max(a.end.column) <= c2
+                } else {
+                    !a.whole_columns
+                        && a.start.row.min(a.end.row) >= r1
+                        && a.start.row.max(a.end.row) <= r2
+                };
+                if !fits || named && !formula::is_fixed(a) {
+                    return Some(a.clone());
+                }
+                formula::adjust_area(a, own, &target, axis, at, delta)
+            })
+        };
+        for tab in &mut book.sheets {
+            for f in tab.cells.iter_mut().filter_map(|c| c.formula.as_mut()) {
+                *f = format!("={}", rewrite(f.trim_start_matches('='), &tab.name, false));
+            }
+        }
+        for name in &mut book.defined_names {
+            name.refers_to = format!(
+                "={}",
+                rewrite(
+                    name.refers_to.trim_start_matches('='),
+                    name.scope_sheet.as_deref().unwrap_or(""),
+                    true
+                )
+            );
+        }
+        self.record(
+            wb,
+            HostMutation::ShiftCells {
+                sheet: target,
+                range: (r1, c1, r2, c2),
+                down,
+                insert,
+            },
+        );
+        self.recalculate_after_batch(wb);
+        Ok(Some(Value::Boolean(true)))
     }
 
     fn range_sort(&mut self, rect: RangeRect, args: &[Value]) -> Result<Option<Value>, HostError> {
@@ -3292,6 +3511,15 @@ impl Host for ExcelHost {
                     let top = arguments.get(1).and_then(try_f64).unwrap_or(50.0);
                     let width = arguments.get(2).and_then(try_f64).unwrap_or(360.0);
                     let height = arguments.get(3).and_then(try_f64).unwrap_or(216.0);
+                    if arguments.len() != 4
+                        || [left, top, width, height]
+                            .iter()
+                            .any(|v| !v.is_finite() || v.abs() > 1e7)
+                        || width <= 0.
+                        || height <= 0.
+                    {
+                        return Err(HostError::new(1004, "Invalid chart frame"));
+                    }
                     let idx = self.workbooks[wb].sheets[sheet].charts.len();
                     let cname = format!("Chart {}", idx + 1);
                     let sname = self.sheet_name(wb, sheet);
@@ -3308,6 +3536,8 @@ impl Host for ExcelHost {
                     self.record(
                         wb,
                         HostMutation::AddChart {
+                            index: idx,
+                            frame: [left, top, width, height],
                             sheet: sname,
                             name: cname,
                             chart_type: 51,
@@ -3338,8 +3568,27 @@ impl Host for ExcelHost {
                     let src = arguments
                         .first()
                         .ok_or_else(|| HostError::new(449, "SetSourceData requires Source"))?;
-                    let (_, r1, c1, r2, c2) = self.extract_range_coords(wb, sheet, None, src)?;
-                    let addr = format!("{}:{}", format_a1(r1, c1, true, true), format_a1(r2, c2, true, true));
+                    self.ensure_sheet_structure_writable(wb, sheet)?;
+                    let (source, r1, c1, r2, c2) =
+                        self.extract_range_coords(wb, sheet, None, src)?;
+                    if source != sheet
+                        || arguments.len() != 1
+                        || u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) > 65536
+                    {
+                        return Err(HostError::new(1004, "Unsupported chart source"));
+                    }
+
+                    let addr = format!(
+                        "{}:{}",
+                        format_a1(r1, c1, true, true),
+                        format_a1(r2, c2, true, true)
+                    );
+                    let tab = self.sheet_name(wb, sheet);
+                    if wb==0 && let Some(HostMutation::AddChart{source_range,..})=self.mutations.iter_mut().rev().find(|m|matches!(m,HostMutation::AddChart{sheet:s,index:i,..} if *s==tab && *i==index)) {
+                        *source_range=Some(addr.clone());
+                    } else {
+                        self.record(wb,HostMutation::ChartSource{sheet:tab,index,range:(r1,c1,r2,c2)});
+                    }
                     self.workbooks[wb].sheets[sheet].charts[index].source_range = Some(addr);
                     Ok(Some(Value::Empty))
                 }
@@ -3368,8 +3617,38 @@ impl Host for ExcelHost {
                 "refreshtable" => {
                     let pname = self.workbooks[wb].sheets[sheet].pivots[index].name.clone();
                     let sname = self.sheet_name(wb, sheet);
+                    self.ensure_sheet_structure_writable(wb, sheet)?;
+                    self.record(
+                        wb,
+                        HostMutation::RefreshPivot {
+                            sheet: sname,
+                            name: pname,
+                        },
+                    );
+                    if wb == 0 && self.workbooks[wb].applied_by_editor {
+                        let result = serde_json::to_vec(&self.mutations)
+                            .ok()
+                            .and_then(|req| {
+                                self.host_vtable
+                                    .invoke(ibis_vba_abi::HOST_OP_PIVOT_PREVIEW, &req)
+                            })
+                            .filter(|(status, _)| *status == ibis_vba_abi::IBIS_VBA_OK)
+                            .and_then(|(_, bytes)| {
+                                serde_json::from_slice::<SheetSnapshot>(&bytes).ok()
+                            });
+                        let Some(preview) = result.filter(|s| {
+                            s.pivots.get(index).is_some_and(|p| {
+                                p.name == self.workbooks[wb].sheets[sheet].pivots[index].name
+                            })
+                        }) else {
+                            self.mutations.pop();
+                            return Err(HostError::new(1004, "PivotTable refresh failed"));
+                        };
+                        let tab = &mut self.workbooks[wb].sheets[sheet];
+                        tab.cells = preview.cells;
+                        tab.pivots = preview.pivots;
+                    }
                     self.workbooks[wb].sheets[sheet].pivots[index].refreshed = true;
-                    self.record(wb, HostMutation::RefreshPivot { sheet: sname, name: pname });
                     Ok(Some(Value::Boolean(true)))
                 }
                 "tablerange1" => {
@@ -3894,10 +4173,22 @@ impl Host for ExcelHost {
             },
             Obj::Chart { wb, sheet, index } => match name {
                 "charttype" => {
-                    self.workbooks[wb].sheets[sheet].charts[index].chart_type = value_to_i32(&value)?;
+                    self.ensure_sheet_structure_writable(wb, sheet)?;
+                    let kind = value_to_i32(&value)?;
+                    if !matches!(kind, 51 | 57 | 4 | 5 | 1) {
+                        return Err(HostError::new(1004, "Unsupported chart type"));
+                    }
+                    self.workbooks[wb].sheets[sheet].charts[index].chart_type = kind;
+                    let tab = self.sheet_name(wb, sheet);
+                    if wb==0 && let Some(HostMutation::AddChart{chart_type,..})=self.mutations.iter_mut().rev().find(|m|matches!(m,HostMutation::AddChart{sheet:s,index:i,..} if *s==tab && *i==index)) {
+                        *chart_type=kind;
+                    } else {
+                        self.record(wb,HostMutation::ChartKind{sheet:tab,index,kind});
+                    }
                     Ok(())
                 }
                 "hastitle" => {
+                    self.ensure_sheet_structure_writable(wb, sheet)?;
                     if value_truthy(&value) {
                         let ch = &mut self.workbooks[wb].sheets[sheet].charts[index];
                         if ch.title.is_none() {
@@ -3906,13 +4197,30 @@ impl Host for ExcelHost {
                     } else {
                         self.workbooks[wb].sheets[sheet].charts[index].title = None;
                     }
+                    self.record(
+                        wb,
+                        HostMutation::ChartTitle {
+                            sheet: self.sheet_name(wb, sheet),
+                            index,
+                            title: self.workbooks[wb].sheets[sheet].charts[index].title.clone(),
+                        },
+                    );
                     Ok(())
                 }
                 _ => Err(HostError::new(438, format!("Chart.{name} is not writable"))),
             },
             Obj::ChartTitle { wb, sheet, index } => {
                 if name == "text" {
+                    self.ensure_sheet_structure_writable(wb, sheet)?;
                     self.workbooks[wb].sheets[sheet].charts[index].title = Some(value.text());
+                    self.record(
+                        wb,
+                        HostMutation::ChartTitle {
+                            sheet: self.sheet_name(wb, sheet),
+                            index,
+                            title: Some(value.text()),
+                        },
+                    );
                     return Ok(());
                 }
                 Err(HostError::new(438, format!("ChartTitle.{name} is not writable")))

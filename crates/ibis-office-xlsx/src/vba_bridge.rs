@@ -274,6 +274,16 @@ pub fn snapshot_from_editor(editor: &BaseEditor) -> Json {
                     Some(sheet) => snapshot_sheet(&s.name, sheet),
                     None => json!({ "name": s.name, "unread": true }),
                 };
+                if let Some(slide) = s.slide.and_then(|id| pres.slide(id)) {
+                    let charts:Vec<_>=slide.shapes.iter().filter_map(|sh|match &sh.kind {
+                        ShapeKind::Chart(c)=>Some((sh,c)), _=>None
+                    }).enumerate().map(|(i,(sh,c))|json!({
+                        "name":slide.shape_names.get(&sh.id).cloned().unwrap_or_else(||format!("Chart {}",i+1)),
+                        "chart_type":chart_number(c),
+                        "title":c.title.as_ref().map(|t| &t.text)
+                    })).collect();
+                    json["charts"] = Json::Array(charts);
+                }
                 json["code_name"] = code(place).into();
                 json["visible"] = visible.into();
                 json["other"] = s.other.into();
@@ -368,7 +378,16 @@ fn snapshot_sheet(name: &str, sheet: &Sheet) -> Json {
         let style = sheet.styles.get(cell.style as usize);
         let value_json = cell_value_to_json(&cell.value);
         // A hidden formula (数式を表示しない on a protected sheet) does not go to the macro: it reads the value only (#275, `Sheet::visible_formula`).
-        let formula = sheet.visible_formula(cell).map(|f| format!("={}", f.trim_start_matches('=')));
+        let legacy = sheet.legacy_array_regions.values().find(|a| {
+            (a.first_row..=a.last_row).contains(&cell.row)
+                && (a.first_column..=a.last_column).contains(&cell.column)
+        });
+        let source = legacy
+            .and_then(|a| sheet.cell(a.first_row, a.first_column))
+            .unwrap_or(cell);
+        let formula = sheet
+            .visible_formula(source)
+            .map(|f| format!("={}", f.trim_start_matches('=')));
         let locked = style.map_or(true, |st| !st.unlocked);
         let font_color = style.map(|st| rgb_to_u32(st.color));
         let fill_color = style.and_then(|st| st.fill).map(rgb_to_u32);
@@ -382,6 +401,8 @@ fn snapshot_sheet(name: &str, sheet: &Sheet) -> Json {
             "col": cell.column,
             "value": value_json,
             "formula": formula,
+            "array_formula": legacy.is_some(),
+            "array_bounds": legacy.map(|a|[a.first_row,a.first_column,a.last_row,a.last_column]),
             // A formula the macro is not shown, or a cell another's array fills: no constant to sort or replace.
             "formula_hidden": formula.is_none() && (cell.formula.is_some() || spilled.contains(&(cell.row, cell.column))),
             "number_format": number_format,
@@ -447,6 +468,7 @@ fn snapshot_sheet(name: &str, sheet: &Sheet) -> Json {
         "cells": cells_json,
         "merged": merged,
         "tables": tables,
+        "pivots": sheet.pivots.iter().map(|p|json!({"name":p.name,"r1":p.location.first_row,"c1":p.location.first_column,"r2":p.location.last_row,"c2":p.location.last_column})).collect::<Vec<_>>(),
         "auto_filter": auto_filter,
         "hidden_rows": hidden_rows,
         "hidden_cols": hidden_cols,
@@ -523,6 +545,22 @@ fn name_scope(item: &Json, sheets: &[String]) -> Option<Option<usize>> {
     }
 }
 
+fn chart_number(chart: &ibis_doc_model::Chart) -> i32 {
+    use ibis_doc_model::ChartType;
+    match chart.groups.first().map(|g| &g.kind) {
+        Some(ChartType::Bar {
+            horizontal: false, ..
+        }) => 51,
+        Some(ChartType::Bar {
+            horizontal: true, ..
+        }) => 57,
+        Some(ChartType::Line) => 4,
+        Some(ChartType::Pie { .. }) => 5,
+        Some(ChartType::Area) => 1,
+        _ => 0,
+    }
+}
+
 /// Translate the JSON mutation array returned by `ibis_vba.dll` into ONE `Vec<Command>` and apply
 /// it atomically via `editor.document.execute(commands)` (guaranteeing exact 1-step Undo, T15).
 pub fn apply_mutations_atomic(
@@ -536,10 +574,69 @@ pub fn apply_mutations_atomic(
         return Ok(0);
     }
 
+    let PreparedBatch {
+        commands,
+        active,
+        chart_data,
+        applied,
+    } = prepare_batch(editor.presentation(), editor.source.as_deref(), items)?;
+    if active.is_some() && editor.cell_edit().is_some() {
+        return Err("Finish editing the current cell before activating a worksheet".to_owned());
+    }
+    if !commands.is_empty() {
+        editor
+            .document
+            .execute(commands)
+            .map_err(|e| format!("failed to execute VBA workbook transaction: {e}"))?;
+    }
+    if let Some(source) = editor.source.as_deref() {
+        for (shape, data) in chart_data {
+            if let Some(ShapeKind::Chart(chart)) = editor
+                .presentation()
+                .slides
+                .iter()
+                .flat_map(|s| &s.shapes)
+                .find(|s| s.id == shape)
+                .map(|s| &s.kind)
+            {
+                source.set_chart_data(shape, (**chart).clone(), data);
+            }
+        }
+    }
+    // View changes do not create an Undo entry. Never switch on a failed macro.
+    if let Some((id, selection)) = active {
+        editor.set_current_slide(id);
+        editor.set_selection(Vec::new());
+        if let Some(index) = editor.presentation().slide_index(id) {
+            editor.list_scroll.scroll_to_item(index);
+        }
+        if let Some((r1, c1, r2, c2)) = selection {
+            editor.set_cell(c1, r1);
+            if (r1, c1) != (r2, c2) {
+                editor.wb_mut().cell_ends.insert(id, (c2, r2));
+            }
+            editor.scroll_cell_into_view();
+        }
+    }
+    cx.notify();
+    Ok(applied)
+}
+
+struct PreparedBatch {
+    commands: Vec<Command>,
+    active: Option<(SlideId, Option<(u32, u32, u32, u32)>)>,
+    chart_data: HashMap<ShapeId, ibis_formats::ChartData>,
+    applied: usize,
+}
+
+fn prepare_batch(
+    pres: &Presentation,
+    source: Option<&ibis_formats::Source>,
+    items: Vec<Json>,
+) -> Result<PreparedBatch, String> {
     // Build a live sheet-name -> SlideId lookup table, pre-allocating SlideId/ShapeId for newly
     // added sheets so subsequent cell edits targeting a newly added sheet succeed in the same
     // single Undo transaction!
-    let pres = editor.presentation();
     let mut sheet_ids: HashMap<String, SlideId> = HashMap::new();
     // Every sheet's name (the hidden ones' too) in the workbook's order: a name's scope is a place in it.
     let mut scopes: Vec<String> = pres.workbook.as_deref().map(|wb| wb.sheets.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
@@ -577,6 +674,11 @@ pub fn apply_mutations_atomic(
         }
     }
     let mut active = None;
+    // Materialize preceding commands on a private copy only for actions that need
+    // the updated sheet data. Commit the real document just once, after validation.
+    let mut preview: Option<Presentation> = None;
+    let mut replayed = 0;
+    let mut chart_data = HashMap::new();
     let mut applied = 0usize;
     for item in &items {
         let op = item.get("op").and_then(Json::as_str).unwrap_or("");
@@ -615,6 +717,41 @@ pub fn apply_mutations_atomic(
                     .unwrap_or("")
                     .trim_start_matches('=')
                     .to_owned();
+                if !item["array_range"].is_null() {
+                    let (r, c, end, last): (u32, u32, u32, u32) =
+                        serde_json::from_value(item["array_range"].clone())
+                            .map_err(|e| e.to_string())?;
+                    if (r, c) != (row, col)
+                        || end < r
+                        || last < c
+                        || end >= 1048576
+                        || last >= 16384
+                        || u64::from(end - r + 1) * u64::from(last - c + 1) > 65536
+                    {
+                        return Err("Bad array bounds".into());
+                    }
+                    flush_edits(&mut pending_edits, &mut commands);
+                    let range = CellRange {
+                        first_row: r,
+                        first_column: c,
+                        last_row: end,
+                        last_column: last,
+                    };
+                    commands.push(Command::Sheet(SheetCommand::SetLegacyArray {
+                        sheet: sid,
+                        range,
+                        formula,
+                    }));
+                    if let Some(cells) = &mut stored {
+                        for y in r..=end {
+                            for x in c..=last {
+                                cells.add(sid, y, x);
+                            }
+                        }
+                    }
+                    applied += 1;
+                    continue;
+                }
                 if pending_edits.as_ref().is_some_and(|(s, _)| *s != sid) {
                     flush_edits(&mut pending_edits, &mut commands);
                 }
@@ -804,6 +941,210 @@ pub fn apply_mutations_atomic(
                 commands.push(Command::Sheet(SheetCommand::DeleteSheet { sheet: sid }));
                 applied += 1;
             }
+            "AddChart" | "ChartTitle" | "ChartSource" | "ChartKind" | "RefreshPivot" => {
+                use crate::shell::chart_panel::{ChartPreset, chart_with_preset};
+                use ibis_formats::NewChartKind as Kind;
+                flush_edits(&mut pending_edits, &mut commands);
+                let work = preview.get_or_insert_with(|| pres.clone());
+                for cmd in &commands[replayed..] {
+                    work.apply(cmd.clone()).map_err(|e| e.to_string())?;
+                }
+                replayed = commands.len();
+                let name = item["sheet"].as_str().ok_or("Missing sheet")?;
+                let id = resolve_sheet(name, &sheet_ids)?;
+                let slide = work.slide(id).ok_or("Missing sheet slide")?;
+                if op == "RefreshPivot" {
+                    let old = slide
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.kind {
+                            ShapeKind::Sheet(s) => Some(s),
+                            _ => None,
+                        })
+                        .ok_or("Missing data sheet")?;
+                    let pivot = item["name"].as_str().ok_or("Missing pivot name")?;
+                    let index = old
+                        .pivots
+                        .iter()
+                        .position(|p| p.name.eq_ignore_ascii_case(pivot))
+                        .ok_or("Unknown PivotTable")?;
+                    let new = ibis_formats::refreshed_pivot(work, id, index)
+                        .ok_or("Cannot refresh this PivotTable")?;
+                    if crate::pivot::covers_others(old, &new, index) {
+                        return Err("PivotTable would overwrite data".into());
+                    }
+                    commands.push(Command::Sheet(SheetCommand::ReplaceSheet {
+                        sheet: id,
+                        replacement: Box::new(new),
+                    }));
+                } else if op == "AddChart" {
+                    let [x, y, w, h]: [f64; 4] =
+                        serde_json::from_value(item["frame"].clone()).map_err(|e| e.to_string())?;
+                    let points = |v: f64| (v * 12700.).round() as i64;
+                    let frame =
+                        ibis_doc_model::EmuRect::new(points(x), points(y), points(w), points(h));
+                    let shape_id = ShapeId(next_id);
+                    next_id += 1;
+                    let source = source.ok_or("Missing chart source")?;
+                    let kind = match item["chart_type"].as_i64() {
+                        Some(51) => Kind::ClusteredColumn,
+                        Some(57) => Kind::ClusteredBar,
+                        Some(4) => Kind::Line,
+                        Some(5) => Kind::Pie,
+                        Some(1) => Kind::Area,
+                        _ => return Err("Unsupported chart type".into()),
+                    };
+                    let refs = if let Some(addr) = item["source_range"].as_str() {
+                        let tab = ibis_formats::quote_sheet(name);
+                        let (_, range) = ibis_formats::parse_ref(&format!("{tab}!{addr}"))
+                            .ok_or("Invalid chart area")?;
+                        crate::chart_insert::refs_for_new_chart(work, &tab, range, kind)
+                    } else {
+                        vec![]
+                    };
+                    let shape = source
+                        .new_sheet_chart(work, id, shape_id, frame, kind, refs)
+                        .map_err(|e| e.to_string())?;
+                    commands.push(Command::InsertShape {
+                        slide: id,
+                        shapes: vec![(slide.shapes.len(), shape)],
+                    });
+                    commands.push(Command::SetShapeName {
+                        slide: id,
+                        shape: shape_id,
+                        name: item["name"]
+                            .as_str()
+                            .ok_or("Missing chart name")?
+                            .to_owned(),
+                    });
+                } else {
+                    let index = item["index"].as_u64().ok_or("Missing chart index")? as usize;
+                    let (shape, original) = slide
+                        .shapes
+                        .iter()
+                        .filter_map(|s| match &s.kind {
+                            ShapeKind::Chart(c) => Some((s.id, c)),
+                            _ => None,
+                        })
+                        .nth(index)
+                        .ok_or("Missing chart")?;
+                    let mut chart = (**original).clone();
+                    if op == "ChartTitle" {
+                        if let Some(text) = item["title"].as_str() {
+                            let style = chart.title.as_ref().map_or_else(
+                                || chart.default_text_style(1400, work.effective_theme_fonts()),
+                                |t| t.style.clone(),
+                            );
+                            let at = chart.title.as_ref().and_then(|t| t.at);
+                            chart.title = Some(ibis_doc_model::ChartTitle {
+                                text: text.into(),
+                                style,
+                                at,
+                            });
+                        } else {
+                            chart.title = None;
+                        }
+                    } else if op == "ChartKind" {
+                        let preset = match item["kind"].as_i64() {
+                            Some(51) => ChartPreset::Column,
+                            Some(57) => ChartPreset::Bar,
+                            Some(4) => ChartPreset::Line,
+                            Some(5) => ChartPreset::Pie,
+                            Some(1) => ChartPreset::Area,
+                            _ => return Err("Unsupported chart type".into()),
+                        };
+                        chart = chart_with_preset(chart, preset).map_err(str::to_owned)?;
+                    } else {
+                        let kind = match chart_number(&chart) {
+                            51 => Kind::ClusteredColumn,
+                            57 => Kind::ClusteredBar,
+                            4 => Kind::Line,
+                            5 => Kind::Pie,
+                            1 => Kind::Area,
+                            _ => return Err("Unsupported chart data source".into()),
+                        };
+                        let (r, c, end, last): (u32, u32, u32, u32) =
+                            serde_json::from_value(item["range"].clone())
+                                .map_err(|e| e.to_string())?;
+                        let range = CellRange {
+                            first_row: r,
+                            first_column: c,
+                            last_row: end,
+                            last_column: last,
+                        };
+                        let refs = crate::chart_insert::refs_for_new_chart(
+                            work,
+                            &ibis_formats::quote_sheet(name),
+                            range,
+                            kind,
+                        );
+                        if refs.is_empty() || chart.pivot_source.is_some() {
+                            return Err("Invalid chart source".into());
+                        }
+                        chart = ibis_formats::sheet_chart_from_data(&chart, work, &refs);
+                        chart_data.insert(
+                            shape,
+                            ibis_formats::ChartData {
+                                workbook: Vec::new(),
+                                series: refs,
+                            },
+                        );
+                    }
+                    commands.push(Command::SetShapeKind {
+                        slide: id,
+                        shape,
+                        kind: Box::new(ShapeKind::Chart(Box::new(chart))),
+                    });
+                }
+                applied += 1;
+            }
+            "ShiftCells" => {
+                flush_edits(&mut pending_edits, &mut commands);
+                let sheet =
+                    resolve_sheet(item["sheet"].as_str().ok_or("Missing sheet")?, &sheet_ids)?;
+                let (r, c, end, last): (u32, u32, u32, u32) =
+                    serde_json::from_value(item["range"].clone()).map_err(|e| e.to_string())?;
+                let down = item["down"].as_bool().ok_or("Missing shift axis")?;
+                let insert = item["insert"].as_bool().ok_or("Missing shift direction")?;
+                if r > end || c > last || end >= 1048576 || last >= 16384 {
+                    return Err("Invalid shift range".into());
+                }
+                let range = CellRange {
+                    first_row: r,
+                    first_column: c,
+                    last_row: end,
+                    last_column: last,
+                };
+                if let Some(cells) = stored.as_mut().and_then(|s| s.0.get_mut(&sheet)) {
+                    cells.retain_mut(|(row, col)| {
+                        let (pos, n, start) = if down && (c..=last).contains(col) {
+                            (row, end - r + 1, r)
+                        } else if !down && (r..=end).contains(row) {
+                            (col, last - c + 1, c)
+                        } else {
+                            return true;
+                        };
+                        if *pos < start {
+                            return true;
+                        }
+                        if insert {
+                            *pos += n;
+                        } else if *pos < start + n {
+                            return false;
+                        } else {
+                            *pos -= n;
+                        }
+                        true
+                    });
+                }
+                commands.push(Command::Sheet(SheetCommand::InsertOrDeleteCells {
+                    sheet,
+                    range,
+                    down,
+                    insert,
+                }));
+                applied += 1;
+            }
             "InsertRows" | "DeleteRows" | "InsertCols" | "DeleteCols" => {
                 flush_edits(&mut pending_edits, &mut commands);
                 let sname = item.get("sheet").and_then(Json::as_str).unwrap_or("");
@@ -975,33 +1316,39 @@ pub fn apply_mutations_atomic(
 
     flush_edits(&mut pending_edits, &mut commands);
     let active = active.filter(|(id, _)| sheet_ids.values().any(|v| v == id));
-    if active.is_some() && editor.cell_edit().is_some() {
-        return Err("Finish editing the current cell before activating a worksheet".to_owned());
+    Ok(PreparedBatch {
+        commands,
+        active,
+        chart_data,
+        applied,
+    })
+}
+
+/// Replay the macro prefix on a private copy. The final refresh command holds
+/// the computed sheet, so the DLL can read the new results before macro exit.
+fn pivot_preview(pres: &Presentation, bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut items: Vec<Json> = serde_json::from_slice(bytes).ok()?;
+    let target = items.last()?;
+    if target["op"] != "RefreshPivot" {
+        return None;
     }
-    if !commands.is_empty() {
-        editor.document.execute(commands)
-            .map_err(|e| format!("failed to execute VBA workbook transaction: {e}"))?;
-    }
-    // View changes do not create an Undo entry. Never switch on a failed macro.
-    if let Some((id, selection)) = active {
-        editor.set_current_slide(id);
-        editor.set_selection(Vec::new());
-        if let Some(index) = editor.presentation().slide_index(id) {
-            editor.list_scroll.scroll_to_item(index);
-        }
-        if let Some((r1, c1, r2, c2)) = selection {
-            editor.set_cell(c1, r1);
-            if (r1, c1) != (r2, c2) {
-                editor.wb_mut().cell_ends.insert(id, (c2, r2));
-            }
-            editor.scroll_cell_into_view();
-        }
-    }
-    cx.notify();
-    Ok(applied)
+    let name = target["sheet"].as_str()?.to_owned();
+    items.retain(|i| {
+        !matches!(
+            i["op"].as_str(),
+            Some("AddChart" | "ChartKind" | "ChartSource" | "ChartTitle")
+        )
+    });
+    let batch = prepare_batch(pres, None, items).ok()?;
+    let Command::Sheet(SheetCommand::ReplaceSheet { replacement, .. }) = batch.commands.last()?
+    else {
+        return None;
+    };
+    serde_json::to_vec(&snapshot_sheet(&name, replacement)).ok()
 }
 
 struct BridgeCallbackState {
+    pivot_book: Option<Presentation>,
     snapshot_bytes: Vec<u8>,
     pending_batch: Option<Vec<u8>>,
     external_adodb_requested: Option<String>,
@@ -1101,6 +1448,14 @@ extern "C" fn host_callback_trampoline(
                     Some(String::from_utf8_lossy(req).into_owned());
                 (IBIS_VBA_OK, Vec::new())
             }
+            ibis_vba_abi::HOST_OP_PIVOT_PREVIEW => match state
+                .pivot_book
+                .as_ref()
+                .and_then(|pres| pivot_preview(pres, req))
+            {
+                Some(snapshot) => (IBIS_VBA_OK, snapshot),
+                None => (IBIS_VBA_ERR_HOST, Vec::new()),
+            },
             ibis_vba_abi::HOST_OP_READ_XLSX => match read_xlsx_snapshot(req) {
                 Some(snapshot) => (IBIS_VBA_OK, snapshot),
                 None => (IBIS_VBA_ERR_HOST, Vec::new()),
@@ -1203,6 +1558,17 @@ pub fn run_macro_in_editor(
         .map_err(|e| VbaRunError::Apply(format!("serialize snapshot: {e}")))?;
 
     let mut cb_state = BridgeCallbackState {
+        pivot_book: editor
+            .presentation()
+            .slides
+            .iter()
+            .any(|slide| {
+                slide
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.kind,ShapeKind::Sheet(sh) if !sh.pivots.is_empty()))
+            })
+            .then(|| editor.presentation().clone()),
         snapshot_bytes,
         pending_batch: None,
         external_adodb_requested: None,

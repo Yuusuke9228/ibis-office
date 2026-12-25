@@ -230,6 +230,7 @@ pub enum SheetCommand {
     /// Put values or formulas in cells (their formats stay), then calculate
     /// again what depends on them.
     SetCells { sheet: SlideId, edits: Vec<CellEdit> },
+    SetLegacyArray { sheet: SlideId, range: CellRange, formula: String },
     /// The text of a cell (a text constant) in parts of their own fonts, or
     /// (no runs) in the cell's font alone.
     /// A data table made (or its inputs changed) and its results filled in.
@@ -699,6 +700,7 @@ fn fit_printed_extent(presentation: &mut Presentation, before: &HashMap<SlideId,
 
 fn apply_command(presentation: &mut Presentation, command: SheetCommand) -> Result<Command, EditError> {
     match command {
+        SheetCommand::SetLegacyArray { sheet, range, formula } => set_legacy_array(presentation, sheet, range, formula),
         SheetCommand::SetCells { sheet: slide, mut edits } => {
             let heads = headings_among(presentation, slide, edits.iter().map(|e| (e.row, e.column)));
             // A formula typed in a heading leaves the text "0" (Excel, measured: K0403).
@@ -1688,19 +1690,54 @@ fn check_bounds(sheet: &Sheet, row: u32, column: u32) -> Result<(), EditError> {
 }
 
 fn set_cells(presentation: &mut Presentation, slide: SlideId, edits: Vec<CellEdit>) -> Result<Command, EditError> {
+    set_cells_and_array(presentation, slide, edits, None)
+}
+
+fn set_legacy_array(presentation: &mut Presentation, slide: SlideId, area: CellRange, formula: String) -> Result<Command, EditError> {
+    check_bounds(sheet_mut(presentation, slide)?, area.last_row, area.last_column)?;
+    if area.first_row > area.last_row || area.first_column > area.last_column {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let count = u64::from(area.last_row - area.first_row + 1) * u64::from(area.last_column - area.first_column + 1);
+    if count > 1_048_576 {
+        return Err(EditError::IndexOutOfRange);
+    }
+    let mut edits = vec![CellEdit { row: area.first_row, column: area.first_column, input: CellInput::Formula(formula) }];
+    for row in area.first_row..=area.last_row {
+        for column in area.first_column..=area.last_column {
+            if (row, column) != (area.first_row, area.first_column) {
+                edits.push(CellEdit { row, column, input: CellInput::Clear });
+            }
+        }
+    }
+    set_cells_and_array(presentation, slide, edits, Some(area))
+}
+
+fn set_cells_and_array(presentation: &mut Presentation, slide: SlideId, edits: Vec<CellEdit>, legacy_array: Option<CellRange>) -> Result<Command, EditError> {
     let default = default_style(presentation);
     let d1904 = date1904(presentation);
     let full_precision = presentation.workbook.as_deref().map(|w| w.full_precision).unwrap_or(true);
     let mut undo = Undo::default();
     // With dynamic arrays about, cells beyond the edited ones change (the
     // spilled values): undone from a picture of the whole book.
-    let spilling = any_spills(presentation) || edits.iter().any(|e| matches!(e.input, CellInput::Formula(_)));
+    let spilling = any_spills(presentation) || any_legacy_arrays(presentation) || edits.iter().any(|e| matches!(e.input, CellInput::Formula(_)));
     let before = spilling.then(|| snapshot(presentation));
     let mut spill_changed: Vec<(u32, u32)> = Vec::new();
     let mut formula_changed = false;
     let mut resized_grid = false;
     {
         let sheet = sheet_mut(presentation, slide)?;
+        let edited: std::collections::HashSet<_> = edits.iter().map(|e| (e.row, e.column)).collect();
+        let mut replaced_arrays = Vec::new();
+        for (&anchor, &area) in &sheet.legacy_array_regions {
+            let edited_count = edited.iter().filter(|&&(row, column)| (area.first_row..=area.last_row).contains(&row) && (area.first_column..=area.last_column).contains(&column)).count() as u64;
+            if edited_count == 0 { continue; }
+            let area_count = u64::from(area.last_row - area.first_row + 1) * u64::from(area.last_column - area.first_column + 1);
+            if edited_count != area_count {
+                return Err(EditError::LegacyArrayPart);
+            }
+            replaced_arrays.push(anchor);
+        }
         for e in &edits {
             check_bounds(sheet, e.row, e.column)?;
             // A data table is changed as a whole (Excel: 「テーブルの一部を変更することはできません」).
@@ -1708,6 +1745,14 @@ fn set_cells(presentation: &mut Presentation, slide: SlideId, edits: Vec<CellEdi
                 return Err(EditError::DataTablePart);
             }
         }
+        for anchor in replaced_arrays {
+            sheet.legacy_array_regions.remove(&anchor);
+        }
+        let fixed_anchor = legacy_array.map(|area| {
+            let anchor = (area.first_row, area.first_column);
+            sheet.legacy_array_regions.insert(anchor, area);
+            anchor
+        });
         for e in &edits {
             if e.row as usize >= sheet.rows.len() {
                 let def_h = if sheet.default_row > 0 { sheet.default_row } else { 20 * crate::EMU_PER_POINT };
@@ -1761,7 +1806,7 @@ fn set_cells(presentation: &mut Presentation, slide: SlideId, edits: Vec<CellEdi
             // A formula typed is a dynamic array formula (as in Excel 365);
             // a value typed over one takes back what it spilled.
             match &e.input {
-                CellInput::Formula(_) => {
+                CellInput::Formula(_) if fixed_anchor != Some((e.row,e.column)) => {
                     sheet.spills.entry((e.row, e.column)).or_insert(CellRange { first_row: e.row, first_column: e.column, last_row: e.row, last_column: e.column });
                 }
                 _ => {
@@ -1831,6 +1876,11 @@ fn any_spills(presentation: &Presentation) -> bool {
     presentation.slides.iter().filter_map(crate::sheet_calc::sheet_of_slide).any(|s| !s.spills.is_empty())
 }
 
+fn any_legacy_arrays(presentation: &Presentation) -> bool {
+    presentation.slides.iter().filter_map(crate::sheet_calc::sheet_of_slide).any(|s| !s.legacy_array_regions.is_empty())
+        || presentation.workbook.as_ref().is_some_and(|book| book.sheets.iter().filter_map(|s| s.hidden.as_ref()).any(|s| !s.legacy_array_regions.is_empty()))
+}
+
 /// Take back the values a dynamic array at `anchor` spilled into `old`
 /// (unless it was blocked, when they were never its), except the cells
 /// `keep` it will fill again; the cells emptied.
@@ -1877,6 +1927,14 @@ fn clear_spilled(sheet: &mut Sheet, anchor: (u32, u32), old: CellRange, keep: Op
 /// whose values changed.
 // limit-ok: `existing` and `values` are already allocated in memory and bounded by Excel sheet bounds (`off_sheet` check)
 fn spill(sheet: &mut Sheet, anchor: (u32, u32), value: CellValue, spill: Option<&(usize, usize, Vec<CellValue>)>, d1904: bool) -> (CellValue, Vec<(u32, u32)>) {
+    if let Some(area) = sheet.legacy_array_regions.get(&anchor).copied() {
+        let rows = u64::from(area.last_row - area.first_row + 1);
+        let columns = u64::from(area.last_column - area.first_column + 1);
+        if rows * columns > 1_048_576 {
+            return (sheet.cell(anchor.0, anchor.1).map_or(value, |cell| cell.value.clone()), Vec::new());
+        }
+        return (value.clone(), fill_legacy_array(sheet, area, &value, spill, d1904));
+    }
     let Some(old) = sheet.spills.get(&anchor).copied() else { return (value, Vec::new()) };
     let was_blocked = sheet.cell(anchor.0, anchor.1).is_some_and(|c| c.value == CellValue::Error(crate::sheet::CellError::Spill));
     let (rows, columns, values) = match spill {
@@ -1886,7 +1944,7 @@ fn spill(sheet: &mut Sheet, anchor: (u32, u32), value: CellValue, spill: Option<
     let range = CellRange { first_row: anchor.0, first_column: anchor.1, last_row: anchor.0 + rows - 1, last_column: anchor.1 + columns - 1 };
     let in_old = |row: u32, column: u32| !was_blocked && (old.first_row..=old.last_row).contains(&row) && (old.first_column..=old.last_column).contains(&column);
     let off_sheet = range.last_row >= 1_048_576 || range.last_column >= 16_384;
-    let blocked = off_sheet || {
+    let blocked = off_sheet || sheet.legacy_array_regions.values().any(|area| area.first_row <= range.last_row && area.last_row >= range.first_row && area.first_column <= range.last_column && area.last_column >= range.first_column) || {
         let start = sheet.cells.partition_point(|c| (c.row, c.column) < (range.first_row, range.first_column));
         sheet.cells[start..].iter().take_while(|c| c.row <= range.last_row).any(|c| {
             c.column >= range.first_column
@@ -1942,6 +2000,33 @@ fn spill(sheet: &mut Sheet, anchor: (u32, u32), value: CellValue, spill: Option<
     }
     sheet.spills.insert(anchor, range);
     (values[0].clone(), changed)
+}
+
+fn fill_legacy_array(sheet: &mut Sheet, area: CellRange, scalar: &CellValue, array: Option<&(usize, usize, Vec<CellValue>)>, d1904: bool) -> Vec<(u32, u32)> {
+    let mut changed = Vec::new();
+    let missing = CellValue::Error(crate::sheet::CellError::NA);
+    for row in area.first_row..=area.last_row {
+        for column in area.first_column..=area.last_column {
+            if (row, column) == (area.first_row, area.first_column) { continue; }
+            let value = if let Some((rows, columns, values)) = array {
+                let r = if *rows == 1 { 0 } else { (row - area.first_row) as usize };
+                let c = if *columns == 1 { 0 } else { (column - area.first_column) as usize };
+                if r < *rows && c < *columns { &values[r * columns + c] } else { &missing }
+            } else {
+                scalar
+            };
+            let existing = sheet.cell(row, column);
+            if existing.is_some_and(|cell| cell.value == *value) { continue; }
+            let style = existing.map_or(0, |cell| cell.style);
+            let text = display_text(value, &sheet.styles[style as usize], d1904);
+            sheet.put_cell(row, column, Some(SheetCell {
+                row, column, text, style, value: value.clone(), kind: CellKind::of(value),
+                formula: None, runs: None, phonetic: None,
+            }));
+            changed.push((row, column));
+        }
+    }
+    changed
 }
 
 /// Keep the picture IMAGE asked for in the cell (or none), changing the sheet only if it differs.

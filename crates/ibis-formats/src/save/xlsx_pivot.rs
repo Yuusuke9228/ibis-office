@@ -75,6 +75,28 @@ fn layout(p: &PivotTable) -> PivotTable {
     }
 }
 
+/// Refreshing a numeric measure extends its in-memory dictionary even when
+/// Excel stores the numbers inline. Keep the existing rowItems, colItems,
+/// extension records and field identifiers if no axis definition changed.
+fn same_refresh_layout(old: &PivotTable, new: &PivotTable) -> bool {
+    let mut next = layout(new);
+    if new.refreshed {
+        for (i, (a, b)) in old.fields.iter().zip(&mut next.fields).enumerate() {
+            if !matches!(
+                new.place_of(i),
+                Some((PivotAxis::Row | PivotAxis::Column | PivotAxis::Page, _))
+            ) && a.shared.is_empty()
+                && b.shared
+                    .iter()
+                    .all(|v| matches!(v, ibis_doc_model::CellValue::Number(_)))
+            {
+                b.shared.clear();
+            }
+        }
+    }
+    layout(old) == next
+}
+
 /// A number as the file writes it.
 fn number(n: f64) -> String {
     ibis_calc::number_to_xml(n)
@@ -663,7 +685,7 @@ pub(crate) fn write_pivots(package: &mut Package, sheet_part: &str, workbook: &s
         let before = as_moved.as_ref().or(before);
         match (before, &n.part, &n.cache_part) {
             // Built again only: its place, and its cache built again on opening.
-            (Some(o), Some(table), Some(cache)) if layout(o) == layout(n) => {
+            (Some(o), Some(table), Some(cache)) if same_refresh_layout(o, n) => {
                 let doc = package.xml_mut(table)?;
                 if let Some(root) = doc.root_element()
                     && let Some(loc) = doc.child(root, "location")

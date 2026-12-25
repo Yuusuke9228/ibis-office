@@ -84,12 +84,33 @@ impl SheetCommand {
         let cells = |sheet: &SlideId, ranges: Vec<CellRange>| All(*sheet, vec![G::Cells], ranges);
         let of = |sheet: &SlideId, what: G| All(*sheet, vec![what], Vec::new());
         match self {
-            C::SetCells { sheet, edits } => cells(sheet, edits.iter().map(|e| one(e.row, e.column)).collect()),
-            C::PasteCells { sheet, cells: put } => cells(sheet, put.iter().map(|c| one(c.row, c.column)).collect()),
-            C::SetRuns { sheet, row, column, .. } | C::SetCellPhonetic { sheet, row, column, .. } => cells(sheet, vec![one(*row, *column)]),
-            C::ClearDataTable { sheet, range } => cells(sheet, vec![*range]),
-            C::MoveCells { sheet, from, row, column } => {
-                let to = CellRange { first_row: *row, last_row: row + (from.last_row - from.first_row), first_column: *column, last_column: column + (from.last_column - from.first_column) };
+            C::SetCells { sheet, edits } => {
+                cells(sheet, edits.iter().map(|e| one(e.row, e.column)).collect())
+            }
+            C::PasteCells { sheet, cells: put } => {
+                cells(sheet, put.iter().map(|c| one(c.row, c.column)).collect())
+            }
+            C::SetRuns {
+                sheet, row, column, ..
+            }
+            | C::SetCellPhonetic {
+                sheet, row, column, ..
+            } => cells(sheet, vec![one(*row, *column)]),
+            C::SetLegacyArray { sheet, range, .. } | C::ClearDataTable { sheet, range } => {
+                cells(sheet, vec![*range])
+            }
+            C::MoveCells {
+                sheet,
+                from,
+                row,
+                column,
+            } => {
+                let to = CellRange {
+                    first_row: *row,
+                    last_row: row + (from.last_row - from.first_row),
+                    first_column: *column,
+                    last_column: column + (from.last_column - from.first_column),
+                };
                 cells(sheet, vec![*from, to])
             }
             C::Sort { sheet, range, .. } | C::SortByKeys { sheet, range, .. } => All(*sheet, vec![G::Sort, G::Cells], vec![*range]),

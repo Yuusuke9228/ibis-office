@@ -22,14 +22,37 @@ const BOOKS: [&str; 7] = ["plain", "hidden-first", "hidden-middle", "hidden-last
 const SHOWN: [&str; 2] = ["Data", "Summary"];
 
 pub(crate) fn all() -> Vec<(&'static str, fn())> {
-    vec![
-        ("shell::issue252_ranges_a1_a_sheet_is_read_and_written_by_its_name", a1_by_name),
-        ("shell::issue252_ranges_a2_the_active_sheet_is_the_one_shown", a2_active_sheet),
-        ("shell::issue252_ranges_a3_rows_names_and_deletion_reach_the_named_sheet", a3_structure),
-        ("shell::issue252_ranges_a4_an_added_sheet_takes_its_own_cells", a4_added_sheet),
-        ("shell::issue252_ranges_a5_the_first_sheet_by_number", a5_by_number),
-        ("shell::issue252_ranges_b1_insert_and_delete_of_a_part_of_lines_are_refused", b1_part_refused),
-        ("shell::issue252_ranges_b2_nothing_moves_when_the_macro_goes_on_after_the_error", b2_resume_next),
+    let mut cases: Vec<(&'static str, fn())> = vec![
+        (
+            "shell::issue252_ranges_a1_a_sheet_is_read_and_written_by_its_name",
+            a1_by_name,
+        ),
+        (
+            "shell::issue252_ranges_a2_the_active_sheet_is_the_one_shown",
+            a2_active_sheet,
+        ),
+        (
+            "shell::issue252_ranges_a3_rows_names_and_deletion_reach_the_named_sheet",
+            a3_structure,
+        ),
+        (
+            "shell::issue252_ranges_a4_an_added_sheet_takes_its_own_cells",
+            a4_added_sheet,
+        ),
+        (
+            "shell::issue252_ranges_a5_the_first_sheet_by_number",
+            a5_by_number,
+        ),
+        (
+            "shell::issue252_ranges_b1_partial_cell_shifts",
+            b1_cell_shifts,
+        ),
+        (
+            "shell::issue252_ranges_b2_nothing_moves_when_the_macro_goes_on_after_the_error",
+            b2_resume_next,
+        ),
+        ("shell::issue252_ranges_b5_chart", b5_chart),
+        ("shell::issue252_ranges_b4_legacy_array", b4_legacy_array),
         ("shell::issue252_ranges_b3_whole_rows_and_columns_are_inserted_and_deleted", b3_whole_lines),
         ("shell::issue252_ranges_c1_clearing_reaches_every_used_cell", c1_clear_all),
         ("shell::issue252_ranges_c2_clearing_keeps_or_takes_the_format", c2_formats),
@@ -59,7 +82,11 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
         ("shell::issue252_ranges_j4_locked", j4_locked),
         ("shell::issue252_ranges_j3_matrix_and_paste", j3_matrix_and_paste),
         ("shell::issue252_ranges_j2_a_formula_never_becomes_its_value_silently", j2_formulas_kept),
-    ]
+    ];
+    if std::env::var_os("IBIS_NATIVE_252").is_some() {
+        cases.push(("shell::issue252_native252", native252));
+    }
+    cases
 }
 
 type Cells = BTreeMap<(u32, u32), String>;
@@ -278,43 +305,110 @@ fn grid() -> Scenario {
     s
 }
 
-/// B1: a range that is not whole rows or whole columns is refused with 1004, whatever the Shift; nothing changes, what the macro did before it neither.
-fn b1_part_refused() {
+/// B1: compare all six columns and every row, including holes and the displaced edge.
+fn b1_cell_shifts() {
     let rt = runtime();
-    let mut s = grid();
-    let before = book(&mut s);
-    let steps = undo_steps(&mut s);
-    // The last two are a row and a column but for one cell.
-    for range in ["A2:C2", "B2", "A1:C3", "B2:XFD2", "B1:B1048575"] {
-        for op in ["Delete", "Insert"] {
-            for shift in ["", " Shift:=xlUp", " Shift:=xlToLeft", " Shift:=xlDown", " Shift:=xlToRight"] {
-                let statement = format!("Worksheets(\"Data\").Range(\"{range}\").{op}{shift}");
-                let result = run(&mut s, &rt, &format!("    Worksheets(\"Data\").Range(\"H9\").Value = 1\n    {statement}"));
-                assert!(matches!(result, Err(VbaRunError::Call(VbaCallError::Runtime { number: 1004, .. }))), "B1 {statement}: 1004 expected, got {result:?}");
-                assert_eq!(book(&mut s), before, "B1 {statement}: nothing changes");
-                assert_eq!(undo_steps(&mut s), steps, "B1 {statement}: no step to undo");
+    for (area, op, down, insert) in [
+        ("A2:C2", "Insert", true, true),
+        ("A2:C2", "Delete", true, false),
+        ("B2:B4", "Insert", false, true),
+        ("B2:B4", "Delete", false, false),
+        ("A2:C2", "Insert Shift:=xlShiftDown", true, true),
+        ("A2:C2", "Delete Shift:=xlShiftUp", true, false),
+        ("B2:B4", "Insert Shift:=xlShiftToRight", false, true),
+        ("B2:B4", "Delete Shift:=xlShiftToLeft", false, false),
+    ] {
+        let mut s = grid();
+        let before = book(&mut s);
+        run(&mut s, &rt, &format!("    Range(\"{area}\").{op}")).expect(op);
+        let mut expected = before.clone();
+        let data = expected.get_mut("Data").unwrap();
+        data.clear();
+        for (&(mut r, mut c), v) in &before["Data"] {
+            if (down && c <= 2 && r >= 1) || (!down && (1..=3).contains(&r) && c >= 1) {
+                let pos = if down { &mut r } else { &mut c };
+                if insert {
+                    *pos += 1;
+                } else if *pos == 1 {
+                    continue;
+                } else {
+                    *pos -= 1;
+                }
             }
+            data.insert((r, c), v.clone());
         }
+        assert_eq!(book(&mut s), expected, "{op}");
+        undo(&mut s);
+        assert_eq!(book(&mut s), before);
     }
 }
 
-/// B2: under `On Error Resume Next` the refused statement alone is without effect, in what the macro reads too.
+/// B2: an invalid shift must leave everything unchanged, with and without error handling.
 fn b2_resume_next() {
     let rt = runtime();
-    for op in ["Delete", "Insert", "Delete Shift:=xlUp", "Insert Shift:=xlDown"] {
+    for op in [
+        "Delete Shift:=xlDown",
+        "Insert Shift:=xlUp",
+        "Delete Shift:=xlToRight",
+        "Insert Shift:=xlToLeft",
+    ] {
         let mut s = grid();
         let mut expected = book(&mut s);
+        let statement = format!("    Range(\"A2:C2\").{op}");
+        assert!(is_1004(&run(
+            &mut s,
+            &rt,
+            &format!("    Range(\"H9\")=1\n{statement}")
+        )));
+        assert_eq!(book(&mut s), expected);
         run(
             &mut s,
             &rt,
-            &format!("    On Error Resume Next\n    Worksheets(\"Data\").Range(\"A2:C2\").{op}\n    Worksheets(\"Data\").Range(\"H1\").Value = Err.Number\n    Worksheets(\"Data\").Range(\"H2\").Value = Worksheets(\"Data\").Range(\"B3\").Value"),
+            &format!("    On Error Resume Next\n{statement}\n    Range(\"H1\").Value=Err.Number"),
         )
-        .unwrap_or_else(|e| panic!("B2 {op}: {e}"));
-        let cells = expected.get_mut("Data").unwrap();
-        cells.insert((0, 7), number(1004.0));
-        cells.insert((1, 7), number(21.0));
-        assert_eq!(book(&mut s), expected, "B2 {op}");
+        .unwrap();
+        expected
+            .get_mut("Data")
+            .unwrap()
+            .insert((0, 7), number(1004.));
+        assert_eq!(book(&mut s), expected);
     }
+}
+
+fn b4_legacy_array() {
+    let rt = runtime();
+    let mut s = open("plain");
+    run(
+        &mut s,
+        &rt,
+        r#"    Range("B2").Value = 2
+    Range("B3").Value = 3
+    Range("C2:C3").FormulaArray = "=B2:B3*2"
+    If Range("C2").Value <> 4 Then Err.Raise 5
+    If Range("C3").Value <> 6 Then Err.Raise 6
+    Range("B3").Value = 7
+    If Range("C3").Value <> 14 Then Err.Raise 7"#,
+    )
+    .unwrap();
+    let expected = book(&mut s);
+    assert_eq!(expected["Data"][&(2, 2)], number(14.));
+    s.save_as("fixed-array.xlsx");
+    s.reload_saved();
+    s.settle();
+    assert_eq!(book(&mut s), expected);
+    assert!(is_1004(&run(&mut s, &rt, r#"    Range("C3").Value = 0"#)));
+    run(
+        &mut s,
+        &rt,
+        r#"    If Not Range("C3").HasArray Then Err.Raise 8
+    If Range("C3").FormulaArray <> "=B2:B3*2" Then Err.Raise 9
+    Range("B2").Value = 5"#,
+    )
+    .unwrap();
+    assert_eq!(
+        book(&mut s)["Data"][&(1, 2)],
+        formula_cell(&CellValue::Number(10.), "B2:B3*2")
+    );
 }
 
 /// B3: whole rows and whole columns go on as before.
@@ -648,7 +742,6 @@ fn n4_added_beside() {
 fn h1_refused() {
     let rt = runtime();
     let statements = [
-        "ChartObjects.Add 10, 10, 300, 200",
         "ListObjects.Add 1, Worksheets(\"Data\").Range(\"A1:B2\"), , 1",
         "Shapes.AddShape 1, 10, 10, 50, 50",
         "Range(\"A1:B2\").AutoFilter",
@@ -672,8 +765,17 @@ fn h1_refused() {
             .expect("the module");
         let snapshot = json!({ "name": "Book1.xlsx", "sheets": [{ "name": "Data", "code_name": "Sheet1", "cells": [] }], "defined_names": [] });
         let alone = session.run_workbook_macro_json(&json!({ "mode": "proc", "proc_name": "Main", "snapshot": snapshot, "return_snapshot": true }));
-        assert!(alone.is_ok(), "H1 {statement}: on a snapshot alone it runs: {alone:?}");
+        assert!(
+            alone.is_ok(),
+            "H1 {statement}: on a snapshot alone it runs: {alone:?}"
+        );
     }
+    assert!(is_1004(&run(
+        &mut s,
+        &rt,
+        "    ActiveSheet.ChartObjects.Add 10, 10, -300, 200"
+    )));
+    assert_eq!(undo_steps(&mut s), steps);
     // The book has no pivot table and no shape to name: an error too, of any number.
     for statement in ["PivotTables(1).RefreshTable", "Shapes(1).Delete"] {
         assert!(run(&mut s, &rt, &format!("    Worksheets(\"Data\").{statement}")).is_err(), "H1 {statement}: an error");
@@ -1398,4 +1500,91 @@ fn j7_hidden_save() {
     s.settle();
     run(&mut s, &rt, check).unwrap();
     assert_eq!(book(&mut s), expected);
+}
+
+fn b5_chart() {
+    let rt = runtime();
+    let mut s = open("plain");
+    let before = book(&mut s);
+    run(
+        &mut s,
+        &rt,
+        r#"    Dim co As Object
+    Set co = ActiveSheet.ChartObjects.Add(100,100,300,180)
+    co.Chart.SetSourceData Range("A1:B2")
+    co.Chart.HasTitle = True
+    co.Chart.ChartTitle.Text = "After"
+    co.Chart.ChartType = xlLine"#,
+    )
+    .unwrap();
+    let verify = r#"    If ActiveSheet.ChartObjects.Count <> 1 Then Err.Raise 5
+    If ActiveSheet.ChartObjects(1).Chart.ChartTitle.Text <> "After" Then Err.Raise 6
+    If ActiveSheet.ChartObjects(1).Chart.ChartType <> xlLine Then Err.Raise 7"#;
+    run(&mut s, &rt, verify).unwrap();
+    assert_eq!(book(&mut s), before);
+    s.save_as("chart252.xlsx");
+    s.reload_saved();
+    s.settle();
+    run(&mut s, &rt, verify).unwrap();
+}
+
+/// Run with the two files created by scripts/compare-vba-252.ps1 in IBIS_NATIVE_252.
+fn native252() {
+    let dir = std::path::PathBuf::from(std::env::var_os("IBIS_NATIVE_252").unwrap());
+    let open_file = |file: &str| Scenario::open(dir.join(file).to_str().unwrap());
+    let rt = runtime();
+    let mut shifts = open("plain");
+    run(
+        &mut shifts,
+        &rt,
+        r#"    Range("F2").Value = 42
+    Range("G2").Value = 99
+    Range("F2").Insert Shift:=xlDown
+    If Range("F3").Value <> 42 Then Err.Raise 7
+    Range("F2").Delete Shift:=xlUp
+    Range("F2").Insert Shift:=xlToRight
+    If Range("H2").Value <> 99 Then Err.Raise 8
+    Range("F2").Delete Shift:=xlToLeft
+    If Range("F2").Value <> 42 Then Err.Raise 11
+    If Range("G2").Value <> 99 Then Err.Raise 12"#,
+    )
+    .unwrap();
+    drop(shifts);
+    let mut reference = open_file("result252b.xlsx");
+    let expected = book(&mut reference);
+    drop(reference);
+    let mut s = open_file("source252b.xlsx");
+    let before = book(&mut s);
+    let body = r#"    If Range("C3").Value <> 14 Then Err.Raise 5
+    If Not Range("C3").HasArray Then Err.Raise 6
+    ActiveSheet.ChartObjects(1).Chart.ChartTitle.Text = "After"
+    Range("B2").Value = 5
+    If Not ActiveSheet.PivotTables("Totals").RefreshTable Then Err.Raise 9
+    If Range("K4").Value <> 12 Then Err.Raise 12"#;
+    run(&mut s, &rt, body).unwrap();
+    assert_eq!(book(&mut s), expected);
+    undo(&mut s);
+    assert_eq!(book(&mut s), before);
+    run(&mut s, &rt, body).unwrap();
+    s.save_as("ibis252.xlsx");
+    // The measure changed, but the layout did not. Keep Excel's extension records.
+    let definition = |path| {
+        ibis_ooxml::Package::open(std::fs::read(path).unwrap())
+            .unwrap()
+            .read("xl/pivotTables/pivotTable1.xml")
+            .unwrap()
+    };
+    assert_eq!(
+        definition(dir.join("source252b.xlsx")),
+        definition(s.dir().join("ibis252.xlsx"))
+    );
+    s.reload_saved();
+    s.settle();
+    assert_eq!(book(&mut s), expected);
+    run(
+        &mut s,
+        &rt,
+        r#"    If ActiveSheet.ChartObjects(1).Chart.ChartTitle.Text <> "After" Then Err.Raise 10"#,
+    )
+    .unwrap();
 }

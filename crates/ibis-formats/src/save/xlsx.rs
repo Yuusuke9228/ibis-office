@@ -183,6 +183,7 @@ pub(crate) fn write_changes(package: &mut Package, map: &SourceMap, baseline: &P
             widened_columns: Default::default(),
                             hidden_columns: Default::default(),
                             spills: Default::default(),
+                            legacy_array_regions: Default::default(),
                             validations: Vec::new(),
                             hyperlinks: Vec::new(),
                             outline_rows: Default::default(),
@@ -1193,6 +1194,7 @@ impl Writer<'_> {
             widened_columns: Default::default(),
             hidden_columns: Default::default(),
             spills: Default::default(),
+            legacy_array_regions: Default::default(),
             frozen: None,
             split: None,
             protection: None,
@@ -1384,6 +1386,18 @@ impl Writer<'_> {
             sizes::write_merges(doc, &new.merges);
         }
         let mut changes = changed_cells(old, new);
+        for &(row, column) in old
+            .legacy_array_regions
+            .keys()
+            .chain(new.legacy_array_regions.keys())
+        {
+            let anchor = (row, column);
+            if old.legacy_array_regions.get(&anchor) != new.legacy_array_regions.get(&anchor)
+                && !changes.iter().any(|c| (c.0, c.1) == anchor)
+            {
+                changes.push((row, column, old.cell(row, column), new.cell(row, column)));
+            }
+        }
         // A table taken off (範囲に変換) leaves its look in its cells: they are
         // written with it as their own formats.
         let gone: Vec<CellRange> = old.tables.iter().filter(|o| !new.tables.iter().any(|n| n.name.eq_ignore_ascii_case(&o.name))).map(|t| t.range).collect();
@@ -1438,7 +1452,11 @@ impl Writer<'_> {
         // must retain unrelated records attached to the same cell.
         let mut literal_metadata = HashMap::new();
         for &(row, column, before, after) in &changes {
-            if before.is_some_and(|c| c.formula.is_some()) && after.is_some_and(|c| c.formula.is_none()) {
+            if before.is_some_and(|c| c.formula.is_some())
+                && after.is_some_and(|c| c.formula.is_none())
+                || old.spills.contains_key(&(row, column))
+                    && new.legacy_array_regions.contains_key(&(row, column))
+            {
                 let existing = metadata.get(&(row, column)).cloned();
                 if let Some(index) = existing { literal_metadata.insert((row,column), self.metadata_without_dynamic_record(&index)?); }
             }
@@ -1499,19 +1517,63 @@ impl Writer<'_> {
                         0 => sheet.doc.remove_attr(c, "s"),
                         xf => sheet.doc.set_attr(c, "s", &xf.to_string()),
                     }
-                    let spill_changed = old.spills.get(&(row, column)) != new.spills.get(&(row, column));
-                    if formula_changed || spill_changed {
+                    let spill_changed =
+                        old.spills.get(&(row, column)) != new.spills.get(&(row, column));
+                    let legacy_area = new.legacy_array_regions.get(&(row, column));
+                    if formula_changed
+                        || spill_changed
+                        || old.legacy_array_regions.get(&(row, column)) != legacy_area
+                    {
                         if let Some(formula) = &cell.formula {
                             // Keep the existing formula's unmodeled attributes and
                             // the cell's recognized composite metadata reference.
                             let f = sheet.formula(c).unwrap_or_else(|| sheet.insert_child(c, "f", 0));
                             for attr in ["t", "ref", "si"] { sheet.doc.remove_attr(f, attr); }
                             // A formula that does not spill is saved as Excel 365 saves one edited: where it shows the `@` it would have shown as a plain formula, the plain form (`A1:A3`, not `_xlfn.SINGLE(A1:A3)`).
-                            let written = if new.spills.contains_key(&(row, column)) { std::borrow::Cow::Borrowed(formula.as_str()) } else { ibis_calc::formula::legacy_original(formula, &|n| crate::xlsx::gives_many(&self.multi_names, n)).map_or(std::borrow::Cow::Borrowed(formula.as_str()), std::borrow::Cow::Owned) };
-                            sheet.doc.set_text(f, &file_formula_in(&self.books, &written, table_at(new, row, column), &self.names)?);
+                            let written = if legacy_area.is_some()
+                                || new.spills.contains_key(&(row, column))
+                            {
+                                std::borrow::Cow::Borrowed(formula.as_str())
+                            } else {
+                                ibis_calc::formula::legacy_original(formula, &|n| {
+                                    crate::xlsx::gives_many(&self.multi_names, n)
+                                })
+                                .map_or(
+                                    std::borrow::Cow::Borrowed(formula.as_str()),
+                                    std::borrow::Cow::Owned,
+                                )
+                            };
+                            sheet.doc.set_text(
+                                f,
+                                &file_formula_in(
+                                    &self.books,
+                                    &written,
+                                    table_at(new, row, column),
+                                    &self.names,
+                                )?,
+                            );
+                            if let Some(area) = legacy_area {
+                                let start = cell_name(area.first_column, area.first_row);
+                                let end = cell_name(area.last_column, area.last_row);
+                                let reference = if start == end {
+                                    start
+                                } else {
+                                    format!("{start}:{end}")
+                                };
+                                sheet.doc.set_attr(f, "t", "array");
+                                sheet.doc.set_attr(f, "ref", &reference);
+                                if let Some(index) = literal_metadata.get(&(row, column)) {
+                                    if let Some(index) = index {
+                                        sheet.doc.set_attr(c, "cm", index);
+                                    } else {
+                                        sheet.doc.remove_attr(c, "cm");
+                                    }
+                                }
+                            } else {
                             if !new.spills.contains_key(&(row, column)) { sheet.doc.remove_attr(c, "cm"); }
                             if let Some(index) = activated_metadata.get(&(row,column)) { sheet.doc.set_attr(c,"cm",index); }
                             write_dynamic(&mut sheet, c, f, new, row, column, cm.as_deref(), &self.multi_names);
+                            }
                         } else {
                             if let Some(f) = sheet.formula(c) { sheet.doc.detach(f); }
                             if let Some(Some(index)) = literal_metadata.get(&(row,column)) { sheet.doc.set_attr(c,"cm",index); }
@@ -2214,6 +2276,7 @@ impl<'d> SheetXml<'d> {
             Some("shared") => {}
             // A dynamic array formula is a formula of its own cell.
             Some("array") if self.doc.attr(c, "cm").is_some() => return Ok(()),
+            Some("array") if old.legacy_array_regions.contains_key(&(row, column)) => return Ok(()),
             Some("array") => return Err(unsupported("配列数式の変更")),
             _ => return Ok(()),
         }

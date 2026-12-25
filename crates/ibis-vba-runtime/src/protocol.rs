@@ -72,6 +72,8 @@ pub struct CellSnapshot {
     #[serde(default)]
     pub array_formula: bool,
     #[serde(default)]
+    pub array_bounds: Option<(u32, u32, u32, u32)>,
+    #[serde(default)]
     pub dynamic_array: bool,
     /// If this cell is the anchor of a dynamic array spill, `(rows, cols)`.
     #[serde(default)]
@@ -404,6 +406,12 @@ pub enum HostMutation {
     DeleteSheet {
         name: String,
     },
+    ShiftCells {
+        sheet: String,
+        range: (u32, u32, u32, u32),
+        down: bool,
+        insert: bool,
+    },
     InsertRows {
         sheet: String,
         row: u32,
@@ -475,7 +483,24 @@ pub enum HostMutation {
         has_headers: bool,
         show_totals: bool,
     },
+    ChartTitle {
+        sheet: String,
+        index: usize,
+        title: Option<String>,
+    },
+    ChartSource {
+        sheet: String,
+        index: usize,
+        range: (u32, u32, u32, u32),
+    },
+    ChartKind {
+        sheet: String,
+        index: usize,
+        kind: i32,
+    },
     AddChart {
+        index: usize,
+        frame: [f64; 4],
         sheet: String,
         name: String,
         chart_type: i32,

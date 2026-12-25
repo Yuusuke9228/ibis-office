@@ -272,6 +272,7 @@ pub enum EditError {
     Attached(ShapeId),
     /// A cell of a data table, which is changed as a whole.
     DataTablePart,
+    LegacyArrayPart,
     /// The range to sort holds merged cells, and not every cell of it is merged to one size: moving rows would take cells apart.
     SortMergedCells,
     /// The workbook structure is protected.
@@ -310,6 +311,7 @@ impl std::fmt::Display for EditError {
             Self::TextBoxTable => write!(f, "the text box has a table: its rows and cells cannot be joined, cut or taken away with the text"),
             Self::ControlLocked => write!(f, "the content control is locked"),
             Self::Attached(id) => write!(f, "shape {} is part of another shape", id.0),
+            Self::LegacyArrayPart => write!(f, "part of an array formula cannot be changed"),
             Self::DataTablePart => write!(f, "a cell of a data table cannot be changed on its own"),
             Self::SortMergedCells => write!(f, "the merged cells of the range to sort are not all of one size"),
             Self::WorkbookProtected => write!(f, "workbook structure is protected"),

@@ -503,6 +503,11 @@ pub(crate) fn recalculate_workbook(wb: &mut WorkbookSnapshot, only_sheet: Option
                 .iter()
                 .filter_map(|c| {
                     let f = c.formula.as_ref()?;
+                    if c.array_bounds
+                        .is_some_and(|(r, col, _, _)| (c.row, c.col) != (r, col))
+                    {
+                        return None;
+                    }
                     Some((c.row, c.col, f.clone(), c.array_formula, c.dynamic_array))
                 })
                 .collect();
@@ -516,6 +521,37 @@ pub(crate) fn recalculate_workbook(wb: &mut WorkbookSnapshot, only_sheet: Option
                 };
                 let new_val = calc_to_json(&scalar);
                 let sh = &mut wb.sheets[si];
+                if let Some((_, _, end, last)) =
+                    find_cell_mut(sh, r, c).and_then(|anchor| anchor.array_bounds)
+                {
+                    if end < r
+                        || last < c
+                        || (u64::from(end - r) + 1) * (u64::from(last - c) + 1) > 65536
+                    {
+                        continue;
+                    }
+                    for cell in &mut sh.cells {
+                        if cell.array_bounds != Some((r, c, end, last)) {
+                            continue;
+                        }
+                        let v = if let Some((h, w, ref data)) = spill {
+                            let y = if h == 1 { 0 } else { cell.row - r };
+                            let x = if w == 1 { 0 } else { cell.col - c };
+                            if y < h && x < w {
+                                calc_to_json(&data[(y * w + x) as usize])
+                            } else {
+                                CellValJson::Error("#N/A".into())
+                            }
+                        } else {
+                            new_val.clone()
+                        };
+                        if cell.value != v {
+                            cell.value = v;
+                            changed = true;
+                        }
+                    }
+                    continue;
+                }
                 let prev_spill = find_cell_mut(sh, r, c).and_then(|cell| cell.spill_size);
                 if let Some(cell) = find_cell_mut(sh, r, c) {
                     if cell.value != new_val {

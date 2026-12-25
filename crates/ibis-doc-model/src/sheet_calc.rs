@@ -522,6 +522,13 @@ impl Book for BookView<'_> {
         self.sheets.get(sheet).and_then(|s| s.sheet).is_some_and(|s| s.spills.contains_key(&(row, column)))
     }
 
+    fn legacy_array(&self, sheet: usize, row: u32, column: u32) -> bool {
+        self.sheets
+            .get(sheet)
+            .and_then(|s| s.sheet)
+            .is_some_and(|s| s.legacy_array_regions.contains_key(&(row, column)))
+    }
+
     fn spill_area(&self, sheet: usize, row: u32, column: u32) -> Option<(u32, u32, u32, u32)> {
         let s = self.sheets.get(sheet)?.sheet?;
         let r = s.spills.get(&(row, column))?;
