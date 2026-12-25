@@ -267,7 +267,6 @@ impl Cursor {
         owner: Option<usize>,
         static_cursor: bool,
     ) -> Result<Self> {
-        use odbc_api::{Cursor as _, DataType, ResultSetMetadata};
         // Keep remote queries to projections, filters, grouping and ordinary aggregates.
         let mut quoted = false;
         for b in sql.bytes() {
@@ -325,6 +324,23 @@ impl Cursor {
             }
             prev = token;
         }
+        Self::fetch_odbc(db, sql, owner, static_cursor)
+    }
+
+    pub(super) fn approved_rows(source: &Source, sql: &str, owner: usize) -> Result<Self> {
+        let Source::Odbc(db) = source else {
+            return Err(HostError::new(70, "Expected ODBC connection"));
+        };
+        Self::fetch_odbc(db, sql, Some(owner), false)
+    }
+
+    fn fetch_odbc(
+        db: &odbc_api::Connection<'_>,
+        sql: &str,
+        owner: Option<usize>,
+        static_cursor: bool,
+    ) -> Result<Self> {
+        use odbc_api::{Cursor as _, DataType, ResultSetMetadata};
         // ACE file drivers reject SQL_ATTR_QUERY_TIMEOUT before executing SQL.
         // Never retry execution errors or silently remove the timeout on remote DSNs.
         let mut cur = match db.execute(sql, (), Some(5)) {
@@ -478,6 +494,27 @@ fn excel_odbc_sales() {
     }
 }
 
+#[cfg(any(windows, feature = "odbc"))]
+pub(super) fn approved_sql(sql: &str, grant: Option<&str>) -> bool {
+    // Never normalize, expand variables, concatenate, or accept a prefix.
+    !sql.trim().is_empty() && sql.len() <= 32768 && !sql.contains([';', '\0']) && grant == Some(sql)
+}
+
+#[cfg(all(test, any(windows, feature = "odbc")))]
+#[test]
+fn native_sql_requires_exact_operator_grant() {
+    let statement = "UPDATE Changes SET Amount=Amount+2 WHERE Id IN (252,253)";
+    assert!(approved_sql(statement, Some(statement)));
+    assert!(!approved_sql(statement, None));
+    assert!(!approved_sql(
+        &format!("{statement} OR 1=1"),
+        Some(statement)
+    ));
+    for bad in ["", " ", "DELETE FROM t; DROP TABLE t", "foo\0bar"] {
+        assert!(!approved_sql(bad, Some(bad)));
+    }
+}
+
 /// A write grant belongs to one operator-selected workbook and one DSN.
 /// Do not accept an alias for a read-only DSN, or a workbook-selected path.
 pub(crate) fn write_grant(config: &crate::protocol::SandboxConfig, name: &str) -> bool {
@@ -524,7 +561,7 @@ impl Source {
     }
 
     pub fn write(&self, sql: &str) -> Result<()> {
-        let Self::Odbc(db) = self else {
+        let Self::Odbc(_) = self else {
             return Err(HostError::new(70, "Read-only source"));
         };
         let deny = || HostError::new(70, "Expected a single literal INSERT, UPDATE or DELETE");
@@ -629,6 +666,14 @@ impl Source {
         if t.next().is_some() {
             return Err(deny());
         }
+        self.execute_approved(sql)
+    }
+
+    // Called only after literal DML validation or an exact operator grant.
+    pub(super) fn execute_approved(&self, sql: &str) -> Result<()> {
+        let Self::Odbc(db) = self else {
+            return Err(HostError::new(70, "Read-only source"));
+        };
         match db.execute(sql, (), Some(5)) {
             Err(odbc_api::Error::Diagnostics {
                 record,
@@ -696,6 +741,17 @@ fn sqlserver_odbc_sales() {
         assert_eq!(row[0].text(), team);
         assert_eq!(row[1].text(), total);
     }
+    source
+        .execute_approved(&format!(
+            "UPDATE {table} SET Amount=Amount+2 WHERE Amount IN (6,10)"
+        ))
+        .unwrap();
+    let sql = format!(
+        "WITH sales AS (SELECT Amount FROM {table} WHERE Team='North') SELECT SUM(Amount)*2 FROM sales"
+    );
+    assert!(Cursor::query(&source, &sql, None, false).is_err());
+    let rows = Cursor::approved_rows(&source, &sql, 0).unwrap();
+    assert_eq!(rows.rows[0][0].text(), "40");
     source.transaction("rollbacktrans").unwrap();
 }
 

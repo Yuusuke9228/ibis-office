@@ -972,11 +972,25 @@ impl SandboxObjects {
             }
             if name == "execute" && c.transaction {
                 let sql = arg_str(args, 0, name)?;
+                if crate::ado::approved_sql(&sql, std::env::var("IBIS_VBA_NATIVE_QUERY").ok().as_deref()) {
+                    if args.len() != 1 {
+                        return Err(HostError::new(450, "Unsupported Execute options"));
+                    }
+                    let rows = crate::ado::Cursor::approved_rows(c.db.as_ref().unwrap(), &sql, idx)?;
+                    let value = self.create_adodb_recordset()?;
+                    *self.adodb_rs.last_mut().unwrap() = Some(rows);
+                    return Ok(Some(value));
+                }
                 if !sql.trim_start().to_ascii_lowercase().starts_with("select") {
                     if args.len() != 1 {
                         return Err(HostError::new(450, "Unsupported Execute options"));
                     }
-                    c.db.as_ref().unwrap().write(&sql)?;
+                    let conn = c.db.as_ref().unwrap();
+                    if crate::ado::approved_sql(&sql, std::env::var("IBIS_VBA_NATIVE_DML").ok().as_deref()) {
+                        conn.execute_approved(&sql)?;
+                    } else {
+                        conn.write(&sql)?;
+                    }
                     return Ok(Some(Value::Empty));
                 }
             }
@@ -1315,7 +1329,13 @@ mod ado_tests {
         run("rollbacktrans", "").unwrap();
         run("begintrans", "").unwrap();
         run("execute", insert).unwrap();
-        run("execute", "UPDATE Changes SET Amount=18 WHERE Id=252").unwrap();
+        let expression = "UPDATE Changes SET Amount=Amount+2 WHERE Id IN (252,253)";
+        if std::env::var("IBIS_VBA_NATIVE_DML").as_deref() == Ok(expression) {
+            assert!(run("execute", &format!("{expression} OR 1=1")).is_err());
+            run("execute", expression).unwrap();
+        } else {
+            run("execute", "UPDATE Changes SET Amount=18 WHERE Id=252").unwrap();
+        }
         run("committrans", "").unwrap();
         run("close", "").unwrap();
         run("open", "DSN=WRITE252").unwrap();
@@ -1324,6 +1344,13 @@ mod ado_tests {
         };
         assert_eq!(sb.copy_rows(rs, 1, 1, false).unwrap()[0][0].text(), "18");
         sb.member(&cfg, &vt, h, "begintrans", &[]).unwrap();
+        let query = "WITH sales AS (SELECT Amount FROM Changes WHERE Id=252) SELECT Amount*2 FROM sales";
+        if std::env::var("IBIS_VBA_NATIVE_QUERY").as_deref() == Ok(query) {
+            let Some(Value::Object(rs)) = sb.member(&cfg, &vt, h, "execute", &[Value::Text(query.into())]).unwrap() else {
+                panic!()
+            };
+            assert_eq!(sb.copy_rows(rs, 1, 1, false).unwrap()[0][0].text(), "36");
+        }
         sb.member(&cfg, &vt, h, "execute", &[Value::Text("DELETE FROM Changes WHERE Id=252".into())])
             .unwrap();
         sb.member(&cfg, &vt, h, "committrans", &[]).unwrap();
