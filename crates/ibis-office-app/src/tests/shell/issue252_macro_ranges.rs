@@ -35,7 +35,7 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
         ("shell::issue252_ranges_c2_clearing_keeps_or_takes_the_format", c2_formats),
         ("shell::issue252_ranges_c3_cells_written_by_the_same_macro_are_cleared", c3_same_macro),
         ("shell::issue252_ranges_n1_a_number_counts_the_hidden_sheets", n1_number_counts_hidden),
-        ("shell::issue252_ranges_n2_a_hidden_sheet_is_read_and_not_changed", n2_hidden_not_changed),
+        ("shell::issue252_ranges_n2_hidden_cell_edits_and_atomic_refusal", n2_hidden_cells),
         ("shell::issue252_ranges_n3_a_sheet_is_added_before_the_active_one_with_a_free_name", n3_added_place_and_name),
         ("shell::issue252_ranges_n4_a_sheet_is_added_beside_the_one_named", n4_added_beside),
         ("shell::issue252_ranges_h1_what_the_book_cannot_take_is_refused", h1_refused),
@@ -53,6 +53,7 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
         ("shell::issue252_ranges_p1_a_held_range_follows_its_cells", p1_held_ranges),
         ("shell::issue252_ranges_p2_for_each_over_rows_deleted_on_the_way", p2_for_each_deleting),
         ("shell::issue252_ranges_j1_sort_and_autofill_preserve_formulas", j1_sort_autofill),
+        ("shell::issue252_ranges_j7_hidden_save", j7_hidden_save),
         ("shell::issue252_ranges_j6_readonly_xlsx", j6_readonly_xlsx),
         ("shell::issue252_ranges_j5_visibility", j5_visibility),
         ("shell::issue252_ranges_j4_locked", j4_locked),
@@ -500,8 +501,8 @@ fn n1_number_counts_hidden() {
     }
 }
 
-/// N2: a hidden sheet is read; a change of it is refused and nothing of the macro is put in the book, what was before it neither.
-fn n2_hidden_not_changed() {
+/// N2: hidden cell edits persist without exposing the sheet. Unsupported changes roll back the whole batch.
+fn n2_hidden_cells() {
     let rt = runtime();
     let changes = [
         "Range(\"C1\").Value = 1",
@@ -526,6 +527,25 @@ fn n2_hidden_not_changed() {
         for sheet in ["\"Secret\"".to_owned(), by_number.to_string()] {
             for change in changes {
                 let result = run(&mut s, &rt, &format!("    Worksheets(\"Data\").Range(\"C1\").Value = Worksheets({sheet}).Range(\"A1\").Value\n    Worksheets({sheet}).{change}"));
+                if file != "very-hidden-first" && matches!(change, "Range(\"C1\").Value = 1" | "Range(\"C1\").Formula = \"=1+1\"" | "Range(\"A1\").ClearContents") {
+                    result.expect(change);
+                    let mut expected = before.clone();
+                    expected.get_mut("Data").unwrap().insert((0, 2), text("Secret"));
+                    let secret = expected.get_mut("Secret").unwrap();
+                    if change.ends_with("ClearContents") {
+                        secret.remove(&(0, 0));
+                    } else if change.contains("Formula") {
+                        secret.insert((0, 2), formula_cell(&CellValue::Number(2.), "1+1"));
+                    } else {
+                        secret.insert((0, 2), number(1.));
+                    }
+                    assert_eq!(book(&mut s), expected);
+                    assert_eq!(order(&mut s), sheets);
+                    assert_eq!(undo_steps(&mut s), steps + 1);
+                    undo(&mut s);
+                    assert_eq!(book(&mut s), before);
+                    continue;
+                }
                 assert!(result.is_err(), "N2 {file} Worksheets({sheet}).{change}: refused");
                 assert_eq!(book(&mut s), before, "N2 {file} Worksheets({sheet}).{change}: nothing changes");
                 assert_eq!(order(&mut s), sheets, "N2 {file} Worksheets({sheet}).{change}: the sheets stay");
@@ -1033,8 +1053,19 @@ fn k1_code_name() {
     expected.get_mut("Data").unwrap().insert((0, 2), text("Secret"));
     expected.get_mut("Summary").unwrap().insert((0, 2), number(2.0));
     assert_eq!(book(&mut s), expected, "K1 code-names-hidden");
-    assert!(run(&mut s, &rt, "    Sheet3.Range(\"C2\").Value = 1\n    Sheet1.Range(\"C1\").Value = 1").is_err(), "K1: the hidden sheet is not written");
-    assert_eq!(book(&mut s), expected, "K1 code-names-hidden: nothing changes");
+    run(&mut s, &rt, r#"    Sheet3.Range("C2").Value = 1
+    Sheet1.Range("C1").Value = 1
+    If Sheet1.Visible <> 0 Then Err.Raise 5"#).expect("K1 hidden worksheet by code name");
+    let mut changed = expected.clone();
+    changed.get_mut("Data").unwrap().insert((1, 2), number(1.));
+    changed.get_mut("Secret").unwrap().insert((0, 2), number(1.));
+    assert_eq!(book(&mut s), changed);
+    undo(&mut s);
+    assert_eq!(book(&mut s), expected);
+    let failed = run(&mut s, &rt, r#"    Sheet1.Range("C1").Value = 3
+    Sheet1.Activate"#);
+    assert!(is_1004(&failed));
+    assert_eq!(book(&mut s), expected, "K1 failed activation rolls back the hidden edit");
 
     drop(s);
     let mut s = Scenario::new_document(ibis_formats::Kind::Workbook);
@@ -1344,4 +1375,27 @@ fn j6_readonly_xlsx() {
         assert!(result.is_err());
         assert_eq!(book(&mut s), before);
     }
+}
+
+fn j7_hidden_save() {
+    let mut s = open("hidden-middle");
+    let rt = runtime();
+    let before = book(&mut s);
+    let check = r#"    If Worksheets("Secret").Visible <> 0 Then Err.Raise 5
+    If ActiveSheet.Name <> "Data" Then Err.Raise 5"#;
+    run(&mut s, &rt, &format!(r#"    Worksheets("Secret").Range("D1").Value2 = 12
+    Worksheets("Secret").Range("E1").Formula = "=D1+1"
+    Worksheets("Secret").Range("B2").ClearContents
+{check}"#)).unwrap();
+    let mut expected = before;
+    let cells = expected.get_mut("Secret").unwrap();
+    cells.insert((0, 3), number(12.));
+    cells.insert((0, 4), formula_cell(&CellValue::Number(13.), "D1+1"));
+    cells.remove(&(1, 1));
+    assert_eq!(book(&mut s), expected);
+    s.save_as("hidden-cells.xlsx");
+    s.reload_saved();
+    s.settle();
+    run(&mut s, &rt, check).unwrap();
+    assert_eq!(book(&mut s), expected);
 }

@@ -275,7 +275,7 @@ impl ExcelHost {
         }
     }
 
-    /// A hidden sheet of the editor's workbook is read only: the editor has no command for one (#252).
+    /// Only cell edits that can acquire an internal slide in the atomic batch may target a hidden sheet.
     fn ensure_shown(&self, wb: usize, sheet: usize) -> Result<(), HostError> {
         match self.workbooks.get(wb).filter(|b| b.applied_by_editor).and_then(|b| b.sheets.get(sheet)) {
             Some(s) if s.visible != -1 => Err(HostError::new(1004, format!("The sheet '{}' is hidden: a macro cannot change a hidden sheet yet", s.name))),
@@ -1086,12 +1086,40 @@ impl ExcelHost {
         Ok(Some(self.alloc(Obj::Workbook(idx))?))
     }
 
+    /// A cell command needs a slide. Materialize it inside the same atomic batch and
+    /// put it back before any observer, VBA statement or undo step can see it.
+    /// A very hidden sheet cannot be restored by the binary HideSheet command.
+    fn needs_hidden_slide(&self, rect: RangeRect) -> bool {
+        let book = &self.workbooks[rect.wb];
+        let sheet = &book.sheets[rect.sheet];
+        rect.wb == 0 && book.applied_by_editor && !book.read_only && sheet.visible == 0
+            && !sheet.protected && !sheet.other && !sheet.unread
+    }
+
+    fn edit_hidden_cells<T>(&mut self, rect: RangeRect, edit: impl FnOnce(&mut Self) -> Result<T, HostError>) -> Result<T, HostError> {
+        let name = self.sheet_name(rect.wb, rect.sheet);
+        let start = self.mutations.len();
+        self.mutations.push(HostMutation::SetSheetHidden { sheet: name.clone(), hidden: false });
+        self.workbooks[rect.wb].sheets[rect.sheet].visible = -1;
+        let result = edit(self);
+        self.workbooks[rect.wb].sheets[rect.sheet].visible = 0;
+        if self.mutations.len() == start + 1 {
+            self.mutations.truncate(start);
+        } else {
+            self.mutations.push(HostMutation::SetSheetHidden { sheet: name, hidden: true });
+        }
+        result
+    }
+
     fn range_member(
         &mut self,
         rect: RangeRect,
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if name == "clearcontents" && self.needs_hidden_slide(rect) {
+            return self.edit_hidden_cells(rect, |host| host.range_member(rect, name, args));
+        }
         let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
         match name {
             "value" | "value2" => {
@@ -1603,6 +1631,9 @@ impl ExcelHost {
         name: &str,
         value: Value,
     ) -> Result<(), HostError> {
+        if matches!(name, "value" | "value2" | "formula" | "formula2" | "formulalocal") && self.needs_hidden_slide(rect) {
+            return self.edit_hidden_cells(rect, |host| host.set_range_member(rect, name, value));
+        }
         let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
         match name {
             "value" | "value2" => {
