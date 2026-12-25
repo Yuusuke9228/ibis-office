@@ -972,9 +972,8 @@ impl ExcelHost {
         Ok(res)
     }
 
-    /// `Workbooks.Open` (`text` false) or `Workbooks.OpenText` of a text file (#252, `text_open.rs`): the file is read in the sandbox's folder,
-    /// and the book it makes is added and active. A file that is not there, or a code page Excel refuses, is error 1004 and adds no book.
-    fn open_text_file(&mut self, text: bool, args: &[Value]) -> Result<Option<Value>, HostError> {
+    /// Import text or request a read-only sibling XLSX snapshot. Make it active only after decoding succeeds.
+    fn open_file_as_workbook(&mut self, text: bool, args: &[Value]) -> Result<Option<Value>, HostError> {
         use crate::text_open::{Split, TextImport, open_coding, open_text_coding};
         let given = |i: usize| args.get(i).filter(|v| !matches!(v, Value::Missing | Value::Empty));
         let int = |i: usize| -> Result<Option<i32>, HostError> { given(i).map(value_to_i32).transpose() };
@@ -993,8 +992,42 @@ impl ExcelHost {
             }
         };
         let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        // A workbook file is not read here (the DLL has no reader of the book formats): error 1004, not its bytes as text.
-        let not_text = || HostError::new(1004, format!("Workbooks.Open of '{file}': only text files are opened by a macro"));
+        // Only explicit read-only imports of a sibling workbook use the host reader.
+        // Keep the wider text-file policy separate and never pass a path to the callback.
+        if !text && extension == "xlsx" && flag(2) {
+            use std::io::Read;
+            if int(1)?.unwrap_or(0) != 0 || (3..args.len()).any(|i| given(i).is_some()) {
+                return Err(HostError::new(1004, "Unsupported XLSX open options"));
+            }
+            let input = sandbox::resolve_sandbox_file(&self.sandbox_config, &file, false)?;
+            let failed = || HostError::new(1004, "Cannot decode this read-only XLSX workbook");
+            let name = input.file_name().and_then(|n| n.to_str()).ok_or_else(failed)?;
+            if self.workbooks.iter().enumerate().any(|(i, b)| !self.closed.contains(&i) && b.name.eq_ignore_ascii_case(name)) {
+                return Err(HostError::new(1004, "A workbook with that name is already open"));
+            }
+            let handle = std::fs::File::open(&input).map_err(|_| HostError::new(1004, "Cannot read this XLSX file"))?;
+            let limit = 16 * 1024 * 1024;
+            let meta = handle.metadata().map_err(|_| failed())?;
+            if !meta.is_file() || meta.len() > limit { return Err(failed()); }
+            let mut bytes = Vec::new();
+            handle.take(limit + 1).read_to_end(&mut bytes).map_err(|_| failed())?;
+            if bytes.len() as u64 > limit { return Err(failed()); }
+            let Some((ibis_vba_abi::IBIS_VBA_OK, snapshot)) = self.host_vtable.invoke(ibis_vba_abi::HOST_OP_READ_XLSX, &bytes) else {
+                return Err(failed());
+            };
+            let mut book: WorkbookSnapshot = serde_json::from_slice(&snapshot).map_err(|_| HostError::new(1004, "Invalid workbook snapshot"))?;
+            if book.active_sheet >= book.sheets.len() { return Err(failed()); }
+            book.read_only = true;
+            book.name = name.to_owned();
+            book.path = Some(input.to_string_lossy().into_owned());
+            let index = self.workbooks.len();
+            let result = self.alloc(Obj::Workbook(index))?;
+            self.workbooks.push(book);
+            self.active_wb = index;
+            return Ok(Some(result));
+        }
+        // Never fall through to the more permissive text reader for other workbook requests.
+        let not_text = || HostError::new(1004, format!("Workbooks.Open of '{file}': expected text or a sibling .xlsx with ReadOnly:=True"));
         if self.sandbox_config.book_extensions.contains(&extension) {
             return Err(not_text());
         }
@@ -2754,7 +2787,7 @@ impl Host for ExcelHost {
             },
             Obj::Workbooks => match name {
                 "count" => Ok(Some(Value::Long((self.workbooks.len() - self.closed.len()) as i32))),
-                "open" | "opentext" => self.open_text_file(name == "opentext", arguments),
+                "open" | "opentext" => self.open_file_as_workbook(name == "opentext", arguments),
                 "item" => self.default_member(object, arguments),
                 "add" => {
                     let idx = self.workbooks.len();

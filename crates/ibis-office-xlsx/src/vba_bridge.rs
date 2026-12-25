@@ -1027,6 +1027,50 @@ fn vec_into_host_buf(mut bytes: Vec<u8>) -> IbisVbaBuf {
     IbisVbaBuf { ptr, len, cap }
 }
 
+/// Decode only data. Do not attach a tab, run workbook events or grant trust.
+fn read_xlsx_snapshot(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() > 16 * 1024 * 1024 || !bytes.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let opened = ibis_formats::open(bytes.to_vec()).ok()?;
+    if opened.source.workbook_vba_part().ok()?.is_some() { return None; }
+    let pres = &opened.presentation;
+    let wb = pres.workbook.as_deref()?;
+    let active = wb.sheets.iter().position(|s| !s.other && s.slide.is_some())?;
+    let mut sheets = Vec::new();
+    let mut count = 0usize;
+    for tab in &wb.sheets {
+        let data = tab.slide.and_then(|id| pres.slide(id)).and_then(|slide| {
+            slide.shapes.iter().find_map(|shape| match &shape.kind {
+                ShapeKind::Sheet(sheet) => Some(sheet.as_ref()),
+                _ => None,
+            })
+        }).or(tab.hidden.as_deref());
+        let mut entry = if let Some(sheet) = data {
+            count = count.checked_add(sheet.cells.len())?;
+            if count > 65_536 { return None; }
+            snapshot_sheet(&tab.name, sheet)
+        } else {
+            json!({"name": tab.name, "unread": true})
+        };
+        entry["visible"] = match tab.state {
+            SheetState::Visible => json!(-1),
+            SheetState::Hidden => json!(0),
+            SheetState::VeryHidden => json!(2),
+        };
+        entry["other"] = tab.other.into();
+        sheets.push(entry);
+    }
+    let names: Vec<_> = wb.names.iter().map(|n| json!({
+        "name": n.name,
+        "refers_to": format!("={}", n.formula.trim_start_matches('=')),
+        "scope_sheet": n.sheet.and_then(|idx| wb.sheets.get(idx)).map(|s| &s.name),
+    })).collect();
+    serde_json::to_vec(&json!({
+        "name": "", "read_only": true, "active_sheet": active, "sheets": sheets, "defined_names": names
+    })).ok()
+}
+
 extern "C" fn host_callback_trampoline(
     user_data: *mut c_void,
     op: u32,
@@ -1057,6 +1101,10 @@ extern "C" fn host_callback_trampoline(
                     Some(String::from_utf8_lossy(req).into_owned());
                 (IBIS_VBA_OK, Vec::new())
             }
+            ibis_vba_abi::HOST_OP_READ_XLSX => match read_xlsx_snapshot(req) {
+                Some(snapshot) => (IBIS_VBA_OK, snapshot),
+                None => (IBIS_VBA_ERR_HOST, Vec::new()),
+            },
             HOST_OP_MEASURE_TEXT => match measure_text(req) {
                 Some(answer) => (IBIS_VBA_OK, answer),
                 None => (IBIS_VBA_ERR_HOST, b"bad measure request".to_vec()),

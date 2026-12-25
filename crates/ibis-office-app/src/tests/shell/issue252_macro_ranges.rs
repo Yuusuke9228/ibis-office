@@ -53,6 +53,7 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
         ("shell::issue252_ranges_p1_a_held_range_follows_its_cells", p1_held_ranges),
         ("shell::issue252_ranges_p2_for_each_over_rows_deleted_on_the_way", p2_for_each_deleting),
         ("shell::issue252_ranges_j1_sort_and_autofill_preserve_formulas", j1_sort_autofill),
+        ("shell::issue252_ranges_j6_readonly_xlsx", j6_readonly_xlsx),
         ("shell::issue252_ranges_j5_visibility", j5_visibility),
         ("shell::issue252_ranges_j4_locked", j4_locked),
         ("shell::issue252_ranges_j3_matrix_and_paste", j3_matrix_and_paste),
@@ -1311,4 +1312,36 @@ fn j5_visibility() {
     s.reload_saved();
     s.settle();
     assert_eq!(book(&mut s)["Data"][&(1, 2)], number(7.));
+}
+
+fn j6_readonly_xlsx() {
+    let mut s = open("plain");
+    let sibling = ibis_office_shell::scenario::repo_root().join(DIR).join("hidden-first.xlsx");
+    std::fs::copy(sibling, s.dir().join("hidden-first.xlsx")).unwrap();
+    std::fs::write(s.dir().join("broken.xlsx"), b"PK\x03\x04invalid").unwrap();
+    let rt = runtime();
+    let before = book(&mut s);
+    run(&mut s, &rt, r#"    Dim other As Object
+    Set other = Workbooks.Open(Filename:="hidden-first.xlsx", ReadOnly:=True, UpdateLinks:=0)
+    If Not other.ReadOnly Then Err.Raise 5
+    If Workbooks.Count <> 2 Then Err.Raise 5
+    If ActiveWorkbook.Name <> "hidden-first.xlsx" Then Err.Raise 5
+    ThisWorkbook.Worksheets("Data").Range("C1").Value = other.Worksheets("Secret").Range("A1").Value
+    On Error Resume Next
+    other.Worksheets("Summary").Range("A1").Value = 7
+    ThisWorkbook.Worksheets("Data").Range("C2").Value = Err.Number
+    On Error GoTo 0
+    other.Close False
+    If Workbooks.Count <> 1 Then Err.Raise 5"#).unwrap();
+    let mut expected = before.clone();
+    expected.get_mut("Data").unwrap().insert((0, 2), text("Secret"));
+    expected.get_mut("Data").unwrap().insert((1, 2), number(1004.));
+    assert_eq!(book(&mut s), expected);
+    undo(&mut s);
+    assert_eq!(book(&mut s), before);
+    for file in ["../plain.xlsx", "missing.xlsx", "broken.xlsx", "plain.xlsx"] {
+        let result = run(&mut s, &rt, &format!("    Range(\"A1\").Value = 0\n    Workbooks.Open \"{file}\", , True"));
+        assert!(result.is_err());
+        assert_eq!(book(&mut s), before);
+    }
 }

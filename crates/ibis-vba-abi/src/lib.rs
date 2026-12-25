@@ -99,6 +99,8 @@ pub const HOST_OP_REQUEST_EXTERNAL_ADODB: u32 = 103;
 /// Measure texts in a font (`Range.Text`, GitHub #252: the DLL has no fonts). Request: `{"font", "size", "bold", "texts"}`; answer:
 /// `{"widths", "padding"}`, the widths of the texts and the padding of a cell in its column, in pixels of a 96 dpi screen.
 pub const HOST_OP_MEASURE_TEXT: u32 = 104;
+/// Decode a sandbox-approved XLSX byte buffer as a read-only snapshot. No paths or macros.
+pub const HOST_OP_READ_XLSX: u32 = 105;
 /// Test-only op: deliberately panics inside the dynamic library to verify `catch_unwind` isolation (T05).
 pub const OP_TEST_PANIC: u32 = 0x7FFF_0001;
 /// Test-only op: allocates a deterministic buffer of `u32 LE` length (up to 16 MiB) to verify
