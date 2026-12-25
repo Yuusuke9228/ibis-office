@@ -2302,7 +2302,12 @@ impl ExcelHost {
                 right >= c1 && top <= r2 && bottom >= r1
             }
         };
-        if sh.merged.iter().any(|&(a, b, c, d)| overlaps(a, b, c, d))
+        if sh.merged.iter().any(|&(a, b, c, d)| {
+            if !overlaps(a,b,c,d) { return false; }
+            let (start, end) = if down { (a,c) } else { (b,d) };
+            !affected(a,b) || !affected(c,d) || (insert && end >= limit-n)
+                || (!insert && start < at+n && end >= at+n)
+        })
             || sh.tables.iter().any(|t| overlaps(t.r1, t.c1, t.r2, t.c2))
             || sh.pivots.iter().any(|t| overlaps(t.r1, t.c1, t.r2, t.c2))
             || sh.cells.iter().any(|c| {
@@ -2315,6 +2320,20 @@ impl ExcelHost {
         {
             return Err(fail());
         }
+        sh.merged.retain_mut(|(a,b,c,d)| {
+            if !affected(*a,*b) { return true; }
+            let (start,end) = if down { (a,c) } else { (b,d) };
+            if insert {
+                *start += n;
+                *end += n;
+            } else if *start < at+n {
+                return false;
+            } else {
+                *start -= n;
+                *end -= n;
+            }
+            true
+        });
         sh.cells.retain_mut(|cell| {
             if !affected(cell.row, cell.col) {
                 return true;
@@ -3059,6 +3078,76 @@ impl Host for ExcelHost {
                 )),
             },
             Obj::Workbook(wb) => match name {
+                "updatelink" | "refreshall" => {
+                    use std::io::Read;
+                    let fail = || HostError::new(1004, "Cannot refresh this workbook link");
+                    if wb != 0 || self.workbooks[wb].read_only { return Err(fail()); }
+                    let all = name == "refreshall";
+                    if arguments.len() > if all { 0 } else { 2 } {
+                        return Err(HostError::new(450, "Wrong number of arguments"));
+                    }
+                    if let Some(v) = arguments.get(1) && !matches!(v, Value::Missing) && value_to_i32(v)? != 1 {
+                        return Err(fail());
+                    }
+                    let selected = match arguments.first() {
+                        Some(Value::Text(s)) => Some(s),
+                        None | Some(Value::Missing) => None,
+                        _ => return Err(fail()),
+                    };
+                    let mut links = Vec::new();
+                    let mut remaining = 16 * 1024 * 1024_u64;
+                    for (index,file) in self.workbooks[wb].external_names.iter().enumerate() {
+                        if selected.is_some_and(|s| !s.eq_ignore_ascii_case(file)) { continue; }
+                        if !file.to_ascii_lowercase().ends_with(".xlsx") || file.contains(['/', '\\', ':']) {
+                            return Err(fail());
+                        }
+                        let path = sandbox::resolve_sandbox_file(&self.sandbox_config, file, false)?;
+                        let input = std::fs::File::open(path).map_err(|_| fail())?;
+                        if !input.metadata().map_err(|_| fail())?.is_file() { return Err(fail()); }
+                        let mut data = Vec::new();
+                        input.take(remaining+1).read_to_end(&mut data).map_err(|_| fail())?;
+                        remaining = remaining.checked_sub(data.len() as u64).ok_or_else(fail)?;
+                        links.push(HostMutation::RefreshLink { index, data });
+                    }
+                    if selected.is_some() && links.is_empty() { return Err(HostError::new(1004, "Unknown workbook link")); }
+                    let mark = self.mutations.len();
+                    if !self.workbooks[wb].applied_by_editor { return Err(fail()); }
+                    let saved = self.workbooks[wb].sheets.clone();
+                    self.mutations.extend(links);
+                    if self.mutations.len() > mark {
+                        // Replay the entire pending batch so subsequent statements see recalculated cells.
+                        let preview = serde_json::to_vec(&self.mutations).ok()
+                            .and_then(|req| self.host_vtable.invoke(ibis_vba_abi::HOST_OP_PIVOT_PREVIEW, &req))
+                            .filter(|(status, _)| *status == ibis_vba_abi::IBIS_VBA_OK)
+                            .and_then(|(_,bytes)| serde_json::from_slice::<Vec<SheetSnapshot>>(&bytes).ok());
+                        let Some(updated) = preview else {
+                            self.mutations.truncate(mark);
+                            return Err(fail());
+                        };
+                        for sheet in updated {
+                            if let Some(tab) = self.workbooks[wb].sheets.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&sheet.name)) {
+                                tab.cells = sheet.cells;
+                            }
+                        }
+                    }
+                    if all {
+                        for (sheet,tab) in saved.iter().enumerate() {
+                            for index in 0..tab.pivots.len() {
+                                let result = self.alloc(Obj::PivotTable { wb, sheet, index })
+                                    .and_then(|o| match o {
+                                        Value::Object(h) => self.member(h, "refreshtable", &[]),
+                                        _ => Err(fail()),
+                                    });
+                                if let Err(e) = result {
+                                    self.mutations.truncate(mark);
+                                    self.workbooks[wb].sheets = saved;
+                                    return Err(e);
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(Value::Empty))
+                }
                 "name" => Ok(Some(Value::Text(self.workbooks[wb].name.clone()))),
                 "fullname" => Ok(Some(Value::Text(
                     self.workbooks[wb]
@@ -4175,7 +4264,13 @@ impl Host for ExcelHost {
                 "charttype" => {
                     self.ensure_sheet_structure_writable(wb, sheet)?;
                     let kind = value_to_i32(&value)?;
-                    if !matches!(kind, 51 | 57 | 4 | 5 | 1) {
+                    let added = self.mutations.iter().any(|m| matches!(m, HostMutation::AddChart { sheet: s, index: i, .. } if *i == index && *s == self.sheet_name(wb, sheet)));
+                    let supported = if added {
+                        matches!(kind, -4169 | -4151 | -4120 | -4102..=-4100 | -4098 | 1 | 4 | 5 | 15 | 51..=64 | 68 | 71 | 72 | 74 | 76..=79 | 82..=86 | 88..=91 | 113..=115 | 117..=123)
+                    } else {
+                        matches!(kind, 51..=53 | 57..=59 | 4 | 5 | 1 | 76 | -4120 | -4169 | 72 | 15)
+                    };
+                    if !supported {
                         return Err(HostError::new(1004, "Unsupported chart type"));
                     }
                     self.workbooks[wb].sheets[sheet].charts[index].chart_type = kind;
@@ -4858,6 +4953,52 @@ fn excel_constant(name: &str) -> Option<i32> {
         "xlsheetvisible" => -1,
         "xlsheethidden" => 0,
         "xlsheetveryhidden" => 2,
+        "xlcolumnstacked" => 52,
+        "xlcolumnstacked100" => 53,
+        "xl3dcolumnclustered" => 54,
+        "xl3dcolumnstacked" => 55,
+        "xl3dcolumnstacked100" => 56,
+        "xl3dcolumn" => -4100,
+        "xlbarstacked" => 58,
+        "xlbarstacked100" => 59,
+        "xl3dbarclustered" => 60,
+        "xl3dbarstacked" => 61,
+        "xl3dbarstacked100" => 62,
+        "xllinestacked" => 63,
+        "xllinestacked100" => 64,
+        "xl3dline" => -4101,
+        "xlareastacked" => 76,
+        "xlareastacked100" => 77,
+        "xl3darea" => -4098,
+        "xl3dareastacked" => 78,
+        "xl3dareastacked100" => 79,
+        "xl3dpie" => -4102,
+        "xldoughnut" => -4120,
+        "xlxyscattersmooth" => 72,
+        "xlxyscatterlines" => 74,
+        "xlbubble" => 15,
+        "xlradar" => -4151,
+        "xlradarfilled" => 82,
+        "xlpieofpie" => 68,
+        "xlbarofpie" => 71,
+        "xlstockhlc" => 88,
+        "xlstockohlc" => 89,
+        "xlstockvhlc" => 90,
+        "xlstockvohlc" => 91,
+        "xlsurface" => 83,
+        "xlsurfacewireframe" => 84,
+        "xlsurfacetopview" => 85,
+        "xlsurfacetopviewwireframe" => 86,
+        "xlcombocolumnclusteredline" => 113,
+        "xlcombocolumnclusteredlinesecondaryaxis" => 114,
+        "xlcomboareastackedcolumnclustered" => 115,
+        "xlwaterfall" => 119,
+        "xlhistogram" => 118,
+        "xlpareto" => 122,
+        "xlfunnel" => 123,
+        "xlboxwhisker" => 121,
+        "xltreemap" => 117,
+        "xlsunburst" => 120,
         "xlcolumnclustered" => 51,
         "xlline" => 4,
         "xlpie" => 5,

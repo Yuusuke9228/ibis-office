@@ -551,7 +551,7 @@ pub(crate) fn chart_ex_with(kind: NewChartKind, cells: &ExCells, subtotals: bool
             "<cx:axis id=\"0\"><cx:catScaling gapWidth=\"0.5\"/><cx:tickLabels/></cx:axis><cx:axis id=\"1\"><cx:valScaling/><cx:majorGridlines/><cx:tickLabels/></cx:axis>".to_string(),
         ),
         NewChartKind::Pareto => (
-            format!("<cx:series layoutId=\"clusteredColumn\" uniqueId=\"{{00000000-0000-4000-8000-000000000001}}\">{series_name}<cx:dataId val=\"0\"/><cx:axisId val=\"1\"/></cx:series><cx:series layoutId=\"paretoLine\" ownerIdx=\"0\" uniqueId=\"{{00000000-0000-4000-8000-000000000002}}\"><cx:axisId val=\"2\"/></cx:series>"),
+            format!("<cx:series layoutId=\"clusteredColumn\" uniqueId=\"{{00000000-0000-4000-8000-000000000001}}\">{series_name}<cx:dataId val=\"0\"/><cx:layoutPr><cx:aggregation/></cx:layoutPr><cx:axisId val=\"1\"/></cx:series><cx:series layoutId=\"paretoLine\" ownerIdx=\"0\" uniqueId=\"{{00000000-0000-4000-8000-000000000002}}\"><cx:axisId val=\"2\"/></cx:series>"),
             "<cx:axis id=\"0\"><cx:catScaling gapWidth=\"0.5\"/><cx:tickLabels/></cx:axis><cx:axis id=\"1\"><cx:valScaling/><cx:majorGridlines/><cx:tickLabels/></cx:axis><cx:axis id=\"2\"><cx:valScaling max=\"1\" min=\"0\"/><cx:units unit=\"percentage\"/><cx:tickLabels/></cx:axis>".to_string(),
         ),
         NewChartKind::Funnel => (
@@ -812,7 +812,8 @@ fn surface_chart_xml(book_rel: &str, kind: NewChartKind) -> String {
     let view3d = if is_3d {
         "<c:view3D><c:rotX val=\"30\"/><c:rotY val=\"30\"/><c:rAngAx val=\"1\"/></c:view3D>"
     } else {
-        ""
+        // Excel determines the top view from camera rotation even for surfaceChart.
+        "<c:view3D><c:rotX val=\"90\"/><c:rotY val=\"0\"/><c:rAngAx val=\"0\"/><c:perspective val=\"0\"/></c:view3D>"
     };
     let grid = "<c:majorGridlines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"tx1\"><a:lumMod val=\"15000\"/><a:lumOff val=\"85000\"/></a:schemeClr></a:solidFill></a:ln></c:spPr></c:majorGridlines>";
     let axis_line = "<c:spPr><a:noFill/><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"tx1\"><a:lumMod val=\"15000\"/><a:lumOff val=\"85000\"/></a:schemeClr></a:solidFill></a:ln></c:spPr>";
@@ -885,11 +886,11 @@ fn combo_chart_xml(book_rel: &str, kind: NewChartKind) -> String {
             let bar_series = format!("{}{}", make_bar_ser(0), make_bar_ser(1));
             let line_series = make_line_ser(2);
             let bar_group = format!("<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>{bar_series}<c:gapWidth val=\"219\"/><c:overlap val=\"-27\"/><c:axId val=\"100000001\"/><c:axId val=\"100000002\"/></c:barChart>");
-            let line_group = format!("<c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>{line_series}<c:marker val=\"1\"/><c:axId val=\"100000001\"/><c:axId val=\"100000003\"/></c:lineChart>");
+            let line_group = format!("<c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>{line_series}<c:marker val=\"1\"/><c:axId val=\"100000004\"/><c:axId val=\"100000003\"/></c:lineChart>");
             let axes = format!(
                 "<c:catAx><c:axId val=\"100000001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>{axis_line}{text}<c:crossAx val=\"100000002\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/></c:catAx>\
 <c:valAx><c:axId val=\"100000002\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"l\"/>{grid}<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>{no_line}{text}<c:crossAx val=\"100000001\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/></c:valAx>\
-<c:valAx><c:axId val=\"100000003\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"r\"/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>{no_line}{text}<c:crossAx val=\"100000001\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/></c:valAx>"
+<c:valAx><c:axId val=\"100000003\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"r\"/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>{no_line}{text}<c:crossAx val=\"100000004\"/><c:crosses val=\"max\"/><c:crossBetween val=\"between\"/></c:valAx><c:catAx><c:axId val=\"100000004\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"1\"/><c:axPos val=\"b\"/><c:tickLblPos val=\"none\"/><c:crossAx val=\"100000003\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/></c:catAx>"
             );
             (format!("{bar_group}{line_group}"), axes)
         }

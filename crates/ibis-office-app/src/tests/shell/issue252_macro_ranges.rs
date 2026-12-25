@@ -86,7 +86,76 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
     if std::env::var_os("IBIS_NATIVE_252").is_some() {
         cases.push(("shell::issue252_native252", native252));
     }
+    if std::env::var_os("IBIS_LINK_252").is_some() {
+        cases.push(("shell::issue252_links252", links252));
+    }
+    cases.push(("shell::issue252_chart_catalog", chart_catalog));
     cases
+}
+
+fn chart_catalog() {
+    let rt = runtime();
+    let mut s = open("plain");
+    let mut body = String::from("    Dim co As Object\n");
+    for row in 1..=5 {
+        for (col, value) in [('A', row), ('B', 10), ('C', 16), ('D', 8), ('E', 12), ('F', 10)] {
+            body.push_str(&format!("    Range(\"{col}{row}\").Value = {value}\n"));
+        }
+    }
+    for row in 1..=5 {
+        body.push_str(&format!("    Range(\"G{row}\").Value = \"Item{row}\"\n    Range(\"H{row}\").Value = {row} * {row}\n"));
+    }
+    let kinds = [
+        51,52,53,54,55,56,-4100,57,58,59,60,61,62,4,63,64,-4101,1,76,77,
+        -4098,78,79,5,-4102,-4120,-4169,72,74,15,-4151,82,68,71,88,89,90,91,
+        83,84,85,86,113,114,115,119,118,122,123,121,117,120,
+    ];
+    for (n, kind) in kinds.iter().enumerate() {
+        let end = match kind {
+            88 => 'D',
+            89 | 90 => 'E',
+            91 => 'F',
+            15 | 83..=86 | 113..=115 => 'C',
+            _ => 'B',
+        };
+        let range = if matches!(kind, 117 | 120 | 123 | 119 | 122 | 121) { "G1:H5".to_string() } else { format!("A1:{end}5") };
+        body.push_str(&format!(
+            "    Set co = ActiveSheet.ChartObjects.Add(10,{},260,160)\n    co.Chart.ChartType = {kind}\n    co.Chart.SetSourceData Range(\"{range}\")\n",
+            20 + n * 180
+        ));
+    }
+    run(&mut s, &rt, &body).unwrap();
+    s.save_as("catalog.xlsx");
+    s.reload_saved();
+    s.settle();
+    run(&mut s, &rt, "    If ActiveSheet.ChartObjects.Count <> 52 Then Err.Raise 51").unwrap();
+}
+
+fn links252() {
+    let dir = std::path::PathBuf::from(std::env::var_os("IBIS_LINK_252").unwrap());
+    let rt = runtime();
+    let mut s = Scenario::open(dir.join("linked252.xlsx").to_str().unwrap());
+    std::fs::copy(dir.join("peer252.xlsx"), s.dir().join("peer252.xlsx")).unwrap();
+    s.settle();
+    s.with(|e, _| {
+        let wb = e.presentation().workbook.as_ref().unwrap();
+        assert_eq!(wb.external_books.len(), 1);
+        assert_eq!(wb.external_books[0].name, "peer252.xlsx");
+    });
+    let before = book(&mut s);
+    run(&mut s, &rt, r#"    ThisWorkbook.UpdateLink "peer252.xlsx", 1
+    If Range("A1").Value <> 22 Then Err.Raise 14"#).unwrap();
+    let after = book(&mut s);
+    assert_ne!(before, after);
+    run(&mut s, &rt, "    If Range(\"A1\").Value <> 22 Then Err.Raise 13").unwrap();
+    undo(&mut s);
+    assert_eq!(book(&mut s), before);
+    run(&mut s, &rt, "    ThisWorkbook.RefreshAll").unwrap();
+    assert_eq!(book(&mut s), after);
+    s.save_as("link-result.xlsx");
+    s.reload_saved();
+    s.settle();
+    assert_eq!(book(&mut s), after);
 }
 
 type Cells = BTreeMap<(u32, u32), String>;
@@ -1526,6 +1595,16 @@ fn b5_chart() {
     s.reload_saved();
     s.settle();
     run(&mut s, &rt, verify).unwrap();
+    drop(s);
+    let mut extra = open("plain");
+    run(&mut extra, &rt, r#"    Dim co As Object
+    Set co = ActiveSheet.ChartObjects.Add(20,20,300,180)
+    co.Chart.SetSourceData Range("A1:B2")
+    co.Chart.ChartType = xlColumnStacked"#).unwrap();
+    extra.save_as("stacked.xlsx");
+    extra.reload_saved();
+    extra.settle();
+    run(&mut extra, &rt, "    If ActiveSheet.ChartObjects(1).Chart.ChartType <> 52 Then Err.Raise 19").unwrap();
 }
 
 /// Run with the two files created by scripts/compare-vba-252.ps1 in IBIS_NATIVE_252.
@@ -1549,6 +1628,11 @@ fn native252() {
     If Range("G2").Value <> 99 Then Err.Raise 12"#,
     )
     .unwrap();
+    run(&mut shifts, &rt, r#"    Range("A8:B8").Merge
+    Range("A6:B6").Insert Shift:=xlDown
+    If Not Range("A9").MergeCells Then Err.Raise 13
+    Range("A6:B6").Delete Shift:=xlUp
+    If Not Range("A8").MergeCells Then Err.Raise 14"#).unwrap();
     drop(shifts);
     let mut reference = open_file("result252b.xlsx");
     let expected = book(&mut reference);
@@ -1560,6 +1644,7 @@ fn native252() {
     ActiveSheet.ChartObjects(1).Chart.ChartTitle.Text = "After"
     Range("B2").Value = 5
     If Not ActiveSheet.PivotTables("Totals").RefreshTable Then Err.Raise 9
+    ThisWorkbook.RefreshAll
     If Range("K4").Value <> 12 Then Err.Raise 12"#;
     run(&mut s, &rt, body).unwrap();
     assert_eq!(book(&mut s), expected);

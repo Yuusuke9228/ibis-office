@@ -331,6 +331,7 @@ pub fn snapshot_from_editor(editor: &BaseEditor) -> Json {
         "active_sheet": active_sheet_idx,
         "selection": [sel_r1, sel_c1, sel_r2, sel_c2],
         "sheets": sheets_json,
+        "external_names": pres.workbook.as_ref().map(|w| w.external_books.iter().map(|b| &b.name).collect::<Vec<_>>()).unwrap_or_default(),
         "applied_by_editor": true,
         "code_names_unknown": matches!(codes, CodeNames::Unknown(_)),
         "file_code_names": match &codes {
@@ -545,19 +546,88 @@ fn name_scope(item: &Json, sheets: &[String]) -> Option<Option<usize>> {
     }
 }
 
+fn new_kind(id: i64) -> Result<ibis_formats::NewChartKind, String> {
+    use ibis_formats::NewChartKind as Kind;
+    Ok(match id {
+        51 => Kind::ClusteredColumn,
+        52 => Kind::StackedColumn,
+        53 => Kind::PercentStackedColumn,
+        54 => Kind::ClusteredColumn3D,
+        55 => Kind::StackedColumn3D,
+        56 => Kind::PercentStackedColumn3D,
+        -4100 => Kind::Column3D,
+        57 => Kind::ClusteredBar,
+        58 => Kind::StackedBar,
+        59 => Kind::PercentStackedBar,
+        60 => Kind::ClusteredBar3D,
+        61 => Kind::StackedBar3D,
+        62 => Kind::PercentStackedBar3D,
+        4 => Kind::Line,
+        63 => Kind::StackedLine,
+        64 => Kind::PercentStackedLine,
+        -4101 => Kind::Line3D,
+        1 => Kind::Area,
+        76 => Kind::StackedArea,
+        77 => Kind::PercentStackedArea,
+        -4098 => Kind::Area3D,
+        78 => Kind::StackedArea3D,
+        79 => Kind::PercentStackedArea3D,
+        5 => Kind::Pie,
+        -4102 => Kind::Pie3D,
+        -4120 => Kind::Doughnut,
+        -4169 => Kind::Scatter,
+        72 => Kind::ScatterSmooth,
+        74 => Kind::ScatterLines,
+        15 => Kind::Bubble,
+        -4151 => Kind::Radar,
+        82 => Kind::RadarFilled,
+        68 => Kind::PieOfPie,
+        71 => Kind::BarOfPie,
+        88 => Kind::StockHLC,
+        89 => Kind::StockOHLC,
+        90 => Kind::StockVHLC,
+        91 => Kind::StockVOHLC,
+        83 => Kind::Surface3D,
+        84 => Kind::Surface3DWireframe,
+        85 => Kind::Contour,
+        86 => Kind::ContourWireframe,
+        113 => Kind::ComboColumnLine,
+        114 => Kind::ComboColumnLineSecondaryAxis,
+        115 => Kind::ComboAreaColumn,
+        119 => Kind::Waterfall,
+        118 => Kind::Histogram,
+        122 => Kind::Pareto,
+        123 => Kind::Funnel,
+        121 => Kind::BoxWhisker,
+        117 => Kind::Treemap,
+        120 => Kind::Sunburst,
+        _ => return Err("Unsupported chart type".into()),
+    })
+}
+
 fn chart_number(chart: &ibis_doc_model::Chart) -> i32 {
-    use ibis_doc_model::ChartType;
-    match chart.groups.first().map(|g| &g.kind) {
-        Some(ChartType::Bar {
-            horizontal: false, ..
-        }) => 51,
-        Some(ChartType::Bar {
-            horizontal: true, ..
-        }) => 57,
-        Some(ChartType::Line) => 4,
-        Some(ChartType::Pie { .. }) => 5,
-        Some(ChartType::Area) => 1,
-        _ => 0,
+    use ibis_doc_model::{ChartType, Grouping, RadarStyle, OfPieKind};
+    let Some(g) = chart.groups.first() else { return 0 };
+    let d = g.three_d.is_some();
+    let offset = match g.grouping {
+        Grouping::Standard => 0,
+        Grouping::Stacked => 1,
+        Grouping::PercentStacked => 2,
+    };
+    match g.kind {
+        ChartType::Bar { horizontal, .. } => 51 + 6 * i32::from(horizontal) + 3 * i32::from(d) + offset,
+        ChartType::Line if d => -4101,
+        ChartType::Line => [4,63,64][offset as usize],
+        ChartType::Area if d => [-4098,78,79][offset as usize],
+        ChartType::Area => [1,76,77][offset as usize],
+        ChartType::Pie { .. } => if d { -4102 } else { 5 },
+        ChartType::Doughnut { .. } => -4120,
+        ChartType::Scatter { smooth } => if smooth { 72 } else { -4169 },
+        ChartType::Bubble { .. } => 15,
+        ChartType::Radar { style } => if style == Some(RadarStyle::Filled) { 82 } else { -4151 },
+        ChartType::OfPie { kind } => if kind == Some(OfPieKind::Bar) { 71 } else { 68 },
+        ChartType::Surface { is_3d, wireframe } => 83 + 2 * i32::from(!is_3d) + i32::from(wireframe),
+        ChartType::Stock { up_down_bars, .. } => 88 + i32::from(up_down_bars),
     }
 }
 
@@ -683,6 +753,14 @@ fn prepare_batch(
     for item in &items {
         let op = item.get("op").and_then(Json::as_str).unwrap_or("");
         match op {
+            "RefreshLink" => {
+                flush_edits(&mut pending_edits, &mut commands);
+                let index = item["index"].as_u64().ok_or("Invalid link")? as usize;
+                let book = pres.workbook.as_ref().and_then(|w| w.external_books.get(index)).ok_or("Unknown external workbook")?;
+                let data: Vec<u8> = serde_json::from_value(item["data"].clone()).map_err(|e| e.to_string())?;
+                let sheets = ibis_formats::refreshed_sheets(book, &data).map_err(|e| e.to_string())?;
+                commands.push(Command::Sheet(SheetCommand::RefreshExternalBook { index, sheets }));
+            }
             "SetCellValue" => {
                 let sname = item.get("sheet").and_then(Json::as_str).unwrap_or("");
                 let sid = resolve_sheet(sname, &sheet_ids)?;
@@ -943,7 +1021,6 @@ fn prepare_batch(
             }
             "AddChart" | "ChartTitle" | "ChartSource" | "ChartKind" | "RefreshPivot" => {
                 use crate::shell::chart_panel::{ChartPreset, chart_with_preset};
-                use ibis_formats::NewChartKind as Kind;
                 flush_edits(&mut pending_edits, &mut commands);
                 let work = preview.get_or_insert_with(|| pres.clone());
                 for cmd in &commands[replayed..] {
@@ -986,14 +1063,7 @@ fn prepare_batch(
                     let shape_id = ShapeId(next_id);
                     next_id += 1;
                     let source = source.ok_or("Missing chart source")?;
-                    let kind = match item["chart_type"].as_i64() {
-                        Some(51) => Kind::ClusteredColumn,
-                        Some(57) => Kind::ClusteredBar,
-                        Some(4) => Kind::Line,
-                        Some(5) => Kind::Pie,
-                        Some(1) => Kind::Area,
-                        _ => return Err("Unsupported chart type".into()),
-                    };
+                    let kind = new_kind(item["chart_type"].as_i64().ok_or("Invalid chart type")?)?;
                     let refs = if let Some(addr) = item["source_range"].as_str() {
                         let tab = ibis_formats::quote_sheet(name);
                         let (_, range) = ibis_formats::parse_ref(&format!("{tab}!{addr}"))
@@ -1004,7 +1074,7 @@ fn prepare_batch(
                     };
                     let shape = source
                         .new_sheet_chart(work, id, shape_id, frame, kind, refs)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| format!("Chart {kind:?}: {e}"))?;
                     commands.push(Command::InsertShape {
                         slide: id,
                         shapes: vec![(slide.shapes.len(), shape)],
@@ -1047,6 +1117,16 @@ fn prepare_batch(
                     } else if op == "ChartKind" {
                         let preset = match item["kind"].as_i64() {
                             Some(51) => ChartPreset::Column,
+                            Some(52) => ChartPreset::ColumnStacked,
+                            Some(53) => ChartPreset::ColumnPercent,
+                            Some(58) => ChartPreset::BarStacked,
+                            Some(59) => ChartPreset::BarPercent,
+                            Some(76) => ChartPreset::AreaStacked,
+                            Some(-4120) => ChartPreset::Doughnut,
+                            Some(-4169) => ChartPreset::Scatter,
+                            Some(72) => ChartPreset::ScatterSmooth,
+                            Some(15) => ChartPreset::Bubble,
+
                             Some(57) => ChartPreset::Bar,
                             Some(4) => ChartPreset::Line,
                             Some(5) => ChartPreset::Pie,
@@ -1055,14 +1135,7 @@ fn prepare_batch(
                         };
                         chart = chart_with_preset(chart, preset).map_err(str::to_owned)?;
                     } else {
-                        let kind = match chart_number(&chart) {
-                            51 => Kind::ClusteredColumn,
-                            57 => Kind::ClusteredBar,
-                            4 => Kind::Line,
-                            5 => Kind::Pie,
-                            1 => Kind::Area,
-                            _ => return Err("Unsupported chart data source".into()),
-                        };
+                        let kind = new_kind(i64::from(chart_number(&chart)))?;
                         let (r, c, end, last): (u32, u32, u32, u32) =
                             serde_json::from_value(item["range"].clone())
                                 .map_err(|e| e.to_string())?;
@@ -1329,10 +1402,11 @@ fn prepare_batch(
 fn pivot_preview(pres: &Presentation, bytes: &[u8]) -> Option<Vec<u8>> {
     let mut items: Vec<Json> = serde_json::from_slice(bytes).ok()?;
     let target = items.last()?;
-    if target["op"] != "RefreshPivot" {
+    let link = target["op"] == "RefreshLink";
+    if !link && target["op"] != "RefreshPivot" {
         return None;
     }
-    let name = target["sheet"].as_str()?.to_owned();
+    let name = target["sheet"].as_str().unwrap_or_default().to_owned();
     items.retain(|i| {
         !matches!(
             i["op"].as_str(),
@@ -1340,6 +1414,22 @@ fn pivot_preview(pres: &Presentation, bytes: &[u8]) -> Option<Vec<u8>> {
         )
     });
     let batch = prepare_batch(pres, None, items).ok()?;
+    if link {
+        let mut work = pres.clone();
+        for command in batch.commands {
+            work.apply(command).ok()?;
+        }
+        let mut result = Vec::new();
+        for (idx, slide) in work.slides.iter().enumerate() {
+            let (_, sheet_name) = sheet_place_and_name(&work, idx, slide.id);
+            for shape in &slide.shapes {
+                if let ShapeKind::Sheet(sheet) = &shape.kind {
+                    result.push(snapshot_sheet(&sheet_name, sheet));
+                }
+            }
+        }
+        return serde_json::to_vec(&result).ok();
+    }
     let Command::Sheet(SheetCommand::ReplaceSheet { replacement, .. }) = batch.commands.last()?
     else {
         return None;
@@ -1558,7 +1648,7 @@ pub fn run_macro_in_editor(
         .map_err(|e| VbaRunError::Apply(format!("serialize snapshot: {e}")))?;
 
     let mut cb_state = BridgeCallbackState {
-        pivot_book: editor
+        pivot_book: (editor.presentation().workbook.as_ref().is_some_and(|w| !w.external_books.is_empty()) || editor
             .presentation()
             .slides
             .iter()
@@ -1567,7 +1657,7 @@ pub fn run_macro_in_editor(
                     .shapes
                     .iter()
                     .any(|s| matches!(&s.kind,ShapeKind::Sheet(sh) if !sh.pivots.is_empty()))
-            })
+            }))
             .then(|| editor.presentation().clone()),
         snapshot_bytes,
         pending_batch: None,

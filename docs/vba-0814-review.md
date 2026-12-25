@@ -66,3 +66,40 @@ ranges, tables, arrays or pivots. It does not implement every CopyOrigin mode.
 Do not infer dynamic-array support, arbitrary chart types, pivot layout
 editing or external data refresh from these checks. The native oracle uses
 Excel Automation. It does not exercise the Windows ibisOffice GUI.
+
+## Workbook links, merged cells and chart tests
+
+Run `scripts/compare-vba-links-252.ps1 -OutputDirectory C:\temp\links252` in
+Windows PowerShell with an empty directory. Copy both files to a test directory.
+Set `IBIS_LINK_252` to its absolute path. With the matching runtime selected as
+above, run the scenarios filtered by `issue252_links252`, `issue252_native252`
+and `issue252_ranges_b`. The links case checks 6 → 22, including the value
+immediately after UpdateLink, undo, RefreshAll, save and reopen.
+
+The supported external data source is an existing workbook link to a sibling
+XLSX. Only the file name is used. The runtime applies the same sandbox as the
+read-only workbook importer and limits the total source bytes per call to
+16 MiB. No network or database credentials are requested. This does not
+implement ODBC, Power Query, web connections or arbitrary connection strings.
+Host callback 106 now also previews the link recalculation. Build the two
+components together. Merged cells entirely inside the moved band may move;
+a shift cutting a merge boundary or intersecting a table, array or pivot
+is still refused. This supersedes the earlier blanket merge restriction.
+
+For Windows ARM64 debug builds cross-linked with LLVM-MinGW, the test binary
+was linked with `-C link-arg=-Wl,--stack,33554432`. GPUI debug builds
+compile HLSL from the compile-time source directory. Provide the three HLSL
+files from the matching gpui-pre-windows checkout at that location on the
+test machine. This procedure does not test release packaging.
+
+Run `issue252_chart_catalog` with the ordinary range fixtures. Copy its saved
+`catalog.xlsx` into a disposable directory and run
+`./scripts/compare-vba-charts-252.ps1 -Workbook C:\temp\catalog.xlsx`
+in Windows PowerShell. It checks the Excel type of each of the 49 single
+chart examples and the series and axis groups of the three combinations.
+Use the collection order because some ChartEx objects return zero for Index.
+The test covers new embedded charts with suitable source data. Pareto and
+hierarchy charts use named categories. There are 52 creation templates here,
+not every XlChartType value. Conversion of existing charts uses the 14 editor
+presets. VBA type readback for combined, extended and some 3D variants is
+incomplete. These tests do not validate every series format or visual style.

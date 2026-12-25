@@ -306,6 +306,8 @@ fn default_visible() -> i32 {
 /// Complete workbook snapshot supplied by the host (or passed directly in standalone DLL tests).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkbookSnapshot {
+    #[serde(default)]
+    pub external_names: Vec<String>,
     pub name: String,
     #[serde(default)]
     pub path: Option<String>,
@@ -507,6 +509,7 @@ pub enum HostMutation {
         title: Option<String>,
         source_range: Option<String>,
     },
+    RefreshLink { index: usize, data: Vec<u8> },
     RefreshPivot {
         sheet: String,
         name: String,
