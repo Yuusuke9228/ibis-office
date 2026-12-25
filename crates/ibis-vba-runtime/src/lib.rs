@@ -18,6 +18,7 @@ mod msxml;
 mod native_declare;
 mod ovba_project;
 mod protocol;
+mod ado;
 mod sandbox;
 mod sqlite_schema;
 mod text_open;

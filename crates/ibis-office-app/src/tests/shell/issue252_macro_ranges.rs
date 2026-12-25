@@ -90,7 +90,73 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
         cases.push(("shell::issue252_links252", links252));
     }
     cases.push(("shell::issue252_chart_catalog", chart_catalog));
+    if std::env::var_os("IBIS_ADO_252").is_some() {
+        cases.push(("shell::issue252_ado252", ado252));
+    }
     cases
+}
+
+fn ado252() {
+    let dir = std::path::PathBuf::from(std::env::var_os("IBIS_ADO_252").unwrap());
+    let mut oracle = Scenario::open(dir.join("salesOut252.xlsx").to_str().unwrap());
+    oracle.settle();
+    let expected = book(&mut oracle);
+    drop(oracle);
+    let rt = runtime();
+    let mut s = open("plain");
+    let before = book(&mut s);
+    std::fs::copy(dir.join("sales252.xlsx"), s.dir().join("sales252.xlsx")).unwrap();
+    std::fs::copy(dir.join("sales252.sqlite"), s.dir().join("sales252.sqlite")).unwrap();
+    for (source, table) in [
+        (
+            r#"Provider=Microsoft.ACE.OLEDB.12.0;Data Source=sales252.xlsx;Extended Properties=""Excel 12.0 Xml;HDR=YES;IMEX=1"";"#,
+            "[Data$]",
+        ),
+        ("Data Source=sales252.sqlite", "Data"),
+    ] {
+        run(
+            &mut s,
+            &rt,
+            &format!(
+                r#"    Dim c As Object, rs As Object, n As Long
+    Set c = CreateObject("ADODB.Connection")
+    c.Open "{source}"
+    Set rs = c.Execute("SELECT Team, SUM(Amount) AS Total FROM {table} GROUP BY Team ORDER BY Team")
+    If rs.Fields.Count <> 2 Then Err.Raise 5
+    If rs.Fields(0).Value <> "North" Then Err.Raise 6
+    If rs.Fields("Total").Value <> 16 Then Err.Raise 7
+    n = Range("B2").CopyFromRecordset(rs)
+    If n <> 2 Then Err.Raise 8
+    If Not rs.EOF Then Err.Raise 9
+    rs.Close
+    rs.Open "SELECT Team FROM {table} ORDER BY Team", c, 3, 1
+    If rs.RecordCount <> 3 Then Err.Raise 10
+    Dim result As Variant
+    result = rs.GetRows(2)
+    If LBound(result, 1) <> 0 Then Err.Raise 15
+    If UBound(result, 2) <> 1 Then Err.Raise 16
+    If result(0, 0) <> "North" Then Err.Raise 17
+    rs.MoveLast
+    If rs.Fields(0).Value <> "South" Then Err.Raise 11
+    c.Close
+    If rs.State <> 0 Then Err.Raise 12"#
+            ),
+        )
+        .unwrap();
+        let actual = book(&mut s);
+        for key in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            assert_eq!(
+                actual["Data"][&key],
+                expected
+                    .values()
+                    .find_map(|cells| cells.get(&key))
+                    .unwrap()
+                    .clone()
+            );
+        }
+        undo(&mut s);
+        assert_eq!(book(&mut s), before);
+    }
 }
 
 fn chart_catalog() {

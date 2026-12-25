@@ -32,6 +32,27 @@ impl VbaArray {
         Some(array)
     }
 
+    /// ADO GetRows has zero-based field and record dimensions, in that order.
+    pub fn recordset(fields: usize, rows: &[Vec<Value>]) -> Option<Self> {
+        if fields == 0
+            || fields > i32::MAX as usize
+            || rows.len() > i32::MAX as usize
+            || rows.iter().any(|r| r.len() != fields)
+        {
+            return None;
+        }
+        let bounds = vec![(0, fields as i32 - 1), (0, rows.len() as i32 - 1)];
+        let mut array = Self::new(Type::Variant, bounds);
+        let mut values = BTreeMap::new();
+        for (record, row) in rows.iter().enumerate() {
+            for (field, item) in row.iter().enumerate() {
+                values.insert(vec![field as i32, record as i32], item.clone());
+            }
+        }
+        array.values = Rc::new(values);
+        Some(array)
+    }
+
     /// Inclusive lower and upper bounds in VBA dimension order.
     pub fn bounds(&self) -> &[(i32, i32)] {
         &self.bounds

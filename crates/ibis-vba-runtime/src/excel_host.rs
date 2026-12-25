@@ -1133,6 +1133,48 @@ impl ExcelHost {
         }
         let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
         match name {
+            "copyfromrecordset" => {
+                let Some(Value::Object(h)) = args.first() else {
+                    return Err(HostError::new(13, "Expected Recordset"));
+                };
+                let limit = |i| match args.get(i) {
+                    None | Some(Value::Missing) => Ok(usize::MAX),
+                    Some(v) => usize::try_from(value_to_i32(v)?)
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| HostError::new(1004, "Invalid copy size")),
+                };
+                let (rows, cols) = (limit(1)?, limit(2)?);
+                let values = self.sandbox_objects.copy_rows(*h, rows, cols, false)?;
+                let Some(first) = values.first() else {
+                    return Ok(Some(Value::Long(0)));
+                };
+                let end = r1 + values.len() as u32 - 1;
+                let last = c1 + first.len() as u32 - 1;
+                if end >= 1048576 || last >= 16384 {
+                    return Err(HostError::new(1004, "Recordset exceeds sheet"));
+                }
+                self.ensure_writable(wb, sheet, r1, c1, end, last)?;
+                for (r, row) in values.iter().enumerate() {
+                    for (col, v) in row.iter().enumerate() {
+                        let cell = if matches!(v, Value::Null) {
+                            CellValJson::Empty
+                        } else {
+                            vba_to_json(v)
+                        };
+                        self.set_cell_value_internal(
+                            wb,
+                            sheet,
+                            r1 + r as u32,
+                            c1 + col as u32,
+                            cell,
+                        );
+                    }
+                }
+                self.sandbox_objects.copy_rows(*h, rows, cols, true)?;
+                Ok(Some(Value::Long(values.len() as i32)))
+            }
+
             "value" | "value2" => {
                 if r1 == r2 && c1 == c2 {
                     return Ok(Some(json_to_vba(&self.get_cell_val(wb, sheet, r1, c1))));
@@ -4406,6 +4448,18 @@ impl Host for ExcelHost {
         object: ObjectHandle,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if matches!(
+            self.sandbox_objects.object_type(object),
+            Some("Field" | "Fields" | "Recordset")
+        ) {
+            return self.sandbox_objects.member(
+                &self.sandbox_config,
+                &self.host_vtable,
+                object,
+                "",
+                arguments,
+            );
+        }
         if let Some(res) = self.msxml_objects.member(object, "", arguments)? {
             return Ok(Some(res));
         }
@@ -4999,6 +5053,10 @@ fn excel_constant(name: &str) -> Option<i32> {
         "xlboxwhisker" => 121,
         "xltreemap" => 117,
         "xlsunburst" => 120,
+        "adopenstatic" => 3,
+        "adopenforwardonly" | "adstateclosed" => 0,
+        "adlockreadonly" | "adstateopen" | "adcmdtext" => 1,
+        "adgetrowsrest" => -1,
         "xlcolumnclustered" => 51,
         "xlline" => 4,
         "xlpie" => 5,

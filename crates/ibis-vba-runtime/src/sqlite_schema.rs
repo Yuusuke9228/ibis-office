@@ -91,7 +91,7 @@ fn inspect_sqlite_file(path: &Path) -> Result<SqliteCatalog, String> {
     Ok(SqliteCatalog { tables })
 }
 
-fn normalize_turso_path(path: &Path) -> Result<String, String> {
+pub(crate) fn normalize_turso_path(path: &Path) -> Result<String, String> {
     let raw = path
         .to_str()
         .ok_or_else(|| "SQLite path is not valid UTF-8".to_owned())?;

@@ -76,11 +76,12 @@ above, run the scenarios filtered by `issue252_links252`, `issue252_native252`
 and `issue252_ranges_b`. The links case checks 6 → 22, including the value
 immediately after UpdateLink, undo, RefreshAll, save and reopen.
 
-The supported external data source is an existing workbook link to a sibling
+UpdateLink and RefreshAll support an existing workbook link to a sibling
 XLSX. Only the file name is used. The runtime applies the same sandbox as the
 read-only workbook importer and limits the total source bytes per call to
-16 MiB. No network or database credentials are requested. This does not
-implement ODBC, Power Query, web connections or arbitrary connection strings.
+16 MiB. No network or database credentials are requested. These methods do
+not refresh ODBC queries, Power Query or web connections. For direct ADO
+queries see below.
 Host callback 106 now also previews the link recalculation. Build the two
 components together. Merged cells entirely inside the moved band may move;
 a shift cutting a merge boundary or intersecting a table, array or pivot
@@ -103,3 +104,56 @@ hierarchy charts use named categories. There are 52 creation templates here,
 not every XlChartType value. Conversion of existing charts uses the 14 editor
 presets. VBA type readback for combined, extended and some 3D variants is
 incomplete. These tests do not validate every series format or visual style.
+
+## ADO data access
+
+The runtime implements read-only Connection.Execute and Recordset.Open.
+Use a sibling SQLite database or a sibling XLSX with unique headers on row
+one. XLSX worksheets are projected into an in-memory database as [Sheet$].
+SQL is evaluated by Turso, not the Microsoft Access SQL engine. Only use
+the documented subset. Fields, EOF, MoveNext, static cursor navigation,
+GetRows and Range.CopyFromRecordset are covered by the sales scenario.
+Local files cannot be selected through a driver path.
+
+The Windows runtime includes ODBC. On macOS and Linux, build the runtime
+with `--features odbc` and an installed ODBC driver manager. For example,
+use `LIBRARY_PATH=/opt/homebrew/lib` when linking against Homebrew unixODBC.
+Use a dedicated DSN with **only SELECT privileges** on explicitly shared
+views. A DSN grants access to any enabled macro in the approved workbook.
+Leave `IBIS_VBA_READONLY_DSNS` unset to deny all DSNs. An operator may
+supply a comma-separated list of permitted names before starting the app.
+The workbook must also have external ADO permission. The accepted connection
+string is `DSN=name`. Keep credentials in the system profile. Arbitrary
+drivers, inline credentials, updates and stored procedures are outside the
+supported interface.
+
+### Excel comparison
+
+1. Compile `scripts/SalesProbe.cs` with the x64 .NET Framework compiler
+   (`csc /platform:x64 SalesProbe.cs`). Run SalesProbe.exe with a new,
+   empty directory as its argument. Requires Excel and the matching ACE
+   provider. This creates sales252.xlsx and salesOut252.xlsx. The second
+   file is the result of Excel Range.CopyFromRecordset using real ADO.
+2. Create sales252.sqlite beside them with SQLite using
+   `CREATE TABLE Data(Team TEXT, Amount INTEGER)` and
+   `INSERT INTO Data VALUES ('North',6),('South',9),('North',10)`.
+3. Generate the ordinary fixtures and set IBIS_VBA_DLL_PATH as above.
+   Set IBIS_ADO_252 to the absolute directory with the three files and
+   run the scenarios filtered by issue252_ado252. Require one pass and
+   zero skips. The test compares the four output cells and checks undo.
+4. For the separate opt-in ODBC check use a disposable read-only DSN
+   named IBIS252 containing the same Data table. Set
+   `IBIS_VBA_READONLY_DSNS=IBIS252` and run
+   `cargo test --locked -p ibis-vba-runtime --features odbc -- --ignored approved_database`.
+
+### Checked configurations
+
+- Windows Excel 16.0 build 20625, x64 ACE. The grouped sales query returned
+  North 16 and South 9. CopyFromRecordset returned 2 and advanced to EOF.
+- Windows ARM64 and macOS Apple Silicon app scenarios using the runtime
+  library matched all four Excel cells for the XLSX and SQLite inputs.
+  Static cursor navigation, GetRows and undo were app-side checks.
+- macOS unixODBC and a local MariaDB 10.11 test database with a SELECT-only
+  grant returned the same totals. This was a separate driver test, not a
+  Windows ODBC comparison. Direct server strings, database writes and
+  arbitrary provider-specific SQL remain unsupported.

@@ -396,13 +396,14 @@ enum TextStreamState {
 }
 
 struct AdodbConnection {
+    db: Option<std::sync::Arc<crate::ado::Source>>,
     connection_string: String,
     state: i32, // 0 = adStateClosed, 1 = adStateOpen
 }
 
-struct AdodbRecordset {
-    state: i32,
-}
+type AdodbRecordset = Option<crate::ado::Cursor>;
+const FIELD_BASE: u64 = ADODB_RS_BASE + (1 << 32);
+const FIELDS_BASE: u64 = FIELD_BASE + (1 << 32);
 
 #[derive(Default)]
 pub(crate) struct SandboxObjects {
@@ -425,6 +426,7 @@ impl SandboxObjects {
         }
         let h = ObjectHandle(ADODB_CONN_BASE + self.adodb_conns.len() as u64);
         self.adodb_conns.push(AdodbConnection {
+            db: None,
             connection_string: String::new(),
             state: 0,
         });
@@ -436,11 +438,17 @@ impl SandboxObjects {
             return Err(HostError::new(28, "ADODB Recordset limit exceeded"));
         }
         let h = ObjectHandle(ADODB_RS_BASE + self.adodb_rs.len() as u64);
-        self.adodb_rs.push(AdodbRecordset { state: 0 });
+        self.adodb_rs.push(None);
         Ok(Value::Object(h))
     }
 
     pub(crate) fn object_type(&self, handle: ObjectHandle) -> Option<&'static str> {
+        if (FIELD_BASE..FIELDS_BASE).contains(&handle.0) {
+            return Some("Field");
+        }
+        if (FIELDS_BASE..FIELDS_BASE + MAX_OBJECTS as u64).contains(&handle.0) {
+            return Some("Fields");
+        }
         if handle.0 == FSO_ROOT {
             return Some("FileSystemObject");
         }
@@ -495,6 +503,36 @@ impl SandboxObjects {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if (FIELD_BASE..FIELDS_BASE).contains(&handle.0) {
+            let key = (handle.0 - FIELD_BASE) as usize;
+            let cursor = self.cursor(key / 256)?;
+            let col = key % 256;
+            return match name {
+                "" | "value" => cursor
+                    .rows
+                    .get(cursor.pos)
+                    .and_then(|r| r.get(col))
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| HostError::new(3021, "No current record")),
+                "name" => cursor
+                    .names
+                    .get(col)
+                    .map(|v| Some(Value::Text(v.clone())))
+                    .ok_or_else(|| HostError::new(3265, "Unknown field")),
+                _ => Err(HostError::new(438, "Unknown Field member")),
+            };
+        }
+        if (FIELDS_BASE..FIELDS_BASE + MAX_OBJECTS as u64).contains(&handle.0) {
+            let i = (handle.0 - FIELDS_BASE) as usize;
+            if name == "count" {
+                return Ok(Some(Value::Long(self.cursor(i)?.names.len() as i32)));
+            }
+            if matches!(name, "" | "item") {
+                return self.field(i, arguments);
+            }
+            return Err(HostError::new(438, "Unknown Fields member"));
+        }
         if handle.0 == FSO_ROOT {
             return self.fso_member(config, name, arguments);
         }
@@ -523,10 +561,14 @@ impl SandboxObjects {
         value: Value,
     ) -> Result<bool, HostError> {
         if let Some(idx) = self.adodb_conn_index(handle)
-            && name == "connectionstring" {
-                self.adodb_conns[idx].connection_string = value.text();
-                return Ok(true);
+            && name == "connectionstring"
+        {
+            if self.adodb_conns[idx].db.is_some() {
+                return Err(HostError::new(3705, "Connection already open"));
             }
+            self.adodb_conns[idx].connection_string = value.text();
+            return Ok(true);
+        }
         Ok(false)
     }
 
@@ -816,6 +858,79 @@ impl SandboxObjects {
         }
     }
 
+    pub(crate) fn cursor(&self, i: usize) -> Result<&crate::ado::Cursor, HostError> {
+        self.adodb_rs
+            .get(i)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| HostError::new(3704, "Recordset is closed"))
+    }
+
+    pub(crate) fn copy_rows(
+        &mut self,
+        h: ObjectHandle,
+        rows: usize,
+        cols: usize,
+        advance: bool,
+    ) -> Result<Vec<Vec<Value>>, HostError> {
+        let idx = self
+            .adodb_rs_index(h)
+            .ok_or_else(|| HostError::new(13, "Expected Recordset"))?;
+        let c = self.adodb_rs[idx]
+            .as_mut()
+            .ok_or_else(|| HostError::new(3704, "Recordset is closed"))?;
+        let end = c.pos.saturating_add(rows).min(c.rows.len());
+        if advance {
+            c.pos = end;
+            return Ok(Vec::new());
+        }
+        Ok(c.rows[c.pos..end]
+            .iter()
+            .map(|r| r[..cols.min(r.len())].to_vec())
+            .collect())
+    }
+
+    fn field(&self, i: usize, args: &[Value]) -> Result<Option<Value>, HostError> {
+        let c = self.cursor(i)?;
+        let col = match args.first() {
+            Some(Value::Text(s)) => c.names.iter().position(|n| n.eq_ignore_ascii_case(s)),
+            Some(v) => value_i32(v).and_then(|n| usize::try_from(n).ok()),
+            None => None,
+        }
+        .filter(|&n| n < c.names.len())
+        .ok_or_else(|| HostError::new(3265, "Unknown field"))?;
+        Ok(Some(Value::Object(ObjectHandle(
+            FIELD_BASE + (i * 256 + col) as u64,
+        ))))
+    }
+
+    fn connect_ado(
+        &mut self,
+        config: &SandboxConfig,
+        host: &ibis_vba_abi::IbisVbaHostVtable,
+        s: &str,
+    ) -> Result<std::sync::Arc<crate::ado::Source>, HostError> {
+        self.validate_adodb_connection(config, host, s)?;
+        if let Some((key, name)) = s.trim().trim_end_matches(';').split_once('=')
+            && key.trim().eq_ignore_ascii_case("dsn")
+        {
+            return crate::ado::dsn(name.trim()).map(std::sync::Arc::new);
+        }
+        let lower = s.to_ascii_lowercase();
+        if lower.contains("server=")
+            || lower.contains("driver=")
+            || lower.contains("host=")
+            || lower.contains("password=")
+            || lower.contains("pwd=")
+            || lower.contains("hdr=no")
+        {
+            return Err(HostError::new(3706, "Unsupported provider options"));
+        }
+        let ds = extract_data_source(s)
+            .ok_or_else(|| HostError::new(3706, "Unsupported data provider"))?;
+        let path = resolve_sandbox_file(config, &ds, false)?;
+        crate::ado::connect(&path, host).map(std::sync::Arc::new)
+    }
+
     fn adodb_conn_member(
         &mut self,
         config: &SandboxConfig,
@@ -825,7 +940,20 @@ impl SandboxObjects {
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         match name {
-            "connectionstring" => Ok(Some(Value::Text(self.adodb_conns[idx].connection_string.clone()))),
+            "execute" => {
+                let conn = self.adodb_conns[idx]
+                    .db
+                    .as_ref()
+                    .ok_or_else(|| HostError::new(3704, "Connection is closed"))?;
+                let c =
+                    crate::ado::Cursor::query(conn, &arg_str(args, 0, name)?, Some(idx), false)?;
+                let v = self.create_adodb_recordset()?;
+                *self.adodb_rs.last_mut().unwrap() = Some(c);
+                Ok(Some(v))
+            }
+            "connectionstring" => Ok(Some(Value::Text(
+                self.adodb_conns[idx].connection_string.clone(),
+            ))),
             "state" => Ok(Some(Value::Long(self.adodb_conns[idx].state))),
             "open" => {
                 let conn_str = args
@@ -833,12 +961,24 @@ impl SandboxObjects {
                     .map(|v| v.text())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| self.adodb_conns[idx].connection_string.clone());
-                self.validate_adodb_connection(config, host_vtable, &conn_str)?;
+                if self.adodb_conns[idx].db.is_some() {
+                    return Err(HostError::new(3705, "Connection already open"));
+                }
+                self.adodb_conns[idx].db =
+                    Some(self.connect_ado(config, host_vtable, &conn_str)?);
                 self.adodb_conns[idx].connection_string = conn_str;
                 self.adodb_conns[idx].state = 1;
                 Ok(Some(Value::Empty))
             }
             "close" => {
+                if self.adodb_conns[idx].db.take().is_none() {
+                    return Err(HostError::new(3704, "Connection is closed"));
+                }
+                for rs in &mut self.adodb_rs {
+                    if rs.as_ref().is_some_and(|c| c.owner == Some(idx)) {
+                        *rs = None;
+                    }
+                }
                 self.adodb_conns[idx].state = 0;
                 Ok(Some(Value::Empty))
             }
@@ -857,33 +997,106 @@ impl SandboxObjects {
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
-        match name {
-            "state" => Ok(Some(Value::Long(self.adodb_rs[idx].state))),
-            "open" => {
-                // If an active connection string is passed as 2nd argument, validate via D2 sandbox.
-                if let Some(conn) = args.get(1) {
-                    let s = conn.text();
-                    if !s.is_empty() {
-                        self.validate_adodb_connection(config, host_vtable, &s)?;
-                    }
-                } else if !config.allow_external_adodb {
+        if name == "state" {
+            return Ok(Some(Value::Long(i32::from(self.adodb_rs[idx].is_some()))));
+        }
+        if name == "open" {
+            if self.adodb_rs[idx].is_some() {
+                return Err(HostError::new(3705, "Recordset is open"));
+            }
+            let (conn, owner) = match args.get(1) {
+                Some(Value::Object(h)) => {
+                    let owner = self
+                        .adodb_conn_index(*h)
+                        .ok_or_else(|| HostError::new(13, "Expected Connection"))?;
+                    (
+                        self.adodb_conns[owner]
+                            .db
+                            .clone()
+                            .ok_or_else(|| HostError::new(3704, "Connection is closed"))?,
+                        Some(owner),
+                    )
+                }
+                Some(Value::Text(s)) => (self.connect_ado(config, host_vtable, s)?, None),
+                _ => {
                     return Err(HostError::new(
                         70,
-                        "Permission denied: ADODB.Recordset requires a sandboxed workbook-folder connection",
+                        "Recordset requires a permitted connection",
                     ));
                 }
-                self.adodb_rs[idx].state = 1;
-                Ok(Some(Value::Empty))
+            };
+            let mode = args.get(2).and_then(value_i32).unwrap_or(0);
+            if !matches!(mode, 0 | 3) || args.get(3).and_then(value_i32).is_some_and(|n| n != 1) {
+                return Err(HostError::new(3251, "Unsupported cursor or lock mode"));
+            }
+            self.adodb_rs[idx] = Some(crate::ado::Cursor::query(
+                &conn,
+                &arg_str(args, 0, name)?,
+                owner,
+                mode == 3,
+            )?);
+            return Ok(Some(Value::Empty));
+        }
+        let c = self.adodb_rs[idx]
+            .as_mut()
+            .ok_or_else(|| HostError::new(3704, "Recordset is closed"))?;
+        Ok(Some(match name {
+            "getrows" => {
+                if args.len() > 1 {
+                    return Err(HostError::new(
+                        3251,
+                        "GetRows Start and Fields are not supported",
+                    ));
+                }
+                let count = match args.first() {
+                    None | Some(Value::Missing) => c.rows.len(),
+                    Some(v) => match value_i32(v) {
+                        Some(-1) => c.rows.len(),
+                        Some(n) if n > 0 => n as usize,
+                        _ => return Err(HostError::new(3001, "Invalid row count")),
+                    },
+                };
+                let end = c.rows.len().min(c.pos + count);
+                let a = ibis_vba::VbaArray::recordset(c.names.len(), &c.rows[c.pos..end])
+                    .ok_or_else(|| HostError::new(7, "Invalid result dimensions"))?;
+                c.pos = end;
+                Value::Array(Box::new(a))
+            }
+            "eof" => Value::Boolean(c.pos >= c.rows.len()),
+            "bof" => Value::Boolean(c.rows.is_empty()),
+            "recordcount" => Value::Long(if c.static_cursor {
+                c.rows.len() as i32
+            } else {
+                -1
+            }),
+            "fields" if args.is_empty() => Value::Object(ObjectHandle(FIELDS_BASE + idx as u64)),
+            "fields" | "" | "item" => return self.field(idx, args),
+            "movenext" if c.pos < c.rows.len() => {
+                c.pos += 1;
+                Value::Empty
+            }
+            "moveprevious" if c.static_cursor && c.pos > 0 => {
+                c.pos -= 1;
+                Value::Empty
+            }
+            "moveprevious" => return Err(HostError::new(3251, "Cannot move before first record")),
+            "movefirst" if !c.rows.is_empty() => {
+                c.pos = 0;
+                Value::Empty
+            }
+            "movelast" if !c.rows.is_empty() && c.static_cursor => {
+                c.pos = c.rows.len() - 1;
+                Value::Empty
+            }
+            "movefirst" | "movelast" | "movenext" => {
+                return Err(HostError::new(3021, "No current record"));
             }
             "close" => {
-                self.adodb_rs[idx].state = 0;
-                Ok(Some(Value::Empty))
+                self.adodb_rs[idx] = None;
+                Value::Empty
             }
-            _ => Err(HostError::new(
-                438,
-                format!("ADODB.Recordset does not support '{name}'"),
-            )),
-        }
+            _ => return Err(HostError::new(438, "Unknown Recordset member")),
+        }))
     }
 
     /// D2 ADODB sandbox: local `Data Source=<file>` must be inside the workbook's own folder;
@@ -895,7 +1108,10 @@ impl SandboxObjects {
         conn_str: &str,
     ) -> Result<(), HostError> {
         let lower = conn_str.to_ascii_lowercase();
-        let is_external = lower.contains("http://")
+        let is_external = lower
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim() == "dsn")
+            || lower.contains("http://")
             || lower.contains("https://")
             || lower.contains("server=")
             || lower.contains("host=")
@@ -906,10 +1122,10 @@ impl SandboxObjects {
 
         if is_external {
             if !config.allow_external_adodb {
-                self.external_adodb_blocked = Some(conn_str.to_owned());
+                self.external_adodb_blocked = Some("External ADODB".to_owned());
                 let _ = host_vtable.invoke(
                     ibis_vba_abi::HOST_OP_REQUEST_EXTERNAL_ADODB,
-                    conn_str.as_bytes(),
+                    b"External ADODB",
                 );
                 return Err(HostError::new(
                     70,
@@ -972,5 +1188,89 @@ fn value_i32(v: &Value) -> Option<i32> {
         Value::Byte(n) => Some(i32::from(*n)),
         Value::Double(f) => Some(*f as i32),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod ado_tests {
+    use super::*;
+    use ibis_vba_abi::IbisVbaHostVtable;
+
+    #[test]
+    fn connection_failure_never_opens_and_secrets_stay_private() {
+        let mut sb = SandboxObjects::default();
+        let cfg = SandboxConfig::default();
+        let vt = IbisVbaHostVtable::none();
+        let Value::Object(h) = sb.create_adodb_connection().unwrap() else {
+            panic!()
+        };
+        for connection in [
+            "DSN=IBIS252",
+            "Server=localhost;Password=secret;",
+            "Data Source=missing.sqlite",
+        ] {
+            assert!(
+                sb.member(&cfg, &vt, h, "open", &[Value::Text(connection.into())])
+                    .is_err()
+            );
+            assert!(matches!(
+                sb.member(&cfg, &vt, h, "state", &[]),
+                Ok(Some(Value::Long(0)))
+            ));
+            assert!(
+                !sb.external_adodb_blocked
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("secret")
+            );
+        }
+    }
+
+    #[cfg(any(windows, feature = "odbc"))]
+    #[test]
+    #[ignore = "requires the dedicated read-only IBIS252 ODBC fixture"]
+    fn approved_database() {
+        let mut sb = SandboxObjects::default();
+        let cfg = SandboxConfig {
+            allow_external_adodb: true,
+            ..Default::default()
+        };
+        let vt = IbisVbaHostVtable::none();
+        let Value::Object(h) = sb.create_adodb_connection().unwrap() else {
+            panic!()
+        };
+        for conn in ["DSN=NotAllowed", "DSN=IBIS252;Driver=other"] {
+            assert!(
+                sb.member(&cfg, &vt, h, "open", &[Value::Text(conn.into())])
+                    .is_err()
+            );
+        }
+        sb.member(&cfg, &vt, h, "open", &[Value::Text("DSN=IBIS252".into())])
+            .unwrap();
+        for sql in [
+            "DELETE FROM Data",
+            "SELECT 1; SELECT 2",
+            "SELECT SLEEP(5)",
+            "SELECT Amount INTO Other FROM Data",
+        ] {
+            assert!(
+                sb.member(&cfg, &vt, h, "execute", &[Value::Text(sql.into())])
+                    .is_err()
+            );
+        }
+        let sql = "SELECT Team, SUM(Amount) AS Total FROM Data GROUP BY Team ORDER BY Team";
+        let Some(Value::Object(rs)) = sb
+            .member(&cfg, &vt, h, "execute", &[Value::Text(sql.into())])
+            .unwrap()
+        else {
+            panic!()
+        };
+        let rows = sb.copy_rows(rs, 2, 2, false).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0].text(), "North");
+        assert_eq!(rows[0][1].text(), "16");
+        assert_eq!(rows[1][1].text(), "9");
+        sb.member(&cfg, &vt, h, "close", &[]).unwrap();
+        assert!(sb.copy_rows(rs, 1, 1, false).is_err());
     }
 }
