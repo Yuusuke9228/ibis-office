@@ -3624,16 +3624,40 @@ impl Host for ExcelHost {
                     Ok(())
                 }
                 "visible" => {
-                    self.ensure_sheet_structure_writable(wb, sheet)?;
                     let visible = match value {
                         Value::Boolean(true) => -1,
                         Value::Boolean(false) => 0,
                         _ => value_to_i32(&value)?,
                     };
-                    if self.workbooks[wb].applied_by_editor && visible != self.workbooks[wb].sheets[sheet].visible {
-                        return Err(HostError::new(1004, "Hiding or showing a sheet is not supported yet by a macro"));
+                    let book = &self.workbooks[wb];
+                    let target = &book.sheets[sheet];
+                    if visible == target.visible { return Ok(()); }
+                    if book.read_only || target.other || target.unread || target.protected
+                        || !matches!(visible, -1 | 0 | 2) || (book.applied_by_editor && visible == 2)
+                    {
+                        return Err(HostError::new(1004, "Cannot change this worksheet's visibility"));
                     }
+                    let next = if visible != -1 && target.visible == -1 {
+                        let shown = |&index: &usize| {
+                            let s = &book.sheets[index];
+                            !s.other && !s.unread && s.visible == -1
+                        };
+                        let other = (sheet + 1..book.sheets.len()).find(shown)
+                            .or_else(|| (0..sheet).rev().find(shown))
+                            .ok_or_else(|| HostError::new(1004, "At least one worksheet must remain visible"))?;
+                        (book.active_sheet == sheet).then_some(other)
+                    } else {
+                        None
+                    };
+                    if book.applied_by_editor && target.visible != -1 && visible != -1 {
+                        return Err(HostError::new(1004, "Changing a hidden sheet's visibility level is not supported"));
+                    }
+                    self.record(wb, HostMutation::SetSheetHidden { sheet: self.sheet_name(wb, sheet), hidden: visible != -1 });
                     self.workbooks[wb].sheets[sheet].visible = visible;
+                    if let Some(index) = next {
+                        self.workbooks[wb].active_sheet = index;
+                        self.record(wb, HostMutation::SetActiveSheet { sheet: self.sheet_name(wb, index), selection: None });
+                    }
                     Ok(())
                 }
                 _ => Err(HostError::new(438, format!("Worksheet.{name} is not writable"))),

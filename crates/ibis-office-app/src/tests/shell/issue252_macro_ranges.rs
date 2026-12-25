@@ -53,6 +53,7 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
         ("shell::issue252_ranges_p1_a_held_range_follows_its_cells", p1_held_ranges),
         ("shell::issue252_ranges_p2_for_each_over_rows_deleted_on_the_way", p2_for_each_deleting),
         ("shell::issue252_ranges_j1_sort_and_autofill_preserve_formulas", j1_sort_autofill),
+        ("shell::issue252_ranges_j5_visibility", j5_visibility),
         ("shell::issue252_ranges_j4_locked", j4_locked),
         ("shell::issue252_ranges_j3_matrix_and_paste", j3_matrix_and_paste),
         ("shell::issue252_ranges_j2_a_formula_never_becomes_its_value_silently", j2_formulas_kept),
@@ -1279,4 +1280,35 @@ fn j4_locked() {
     undo(&mut s);
     run(&mut s, &rt, r#"    If Not Range("A1").Locked Then Err.Raise 5"#).unwrap();
     assert_eq!(book(&mut s), before);
+}
+
+fn j5_visibility() {
+    let mut s = open("hidden-first");
+    let rt = runtime();
+    let before = book(&mut s);
+    let summary = slide_named(&mut s, "Summary");
+    run(&mut s, &rt, r#"    Worksheets("Data").Visible = xlSheetHidden
+    Worksheets("Secret").Visible = True
+    Worksheets("Secret").Range("B2").ClearContents
+    Worksheets("Secret").Range("D4").Value = ActiveSheet.Name"#).unwrap();
+    assert_eq!(s.with(|e, _| e.current_slide), summary);
+    let mut expected = before.clone();
+    let cells = expected.get_mut("Secret").unwrap();
+    cells.remove(&(1, 1));
+    cells.insert((3, 3), text("Summary"));
+    assert_eq!(book(&mut s), expected);
+    undo(&mut s);
+    assert_eq!(book(&mut s), before);
+    let failed = run(&mut s, &rt, r#"    Worksheets("Data").Visible = False
+    Worksheets("Summary").Visible = False"#);
+    assert!(is_1004(&failed));
+    assert_eq!(book(&mut s), before);
+    run(&mut s, &rt, r#"    Worksheets("Data").Visible = False
+    Worksheets("Data").Visible = xlSheetVisible
+    Worksheets("Data").Range("C2").Value = 7"#).unwrap();
+    assert_eq!(book(&mut s)["Data"][&(1, 2)], number(7.));
+    s.save_as("visibility.xlsx");
+    s.reload_saved();
+    s.settle();
+    assert_eq!(book(&mut s)["Data"][&(1, 2)], number(7.));
 }

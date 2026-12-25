@@ -511,6 +511,7 @@ pub enum HostMutation {
         text: Option<String>,
         threaded: bool,
     },
+    SetSheetHidden { sheet: String, hidden: bool },
     SetActiveSheet {
         sheet: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

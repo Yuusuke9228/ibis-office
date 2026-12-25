@@ -568,6 +568,14 @@ pub fn apply_mutations_atomic(
     };
 
     // Resolve at the point of activation, so later sheet renames keep the same identity.
+    let mut hidden_cells = HashMap::new();
+    if stored.is_some() && let Some(wb) = pres.workbook.as_deref() {
+        for ws in &wb.sheets {
+            if let Some(sheet) = &ws.hidden {
+                hidden_cells.insert(ws.name.to_ascii_lowercase(), sheet.cells.iter().map(|c| (c.row, c.column)).collect::<Vec<_>>());
+            }
+        }
+    }
     let mut active = None;
     let mut applied = 0usize;
     for item in &items {
@@ -920,6 +928,34 @@ pub fn apply_mutations_atomic(
                     }));
                     applied += 1;
                 }
+            }
+            "SetSheetHidden" => {
+                flush_edits(&mut pending_edits, &mut commands);
+                let name = item["sheet"].as_str().ok_or("Missing worksheet name")?;
+                let key = name.to_ascii_lowercase();
+                let index = scopes.iter().position(|s| s.eq_ignore_ascii_case(name)).ok_or("Unknown worksheet")?;
+                let hidden = item["hidden"].as_bool().ok_or("Missing worksheet visibility")?;
+                let sheet = if hidden {
+                    let id = sheet_ids.remove(&key).ok_or("Sheet is already hidden")?;
+                    if let Some(stored) = &mut stored {
+                        hidden_cells.insert(key, stored.0.remove(&id).unwrap_or_default());
+                    }
+                    id
+                } else {
+                    let id = SlideId(next_id);
+                    next_id += 1;
+                    if sheet_ids.insert(key.clone(), id).is_some() {
+                        return Err("Sheet is already visible".to_owned());
+                    }
+                    if let Some(stored) = &mut stored {
+                        stored.0.insert(id, hidden_cells.remove(&key).unwrap_or_default());
+                    }
+                    id
+                };
+                let shape = ShapeId(next_id);
+                next_id += 1;
+                commands.push(Command::Sheet(SheetCommand::HideSheet { sheet, index, hidden, shape }));
+                applied += 1;
             }
             "SetActiveSheet" => {
                 let sheet = resolve_sheet(item.get("sheet").and_then(Json::as_str).unwrap_or(""), &sheet_ids)?;
