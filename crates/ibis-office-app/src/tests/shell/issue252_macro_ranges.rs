@@ -136,6 +136,42 @@ fn table_shift() {
             .any(|n| n.starts_with("customXml/item") && String::from_utf8_lossy(&native.read(n).unwrap()).contains("DataMashup"))
     );
     undo(&mut s);
+    if let Some(file) = std::env::var_os("IBIS_VBA_QUERY_FILES") {
+        for path in std::env::split_paths(&file) {
+            let path = path.to_str().unwrap();
+            let m = if path.ends_with(".csv") {
+                format!(r#"let Source = Csv.Document(File.Contents("{path}"),[Delimiter=",", Columns=2, Encoding=65001, QuoteStyle=QuoteStyle.Csv]) in Source"#)
+            } else {
+                format!(r#"let Source = Excel.Workbook(File.Contents("{path}"), null, true), Data = Source{{[Item="Data",Kind="Sheet"]}}[Data] in Data"#)
+            };
+            let code = format!("    ThisWorkbook.Queries.Add \"External\", \"{}\"\n    ThisWorkbook.Queries(1).Refresh", m.replace('"', "\"\""));
+            assert!(run(&mut s, &rt, &code.replace(path, "not-approved.csv")).is_err());
+            run(&mut s, &rt, &code).unwrap();
+            s.with(|editor, _| {
+                let pres = editor.presentation();
+                let wb = pres.workbook.as_ref().unwrap();
+                let result = ibis_doc_model::query::result_of(pres, &wb.queries[0], &wb.queries, &wb.query_parameters, 0).unwrap();
+                assert_eq!(result.rows.len(), 4);
+                assert_eq!(result.columns.len(), 2);
+                for (row, (team, amount)) in result.rows[1..].iter().zip([("North", 6), ("South", 9), ("North", 10)]) {
+                    assert_eq!(row[0], CellValue::Text(team.into()));
+                    assert_eq!(row[1], if path.ends_with(".csv") { CellValue::Text(amount.to_string()) } else { CellValue::Number(amount as f64) });
+                }
+            });
+            undo(&mut s);
+        }
+    }
+    assert!(run(&mut s, &rt, r#"    Range("C4").Insert Shift:=xlDown"#).is_err());
+    for (op, file) in [
+        (r#"Range("C4:D4").Insert Shift:=xlDown"#, "body-insert.xlsx"),
+        (r#"Range("C4").Delete Shift:=xlUp"#, "body-delete.xlsx"),
+        (r#"Range("C4:D5").Delete Shift:=xlUp"#, "body-empty.xlsx"),
+    ] {
+        run(&mut s, &rt, &format!("    {op}")).unwrap();
+        s.save_as(file);
+        undo(&mut s);
+        assert_eq!(book(&mut s), before);
+    }
     assert!(run(&mut s, &rt, r#"    Range("C1").Insert Shift:=xlDown"#).is_err());
     assert_eq!(book(&mut s), before);
     run(

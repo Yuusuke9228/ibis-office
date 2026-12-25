@@ -63,7 +63,7 @@ mod m_parse;
 mod m_value;
 mod text_m;
 
-pub use book::{read_source, result_from_source, result_of, set_workbook_loader, BookResolver};
+pub use book::{with_macro_inputs, read_source, result_from_source, result_of, set_workbook_loader, BookResolver};
 pub use codec::{decode_queries, encode_queries};
 pub use cond::{Cond, DatePart, DateWhen, DateUnit, DateFilter, Missing, Transform};
 pub use expr::Expr;

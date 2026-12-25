@@ -2547,11 +2547,16 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
             let (start, end) = if down { (m.first_row, m.last_row) } else { (m.first_column, m.last_column) };
             overlaps(m) && (!contained(m) || if insert { end.saturating_add(count) >= limit } else { start < at + count })
         };
+        // Resize a whole band of data rows without moving the header or detaching the filter.
+        let body = |m: &CellRange| down && range.first_column <= m.first_column && range.last_column >= m.last_column
+            && at > m.first_row && at <= m.last_row
+            && if insert { m.last_row.saturating_add(count) < limit }
+               else { range.last_row <= m.last_row && m.last_row - m.first_row > count };
         if sheet.merges.iter().any(|m| overlaps(m) && !contained(m))
             || sheet
                 .tables
                 .iter()
-                .any(|t| broken(&t.range) || (overlaps(&t.range) && t.filter.as_ref().is_some_and(|f| !f.columns.is_empty())))
+                .any(|t| (broken(&t.range) && !(t.header_rows == 1 && t.totals_rows == 0 && body(&t.range))) || (overlaps(&t.range) && t.filter.as_ref().is_some_and(|f| !f.columns.is_empty())))
             || sheet
                 .pivots
                 .iter()
@@ -2592,6 +2597,13 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
             crate::sheet_ops::move_range(*m, axis, at, if insert { n } else { -n })
         };
         for table in &mut sheet.tables {
+            if body(&table.range) {
+                table.range.last_row = if insert { table.range.last_row + count } else { table.range.last_row - count };
+                if let Some(filter) = &mut table.filter {
+                    filter.range = table.range;
+                }
+                continue;
+            }
             table.range = shift(&table.range).ok_or(EditError::IndexOutOfRange)?;
             if let Some(filter) = &mut table.filter {
                 filter.range = shift(&filter.range).ok_or(EditError::IndexOutOfRange)?;

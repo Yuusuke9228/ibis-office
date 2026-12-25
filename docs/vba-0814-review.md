@@ -187,7 +187,7 @@ Use disposable directories. Keep macros disabled on untrusted documents.
 
 ### Power Query boundaries
 
-The VBA entry point uses the workbook's M parser and evaluator. Only local
+The VBA entry point uses the workbook's M parser and evaluator. By default only local
 tables, ranges and blank sources are allowed in the refresh graph. A
 connection-only refresh evaluates the query without creating a worksheet.
 Existing worksheet output uses the same load command as the query editor.
@@ -206,7 +206,7 @@ IBIS_VBA_WRITE_DSN to a dedicated DSN. Never put it in the read-only list.
 The workbook must be writable and the external ADO permission must be granted.
 The path grant applies to any enabled code in that file. Protect it against
 replacement. Clear the environment variables after the test.
-Only literal INSERT, single-column UPDATE and DELETE with simple equality
+By default only literal INSERT, single-column UPDATE and DELETE with simple equality
 predicates are supported inside BeginTrans. CommitTrans persists changes
 independently of workbook Undo. RollbackTrans or closing an active connection
 discards pending changes. Do not use nontransactional tables.
@@ -247,3 +247,51 @@ This reopen check passed on Excel 16.0 build 20625. Saving the exported
 ByTeam book as another XLSX in Excel and reopening it preserved the query
 count and M formula. Using that saved copy as queryOracle252.xlsx in
 issue252_table_shift also passed the ibisOffice import and Refresh check.
+
+### External input and SQL comparison
+
+Use only private, disposable fixture directories. No grants are needed to
+open the workbook. Grants apply to any enabled VBA in the selected file,
+so keep both it and the input directory protected from replacement.
+
+- IBIS_VBA_QUERY_BOOK is the canonical absolute path of the calling book.
+  IBIS_VBA_QUERY_FILES is an OS path list of canonical input paths (colon on
+  macOS, semicolon on Windows). The bridge permits UTF-8 Csv.Document and
+  Excel.Workbook for explicitly selected CSV and XLSX files up to 16 MiB.
+  Source validation runs on Add, Formula and Refresh. A scoped input list
+  restricts file reads in nested code during macro evaluation. It does not
+  enable web, cloud, OAuth or database M connectors.
+- For the issue252_table_shift scenario set the book grant to the scenario
+  output directory's query252.xlsx, since the scenario has already saved as
+  that name. Supply data253.csv and ado252-final/sales252.xlsx as inputs.
+  Use the same rows as SalesProbe with Team,Amount as column headers. Run
+  scripts/compare-vba-external-m-252.ps1 -Directory on the parent directory.
+  The CSV and Excel sources both returned the heading and all three records
+  in Windows Excel 16.0 build 20625 and the macOS app. The scenario also
+  tests rejection of an unapproved path.
+- IBIS_VBA_NATIVE_DML and IBIS_VBA_NATIVE_QUERY are optional literal SQL
+  grants for Connection.Execute inside the write transaction described
+  above. Each permits one exact, operator-reviewed statement up to 32768
+  bytes without NUL or semicolons. Use the first for commands without
+  results and the second for a recordset. Treat both as write privileges.
+  Do not put secrets, DDL, transaction control or non-rollbackable calls
+  in these grants. There is no interpolation or wildcard matching.
+  The MariaDB write_transaction test additionally exercises these grants
+  when set to the exact expression and CTE in sandbox.rs. Unset them after
+  testing. This does not enable arbitrary SQL supplied by an untrusted book.
+- Run scripts/compare-vba-sqlserver-252.ps1 -RuntimeTest with the x64
+  ibis-vba-runtime test executable. The probe creates a temporary LocalDB
+  2019 instance. The Rust driver and Excel ADO paths each use a transaction.
+  For SQL Server and ODBC Driver 17, updating 6 and 10 to 8 and 12 and
+  doubling their sum via a CTE returned 40 in both paths. The x64 C# probe
+  avoids the ARM64 PowerShell provider mismatch (Windows error 193).
+- Copy body-insert.xlsx, body-delete.xlsx and body-empty.xlsx to the directory
+  holding tableSource252.xlsx and pass that directory to
+  scripts/compare-vba-table-body-252.ps1 -Directory. Excel and the exported
+  books agreed on C3:D6 and 25 after inserting C4:D4 down, and C3:D4 and
+  9 after deleting C4 up. The latter expands to the table width. Inserting
+  C4 down alone is rejected by Excel and the runtime. The supported resize
+  path requires a header and no totals or active filter criteria. Deleting
+  C4:D5 left C3:D4 with a blank data row and zero in H2 on both sides.
+  Resizing columns,
+  splitting pivots and other unsupported intersections remain restricted.

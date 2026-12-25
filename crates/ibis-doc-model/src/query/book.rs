@@ -10,6 +10,51 @@ use crate::model::Presentation;
 use crate::sheet::Sheet;
 use crate::sheet_calc::sheet_of_slide;
 
+thread_local! {
+    static MACRO_INPUTS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Restrict synchronous M evaluation, including nested code steps and referenced queries.
+/// The normal interactive editor runs outside this scope. Nested scopes may only narrow access.
+pub fn with_macro_inputs<T>(mut files: Vec<String>, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<String>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MACRO_INPUTS.set(self.0.take());
+        }
+    }
+    MACRO_INPUTS.with_borrow(|outer| {
+        if let Some(allowed) = outer {
+            files.retain(|p| allowed.contains(p));
+        }
+    });
+    let _restore = Restore(MACRO_INPUTS.replace(Some(files)));
+    run()
+}
+
+fn check_input(path: &str) -> Result<(), String> {
+    MACRO_INPUTS.with_borrow(|grant| {
+        if grant.as_ref().is_some_and(|paths| !paths.iter().any(|file| file == path)) {
+            return Err("File is not an approved macro query input".into());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn nested_macro_inputs_are_scoped() {
+    with_macro_inputs(vec!["sales.csv".into()], || {
+        assert!(check_input("sales.csv").is_ok());
+        assert!(check_input("other.csv").is_err());
+        with_macro_inputs(vec!["other.csv".into()], || {
+            assert!(check_input("other.csv").is_err());
+            assert!(check_input("sales.csv").is_err());
+        });
+        assert!(check_input("sales.csv").is_ok());
+    });
+    assert!(check_input("other.csv").is_ok());
+}
+
 /// The sheet named `name` (hidden ones too).
 fn sheet_named<'a>(p: &'a Presentation, name: &str) -> Option<&'a Sheet> {
     let wb = p.workbook.as_deref()?;
@@ -62,6 +107,7 @@ pub fn set_workbook_loader(loader: fn(&str) -> Result<Presentation, String>) {
 /// used range from A1, the columns `Column1`… (the headings are the next step's, 昇格されたヘッダー数); a table is the table, its headings
 /// the names.
 fn read_workbook(path: &str, item: &str, sheet: bool) -> Result<QTable, String> {
+    check_input(path)?;
     if item.is_empty() {
         return Err(format!("ファイル {path} のシートまたはテーブルを選んでいません"));
     }
@@ -88,6 +134,7 @@ fn read_item(loaded: &Presentation, item: &str, sheet: bool) -> Result<QTable, S
 
 /// Every sheet and table of the workbook file at `path` (`Excel.Workbook`): the name, whether it is a sheet, and its table.
 pub(super) fn workbook_items(path: &str) -> Result<Vec<(String, bool, QTable)>, String> {
+    check_input(path)?;
     let load = LOADER.get().ok_or_else(|| format!("ファイル {path} を読み込めません"))?;
     let loaded = load(path)?;
     let mut out = Vec::new();
@@ -109,6 +156,7 @@ pub(super) fn workbook_items(path: &str) -> Result<Vec<(String, bool, QTable)>, 
 /// after it, 昇格されたヘッダー数, makes the first row their names), as Excel gives it. The file is read where files can be (not in the browser),
 /// as UTF-8 (`Encoding=65001`, a byte order mark dropped).
 pub(super) fn read_csv(path: &str, delimiter: &str, columns: usize, encoding: u32, quote: &str) -> Result<QTable, String> {
+    check_input(path)?;
     #[cfg(target_family = "wasm")]
     {
         let _ = (delimiter, columns, encoding, quote);

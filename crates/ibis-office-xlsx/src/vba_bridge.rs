@@ -668,7 +668,7 @@ pub fn apply_mutations_atomic(
         active,
         chart_data,
         applied,
-    } = prepare_batch(editor.presentation(), editor.source.as_deref(), items)?;
+    } = prepare_batch(editor.presentation(), editor.source.as_deref(), editor_path(editor), items)?;
     if active.is_some() && editor.cell_edit().is_some() {
         return Err("Finish editing the current cell before activating a worksheet".to_owned());
     }
@@ -718,9 +718,30 @@ struct PreparedBatch {
     applied: usize,
 }
 
+// Workbook text cannot grant itself file access. Only inspect paths after matching
+// both operator-selected strings (including on Windows, where stat can contact a share).
+fn query_file_allowed(book: Option<&Path>, file: &str, extension: &str) -> bool {
+    let (Some(book), Some(grant), Some(files)) = (book, std::env::var_os("IBIS_VBA_QUERY_BOOK"), std::env::var_os("IBIS_VBA_QUERY_FILES")) else {
+        return false;
+    };
+    let path = Path::new(file);
+    let canonical = |p: &Path| {
+        p.is_absolute() && p.canonicalize().is_ok_and(|resolved| {
+            #[cfg(windows)]
+            let resolved = std::path::PathBuf::from(resolved.to_string_lossy().trim_start_matches(r"\\?\"));
+            resolved == p
+        })
+    };
+    book.as_os_str() == grant && std::env::split_paths(&files).any(|f| f.as_os_str() == path.as_os_str())
+        && path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension))
+        && canonical(book) && canonical(path) && book.is_file()
+        && path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
+}
+
 fn prepare_batch(
     pres: &Presentation,
     source: Option<&ibis_formats::Source>,
+    book_path: Option<&Path>,
     items: Vec<Json>,
 ) -> Result<PreparedBatch, String> {
     // Build a live sheet-name -> SlideId lookup table, pre-allocating SlideId/ShapeId for newly
@@ -784,7 +805,12 @@ fn prepare_batch(
                 let index = item["index"].as_u64().ok_or("Invalid query index")? as usize;
                 let name = item["name"].as_str().ok_or("Missing query name")?;
                 let action = item["action"].as_str().ok_or("Missing query action")?;
-                let local = |q: &Query| matches!(q.source, Source::Blank | Source::Range { .. } | Source::Table(_));
+                let allowed = |q: &Query| match &q.source {
+                    Source::Blank | Source::Range { .. } | Source::Table(_) => true,
+                    Source::Csv { path, encoding: 65001, columns, .. } if *columns <= 16384 => query_file_allowed(book_path, path, "csv"),
+                    Source::Workbook { path, .. } => query_file_allowed(book_path, path, "xlsx"),
+                    _ => false,
+                };
                 if action == "add" {
                     if index != queries.len() || name.trim().is_empty() || queries.iter().any(|q| q.name.eq_ignore_ascii_case(name)) {
                         return Err("Duplicate query".into());
@@ -796,7 +822,7 @@ fn prepare_batch(
                     "add" | "formula" => {
                         let code = item["formula"].as_str().ok_or("Missing formula")?;
                         let parsed = query::m_to_query(code, q).map_err(|e| e.detail)?;
-                        if !local(&parsed) {
+                        if !allowed(&parsed) {
                             return Err("External M sources require the query editor".into());
                         }
                         queries[index] = parsed;
@@ -805,11 +831,17 @@ fn prepare_batch(
                         queries.remove(index);
                     }
                     "refresh" => {
-                        // The resolver can follow other queries. Keep the entire graph in the workbook.
-                        if !queries.iter().all(local) {
+                        // The resolver can follow other queries. Validate every source before evaluating any step.
+                        if !queries.iter().all(allowed) {
                             return Err("External M sources require the query editor".into());
                         }
-                        let table = query::result_of(&work, q, &queries, &wb.query_parameters, 0)?;
+                        let inputs = queries.iter().filter_map(|q| match &q.source {
+                            Source::Csv { path, .. } | Source::Workbook { path, .. } => Some(path.clone()),
+                            _ => None,
+                        }).collect();
+                        let table = query::with_macro_inputs(inputs, || {
+                            query::result_of(&work, q, &queries, &wb.query_parameters, 0)
+                        })?;
                         if let Some(output) = &q.output {
                             let sheet = resolve_sheet(output, &sheet_ids)?;
                             commands.push(Command::Sheet(SheetCommand::LoadQuery {
@@ -1474,7 +1506,7 @@ fn prepare_batch(
 
 /// Replay the macro prefix on a private copy. The final refresh command holds
 /// the computed sheet, so the DLL can read the new results before macro exit.
-fn pivot_preview(pres: &Presentation, bytes: &[u8]) -> Option<Vec<u8>> {
+fn pivot_preview(pres: &Presentation, book_path: Option<&Path>, bytes: &[u8]) -> Option<Vec<u8>> {
     let mut items: Vec<Json> = serde_json::from_slice(bytes).ok()?;
     let target = items.last()?;
     let link = target["op"] == "RefreshLink" || target["op"] == "QueryEdit";
@@ -1488,7 +1520,7 @@ fn pivot_preview(pres: &Presentation, bytes: &[u8]) -> Option<Vec<u8>> {
             Some("AddChart" | "ChartKind" | "ChartSource" | "ChartTitle")
         )
     });
-    let batch = prepare_batch(pres, None, items).ok()?;
+    let batch = prepare_batch(pres, None, book_path, items).ok()?;
     if link {
         let mut work = pres.clone();
         for command in batch.commands {
@@ -1513,6 +1545,7 @@ fn pivot_preview(pres: &Presentation, bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 struct BridgeCallbackState {
+    book_path: Option<std::path::PathBuf>,
     pivot_book: Option<Presentation>,
     snapshot_bytes: Vec<u8>,
     pending_batch: Option<Vec<u8>>,
@@ -1616,7 +1649,7 @@ extern "C" fn host_callback_trampoline(
             ibis_vba_abi::HOST_OP_PIVOT_PREVIEW => match state
                 .pivot_book
                 .as_ref()
-                .and_then(|pres| pivot_preview(pres, req))
+                .and_then(|pres| pivot_preview(pres, state.book_path.as_deref(), req))
             {
                 Some(snapshot) => (IBIS_VBA_OK, snapshot),
                 None => (IBIS_VBA_ERR_HOST, Vec::new()),
@@ -1723,6 +1756,7 @@ pub fn run_macro_in_editor(
         .map_err(|e| VbaRunError::Apply(format!("serialize snapshot: {e}")))?;
 
     let mut cb_state = BridgeCallbackState {
+        book_path: editor_path(editor).map(Path::to_owned),
         pivot_book: (vba_project_bin.is_some()
             || modules_json.is_some_and(|m| m.to_string().as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"queries")))
             || editor.presentation().workbook.as_ref().is_some_and(|w| !w.external_books.is_empty() || !w.queries.is_empty()) || editor

@@ -2393,6 +2393,26 @@ impl ExcelHost {
                 _ => return Err(fail()),
             },
         };
+        // Excel expands ShiftUp inside a table body to the width of the table.
+        // ShiftDown across only part of a table is an error.
+        let (c1, c2) = if down && !insert {
+            self.workbooks[wb].sheets[sheet].tables.iter()
+                .find(|t| t.has_headers && !t.show_totals && r1 > t.r1 && r2 <= t.r2 && c1 >= t.c1 && c2 <= t.c2)
+                .map_or((c1,c2), |t| (t.c1,t.c2))
+        } else { (c1,c2) };
+        // When all data rows are deleted Excel retains one empty row. Cells
+        // below the table move by the number of physically removed rows.
+        if down && !insert && self.workbooks[wb].sheets[sheet].tables.iter().any(|t| {
+            t.has_headers && !t.show_totals && t.c1 == c1 && t.c2 == c2 && t.r1 + 1 == r1 && t.r2 == r2
+        }) {
+            self.ensure_writable(wb, sheet, r1, c1, r2, c2)?;
+            if r2 > r1 {
+                self.shift_band(RangeRect { c1, c2, r2: r2 - 1, ..rect }, false, &[Value::Long(-4162)])?;
+            }
+            self.range_member(RangeRect { c1, c2, r2: r1, ..rect }, "clearcontents", &[])?;
+            self.recalculate_after_batch(wb);
+            return Ok(Some(Value::Boolean(true)));
+        }
         let (axis, at, n, limit) = if down {
             (Axis::Rows, r1, r2 - r1 + 1, 1_048_576)
         } else {
@@ -2417,13 +2437,16 @@ impl ExcelHost {
             let (start, end) = if down { (a, c) } else { (b, d) };
             overlaps(a, b, c, d) && (!affected(a, b) || !affected(c, d) || if insert { end >= limit - n } else { start < at + n })
         };
+        let body = |t: &TableSnapshot| down && t.has_headers && !t.show_totals
+            && c1 <= t.c1 && c2 >= t.c2 && r1 > t.r1 && r1 <= t.r2
+            && if insert { t.r2 < limit - n } else { r2 <= t.r2 && t.r2 - t.r1 > n };
         if sh.merged.iter().any(|&(a, b, c, d)| {
             if !overlaps(a,b,c,d) { return false; }
             let (start, end) = if down { (a,c) } else { (b,d) };
             !affected(a,b) || !affected(c,d) || (insert && end >= limit-n)
                 || (!insert && start < at+n && end >= at+n)
         })
-            || sh.tables.iter().any(|t| broken(t.r1, t.c1, t.r2, t.c2))
+            || sh.tables.iter().any(|t| !body(t) && broken(t.r1, t.c1, t.r2, t.c2))
             || sh.pivots.iter().any(|t| broken(t.r1, t.c1, t.r2, t.c2))
             || sh.auto_filter.is_some_and(|(a, b, c, d)| broken(a, b, c, d))
             || sh.cells.iter().any(|c| {
@@ -2445,7 +2468,13 @@ impl ExcelHost {
                 *pos = if insert { *pos + n } else { *pos - n };
             }
         };
-        for t in &mut sh.tables { translate(&mut t.r1,&mut t.c1,&mut t.r2,&mut t.c2); }
+        for t in &mut sh.tables {
+            if body(t) {
+                t.r2 = if insert { t.r2 + n } else { t.r2 - n };
+            } else {
+                translate(&mut t.r1, &mut t.c1, &mut t.r2, &mut t.c2);
+            }
+        }
         for p in &mut sh.pivots { translate(&mut p.r1,&mut p.c1,&mut p.r2,&mut p.c2); }
         if let Some((a,b,c,d))=&mut sh.auto_filter {translate(a,b,c,d);}
         sh.merged.retain_mut(|(a,b,c,d)| {
