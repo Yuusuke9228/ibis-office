@@ -24,14 +24,14 @@ pub(crate) enum Source {
 
 // The user supplies the driver and read-only account in the system DSN.
 // Never forward driver names, paths, credentials or connection options from VBA.
-pub(crate) fn dsn(name: &str) -> Result<Source> {
+pub(crate) fn dsn(name: &str, writable: bool) -> Result<Source> {
     let allowed = std::env::var("IBIS_VBA_READONLY_DSNS").unwrap_or_default();
     if name.is_empty()
         || name.len() > 32
         || !name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-        || !allowed.split(',').any(|s| s.trim() == name)
+        || (!writable && !allowed.split(',').any(|s| s.trim() == name))
     {
         return Err(HostError::new(70, "DSN is not enabled for macro queries"));
     }
@@ -269,9 +269,20 @@ impl Cursor {
     ) -> Result<Self> {
         use odbc_api::{Cursor as _, DataType, ResultSetMetadata};
         // Keep remote queries to projections, filters, grouping and ordinary aggregates.
-        if !sql
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" _,.*()=<>".contains(&b))
+        let mut quoted = false;
+        for b in sql.bytes() {
+            match b {
+                b'[' if !quoted => quoted = true,
+                b']' if quoted => quoted = false,
+                b'[' | b']' => return Err(HostError::new(70, "Invalid identifier")),
+                b'$' if !quoted => return Err(HostError::new(70, "Invalid identifier")),
+                _ => {}
+            }
+        }
+        if quoted
+            || !sql
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" _,.*()=<>[]$".contains(&b))
         {
             return Err(HostError::new(70, "Unsupported remote SQL syntax"));
         }
@@ -314,10 +325,22 @@ impl Cursor {
             }
             prev = token;
         }
-        let mut cur = db
-            .execute(sql, (), Some(5))
-            .map_err(failure)?
-            .ok_or_else(|| failure("query"))?;
+        // ACE file drivers reject SQL_ATTR_QUERY_TIMEOUT before executing SQL.
+        // Never retry execution errors or silently remove the timeout on remote DSNs.
+        let mut cur = match db.execute(sql, (), Some(5)) {
+            Err(odbc_api::Error::Diagnostics {
+                record,
+                function: "SQLSetStmtAttr",
+            }) if record.state.as_str() == "HYC00"
+                && record.native_error == 106
+                && std::env::var("IBIS_VBA_ACE_FILE_DRIVER").as_deref() == Ok("1") =>
+            {
+                db.execute(sql, (), None)
+            }
+            result => result,
+        }
+        .map_err(failure)?
+        .ok_or_else(|| failure("query"))?;
         let n = cur.num_result_cols().map_err(failure)?;
         if !(1..=256).contains(&n) {
             return Err(limit());
@@ -368,5 +391,343 @@ impl Cursor {
             result.rows.push(fields);
         }
         Ok(result)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a private directory containing the Excel SalesProbe fixtures"]
+fn excel_odbc_sales() {
+    use odbc_api::{ConnectionOptions, environment};
+    let root = std::env::var("IBIS_ODBC_SALES").unwrap();
+    assert!(!root.contains([';', '{', '}']));
+    let driver = std::env::var("IBIS_ODBC_TEST_DRIVER").unwrap();
+    let writable = Path::new(&root).join(format!("rollback-{}.accdb", std::process::id()));
+    if driver == "access" {
+        let mut original = std::fs::File::open(Path::new(&root).join("sales.accdb")).unwrap();
+        let mut copy = std::fs::File::create_new(&writable).unwrap();
+        std::io::copy(&mut original, &mut copy).unwrap();
+    }
+    let (source, table) = match driver.as_str() {
+        "excel" => (
+            format!(
+                r"Driver={{Microsoft Excel Driver (*.xls, *.xlsx, *.xlsm, *.xlsb)}};DBQ={root}\sales252.xlsx;ReadOnly=1;"
+            ),
+            "[Data$]",
+        ),
+        "dbase" => (
+            format!(
+                "Driver={{Microsoft Access dBASE Driver (*.dbf, *.ndx, *.mdx)}};DBQ={root};ReadOnly=1;"
+            ),
+            "[sales.dbf]",
+        ),
+        "text" => (
+            format!(
+                "Driver={{Microsoft Access Text Driver (*.txt, *.csv)}};DBQ={root};ReadOnly=1;"
+            ),
+            "[sales.csv]",
+        ),
+        "access" => (
+            format!(
+                r"Driver={{Microsoft Access Driver (*.mdb, *.accdb)}};DBQ={};ReadOnly=0;",
+                writable.display()
+            ),
+            "Sales",
+        ),
+        _ => panic!("unknown fixture"),
+    };
+    let db = environment()
+        .unwrap()
+        .connect_with_connection_string(&source, ConnectionOptions::default())
+        .unwrap();
+    let sql = format!("SELECT Team, SUM(Amount) AS Total FROM {table} GROUP BY Team ORDER BY Team");
+    let source = Source::Odbc(db);
+    if driver == "access" {
+        source.transaction("begintrans").unwrap();
+        source
+            .write("INSERT INTO Sales (Team,Amount) VALUES ('RollbackProbe',42)")
+            .unwrap();
+        source
+            .write("UPDATE Sales SET Amount=17 WHERE Team='RollbackProbe'")
+            .unwrap();
+        let updated = Cursor::query(
+            &source,
+            "SELECT Amount FROM Sales WHERE Amount=17",
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(updated.rows.len(), 1);
+        source
+            .write("DELETE FROM Sales WHERE Team='RollbackProbe'")
+            .unwrap();
+        source
+            .write("INSERT INTO Sales (Team,Amount) VALUES ('RollbackProbe',42)")
+            .unwrap();
+        source.transaction("rollbacktrans").unwrap();
+    }
+    let rs = Cursor::query(&source, &sql, None, false).unwrap();
+    assert_eq!(rs.rows.len(), 2);
+    for (row, (team, total)) in rs.rows.iter().zip([("North", "16"), ("South", "9")]) {
+        assert_eq!(row[0].text(), team);
+        assert_eq!(row[1].text(), total);
+    }
+    drop(source);
+    if driver == "access" {
+        std::fs::remove_file(writable).unwrap();
+    }
+}
+
+/// A write grant belongs to one operator-selected workbook and one DSN.
+/// Do not accept an alias for a read-only DSN, or a workbook-selected path.
+pub(crate) fn write_grant(config: &crate::protocol::SandboxConfig, name: &str) -> bool {
+    if config.read_only
+        || !config.allow_external_adodb
+        || name.is_empty()
+        || std::env::var("IBIS_VBA_WRITE_DSN").as_deref() != Ok(name)
+        || std::env::var("IBIS_VBA_READONLY_DSNS")
+            .unwrap_or_default()
+            .split(',')
+            .any(|v| v.trim().eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    let (Some(configured), Some(actual)) = (
+        std::env::var_os("IBIS_VBA_WRITE_BOOK"),
+        config.workbook_path.as_deref(),
+    ) else {
+        return false;
+    };
+    let path = Path::new(actual);
+    path.is_absolute()
+        && path.is_file()
+        && path == Path::new(&configured)
+        && path.canonicalize().is_ok_and(|p| {
+            #[cfg(windows)]
+            let p = std::path::PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"));
+            p == path
+        })
+}
+
+#[cfg(any(windows, feature = "odbc"))]
+impl Source {
+    pub fn transaction(&self, action: &str) -> Result<()> {
+        let Self::Odbc(c) = self else {
+            return Err(HostError::new(70, "Read-only source"));
+        };
+        match action {
+            "begintrans" => c.set_autocommit(false).map_err(failure),
+            "committrans" => c.commit().map_err(failure),
+            "rollbacktrans" => c.rollback().map_err(failure),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn write(&self, sql: &str) -> Result<()> {
+        let Self::Odbc(db) = self else {
+            return Err(HostError::new(70, "Read-only source"));
+        };
+        let deny = || HostError::new(70, "Expected a single literal INSERT, UPDATE or DELETE");
+        let sql = sql.trim().strip_suffix(';').unwrap_or(sql.trim()).trim();
+        if sql.len() > 32768 {
+            return Err(limit());
+        }
+        // Only direct columns and literal values. No expressions, procedures or multiple statements.
+        let mut tokens = Vec::new();
+        let mut input = sql;
+        while !input.is_empty() {
+            if tokens.len() > 1024 {
+                return Err(limit());
+            }
+            let end = match input.as_bytes()[0] {
+                b'(' | b')' | b',' | b'=' => 1,
+                39 => {
+                    let i = input[1..].find(char::from(39)).ok_or_else(deny)? + 2;
+                    if input[..i]
+                        .chars()
+                        .any(|c| c.is_control() || c == char::from(92))
+                    {
+                        return Err(deny());
+                    }
+                    i
+                }
+                _ => input
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || b"_.-".contains(b))
+                    .count(),
+            };
+            if end == 0 {
+                return Err(deny());
+            }
+            tokens.push(&input[..end]);
+            input = input[end..].trim_start();
+        }
+        let ident = |s: &str| {
+            s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        let literal = |s: &str| {
+            s.starts_with(char::from(39))
+                || s.eq_ignore_ascii_case("null")
+                || (s.bytes().all(|c| b"-0123456789.".contains(&c))
+                    && s.parse::<f64>().is_ok_and(f64::is_finite))
+        };
+        let mut t = tokens.into_iter();
+        let mut next = || t.next().ok_or_else(deny);
+        let op = next()?.to_ascii_lowercase();
+        match op.as_str() {
+            "insert" => {
+                if !next()?.eq_ignore_ascii_case("into") || !ident(next()?) || next()? != "(" {
+                    return Err(deny());
+                }
+                let mut count = 0;
+                loop {
+                    if !ident(next()?) {
+                        return Err(deny());
+                    }
+                    count += 1;
+                    match next()? {
+                        ")" => break,
+                        "," => (),
+                        _ => return Err(deny()),
+                    }
+                }
+                if !next()?.eq_ignore_ascii_case("values") || next()? != "(" {
+                    return Err(deny());
+                }
+                for i in 1..=count {
+                    if !literal(next()?) || next()? != if i == count { ")" } else { "," } {
+                        return Err(deny());
+                    }
+                }
+            }
+            "update" | "delete" => {
+                if op == "delete" && !next()?.eq_ignore_ascii_case("from") {
+                    return Err(deny());
+                }
+                if !ident(next()?) {
+                    return Err(deny());
+                }
+                if op == "update"
+                    && (!next()?.eq_ignore_ascii_case("set")
+                        || !ident(next()?)
+                        || next()? != "="
+                        || !literal(next()?))
+                {
+                    return Err(deny());
+                }
+                if !next()?.eq_ignore_ascii_case("where")
+                    || !ident(next()?)
+                    || next()? != "="
+                    || !literal(next()?)
+                {
+                    return Err(deny());
+                }
+            }
+            _ => return Err(deny()),
+        }
+        if t.next().is_some() {
+            return Err(deny());
+        }
+        match db.execute(sql, (), Some(5)) {
+            Err(odbc_api::Error::Diagnostics {
+                record,
+                function: "SQLSetStmtAttr",
+            }) if record.state.as_str() == "HYC00"
+                && record.native_error == 106
+                && std::env::var("IBIS_VBA_ACE_FILE_DRIVER").as_deref() == Ok("1") =>
+            {
+                db.execute(sql, (), None)
+            }
+            result => result,
+        }
+        .map_err(failure)?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an isolated LocalDB named pipe"]
+fn sqlserver_odbc_sales() {
+    use odbc_api::{ConnectionOptions, environment};
+    let pipe = std::env::var("IBIS_LOCALDB_PIPE").unwrap();
+    let key = pipe
+        .strip_prefix(r"np:\\.\pipe\LOCALDB#")
+        .and_then(|s| s.strip_suffix(r"\tsql\query"))
+        .unwrap();
+    assert!(!key.is_empty() && key.bytes().all(|b| b.is_ascii_hexdigit()));
+    let driver = std::env::var("IBIS_SQLSERVER_DRIVER").unwrap();
+    assert!(matches!(
+        driver.as_str(),
+        "SQL Server" | "ODBC Driver 17 for SQL Server"
+    ));
+    let source =
+        format!("Driver={{{driver}}};Server={pipe};Database=tempdb;Trusted_Connection=Yes;");
+    let db = environment()
+        .unwrap()
+        .connect_with_connection_string(&source, ConnectionOptions::default())
+        .unwrap();
+    db.set_autocommit(false).unwrap();
+    let table = format!("IbisProbe{}", std::process::id());
+    db.execute(
+        &format!("CREATE TABLE {table} (Team VARCHAR(16), Amount INT)"),
+        (),
+        Some(5),
+    )
+    .unwrap();
+    let source = Source::Odbc(db);
+    for (team, value) in [("North", 6), ("South", 9), ("North", 10)] {
+        source
+            .write(&format!(
+                "INSERT INTO {table} (Team,Amount) VALUES ('{team}',{value})"
+            ))
+            .unwrap();
+    }
+    let rs = Cursor::query(
+        &source,
+        &format!("SELECT Team, SUM(Amount) AS Total FROM {table} GROUP BY Team ORDER BY Team"),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(rs.rows.len(), 2);
+    for (row, (team, total)) in rs.rows.iter().zip([("North", "16"), ("South", "9")]) {
+        assert_eq!(row[0].text(), team);
+        assert_eq!(row[1].text(), total);
+    }
+    source.transaction("rollbacktrans").unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a disposable loopback MySQL-compatible database"]
+fn mysql_odbc_sales() {
+    use odbc_api::{ConnectionOptions, environment};
+    let port = std::env::var("IBIS_TEST_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    assert!(port >= 49152);
+    let password = std::env::var("IBIS_TEST_PASSWORD").unwrap();
+    assert_eq!(password.len(), 32);
+    assert!(password.bytes().all(|b| b.is_ascii_hexdigit()));
+    let driver = std::env::var("IBIS_MYSQL_DRIVER").unwrap();
+    assert!(matches!(driver.as_str(), "ANSI" | "Unicode"));
+    let source = format!(
+        "Driver={{MySQL ODBC 8.0 {driver} Driver}};SERVER=127.0.0.1;PORT={port};DATABASE=fixture;UID=probe;PWD={password};"
+    );
+    let db = environment()
+        .unwrap()
+        .connect_with_connection_string(&source, ConnectionOptions::default())
+        .map_err(failure)
+        .unwrap();
+    let source = Source::Odbc(db);
+    let sql = "SELECT Team, SUM(Amount) AS Total FROM Sales GROUP BY Team ORDER BY Team";
+    let rs = Cursor::query(&source, sql, None, false).unwrap();
+    assert_eq!(rs.rows.len(), 2);
+    for (row, (team, total)) in rs.rows.iter().zip([("North", "16"), ("South", "9")]) {
+        assert_eq!(row[0].text(), team);
+        assert_eq!(row[1].text(), total);
     }
 }

@@ -396,6 +396,8 @@ enum TextStreamState {
 }
 
 struct AdodbConnection {
+    #[cfg(any(windows,feature="odbc"))]
+    transaction: bool,
     db: Option<std::sync::Arc<crate::ado::Source>>,
     connection_string: String,
     state: i32, // 0 = adStateClosed, 1 = adStateOpen
@@ -426,6 +428,8 @@ impl SandboxObjects {
         }
         let h = ObjectHandle(ADODB_CONN_BASE + self.adodb_conns.len() as u64);
         self.adodb_conns.push(AdodbConnection {
+            #[cfg(any(windows,feature="odbc"))]
+            transaction:false,
             db: None,
             connection_string: String::new(),
             state: 0,
@@ -913,7 +917,7 @@ impl SandboxObjects {
         if let Some((key, name)) = s.trim().trim_end_matches(';').split_once('=')
             && key.trim().eq_ignore_ascii_case("dsn")
         {
-            return crate::ado::dsn(name.trim()).map(std::sync::Arc::new);
+            return crate::ado::dsn(name.trim(),crate::ado::write_grant(config,name.trim())).map(std::sync::Arc::new);
         }
         let lower = s.to_ascii_lowercase();
         if lower.contains("server=")
@@ -939,6 +943,44 @@ impl SandboxObjects {
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        #[cfg(any(windows, feature = "odbc"))]
+        {
+            let c = &mut self.adodb_conns[idx];
+            if matches!(name, "begintrans" | "committrans" | "rollbacktrans") {
+                let db = c.db.as_ref().ok_or_else(|| HostError::new(3704, "Connection is closed"))?;
+                let dsn = c
+                    .connection_string
+                    .trim()
+                    .trim_end_matches(';')
+                    .split_once('=')
+                    .filter(|(k, _)| k.trim().eq_ignore_ascii_case("dsn"))
+                    .map(|(_, v)| v.trim())
+                    .unwrap_or("");
+                if !crate::ado::write_grant(config, dsn) {
+                    return Err(HostError::new(70, "No database write grant"));
+                }
+                if !args.is_empty() || c.transaction == (name == "begintrans") {
+                    return Err(HostError::new(3251, "Invalid transaction state"));
+                }
+                db.transaction(name)?;
+                c.transaction = name == "begintrans";
+                return Ok(Some(if c.transaction { Value::Long(1) } else { Value::Empty }));
+            }
+            if name == "close" && c.transaction {
+                c.db.as_ref().unwrap().transaction("rollbacktrans")?;
+                c.transaction = false;
+            }
+            if name == "execute" && c.transaction {
+                let sql = arg_str(args, 0, name)?;
+                if !sql.trim_start().to_ascii_lowercase().starts_with("select") {
+                    if args.len() != 1 {
+                        return Err(HostError::new(450, "Unsupported Execute options"));
+                    }
+                    c.db.as_ref().unwrap().write(&sql)?;
+                    return Ok(Some(Value::Empty));
+                }
+            }
+        }
         match name {
             "execute" => {
                 let conn = self.adodb_conns[idx]
@@ -1224,6 +1266,68 @@ mod ado_tests {
                     .contains("secret")
             );
         }
+    }
+
+    #[cfg(any(windows, feature = "odbc"))]
+    #[test]
+    #[ignore = "requires the private transactional WRITE252 fixture"]
+    fn write_transaction() {
+        let mut sb = SandboxObjects::default();
+        let cfg = SandboxConfig {
+            allow_external_adodb: true,
+            workbook_path: Some(std::env::var("IBIS_VBA_WRITE_BOOK").unwrap()),
+            ..Default::default()
+        };
+        let vt = IbisVbaHostVtable::none();
+        let Value::Object(h) = sb.create_adodb_connection().unwrap() else { panic!() };
+        let ds = Value::Text("DSN=WRITE252".into());
+        assert!(
+            sb.member(
+                &SandboxConfig {
+                    allow_external_adodb: true,
+                    ..Default::default()
+                },
+                &vt,
+                h,
+                "open",
+                std::slice::from_ref(&ds)
+            )
+            .is_err()
+        );
+        sb.member(&cfg, &vt, h, "open", &[ds]).unwrap();
+        let mut run = |verb: &str, sql: &str| {
+            let args = if sql.is_empty() { vec![] } else { vec![Value::Text(sql.into())] };
+            sb.member(&cfg, &vt, h, verb, &args)
+        };
+        let insert = "INSERT INTO Changes (Id,Amount,Team) VALUES (252,16,'North')";
+        assert!(run("execute", insert).is_err());
+        run("begintrans", "").unwrap();
+        assert!(run("begintrans", "").is_err());
+        for bad in [
+            "DELETE FROM Changes",
+            "UPDATE Changes SET Amount=0",
+            "DELETE FROM Changes WHERE Id=252 OR 1=1",
+            "DELETE FROM Changes WHERE Id=252; DROP TABLE Changes",
+        ] {
+            assert!(run("execute", bad).is_err());
+        }
+        run("execute", insert).unwrap();
+        run("rollbacktrans", "").unwrap();
+        run("begintrans", "").unwrap();
+        run("execute", insert).unwrap();
+        run("execute", "UPDATE Changes SET Amount=18 WHERE Id=252").unwrap();
+        run("committrans", "").unwrap();
+        run("close", "").unwrap();
+        run("open", "DSN=WRITE252").unwrap();
+        let Some(Value::Object(rs)) = run("execute", "SELECT Amount FROM Changes WHERE Id=252").unwrap() else {
+            panic!()
+        };
+        assert_eq!(sb.copy_rows(rs, 1, 1, false).unwrap()[0][0].text(), "18");
+        sb.member(&cfg, &vt, h, "begintrans", &[]).unwrap();
+        sb.member(&cfg, &vt, h, "execute", &[Value::Text("DELETE FROM Changes WHERE Id=252".into())])
+            .unwrap();
+        sb.member(&cfg, &vt, h, "committrans", &[]).unwrap();
+        sb.member(&cfg, &vt, h, "close", &[]).unwrap();
     }
 
     #[cfg(any(windows, feature = "odbc"))]
