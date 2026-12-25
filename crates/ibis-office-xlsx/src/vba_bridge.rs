@@ -103,9 +103,42 @@ fn code_names(editor: &BaseEditor) -> CodeNames {
     if editor_path(editor).is_none() && file.iter().all(|(_, code)| code.is_empty()) {
         return CodeNames::ByPlace;
     }
-    let same = file.iter().map(|(name, _)| name.as_str()).eq(wb.sheets.iter().map(|s| s.name.as_str()));
-    let codes = file.into_iter().map(|(_, code)| code).collect();
-    if same { CodeNames::Of(codes) } else { CodeNames::Unknown(codes) }
+    match follow_code_names(&file, &wb.structure, &wb.sheets) {
+        Some(codes) => CodeNames::Of(codes),
+        None => CodeNames::Unknown(file.into_iter().map(|(_, code)| code).collect()),
+    }
+}
+
+/// Replay the same structural edits used by the writer. A deleted sheet's code
+/// name must never pass to a new sheet with the old tab name or position.
+fn follow_code_names(
+    file: &[(String, String)],
+    edits: &[ibis_doc_model::sheet_ops::StructureEdit],
+    sheets: &[WorkbookSheet],
+) -> Option<Vec<String>> {
+    use ibis_doc_model::sheet_ops::StructureEdit as Edit;
+    let mut order = file.to_vec();
+    for edit in edits {
+        match *edit {
+            Edit::AddSheet { sheet, ref name, .. } if sheet <= order.len() => order.insert(sheet, (name.clone(), String::new())),
+            Edit::DeleteSheet { sheet } if sheet < order.len() => { order.remove(sheet); }
+            Edit::MoveSheet { sheet, to } if sheet < order.len() && to < order.len() => {
+                let entry = order.remove(sheet);
+                order.insert(to, entry);
+            }
+            Edit::RenameSheet { sheet, ref name } => order.get_mut(sheet)?.0.clone_from(name),
+            Edit::Insert { .. } | Edit::Delete { .. } | Edit::HideSheet { .. } => {}
+            _ => return None,
+        }
+    }
+    if !order.iter().map(|(name, _)| name).eq(sheets.iter().map(|s| &s.name)) {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    if order.iter().any(|(_, code)| !code.is_empty() && !seen.insert(code.to_ascii_lowercase())) {
+        return None;
+    }
+    Some(order.into_iter().map(|(_, code)| code).collect())
 }
 
 /// The name and the `codeName` of each sheet of the file as it was read (`source` saved with no change is the file itself).
@@ -534,6 +567,8 @@ pub fn apply_mutations_atomic(
         id.ok_or_else(|| format!("The sheet '{name}' is hidden or is not a worksheet: a macro cannot change it yet"))
     };
 
+    // Resolve at the point of activation, so later sheet renames keep the same identity.
+    let mut active = None;
     let mut applied = 0usize;
     for item in &items {
         let op = item.get("op").and_then(Json::as_str).unwrap_or("");
@@ -586,6 +621,21 @@ pub fn apply_mutations_atomic(
                 if let Some(stored) = &mut stored {
                     stored.add(sid, row, col);
                 }
+                applied += 1;
+            }
+            "SetLocked" => {
+                flush_edits(&mut pending_edits, &mut commands);
+                let sheet = resolve_sheet(item["sheet"].as_str().unwrap_or(""), &sheet_ids)?;
+                let coord = |key: &str| item[key].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("Invalid VBA range");
+                let (r1, c1, r2, c2) = (coord("r1")?, coord("c1")?, coord("r2")?, coord("c2")?);
+                if r1 > r2 || c1 > c2 || r2 >= 1_048_576 || c2 >= 16_384 {
+                    return Err("Invalid VBA lock range".to_owned());
+                }
+                let locked = item["locked"].as_bool().ok_or("Missing Locked value")?;
+                let range = CellRange { first_row: r1, first_column: c1, last_row: r2, last_column: c2 };
+                commands.push(Command::Sheet(SheetCommand::SetFormat {
+                    sheet, ranges: vec![range], change: StyleChange::Locked(locked),
+                }));
                 applied += 1;
             }
             "SetCellStyle" => {
@@ -871,21 +921,46 @@ pub fn apply_mutations_atomic(
                     applied += 1;
                 }
             }
-            // Which sheet is shown is not changed yet; nothing in the workbook is lost by that.
-            "SetActiveSheet" => {}
+            "SetActiveSheet" => {
+                let sheet = resolve_sheet(item.get("sheet").and_then(Json::as_str).unwrap_or(""), &sheet_ids)?;
+                let selection = item.get("selection").map(|value| {
+                    let range: (u32, u32, u32, u32) = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                    let (r1, c1, r2, c2) = range;
+                    if r1 > r2 || c1 > c2 || r2 >= 1_048_576 || c2 >= 16_384 {
+                        return Err("Invalid VBA selection".to_owned());
+                    }
+                    Ok(range)
+                }).transpose()?;
+                active = Some((sheet, selection));
+            }
             _ => return Err(format!("The macro's operation '{op}' cannot be applied to the workbook yet")),
         }
     }
 
     flush_edits(&mut pending_edits, &mut commands);
-    if commands.is_empty() {
-        return Ok(applied);
+    let active = active.filter(|(id, _)| sheet_ids.values().any(|v| v == id));
+    if active.is_some() && editor.cell_edit().is_some() {
+        return Err("Finish editing the current cell before activating a worksheet".to_owned());
     }
-
-    editor
-        .document
-        .execute(commands)
-        .map_err(|e| format!("failed to execute VBA workbook transaction: {e}"))?;
+    if !commands.is_empty() {
+        editor.document.execute(commands)
+            .map_err(|e| format!("failed to execute VBA workbook transaction: {e}"))?;
+    }
+    // View changes do not create an Undo entry. Never switch on a failed macro.
+    if let Some((id, selection)) = active {
+        editor.set_current_slide(id);
+        editor.set_selection(Vec::new());
+        if let Some(index) = editor.presentation().slide_index(id) {
+            editor.list_scroll.scroll_to_item(index);
+        }
+        if let Some((r1, c1, r2, c2)) = selection {
+            editor.set_cell(c1, r1);
+            if (r1, c1) != (r2, c2) {
+                editor.wb_mut().cell_ends.insert(id, (c2, r2));
+            }
+            editor.scroll_cell_into_view();
+        }
+    }
     cx.notify();
     Ok(applied)
 }

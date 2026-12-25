@@ -131,7 +131,6 @@ impl Obj {
             (Obj::Shape { .. } | Obj::ShapeCharacters { .. }, _) if set => "Changing a shape",
             (Obj::PageSetup { .. }, _) if set => "Changing PageSetup",
             (Obj::Range { .. }, "formulaarray") if set => "Setting Range.FormulaArray",
-            (Obj::Range { .. }, "locked") if set => "Setting Range.Locked",
             _ if set => return None,
             (Obj::ListObjects { .. }, "add") => "ListObjects.Add",
             (Obj::ChartObjects { .. }, "add") => "ChartObjects.Add",
@@ -165,17 +164,6 @@ struct ClipboardRect {
     rows: u32,
     cols: u32,
     cells: Vec<CellSnapshot>,
-}
-
-impl ClipboardRect {
-    /// Excel fills a range that is a multiple of the copied one with copies, which is not done here yet: an error, not the first copy only (#252).
-    fn ensure_pasted_once(&self, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> Result<(), HostError> {
-        let (rows, cols) = (r2 - r1 + 1, c2 - c1 + 1);
-        if (rows, cols) != (self.rows, self.cols) && rows % self.rows == 0 && cols % self.cols == 0 {
-            return Err(HostError::new(1004, "Pasting the copied cells more than once into a larger range is not supported yet"));
-        }
-        Ok(())
-    }
 }
 
 /// Complete Excel VBA host state for a single macro execution.
@@ -864,6 +852,17 @@ impl ExcelHost {
         raw: &str,
         dynamic: bool,
     ) {
+        self.store_formula(wb, sheet, row, col, raw, dynamic);
+        self.recalculate_after_batch(wb);
+    }
+
+    fn recalculate_after_batch(&mut self, wb: usize) {
+        if self.calculation != -4135 {
+            recalculate_workbook(&mut self.workbooks[wb], None);
+        }
+    }
+
+    fn store_formula(&mut self, wb: usize, sheet: usize, row: u32, col: u32, raw: &str, dynamic: bool) {
         let sname = self.sheet_name(wb, sheet);
         if let Some(stripped) = raw.trim().strip_prefix('=') {
             let formula = format!("={stripped}");
@@ -886,9 +885,6 @@ impl ExcelHost {
                     dynamic_array: dynamic,
                 },
             );
-            if self.calculation != -4135 {
-                recalculate_workbook(&mut self.workbooks[wb], None);
-            }
         } else {
             // Non-formula string assigned to `.Formula` stores as literal value (Excel parity!).
             let val = if raw.is_empty() {
@@ -1102,33 +1098,41 @@ impl ExcelHost {
                 }
                 Ok(Some(Value::Text(shown.unwrap_or_default())))
             }
-            "formula" | "formula2" | "formulaarray" | "formulalocal" | "formular1c1local" => {
-                if name != "formulaarray" && (r1, c1) != (r2, c2) {
-                    return Err(HostError::new(1004, "Reading the formulas of more than one cell at once is not supported yet"));
-                }
-                let cell = self.workbooks[wb].sheets[sheet]
-                    .cells
-                    .iter()
-                    .find(|c| c.row == r1 && c.col == c1);
-                if let Some(f) = cell.and_then(|c| c.formula.as_deref()) {
-                    // The *Local ones in the region's terms (#252 R3); FormulaR1C1Local with R1C1 references.
-                    let f = match name {
-                        "formulalocal" => crate::local_terms::formula_local(f, &self.region()),
-                        "formular1c1local" => crate::local_terms::formula_local(&crate::local_terms::a1_to_r1c1(f, r1, c1), &self.region()),
+            "formula" | "formula2" | "formulaarray" | "formulalocal" | "formular1c1" | "formular1c1local" => {
+                let region = self.region();
+                let read = |cell: &CellSnapshot| {
+                    let Some(f) = cell.formula.as_deref() else { return json_to_vba(&cell.value) };
+                    Value::Text(match name {
+                        "formulalocal" => crate::local_terms::formula_local(f, &region),
+                        "formular1c1" => crate::local_terms::a1_to_r1c1(f, cell.row, cell.col),
+                        "formular1c1local" => crate::local_terms::formula_local(
+                            &crate::local_terms::a1_to_r1c1(f, cell.row, cell.col), &region),
                         _ => f.to_owned(),
-                    };
-                    return Ok(Some(Value::Text(f)));
+                    })
+                };
+                let cells = &self.workbooks[wb].sheets[sheet].cells;
+                if name == "formulaarray" || (r1, c1) == (r2, c2) {
+                    let cell = cells.iter().find(|c| (c.row, c.col) == (r1, c1));
+                    return Ok(Some(cell.map(read).unwrap_or(Value::Empty)));
                 }
-                let v = cell.map(|c| json_to_vba(&c.value).text()).unwrap_or_default();
-                Ok(Some(Value::Text(v)))
+                let (rows, cols) = (r2 - r1 + 1, c2 - c1 + 1);
+                if u64::from(rows) * u64::from(cols) > 65_536 {
+                    return Err(HostError::new(7, "Range.Formula exceeds VBA array limit"));
+                }
+                let mut values = vec![Value::Empty; (rows * cols) as usize];
+                for cell in cells.iter().filter(|c| (r1..=r2).contains(&c.row) && (c1..=c2).contains(&c.col)) {
+                    values[((cell.row - r1) * cols + cell.col - c1) as usize] = read(cell);
+                }
+                let array = VbaArray::matrix(rows as i32, cols as i32, values)
+                    .ok_or_else(|| HostError::new(7, "Range.Formula array creation failed"))?;
+                Ok(Some(Value::Array(Box::new(array))))
             }
             "hasformula" => {
-                let has = self.workbooks[wb].sheets[sheet]
-                    .cells
-                    .iter()
-                    .find(|c| c.row == r1 && c.col == c1)
-                    .is_some_and(|c| c.formula.is_some());
-                Ok(Some(Value::Boolean(has)))
+                let count = self.workbooks[wb].sheets[sheet].cells.iter().filter(|c| {
+                    (r1..=r2).contains(&c.row) && (c1..=c2).contains(&c.col) && (c.formula.is_some() || c.formula_hidden)
+                }).count() as u64;
+                let total = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+                Ok(Some(if count == 0 || count == total { Value::Boolean(count != 0) } else { Value::Null }))
             }
             "hasarray" => {
                 let has = self.workbooks[wb].sheets[sheet]
@@ -1312,12 +1316,11 @@ impl ExcelHost {
                 })?))
             }
             "locked" => {
-                let locked = self.workbooks[wb].sheets[sheet]
-                    .cells
-                    .iter()
-                    .find(|c| c.row == r1 && c.col == c1)
-                    .is_none_or(|c| c.locked);
-                Ok(Some(Value::Boolean(locked)))
+                let unlocked = self.workbooks[wb].sheets[sheet].cells.iter().filter(|cell| {
+                    !cell.locked && (r1..=r2).contains(&cell.row) && (c1..=c2).contains(&cell.col)
+                }).count() as u64;
+                let total = u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1);
+                Ok(Some(if unlocked == 0 || unlocked == total { Value::Boolean(unlocked == 0) } else { Value::Null }))
             }
             "hidden" => {
                 let hidden = self.workbooks[wb].sheets[sheet].hidden_rows.contains(&r1);
@@ -1387,8 +1390,7 @@ impl ExcelHost {
                 if let Some(dest_arg) = args.first().filter(|v| !matches!(v, Value::Missing)) {
                     let (ds, dr1, dc1, dr2, dc2) =
                         self.extract_range_coords(wb, sheet, None, dest_arg)?;
-                    rect.ensure_pasted_once((dr1, dc1, dr2, dc2))?;
-                    self.paste_rect(wb, ds, dr1, dc1, &rect, -4104)?;
+                    self.paste_rect(wb, ds, (dr1, dc1, dr2, dc2), &rect, -4104, false, false)?;
                 } else {
                     self.clipboard = Some(rect);
                 }
@@ -1399,14 +1401,15 @@ impl ExcelHost {
                     Some(v) => value_to_i32(v)?,
                     None => -4104,
                 };
-                if !matches!(paste, -4104 | -4163 | -4122) || args.iter().skip(1).any(|v| !matches!(v, Value::Missing)) {
-                    return Err(HostError::new(1004, "Range.PasteSpecial supports xlPasteAll, xlPasteValues and xlPasteFormats only, with no other argument"));
+                let operation = args.get(1).filter(|v| !matches!(v, Value::Missing)).map(value_to_i32).transpose()?.unwrap_or(-4142);
+                if !matches!(paste, -4104 | -4163 | -4122 | -4123 | 11 | 12) || operation != -4142 {
+                    return Err(HostError::new(1004, "Unsupported PasteSpecial type or operation"));
                 }
+                let flag = |i| args.get(i).is_some_and(|v| !matches!(v, Value::Missing) && value_truthy(v));
                 let Some(rect) = self.clipboard.clone() else {
                     return Err(HostError::new(1004, "Clipboard is empty"));
                 };
-                rect.ensure_pasted_once((r1, c1, r2, c2))?;
-                self.paste_rect(wb, sheet, r1, c1, &rect, paste)?;
+                self.paste_rect(wb, sheet, (r1, c1, r2, c2), &rect, paste, flag(2), flag(3))?;
                 Ok(Some(Value::Empty))
             }
             "insert" => {
@@ -1479,6 +1482,10 @@ impl ExcelHost {
                 self.ensure_shown(wb, sheet)?;
                 self.workbooks[wb].active_sheet = sheet;
                 self.workbooks[wb].selection = (r1, c1, r2, c2);
+                self.record(wb, HostMutation::SetActiveSheet {
+                    sheet: self.sheet_name(wb, sheet),
+                    selection: Some((r1, c1, r2, c2)),
+                });
                 Ok(Some(Value::Empty))
             }
             "autofit" => Ok(Some(Value::Empty)),
@@ -1612,10 +1619,39 @@ impl ExcelHost {
             }
             "formula" | "formula2" | "formulalocal" => {
                 self.ensure_writable(wb, sheet, r1, c1, r2, c2)?;
-                if matches!(value, Value::Array(_)) {
-                    return Err(HostError::new(1004, "Setting the formulas of a range from an array is not supported yet"));
-                }
                 let dynamic = name == "formula2";
+                if let Value::Array(arr) = &value {
+                    let bounds = arr.bounds();
+                    if bounds.len() != 2 {
+                        return Err(HostError::new(1004, "Expected a two-dimensional formula array"));
+                    }
+                    if u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) > 65_536 {
+                        return Err(HostError::new(7, "Range.Formula exceeds VBA array limit"));
+                    }
+                    let region = self.region();
+                    // Convert the entire input before recording any changes, even under On Error Resume Next.
+                    let mut writes = Vec::new();
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            let mut element = bounds[0].0.checked_add((r - r1) as i32)
+                                .zip(bounds[1].0.checked_add((c - c1) as i32))
+                                .and_then(|(i, j)| arr.value_at(&[i, j])).unwrap_or(Value::Error(2042));
+                            if name == "formulalocal" && let Value::Text(text) = &mut element && text.trim_start().starts_with('=') {
+                                *text = crate::local_terms::formula_from_local(text, &region)?;
+                            }
+                            writes.push((r, c, element));
+                        }
+                    }
+                    for (r, c, element) in writes {
+                        if let Value::Text(f) = element {
+                            self.store_formula(wb, sheet, r, c, &f, dynamic);
+                        } else {
+                            self.set_cell_value_internal(wb, sheet, r, c, vba_to_json(&element));
+                        }
+                    }
+                    self.recalculate_after_batch(wb);
+                    return Ok(());
+                }
                 let raw = value.text();
                 // FormulaLocal is written in the region's terms (#252 R3): a separator not the region's is error 1004.
                 let raw = if name == "formulalocal" && raw.trim_start().starts_with('=') { crate::local_terms::formula_from_local(&raw, &self.region())? } else { raw };
@@ -1693,13 +1729,28 @@ impl ExcelHost {
             "locked" => {
                 self.ensure_sheet_structure_writable(wb, sheet)?;
                 let locked = value_truthy(&value);
-                for r in r1..=r2 {
-                    for c in c1..=c2 {
-                        let cell =
-                            get_or_insert_cell_mut(&mut self.workbooks[wb].sheets[sheet], r, c);
+                let sh = &mut self.workbooks[wb].sheets[sheet];
+                if !locked && u64::from(r2 - r1 + 1) * u64::from(c2 - c1 + 1) > 65_536 {
+                    return Err(HostError::new(7, "Range.Locked exceeds VBA cell limit"));
+                }
+                let mut stored = HashSet::new();
+                for cell in &mut sh.cells {
+                    if (r1..=r2).contains(&cell.row) && (c1..=c2).contains(&cell.col) {
                         cell.locked = locked;
+                        stored.insert((cell.row, cell.col));
                     }
                 }
+                // Empty cells are locked by default and need no explicit entry when relocking.
+                if !locked {
+                    for r in r1..=r2 {
+                        for c in c1..=c2 {
+                            if !stored.contains(&(r, c)) {
+                                sh.cells.push(CellSnapshot { row: r, col: c, locked: false, ..Default::default() });
+                            }
+                        }
+                    }
+                }
+                self.record(wb, HostMutation::SetLocked { sheet: self.sheet_name(wb, sheet), r1, c1, r2, c2, locked });
                 Ok(())
             }
             "hidden" => {
@@ -1772,76 +1823,92 @@ impl ExcelHost {
         &mut self,
         wb: usize,
         sheet: usize,
-        r1: u32,
-        c1: u32,
+        (r1, c1, bottom, right): (u32, u32, u32, u32),
         rect: &ClipboardRect,
         paste: i32,
+        skip_blanks: bool,
+        transpose: bool,
     ) -> Result<(), HostError> {
-        let r2 = r1 + rect.rows.saturating_sub(1);
-        let c2 = c1 + rect.cols.saturating_sub(1);
+        let (rows, cols) = if transpose { (rect.cols, rect.rows) } else { (rect.rows, rect.cols) };
+        let (height, width) = (bottom - r1 + 1, right - c1 + 1);
+        let (height, width) = if height == 1 && width == 1 {
+            (rows, cols)
+        } else if height % rows == 0 && width % cols == 0 {
+            (height, width)
+        } else {
+            return Err(HostError::new(1004, "The copy area and the paste area aren't the same size"));
+        };
+        if r1 >= 1_048_576 || c1 >= 16_384 || height > 1_048_576 - r1 || width > 16_384 - c1 {
+            return Err(HostError::new(1004, "Paste exceeds worksheet bounds"));
+        }
+        let copies = u64::from(height / rows) * u64::from(width / cols);
+        if copies > 1 && copies.saturating_mul(rect.cells.len() as u64) > 65_536 {
+            return Err(HostError::new(7, "Repeated paste exceeds VBA cell limit"));
+        }
+        let (r2, c2) = (r1 + height - 1, c1 + width - 1);
         self.ensure_writable(wb, sheet, r1, c1, r2, c2)?;
-        let values_only = paste == -4163; // xlPasteValues
-        let formats_only = paste == -4122; // xlPasteFormats
+        let values_only = matches!(paste, -4163 | 12);
+        let formats_only = paste == -4122;
         if !values_only && !formats_only && rect.cells.iter().any(|c| c.formula_hidden || c.array_formula) {
             return Err(HostError::new(1004, "Copying a hidden formula or an array formula is not supported yet"));
         }
         let sname = self.sheet_name(wb, sheet);
-        if !formats_only {
-            // The empty cells copied empty those they are pasted on.
-            let copied: HashSet<(u32, u32)> = rect.cells.iter().map(|c| (r1 + c.row, c1 + c.col)).collect();
+        let offset = |cell: &CellSnapshot| if transpose { (cell.col, cell.row) } else { (cell.row, cell.col) };
+        if !formats_only && !skip_blanks {
+            // Only visit existing cells in the sparse gaps between copied cells.
+            let copied: HashSet<_> = rect.cells.iter().map(offset).collect();
             let old = self.workbooks[wb].sheets[sheet].cells.iter().map(|c| (c.row, c.col));
-            let emptied: Vec<(u32, u32)> = old.filter(|at| (r1..=r2).contains(&at.0) && (c1..=c2).contains(&at.1) && !copied.contains(at)).collect();
+            let emptied: Vec<_> = old.filter(|&(r, c)| (r1..=r2).contains(&r) && (c1..=c2).contains(&c)
+                && !copied.contains(&((r - r1) % rows, (c - c1) % cols))).collect();
             for (r, c) in emptied {
                 self.set_cell_value_internal(wb, sheet, r, c, CellValJson::Empty);
             }
         }
-        let distance = (i64::from(r1) - i64::from(rect.from.0), i64::from(c1) - i64::from(rect.from.1));
         for src in &rect.cells {
-            let rr = r1 + src.row;
-            let cc = c1 + src.col;
-            if !formats_only {
-                if !values_only && let Some(ref f) = src.formula {
-                    let moved = formula::shift(f.strip_prefix('=').unwrap_or(f), distance.0, distance.1);
-                    self.set_cell_formula_internal(wb, sheet, rr, cc, &format!("={moved}"), src.dynamic_array);
-                } else {
-                    self.set_cell_value_internal(wb, sheet, rr, cc, src.value.clone());
-                }
+            if skip_blanks && matches!(src.value, CellValJson::Empty) && src.formula.is_none() && !src.formula_hidden {
+                continue;
             }
-            if !values_only {
-                let cell = get_or_insert_cell_mut(&mut self.workbooks[wb].sheets[sheet], rr, cc);
-                cell.bold = src.bold;
-                cell.italic = src.italic;
-                cell.font_name = src.font_name.clone();
-                cell.font_size = src.font_size;
-                cell.font_color = src.font_color;
-                cell.fill_color = src.fill_color;
-                cell.number_format = src.number_format.clone();
-                cell.border_style = src.border_style;
-                if src.bold.is_some()
-                    || src.italic.is_some()
-                    || src.font_color.is_some()
-                    || src.fill_color.is_some()
-                    || src.number_format.is_some()
-                {
-                    self.record(
-                        wb,
-                        HostMutation::SetCellStyle {
-                            sheet: sname.clone(),
-                            row: rr,
-                            col: cc,
-                            bold: src.bold,
-                            italic: src.italic,
-                            font_name: src.font_name.clone(),
-                            font_size: src.font_size,
-                            font_color: src.font_color,
-                            fill_color: src.fill_color,
-                            number_format: src.number_format.clone(),
-                            border_style: src.border_style,
-                        },
-                    );
+            let (dr, dc) = offset(src);
+            for rr in (r1 + dr..=r2).step_by(rows as usize) {
+                for cc in (c1 + dc..=c2).step_by(cols as usize) {
+                    let distance = (i64::from(rr) - i64::from(rect.from.0 + src.row), i64::from(cc) - i64::from(rect.from.1 + src.col));
+                    if !formats_only {
+                        if !values_only && let Some(ref f) = src.formula {
+                            let moved = formula::shift(f.strip_prefix('=').unwrap_or(f), distance.0, distance.1);
+                            self.store_formula(wb, sheet, rr, cc, &format!("={moved}"), src.dynamic_array);
+                        } else {
+                            self.set_cell_value_internal(wb, sheet, rr, cc, src.value.clone());
+                        }
+                    }
+                    if matches!(paste, -4104 | -4122 | 11 | 12) {
+                        let all = matches!(paste, -4104 | -4122);
+                        let cell = get_or_insert_cell_mut(&mut self.workbooks[wb].sheets[sheet], rr, cc);
+                        if all {
+                            cell.bold = src.bold;
+                            cell.italic = src.italic;
+                            cell.font_name = src.font_name.clone();
+                            cell.font_size = src.font_size;
+                            cell.font_color = src.font_color;
+                            cell.fill_color = src.fill_color;
+                            cell.border_style = src.border_style;
+                        }
+                        cell.number_format = src.number_format.clone();
+                        if src.number_format.is_some() || all && (src.bold.is_some() || src.italic.is_some()
+                            || src.font_color.is_some() || src.fill_color.is_some() || src.font_name.is_some()
+                            || src.font_size.is_some() || src.border_style.is_some()) {
+                            self.record(wb, HostMutation::SetCellStyle {
+                                sheet: sname.clone(), row: rr, col: cc,
+                                bold: src.bold.filter(|_| all), italic: src.italic.filter(|_| all),
+                                font_name: src.font_name.clone().filter(|_| all), font_size: src.font_size.filter(|_| all),
+                                font_color: src.font_color.filter(|_| all), fill_color: src.fill_color.filter(|_| all),
+                                number_format: src.number_format.clone(), border_style: src.border_style.filter(|_| all),
+                            });
+                        }
+                    }
                 }
             }
         }
+        if !formats_only { self.recalculate_after_batch(wb); }
         Ok(())
     }
 
@@ -2023,14 +2090,15 @@ impl ExcelHost {
         if args.iter().skip(5).any(|v| !matches!(v, Value::Missing)) || what.contains(['*', '?', '~']) {
             return Err(HostError::new(1004, "Range.Replace with wildcards, or with arguments after MatchCase, is not supported yet"));
         }
-        // Excel replaces in the text of the formulas; here they would become values.
-        if self.has_formula(wb, sheet, (r1, c1, eff_r2, eff_c2)) {
-            return Err(HostError::new(1004, "Range.Replace is not supported yet for a range with formulas"));
-        }
+        self.ensure_movable_formulas(wb, sheet, (r1, c1, eff_r2, eff_c2))?;
         let mut any = false;
         for r in r1..=eff_r2 {
             for c in c1..=eff_c2 {
-                let text = json_to_vba(&self.get_cell_val(wb, sheet, r, c)).text();
+                let formula = self.workbooks[wb].sheets[sheet].cells.iter()
+                    .find(|cell| cell.row == r && cell.col == c && cell.formula.is_some());
+                let dynamic = formula.is_some_and(|cell| cell.dynamic_array);
+                let text = formula.and_then(|cell| cell.formula.clone())
+                    .unwrap_or_else(|| json_to_vba(&self.get_cell_val(wb, sheet, r, c)).text());
                 if text.is_empty() && !what.is_empty() {
                     continue;
                 }
@@ -2047,6 +2115,11 @@ impl ExcelHost {
                     replace_case_insensitive(&text, &what, &replacement)
                 };
                 if let Some(new_text) = updated {
+                    if formula.is_some() || new_text.starts_with('=') {
+                        self.store_formula(wb, sheet, r, c, &new_text, dynamic);
+                        any = true;
+                        continue;
+                    }
                     let val = new_text
                         .parse::<f64>()
                         .map(CellValJson::Number)
@@ -2056,7 +2129,18 @@ impl ExcelHost {
                 }
             }
         }
+        if any { self.recalculate_after_batch(wb); }
         Ok(Some(Value::Boolean(any)))
+    }
+
+    fn ensure_movable_formulas(&self, wb: usize, sheet: usize, (r1, c1, r2, c2): (u32, u32, u32, u32)) -> Result<(), HostError> {
+        if self.workbooks[wb].sheets[sheet].cells.iter().any(|cell| {
+            (r1..=r2).contains(&cell.row) && (c1..=c2).contains(&cell.col)
+                && (cell.formula_hidden || cell.array_formula || cell.spill_size.is_some())
+        }) {
+            return Err(HostError::new(1004, "Cannot move a hidden, array or spill formula"));
+        }
+        Ok(())
     }
 
     fn range_sort(&mut self, rect: RangeRect, args: &[Value]) -> Result<Option<Value>, HostError> {
@@ -2064,19 +2148,26 @@ impl ExcelHost {
         self.ensure_writable(wb, sheet, r1, c1, r2, c2)?;
         let given = |i: usize| args.get(i).filter(|v| !matches!(v, Value::Missing));
         let refused = |what: &str| Err(HostError::new(1004, format!("Range.Sort {what} is not supported yet")));
-        // Sort(Key1, Order1, Key2, Type, Order2, Key3, Order3, Header, ...): one key, from the top down.
-        if (2..=6).chain(8..args.len()).any(|i| given(i).is_some()) {
-            return refused("with arguments other than Key1, Order1 and Header");
+        if given(3).is_some() || (8..args.len()).any(|i| given(i).is_some()) {
+            return refused("with Type or arguments after Header");
         }
-        let key_col = match given(0) {
-            None => c1,
-            Some(Value::Object(h)) => match self.get_obj(*h) {
-                Some(Obj::Range { wb: kw, sheet: ks, c1: kc, .. }) if (kw, ks) == (wb, sheet) && (c1..=c2).contains(&kc) => kc,
-                _ => return refused("by a key outside the range"),
-            },
-            Some(_) => return refused("by a key that is not a Range"),
-        };
-        let order1 = given(1).map(value_to_i32).transpose()?.unwrap_or(1); // 1=xlAscending, 2=xlDescending
+        let mut keys = Vec::new();
+        for (key, order) in [(0, 1), (2, 4), (5, 6)] {
+            let column = match given(key) {
+                None if key == 0 => c1,
+                None if given(order).is_none() => continue,
+                Some(Value::Object(h)) => match self.get_obj(*h) {
+                    Some(Obj::Range { wb: kw, sheet: ks, c1: kc, .. }) if (kw, ks) == (wb, sheet) && (c1..=c2).contains(&kc) => kc,
+                    _ => return refused("by a key outside the range"),
+                },
+                _ => return refused("without a range key"),
+            };
+            let direction = given(order).map(value_to_i32).transpose()?.unwrap_or(1);
+            if !matches!(direction, 1 | 2) || keys.iter().any(|&(col, _)| col == column) {
+                return Err(HostError::new(1004, "Invalid sort order or duplicate key"));
+            }
+            keys.push((column, direction));
+        }
         let header = given(7).map(value_to_i32).transpose()?.unwrap_or(2); // 1=xlYes, 2=xlNo
         if !matches!(header, 1 | 2) {
             return refused("with Header:=xlGuess");
@@ -2090,38 +2181,46 @@ impl ExcelHost {
         if start_row >= r2 {
             return Ok(Some(Value::Empty));
         }
-        if self.has_formula(wb, sheet, (start_row, c1, r2, c2)) {
-            return refused("of a range with formulas");
-        }
+        self.ensure_movable_formulas(wb, sheet, (start_row, c1, r2, c2))?;
         if self.workbooks[wb].sheets[sheet].merged.iter().any(|&(mr1, mc1, mr2, mc2)| mr1 <= r2 && mr2 >= start_row && mc1 <= c2 && mc2 >= c1) {
             return refused("of a range with merged cells");
         }
 
-        let mut rows: Vec<Vec<CellValJson>> = Vec::new();
-        for r in start_row..=r2 {
-            // limit-ok: column span bounded by Excel MAX_COLUMN (16,384)
-            let mut row_vals = Vec::with_capacity((c2 - c1 + 1) as usize);
-            for c in c1..=c2 {
-                row_vals.push(self.get_cell_val(wb, sheet, r, c));
-            }
-            rows.push(row_vals);
-        }
-        let rel_col = key_col.saturating_sub(c1) as usize;
+        // Compare cached results before any writes. Move the original formulas, including
+        // their absolute references, using the displacement of each source row.
+        let cells: std::collections::BTreeMap<_, _> = self.workbooks[wb].sheets[sheet].cells.iter()
+            .filter(|c| (start_row..=r2).contains(&c.row) && (c1..=c2).contains(&c.col))
+            .map(|c| ((c.row, c.col), c.clone())).collect();
+        let mut rows: Vec<_> = (start_row..=r2).collect();
         rows.sort_by(|a, b| {
-            let va = a.get(rel_col).unwrap_or(&CellValJson::Empty);
-            let vb = b.get(rel_col).unwrap_or(&CellValJson::Empty);
-            let ord = cmp_cell_val(va, vb);
-            // Empty cells are last in either order.
-            let empty = matches!(va, CellValJson::Empty) || matches!(vb, CellValJson::Empty);
-            if order1 == 2 && !empty { ord.reverse() } else { ord }
+            for &(column, direction) in &keys {
+                let va = cells.get(&(*a, column)).map_or(&CellValJson::Empty, |c| &c.value);
+                let vb = cells.get(&(*b, column)).map_or(&CellValJson::Empty, |c| &c.value);
+                let ord = cmp_cell_val(va, vb);
+                if ord != Ordering::Equal {
+                    let empty = matches!(va, CellValJson::Empty) || matches!(vb, CellValJson::Empty);
+                    return if direction == 2 && !empty { ord.reverse() } else { ord };
+                }
+            }
+            Ordering::Equal
         });
-
-        for (i, row_vals) in rows.into_iter().enumerate() {
-            let r = start_row + i as u32;
-            for (j, val) in row_vals.into_iter().enumerate() {
-                self.set_cell_value_internal(wb, sheet, r, c1 + j as u32, val);
+        for (to, from) in (start_row..=r2).zip(rows) {
+            if to == from { continue; }
+            for (&(_, c), _) in cells.range((to, c1)..=(to, c2)) {
+                if !cells.contains_key(&(from, c)) {
+                    self.set_cell_value_internal(wb, sheet, to, c, CellValJson::Empty);
+                }
+            }
+            for (&(_, c), src) in cells.range((from, c1)..=(from, c2)) {
+                if let Some(f) = &src.formula {
+                    let moved = formula::shift(f.trim_start_matches('='), i64::from(to) - i64::from(from), 0);
+                    self.store_formula(wb, sheet, to, c, &format!("={moved}"), src.dynamic_array);
+                } else {
+                    self.set_cell_value_internal(wb, sheet, to, c, src.value.clone());
+                }
             }
         }
+        self.recalculate_after_batch(wb);
         Ok(Some(Value::Empty))
     }
 
@@ -2144,35 +2243,34 @@ impl ExcelHost {
         if ds != sheet || (dr1, dc1) != (r1, c1) || !((dr2 > r2 && dc2 == c2) || (dr2 == r2 && dc2 > c2)) {
             return refused("to a Destination that does not extend the range down or to the right");
         }
-        if self.has_formula(wb, sheet, (r1, c1, r2, c2)) {
-            return refused("of formulas");
-        }
-
+        self.ensure_movable_formulas(wb, sheet, (dr1, dc1, dr2, dc2))?;
         let vertical = dr2 > r2;
-
-        if vertical {
-            for c in c1..=c2 {
-                let seed: Vec<CellValJson> = (r1..=r2)
-                    .map(|r| self.get_cell_val(wb, sheet, r, c))
-                    .collect();
-                for r in (r2 + 1)..=dr2 {
-                    let step_idx = (r - r1) as usize;
-                    let val = compute_autofill_value(&seed, step_idx, fill_type);
-                    self.set_cell_value_internal(wb, sheet, r, c, val);
-                }
+        let (first, last, start, end, dest) = if vertical { (c1, c2, r1, r2, dr2) } else { (r1, r2, c1, c2, dc2) };
+        for line in first..=last {
+            let coords = |i| if vertical { (i, line) } else { (line, i) };
+            let mut seed = Vec::new();
+            let mut formulas = Vec::new();
+            for i in start..=end {
+                let (r, c) = coords(i);
+                let src = self.workbooks[wb].sheets[sheet].cells.iter().find(|cell| (cell.row, cell.col) == (r, c));
+                seed.push(src.map_or(CellValJson::Empty, |cell| cell.value.clone()));
+                formulas.push(src.and_then(|cell| cell.formula.clone().map(|f| (f, cell.dynamic_array))));
             }
-        } else if dc2 > c2 {
-            for r in r1..=r2 {
-                let seed: Vec<CellValJson> = (c1..=c2)
-                    .map(|c| self.get_cell_val(wb, sheet, r, c))
-                    .collect();
-                for c in (c2 + 1)..=dc2 {
-                    let step_idx = (c - c1) as usize;
-                    let val = compute_autofill_value(&seed, step_idx, fill_type);
-                    self.set_cell_value_internal(wb, sheet, r, c, val);
+            for i in end + 1..=dest {
+                let (r, c) = coords(i);
+                let index = (i - start) as usize;
+                let offset = index % seed.len();
+                if let Some((formula, dynamic)) = &formulas[offset] {
+                    let shift = (index - offset) as i64;
+                    let (down, right) = if vertical { (shift, 0) } else { (0, shift) };
+                    let moved = formula::shift(formula.trim_start_matches('='), down, right);
+                    self.store_formula(wb, sheet, r, c, &format!("={moved}"), *dynamic);
+                } else {
+                    self.set_cell_value_internal(wb, sheet, r, c, compute_autofill_value(&seed, index, fill_type));
                 }
             }
         }
+        self.recalculate_after_batch(wb);
         Ok(Some(Value::Empty))
     }
 
@@ -2430,7 +2528,7 @@ impl Host for ExcelHost {
                 "removeduplicates" => &["columns", "header"],
                 "autofilter" => &["field", "criteria1", "operator", "criteria2"],
                 "copy" => &["destination"],
-                "pastespecial" => &["paste"],
+                "pastespecial" => &["paste", "operation", "skipblanks", "transpose"],
                 "insert" | "delete" => &["shift"],
                 "offset" => &["rowoffset", "columnoffset"],
                 "resize" => &["rowsize", "columnsize"],
@@ -2916,7 +3014,7 @@ impl Host for ExcelHost {
                     self.ensure_shown(wb, sheet)?;
                     self.workbooks[wb].active_sheet = sheet;
                     let sname = self.sheet_name(wb, sheet);
-                    self.record(wb, HostMutation::SetActiveSheet { sheet: sname });
+                    self.record(wb, HostMutation::SetActiveSheet { sheet: sname, selection: None });
                     Ok(Some(Value::Empty))
                 }
                 "calculate" => {
@@ -4341,6 +4439,9 @@ fn excel_constant(name: &str) -> Option<i32> {
         "xlpastevalues" => -4163,
         "xlpasteformats" => -4122,
         "xlpasteformulas" => -4123,
+        "xlpastevaluesandnumberformats" => 12,
+        "xlpasteformulasandnumberformats" => 11,
+        "xlpastespecialoperationnone" => -4142,
         "xlnone" => -4142,
         "xlcontinuous" => 1,
         "xlthin" => 2,

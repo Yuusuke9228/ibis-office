@@ -359,6 +359,7 @@ pub enum HostMutation {
         #[serde(default)]
         dynamic_array: bool,
     },
+    SetLocked { sheet: String, r1: u32, c1: u32, r2: u32, c2: u32, locked: bool },
     SetCellStyle {
         sheet: String,
         row: u32,
@@ -512,6 +513,8 @@ pub enum HostMutation {
     },
     SetActiveSheet {
         sheet: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<(u32, u32, u32, u32)>,
     },
 }
 

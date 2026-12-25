@@ -46,13 +46,15 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
         ("shell::issue252_ranges_w1_a_held_sheet_stays_the_same_sheet", w1_held_sheet),
         ("shell::issue252_ranges_w2_a_held_deleted_sheet_is_an_error", w2_held_deleted),
         ("shell::issue252_ranges_k1_a_code_name_is_the_files", k1_code_name),
-        ("shell::issue252_ranges_k2_a_code_name_after_the_sheets_changed_is_refused", k2_code_name_after_change),
+        ("shell::issue252_ranges_k2_code_names_follow_structural_edits", k2_code_name_after_change),
         ("shell::issue252_ranges_k3_a_sheet_without_a_code_name_has_none", k3_no_code_name),
         ("shell::issue252_ranges_w3_a_name_of_a_deleted_sheet_is_an_error", w3_name_of_deleted),
         ("shell::issue252_ranges_v1_a_text_given_to_value_is_read_as_excel_does", v1_value_text),
         ("shell::issue252_ranges_p1_a_held_range_follows_its_cells", p1_held_ranges),
         ("shell::issue252_ranges_p2_for_each_over_rows_deleted_on_the_way", p2_for_each_deleting),
-        ("shell::issue252_ranges_j1_sort_and_autofill_of_formulas_are_refused", j1_sort_autofill),
+        ("shell::issue252_ranges_j1_sort_and_autofill_preserve_formulas", j1_sort_autofill),
+        ("shell::issue252_ranges_j4_locked", j4_locked),
+        ("shell::issue252_ranges_j3_matrix_and_paste", j3_matrix_and_paste),
         ("shell::issue252_ranges_j2_a_formula_never_becomes_its_value_silently", j2_formulas_kept),
     ]
 }
@@ -689,6 +691,15 @@ fn h3_activate() {
             let mut s = open(file);
             show(&mut s, "Data");
             let mut expected = book(&mut s);
+            let target = slide_named(&mut s, "Summary");
+            let steps = undo_steps(&mut s);
+            run(&mut s, &rt, &format!("    Worksheets(\"Summary\").{verb}\n    Range(\"D3:E5\").Select")).unwrap();
+            assert_eq!(s.with(|e, _| e.current_slide), target);
+            assert_eq!(s.with(|e, _| e.sheet_state().unwrap().cells[&target]), (3, 2));
+            assert_eq!(s.with(|e, _| e.sheet_state().unwrap().cell_ends[&target]), (4, 4));
+            assert_eq!(undo_steps(&mut s), steps);
+            assert!(run(&mut s, &rt, "    Worksheets(\"Data\").Activate\n    Err.Raise 5").is_err());
+            assert_eq!(s.with(|e, _| e.current_slide), target);
             run(&mut s, &rt, &format!("    Worksheets(\"Summary\").{verb}\n    Range(\"C1\").Value = ActiveSheet.Name\n    Range(\"C2\").Select\n    Worksheets(\"Data\").{verb}\n    Range(\"C3\").Value = ActiveSheet.Name")).unwrap_or_else(|e| panic!("H3 {file} {verb}: {e}"));
             expected.get_mut("Summary").unwrap().insert((0, 2), text("Summary"));
             expected.get_mut("Data").unwrap().insert((2, 2), text("Data"));
@@ -1032,7 +1043,7 @@ fn k1_code_name() {
     assert_eq!(cells[&first], Cells::from([((0, 2), number(1.0))]), "K1: a new book");
 }
 
-/// K2: once the sheets of an opened book are moved, added or renamed, its code names are refused with 1004: they may be another sheet's.
+/// K2: use the original sheet identities both before saving and after reopening.
 fn k2_code_name_after_change() {
     let rt = runtime();
     for change in ["move", "add", "rename"] {
@@ -1050,14 +1061,16 @@ fn k2_code_name_after_change() {
         s.settle();
         let before = book(&mut s);
         assert_ne!(order(&mut s), ["Data", "Summary"], "K2 {change}: the sheets are changed");
-        for code in ["Sheet1", "Sheet3"] {
-            let result = run(&mut s, &rt, &format!("    Worksheets(\"Summary\").Range(\"D1\").Value = 1\n    {code}.Range(\"C1\").Value = 1"));
-            assert!(is_1004(&result), "K2 {change} {code}: 1004 expected, got {result:?}");
-            assert_eq!(book(&mut s), before, "K2 {change} {code}: nothing changes");
+        let mut expected = before;
+        run(&mut s, &rt, "    Sheet1.Range(\"C1\").Value = Sheet1.Name\n    Sheet3.Range(\"C1\").Value = Sheet3.Name").unwrap();
+        for name in [if change == "rename" { "Renamed" } else { "Data" }, "Summary"] {
+            expected.get_mut(name).unwrap().insert((0, 2), text(name));
         }
-        // By the sheet's name it goes on.
-        run(&mut s, &rt, "    Worksheets(\"Summary\").Range(\"D1\").Value = 1").unwrap_or_else(|e| panic!("K2 {change}: by name: {e}"));
-        // As the refusal says: saved and opened again, the code names go with their sheets.
+        assert_eq!(book(&mut s), expected, "K2 {change}: before saving");
+        let result = run(&mut s, &rt, "    Worksheets(\"Summary\").Range(\"D1\").Value = 1\n    Sheet2.Range(\"C1\").Value = 1");
+        assert!(is_1004(&result), "K2 {change}: missing code name: {result:?}");
+        assert_eq!(book(&mut s), expected, "K2 {change}: failure is atomic");
+        run(&mut s, &rt, "    Worksheets(\"Summary\").Range(\"D1\").Value = 1").unwrap();
         s.save_as("k2-saved.xlsx");
         s.reload_saved();
         s.settle();
@@ -1100,21 +1113,60 @@ fn with_formulas() -> Scenario {
     s
 }
 
-/// J1: `Sort` and `AutoFill` of formulas, and a sort by a second or a third key, are refused with 1004; values are sorted and filled as before.
+/// J1: sort the cached values but move the formulas, keeping their references relative.
 fn j1_sort_autofill() {
     let rt = runtime();
-    let mut s = with_formulas();
-    let before = book(&mut s);
-    assert!(before["Data"][&(0, 1)].ends_with("=A1*2"), "J1: the formulas are there: {}", before["Data"][&(0, 1)]);
+    for (statement, order) in [
+        ("Range(\"A1:B6\").Sort Key1:=w.Range(\"A1\"), Order1:=1, Header:=2", [1,1,2,2,3,3]),
+        ("Range(\"A1:B6\").Sort Key1:=w.Range(\"B1\"), Order1:=2, Header:=2", [3,3,2,2,1,1]),
+        ("Range(\"A1:E6\").Sort Key1:=w.Range(\"A1\"), Key2:=w.Range(\"D1\"), Order2:=1, Header:=2", [1,1,2,2,3,3]),
+        ("Range(\"A1:E6\").Sort Key1:=w.Range(\"A1\"), Key2:=w.Range(\"B1\"), Key3:=w.Range(\"D1\"), Order3:=1, Header:=2", [1,1,2,2,3,3]),
+    ] {
+        let mut s = with_formulas();
+        let before = book(&mut s);
+        run(&mut s, &rt, &format!("    Dim w As Object\n    Set w = Worksheets(\"Data\")\n    w.{statement}")).expect(statement);
+        let mut expected = before.clone();
+        let cells = expected.get_mut("Data").unwrap();
+        for (i, value) in order.into_iter().enumerate() {
+            let row = i as u32;
+            cells.insert((row, 0), number(f64::from(value)));
+            cells.insert((row, 1), formula_cell(&CellValue::Number(f64::from(value * 2)), &format!("A{}*2", i + 1)));
+            if statement.contains("Key2") {
+                let d = [2,5,1,4,3,6][i];
+                cells.insert((row, 3), number(f64::from(d)));
+                cells.insert((row, 4), number(f64::from(6 - d)));
+            }
+        }
+        assert_eq!(book(&mut s), expected, "{statement}");
+        undo(&mut s);
+        assert_eq!(book(&mut s), before);
+    }
     for statement in [
-        "Range(\"A1:B6\").Sort Key1:=w.Range(\"A1\"), Order1:=1, Header:=2",
-        "Range(\"B1:B6\").Sort Key1:=w.Range(\"B1\"), Order1:=2, Header:=2",
-        "Range(\"D1:E6\").Sort Key1:=w.Range(\"D1\"), Order1:=1, Key2:=w.Range(\"E1\"), Order2:=1, Header:=2",
-        "Range(\"D1:E6\").Sort Key1:=w.Range(\"D1\"), Order1:=1, Key2:=w.Range(\"E1\"), Order2:=1, Key3:=w.Range(\"D1\"), Order3:=1, Header:=2",
         "Range(\"B1\").AutoFill w.Range(\"B1:B9\")",
         "Range(\"B1:B2\").AutoFill Destination:=w.Range(\"B1:B9\"), Type:=1",
         "Range(\"A1:B1\").AutoFill w.Range(\"A1:B9\")",
         "Range(\"B1\").AutoFill w.Range(\"B1:C1\")",
+    ] {
+        let mut s = with_formulas();
+        let before = book(&mut s);
+        run(&mut s, &rt, &format!("    Dim w As Object\n    Set w = Worksheets(\"Data\")\n    w.{statement}")).expect(statement);
+        let after = book(&mut s);
+        if statement.contains("C1") {
+            assert!(after["Data"][&(0, 2)].ends_with(" =B1*2"));
+        } else {
+            for row in 0..9 {
+                assert!(after["Data"][&(row, 1)].ends_with(&format!(" =A{}*2", row+1)));
+            }
+        }
+        undo(&mut s);
+        assert_eq!(book(&mut s), before);
+    }
+    let mut s = with_formulas();
+    let before = book(&mut s);
+    for statement in [
+        "Range(\"D1:E6\").Sort Key1:=w.Range(\"D1\"), Order1:=1, Key2:=w.Range(\"E1\"), Order2:=1, Key3:=w.Range(\"D1\"), Order3:=1, Header:=2",
+        "Range(\"A1:B6\").Sort Key1:=w.Range(\"A1\"), Key2:=w.Range(\"E1\")",
+        "Range(\"B1\").AutoFill w.Range(\"C1:C9\")",
     ] {
         let result = run(&mut s, &rt, &format!("    Dim w As Object\n    Set w = Worksheets(\"Data\")\n    w.Range(\"H1\").Value = 1\n    w.{statement}"));
         assert!(is_1004(&result), "J1 {statement}: 1004 expected, got {result:?}");
@@ -1180,4 +1232,51 @@ fn j2_formulas_kept() {
             assert!(cell.is_some_and(|c| c.ends_with(&format!(" ={formula}"))), "J2 {statement}: ={formula} expected at {at:?}, got {cell:?}");
         }
     }
+}
+
+fn j3_matrix_and_paste() {
+    let mut s = with_formulas();
+    let rt = runtime();
+    let before = book(&mut s);
+    run(&mut s, &rt, r#"    Dim a As Variant
+    a = Range("A1:B2").Formula
+    Range("G1:H2").Formula = a
+    Range("B1:B2").Copy
+    Range("J1:K4").PasteSpecial Paste:=xlPasteFormulas
+    Range("L1:O1").PasteSpecial Paste:=xlPasteValues, Transpose:=True
+    Range("A1:B1").Copy Range("Q1:T2")
+    Range("B1:B2").Replace What:="A1", Replacement:="A2", LookAt:=2
+"#).unwrap();
+    let after = book(&mut s);
+    let cells = &after["Data"];
+    assert!(cells[&(0, 1)].ends_with(" =A2*2"));
+    for r in 0..2 {
+        assert_eq!(cells[&(r, 6)], before["Data"][&(r, 0)]);
+        assert_eq!(cells[&(r, 7)], before["Data"][&(r, 1)]);
+        assert!(cells[&(r, 19)].ends_with(&format!(" =S{}*2", r+1)));
+    }
+    for r in 0..4 {
+        assert!(cells[&(r, 9)].ends_with(&format!(" =I{}*2", r+1)));
+        assert!(cells[&(r, 10)].ends_with(&format!(" =J{}*2", r+1)));
+        assert_eq!(cells[&(0, 11+r)], number(if r%2 == 0 {6.} else {2.}));
+    }
+    undo(&mut s);
+    assert_eq!(book(&mut s), before);
+    let result = run(&mut s, &rt, "    Range(\"A1:B2\").Copy Range(\"G1:I2\")");
+    assert!(is_1004(&result));
+    assert_eq!(book(&mut s), before);
+}
+
+fn j4_locked() {
+    let mut s = open("plain");
+    let rt = runtime();
+    let before = book(&mut s);
+    run(&mut s, &rt, r#"    Range("A1:B2").Locked = False
+    If Range("A1:B2").Locked Then Err.Raise 5
+    If Not IsNull(Range("A1:C2").Locked) Then Err.Raise 5"#).unwrap();
+    assert_eq!(book(&mut s), before);
+    run(&mut s, &rt, r#"    If Range("A1").Locked Then Err.Raise 5"#).unwrap();
+    undo(&mut s);
+    run(&mut s, &rt, r#"    If Not Range("A1").Locked Then Err.Raise 5"#).unwrap();
+    assert_eq!(book(&mut s), before);
 }
