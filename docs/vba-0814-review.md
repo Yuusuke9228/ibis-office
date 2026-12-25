@@ -295,3 +295,27 @@ so keep both it and the input directory protected from replacement.
   C4:D5 left C3:D4 with a blank data row and zero in H2 on both sides.
   Resizing columns,
   splitting pivots and other unsupported intersections remain restricted.
+
+### Refreshing query-editor inputs from VBA
+
+Existing desktop queries for JSON arrays, JSON Lines, delimited text,
+Avro, Arrow IPC, SQLite tables and Parquet files can be refreshed from
+WorkbookQuery.Refresh. They retain the application's source definitions,
+not arbitrary M connector expressions. The user must grant a unique file
+for each stored display name using IBIS_VBA_QUERY_FILES as described above.
+Missing or ambiguous names are rejected. A single Parquet source may list
+up to 16 selected files. Folder discovery, joins between these file-backed
+queries and general SQL data acquisition are not covered.
+
+Run scripts/vba-query-inputs-252.py with a new directory as its argument
+using Python with fastavro and pyarrow installed. Add the seven generated
+file paths to the CSV and XLSX paths for issue252_table_shift. The app
+scenario checks both headers, all three rows, and Undo for each source.
+The amount comparison permits text and numeric representations.
+
+Run scripts/compare-vba-query-inputs-252.ps1 -Directory on that directory.
+Excel 16.0 build 20625 agreed on the headers and data for JSON, JSON Lines
+and TSV using Excel M expressions. With -IncludeParquet it returned an
+Expression.Error for Parquet.Document. Avro, Arrow IPC, SQLite and Parquet
+were checked in the app only. This comparison tests results, not importing
+the native Excel M syntax for these additional sources.

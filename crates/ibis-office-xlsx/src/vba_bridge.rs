@@ -738,6 +738,56 @@ fn query_file_allowed(book: Option<&Path>, file: &str, extension: &str) -> bool 
         && path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
 }
 
+/// Sources chosen in the query editor persist a display name only. Never
+/// choose between duplicate basenames or infer an input from the current directory.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn selected_input(book: Option<&Path>, name: &str, extensions: &[&str]) -> Option<std::path::PathBuf> {
+    let files = std::env::var_os("IBIS_VBA_QUERY_FILES")?;
+    let mut matches = std::env::split_paths(&files)
+        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some(name));
+    let path = matches.next()?;
+    let text = path.to_str()?;
+    if matches.next().is_some() || !extensions.iter().any(|ext| query_file_allowed(book, text, ext)) {
+        return None;
+    }
+    Some(path)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn selected_files(book: Option<&Path>, source: &ibis_doc_model::query::Source) -> Option<Vec<std::path::PathBuf>> {
+    use ibis_doc_model::query::Source;
+    let one = match source {
+        Source::JsonArray { name, .. } => selected_input(book, name, &["json"]),
+        Source::JsonLines { name } => selected_input(book, name, &["jsonl", "ndjson"]),
+        Source::ArrowIpc { name } => selected_input(book, name, &["arrow", "ipc", "feather"]),
+        Source::Avro { name } => selected_input(book, name, &["avro"]),
+        Source::Sqlite { name, .. } => selected_input(book, name, &["sqlite", "sqlite3", "db"]),
+        Source::Delimited { name, .. } => selected_input(book, name, &["csv", "tsv", "txt"]),
+        Source::Parquet { names, .. } if (1..=16).contains(&names.len()) => {
+            return names.iter().map(|n| selected_input(book, n, &["parquet"])).collect();
+        }
+        _ => None,
+    };
+    one.map(|p| vec![p])
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn read_selected_files(source: &ibis_doc_model::query::Source, files: &[std::path::PathBuf]) -> Result<ibis_doc_model::query::QTable, String> {
+    use ibis_doc_model::query::{self, Source};
+    let path = files.first().ok_or("Missing approved input")?;
+    match source {
+        Source::JsonArray { key, .. } => query::read_json_array(path, key.as_deref()),
+        Source::JsonLines { .. } => query::read_json_lines(path),
+        Source::ArrowIpc { .. } => query::read_arrow_ipc(path),
+        Source::Avro { .. } => query::read_avro(path),
+        Source::Sqlite { table, .. } => query::read_sqlite_table(path, table),
+        Source::Delimited { encoding, delimiter, start_row, headers, .. } =>
+            crate::import_delimited::read_delimited_query(path, encoding, *delimiter, *start_row, *headers),
+        Source::Parquet { columns, .. } => query::read_parquet_files(files, columns),
+        _ => Err("Unsupported file source".into()),
+    }
+}
+
 fn prepare_batch(
     pres: &Presentation,
     source: Option<&ibis_formats::Source>,
@@ -809,6 +859,9 @@ fn prepare_batch(
                     Source::Blank | Source::Range { .. } | Source::Table(_) => true,
                     Source::Csv { path, encoding: 65001, columns, .. } if *columns <= 16384 => query_file_allowed(book_path, path, "csv"),
                     Source::Workbook { path, .. } => query_file_allowed(book_path, path, "xlsx"),
+                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                    source => selected_files(book_path, source).is_some(),
+                    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
                     _ => false,
                 };
                 if action == "add" {
@@ -840,6 +893,11 @@ fn prepare_batch(
                             _ => None,
                         }).collect();
                         let table = query::with_macro_inputs(inputs, || {
+                            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                            if let Some(files) = selected_files(book_path, &q.source) {
+                                let source = read_selected_files(&q.source, &files)?;
+                                return query::result_from_source(&work, q, &queries, &wb.query_parameters, 0, source);
+                            }
                             query::result_of(&work, q, &queries, &wb.query_parameters, 0)
                         })?;
                         if let Some(output) = &q.output {

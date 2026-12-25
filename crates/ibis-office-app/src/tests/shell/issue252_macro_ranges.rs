@@ -100,6 +100,51 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
     cases
 }
 
+// Query-editor sources store display names. Refresh the selected fixture
+// through the runtime and check the resulting cells and both undo steps.
+fn selected_source(s: &mut Scenario, rt: &VbaRuntime, path: &std::path::Path) {
+    use ibis_doc_model::query::{Query, Source};
+    let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+    let source = match path.extension().unwrap().to_str().unwrap() {
+        "json" => Source::JsonArray { name, key: None },
+        "jsonl" => Source::JsonLines { name },
+        "avro" => Source::Avro { name },
+        "arrow" => Source::ArrowIpc { name },
+        "sqlite" => Source::Sqlite { name, table: "Data".into() },
+        "parquet" => Source::Parquet { names: vec![name], columns: vec![] },
+        "tsv" => Source::Delimited { name, encoding: "UTF-8".into(), delimiter: Some('\t'), start_row: 1, headers: true },
+        other => panic!("Unknown fixture {other}"),
+    };
+    let mut q = Query::new("External", source);
+    q.output = Some("Data".into());
+    let before = book(s);
+    s.update(|e, _, cx| {
+        e.document.execute(vec![Command::Sheet(SheetCommand::SetQueries {
+            queries: vec![q],
+            parameters: vec![],
+        })]).unwrap();
+        cx.notify();
+    });
+    s.settle();
+    run(s, rt, "    ThisWorkbook.Queries(1).Refresh").unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+    let output = book(s);
+    let cells = &output["Data"];
+    let column = |header: &str| {
+        cells.iter().find_map(|(&(r, c), v)| (r == 0 && v == &text(header)).then_some(c))
+            .unwrap_or_else(|| panic!("{}: {cells:?}", path.display()))
+    };
+    let (teams, amounts) = (column("Team"), column("Amount"));
+    assert_eq!(cells.len(), 8, "{}: {cells:?}", path.display());
+    for (row, team, amount) in [(1, "North", 6), (2, "South", 9), (3, "North", 10)] {
+        assert_eq!(cells[&(row, teams)], text(team));
+        let value = &cells[&(row, amounts)];
+        assert!(value == &number(amount as f64) || value == &text(&amount.to_string()), "{}: {cells:?}", path.display());
+    }
+    undo(s);
+    undo(s);
+    assert_eq!(book(s), before);
+}
+
 fn table_shift() {
     let dir = std::path::PathBuf::from(std::env::var_os("IBIS_TABLE_252").unwrap());
     let mut oracle = Scenario::open(dir.join("tableAfter252.xlsx").to_str().unwrap());
@@ -139,6 +184,10 @@ fn table_shift() {
     if let Some(file) = std::env::var_os("IBIS_VBA_QUERY_FILES") {
         for path in std::env::split_paths(&file) {
             let path = path.to_str().unwrap();
+            if !path.ends_with(".csv") && !path.ends_with(".xlsx") {
+                selected_source(&mut s, &rt, std::path::Path::new(path));
+                continue;
+            }
             let m = if path.ends_with(".csv") {
                 format!(r#"let Source = Csv.Document(File.Contents("{path}"),[Delimiter=",", Columns=2, Encoding=65001, QuoteStyle=QuoteStyle.Csv]) in Source"#)
             } else {
