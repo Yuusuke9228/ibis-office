@@ -2358,6 +2358,15 @@ pub fn clear_line_shapes() {
 /// The text system is in the key because a shaped line holds its font numbers (`FontId`): a line shaped by the headless app that
 /// drew the clipboard's picture was taken by that of the next copy, and DirectWrite panicked on a number it did not have.
 fn shape_line_cached(text_system: &gpui_kit::WindowTextSystem, text: &str, size_px: f32, run: &TextRun) -> ShapedLine {
+    // A pasted run can contain a literal LF even in a single-line field. GPUI
+    // requires a single line. Keep the original byte offsets for hit testing.
+    let single_line;
+    let text = if text.contains('\n') {
+        single_line = text.replace('\n', " ");
+        single_line.as_str()
+    } else {
+        text
+    };
     use std::hash::{Hash, Hasher};
     let ts_gen = crate::shape_view::fonts_generation();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
