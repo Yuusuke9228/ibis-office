@@ -62,6 +62,7 @@ pub use pptx_new_chart::NewChartKind;
 
 #[derive(Clone)]
 pub(crate) struct NewChartEntry {
+    pub(crate) excel_variant: Option<i32>,
     pub(crate) kind: NewChartKind,
     pub(crate) template: Option<ibis_doc_model::Chart>,
     /// A chart of a sheet: where its series take their data from.
@@ -1183,7 +1184,7 @@ impl Source {
         let mut changed = current.clone();
         changed.slides[index].shapes.push(ibis_doc_model::Shape { id, frame, rotation: 0, flip_h: false, flip_v: false, kind: ibis_doc_model::ShapeKind::Chart(Box::new(empty)), floating: None });
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: Vec::new(), copy_of: None, foreign: None });
+        lock().insert(id, NewChartEntry { excel_variant: None, kind, template: None, refs: Vec::new(), copy_of: None, foreign: None });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let read = again.slides.get(index).and_then(|s| s.shapes.last()).cloned().ok_or_else(|| Error::new("新しいグラフを読み直せません"))?;
@@ -1194,7 +1195,7 @@ impl Source {
         })();
         match made {
             Ok((chart, shape)) => {
-                lock().insert(id, NewChartEntry { kind, template: Some(chart), refs: Vec::new(), copy_of: None, foreign: None });
+                lock().insert(id, NewChartEntry { excel_variant: None, kind, template: Some(chart), refs: Vec::new(), copy_of: None, foreign: None });
                 Ok(shape)
             }
             Err(e) => {
@@ -1218,7 +1219,7 @@ impl Source {
             SourceMap::Document(_) => true,
         };
         if known {
-            charts.insert(copy, NewChartEntry { kind: NewChartKind::ClusteredColumn, template: None, refs: Vec::new(), copy_of: Some(original), foreign: None });
+            charts.insert(copy, NewChartEntry { excel_variant: None, kind: NewChartKind::ClusteredColumn, template: None, refs: Vec::new(), copy_of: Some(original), foreign: None });
         }
     }
 
@@ -1263,7 +1264,7 @@ impl Source {
     /// Chart `copy` was pasted from another file (`Source::foreign_chart` there): saving copies its part from that file.
     pub fn note_foreign_chart(&self, copy: ibis_doc_model::ShapeId, foreign: ForeignChart) {
         let mut charts = self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        charts.insert(copy, NewChartEntry { kind: NewChartKind::ClusteredColumn, template: None, refs: Vec::new(), copy_of: None, foreign: Some(foreign) });
+        charts.insert(copy, NewChartEntry { excel_variant: None, kind: NewChartKind::ClusteredColumn, template: None, refs: Vec::new(), copy_of: None, foreign: Some(foreign) });
     }
 
     /// Whether chart `id` was inserted (挿入 > グラフ) since the file was opened: only such a chart's changes can be saved.
@@ -1304,7 +1305,7 @@ impl Source {
         let ordinal = before.iter().position(|s| s.id == id).ok_or_else(|| Error::new("ここにはグラフを挿入できません"))?;
         changed.flow = Some(std::sync::Arc::new(doc));
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: Vec::new(), copy_of: None, foreign: None });
+        lock().insert(id, NewChartEntry { excel_variant: None, kind, template: None, refs: Vec::new(), copy_of: None, foreign: None });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let mut read = Vec::new();
@@ -1317,7 +1318,7 @@ impl Source {
         })();
         match made {
             Ok((chart, shape)) => {
-                lock().insert(id, NewChartEntry { kind, template: Some(chart), refs: Vec::new(), copy_of: None, foreign: None });
+                lock().insert(id, NewChartEntry { excel_variant: None, kind, template: Some(chart), refs: Vec::new(), copy_of: None, foreign: None });
                 Ok(shape)
             }
             Err(e) => {
@@ -1333,14 +1334,28 @@ impl Source {
     /// own. Written and read back for its look, then valued from the cells.
     /// Saving writes its chart part and the changes made to it since.
     pub fn new_sheet_chart(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>) -> Result<ibis_doc_model::Shape, Error> {
-        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, None)
+        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, None, None)
+    }
+
+    /// Retain Excel-only series and 3D settings when the template is saved again.
+    pub fn new_sheet_chart_variant(
+        &self,
+        current: &Presentation,
+        slide: ibis_doc_model::SlideId,
+        id: ibis_doc_model::ShapeId,
+        frame: ibis_doc_model::EmuRect,
+        kind: NewChartKind,
+        refs: Vec<pptx_chart_data::SeriesRefs>,
+        variant: i32,
+    ) -> Result<ibis_doc_model::Shape, Error> {
+        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, None, Some(variant))
     }
 
     /// [`Source::new_sheet_chart`] for a picture of the chart (the 挿入 > グラフ menu's tiles): the workbook that is
     /// written and read back for the chart's look holds only the rows up to `last_row` of each sheet, so the cost
     /// follows the rows the picture shows and not the size of the sheets (#203). `refs` must lie within them.
     pub fn new_sheet_chart_preview(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: u32) -> Result<ibis_doc_model::Shape, Error> {
-        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, Some(last_row))
+        self.new_sheet_chart_rows(current, slide, id, frame, kind, refs, Some(last_row), None)
     }
 
     /// Forget the new chart `id` that `new_sheet_chart_preview` made (a picture that is made, drawn and not inserted: nothing is left of it in the source).
@@ -1348,7 +1363,7 @@ impl Source {
         self.new_charts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     }
 
-    fn new_sheet_chart_rows(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: Option<u32>) -> Result<ibis_doc_model::Shape, Error> {
+    fn new_sheet_chart_rows(&self, current: &Presentation, slide: ibis_doc_model::SlideId, id: ibis_doc_model::ShapeId, frame: ibis_doc_model::EmuRect, kind: NewChartKind, refs: Vec<pptx_chart_data::SeriesRefs>, last_row: Option<u32>, excel_variant:Option<i32>) -> Result<ibis_doc_model::Shape, Error> {
         if !matches!(self.map, SourceMap::Workbook(_)) {
             return Err(Error::new("ブックではありません"));
         }
@@ -1391,7 +1406,7 @@ impl Source {
         }
         changed.slides[index].shapes.push(ibis_doc_model::Shape { id, frame, rotation: 0, flip_h: false, flip_v: false, kind: ibis_doc_model::ShapeKind::Chart(Box::new(empty)), floating: None });
         let lock = || self.new_charts.lock().unwrap_or_else(|e| e.into_inner());
-        lock().insert(id, NewChartEntry { kind, template: None, refs: refs.clone(), copy_of: None, foreign: None });
+        lock().insert(id, NewChartEntry { excel_variant, kind, template: None, refs: refs.clone(), copy_of: None, foreign: None });
         let made = (|| {
             let again = crate::read(&self.save(&changed, SaveOptions::default())?)?;
             let read = again.slides.get(index).and_then(|s| s.shapes.last()).cloned().ok_or_else(|| Error::new("新しいグラフを読み直せません"))?;
@@ -1412,7 +1427,7 @@ impl Source {
                         }
                     }
                 }
-                lock().insert(id, NewChartEntry { kind, template: Some(template), refs, copy_of: None, foreign: None });
+                lock().insert(id, NewChartEntry { excel_variant, kind, template: Some(template), refs, copy_of: None, foreign: None });
                 Ok(ibis_doc_model::Shape { id, kind: ibis_doc_model::ShapeKind::Chart(Box::new(chart)), ..read })
             }
             Err(e) => {

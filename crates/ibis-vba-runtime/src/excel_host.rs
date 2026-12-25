@@ -39,6 +39,8 @@ enum Obj {
     Application,
     Workbooks,
     Workbook(usize),
+    Queries,
+    Query(usize),
     /// `Worksheets`, or with `all` `Sheets` (the chart sheets too).
     Worksheets { wb: usize, all: bool },
     Worksheet { wb: usize, sheet: usize },
@@ -94,6 +96,7 @@ impl Obj {
             | Obj::Names { wb, sheet: Some(sheet) }
             | Obj::Comment { wb, sheet, .. } => Some((*wb, sheet)),
             Obj::Application
+            | Obj::Queries | Obj::Query(_)
             | Obj::Workbooks
             | Obj::Workbook(_)
             | Obj::Worksheets { .. }
@@ -1120,6 +1123,72 @@ impl ExcelHost {
             self.mutations.push(HostMutation::SetSheetHidden { sheet: name, hidden: true });
         }
         result
+    }
+
+    fn query_item(&mut self, args: &[Value]) -> Result<Option<Value>, HostError> {
+        let q = &self.workbooks[0].queries;
+        let i = match args {
+            [Value::Text(n)] => q.iter().position(|v| v.0.eq_ignore_ascii_case(n)),
+            [v] => usize::try_from(value_to_i32(v)?).ok().and_then(|n| n.checked_sub(1)),
+            _ => return Err(HostError::new(450, "Expected a query name or index")),
+        }
+        .filter(|i| *i < q.len())
+        .ok_or_else(|| HostError::new(9, "Unknown query"))?;
+        Ok(Some(self.alloc(Obj::Query(i))?))
+    }
+
+    fn edit_query(&mut self, i: usize, name: String, formula: Option<String>, action: &str) -> Result<(), HostError> {
+        let book = &self.workbooks[0];
+        if book.read_only
+            || !book.applied_by_editor
+            || name.trim().is_empty()
+            || name.len() > 255
+            || formula.as_ref().is_some_and(|f| f.len() > 262144 || f.trim().is_empty())
+            || book.queries.iter().enumerate().any(|(j, q)| j != i && q.0.eq_ignore_ascii_case(&name))
+        {
+            return Err(HostError::new(1004, "Invalid or duplicate query"));
+        }
+        self.mutations.push(HostMutation::QueryEdit {
+            index: i,
+            name: name.clone(),
+            formula: formula.clone(),
+            action: action.into(),
+        });
+        let preview = serde_json::to_vec(&self.mutations)
+            .ok()
+            .and_then(|req| self.host_vtable.invoke(ibis_vba_abi::HOST_OP_PIVOT_PREVIEW, &req))
+            .filter(|(status, _)| *status == ibis_vba_abi::IBIS_VBA_OK)
+            .and_then(|(_, bytes)| serde_json::from_slice::<Vec<SheetSnapshot>>(&bytes).ok());
+        let Some(updated) = preview else {
+            self.mutations.pop();
+            return Err(HostError::new(1004, "Cannot apply workbook query"));
+        };
+        let q = &mut self.workbooks[0].queries;
+        match action {
+            "delete" => {
+                q.remove(i);
+                for obj in &mut self.objects {
+                    if let Obj::Query(j) = obj {
+                        if *j == i {
+                            *obj = Obj::Deleted;
+                        } else if *j > i {
+                            *j -= 1;
+                        }
+                    }
+                }
+            }
+            "add" => q.push((name, formula.unwrap())),
+            "formula" => q[i].1 = formula.unwrap(),
+            "refresh" => {
+                for sheet in updated {
+                    if let Some(tab) = self.workbooks[0].sheets.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&sheet.name)) {
+                        tab.cells = sheet.cells;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
     }
 
     fn range_member(
@@ -2344,14 +2413,19 @@ impl ExcelHost {
                 right >= c1 && top <= r2 && bottom >= r1
             }
         };
+        let broken = |a, b, c, d| {
+            let (start, end) = if down { (a, c) } else { (b, d) };
+            overlaps(a, b, c, d) && (!affected(a, b) || !affected(c, d) || if insert { end >= limit - n } else { start < at + n })
+        };
         if sh.merged.iter().any(|&(a, b, c, d)| {
             if !overlaps(a,b,c,d) { return false; }
             let (start, end) = if down { (a,c) } else { (b,d) };
             !affected(a,b) || !affected(c,d) || (insert && end >= limit-n)
                 || (!insert && start < at+n && end >= at+n)
         })
-            || sh.tables.iter().any(|t| overlaps(t.r1, t.c1, t.r2, t.c2))
-            || sh.pivots.iter().any(|t| overlaps(t.r1, t.c1, t.r2, t.c2))
+            || sh.tables.iter().any(|t| broken(t.r1, t.c1, t.r2, t.c2))
+            || sh.pivots.iter().any(|t| broken(t.r1, t.c1, t.r2, t.c2))
+            || sh.auto_filter.is_some_and(|(a, b, c, d)| broken(a, b, c, d))
             || sh.cells.iter().any(|c| {
                 affected(c.row, c.col)
                     && (c.array_formula
@@ -2362,6 +2436,18 @@ impl ExcelHost {
         {
             return Err(fail());
         }
+        let translate = |a: &mut u32, b: &mut u32, c: &mut u32, d: &mut u32| {
+            if !affected(*a, *b) {
+                return;
+            }
+            let (first, last) = if down { (a, c) } else { (b, d) };
+            for pos in [first, last] {
+                *pos = if insert { *pos + n } else { *pos - n };
+            }
+        };
+        for t in &mut sh.tables { translate(&mut t.r1,&mut t.c1,&mut t.r2,&mut t.c2); }
+        for p in &mut sh.pivots { translate(&mut p.r1,&mut p.c1,&mut p.r2,&mut p.c2); }
+        if let Some((a,b,c,d))=&mut sh.auto_filter {translate(a,b,c,d);}
         sh.merged.retain_mut(|(a,b,c,d)| {
             if !affected(*a,*b) { return true; }
             let (start,end) = if down { (a,c) } else { (b,d) };
@@ -2806,6 +2892,8 @@ impl Host for ExcelHost {
         }
         match self.get_obj(object)? {
             Obj::Application => Some("Application"),
+            Obj::Queries => Some("Queries"),
+            Obj::Query(_) => Some("WorkbookQuery"),
             Obj::Workbooks => Some("Workbooks"),
             Obj::Workbook(_) => Some("Workbook"),
             Obj::Worksheets { .. } => Some("Sheets"),
@@ -2846,6 +2934,12 @@ impl Host for ExcelHost {
     }
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
+        if matches!(self.get_obj(object), Some(Obj::Shapes { .. })) && name == "addchart2" {
+            return &["style", "xlcharttype", "left", "top", "width", "height", "newlayout"];
+        }
+        if matches!(self.get_obj(object), Some(Obj::Queries)) && name == "add" {
+            return &["name", "formula", "description"];
+        }
         if let Some(Obj::Workbooks) = self.get_obj(object) {
             return match name {
                 "open" => &crate::text_open::OPEN_PARAMETERS,
@@ -3119,7 +3213,33 @@ impl Host for ExcelHost {
                     format!("Workbooks does not support member '{name}'"),
                 )),
             },
+            Obj::Queries => match name {
+                "item" | "" => self.query_item(arguments),
+                "count" => Ok(Some(Value::Long(self.workbooks[0].queries.len() as i32))),
+                "add" => {
+                    let [n, f] = arguments else {
+                        return Err(HostError::new(450, "Expected Name and Formula"));
+                    };
+                    let i = self.workbooks[0].queries.len();
+                    self.edit_query(i, n.text(), Some(f.text()), "add")?;
+                    Ok(Some(self.alloc(Obj::Query(i))?))
+                }
+                _ => Err(HostError::new(438, "Unknown Queries member")),
+            },
+            Obj::Query(i) => {
+                let (n, f) = self.workbooks[0].queries[i].clone();
+                match name {
+                    "name" => Ok(Some(Value::Text(n))),
+                    "formula" => Ok(Some(Value::Text(f))),
+                    "refresh" | "delete" if arguments.is_empty() => {
+                        self.edit_query(i, n, None, name)?;
+                        Ok(Some(Value::Empty))
+                    }
+                    _ => Err(HostError::new(438, "Unknown WorkbookQuery member")),
+                }
+            }
             Obj::Workbook(wb) => match name {
+                "queries" if wb==0 => if arguments.is_empty(){Ok(Some(self.alloc(Obj::Queries)?))}else{self.query_item(arguments)},
                 "updatelink" | "refreshall" => {
                     use std::io::Read;
                     let fail = || HostError::new(1004, "Cannot refresh this workbook link");
@@ -3150,6 +3270,16 @@ impl Host for ExcelHost {
                         input.take(remaining+1).read_to_end(&mut data).map_err(|_| fail())?;
                         remaining = remaining.checked_sub(data.len() as u64).ok_or_else(fail)?;
                         links.push(HostMutation::RefreshLink { index, data });
+                    }
+                    if all {
+                        for (index, (name, _)) in self.workbooks[wb].queries.iter().enumerate() {
+                            links.push(HostMutation::QueryEdit {
+                                index,
+                                name: name.clone(),
+                                formula: None,
+                                action: "refresh".into(),
+                            });
+                        }
                     }
                     if selected.is_some() && links.is_empty() { return Err(HostError::new(1004, "Unknown workbook link")); }
                     let mark = self.mutations.len();
@@ -3796,6 +3926,39 @@ impl Host for ExcelHost {
                 _ => Err(HostError::new(438, format!("PivotTable does not support '{name}'"))),
             },
             Obj::Shapes { wb, sheet } => match name {
+                "addchart2" | "addchart" => {
+                    let offset = usize::from(name == "addchart2");
+                    if arguments.len() > offset + 5 || (offset == 1 && arguments.first().and_then(try_i32).is_some_and(|v| v != -1)) {
+                        return Err(HostError::new(1004, "Unsupported chart style or layout"));
+                    }
+                    let kind = match arguments.get(offset) {
+                        None | Some(Value::Missing) => 51,
+                        Some(v) => value_to_i32(v)?,
+                    };
+                    // Excel 16.0.20625 AddChart2(-1,xlCombo) creates clustered columns.
+                    let kind = if offset==1 && kind == -4152 {51} else {kind};
+                    let frame = [50., 50., 360., 216.]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| Value::Double(arguments.get(offset + 1 + i).and_then(try_f64).unwrap_or(v)))
+                        .collect::<Vec<_>>();
+                    let Value::Object(h) = self.alloc(Obj::ChartObjects { wb, sheet })? else {
+                        unreachable!()
+                    };
+                    let mark = self.mutations.len();
+                    let Some(Value::Object(co)) = self.member(h, "add", &frame)? else {
+                        unreachable!()
+                    };
+                    let Some(Value::Object(chart)) = self.member(co, "chart", &[])? else {
+                        unreachable!()
+                    };
+                    if let Err(e) = self.set_member(chart, "charttype", &[], Value::Long(kind)) {
+                        self.mutations.truncate(mark);
+                        self.workbooks[wb].sheets[sheet].charts.pop();
+                        return Err(e);
+                    }
+                    Ok(Some(Value::Object(co)))
+                }
                 "count" => Ok(Some(Value::Long(
                     self.workbooks[wb].sheets[sheet].shapes.len() as i32,
                 ))),
@@ -4042,6 +4205,11 @@ impl Host for ExcelHost {
             return Err(HostError::new(438, "Unknown host object"));
         };
         self.check_call(&obj, name, true, true)?;
+        if let Obj::Query(i) = obj
+            && name == "formula"
+        {
+            return self.edit_query(i, self.workbooks[0].queries[i].0.clone(), Some(value.text()), "formula");
+        }
         match obj {
             Obj::Application => match name {
                 "screenupdating" => {
@@ -4308,7 +4476,7 @@ impl Host for ExcelHost {
                     let kind = value_to_i32(&value)?;
                     let added = self.mutations.iter().any(|m| matches!(m, HostMutation::AddChart { sheet: s, index: i, .. } if *i == index && *s == self.sheet_name(wb, sheet)));
                     let supported = if added {
-                        matches!(kind, -4169 | -4151 | -4120 | -4102..=-4100 | -4098 | 1 | 4 | 5 | 15 | 51..=64 | 68 | 71 | 72 | 74 | 76..=79 | 82..=86 | 88..=91 | 113..=115 | 117..=123)
+                        matches!(kind, -4169 | -4151 | -4120 | -4102..=-4100 | -4098 | 1 | 4 | 5 | 15 | 51..=115 | 117..=123 | 140)
                     } else {
                         matches!(kind, 51..=53 | 57..=59 | 4 | 5 | 1 | 76 | -4120 | -4169 | 72 | 15)
                     };
@@ -4471,6 +4639,7 @@ impl Host for ExcelHost {
         };
         self.check_call(&obj, "", false, false)?;
         match obj {
+            Obj::Queries => self.query_item(arguments),
             Obj::Workbooks => {
                 let Some(arg) = arguments.first() else {
                     return Err(HostError::new(450, "Workbooks requires an index or name"));
@@ -5030,6 +5199,37 @@ fn excel_constant(name: &str) -> Option<i32> {
         "xldoughnut" => -4120,
         "xlxyscattersmooth" => 72,
         "xlxyscatterlines" => 74,
+        "xllinemarkers" => 65,
+        "xllinemarkersstacked" => 66,
+        "xllinemarkersstacked100" => 67,
+        "xlpieexploded" => 69,
+        "xl3dpieexploded" => 70,
+        "xlxyscattersmoothnomarkers" => 73,
+        "xlxyscatterlinesnomarkers" => 75,
+        "xldoughnutexploded" => 80,
+        "xlradarmarkers" => 81,
+        "xlbubble3deffect" => 87,
+        "xlcylindercolclustered" => 92,
+        "xlcylindercolstacked" => 93,
+        "xlcylindercolstacked100" => 94,
+        "xlcylinderbarclustered" => 95,
+        "xlcylinderbarstacked" => 96,
+        "xlcylinderbarstacked100" => 97,
+        "xlcylindercol" => 98,
+        "xlconecolclustered" => 99,
+        "xlconecolstacked" => 100,
+        "xlconecolstacked100" => 101,
+        "xlconebarclustered" => 102,
+        "xlconebarstacked" => 103,
+        "xlconebarstacked100" => 104,
+        "xlconecol" => 105,
+        "xlpyramidcolclustered" => 106,
+        "xlpyramidcolstacked" => 107,
+        "xlpyramidcolstacked100" => 108,
+        "xlpyramidbarclustered" => 109,
+        "xlpyramidbarstacked" => 110,
+        "xlpyramidbarstacked100" => 111,
+        "xlpyramidcol" => 112,
         "xlbubble" => 15,
         "xlradar" => -4151,
         "xlradarfilled" => 82,
@@ -5051,6 +5251,26 @@ fn excel_constant(name: &str) -> Option<i32> {
         "xlpareto" => 122,
         "xlfunnel" => 123,
         "xlboxwhisker" => 121,
+        "xlcombo" => -4152,
+        "xlsuggestedchart" => -2,
+        "xlothercombinations" => 116,
+        "xlcolumnclusteredex" => 124,
+        "xlcolumnstackedex" => 125,
+        "xlcolumnstacked100ex" => 126,
+        "xllineex" => 127,
+        "xllinestackedex" => 128,
+        "xllinestacked100ex" => 129,
+        "xlpieex" => 130,
+        "xldoughnutex" => 131,
+        "xlbarclusteredex" => 132,
+        "xlbarstackedex" => 133,
+        "xlbarstacked100ex" => 134,
+        "xlareaex" => 135,
+        "xlareastackedex" => 136,
+        "xlareastacked100ex" => 137,
+        "xlxyscatterex" => 138,
+        "xlbubbleex" => 139,
+        "xlregionmap" => 140,
         "xltreemap" => 117,
         "xlsunburst" => 120,
         "adopenstatic" => 3,
@@ -5083,5 +5303,13 @@ mod tests {
         for part in [(1, 0, 1, 2), (1, 1, 1, 16_383), (0, 0, 9, 0)] {
             assert_eq!(whole_rows("Delete", part).unwrap_err().number, 1004, "{part:?}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chart_selectors_are_not_template_numbers() {
+    for (name, id) in [("xlcombo",-4152),("xlsuggestedchart",-2),("xlothercombinations",116),("xlcolumnclusteredex",124),("xlbubbleex",139),("xlregionmap",140)] {
+        assert_eq!(excel_constant(name),Some(id));
     }
 }

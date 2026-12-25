@@ -2534,15 +2534,35 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
     {
         let sheet = sheet_mut(presentation, slide)?;
         // A merged range across the band's edge cannot move.
-        let crosses = sheet.merges.iter().any(|m| {
-            let cells_in = (m.first_row..=m.last_row).flat_map(|r| (m.first_column..=m.last_column).map(move |c| (r, c))).filter(|&(r, c)| in_band(r, c)).count();
-            let all = ((m.last_row - m.first_row + 1) * (m.last_column - m.first_column + 1)) as usize;
-            cells_in != 0 && cells_in != all
-        });
-        if crosses {
+        let limit = if down { sheet.rows.len() as u32 } else { sheet.columns.len() as u32 };
+        let overlaps = |m: &CellRange| {
+            if down {
+                m.last_row >= at && m.first_column <= range.last_column && m.last_column >= range.first_column
+            } else {
+                m.last_column >= at && m.first_row <= range.last_row && m.last_row >= range.first_row
+            }
+        };
+        let contained = |m: &CellRange| in_band(m.first_row, m.first_column) && in_band(m.last_row, m.last_column);
+        let broken = |m: &CellRange| {
+            let (start, end) = if down { (m.first_row, m.last_row) } else { (m.first_column, m.last_column) };
+            overlaps(m) && (!contained(m) || if insert { end.saturating_add(count) >= limit } else { start < at + count })
+        };
+        if sheet.merges.iter().any(|m| overlaps(m) && !contained(m))
+            || sheet
+                .tables
+                .iter()
+                .any(|t| broken(&t.range) || (overlaps(&t.range) && t.filter.as_ref().is_some_and(|f| !f.columns.is_empty())))
+            || sheet
+                .pivots
+                .iter()
+                .any(|p| broken(&p.location) || (overlaps(&p.location) && !p.page_fields.is_empty()))
+            || sheet
+                .auto_filter
+                .as_ref()
+                .is_some_and(|f| broken(&f.range) || (overlaps(&f.range) && !f.columns.is_empty()))
+        {
             return Err(EditError::IndexOutOfRange);
         }
-        let limit = if down { sheet.rows.len() as u32 } else { sheet.columns.len() as u32 };
         let moved: Vec<SheetCell> = sheet.cells.iter().filter(|c| in_band(c.row, c.column)).cloned().collect();
         for c in &moved {
             sheet.put_cell(c.row, c.column, None);
@@ -2564,13 +2584,25 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
             sheet.put_cell(row, column, Some(SheetCell { row, column, ..c }));
         }
         let shift = |m: &CellRange| -> Option<CellRange> {
-            let all_in = (m.first_row..=m.last_row).all(|r| (m.first_column..=m.last_column).all(|c| in_band(r, c)));
+            let all_in = contained(m);
             if !all_in {
                 return Some(*m);
             }
             let axis = if down { Axis::Rows } else { Axis::Columns };
             crate::sheet_ops::move_range(*m, axis, at, if insert { n } else { -n })
         };
+        for table in &mut sheet.tables {
+            table.range = shift(&table.range).ok_or(EditError::IndexOutOfRange)?;
+            if let Some(filter) = &mut table.filter {
+                filter.range = shift(&filter.range).ok_or(EditError::IndexOutOfRange)?;
+            }
+        }
+        if let Some(filter) = &mut sheet.auto_filter {
+            filter.range = shift(&filter.range).ok_or(EditError::IndexOutOfRange)?;
+        }
+        for pivot in &mut sheet.pivots {
+            pivot.location = shift(&pivot.location).ok_or(EditError::IndexOutOfRange)?;
+        }
         sheet.merges = sheet.merges.iter().filter_map(shift).collect();
         for v in sheet.validations.iter_mut() {
             v.ranges = v.ranges.iter().filter_map(shift).collect();

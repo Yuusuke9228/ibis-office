@@ -3499,6 +3499,13 @@ pub(crate) async fn read_xlsx_core(package: &Package<'_>, records: Option<&[Vec<
             let doc = roxmltree::Document::parse(&text).ok()?;
             Some(ibis_doc_model::query::decode_queries(doc.root_element().text().unwrap_or("")))
         })
+        .or_else(|| {
+            main_rels
+                .values()
+                .filter(|r| !r.external && r.kind.ends_with("/customXml"))
+                .filter_map(|r| package.read(&r.target).ok())
+                .find_map(|bytes| crate::xlsx_mashup::read(&ibis_ooxml::xml::decode(&bytes).ok()?).map(|q| (q, Vec::new())))
+        })
         .unwrap_or_default();
     let book_names: Vec<String> = external_books.iter().map(|b| b.name.clone()).collect();
     // Each link's part (`xl/externalLinks/externalLink1.xml`), in the same order, for saving.

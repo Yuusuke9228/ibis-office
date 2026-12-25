@@ -206,6 +206,7 @@ pub mod locale_paper;
 mod xlsx;
 pub use xlsx::{APP_DEFAULT_ROW_PT, EXCEL_METRICS, ExcelMetrics};
 mod xlsx_external;
+mod xlsx_mashup;
 mod xlsx_pivot;
 mod xlsx_slicer;
 mod xml;

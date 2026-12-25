@@ -84,8 +84,8 @@ not refresh ODBC queries, Power Query or web connections. For direct ADO
 queries see below.
 Host callback 106 now also previews the link recalculation. Build the two
 components together. Merged cells entirely inside the moved band may move;
-a shift cutting a merge boundary or intersecting a table, array or pivot
-is still refused. This supersedes the earlier blanket merge restriction.
+whole unfiltered tables and pivots without page fields can move inside the band.
+A shift cutting through those structures or touching an array is refused. This supersedes the earlier blanket merge restriction.
 
 For Windows ARM64 debug builds cross-linked with LLVM-MinGW, the test binary
 was linked with `-C link-arg=-Wl,--stack,33554432`. GPUI debug builds
@@ -96,18 +96,18 @@ test machine. This procedure does not test release packaging.
 Run `issue252_chart_catalog` with the ordinary range fixtures. Copy its saved
 `catalog.xlsx` into a disposable directory and run
 `./scripts/compare-vba-charts-252.ps1 -Workbook C:\temp\catalog.xlsx`
-in Windows PowerShell. It checks the Excel type of each of the 49 single
+in Windows PowerShell. It checks the Excel type of each of the 81 single
 chart examples and the series and axis groups of the three combinations.
 Use the collection order because some ChartEx objects return zero for Index.
 The test covers new embedded charts with suitable source data. Pareto and
-hierarchy charts use named categories. There are 52 creation templates here,
+hierarchy charts use named categories. There are 84 creation examples here,
 not every XlChartType value. Conversion of existing charts uses the 14 editor
 presets. VBA type readback for combined, extended and some 3D variants is
 incomplete. These tests do not validate every series format or visual style.
 
 ## ADO data access
 
-The runtime implements read-only Connection.Execute and Recordset.Open.
+By default Connection.Execute and Recordset.Open are read-only.
 Use a sibling SQLite database or a sibling XLSX with unique headers on row
 one. XLSX worksheets are projected into an in-memory database as [Sheet$].
 SQL is evaluated by Turso, not the Microsoft Access SQL engine. Only use
@@ -124,7 +124,7 @@ Leave `IBIS_VBA_READONLY_DSNS` unset to deny all DSNs. An operator may
 supply a comma-separated list of permitted names before starting the app.
 The workbook must also have external ADO permission. The accepted connection
 string is `DSN=name`. Keep credentials in the system profile. Arbitrary
-drivers, inline credentials, updates and stored procedures are outside the
+drivers, inline credentials and stored procedures are outside the
 supported interface.
 
 ### Excel comparison
@@ -155,5 +155,95 @@ supported interface.
   Static cursor navigation, GetRows and undo were app-side checks.
 - macOS unixODBC and a local MariaDB 10.11 test database with a SELECT-only
   grant returned the same totals. This was a separate driver test, not a
-  Windows ODBC comparison. Direct server strings, database writes and
+  Windows ODBC comparison. Direct server strings and
   arbitrary provider-specific SQL remain unsupported.
+
+### Reproducing the additional Windows checks
+
+Use disposable directories. Keep macros disabled on untrusted documents.
+
+1. Run SalesProbe as above. Build scripts/OdbcSalesProbe.cs with the same
+   x64 compiler and run it against the directory containing sales252.xlsx.
+   This creates sales.accdb, sales.dbf and sales.csv. The Rust probe reads all four formats.
+2. Use a Windows x64 test binary of ibis-vba-runtime matching the installed
+   Microsoft Office ODBC drivers. Set IBIS_ODBC_SALES to the directory and
+   IBIS_ODBC_TEST_DRIVER to excel, text, dbase or access. Run the test executable
+   with `--ignored excel_odbc_sales` once per driver. The Access test copies
+   the fixture, changes the copy inside a transaction, rolls it back and
+   checks both group totals. No user DSN registration is necessary.
+3. The Microsoft file drivers tested on Windows 11 report HYC00 with native
+   code 106 on SQLSetStmtAttr. IBIS_VBA_ACE_FILE_DRIVER=1 explicitly allows
+   a retry without the timeout only on that pre-execution failure. Leave it
+   unset on remote connections.
+4. Run scripts/compare-vba-table-252.ps1 -Directory with a fresh directory.
+   Set IBIS_TABLE_252 to its path and run issue252_table_shift. The native
+   table moves from C3:D5 through C4:D6 to D4:E6. Check the filter and
+   SUM of 25 after reopening shift-table.xlsx. For issue252_native252
+   compare the moved pivot at K1:L4 with 9 in L4 in shift-pivot.xlsx.
+5. issue252_queries252 covers Queries.Add, Item, Count, Name, Formula,
+   Refresh, RefreshAll, Delete and undo. The table test also opens the
+   Excel-generated queryOracle252.xlsx and exports query252.xlsx.
+   Check the ByTeam query through Excel's Workbook.Queries collection.
+
+### Power Query boundaries
+
+The VBA entry point uses the workbook's M parser and evaluator. Only local
+tables, ranges and blank sources are allowed in the refresh graph. A
+connection-only refresh evaluates the query without creating a worksheet.
+Existing worksheet output uses the same load command as the query editor.
+New connection-only blank and table queries that round trip exactly through
+the parser can use a native MS-QDEFF DataMashup part. Other ibis queries
+continue to use the application format. Unknown native packages are kept
+unchanged. Rewriting foreign connection metadata, data models and credentials
+is unsupported. No external M connector is activated when opening a workbook.
+
+### Optional ODBC write grants
+
+Writes are off by default. For isolated testing only, use a dedicated
+transactional database with a restricted account. Set IBIS_VBA_WRITE_BOOK
+to the exact absolute canonical path of a single trusted workbook and
+IBIS_VBA_WRITE_DSN to a dedicated DSN. Never put it in the read-only list.
+The workbook must be writable and the external ADO permission must be granted.
+The path grant applies to any enabled code in that file. Protect it against
+replacement. Clear the environment variables after the test.
+Only literal INSERT, single-column UPDATE and DELETE with simple equality
+predicates are supported inside BeginTrans. CommitTrans persists changes
+independently of workbook Undo. RollbackTrans or closing an active connection
+discards pending changes. Do not use nontransactional tables.
+
+The opt-in write_transaction test expects WRITE252 with an empty InnoDB
+table Changes (Id INT PRIMARY KEY, Amount INT, Team VARCHAR(40)) and
+SELECT, INSERT, UPDATE, DELETE on this table only. Point IBIS_VBA_WRITE_BOOK
+to a disposable workbook. Run the runtime tests with --features odbc and
+-- --include-ignored after also configuring IBIS252 as above.
+
+### Additional verification on Windows 11 ARM64 under Parallels
+
+Excel 16.0 build 20625 opened the exported workbook with 84 embedded chart
+cases. These are 81 chart selections plus three series/axis combinations.
+This checks the chart objects and types, not pixel-level rendering or every
+template. Some Excel constants are selectors rather than settable chart
+types. Excel itself rejected direct assignment of the additional 19 IDs
+tested. AddChart2 with xlCombo produced a clustered column in the test.
+
+The x64 runtime probes exercised eight installed 64-bit Windows drivers.
+Excel, Access, text, dBASE, SQL Server, ODBC Driver 17 for SQL Server,
+MySQL ODBC 8.0 ANSI and Unicode all returned North 16 and South 9, matching
+the Excel ADO baseline. SQL Server used an isolated LocalDB instance. The
+MySQL drivers used a disposable MariaDB 10.11 server, not Oracle MySQL.
+These are driver tests, not Windows GUI or deployment tests. Transaction
+rollback was tested with Access and both SQL Server drivers. The macOS
+unixODBC run used MariaDB to test both commit and rollback.
+
+For the final reopen check, copy shift-table.xlsx, shift-pivot.xlsx and
+query252.xlsx from the scenario outputs to the same disposable directory.
+Run scripts/verify-vba-roundtrip-252.ps1 -Directory with that directory.
+This checks the table and filter addresses, SUM, pivot extent and value,
+and the query count, name and M expression. It does not contact external
+data providers. Partial shifts that would split a table or pivot are
+rejected. A successful reopen does not establish general M compatibility.
+
+This reopen check passed on Excel 16.0 build 20625. Saving the exported
+ByTeam book as another XLSX in Excel and reopening it preserved the query
+count and M formula. Using that saved copy as queryOracle252.xlsx in
+issue252_table_shift also passed the ibisOffice import and Refresh check.

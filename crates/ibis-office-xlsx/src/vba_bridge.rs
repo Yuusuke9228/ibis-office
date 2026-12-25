@@ -331,6 +331,7 @@ pub fn snapshot_from_editor(editor: &BaseEditor) -> Json {
         "active_sheet": active_sheet_idx,
         "selection": [sel_r1, sel_c1, sel_r2, sel_c2],
         "sheets": sheets_json,
+        "queries": pres.workbook.as_ref().map(|w| w.queries.iter().map(|q| (&q.name,ibis_doc_model::query::query_to_m(q))).collect::<Vec<_>>()).unwrap_or_default(),
         "external_names": pres.workbook.as_ref().map(|w| w.external_books.iter().map(|b| &b.name).collect::<Vec<_>>()).unwrap_or_default(),
         "applied_by_editor": true,
         "code_names_unknown": matches!(codes, CodeNames::Unknown(_)),
@@ -549,6 +550,17 @@ fn name_scope(item: &Json, sheets: &[String]) -> Option<Option<usize>> {
 fn new_kind(id: i64) -> Result<ibis_formats::NewChartKind, String> {
     use ibis_formats::NewChartKind as Kind;
     Ok(match id {
+        65 => Kind::Line,
+        66 => Kind::StackedLine,
+        67 => Kind::PercentStackedLine,
+        69 => Kind::Pie,
+        70 => Kind::Pie3D,
+        73 => Kind::ScatterSmooth,
+        75 => Kind::ScatterLines,
+        80 => Kind::Doughnut,
+        81 => Kind::Radar,
+        87 => Kind::Bubble,
+        92..=112 => return new_kind([54, 55, 56, 60, 61, 62, -4100][(id - 92) as usize % 7]),
         51 => Kind::ClusteredColumn,
         52 => Kind::StackedColumn,
         53 => Kind::PercentStackedColumn,
@@ -599,7 +611,7 @@ fn new_kind(id: i64) -> Result<ibis_formats::NewChartKind, String> {
         122 => Kind::Pareto,
         123 => Kind::Funnel,
         121 => Kind::BoxWhisker,
-        117 => Kind::Treemap,
+        117 | 140 => Kind::Treemap,
         120 => Kind::Sunburst,
         _ => return Err("Unsupported chart type".into()),
     })
@@ -607,6 +619,13 @@ fn new_kind(id: i64) -> Result<ibis_formats::NewChartKind, String> {
 
 fn chart_number(chart: &ibis_doc_model::Chart) -> i32 {
     use ibis_doc_model::{ChartType, Grouping, RadarStyle, OfPieKind};
+    match chart.ex.as_ref() {
+        Some(ibis_doc_model::ChartEx::RegionMap(_)) => return 140,
+        Some(ibis_doc_model::ChartEx::Treemap { .. }) => return 117,
+        Some(ibis_doc_model::ChartEx::Sunburst(_)) => return 120,
+        Some(ibis_doc_model::ChartEx::Box { .. }) => return 121,
+        _ => (),
+    }
     let Some(g) = chart.groups.first() else { return 0 };
     let d = g.three_d.is_some();
     let offset = match g.grouping {
@@ -753,6 +772,62 @@ fn prepare_batch(
     for item in &items {
         let op = item.get("op").and_then(Json::as_str).unwrap_or("");
         match op {
+            "QueryEdit" => {
+                use ibis_doc_model::query::{self, Query, Source};
+                flush_edits(&mut pending_edits, &mut commands);
+                let mut work = pres.clone();
+                for c in &commands {
+                    work.apply(c.clone()).map_err(|e| e.to_string())?;
+                }
+                let wb = work.workbook.as_ref().ok_or("Missing workbook")?;
+                let mut queries = wb.queries.clone();
+                let index = item["index"].as_u64().ok_or("Invalid query index")? as usize;
+                let name = item["name"].as_str().ok_or("Missing query name")?;
+                let action = item["action"].as_str().ok_or("Missing query action")?;
+                let local = |q: &Query| matches!(q.source, Source::Blank | Source::Range { .. } | Source::Table(_));
+                if action == "add" {
+                    if index != queries.len() || name.trim().is_empty() || queries.iter().any(|q| q.name.eq_ignore_ascii_case(name)) {
+                        return Err("Duplicate query".into());
+                    }
+                    queries.push(Query::new(name, Source::Blank));
+                }
+                let q = queries.get(index).filter(|q| q.name == name).ok_or("Unknown query")?;
+                match action {
+                    "add" | "formula" => {
+                        let code = item["formula"].as_str().ok_or("Missing formula")?;
+                        let parsed = query::m_to_query(code, q).map_err(|e| e.detail)?;
+                        if !local(&parsed) {
+                            return Err("External M sources require the query editor".into());
+                        }
+                        queries[index] = parsed;
+                    }
+                    "delete" => {
+                        queries.remove(index);
+                    }
+                    "refresh" => {
+                        // The resolver can follow other queries. Keep the entire graph in the workbook.
+                        if !queries.iter().all(local) {
+                            return Err("External M sources require the query editor".into());
+                        }
+                        let table = query::result_of(&work, q, &queries, &wb.query_parameters, 0)?;
+                        if let Some(output) = &q.output {
+                            let sheet = resolve_sheet(output, &sheet_ids)?;
+                            commands.push(Command::Sheet(SheetCommand::LoadQuery {
+                                sheet,
+                                query: q.clone(),
+                                table,
+                            }));
+                        }
+                        continue;
+                    }
+                    _ => return Err("Invalid query action".into()),
+                }
+                commands.push(Command::Sheet(SheetCommand::SetQueries {
+                    queries,
+                    parameters: wb.query_parameters.clone(),
+                }));
+                applied += 1;
+            }
             "RefreshLink" => {
                 flush_edits(&mut pending_edits, &mut commands);
                 let index = item["index"].as_u64().ok_or("Invalid link")? as usize;
@@ -1073,7 +1148,7 @@ fn prepare_batch(
                         vec![]
                     };
                     let shape = source
-                        .new_sheet_chart(work, id, shape_id, frame, kind, refs)
+                        .new_sheet_chart_variant(work, id, shape_id, frame, kind, refs, item["chart_type"].as_i64().unwrap() as i32)
                         .map_err(|e| format!("Chart {kind:?}: {e}"))?;
                     commands.push(Command::InsertShape {
                         slide: id,
@@ -1402,7 +1477,7 @@ fn prepare_batch(
 fn pivot_preview(pres: &Presentation, bytes: &[u8]) -> Option<Vec<u8>> {
     let mut items: Vec<Json> = serde_json::from_slice(bytes).ok()?;
     let target = items.last()?;
-    let link = target["op"] == "RefreshLink";
+    let link = target["op"] == "RefreshLink" || target["op"] == "QueryEdit";
     if !link && target["op"] != "RefreshPivot" {
         return None;
     }
@@ -1648,7 +1723,9 @@ pub fn run_macro_in_editor(
         .map_err(|e| VbaRunError::Apply(format!("serialize snapshot: {e}")))?;
 
     let mut cb_state = BridgeCallbackState {
-        pivot_book: (editor.presentation().workbook.as_ref().is_some_and(|w| !w.external_books.is_empty()) || editor
+        pivot_book: (vba_project_bin.is_some()
+            || modules_json.is_some_and(|m| m.to_string().as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"queries")))
+            || editor.presentation().workbook.as_ref().is_some_and(|w| !w.external_books.is_empty() || !w.queries.is_empty()) || editor
             .presentation()
             .slides
             .iter()

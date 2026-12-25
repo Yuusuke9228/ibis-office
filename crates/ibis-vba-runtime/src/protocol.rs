@@ -307,6 +307,8 @@ fn default_visible() -> i32 {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkbookSnapshot {
     #[serde(default)]
+    pub queries: Vec<(String, String)>,
+    #[serde(default)]
     pub external_names: Vec<String>,
     pub name: String,
     #[serde(default)]
@@ -347,6 +349,7 @@ pub struct WorkbookSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum HostMutation {
+    QueryEdit { index: usize, name: String, formula: Option<String>, action: String },
     SetCellValue {
         sheet: String,
         row: u32,

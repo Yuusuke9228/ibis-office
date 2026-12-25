@@ -926,15 +926,46 @@ fn write_queries(package: &mut Package, workbook: &str, (queries, parameters): &
         package.set_bytes(&part, xml.into_bytes());
         return Ok(());
     }
+    let native = parameters
+        .is_empty()
+        .then(|| crate::xlsx_mashup::encode(queries))
+        .flatten()
+        .filter(|v| crate::xlsx_mashup::read(v).as_deref() == Some(queries.as_slice()));
+    // Do not replace foreign permission records, data model settings or connection metadata.
+    let mut existing = None;
+    for part in package
+        .names()
+        .filter(|n| n.starts_with("customXml/item") && !n.starts_with("customXml/itemProps"))
+    {
+        let bytes = package.read(part)?;
+        let Ok(text) = ibis_ooxml::xml::decode(&bytes) else { continue };
+        if !text.contains(crate::xlsx_mashup::NS) {
+            continue;
+        }
+        let original = crate::xlsx_mashup::read(&text).and_then(|qs| crate::xlsx_mashup::encode(&qs));
+        if existing.is_some() || original.as_deref() != Some(text.as_ref()) {
+            return Err(Error::new("既存の Power Query パッケージを変更できません"));
+        }
+        existing = Some(part.to_string());
+    }
+    if let Some(part) = existing {
+        let updated = native.ok_or_else(|| Error::new("Power Query に書き出せない設定があります"))?;
+        package.set_bytes(&part, updated.into_bytes());
+        return Ok(());
+    }
     if queries.is_empty() && parameters.is_empty() {
         return Ok(());
     }
-    let n = (1..).find(|n| !package.contains(&format!("customXml/item{n}.xml"))).unwrap_or(1);
+    let (xml, ns) = match native {
+        Some(x) => (x, crate::xlsx_mashup::NS),
+        None => (xml, QUERIES_NS),
+    };
+    let n = (1..).find(|n| !package.contains(&format!("customXml/item{n}.xml")) && !package.contains(&format!("customXml/itemProps{n}.xml"))).unwrap_or(1);
     let (part, props) = (format!("customXml/item{n}.xml"), format!("customXml/itemProps{n}.xml"));
     package.set_bytes(&part, xml.into_bytes());
     let id = format!("{{{:08X}-{:04X}-4{:03X}-8{:03X}-{:012X}}}", 0x1B15_0000u32 + n as u32, 0x0A5E, 0x123, 0xABC, 0x1B15_0000_0000u64 + n as u64);
     let item_props = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<ds:datastoreItem ds:itemID=\"{id}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\"><ds:schemaRefs><ds:schemaRef ds:uri=\"{QUERIES_NS}\"/></ds:schemaRefs></ds:datastoreItem>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<ds:datastoreItem ds:itemID=\"{id}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\"><ds:schemaRefs><ds:schemaRef ds:uri=\"{ns}\"/></ds:schemaRefs></ds:datastoreItem>"
     );
     package.set_bytes(&props, item_props.into_bytes());
     package.set_override(&props, "application/vnd.openxmlformats-officedocument.customXmlProperties+xml")?;
@@ -5685,7 +5716,7 @@ const CT_PERSONS: &str = "application/vnd.ms-excel.person+xml";
 const THREADED_NS: &str = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
 
 /// A GUID made from `seed`, deterministic for repeatability.
-fn threaded_guid(seed: &str) -> String {
+pub(crate) fn threaded_guid(seed: &str) -> String {
     let hash = |offset: u64| seed.bytes().fold(offset, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
     let (a, b) = (hash(0xcbf29ce484222325), hash(0x84222325cbf29ce4));
     format!(

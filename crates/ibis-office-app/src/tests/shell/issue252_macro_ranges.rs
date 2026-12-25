@@ -93,7 +93,109 @@ pub(crate) fn all() -> Vec<(&'static str, fn())> {
     if std::env::var_os("IBIS_ADO_252").is_some() {
         cases.push(("shell::issue252_ado252", ado252));
     }
+    if std::env::var_os("IBIS_TABLE_252").is_some() {
+        cases.push(("shell::issue252_table_shift", table_shift));
+    }
+    cases.push(("shell::issue252_queries252", queries252));
     cases
+}
+
+fn table_shift() {
+    let dir = std::path::PathBuf::from(std::env::var_os("IBIS_TABLE_252").unwrap());
+    let mut oracle = Scenario::open(dir.join("tableAfter252.xlsx").to_str().unwrap());
+    oracle.settle();
+    let expected = book(&mut oracle);
+    drop(oracle);
+    let rt = runtime();
+    let mut excel = Scenario::open(dir.join("queryOracle252.xlsx").to_str().unwrap());
+    excel.settle();
+    run(
+        &mut excel,
+        &rt,
+        r#"    If ThisWorkbook.Queries(1).Name <> "ByTeam" Then Err.Raise 15
+    ThisWorkbook.Queries(1).Refresh"#,
+    )
+    .unwrap();
+    drop(excel);
+    let mut s = Scenario::open(dir.join("tableSource252.xlsx").to_str().unwrap());
+    s.settle();
+    let before = book(&mut s);
+    run(
+        &mut s,
+        &rt,
+        r#"    Dim q As Object
+    Set q = ThisWorkbook.Queries.Add("ByTeam", "let Source = Excel.CurrentWorkbook(){[Name=""SalesTable""]}[Content], Pick = Table.FirstN(Source, 1) in Pick")
+    q.Refresh"#,
+    )
+    .unwrap();
+    s.save_as("query252.xlsx");
+    let native = ibis_ooxml::Package::open(std::fs::read(s.dir().join("query252.xlsx")).unwrap()).unwrap();
+    assert!(
+        native
+            .names()
+            .any(|n| n.starts_with("customXml/item") && String::from_utf8_lossy(&native.read(n).unwrap()).contains("DataMashup"))
+    );
+    undo(&mut s);
+    assert!(run(&mut s, &rt, r#"    Range("C1").Insert Shift:=xlDown"#).is_err());
+    assert_eq!(book(&mut s), before);
+    run(
+        &mut s,
+        &rt,
+        r#"    Range("C1:D1").Insert Shift:=xlDown
+    Range("B4:B6").Insert Shift:=xlToRight
+    If Range("E5").Value <> 16 Then Err.Raise 5"#,
+    )
+    .unwrap();
+    assert_eq!(book(&mut s), expected);
+    undo(&mut s);
+    assert_eq!(book(&mut s), before);
+    run(
+        &mut s,
+        &rt,
+        r#"    Range("C1:D1").Insert Shift:=xlDown
+    Range("B4:B6").Insert Shift:=xlToRight"#,
+    )
+    .unwrap();
+    s.save_as("shift-table.xlsx");
+    let xml = ibis_ooxml::Package::open(std::fs::read(s.dir().join("shift-table.xlsx")).unwrap())
+        .unwrap()
+        .read("xl/tables/table1.xml")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&xml).matches("D4:E6").count() >= 2);
+    s.reload_saved();
+    s.settle();
+    assert_eq!(book(&mut s), expected);
+}
+
+fn queries252() {
+    let rt = runtime();
+    let mut s = open("plain");
+    run(
+        &mut s,
+        &rt,
+        r#"    Dim q As Object
+    Set q = ThisWorkbook.Queries.Add("Sales", "let Source = #table({}, {}) in Source")
+    If q.Name <> "Sales" Then Err.Raise 9
+    If ThisWorkbook.Queries.Count <> 1 Then Err.Raise 10
+    q.Refresh"#,
+    )
+    .unwrap();
+    run(
+        &mut s,
+        &rt,
+        r#"    Dim q As Object
+    Set q = ThisWorkbook.Queries("Sales")
+    If Len(q.Formula) = 0 Then Err.Raise 11
+    q.Formula = "let Data = #table({}, {}) in Data"
+    ThisWorkbook.RefreshAll
+    q.Delete
+    If ThisWorkbook.Queries.Count <> 0 Then Err.Raise 12"#,
+    )
+    .unwrap();
+    undo(&mut s);
+    run(&mut s, &rt, r#"    If ThisWorkbook.Queries(1).Name <> "Sales" Then Err.Raise 13"#).unwrap();
+    assert!(run(&mut s, &rt, r#"    ThisWorkbook.Queries.Add "Sales", "invalid""#).is_err());
+    assert!(run(&mut s, &rt, r#"    ThisWorkbook.Queries.Add "Invalid", "not a query""#).is_err());
 }
 
 fn ado252() {
@@ -162,6 +264,13 @@ fn ado252() {
 fn chart_catalog() {
     let rt = runtime();
     let mut s = open("plain");
+    for kind in ["xlSuggestedChart","xlOtherCombinations","xlColumnClusteredEx","xlBubbleEx"] {
+        assert!(run(&mut s,&rt,&format!("    ActiveSheet.Shapes.AddChart2 -1, {kind}")).is_err());
+    }
+    run(&mut s,&rt,r#"    Dim co As Object
+    Set co = ActiveSheet.Shapes.AddChart2(-1, xlCombo)
+    If co.Chart.ChartType <> xlColumnClustered Then Err.Raise 5"#).unwrap();
+    undo(&mut s);
     let mut body = String::from("    Dim co As Object\n");
     for row in 1..=5 {
         for (col, value) in [('A', row), ('B', 10), ('C', 16), ('D', 8), ('E', 12), ('F', 10)] {
@@ -175,13 +284,14 @@ fn chart_catalog() {
         51,52,53,54,55,56,-4100,57,58,59,60,61,62,4,63,64,-4101,1,76,77,
         -4098,78,79,5,-4102,-4120,-4169,72,74,15,-4151,82,68,71,88,89,90,91,
         83,84,85,86,113,114,115,119,118,122,123,121,117,120,
+        65,66,67,69,70,73,75,80,81,87,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,
     ];
     for (n, kind) in kinds.iter().enumerate() {
         let end = match kind {
             88 => 'D',
             89 | 90 => 'E',
             91 => 'F',
-            15 | 83..=86 | 113..=115 => 'C',
+            15 | 83..=87 | 113..=115 => 'C',
             _ => 'B',
         };
         let range = if matches!(kind, 117 | 120 | 123 | 119 | 122 | 121) { "G1:H5".to_string() } else { format!("A1:{end}5") };
@@ -190,11 +300,20 @@ fn chart_catalog() {
             20 + n * 180
         ));
     }
+    body.push_str(
+        r#"    Range("I1").Value = "Japan"
+    Range("I2").Value = "France"
+    Range("J1").Value = 16
+    Range("J2").Value = 9
+    Set co = ActiveSheet.Shapes.AddChart2(-1, xlRegionMap, 10, 15000, 260, 160)
+    co.Chart.SetSourceData Range("I1:J2")
+"#,
+    );
     run(&mut s, &rt, &body).unwrap();
     s.save_as("catalog.xlsx");
     s.reload_saved();
     s.settle();
-    run(&mut s, &rt, "    If ActiveSheet.ChartObjects.Count <> 52 Then Err.Raise 51").unwrap();
+    run(&mut s, &rt, "    If ActiveSheet.ChartObjects.Count <> 84 Then Err.Raise 51").unwrap();
 }
 
 fn links252() {
@@ -1705,6 +1824,27 @@ fn native252() {
     drop(reference);
     let mut s = open_file("source252b.xlsx");
     let before = book(&mut s);
+    run(
+        &mut s,
+        &rt,
+        r#"    Range("I1:I4").Insert Shift:=xlToRight
+    If Range("L4").Value <> 9 Then Err.Raise 5"#,
+    )
+    .unwrap();
+    s.save_as("shift-pivot.xlsx");
+    let xml = ibis_ooxml::Package::open(std::fs::read(s.dir().join("shift-pivot.xlsx")).unwrap())
+        .unwrap()
+        .read("xl/pivotTables/pivotTable1.xml")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&xml).contains("K1:L4"));
+    run(
+        &mut s,
+        &rt,
+        r#"    Range("I1:I4").Delete Shift:=xlToLeft
+    If Range("K4").Value <> 9 Then Err.Raise 6"#,
+    )
+    .unwrap();
+    assert_eq!(book(&mut s), before);
     let body = r#"    If Range("C3").Value <> 14 Then Err.Raise 5
     If Not Range("C3").HasArray Then Err.Raise 6
     ActiveSheet.ChartObjects(1).Chart.ChartTitle.Text = "After"

@@ -481,6 +481,27 @@ fn add_shape(package: &mut Package, map: &SourceMap, baseline: &Presentation, dr
                         super::write_chart_ex(package, &part, template, after)?;
                         super::super::pptx_chart_ex::refill(package, &part, current)?;
                     }
+                    if entry.excel_variant == Some(140) {
+                        let doc = package.xml_mut(&part)?;
+                        let root = doc.root_element().ok_or_else(|| unsupported("Map"))?;
+                        let series = doc
+                            .path(root, &["chart", "plotArea", "plotAreaRegion", "series"])
+                            .ok_or_else(|| unsupported("Map series"))?;
+                        doc.set_attr(series, "layoutId", "regionMap");
+                        for tag in ["layoutPr", "dataLabels"] {
+                            if let Some(old) = doc.child(series, tag) {
+                                doc.detach(old);
+                            }
+                        }
+                        let layout = doc.append_element(series, "cx:layoutPr");
+                        let geo = doc.append_element(layout, "cx:geography");
+                        doc.set_attr(geo, "projectionType", "mercator");
+                        for node in doc.descendants(root) {
+                            if doc.local_name(node) == "numDim" {
+                                doc.set_attr(node, "type", "colorVal");
+                            }
+                        }
+                    }
                     return add_anchor(package, drawing, sheet, shape, Some(rel), true, formula, placement, preserved_anchor, name);
                 }
                 let (rel, part) = super::super::pptx_new_chart::add_sheet_chart_part(package, drawing, entry.kind, entry.refs.is_empty())?;
@@ -517,6 +538,58 @@ fn add_shape(package: &mut Package, map: &SourceMap, baseline: &Presentation, dr
                     };
                     if base != **after {
                         super::write_chart_settings(package, &part, &base, after)?;
+                    }
+                }
+                if let Some(variant @ (65..=67 | 69 | 70 | 73 | 75 | 80 | 81 | 87 | 92..=112)) = entry.excel_variant {
+                    let doc = package.xml_mut(&part)?;
+                    let root = doc.root_element().ok_or_else(|| unsupported("Chart"))?;
+                    let plot = doc.path(root, &["chart", "plotArea"]).ok_or_else(|| unsupported("Chart"))?;
+                    for node in doc.descendants(plot) {
+                        match (doc.local_name(node), variant) {
+                            ("bar3DChart", 92..=112) => {
+                                let shape = doc.child(node, "shape").unwrap_or_else(|| doc.append_element(node, "c:shape"));
+                                doc.set_attr(
+                                    shape,
+                                    "val",
+                                    match variant {
+                                        92..=98 => "cylinder",
+                                        99..=105 => "cone",
+                                        _ => "pyramid",
+                                    },
+                                );
+                                if let Some(axis) = doc.child(node, "axId") {
+                                    doc.detach(shape);
+                                    doc.insert_before(axis, shape);
+                                }
+                            }
+                            ("scatterStyle", 73 | 75) => doc.set_attr(node, "val", if variant == 73 { "smooth" } else { "line" }),
+                            ("radarStyle", 81) => doc.set_attr(node, "val", "marker"),
+                            ("ser", _) => {
+                                let (tag, v) = match variant {
+                                    69 | 70 | 80 => ("explosion", "25"),
+                                    87 => ("bubble3D", "1"),
+                                    65..=67 | 81 => ("marker", "circle"),
+                                    73 | 75 => ("marker", "none"),
+                                    _ => continue,
+                                };
+                                let child = doc.child(node, tag).unwrap_or_else(|| doc.append_element(node, &format!("c:{tag}")));
+                                let attr = if tag == "marker" {
+                                    doc.child(child, "symbol").unwrap_or_else(|| doc.append_element(child, "c:symbol"))
+                                } else {
+                                    child
+                                };
+                                doc.set_attr(attr, "val", v);
+                                if tag != "bubble3D"
+                                    && let Some(before) = ["dPt", "dLbls", "trendline", "errBars", "cat", "val", "xVal", "yVal"]
+                                        .iter()
+                                        .find_map(|k| doc.child(node, k))
+                                {
+                                    doc.detach(child);
+                                    doc.insert_before(before, child);
+                                }
+                            }
+                            _ => (),
+                        }
                     }
                 }
                 Some(rel)
