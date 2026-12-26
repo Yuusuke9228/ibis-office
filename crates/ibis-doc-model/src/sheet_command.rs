@@ -2524,6 +2524,7 @@ fn move_chart(
 
 fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange, down: bool, insert: bool) -> Result<Command, EditError> {
     use ibis_calc::formula::Axis as FAxis;
+    let mut deleted = Vec::new();
     let inverse = snapshot(presentation);
     let index = workbook_index(presentation, slide)?;
     let name = presentation.workbook.as_ref().map(|w| w.sheets[index].name.clone()).unwrap_or_default();
@@ -2552,11 +2553,14 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
             && at > m.first_row && at <= m.last_row
             && if insert { m.last_row.saturating_add(count) < limit }
                else { range.last_row <= m.last_row && m.last_row - m.first_row > count };
+        let column_edit = |m: &CellRange| !down && range.first_row == m.first_row && range.last_row == m.last_row
+            && at <= m.last_column && if insert { at > m.first_column && m.last_column.saturating_add(count) < limit }
+                else { at >= m.first_column && range.last_column <= m.last_column && count <= m.last_column - m.first_column };
         if sheet.merges.iter().any(|m| overlaps(m) && !contained(m))
             || sheet
                 .tables
                 .iter()
-                .any(|t| (broken(&t.range) && !(t.header_rows == 1 && t.totals_rows == 0 && body(&t.range))) || (overlaps(&t.range) && t.filter.as_ref().is_some_and(|f| !f.columns.is_empty())))
+                .any(|t| (broken(&t.range) && !(t.header_rows == 1 && t.totals_rows == 0 && (body(&t.range) || (column_edit(&t.range) && t.columns.len() == (t.range.last_column - t.range.first_column + 1) as usize && (t.totals.is_empty() || t.totals.len() == t.columns.len()))))) || (overlaps(&t.range) && t.filter.as_ref().is_some_and(|f| !f.columns.is_empty())))
             || sheet
                 .pivots
                 .iter()
@@ -2596,7 +2600,31 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
             let axis = if down { Axis::Rows } else { Axis::Columns };
             crate::sheet_ops::move_range(*m, axis, at, if insert { n } else { -n })
         };
+        let mut headers = Vec::new();
         for table in &mut sheet.tables {
+            if column_edit(&table.range) {
+                let offset = (at - table.range.first_column) as usize;
+                if insert {
+                    let style = sheet.cells.iter().find(|c| c.row == range.first_row && c.column == table.range.first_column).map_or(0, |c| c.style);
+                    for k in 0..count {
+                        let name = crate::sheet_ops::unused_table_column_name(&table.columns, (k + 1) as usize);
+                        table.columns.insert(offset + k as usize, name.clone());
+                        if !table.totals.is_empty() { table.totals.insert(offset + k as usize, Default::default()); }
+                        headers.push(SheetCell {
+                            row: range.first_row, column: at + k, value: CellValue::Text(name.clone()),
+                            formula: None, text: name, kind: CellKind::Text, style, runs: None, phonetic: None,
+                        });
+                    }
+                    table.range.last_column += count;
+                } else {
+                    let end = offset + count as usize;
+                    deleted.extend(table.columns.drain(offset..end).map(|col| (table.name.clone(), col)));
+                    if !table.totals.is_empty() { table.totals.drain(offset..end); }
+                    table.range.last_column -= count;
+                }
+                if let Some(filter) = &mut table.filter { filter.range = table.range; }
+                continue;
+            }
             if body(&table.range) {
                 table.range.last_row = if insert { table.range.last_row + count } else { table.range.last_row - count };
                 if let Some(filter) = &mut table.filter {
@@ -2609,6 +2637,7 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
                 filter.range = shift(&filter.range).ok_or(EditError::IndexOutOfRange)?;
             }
         }
+        for cell in headers { sheet.put_cell(cell.row, cell.column, Some(cell)); }
         if let Some(filter) = &mut sheet.auto_filter {
             filter.range = shift(&filter.range).ok_or(EditError::IndexOutOfRange)?;
         }
@@ -2649,7 +2678,11 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
     let names: Vec<String> = presentation.workbook.as_ref().map(|w| w.sheets.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
     let changed = crate::sheet_ops::rewrite_formulas(presentation, &|crate::sheet_ops::Place { sheet: own, name: of_name, .. }, f| {
         let own = names.get(own).map(String::as_str).unwrap_or("");
-        ibis_calc::formula::rewrite_references_in(f, &names, |a| {
+        let updated = ibis_calc::formula::rewrite_structured(f, |table, spec| {
+            deleted.iter().any(|(t, c)| t.eq_ignore_ascii_case(table) && spec.eq_ignore_ascii_case(&format!("[{c}]")))
+                .then(|| "#REF!".to_string())
+        });
+        ibis_calc::formula::rewrite_references_in(&updated, &names, |a| {
             // Cells that move take only a name's `$B$3` with them, not a `B3` that is a distance (Excel, measured: K0475).
             if of_name && !ibis_calc::formula::is_fixed(a) {
                 return Some(a.clone());

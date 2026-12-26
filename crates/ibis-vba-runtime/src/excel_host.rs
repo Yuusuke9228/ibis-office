@@ -2413,6 +2413,11 @@ impl ExcelHost {
             self.recalculate_after_batch(wb);
             return Ok(Some(Value::Boolean(true)));
         }
+        let (r1, r2) = if !down && !insert {
+            self.workbooks[wb].sheets[sheet].tables.iter()
+                .find(|t| t.has_headers && !t.show_totals && r1 >= t.r1 && r2 <= t.r2 && c1 >= t.c1 && c2 <= t.c2)
+                .map_or((r1, r2), |t| (t.r1, t.r2))
+        } else { (r1, r2) };
         let (axis, at, n, limit) = if down {
             (Axis::Rows, r1, r2 - r1 + 1, 1_048_576)
         } else {
@@ -2440,13 +2445,17 @@ impl ExcelHost {
         let body = |t: &TableSnapshot| down && t.has_headers && !t.show_totals
             && c1 <= t.c1 && c2 >= t.c2 && r1 > t.r1 && r1 <= t.r2
             && if insert { t.r2 < limit - n } else { r2 <= t.r2 && t.r2 - t.r1 > n };
+        let column_edit = |t: &TableSnapshot| !down && t.has_headers && !t.show_totals
+            && r1 == t.r1 && r2 == t.r2 && at <= t.c2
+            && if insert { at > t.c1 && t.c2 < limit - n }
+               else { at >= t.c1 && c2 <= t.c2 && n <= t.c2 - t.c1 };
         if sh.merged.iter().any(|&(a, b, c, d)| {
             if !overlaps(a,b,c,d) { return false; }
             let (start, end) = if down { (a,c) } else { (b,d) };
             !affected(a,b) || !affected(c,d) || (insert && end >= limit-n)
                 || (!insert && start < at+n && end >= at+n)
         })
-            || sh.tables.iter().any(|t| !body(t) && broken(t.r1, t.c1, t.r2, t.c2))
+            || sh.tables.iter().any(|t| !body(t) && !column_edit(t) && broken(t.r1, t.c1, t.r2, t.c2))
             || sh.pivots.iter().any(|t| broken(t.r1, t.c1, t.r2, t.c2))
             || sh.auto_filter.is_some_and(|(a, b, c, d)| broken(a, b, c, d))
             || sh.cells.iter().any(|c| {
@@ -2468,7 +2477,32 @@ impl ExcelHost {
                 *pos = if insert { *pos + n } else { *pos - n };
             }
         };
+        let mut headers = Vec::new();
+        let mut deleted = Vec::new();
         for t in &mut sh.tables {
+            if column_edit(t) {
+                let mut names = sh.cells.iter().filter_map(|v| match &v.value {
+                    CellValJson::Text(name) if v.row == t.r1 && (t.c1..=t.c2).contains(&v.col) => {
+                        if !insert && (c1..=c2).contains(&v.col) { deleted.push((t.name.clone(), name.clone())); }
+                        Some(name.clone())
+                    }
+                    _ => None,
+                }).collect::<Vec<_>>();
+                if insert {
+                    let mut k = 1;
+                    for col in c1..=c2 {
+                        while names.iter().any(|v| *v == format!("列{k}")) { k += 1; }
+                        let name = format!("列{k}");
+                        names.push(name.clone());
+                        headers.push(CellSnapshot { row: r1, col, value: CellValJson::Text(name), locked: false, ..Default::default() });
+                        k += 1;
+                    }
+                    t.c2 += n;
+                } else {
+                    t.c2 -= n;
+                }
+                continue;
+            }
             if body(t) {
                 t.r2 = if insert { t.r2 + n } else { t.r2 - n };
             } else {
@@ -2505,6 +2539,7 @@ impl ExcelHost {
             }
             true
         });
+        sh.cells.extend(headers);
         let delta = if insert { i64::from(n) } else { -i64::from(n) };
         for obj in &mut self.objects {
             if !obj.sheet_mut().is_some_and(|(w, s)| (w, *s) == (wb, sheet)) {
@@ -2558,7 +2593,11 @@ impl ExcelHost {
         let book = &mut self.workbooks[wb];
         let names: Vec<_> = book.sheets.iter().map(|s| s.name.clone()).collect();
         let rewrite = |f: &str, own: &str, named: bool| {
-            formula::rewrite_references_in(f, &names, |a| {
+            let updated = formula::rewrite_structured(f, |table, spec| {
+                deleted.iter().any(|(t, c)| t.eq_ignore_ascii_case(table) && spec.eq_ignore_ascii_case(&format!("[{c}]")))
+                    .then(|| "#REF!".to_string())
+            });
+            formula::rewrite_references_in(&updated, &names, |a| {
                 let fits = if down {
                     !a.whole_rows
                         && a.start.column.min(a.end.column) >= c1

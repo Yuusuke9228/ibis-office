@@ -5219,14 +5219,29 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
             if let Some(list) = doc.child(root, "tableColumns") {
                 let existing: Vec<NodeId> = doc.children_named(list, "tableColumn").collect();
                 let existing_len = existing.len();
-                let mut next = existing.iter().filter_map(|&c| doc.attr(c, "id")?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
-                for name in t.columns.iter().skip(existing_len) {
-                    let c = detached(doc, &format!("{prefix}tableColumn"));
-                    doc.set_attr(c, "id", &next.to_string());
-                    doc.set_attr(c, "name", &crate::xlsx::encode_column_name(name));
-                    next += 1;
-                    let n = doc.children(list).len();
-                    doc.insert(list, n, c);
+                // A middle insert/delete changes ordinal positions. Reuse surviving nodes
+                // by name so their IDs, extension attributes and formulas move with them.
+                if existing_len != t.columns.len() {
+                    let mut by_name = HashMap::new();
+                    let mut next = existing.iter().filter_map(|&c| doc.attr(c, "id")?.parse::<u64>().ok()).max().unwrap_or(0);
+                    for &node in &existing {
+                        if let Some(name) = doc.attr(node, "name") {
+                            by_name.insert(name.to_owned(), node);
+                        }
+                        doc.detach(node);
+                    }
+                    for name in &t.columns {
+                        let encoded = crate::xlsx::encode_column_name(name);
+                        let c = by_name.remove(&encoded).unwrap_or_else(|| {
+                            let c = detached(doc, &format!("{prefix}tableColumn"));
+                            next = next.saturating_add(1);
+                            doc.set_attr(c, "id", &next.to_string());
+                            doc.set_attr(c, "name", &encoded);
+                            c
+                        });
+                        let n = doc.children(list).len();
+                        doc.insert(list, n, c);
+                    }
                 }
                 let count = doc.children_named(list, "tableColumn").count();
                 doc.set_attr(list, "count", &count.to_string());
@@ -5253,7 +5268,7 @@ fn write_tables(package: &mut Package, styles_part: Option<&str>, part: &str, ol
                 }
                 // Calculated column formulas (`<calculatedColumnFormula>`).
                 for (i, &c) in cols.iter().enumerate() {
-                    if i < existing_len && calc_before.get(i) == calc_after.get(i) {
+                    if existing_len == t.columns.len() && i < existing_len && calc_before.get(i) == calc_after.get(i) {
                         continue;
                     }
                     match calc_after.get(i).and_then(Option::as_deref) {
