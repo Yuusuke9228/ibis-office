@@ -50,3 +50,8 @@ web-test = ["ibis-office-shell/web-test"]
 
 [dev-dependencies]
 ibis-office-base = { workspace = true, features = ["test-user-data"] }
+
+[target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dev-dependencies]
+base64 = "0.22"
+ring = "0.17"
+open = "5"

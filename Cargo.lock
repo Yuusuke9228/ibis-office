@@ -4769,6 +4769,7 @@ dependencies = [
 name = "ibis-office-xlsx"
 version = "0.8.0"
 dependencies = [
+ "base64 0.22.1",
  "gpui-kit",
  "ibis-calc",
  "ibis-doc-model",
@@ -4784,6 +4785,8 @@ dependencies = [
  "image",
  "js-sys",
  "log",
+ "open",
+ "ring",
  "serde",
  "serde_json",
  "ureq",

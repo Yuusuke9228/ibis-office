@@ -71,7 +71,7 @@ fn oauth_request(
     };
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     let issuer = match provider {
-        "microsoft-graph" if host == "graph.microsoft.com" => {
+        "microsoft-graph" | "microsoft-delegated" if host == "graph.microsoft.com" => {
             let tenant = required("TENANT")?;
             if tenant.len() != 36
                 || !tenant.bytes().enumerate().all(|(i, b)| {
@@ -84,8 +84,13 @@ fn oauth_request(
             {
                 return Err("Invalid tenant ID".into());
             }
-            form.append_pair("grant_type", "client_credentials")
-                .append_pair("scope", "https://graph.microsoft.com/.default");
+            if provider == "microsoft-delegated" {
+                form.append_pair("grant_type", "refresh_token")
+                    .append_pair("refresh_token", &required("REFRESH_TOKEN")?);
+            } else {
+                form.append_pair("grant_type", "client_credentials")
+                    .append_pair("scope", "https://graph.microsoft.com/.default");
+            }
             format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
         }
         "google"
@@ -104,8 +109,10 @@ fn oauth_request(
         }
         _ => return Err("OAuth provider and resource must match".into()),
     };
-    form.append_pair("client_id", &required("CLIENT_ID")?)
-        .append_pair("client_secret", &required("CLIENT_SECRET")?);
+    form.append_pair("client_id", &required("CLIENT_ID")?);
+    if provider != "microsoft-delegated" {
+        form.append_pair("client_secret", &required("CLIENT_SECRET")?);
+    }
     Ok((issuer, form.finish()))
 }
 
@@ -451,5 +458,24 @@ fn page_token_requires_exact_encoded_continuation() {
     assert_eq!(
         pages(&mut Responses::new(), 0, first, "files", grant, load).unwrap(),
         br#"[{"id":"a"},{"id":"b"}]"#
+    );
+}
+
+#[test]
+fn delegated_grant_does_not_send_application_secret() {
+    let (_, body) = oauth_request(
+        "https://graph.microsoft.com/v1.0/me/drive/root/children",
+        "microsoft-delegated",
+        |name| match name {
+            "TENANT" => Some("00000000-0000-0000-0000-000000000001".into()),
+            "CLIENT_ID" => Some("desktop".into()),
+            "REFRESH_TOKEN" => Some("a&b".into()),
+            _ => panic!("unexpected setting"),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        body,
+        "grant_type=refresh_token&refresh_token=a%26b&client_id=desktop"
     );
 }
