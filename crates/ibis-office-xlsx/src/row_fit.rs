@@ -1002,8 +1002,16 @@ mod tests {
     /// are the ones whose bottom edge is a medium line: row 9 by its own cells, row 2 (no cell) by row 3's top border.
     #[test]
     fn a_medium_line_under_a_row_is_found_in_its_cells_or_the_next_rows_top() {
+        // Public reproduction of the shared border and merged heading.
+        check_sales_borders(include_bytes!("fixtures/row-fit-shared-border.xlsx"));
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/editing/xlsx-sales.xlsx");
-        let presentation = ibis_formats::read(&std::fs::read(path).unwrap()).unwrap();
+        if path.try_exists().unwrap() {
+            check_sales_borders(&std::fs::read(path).unwrap());
+        }
+    }
+
+    fn check_sales_borders(bytes: &[u8]) {
+        let presentation = ibis_formats::read(bytes).unwrap();
         let sheet = ibis_doc_model::sheet_calc::sheet_of_slide(&presentation.slides[0]).unwrap();
         let thick: Vec<u32> = (0..12).filter(|&r| super::thick_bottom(sheet, r)).collect();
         assert_eq!(thick, vec![1, 8], "rows 2 and 9");
