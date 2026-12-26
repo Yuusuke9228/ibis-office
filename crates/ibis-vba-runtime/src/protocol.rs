@@ -125,6 +125,10 @@ pub struct TableSnapshot {
     pub has_headers: bool,
     #[serde(default)]
     pub show_totals: bool,
+    #[serde(default)]
+    pub filtered_columns: Vec<u32>,
+    #[serde(default)]
+    pub filtered_rows: Vec<u32>,
 }
 
 /// Snapshot of a worksheet chart (`ChartObject`).

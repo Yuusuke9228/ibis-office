@@ -451,6 +451,8 @@ fn snapshot_sheet(name: &str, sheet: &Sheet) -> Json {
                 "c2": t.range.last_column,
                 "has_headers": t.header_rows > 0,
                 "show_totals": t.totals_rows > 0,
+                "filtered_rows": sheet.filtered_rows.range(t.range.first_row..=t.range.last_row).copied().collect::<Vec<_>>(),
+                "filtered_columns": t.filter.iter().flat_map(|f| f.columns.iter().map(|(c, _)| *c)).collect::<Vec<_>>(),
             })
         })
         .collect();

@@ -147,6 +147,31 @@ fn selected_source(s: &mut Scenario, rt: &VbaRuntime, path: &std::path::Path) {
 
 fn table_shift() {
     let dir = std::path::PathBuf::from(std::env::var_os("IBIS_TABLE_252").unwrap());
+    if std::env::var_os("IBIS_TOTALS_252").is_some() {
+        let rt = runtime();
+        for kind in ["plain", "filter"] {
+            let mut test = Scenario::open(dir.join(format!("sales267{kind}.xlsx")).to_str().unwrap());
+            test.settle();
+            let initial = book(&mut test);
+            for (action, op) in [
+                ("insert", r#"Range("D3:D6").Insert Shift:=xlToRight"#),
+                ("drop", r#"Range("C4").Delete Shift:=xlToLeft"#),
+                ("ref", r#"Range("D4").Delete Shift:=xlToLeft"#),
+                ("down", r#"Range("C4:D4").Insert Shift:=xlDown"#),
+                ("up", r#"Range("C4:D4").Delete Shift:=xlUp"#),
+            ] {
+                let result = run(&mut test, &rt, &format!("    {op}"));
+                if kind == "filter" && matches!(action, "down" | "up") {
+                    assert!(result.is_err(), "{kind} {action}");
+                } else {
+                    result.unwrap();
+                    test.save_as(&format!("totals-{kind}-{action}.xlsx"));
+                    undo(&mut test);
+                }
+                assert_eq!(book(&mut test), initial);
+            }
+        }
+    }
     let mut oracle = Scenario::open(dir.join("tableAfter252.xlsx").to_str().unwrap());
     oracle.settle();
     let expected = book(&mut oracle);

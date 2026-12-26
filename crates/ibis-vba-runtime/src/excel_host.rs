@@ -2397,13 +2397,13 @@ impl ExcelHost {
         // ShiftDown across only part of a table is an error.
         let (c1, c2) = if down && !insert {
             self.workbooks[wb].sheets[sheet].tables.iter()
-                .find(|t| t.has_headers && !t.show_totals && r1 > t.r1 && r2 <= t.r2 && c1 >= t.c1 && c2 <= t.c2)
+                .find(|t| t.has_headers && t.filtered_columns.is_empty() && r1 > t.r1 && r2 <= t.r2.saturating_sub(u32::from(t.show_totals)) && c1 >= t.c1 && c2 <= t.c2)
                 .map_or((c1,c2), |t| (t.c1,t.c2))
         } else { (c1,c2) };
         // When all data rows are deleted Excel retains one empty row. Cells
         // below the table move by the number of physically removed rows.
         if down && !insert && self.workbooks[wb].sheets[sheet].tables.iter().any(|t| {
-            t.has_headers && !t.show_totals && t.c1 == c1 && t.c2 == c2 && t.r1 + 1 == r1 && t.r2 == r2
+            t.has_headers && t.filtered_columns.is_empty() && t.c1 == c1 && t.c2 == c2 && t.r1 + 1 == r1 && t.r2.saturating_sub(u32::from(t.show_totals)) == r2
         }) {
             self.ensure_writable(wb, sheet, r1, c1, r2, c2)?;
             if r2 > r1 {
@@ -2415,7 +2415,7 @@ impl ExcelHost {
         }
         let (r1, r2) = if !down && !insert {
             self.workbooks[wb].sheets[sheet].tables.iter()
-                .find(|t| t.has_headers && !t.show_totals && r1 >= t.r1 && r2 <= t.r2 && c1 >= t.c1 && c2 <= t.c2)
+                .find(|t| t.has_headers && r1 >= t.r1 && r2 <= t.r2 && c1 >= t.c1 && c2 <= t.c2)
                 .map_or((r1, r2), |t| (t.r1, t.r2))
         } else { (r1, r2) };
         let (axis, at, n, limit) = if down {
@@ -2442,10 +2442,10 @@ impl ExcelHost {
             let (start, end) = if down { (a, c) } else { (b, d) };
             overlaps(a, b, c, d) && (!affected(a, b) || !affected(c, d) || if insert { end >= limit - n } else { start < at + n })
         };
-        let body = |t: &TableSnapshot| down && t.has_headers && !t.show_totals
+        let body = |t: &TableSnapshot| down && t.has_headers && t.filtered_columns.is_empty()
             && c1 <= t.c1 && c2 >= t.c2 && r1 > t.r1 && r1 <= t.r2
-            && if insert { t.r2 < limit - n } else { r2 <= t.r2 && t.r2 - t.r1 > n };
-        let column_edit = |t: &TableSnapshot| !down && t.has_headers && !t.show_totals
+            && if insert { t.r2 < limit - n } else { r2 <= t.r2.saturating_sub(u32::from(t.show_totals)) && t.r2 - t.r1 > n + u32::from(t.show_totals) };
+        let column_edit = |t: &TableSnapshot| !down && t.has_headers
             && r1 == t.r1 && r2 == t.r2 && at <= t.c2
             && if insert { at > t.c1 && t.c2 < limit - n }
                else { at >= t.c1 && c2 <= t.c2 && n <= t.c2 - t.c1 };
@@ -2497,8 +2497,17 @@ impl ExcelHost {
                         headers.push(CellSnapshot { row: r1, col, value: CellValJson::Text(name), locked: false, ..Default::default() });
                         k += 1;
                     }
+                    for c in &mut t.filtered_columns { if *c >= at { *c += n; } }
                     t.c2 += n;
                 } else {
+                    let filtered = !t.filtered_columns.is_empty();
+                    t.filtered_columns.retain_mut(|c| {
+                        if *c > c2 { *c -= n; true } else { *c < c1 }
+                    });
+                    if filtered && t.filtered_columns.is_empty() {
+                        sh.hidden_rows.retain(|row| t.filtered_rows.binary_search(row).is_err());
+                        t.filtered_rows.clear();
+                    }
                     t.c2 -= n;
                 }
                 continue;
@@ -3767,6 +3776,8 @@ impl Host for ExcelHost {
                         c2,
                         has_headers,
                         show_totals: false,
+                        filtered_columns: Vec::new(),
+                        filtered_rows: Vec::new(),
                     });
                     self.record(
                         wb,

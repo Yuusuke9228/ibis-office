@@ -2525,6 +2525,7 @@ fn move_chart(
 fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange, down: bool, insert: bool) -> Result<Command, EditError> {
     use ibis_calc::formula::Axis as FAxis;
     let mut deleted = Vec::new();
+    let d1904 = date1904(presentation);
     let inverse = snapshot(presentation);
     let index = workbook_index(presentation, slide)?;
     let name = presentation.workbook.as_ref().map(|w| w.sheets[index].name.clone()).unwrap_or_default();
@@ -2560,7 +2561,17 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
             || sheet
                 .tables
                 .iter()
-                .any(|t| (broken(&t.range) && !(t.header_rows == 1 && t.totals_rows == 0 && (body(&t.range) || (column_edit(&t.range) && t.columns.len() == (t.range.last_column - t.range.first_column + 1) as usize && (t.totals.is_empty() || t.totals.len() == t.columns.len()))))) || (overlaps(&t.range) && t.filter.as_ref().is_some_and(|f| !f.columns.is_empty())))
+                .any(|t| {
+                    let filtered = t.filter.as_ref().is_some_and(|f| !f.columns.is_empty());
+                    let columns = column_edit(&t.range)
+                        && t.columns.len() == (t.range.last_column - t.range.first_column + 1) as usize
+                        && (t.totals.is_empty() || t.totals.len() == t.columns.len());
+                    let rows = !filtered && body(&t.range) && (insert ||
+                        (range.last_row <= t.range.last_row.saturating_sub(t.totals_rows)
+                         && t.range.last_row - t.range.first_row > count + t.totals_rows));
+                    (broken(&t.range) || (filtered && overlaps(&t.range)))
+                        && !(t.header_rows == 1 && t.totals_rows <= 1 && (rows || columns))
+                })
             || sheet
                 .pivots
                 .iter()
@@ -2601,6 +2612,7 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
             crate::sheet_ops::move_range(*m, axis, at, if insert { n } else { -n })
         };
         let mut headers = Vec::new();
+        let mut refresh_filters = false;
         for table in &mut sheet.tables {
             if column_edit(&table.range) {
                 let offset = (at - table.range.first_column) as usize;
@@ -2622,13 +2634,25 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
                     if !table.totals.is_empty() { table.totals.drain(offset..end); }
                     table.range.last_column -= count;
                 }
-                if let Some(filter) = &mut table.filter { filter.range = table.range; }
+                if let Some(filter) = &mut table.filter {
+                    if insert {
+                        for (col, _) in &mut filter.columns {
+                            if *col >= at { *col += count; }
+                        }
+                    } else if !filter.columns.is_empty() {
+                        filter.columns.retain_mut(|(col, _)| {
+                            if *col > range.last_column { *col -= count; true } else { *col < at }
+                        });
+                        refresh_filters = true;
+                    }
+                    filter.range = CellRange { last_row: table.range.last_row - table.totals_rows, ..table.range };
+                }
                 continue;
             }
             if body(&table.range) {
                 table.range.last_row = if insert { table.range.last_row + count } else { table.range.last_row - count };
                 if let Some(filter) = &mut table.filter {
-                    filter.range = table.range;
+                    filter.range = CellRange { last_row: table.range.last_row - table.totals_rows, ..table.range };
                 }
                 continue;
             }
@@ -2637,6 +2661,7 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
                 filter.range = shift(&filter.range).ok_or(EditError::IndexOutOfRange)?;
             }
         }
+        if refresh_filters { refilter(sheet, d1904); }
         for cell in headers { sheet.put_cell(cell.row, cell.column, Some(cell)); }
         if let Some(filter) = &mut sheet.auto_filter {
             filter.range = shift(&filter.range).ok_or(EditError::IndexOutOfRange)?;
