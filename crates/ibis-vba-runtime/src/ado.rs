@@ -764,6 +764,12 @@ fn sqlserver_odbc_sales() {
     assert!(Cursor::query(&source, &sql, None, false).is_err());
     let rows = Cursor::approved_rows(&source, &sql, 0).unwrap();
     assert_eq!(rows.rows[0][0].text(), "40");
+    let native = Cursor::execute_native(&source, &sql, 0).unwrap().unwrap();
+    assert_eq!(native.rows[0][0].text(), "40");
+    let dml = format!("UPDATE {table} SET Amount=Amount-2 WHERE Team='North'");
+    assert!(Cursor::execute_native(&source, &dml, 0).unwrap().is_none());
+    let restored = Cursor::execute_native(&source, &sql, 0).unwrap().unwrap();
+    assert_eq!(restored.rows[0][0].text(), "32");
     source.transaction("rollbacktrans").unwrap();
 }
 
