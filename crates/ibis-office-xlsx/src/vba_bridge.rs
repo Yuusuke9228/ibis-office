@@ -507,7 +507,14 @@ fn snapshot_sheet(name: &str, sheet: &Sheet) -> Json {
                 "name":f.name, "caption":f.caption, "kind": if f.measure {2} else if f.set {3} else {1},
                 "orientation":match f.axis {None=>0,Some(PivotAxis::Row)=>1,Some(PivotAxis::Column)=>2,Some(PivotAxis::Page)=>3,Some(PivotAxis::Values)=>4},
             })).collect::<Vec<_>>());
-            json!({"name":p.name,"r1":p.location.first_row,"c1":p.location.first_column,"r2":p.location.last_row,"c2":p.location.last_column,"cube_fields":cube,"cube_data":cube_coordinates(p)})
+            json!({"name":p.name,"r1":p.location.first_row,"c1":p.location.first_column,"r2":p.location.last_row,"c2":p.location.last_column,"cube_fields":cube,"cube_data":cube_coordinates(p),
+                "layout":{
+                    "rows":!p.row_fields.is_empty(), "cols":!p.col_fields.is_empty(),
+                    "data_row":p.first_data_row, "data_col":p.first_data_col,
+                    "pages":p.page_fields.len(), "values_column":p.col_fields.iter().position(|&f| f == -2),
+                    "values_row":p.row_fields.iter().position(|&f| f == -2),
+                    "measures":p.data_fields.len()
+                }})
         }).collect::<Vec<_>>(),
         "auto_filter": auto_filter,
         "hidden_rows": hidden_rows,
@@ -1294,7 +1301,7 @@ fn prepare_batch(
                         if col < p.location.first_column
                             || right > p.location.last_column
                             || col > right
-                            || row <= p.location.first_row
+                            || row < p.location.first_row
                             || last > p.location.last_row
                             || row > last
                             || p.row_fields.is_empty()
@@ -1315,15 +1322,27 @@ fn prepare_batch(
                             return Err("Missing pivot label band".into());
                         }
                         let column_label = start >= width && last < first;
-                        let full_row = !insert && start == 0 && (right == p.location.last_column || (right.checked_add(1) == Some(p.location.last_column)
-                                && p.col_items.last().is_some_and(|line| line.kind.as_deref()==Some("grand"))))
+                        // Deleting from the row item into its values hides the item
+                        // even when the selection stops before the last value.
+                        let full_row = !insert && start == 0
                             && row >= first && p.row_fields.len() == 1;
+                        let column_header = !insert && column_label
+                            && row == p.location.first_row && row == last
+                            && p.first_data_row == 2 && start == width
+                            && p.col_fields.len() == 1 && p.col_fields[0] >= 0
+                            && (right < p.location.last_column
+                                || !p.col_items.last().is_some_and(|line| line.kind.as_deref() == Some("grand")));
+                        if row == p.location.first_row && !column_header {
+                            return Err("Not a pivot field header".into());
+                        }
                         if !column_label && !full_row && (start >= width
                             || (end >= width && (p.row_fields.len() > 1 || p.col_fields.iter().any(|&f| f >= 0))))
                         {
                             return Err("Selection includes pivot values".into());
                         }
-                        if !column_label && !insert
+                        if column_header {
+                            p.place(p.col_fields[0] as usize, None, 0);
+                        } else if !column_label && !insert
                             && row.checked_add(1) == Some(first)
                             && start == end
                             && width == 1
@@ -2357,6 +2376,12 @@ fn excel_cube_snapshot_roundtrip() {
 fn excel_cross_axis_deletions() {
     let root = std::path::PathBuf::from(std::env::var_os("IBIS_CROSS_252").unwrap());
     let data = std::fs::read(root.join("cross.xlsx")).unwrap();
+    let snapshot: Json = serde_json::from_slice(&read_xlsx_snapshot(&data).unwrap()).unwrap();
+    let layout = &snapshot["sheets"][0]["pivots"][0]["layout"];
+    assert_eq!(layout["data_row"], 2);
+    assert_eq!(layout["data_col"], 1);
+    assert_eq!(layout["rows"], true);
+    assert_eq!(layout["cols"], true);
     for (address,row,col,last,right,expected) in [
         ("K2",1,10,1,10,Some((5,11,22.))),
         ("L2",1,11,1,11,Some((4,11,8.))),
@@ -2366,6 +2391,19 @@ fn excel_cross_axis_deletions() {
         ("J3_L3",2,9,2,11,Some((4,12,24.))),
         ("K2_K3",1,10,2,10,None),
         ("K2_L4",1,10,3,11,None),
+        ("J3_K3",2,9,2,10,Some((4,12,24.))),
+        ("J3_K4",2,9,3,10,Some((3,11,10.))),
+        ("J3_M4",2,9,3,12,Some((3,11,10.))),
+        ("J4_K5",3,9,4,10,Some((3,12,6.))),
+        ("J5_M5",4,9,4,12,Some((4,12,20.))),
+        ("K1",0,10,0,10,Some((4,10,30.))),
+        ("K1_L1",0,10,0,11,Some((4,10,30.))),
+        ("K1_M1",0,10,0,12,None),
+        ("K1_K2",0,10,1,10,None),
+        ("L1",0,11,0,11,None),
+        ("K2_K6",1,10,5,10,None),
+        ("J3_J5",2,9,4,9,None),
+        ("J6",5,9,5,9,None),
     ] {
         let mut opened = ibis_formats::open(data.clone()).unwrap();
         let edit = json!({"op":"EditPivotItem","sheet":"Data","name":"Totals","row":row,

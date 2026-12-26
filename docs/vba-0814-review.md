@@ -689,3 +689,24 @@ Unsigned 64-bit results use VBA Decimal to preserve values above i64::MAX.
 Tested with MariaDB 12.3.2 and MariaDB Connector/ODBC 3.2.10 on macOS.
 The Windows run covered conversion boundaries without this MariaDB DSN.
 This change concerns result columns, not parameter binding.
+
+### Pivot range and deletion comparisons
+
+On Windows 11 ARM64, Excel 16.0 build 20625, the 21 AxisOnly cases gave
+10 matching saved reports (extent and every cell) and 11 matching refusals.
+Excel rejects disjoint deletions such as J3,J5. Deleting J3:K4 hides the
+first two row items even though the selection stops inside the data band.
+K1 and K1:L1 remove the column field. Neither operation creates a second cache.
+
+The runtime test native_excel_pivot_ranges checks seven range properties for
+each of eight Excel layouts, including the compact and tabular fixtures, both
+orientations of the values axis, an empty axis and a single report filter.
+The layout travels with the sheet snapshot. Wrapped report filters and
+arbitrary provider-managed OLAP axes have not been compared.
+
+The eight previously omitted Windows tests ran on 491bab42. excel_odbc_sales
+passed on Excel, Access, Text and dBASE. sqlserver_odbc_sales and
+sqlserver_odbc_sales_output each passed with SQL Server and Driver 17.
+approved_database, write_transaction and native_sql_transaction passed
+on isolated LocalDB. mysql_odbc_sales and unsigned_odbc_metadata_and_values
+passed on both MySQL ODBC 8.0 ANSI and Unicode against MariaDB 10.11.20.

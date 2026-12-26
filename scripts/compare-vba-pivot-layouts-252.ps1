@@ -32,7 +32,7 @@ try {
             continue
         }
         if ($AxisOnly -and $kind -ne 'cross') {continue}
-        $addresses = if ($AxisOnly) { @('K2','L2','K2:L2','K3','K3:L3','J3:L3','K2:K3','K2:L4') } else { @('J2','J3','J2:J3','J2:K2') }
+        $addresses = if ($AxisOnly) { @('K2','L2','K2:L2','K3','K3:L3','J3:L3','K2:K3','K2:L4','J3:K3','J3:K4','J3:M4','J4:K5','J5:M5','K1','K1:L1','K1:M1','K1:K2','L1','K2:K6','J3:J5','J6') } else { @('J2','J3','J2:J3','J2:K2') }
         foreach($address in $addresses){
             $b=$x.Workbooks.Open($file,0,$true)
             $s=$b.Worksheets.Item(1)
@@ -44,7 +44,7 @@ try {
             $expected=$p.TableRange2.Address()+'|'+(($p.TableRange2.Cells | ForEach-Object {[string]$_.Value2}) -join '|')
             $b.Close($false)
             $b=$null
-            $expectedError = if ($AxisOnly) { $address -notin @('K2','L2','J3:L3') } else { $address -eq 'J2:K2' -and $kind -in @('compact','cross') }
+            $expectedError = if ($AxisOnly) { $address -notin @('K2','L2','J3:L3','J3:K3','J3:K4','J3:M4','J4:K5','J5:M5','K1','K1:L1') } else { $address -eq 'J2:K2' -and $kind -in @('compact','cross') }
             if($rejected -ne $expectedError){throw 'Unexpected Excel rejection status'}
             if($rejected){'PASS 1004';continue}
             $prefix=if ($AxisOnly) {'axis-'} else {'deep-'+$kind+'-'}

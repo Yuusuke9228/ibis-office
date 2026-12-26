@@ -185,7 +185,21 @@ pub struct CubeFieldSnapshot {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PivotLayout {
+    pub rows: bool,
+    pub cols: bool,
+    pub data_row: u32,
+    pub data_col: u32,
+    pub pages: u32,
+    pub values_column: Option<u32>,
+    pub values_row: Option<u32>,
+    pub measures: u32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PivotSnapshot {
+    #[serde(default)]
+    pub layout: Option<PivotLayout>,
     #[serde(default)]
     pub cube_fields: Option<Vec<CubeFieldSnapshot>>,
     #[serde(default)]

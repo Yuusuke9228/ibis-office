@@ -41,6 +41,8 @@ mod search;
 mod address;
 #[path = "range_areas.rs"]
 mod areas;
+#[path = "pivot_ranges.rs"]
+mod pivot_ranges;
 
 const MAX_HOST_OBJECTS: usize = 32_768;
 
@@ -1246,6 +1248,12 @@ impl ExcelHost {
         }
         let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
         match name {
+            "pivottable" if args.is_empty() => {
+                let index = self.workbooks[wb].sheets[sheet].pivots.iter()
+                    .position(|p| p.r1 <= r1 && r1 <= p.r2 && p.c1 <= c1 && c1 <= p.c2)
+                    .ok_or_else(|| HostError::new(1004, "No PivotTable at cell"))?;
+                self.alloc(Obj::PivotTable { wb, sheet, index }).map(Some)
+            }
             "areas" => self.areas_member(&[rect],args).map(Some),
             "specialcells" => self.special_cells(rect,args).map(Some),
             "copyfromrecordset" => {
@@ -2397,7 +2405,7 @@ impl ExcelHost {
         // Excel edits the row item itself, irrespective of the shift direction.
         if (!insert || r1 == r2) && wb == 0 && self.workbooks[wb].applied_by_editor
             && let Some(index) = self.workbooks[wb].sheets[sheet].pivots.iter()
-                .position(|p| c1 >= p.c1 && c2 <= p.c2 && p.r1 < r1 && r2 <= p.r2) {
+                .position(|p| c1 >= p.c1 && c2 <= p.c2 && (p.r1 < r1 || (!insert && p.r1 == r1 && r1 == r2 && c1 > p.c1)) && r2 <= p.r2) {
             let name = self.workbooks[wb].sheets[sheet].pivots[index].name.clone();
             self.record(wb, HostMutation::EditPivotItem {
                 sheet:self.sheet_name(wb,sheet), name, row:r1, last_row:r2, column:c1, last_column:c2, insert
@@ -4185,16 +4193,10 @@ impl Host for ExcelHost {
                     self.workbooks[wb].sheets[sheet].pivots[index].refreshed = true;
                     Ok(Some(Value::Boolean(true)))
                 }
-                "tablerange1" => {
-                    let p = &self.workbooks[wb].sheets[sheet].pivots[index];
-                    Ok(Some(self.alloc(Obj::Range {
-                        wb,
-                        sheet,
-                        r1: p.r1,
-                        c1: p.c1,
-                        r2: p.r2,
-                        c2: p.c2,
-                    })?))
+                "tablerange1" | "tablerange2" | "databodyrange" | "datalabelrange"
+                | "rowrange" | "columnrange" | "pagerange" => {
+                    if !arguments.is_empty() { return Err(HostError::new(450, "Wrong number of arguments")); }
+                    self.pivot_range(wb, sheet, index, name).map(Some)
                 }
                 _ => Err(HostError::new(438, format!("PivotTable does not support '{name}'"))),
             },
