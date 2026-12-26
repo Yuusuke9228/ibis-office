@@ -39,6 +39,8 @@ mod search;
 
 #[path = "range_address.rs"]
 mod address;
+#[path = "range_areas.rs"]
+mod areas;
 
 const MAX_HOST_OBJECTS: usize = 32_768;
 
@@ -53,6 +55,7 @@ enum Obj {
     /// `Worksheets`, or with `all` `Sheets` (the chart sheets too).
     Worksheets { wb: usize, all: bool },
     Worksheet { wb: usize, sheet: usize },
+    Multi { wb:usize, sheet:usize, parts:std::sync::Arc<[RangeRect]>, collection:bool },
     Range { wb: usize, sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32 },
     Font { wb: usize, sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32 },
     Interior { wb: usize, sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32 },
@@ -87,6 +90,7 @@ impl Obj {
     fn sheet_mut(&mut self) -> Option<(usize, &mut usize)> {
         match self {
             Obj::Worksheet { wb, sheet }
+            | Obj::Multi { wb,sheet,.. }
             | Obj::Range { wb, sheet, .. }
             | Obj::Font { wb, sheet, .. }
             | Obj::Interior { wb, sheet, .. }
@@ -125,6 +129,16 @@ impl Obj {
     /// Follow `count` rows or columns put in before `at` of the sheet it is on (`count` < 0: taken out from `at`), as a reference to the cells does. False
     /// when none of its cells is left.
     fn move_cells(&mut self, axis: Axis, at: u32, count: i64) -> bool {
+        if let Obj::Multi { wb, sheet, parts, .. } = self {
+            let kept:Vec<_> = parts.iter().filter_map(|a|{
+                let mut single=Obj::Range{wb:*wb,sheet:*sheet,r1:a.r1,c1:a.c1,r2:a.r2,c2:a.c2};
+                if !single.move_cells(axis,at,count){return None}
+                let Obj::Range{wb,sheet,r1,c1,r2,c2}=single else{unreachable!()};
+                Some(RangeRect{wb,sheet,r1,c1,r2,c2})
+            }).collect();
+            *parts=kept.into();
+            return !parts.is_empty();
+        }
         let (top, left, bottom, right) = match self {
             Obj::Range { r1, c1, r2, c2, .. } | Obj::Font { r1, c1, r2, c2, .. } | Obj::Interior { r1, c1, r2, c2, .. } | Obj::Borders { r1, c1, r2, c2, .. } => (r1, c1, Some(r2), Some(c2)),
             Obj::Characters { row, col, .. } | Obj::Comment { row, col, .. } => (row, col, None, None),
@@ -505,6 +519,14 @@ impl ExcelHost {
                     }
                 let text = first.text();
                 let trimmed = text.trim();
+                if trimmed.contains(',') && !trimmed.contains(['!',char::from(39)]) {
+                    let mut ranges=Vec::new();
+                    for piece in trimmed.split(','){
+                        if ranges.len()>=256 || parse_a1_range(piece.trim()).is_none(){return Err(HostError::new(1004,"Invalid range list"))}
+                        ranges.push(self.resolve_range(wb,default_sheet,anchor,&[Value::Text(piece.trim().into())])?);
+                    }
+                    return self.combine(&ranges,false);
+                }
                 // Check defined names first if not a direct A1 range.
                 if let Some(parsed) = parse_a1_range(trimmed) {
                     let sheet = if let Some(ref sname) = parsed.sheet_name {
@@ -1224,6 +1246,8 @@ impl ExcelHost {
         }
         let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
         match name {
+            "areas" => self.areas_member(&[rect],args).map(Some),
+            "specialcells" => self.special_cells(rect,args).map(Some),
             "copyfromrecordset" => {
                 let Some(Value::Object(h)) = args.first() else {
                     return Err(HostError::new(13, "Expected Recordset"));
@@ -1780,6 +1804,53 @@ impl ExcelHost {
         }
     }
 
+    fn assign_values(&mut self, rect: RangeRect, value: &Value) -> Result<(),HostError> {
+        let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
+        self.ensure_writable(wb, sheet, r1, c1, r2, c2)?;
+        if let Value::Array(arr) = value {
+            let bounds = arr.bounds();
+            if bounds.len() == 2 {
+                let (r_lo, r_hi) = bounds[0];
+                let (c_lo, c_hi) = bounds[1];
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        let ar = r_lo.checked_add((r - r1) as i32);
+                        let ac = c_lo.checked_add((c - c1) as i32);
+                        let v = if let (Some(ar),Some(ac)) = (ar,ac) && ar <= r_hi && ac <= c_hi {
+                            arr.value_at(&[ar, ac]).unwrap_or(Value::Empty)
+                        } else {
+                            Value::Error(2042)
+                        };
+                        self.enter_value(wb, sheet, (r, c), (0, 0), &v)?;
+                    }
+                }
+            } else if bounds.len() == 1 {
+                let (lo, hi) = bounds[0];
+                for r in r1..=r2 {
+                    for c in c1..=c2 {
+                        let ac = lo.checked_add((c - c1) as i32);
+                        let v = if let Some(ac) = ac && ac <= hi {
+                            arr.value_at(&[ac]).unwrap_or(Value::Empty)
+                        } else {
+                            Value::Error(2042)
+                        };
+                        self.enter_value(wb, sheet, (r, c), (0, 0), &v)?;
+                    }
+                }
+            } else {return Err(HostError::new(13,"Expected a vector or matrix"))}
+        } else {
+            for r in r1..=r2 {
+                for c in c1..=c2 {
+                    self.enter_value(wb, sheet, (r, c), (r - r1, c - c1), value)?;
+                }
+            }
+        }
+        if self.calculation != -4135 {
+            recalculate_workbook(&mut self.workbooks[wb], None);
+        }
+        Ok(())
+    }
+
     fn set_range_member(
         &mut self,
         rect: RangeRect,
@@ -1791,51 +1862,7 @@ impl ExcelHost {
         }
         let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
         match name {
-            "value" | "value2" => {
-                self.ensure_writable(wb, sheet, r1, c1, r2, c2)?;
-                if let Value::Array(arr) = &value {
-                    let bounds = arr.bounds();
-                    if bounds.len() == 2 {
-                        let (r_lo, r_hi) = bounds[0];
-                        let (c_lo, c_hi) = bounds[1];
-                        for r in r1..=r2 {
-                            for c in c1..=c2 {
-                                let ar = r_lo + (r - r1) as i32;
-                                let ac = c_lo + (c - c1) as i32;
-                                let v = if ar <= r_hi && ac <= c_hi {
-                                    arr.value_at(&[ar, ac]).unwrap_or(Value::Empty)
-                                } else {
-                                    Value::Error(2042)
-                                };
-                                self.enter_value(wb, sheet, (r, c), (0, 0), &v)?;
-                            }
-                        }
-                    } else if bounds.len() == 1 {
-                        let (lo, hi) = bounds[0];
-                        for r in r1..=r2 {
-                            for c in c1..=c2 {
-                                let ac = lo + (c - c1) as i32;
-                                let v = if ac <= hi {
-                                    arr.value_at(&[ac]).unwrap_or(Value::Empty)
-                                } else {
-                                    Value::Error(2042)
-                                };
-                                self.enter_value(wb, sheet, (r, c), (0, 0), &v)?;
-                            }
-                        }
-                    }
-                } else {
-                    for r in r1..=r2 {
-                        for c in c1..=c2 {
-                            self.enter_value(wb, sheet, (r, c), (r - r1, c - c1), &value)?;
-                        }
-                    }
-                }
-                if self.calculation != -4135 {
-                    recalculate_workbook(&mut self.workbooks[wb], None);
-                }
-                Ok(())
-            }
+            "value" | "value2" => self.assign_values(rect, &value),
             "formula" | "formula2" | "formulalocal" => {
                 self.ensure_writable(wb, sheet, r1, c1, r2, c2)?;
                 let dynamic = name == "formula2";
@@ -3043,7 +3070,8 @@ impl Host for ExcelHost {
             Obj::Workbook(_) => Some("Workbook"),
             Obj::Worksheets { .. } => Some("Sheets"),
             Obj::Worksheet { .. } => Some("Worksheet"),
-            Obj::Range { .. } => Some("Range"),
+            Obj::Multi{collection:true,..}=>Some("Areas"),
+            Obj::Multi{collection:false,..} | Obj::Range { .. } => Some("Range"),
             Obj::Font { .. } => Some("Font"),
             Obj::Interior { .. } => Some("Interior"),
             Obj::Borders { .. } => Some("Borders"),
@@ -3074,7 +3102,7 @@ impl Host for ExcelHost {
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
-            "intersect" => &address::ARGS,
+            "intersect" | "union" => &address::ARGS,
             "range" => &["cell1", "cell2"],
             "cells" => &["rowindex", "columnindex"],
             "createobject" => &["class", "servername"],
@@ -3115,7 +3143,7 @@ impl Host for ExcelHost {
     }
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
-        if name=="intersect" && matches!(self.get_obj(object),Some(Obj::Application)){return &address::ARGS;}
+        if matches!(name,"intersect"|"union") && matches!(self.get_obj(object),Some(Obj::Application)){return &address::ARGS;}
         if self.sandbox_objects.object_type(object)==Some("Command") {
             match name {
                 "createparameter" => return &["name","type","direction","size","value"],
@@ -3141,8 +3169,9 @@ impl Host for ExcelHost {
                 _ => &[],
             };
         }
-        if let Some(Obj::Range { .. }) = self.get_obj(object) {
+        if let Some(Obj::Range { .. }|Obj::Multi { .. }) = self.get_obj(object) {
             return match name {
+                "specialcells" => &["type","value"],
                 "find" => &[
                     "what",
                     "after",
@@ -3198,7 +3227,8 @@ impl Host for ExcelHost {
         let wb = self.active_wb;
         let active_sheet = self.workbooks[wb].active_sheet;
         match name {
-            "intersect" => self.intersect(arguments).map(Some),
+            "intersect" | "union" if arguments.len() > 30 => Err(HostError::new(450,"Expected at most 30 ranges")),
+            "intersect" | "union" => self.combine(arguments,name=="intersect").map(Some),
             "application" => Ok(Some(self.alloc(Obj::Application)?)),
             "thisworkbook" => Ok(Some(self.alloc(Obj::Workbook(0))?)),
             "activeworkbook" => Ok(Some(self.alloc(Obj::Workbook(wb))?)),
@@ -3380,7 +3410,7 @@ impl Host for ExcelHost {
                 "wait" => Ok(Some(Value::Boolean(true))),
                 "workbooks" | "worksheets" | "sheets" | "activeworkbook" | "thisworkbook"
                 | "activesheet" | "activecell" | "selection" | "range" | "cells"
-                | "worksheetfunction" | "evaluate" | "names" | "intersect" => self.global(name, arguments),
+                | "worksheetfunction" | "evaluate" | "names" | "intersect" | "union" => self.global(name, arguments),
                 _ => Err(HostError::new(
                     438,
                     format!("Application does not support member '{name}'"),
@@ -3799,6 +3829,10 @@ impl Host for ExcelHost {
                     format!("Worksheet does not support member '{name}'"),
                 )),
             },
+            Obj::Multi{wb,sheet,parts,collection}=>{
+                let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb,sheet,..*a}).collect();
+                self.multi_member(&parts,collection,name,arguments)
+            }
             Obj::Range { wb, sheet, r1, c1, r2, c2 } => {
                 self.range_member(RangeRect { wb, sheet, r1, c1, r2, c2 }, name, arguments)
             }
@@ -4526,6 +4560,11 @@ impl Host for ExcelHost {
                 }
                 _ => Err(HostError::new(438, format!("Worksheet.{name} is not writable"))),
             },
+            Obj::Multi{wb,sheet,parts,collection}=>{
+                let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb,sheet,..*a}).collect();
+                if collection {return Err(HostError::new(438,"Read-only Areas"))}
+                self.multi_set(&parts,name,value)
+            }
             Obj::Range { wb, sheet, r1, c1, r2, c2 } => {
                 self.set_range_member(RangeRect { wb, sheet, r1, c1, r2, c2 }, name, value)
             }
@@ -4890,6 +4929,10 @@ impl Host for ExcelHost {
                 let si = self.resolve_sheet_index(wb, all, arg)?;
                 Ok(Some(self.alloc(Obj::Worksheet { wb, sheet: si })?))
             }
+            Obj::Multi{wb,sheet,parts,collection}=>{
+                let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb,sheet,..*a}).collect();
+                self.multi_member(&parts,collection,"item",arguments)
+            }
             Obj::Range { wb, sheet, r1, c1, r2, c2 } => {
                 if arguments.is_empty() {
                     self.range_member(RangeRect { wb, sheet, r1, c1, r2, c2 }, "value", &[])
@@ -5033,6 +5076,10 @@ impl Host for ExcelHost {
             return Err(HostError::new(438, "Object has no writable default member"));
         };
         self.check_call(&obj, "", true, true)?;
+        if let Obj::Multi{wb,sheet,parts,collection:false}= &obj && arguments.is_empty() {
+            let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb:*wb,sheet:*sheet,..*a}).collect();
+            return self.multi_set(&parts,"value",value);
+        }
         if let Obj::Range { wb, sheet, r1, c1, r2, c2 } = obj {
             if arguments.is_empty() {
                 return self.set_range_member(RangeRect { wb, sheet, r1, c1, r2, c2 }, "value", value);
@@ -5073,6 +5120,10 @@ impl Host for ExcelHost {
                     items.push(self.alloc(Obj::Worksheet { wb, sheet: si })?);
                 }
                 Ok(Some(items))
+            }
+            Obj::Multi{wb,sheet,parts,collection}=>{
+                let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb,sheet,..*a}).collect();
+                self.multi_items(&parts,collection)
             }
             Obj::Range { wb, sheet, r1, c1, r2, c2 } => {
                 let count = (r2 - r1 + 1) as usize * (c2 - c1 + 1) as usize;
@@ -5528,6 +5579,13 @@ fn excel_constant(name: &str) -> Option<i32> {
         "xlbarclustered" => 57,
         "xlarea" => 1,
         "xlxyscatter" => -4169,
+        "xlcelltypevisible" => 12,
+        "xlcelltypelastcell" => 11,
+        "xlcelltypecomments" => -4144,
+        "xlnumbers" => 1,
+        "xltextvalues" => 2,
+        "xllogical" => 4,
+        "xlerrors" => 16,
         "xlcelltypeconstants" => 2,
         "xlcelltypeformulas" => -4123,
         "xlcelltypeblanks" => 4,

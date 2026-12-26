@@ -11,69 +11,6 @@ pub(super) const ARGS: [&str; 30] = [
 ];
 
 impl ExcelHost {
-    pub(super) fn intersect(&mut self, args: &[Value]) -> Result<Value, HostError> {
-        if !(2..=30).contains(&args.len()) {
-            return Err(HostError::new(450, "Expected 2 to 30 ranges"));
-        }
-        let mut area: Option<RangeRect> = None;
-        for (i, v) in args.iter().enumerate() {
-            if i >= 2 && matches!(v, Value::Missing) {
-                continue;
-            }
-            let Some(Obj::Range {
-                wb,
-                sheet,
-                r1,
-                c1,
-                r2,
-                c2,
-            }) = (match v {
-                Value::Object(h) => self.get_obj(*h),
-                _ => None,
-            })
-            else {
-                return Err(HostError::new(13, "Expected Range"));
-            };
-            if let Some(a) = &mut area {
-                if a.wb != wb || a.sheet != sheet {
-                    return Err(HostError::new(1004, "Ranges are on different worksheets"));
-                }
-                a.r1 = a.r1.max(r1);
-                a.r2 = a.r2.min(r2);
-                a.c1 = a.c1.max(c1);
-                a.c2 = a.c2.min(c2);
-            } else {
-                area = Some(RangeRect {
-                    wb,
-                    sheet,
-                    r1,
-                    c1,
-                    r2,
-                    c2,
-                })
-            }
-        }
-        let RangeRect {
-            wb,
-            sheet,
-            r1,
-            c1,
-            r2,
-            c2,
-        } = area.ok_or_else(|| HostError::new(449, "Expected Range"))?;
-        if r1 > r2 || c1 > c2 {
-            return Ok(Value::Nothing);
-        }
-        self.alloc(Obj::Range {
-            wb,
-            sheet,
-            r1,
-            c1,
-            r2,
-            c2,
-        })
-    }
-
     pub(super) fn range_address(
         &self,
         RangeRect {

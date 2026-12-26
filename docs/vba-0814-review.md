@@ -630,7 +630,7 @@ therefore replace displayed values.
    corresponding axis. It does not physically split a cache or pivot.
 2. Windows Excel 16.0 build 20625 was the oracle for seven Find results,
    eight wildcard replacements, A1/R1C1 and external addresses, CountLarge
-   and rectangular Intersect. The tests are in range_find.rs and
+   and Intersect. The tests are in range_find.rs and
    range_address.rs. Search state is local to one host. Searches use
    populated snapshot cells, not rendered text or formatting criteria.
 3. The LocalDB procedure now tests GUID and decimal(19,4) in/out including
@@ -640,3 +640,25 @@ therefore replace displayed values.
    for time, datetimeoffset and XML, and a Date for datetime2. These
    results are driver-specific. Unknown provider types are not guaranteed
    lossless. Numeric parameter precision/scale overflow is rejected.
+
+
+### Noncontiguous ranges and SpecialCells
+
+The Windows Excel comparison included eight Union pairs. A1:B2 with B2:C3
+kept two areas and counted eight cells. A1:B2 with C1:C2 became A1:C2.
+The Area enumeration and cell enumeration are distinct. A 2-by-2 array
+assigned to A1:B2,D2:E3 repeated in both rectangles, including in Excel.
+The host validates all targets, and restores the preview and pending edits
+if a later value assignment fails. Tests also cover cross-area Intersect,
+constants, formulas, blanks (within used bounds), visible cells and 1004
+when no cells match. Run the runtime library tests filtered by
+`excel_host::areas`. Noncontiguous ranges do not implement every member
+of a single rectangle. The implementation limits area count to 1,024,
+multi-area writes to 65,536 cells and blank scans to one million cells.
+
+The new Windows driver comparisons used disposable SQL Server LocalDB
+instances, ACE file fixtures and MySQL ANSI / Unicode drivers connected
+to a private MariaDB instance. Three additional ODBC permission and
+transaction tests ran on macOS with an isolated socket-only MariaDB.
+Windows PowerShell file execution was restricted. The pivot script parsed
+successfully and the operations were compared using Excel COM directly.
