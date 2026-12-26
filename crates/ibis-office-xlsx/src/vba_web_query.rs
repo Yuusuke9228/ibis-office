@@ -4,6 +4,7 @@
 //! Workbook-scoped HTTP inputs. No request is issued on load, parsing or formula edits.
 use ibis_doc_model::query::{QTable, records_from_array};
 use std::{cell::RefCell, collections::HashMap, path::Path, time::Duration};
+use zeroize::Zeroizing;
 
 #[path = "vba_microsoft_authority.rs"]
 mod microsoft;
@@ -128,6 +129,76 @@ fn access_token(bytes: &[u8]) -> Result<String, String> {
         .ok_or_else(|| "Invalid bearer token".into())
 }
 
+// A desktop launch supplies a single refresh grant. Keep a replacement
+// private to this process, and only use it with the exact same request.
+// Serialize renewal so two workbooks cannot race to redeem a stale grant.
+#[derive(Default)]
+struct Rotation {
+    current: Option<(Zeroizing<String>, Zeroizing<String>)>,
+}
+
+impl Rotation {
+    fn exchange(
+        &mut self,
+        resource: &str,
+        provider: &str,
+        settings: impl Fn(&str) -> Option<String>,
+        send: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>,
+    ) -> Result<String, String> {
+        let (issuer, initial) = oauth_request(resource, provider, settings)?;
+        let initial = Zeroizing::new(initial);
+        let key = Zeroizing::new(format!("{provider}\n{issuer}\n{}", initial.as_str()));
+        let body = match &self.current {
+            Some((previous, token)) if previous == &key => {
+                let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+                for (name, value) in url::form_urlencoded::parse(initial.as_bytes()) {
+                    let field = if name == "refresh_token" {
+                        token.as_str()
+                    } else {
+                        &value
+                    };
+                    encoded.append_pair(&name, field);
+                }
+                let body = encoded.finish();
+                Zeroizing::new(body)
+            }
+            _ => initial,
+        };
+        let bytes = Zeroizing::new(send(&issuer, &body)?);
+        let access = access_token(&bytes)?;
+        let mut reply: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid OAuth response")?;
+        if let Some(replacement) = reply.get_mut("refresh_token") {
+            let serde_json::Value::String(token) = replacement.take() else {
+                return Err("Invalid refresh grant".into());
+            };
+            let token = Zeroizing::new(token);
+            if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("Invalid refresh grant".into());
+            }
+            self.current = Some((key, token));
+        }
+        Ok(access)
+    }
+}
+
+fn request_token(agent: &ureq::Agent, issuer: &str, body: &str) -> Result<Vec<u8>, String> {
+    let mut reply = agent
+        .post(issuer)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(body.as_bytes())
+        .map_err(|_| "OAuth token exchange failed")?;
+    if reply.status().as_u16() != 200 {
+        return Err("OAuth token exchange rejected".into());
+    }
+    reply
+        .body_mut()
+        .with_config()
+        .limit(65536)
+        .read_to_vec()
+        .map_err(|_| "Invalid OAuth response".into())
+}
+
 fn token(agent: &ureq::Agent, resource: &str) -> Result<Option<String>, String> {
     let manual = std::env::var_os("IBIS_VBA_WEB_BEARER");
     let Some(provider) = std::env::var_os("IBIS_VBA_OAUTH_PROVIDER") else {
@@ -138,25 +209,21 @@ fn token(agent: &ureq::Agent, resource: &str) -> Result<Option<String>, String> 
     if manual.is_some() {
         return Err("Conflicting OAuth configuration".into());
     }
-    let (issuer, body) = oauth_request(
-        resource,
-        provider.to_str().ok_or("Invalid provider")?,
-        |name| std::env::var(format!("IBIS_VBA_OAUTH_{name}")).ok(),
-    )?;
-    let mut reply = agent
-        .post(&issuer)
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .send(body.as_bytes())
-        .map_err(|_| "OAuth token exchange failed")?;
-    if reply.status().as_u16() != 200 {
-        return Err("OAuth token exchange rejected".into());
+    let provider = provider.to_str().ok_or("Invalid provider")?;
+    let settings = |name: &str| std::env::var(format!("IBIS_VBA_OAUTH_{name}")).ok();
+    if matches!(provider, "microsoft-delegated" | "google") {
+        static ROTATION: std::sync::Mutex<Rotation> =
+            std::sync::Mutex::new(Rotation { current: None });
+        return ROTATION
+            .lock()
+            .map_err(|_| "OAuth renewal unavailable")?
+            .exchange(resource, provider, settings, |issuer, body| {
+                request_token(agent, issuer, body)
+            })
+            .map(Some);
     }
-    let bytes = reply
-        .body_mut()
-        .with_config()
-        .limit(65536)
-        .read_to_vec()
-        .map_err(|_| "Invalid OAuth response")?;
+    let (issuer, body) = oauth_request(resource, provider, settings)?;
+    let bytes = Zeroizing::new(request_token(agent, &issuer, &Zeroizing::new(body))?);
     access_token(&bytes).map(Some)
 }
 
@@ -676,4 +743,54 @@ fn personal_drive_refresh_uses_consumers_and_never_app_credentials() {
         "grant_type=refresh_token&refresh_token=sample&client_id=test-desktop"
     );
     assert!(oauth_request(url, "microsoft-graph", settings).is_err());
+}
+
+#[test]
+fn rotate_only_after_a_valid_exchange_and_for_the_same_authority() {
+    let mut rotation = Rotation::default();
+    let mut exchange = |tenant: &str, id: &str, seed: &str, expected: &str, response: &str| {
+        rotation.exchange(
+            "https://graph.microsoft.com/v1.0/me/drive/root",
+            "microsoft-delegated",
+            |key| {
+                Some(
+                    match key {
+                        "TENANT" => tenant,
+                        "CLIENT_ID" => id,
+                        "REFRESH_TOKEN" => seed,
+                        _ => panic!(),
+                    }
+                    .to_string(),
+                )
+            },
+            |_, body| {
+                let sent = url::form_urlencoded::parse(body.as_bytes())
+                    .find(|(k, _)| k == "refresh_token")
+                    .unwrap()
+                    .1;
+                assert_eq!(sent, expected);
+                Ok(response.as_bytes().to_vec())
+            },
+        )
+    };
+    let ok = r#"{"access_token":"ok","token_type":"Bearer"}"#;
+    let new = r#"{"access_token":"ok","token_type":"Bearer","refresh_token":"next+a&b"}"#;
+    assert_eq!(exchange("consumers", "a", "one", "one", new).unwrap(), "ok");
+    for bad in [
+        r#"{"error":"denied","refresh_token":"bad"}"#,
+        r#"{"access_token":"ok","token_type":"Bearer","refresh_token":""}"#,
+    ] {
+        assert!(exchange("consumers", "a", "one", "next+a&b", bad).is_err());
+    }
+    exchange("consumers", "b", "one", "one", ok).unwrap();
+    exchange("consumers", "a", "two", "two", ok).unwrap();
+    exchange(
+        "00000000-0000-0000-0000-000000000001",
+        "a",
+        "one",
+        "one",
+        ok,
+    )
+    .unwrap();
+    exchange("consumers", "a", "one", "next+a&b", ok).unwrap();
 }

@@ -423,7 +423,11 @@ for one isolated process. Do not store them in a workbook or shell history.
   The API host allowlist is in vba_web_query.rs. For nextPageToken the
   exact next URL with pageToken also needs IBIS_VBA_WEB_PAGES permission.
 
-Each uncached fetch acquires a fresh token. Client registration is external.
+Each uncached fetch acquires a fresh access token. Desktop Google and Microsoft
+delegated sessions serialize refresh requests and retain a rotated refresh token
+only in process memory for the same issuer, provider, client and initial grant.
+No replacement is written to disk. After restart, sign in again if the provider
+has invalidated the original grant. Client registration is external.
 For interactive consent, use a trusted desktop client with a loopback
 redirect and a private test account. Set IBIS_VBA_QUERY_BOOK and
 IBIS_VBA_WEB_URL as above, plus IBIS_VBA_OAUTH_CLIENT_ID. Choose one:
