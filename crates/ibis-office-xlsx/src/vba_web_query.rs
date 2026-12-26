@@ -243,20 +243,43 @@ fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, 
         .and_then(|n| n.attribute("EntityType"))
         .and_then(|s| s.rsplit_once('.'))
         .ok_or("Unknown entity set")?;
-    let def = doc
+    // EDM inheritance can cross schemas in this document. Resolve only
+    // local declarations, reject ambiguous, cyclic and unbounded chains.
+    let mut definitions = HashMap::new();
+    for node in doc
         .descendants()
-        .find(|n| {
-            n.has_tag_name((EDM, "EntityType"))
-                && n.attribute("Name") == Some(ty.1)
-                && n.parent().and_then(|p| p.attribute("Namespace")) == Some(ty.0)
-        })
-        .ok_or("Unknown entity type")?;
-    if def.has_attribute("BaseType") {
-        return Err("Inherited entity schema not supported".into());
+        .filter(|n| n.has_tag_name((EDM, "EntityType")))
+    {
+        let ns = node
+            .parent()
+            .and_then(|p| p.attribute("Namespace"))
+            .ok_or("Missing namespace")?;
+        let name = node.attribute("Name").ok_or("Unnamed entity")?;
+        if definitions.insert((ns, name), node).is_some() {
+            return Err("Duplicate entity type".into());
+        }
+    }
+    let mut hierarchy = vec![];
+    let mut current = ty;
+    loop {
+        let node = *definitions.get(&current).ok_or("Unknown entity type")?;
+        if hierarchy.contains(&node) || hierarchy.len() >= 64 {
+            return Err("Invalid entity hierarchy".into());
+        }
+        hierarchy.push(node);
+        let Some(base) = node.attribute("BaseType") else {
+            break;
+        };
+        current = base.rsplit_once('.').ok_or("Invalid base type")?;
     }
     let mut table = QTable::default();
     let mut fields = Vec::new();
-    for prop in def.children().filter(|n| n.has_tag_name((EDM, "Property"))) {
+    for prop in hierarchy
+        .into_iter()
+        .rev()
+        .flat_map(|def| def.children())
+        .filter(|n| n.has_tag_name((EDM, "Property")))
+    {
         let name = prop.attribute("Name").ok_or("Unnamed field")?;
         let kind = match prop.attribute("Type").unwrap_or("Edm.String") {
             "Edm.String" | "Edm.Guid" => QType::Text,
@@ -309,6 +332,19 @@ fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, 
         table.rows.push(out);
     }
     Ok(table)
+}
+
+#[test]
+fn inherited_properties_precede_derived_fields_and_cycles_are_rejected() {
+    let xml = r#"<Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Demo"><EntityType Name="Base"><Property Name="ID" Type="Edm.Int32"/></EntityType><EntityType Name="Item" BaseType="Demo.Base"><Property Name="Label" Type="Edm.String"/></EntityType><EntityContainer><EntitySet Name="Items" EntityType="Demo.Item"/></EntityContainer></Schema>"#;
+    let input = records_from_array(br#"[{"Label":"West","ID":3}]"#, None).unwrap();
+    let out = project_entity(input.clone(), xml.as_bytes(), "Items").unwrap();
+    assert_eq!(out.column_index("ID"), Some(0));
+    assert_eq!(out.rows[0][0], ibis_calc::CellValue::Number(3.));
+    for base in ["Demo.Item", "Demo.Missing"] {
+        let bad = xml.replace("Demo.Base", base);
+        assert!(project_entity(input.clone(), bad.as_bytes(), "Items").is_err())
+    }
 }
 
 #[test]

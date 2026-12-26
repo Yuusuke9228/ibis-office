@@ -132,21 +132,39 @@ mod desktop {
             args.next()
                 .ok_or("Expected absolute path to the trusted ibisOffice executable")?,
         );
+        let verify = app == std::path::Path::new("--verify");
         if args.next().is_some()
-            || !app.is_absolute()
-            || !app.is_file()
-            || !matches!(
-                app.file_name().and_then(|s| s.to_str()),
-                Some("ibisOffice" | "ibisOffice.exe")
-            )
+            || !verify
+                && (!app.is_absolute()
+                    || !app.is_file()
+                    || !matches!(
+                        app.file_name().and_then(|s| s.to_str()),
+                        Some("ibisOffice" | "ibisOffice.exe")
+                    ))
         {
             return Err("Expected one absolute ibisOffice executable path");
         }
-        let book = PathBuf::from(required("IBIS_VBA_QUERY_BOOK")?);
-        if !book.is_absolute() || !book.is_file() || book.canonicalize().is_err() {
+        let book = if verify {
+            PathBuf::new()
+        } else {
+            PathBuf::from(required("IBIS_VBA_QUERY_BOOK")?)
+        };
+        if !verify && (!book.is_absolute() || !book.is_file() || book.canonicalize().is_err()) {
             return Err("Expected an existing workbook");
         }
-        let resource = required("IBIS_VBA_WEB_URL")?;
+        let provider = required("IBIS_VBA_OAUTH_PROVIDER")?;
+        // Do not disclose file names, paths or contents in a connectivity check.
+        let resource = if verify {
+            match provider.as_str() {
+                "google" => "https://www.googleapis.com/drive/v3/files/root?fields=id".to_owned(),
+                "microsoft-delegated" => {
+                    "https://graph.microsoft.com/v1.0/me/drive/root?$select=id".to_owned()
+                }
+                _ => return Err("Unsupported provider"),
+            }
+        } else {
+            required("IBIS_VBA_WEB_URL")?
+        };
         let url = Url::parse(&resource).map_err(|_| "Invalid resource")?;
         if url.as_str() != resource
             || url.scheme() != "https"
@@ -157,7 +175,6 @@ mod desktop {
         {
             return Err("Expected a canonical HTTPS URL");
         }
-        let provider = required("IBIS_VBA_OAUTH_PROVIDER")?;
         let id = required("IBIS_VBA_OAUTH_CLIENT_ID")?;
         let (authorize, issuer, scope) = match (provider.as_str(), url.host_str()) {
             ("google", Some("www.googleapis.com" | "drive.googleapis.com"))
@@ -261,6 +278,72 @@ mod desktop {
             .ok_or("Missing offline grant")?;
         if data.get("error").is_some() {
             return Err("Issuer rejected grant");
+        }
+        if verify {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("client_id", &id)
+                .append_pair("grant_type", "refresh_token")
+                .append_pair("refresh_token", refresh);
+            if provider == "google" {
+                form.append_pair("client_secret", &required("IBIS_VBA_OAUTH_CLIENT_SECRET")?);
+            }
+            let body = Zeroizing::new(form.finish());
+            let agent = ureq::Agent::config_builder()
+                .max_redirects(0)
+                .proxy(None)
+                .timeout_global(Some(Duration::from_secs(15)))
+                .build()
+                .new_agent();
+            let mut renewed = agent
+                .post(&issuer)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .send(body.as_bytes())
+                .map_err(|_| "OAuth refresh failed")?;
+            if renewed.status().as_u16() != 200 {
+                return Err("OAuth refresh refused");
+            }
+            let bytes = Zeroizing::new(
+                renewed
+                    .body_mut()
+                    .with_config()
+                    .limit(65536)
+                    .read_to_vec()
+                    .map_err(|_| "Invalid refresh response")?,
+            );
+            let token: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid refresh response")?;
+            if !token["token_type"]
+                .as_str()
+                .is_some_and(|t| t.eq_ignore_ascii_case("Bearer"))
+                || token.get("error").is_some()
+            {
+                return Err("Invalid token type");
+            }
+            let bearer = token["access_token"]
+                .as_str()
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
+                .ok_or("Invalid access grant")?;
+            let mut reply = agent
+                .get(&resource)
+                .header("Authorization", format!("Bearer {bearer}"))
+                .call()
+                .map_err(|_| "Drive metadata request failed")?;
+            if reply.status().as_u16() != 200 {
+                return Err("Drive metadata request rejected");
+            }
+            let bytes = reply
+                .body_mut()
+                .with_config()
+                .limit(65536)
+                .read_to_vec()
+                .map_err(|_| "Invalid Drive response")?;
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid Drive response")?;
+            if !metadata["id"].as_str().is_some_and(|v| !v.is_empty()) {
+                return Err("Missing root identifier");
+            }
+            println!("PASS {provider} PKCE, refresh and read-only root metadata");
+            return Ok(());
         }
         let status = Command::new(app)
             .arg(book)
