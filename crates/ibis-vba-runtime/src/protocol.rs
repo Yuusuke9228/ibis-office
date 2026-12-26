@@ -525,6 +525,12 @@ pub enum HostMutation {
         source_range: Option<String>,
     },
     RefreshLink { index: usize, data: Vec<u8> },
+    EditPivotItem {
+        sheet: String,
+        name: String,
+        row: u32,
+        insert: bool,
+    },
     RefreshPivot {
         sheet: String,
         name: String,

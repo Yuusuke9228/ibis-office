@@ -338,7 +338,10 @@ pub(crate) fn read_pivot(table: Node, cache: Option<Node>, part: &str, cache_par
             .into_iter()
             .flat_map(|ci| children(ci, "calculatedItem"))
             .filter_map(|ci| {
-                let field = attr_i64(ci, "field")?.max(0) as u32;
+                let field = attr_i64(ci, "field").or_else(|| {
+                    let refs = child(child(ci, "pivotArea")?, "references")?;
+                    attr_i64(child(refs, "reference")?, "field")
+                })?.max(0) as u32;
                 let name = attr(ci, "name")
                     .map(str::to_string)
                     .or_else(|| {

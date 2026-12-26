@@ -228,7 +228,7 @@ fn cache_xml(p: &PivotTable, records_rid: &str) -> String {
     }
     out += &format!(r#"/></cacheSource><cacheFields count="{}">"#, p.fields.len());
     for (i, f) in p.fields.iter().enumerate() {
-        let calc_items: Vec<&ibis_doc_model::pivot::PivotCalculatedItem> = p.calculated_items.iter().filter(|ci| ci.field as usize == i).collect();
+        let calc_items: Vec<&ibis_doc_model::pivot::PivotCalculatedItem> = p.calculated_items.iter().filter(|ci| ci.field as usize == i && !f.shared.contains(&CellValue::Text(ci.name.clone()))).collect();
         let formula_attr = f.formula.as_ref().map(|fml| format!(r#" formula="{}""#, esc(fml.trim_start_matches('=').trim()))).unwrap_or_default();
         out += &format!(r#"<cacheField name="{}"{formula_attr} numFmtId="0">"#, esc(&f.name));
         let is_date = matches!(f.grouping, Some(ibis_doc_model::PivotFieldGrouping::Date { .. }));
@@ -260,6 +260,7 @@ fn cache_xml(p: &PivotTable, records_rid: &str) -> String {
         out += &format!(r#"<sharedItems{attrs} count="{}">"#, f.shared.len() + calc_items.len());
         for v in &f.shared {
             out += &match v {
+                CellValue::Text(t) if p.is_calculated_item(i,t) => format!(r#"<s v="{}" f="1"/>"#, esc(t)),
                 CellValue::Text(t) => format!(r#"<s v="{}"/>"#, esc(t)),
                 CellValue::Number(n) if is_date => format!(r#"<d v="{}"/>"#, serial_to_iso_date(*n)),
                 CellValue::Number(n) => format!(r#"<n v="{}"/>"#, number(*n)),
@@ -341,8 +342,12 @@ fn cache_xml(p: &PivotTable, records_rid: &str) -> String {
         for ci in &p.calculated_items {
             let base_len = p.fields.get(ci.field as usize).map_or(0, |f| f.shared.len());
             let offset = field_calc_offset.entry(ci.field).or_insert(0);
-            let item_x = base_len + *offset;
-            *offset += 1;
+            let existing = p.fields.get(ci.field as usize).and_then(|f| f.shared.iter().position(|v| *v == CellValue::Text(ci.name.clone())));
+            let item_x = existing.unwrap_or_else(|| { let x = base_len + *offset; *offset += 1; x });
+            if ci.formula.is_empty() {
+                out += &format!(r#"<calculatedItem><pivotArea cacheIndex="1" outline="0" fieldPosition="0"><references count="1"><reference field="{}" count="1"><x v="{item_x}"/></reference></references></pivotArea></calculatedItem>"#, ci.field);
+                continue;
+            }
             let clean = ci.formula.trim().trim_start_matches('=').trim();
             out += &format!(
                 r#"<calculatedItem field="{f}" formula="{fml}"><pivotArea field="{f}" dataOnly="0" outline="0"><references count="1"><reference field="{f}" count="1"><x v="{item_x}"/></reference></references></pivotArea></calculatedItem>"#,
@@ -460,7 +465,7 @@ fn table_xml(p: &PivotTable, cache_id: u32) -> String {
             None if axis == Some("axisRow") && p.fill_down_labels => Some(FILL_DOWN_FIELD),
             None => None,
         };
-        let calc_count = p.calculated_items.iter().filter(|ci| ci.field as usize == i).count();
+        let calc_count = p.calculated_items.iter().filter(|ci| ci.field as usize == i && !f.shared.contains(&CellValue::Text(ci.name.clone()))).count();
         if axis.is_some() && (!f.items.is_empty() || calc_count > 0) {
             if let Some(g) = &f.grouping {
                 let group_items = range_group_items(f, g);
@@ -488,7 +493,8 @@ fn table_xml(p: &PivotTable, cache_id: u32) -> String {
                     if let Some(x) = it.x {
                         let alias = f.shared.get(x as usize).and_then(|v| p.aliases.item(i, &ibis_doc_model::pivot_item_key(v)));
                         let n_attr = alias.map(|n| format!(r#" n="{}""#, esc(n))).unwrap_or_default();
-                        out += &format!(r#"<item{n_attr}{} x="{x}"{}/>"#, if it.collapsed { r#" sd="0""# } else { "" }, if it.hidden { r#" h="1""# } else { "" });
+                        let calc = if matches!(f.shared.get(x as usize),Some(CellValue::Text(name)) if p.is_calculated_item(i,name)) {r#" f="1""#} else {""};
+                        out += &format!(r#"<item{calc}{n_attr}{} x="{x}"{}/>"#, if it.collapsed { r#" sd="0""# } else { "" }, if it.hidden { r#" h="1""# } else { "" });
                     }
                 }
                 for k in 0..calc_count {

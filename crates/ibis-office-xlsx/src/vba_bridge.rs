@@ -1202,7 +1202,7 @@ fn prepare_batch(
                 commands.push(Command::Sheet(SheetCommand::DeleteSheet { sheet: sid }));
                 applied += 1;
             }
-            "AddChart" | "ChartTitle" | "ChartSource" | "ChartKind" | "RefreshPivot" => {
+            "AddChart" | "ChartTitle" | "ChartSource" | "ChartKind" | "RefreshPivot" | "EditPivotItem" => {
                 use crate::shell::chart_panel::{ChartPreset, chart_with_preset};
                 flush_edits(&mut pending_edits, &mut commands);
                 let work = preview.get_or_insert_with(|| pres.clone());
@@ -1213,7 +1213,7 @@ fn prepare_batch(
                 let name = item["sheet"].as_str().ok_or("Missing sheet")?;
                 let id = resolve_sheet(name, &sheet_ids)?;
                 let slide = work.slide(id).ok_or("Missing sheet slide")?;
-                if op == "RefreshPivot" {
+                if matches!(op, "RefreshPivot" | "EditPivotItem") {
                     let old = slide
                         .shapes
                         .iter()
@@ -1228,7 +1228,35 @@ fn prepare_batch(
                         .iter()
                         .position(|p| p.name.eq_ignore_ascii_case(pivot))
                         .ok_or("Unknown PivotTable")?;
-                    let new = ibis_formats::refreshed_pivot(work, id, index)
+                    let edit = if op == "EditPivotItem" {
+                        let row = item["row"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("Invalid pivot row")?;
+                        let insert = item["insert"].as_bool().ok_or("Missing item direction")?;
+                        let mut p = old.pivots[index].clone();
+                        if p.row_fields.len() != 1 || !p.col_fields.is_empty() || !p.page_fields.is_empty()
+                            || p.data_fields.len() != 1 || !p.filters.is_empty() {
+                            return Err("Expected a single pivot row field".into());
+                        }
+                        let f = p.row_fields[0] as usize;
+                        let label = &old.cell(row,p.location.first_column).ok_or("Missing pivot item")?.value;
+                        let field = p.fields.get_mut(f).ok_or("Missing pivot field")?;
+                        let position = field.items.iter().position(|it| !it.hidden && it.kind.is_none()
+                            && it.x.and_then(|x|field.shared.get(x as usize)) == Some(label)).ok_or("Unknown pivot item")?;
+                        if insert {
+                            let name = (1..=field.shared.len()+1).map(|i|format!("数式{i}"))
+                                .find(|name| !field.shared.contains(&CellValue::Text(name.clone()))).ok_or("Duplicate item")?;
+                            let x = field.shared.len() as u32;
+                            field.shared.push(CellValue::Text(name.clone()));
+                            field.items.insert(position, ibis_doc_model::pivot::PivotItem{x:Some(x), ..Default::default()});
+                            p.calculated_items.push(ibis_doc_model::pivot::PivotCalculatedItem{field:f as u32,name,formula:String::new()});
+                        } else {
+                            if field.items.iter().filter(|it| !it.hidden && it.x.is_some()).count() <= 1 {
+                                return Err("Cannot hide the last pivot item".into());
+                            }
+                            field.items[position].hidden = true;
+                        }
+                        Some(p)
+                    } else { None };
+                    let new = ibis_formats::rebuilt_pivot(work, id, index, edit)
                         .ok_or("Cannot refresh this PivotTable")?;
                     if crate::pivot::covers_others(old, &new, index) {
                         return Err("PivotTable would overwrite data".into());
@@ -1622,7 +1650,7 @@ fn pivot_preview(pres: &Presentation, book_path: Option<&Path>, bytes: &[u8]) ->
     let mut items: Vec<Json> = serde_json::from_slice(bytes).ok()?;
     let target = items.last()?;
     let link = target["op"] == "RefreshLink" || target["op"] == "QueryEdit";
-    if !link && target["op"] != "RefreshPivot" {
+    if !link && target["op"] != "RefreshPivot" && target["op"] != "EditPivotItem" {
         return None;
     }
     let name = target["sheet"].as_str().unwrap_or_default().to_owned();

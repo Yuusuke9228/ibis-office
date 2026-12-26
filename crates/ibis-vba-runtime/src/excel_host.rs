@@ -2392,6 +2392,17 @@ impl ExcelHost {
                 _ => return Err(fail()),
             },
         };
+        // Excel edits the row item itself, irrespective of the shift direction.
+        if r1 == r2 && wb == 0 && self.workbooks[wb].applied_by_editor
+            && let Some(index) = self.workbooks[wb].sheets[sheet].pivots.iter()
+                .position(|p| c1 == p.c1 && c2 <= p.c2 && p.r1 < r1 && r1 <= p.r2) {
+            let name = self.workbooks[wb].sheets[sheet].pivots[index].name.clone();
+            self.record(wb, HostMutation::EditPivotItem {
+                sheet:self.sheet_name(wb,sheet), name, row:r1, insert
+            });
+            self.preview_pivot(wb,sheet,index)?;
+            return Ok(Some(Value::Boolean(true)));
+        }
         // Excel expands ShiftUp inside a table body to the width of the table.
         // ShiftDown across only part of a table is an error.
         let (c1, c2) = if down && !insert {
@@ -2859,6 +2870,33 @@ impl ExcelHost {
     fn cell_content(&self, wb: usize, sheet: usize, row: u32, col: u32) -> (CellValJson, Option<(String, bool)>) {
         let cell = self.workbooks.get(wb).and_then(|b| b.sheets.get(sheet)).and_then(|s| s.cells.iter().find(|c| c.row == row && c.col == col));
         cell.map_or((CellValJson::Empty, None), |c| (c.value.clone(), c.formula.clone().map(|f| (f, c.dynamic_array || c.array_formula))))
+    }
+
+    fn preview_pivot(&mut self, wb: usize, sheet: usize, index: usize) -> Result<(), HostError> {
+        if wb == 0 && self.workbooks[wb].applied_by_editor {
+            let result = serde_json::to_vec(&self.mutations)
+                .ok()
+                .and_then(|req| {
+                    self.host_vtable
+                        .invoke(ibis_vba_abi::HOST_OP_PIVOT_PREVIEW, &req)
+                })
+                .filter(|(status, _)| *status == ibis_vba_abi::IBIS_VBA_OK)
+                .and_then(|(_, bytes)| {
+                    serde_json::from_slice::<SheetSnapshot>(&bytes).ok()
+                });
+            let Some(preview) = result.filter(|s| {
+                s.pivots.get(index).is_some_and(|p| {
+                    p.name == self.workbooks[wb].sheets[sheet].pivots[index].name
+                })
+            }) else {
+                self.mutations.pop();
+                return Err(HostError::new(1004, "PivotTable refresh failed"));
+            };
+            let tab = &mut self.workbooks[wb].sheets[sheet];
+            tab.cells = preview.cells;
+            tab.pivots = preview.pivots;
+        }
+        Ok(())
     }
 
     fn range_autofilter(&mut self, rect: RangeRect, args: &[Value]) -> Result<Option<Value>, HostError> {
@@ -4039,29 +4077,7 @@ impl Host for ExcelHost {
                             name: pname,
                         },
                     );
-                    if wb == 0 && self.workbooks[wb].applied_by_editor {
-                        let result = serde_json::to_vec(&self.mutations)
-                            .ok()
-                            .and_then(|req| {
-                                self.host_vtable
-                                    .invoke(ibis_vba_abi::HOST_OP_PIVOT_PREVIEW, &req)
-                            })
-                            .filter(|(status, _)| *status == ibis_vba_abi::IBIS_VBA_OK)
-                            .and_then(|(_, bytes)| {
-                                serde_json::from_slice::<SheetSnapshot>(&bytes).ok()
-                            });
-                        let Some(preview) = result.filter(|s| {
-                            s.pivots.get(index).is_some_and(|p| {
-                                p.name == self.workbooks[wb].sheets[sheet].pivots[index].name
-                            })
-                        }) else {
-                            self.mutations.pop();
-                            return Err(HostError::new(1004, "PivotTable refresh failed"));
-                        };
-                        let tab = &mut self.workbooks[wb].sheets[sheet];
-                        tab.cells = preview.cells;
-                        tab.pivots = preview.pivots;
-                    }
+                    self.preview_pivot(wb,sheet,index)?;
                     self.workbooks[wb].sheets[sheet].pivots[index].refreshed = true;
                     Ok(Some(Value::Boolean(true)))
                 }

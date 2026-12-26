@@ -393,7 +393,9 @@ fn ado252() {
                 r#"    Dim c As Object, rs As Object, n As Long
     Set c = CreateObject("ADODB.Connection")
     c.Open "{source}"
-    Set rs = c.Execute("SELECT Team, SUM(Amount) AS Total FROM {table} GROUP BY Team ORDER BY Team")
+    n = 42
+    Set rs = c.Execute("SELECT Team, SUM(Amount) AS Total FROM {table} GROUP BY Team ORDER BY Team", n, adCmdText)
+    If n <> -1 Then Err.Raise 19
     If rs.Fields.Count <> 2 Then Err.Raise 5
     If rs.Fields(0).Value <> "North" Then Err.Raise 6
     If rs.Fields("Total").Value <> 16 Then Err.Raise 7
@@ -1989,6 +1991,22 @@ fn native252() {
     Range("A6:B6").Delete Shift:=xlUp
     If Not Range("A8").MergeCells Then Err.Raise 14"#).unwrap();
     drop(shifts);
+    for (address, direction, expected, row) in [
+        ("J2","Delete Shift:=xlUp",7,3), ("J3","Delete Shift:=xlToLeft",2,3),
+        ("J2","Insert Shift:=xlDown",9,5), ("J3","Insert Shift:=xlToRight",9,5),
+    ] {
+        let mut test = open_file("source252b.xlsx");
+        let before = book(&mut test);
+        let code = format!(r#"    Range("{address}").{direction}
+    If Range("K{row}").Value <> {expected} Then Err.Raise 17"#);
+        run(&mut test, &rt, &code).unwrap();
+        if row == 5 {
+            run(&mut test, &rt, &format!(r#"    If Range("{address}").Value <> "数式1" Then Err.Raise 18"#)).unwrap();
+        }
+        test.save_as(&format!("pivot-item-{address}-{row}.xlsx"));
+        undo(&mut test);
+        assert_eq!(book(&mut test), before);
+    }
     let mut reference = open_file("result252b.xlsx");
     let expected = book(&mut reference);
     drop(reference);

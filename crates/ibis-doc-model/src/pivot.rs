@@ -1140,7 +1140,8 @@ impl PivotTable {
         items.extend(fresh);
         // Only the items the data has (`showAll` off, as Excel's default).
         let present = ItemIndex::of(&records.iter().map(|r| field.map_value_to_group(&column.and_then(|c| r.get(c)).cloned().unwrap_or_default())).collect::<Vec<_>>());
-        items.retain(|i| present.contains(i));
+        // Calculated items have a manual position but no backing source row.
+        items.retain(|i| present.contains(i) || matches!(i, CellValue::Text(name) if self.is_calculated_item(f, name)));
         if let Some(grouping) = &field.grouping {
             items.sort_by(|a, b| sort_grouped_items(a, b, grouping));
         }
@@ -1210,7 +1211,7 @@ impl PivotTable {
         let mut shown = ItemIndex::of(&items);
         for ci in self.calculated_items.iter().filter(|ci| ci.field as usize == f) {
             let val = CellValue::Text(ci.name.clone());
-            if shown.insert(&val) {
+            if !hidden.contains(&val) && shown.insert(&val) {
                 items.push(val);
             }
         }
@@ -1227,6 +1228,7 @@ impl PivotTable {
         data: &PivotData,
         key: &dyn Fn(&Vec<CellValue>, &Level) -> Option<usize>,
     ) -> CellValue {
+        if ci.formula.is_empty() { return CellValue::Empty; }
         let mut item_values = std::collections::HashMap::new();
         for (item_ix, item_val) in level.items.iter().enumerate() {
             let item_name = crate::sheet_command::display_text(item_val, &Default::default(), false);
