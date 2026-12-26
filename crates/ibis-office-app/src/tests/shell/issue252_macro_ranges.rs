@@ -266,7 +266,8 @@ fn table_shift() {
         } else {
             format!(r#"Table.FromRecords(Json.Document(Web.Contents(""{url}"")))"#)
         };
-        let step = if odata { r#", Pick = Table.SelectColumns(Source,{""ID"",""Name""}) in Pick"# } else { " in Source" };
+        let full_feed = odata && std::env::var_os("IBIS_FULL_FEED_252").is_some();
+        let step = if odata && !full_feed { r#", Pick = Table.SelectColumns(Source,{""ID"",""Name""}) in Pick"# } else { " in Source" };
         let code = format!(r#"    ThisWorkbook.Queries.Add "Remote", "let Source = {expr}{step}""#);
         assert!(run(&mut s, &rt, &code.replace(&url, &format!("{url}/other"))).is_err());
         run(&mut s, &rt, &code).unwrap();
@@ -280,7 +281,26 @@ fn table_shift() {
         run(&mut s, &rt, "    ThisWorkbook.Queries(1).Refresh").unwrap();
         let data = book(&mut s);
         let cells = &data["Data"];
-        if odata {
+        if full_feed {
+            for (i, header) in ["ID","Name","Description","ReleaseDate","DiscontinuedDate","Rating","Price"].iter().enumerate() {
+                assert_eq!(cells[&(0, i as u32)], text(header));
+            }
+            for (row, name, description, date, rating, price) in [(1,"Bread","Whole grain bread",33604.,4.,2.5),(2,"Milk","Low fat milk",34973.,3.,3.5)] {
+                assert_eq!(cells[&(row, 0)], number((row-1) as f64));
+                assert_eq!(cells[&(row, 1)], text(name));
+                assert!(!cells.contains_key(&(row,4)));
+                if url.contains("$select=") {
+                    assert!(!cells.contains_key(&(row,2)) && !cells.contains_key(&(row,3)));
+                    assert_eq!(cells[&(row,5)], number(0.));
+                    assert_eq!(cells[&(row,6)], number(0.));
+                } else {
+                    assert_eq!(cells[&(row,2)], text(description));
+                    assert_eq!(cells[&(row,3)], number(date));
+                    assert_eq!(cells[&(row,5)], number(rating));
+                    assert_eq!(cells[&(row,6)], number(price));
+                }
+            }
+        } else if odata {
             assert_eq!(cells.len(), 6);
             assert_eq!(cells[&(0, 0)], text("ID"));
             assert_eq!(cells[&(0, 1)], text("Name"));

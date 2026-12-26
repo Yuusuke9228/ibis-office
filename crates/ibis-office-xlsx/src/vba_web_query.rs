@@ -168,13 +168,17 @@ fn token(agent: &ureq::Agent, resource: &str) -> Result<Option<String>, String> 
 }
 
 fn download(url: &str) -> Result<Vec<u8>, String> {
+    request(url, "application/json")
+}
+
+fn request(url: &str, accept: &str) -> Result<Vec<u8>, String> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .max_redirects(0)
         .proxy(None)
         .build()
         .new_agent();
-    let mut req = agent.get(url).header("Accept", "application/json");
+    let mut req = agent.get(url).header("Accept", accept);
     if let Some(token) = token(&agent, url)? {
         if !url.starts_with("https://")
             || token.is_empty()
@@ -196,6 +200,140 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| "Invalid or oversized response".into())
 }
 
+// Only consult an explicitly granted sibling schema. Never follow
+// metadata references, navigation properties, or XML external entities.
+fn metadata_target(feed: &str, schema: &str) -> Result<String, String> {
+    let url = url::Url::parse(feed).map_err(|_| "Invalid entity URL")?;
+    if !endpoint(schema)
+        || url
+            .join("$metadata")
+            .map_err(|_| "Invalid schema URL")?
+            .as_str()
+            != schema
+    {
+        return Err("Unexpected metadata URL".into());
+    }
+    let entity = url.path().rsplit('/').next().unwrap_or_default();
+    if entity.is_empty()
+        || !entity
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err("Expected a direct entity set".into());
+    }
+    Ok(entity.to_owned())
+}
+
+fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, String> {
+    use ibis_calc::CellValue;
+    use ibis_doc_model::query::{QColumn, QType};
+    const EDM: &str = "http://docs.oasis-open.org/odata/ns/edm";
+    let xml = std::str::from_utf8(schema).map_err(|_| "Invalid metadata encoding")?;
+    let doc = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            nodes_limit: 50000,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| "Invalid entity schema")?;
+    let ty = doc
+        .descendants()
+        .find(|n| n.has_tag_name((EDM, "EntitySet")) && n.attribute("Name") == Some(entity))
+        .and_then(|n| n.attribute("EntityType"))
+        .and_then(|s| s.rsplit_once('.'))
+        .ok_or("Unknown entity set")?;
+    let def = doc
+        .descendants()
+        .find(|n| {
+            n.has_tag_name((EDM, "EntityType"))
+                && n.attribute("Name") == Some(ty.1)
+                && n.parent().and_then(|p| p.attribute("Namespace")) == Some(ty.0)
+        })
+        .ok_or("Unknown entity type")?;
+    if def.has_attribute("BaseType") {
+        return Err("Inherited entity schema not supported".into());
+    }
+    let mut table = QTable::default();
+    let mut fields = Vec::new();
+    for prop in def.children().filter(|n| n.has_tag_name((EDM, "Property"))) {
+        let name = prop.attribute("Name").ok_or("Unnamed field")?;
+        let kind = match prop.attribute("Type").unwrap_or("Edm.String") {
+            "Edm.String" | "Edm.Guid" => QType::Text,
+            "Edm.Int16" | "Edm.Int32" | "Edm.Int64" | "Edm.Byte" | "Edm.SByte" => QType::Whole,
+            "Edm.Decimal" | "Edm.Double" | "Edm.Single" => QType::Decimal,
+            "Edm.Boolean" => QType::Logical,
+            "Edm.DateTimeOffset" => QType::DateTime,
+            _ => return Err("Unsupported entity field type".into()),
+        };
+        if fields.len() >= 1024 || table.column_index(name).is_some() {
+            return Err("Invalid entity columns".into());
+        }
+        fields.push((
+            input.column_index(name),
+            prop.attribute("Nullable") == Some("false"),
+        ));
+        table.columns.push(QColumn {
+            name: name.to_owned(),
+            ty: kind,
+        });
+    }
+    if fields.is_empty()
+        || fields.len().saturating_mul(input.rows.len()) > 1_000_000
+        || input
+            .columns
+            .iter()
+            .any(|c| table.column_index(&c.name).is_none())
+    {
+        return Err("Entity schema does not match data".into());
+    }
+    for row in input.rows {
+        let mut out = Vec::with_capacity(fields.len());
+        for ((index, required), column) in fields.iter().zip(&table.columns) {
+            let v = index.and_then(|i| row.get(i)).unwrap_or(&CellValue::Empty);
+            out.push(match (&column.ty, v) {
+                (QType::Whole | QType::Decimal, CellValue::Empty)
+                    if *required && index.is_none() =>
+                {
+                    CellValue::Number(0.)
+                }
+                (QType::DateTime, CellValue::Text(t)) => {
+                    let dt = chrono::DateTime::parse_from_rfc3339(t)
+                        .map_err(|_| "Invalid date-time offset")?;
+                    let days = dt.timestamp_millis() as f64 / 86400000.0 + 25569.;
+                    CellValue::Number(if days < 61. { days - 1. } else { days })
+                }
+                _ => v.clone(),
+            });
+        }
+        table.rows.push(out);
+    }
+    Ok(table)
+}
+
+#[test]
+fn metadata_requires_exact_sibling_and_validates_dates() {
+    let source = "https://example.org/v4/Items?$top=1";
+    for bad in [
+        "https://example.org/$metadata",
+        "https://other.org/v4/$metadata",
+    ] {
+        assert!(metadata_target(source, bad).is_err());
+    }
+    let name = metadata_target(source, "https://example.org/v4/$metadata").unwrap();
+    let schema=br#"<Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Demo"><EntityType Name="Item"><Property Name="Amount" Type="Edm.Int32" Nullable="false"/><Property Name="When" Type="Edm.DateTimeOffset"/></EntityType><EntityContainer><EntitySet Name="Items" EntityType="Demo.Item"/></EntityContainer></Schema>"#;
+    let input = records_from_array(br#"[{"When":"1992-01-01T00:00:00Z"}]"#, None).unwrap();
+    assert_eq!(
+        project_entity(input, schema, &name).unwrap().rows[0],
+        vec![
+            ibis_calc::CellValue::Number(0.),
+            ibis_calc::CellValue::Number(33604.)
+        ]
+    );
+    let bad = records_from_array(br#"[{"When":"invalid"}]"#, None).unwrap();
+    assert!(project_entity(bad, schema, &name).is_err());
+}
+
 pub(super) fn fetch(
     book: Option<&Path>,
     url: &str,
@@ -210,7 +348,17 @@ pub(super) fn fetch(
         let responses = cache.as_mut().ok_or("Expected a macro session")?;
         if let Some(field) = key {
             let bytes = pages(responses, index, url, field, &grants, download)?;
-            records_from_array(&bytes, None)
+            let table = records_from_array(&bytes, None)?;
+            if field == "value"
+                && let Ok(metadata) = std::env::var("IBIS_VBA_ODATA_METADATA")
+            {
+                let entity = metadata_target(url, &metadata)?;
+                let schema = response(responses, index, &metadata, &mut |u| {
+                    request(u, "application/xml")
+                })?;
+                return project_entity(table, schema, &entity);
+            }
+            Ok(table)
         } else {
             let bytes = response(responses, index, url, &mut download)?;
             records_from_array(bytes, None)

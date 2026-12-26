@@ -343,14 +343,16 @@ driver. This grants the workbook the full authority of that database
 account, including any DDL, procedure calls and implicit commits allowed
 by the driver. Use an isolated DSN, least privilege, and a trusted immutable
 workbook. Do not expose this setting to general-purpose workbooks.
-With a rowset-producing first statement, use Set rs = rs.NextRecordset
+Use Set rs = rs.NextRecordset(affected)
 to consume additional results. This closes the previous cursor. An empty
 rowset has EOF true. The end of the chain returns Nothing. The native
 path buffers up to 64 results with shared limits of 65536 cells and
-4194304 UTF-16 units. SQL text is limited to 32768 bytes. Binary columns,
-batches beginning with a non-rowset statement, and output parameters
-(including RecordsAffected) are not covered. The Windows SQL Server and
-ODBC Driver 17 probes check 40, 32, an empty result and end of chain.
+4194304 UTF-16 units. SQL text is limited to 32768 bytes. Connection.Execute and
+NextRecordset write RecordsAffected back to a VBA variable. A DML result
+has a closed Recordset, distinct from an open empty rowset. Both SQL
+Server drivers on Windows returned two affected rows, then 22, 33 and
+Nothing. Both also returned 40, 32, an empty result and Nothing. This
+does not cover binary columns or stored procedure output parameters.
 
 Test native_sql_transaction separately with a dedicated NATIVE252 DSN and
 the same Changes schema as WRITE252. Use --ignored native_sql_transaction.
@@ -406,9 +408,23 @@ for one isolated process. Do not store them in a workbook or shell history.
   The API host allowlist is in vba_web_query.rs. For nextPageToken the
   exact next URL with pageToken also needs IBIS_VBA_WEB_PAGES permission.
 
-Each uncached fetch acquires a fresh token. No interactive registration,
-consent browser or credential store is installed. The token endpoint and
-resource must use HTTPS and redirects are disabled. Tests cover grant
+Each uncached fetch acquires a fresh token. Client registration is external.
+For interactive consent, use a trusted desktop client with a loopback
+redirect and a private test account. Set IBIS_VBA_QUERY_BOOK and
+IBIS_VBA_WEB_URL as above, plus IBIS_VBA_OAUTH_CLIENT_ID. Choose one:
+
+- IBIS_VBA_OAUTH_PROVIDER=google, a desktop client secret supplied via
+  IBIS_VBA_OAUTH_CLIENT_SECRET and a Drive v3 files metadata URL.
+- IBIS_VBA_OAUTH_PROVIDER=microsoft-delegated, a tenant GUID supplied via
+  IBIS_VBA_OAUTH_TENANT and a Graph /v1.0/me/drive/ URL.
+
+Run `cargo run --locked -p ibis-office-xlsx --example vba_oauth -- /absolute/path/to/ibisOffice`
+(use ibisOffice.exe on Windows). Verify the executable path before use.
+This separate helper uses S256 PKCE and a temporary loopback listener.
+The launched process inherits the refresh grant via its environment.
+Do not collect process dumps or environment logs. No token store is installed.
+
+The token endpoint and resource must use HTTPS and redirects are disabled. Tests cover grant
 encoding, rejection, token responses and continuation policy. Excel and
 ibisOffice used anonymous loopback JSON for the payload comparison.
 A live tenant token exchange has not been verified.
@@ -417,7 +433,8 @@ A live tenant token exchange has not been verified.
 
 Use scripts/compare-vba-filtered-tables-252.ps1 -Directory <scratch> -Prepare
 with tableSource252.xlsx in that folder. Set IBIS_TABLE_252 to the folder
-and IBIS_TOTALS_252=1, run issue252_table_shift and copy totals-*.xlsx back
+and IBIS_TOTALS_252=1, run issue252_table_shift and copy totals-*.xlsx,
+live-filter.xlsx and multi-filter.xlsx back
 to the scratch folder. Run the same script without -Prepare. Both native
 and exported cases start from reopened files. Excel 16.0 build 20625
 accepted eight operations and returned 1004 on filtered row shifts both
@@ -426,14 +443,38 @@ table and filter ranges, and H2 formula and result. Immediately after
 applying the filter in Excel, before saving, right insertion was also
 rejected. The saved file allowed full-height right insertion.
 
+The live case checks the immediate 1004 and the saved state. The second
+case checks N* and a second field restricted to [10, 20), including
+Criteria2. Both matched Excel 16.0 build 20625.
+
+### Pivot row items
+
+Run issue252_native252 with IBIS_NATIVE_252 pointing to the prepared
+workbooks. Copy the four pivot-item-*.xlsx exports into that directory,
+then run scripts/compare-vba-pivot-items-252.ps1 -Directory <scratch>.
+In Excel 16.0 build 20625 deleting J2 or J3 hides an item. Inserting
+creates a calculated item. All four comparisons passed. The fixture has
+one row field and one data field. These are not arbitrary pivot splits.
+
 ### Review checks
 
 Excel 16.0 build 20625 on Windows 11 ARM64 returned the same three sales
 records as the macOS desktop app via Web.Contents. The loopback server
 saw one request from the app, including preview and apply. On the public
 OData sample both returned 0 Bread and 1 Milk when selecting ID and Name.
-Without that projection Excel returned seven columns and the JSON reader
-two. Continuation grants and cycle checks use simulated responses.
+Without Table.SelectColumns, Excel used all seven schema fields even
+when the URL selected only ID and Name. To reproduce, grant the exact
+sibling schema with
+`IBIS_VBA_ODATA_METADATA=https://services.odata.org/V4/OData/OData.svc/$metadata`
+(quote the dollar sign literally). Set IBIS_FULL_FEED_252=1 for the
+issue252_table_shift scenario. Compare scripts/compare-vba-odata-252.ps1
+-FullFeed against the URL ending in `?$select=ID,Name&$top=2`, then
+-AllFields against `?$top=2`. Both seven-column cases match, including
+empty cells, numeric defaults and dates 33604 and 34973. Without this
+grant only fields returned by the server are available. This handles
+direct entity sets with scalar fields, not inherited or nested types.
+UTC dates use the 1900 date system. Continuation grants and cycle checks
+use simulated responses.
 No private tenant credentials were used.
 
 The XLSX row-fit suite uses the public shared-border reproduction from

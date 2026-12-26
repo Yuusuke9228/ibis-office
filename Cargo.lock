@@ -4770,6 +4770,7 @@ name = "ibis-office-xlsx"
 version = "0.8.0"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "gpui-kit",
  "ibis-calc",
  "ibis-doc-model",
@@ -4787,6 +4788,7 @@ dependencies = [
  "log",
  "open",
  "ring",
+ "roxmltree 0.21.1",
  "serde",
  "serde_json",
  "ureq",
