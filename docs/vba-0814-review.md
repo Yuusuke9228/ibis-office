@@ -669,3 +669,23 @@ successfully and the operations were compared using Excel COM directly.
 This deliberately differs from Excel's process working directory. No folder
 is exposed without authorization (70), and another drive is unavailable (68).
 The Windows tests cover both the default call and a matching drive letter.
+
+### Signed and unsigned ODBC integers
+
+Use a disposable MariaDB schema and a read-only DSN named UNSIGNED252 with
+SELECT permission on the following fixture. Set IBIS_VBA_READONLY_DSNS to
+UNSIGNED252 for this test process only.
+
+```sql
+CREATE TABLE Widths(Id INT PRIMARY KEY, A TINYINT, B TINYINT UNSIGNED,
+    C SMALLINT UNSIGNED, D INT UNSIGNED, E BIGINT UNSIGNED);
+INSERT INTO Widths VALUES (1,-128,255,65535,4294967295,18446744073709551615),
+    (2,NULL,NULL,NULL,NULL,NULL);
+```
+
+Run `cargo test --locked -p ibis-vba-runtime --features odbc --lib -- --ignored unsigned_odbc_metadata_and_values`.
+The test checks ADO field types 16–19 and 21, exact values and SQL NULLs.
+Unsigned 64-bit results use VBA Decimal to preserve values above i64::MAX.
+Tested with MariaDB 12.3.2 and MariaDB Connector/ODBC 3.2.10 on macOS.
+The Windows run covered conversion boundaries without this MariaDB DSN.
+This change concerns result columns, not parameter binding.

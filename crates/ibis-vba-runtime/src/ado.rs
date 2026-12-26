@@ -520,6 +520,26 @@ impl Cursor {
                     }
                 })
                 .collect();
+            // SQL_DESC_UNSIGNED is a numeric SQLLEN attribute. Read it before
+            // handing ownership of the statement to the cursor.
+            let unsigned: Vec<_> = (1..=n as u16)
+                .map(|column| {
+                    let mut flag = 0isize;
+                    // SAFETY: the statement is live and the output is one SQLLEN.
+                    let status = unsafe {
+                        odbc_api::sys::SQLColAttribute(
+                            handle.as_sys(),
+                            column,
+                            odbc_api::sys::Desc::Unsigned,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null_mut(),
+                            &mut flag,
+                        )
+                    };
+                    (status == odbc_api::sys::SqlReturn::SUCCESS).then_some(flag != 0)
+                })
+                .collect();
             // SAFETY: SQLNumResultCols just confirmed an active rowset.
             let mut cur = unsafe { odbc_api::CursorImpl::new(handle) };
             let mut result = Self {
@@ -556,6 +576,10 @@ impl Cursor {
                     {
                         205
                     }
+                    DataType::Integer if unsigned[i] == Some(true) => 19,
+                    DataType::SmallInt if unsigned[i] == Some(true) => 18,
+                    DataType::BigInt if unsigned[i] == Some(true) => 21,
+                    DataType::TinyInt if unsigned[i] == Some(false) => 16,
                     DataType::Integer => 3,
                     DataType::SmallInt => 2,
                     DataType::TinyInt => 17,
@@ -612,7 +636,7 @@ impl Cursor {
                     budget = budget.checked_sub(buf.len()).ok_or_else(limit)?;
                     let text = String::from_utf16(&buf).map_err(failure)?;
                     fields.push(match ty {
-                        _ if matches!(result.field_types[i], 72 | 6) => {
+                        _ if matches!(result.field_types[i], 72 | 6 | 16..=19 | 21) => {
                             provider_value(result.field_types[i], &text)?
                         }
                         DataType::Integer => Value::Long(text.parse().map_err(failure)?),
@@ -1182,6 +1206,19 @@ fn sqlite_blob_distinguishes_null_empty_and_bytes() {
 #[cfg(any(windows, feature = "odbc", test))]
 pub(crate) fn provider_value(kind: i32, text: &str) -> Result<Value> {
     Ok(match kind {
+        16..=19 | 21 => {
+            let overflow = |_| HostError::new(6, "Overflow");
+            match kind {
+                16 => Value::Integer(i16::from(text.parse::<i8>().map_err(overflow)?)),
+                17 => Value::Integer(i16::from(text.parse::<u8>().map_err(overflow)?)),
+                18 => Value::Long(i32::from(text.parse::<u16>().map_err(overflow)?)),
+                19 => Value::LongLong(i64::from(text.parse::<u32>().map_err(overflow)?)),
+                _ => {
+                    Value::from_decimal_parts(i128::from(text.parse::<u64>().map_err(overflow)?), 0)
+                        .ok_or_else(|| HostError::new(6, "Overflow"))?
+                }
+            }
+        }
         72 => {
             let id = text
                 .strip_prefix('{')
@@ -1235,4 +1272,47 @@ fn provider_scalar_boundaries() {
         "{00112233-4455-6677-8899-AABBCCDDEEFF}"
     );
     assert_eq!(provider_value(72, "not-a-guid").unwrap_err().number, 13);
+}
+
+#[test]
+fn provider_integer_widths_are_exact_and_checked() {
+    for (kind, min, max) in [
+        (16, -128i128, 127i128),
+        (17, 0, 255),
+        (18, 0, 65535),
+        (19, 0, 4294967295),
+        (21, 0, 18446744073709551615),
+    ] {
+        for value in [min, max] {
+            let text = value.to_string();
+            assert_eq!(provider_value(kind, &text).unwrap().text(), text);
+        }
+        for value in [min - 1, max + 1] {
+            assert_eq!(
+                provider_value(kind, &value.to_string()).unwrap_err().number,
+                6
+            );
+        }
+    }
+}
+
+#[cfg(all(test, any(windows, feature = "odbc")))]
+#[test]
+#[ignore = "requires UNSIGNED252 with the MariaDB Widths fixture"]
+fn unsigned_odbc_metadata_and_values() {
+    let source = dsn("UNSIGNED252", false).unwrap();
+    let rs = Cursor::query(
+        &source,
+        "SELECT A,B,C,D,E FROM Widths ORDER BY Id",
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(rs.field_types, [16, 17, 18, 19, 21]);
+    assert_eq!(rs.rows.len(), 2);
+    assert_eq!(
+        rs.rows[0].iter().map(Value::text).collect::<Vec<_>>(),
+        ["-128", "255", "65535", "4294967295", "18446744073709551615"]
+    );
+    assert_eq!(rs.rows[1], vec![Value::Null; 5]);
 }
