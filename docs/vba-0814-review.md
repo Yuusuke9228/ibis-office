@@ -351,8 +351,23 @@ path buffers up to 64 results with shared limits of 65536 cells and
 NextRecordset write RecordsAffected back to a VBA variable. A DML result
 has a closed Recordset, distinct from an open empty rowset. Both SQL
 Server drivers on Windows returned two affected rows, then 22, 33 and
-Nothing. Both also returned 40, 32, an empty result and Nothing. This
-does not cover binary columns or stored procedure output parameters.
+Nothing. Both also returned 40, 32, an empty result and Nothing. Binary columns remain unsupported.
+
+For stored procedures create ADODB.Command, Set its ActiveConnection
+to the open connection, set CommandType to adCmdStoredProc (4) and
+CommandText to the procedure name. Use CreateParameter and Parameters.Append
+in driver order, with the return value first if present. adInteger,
+adBigInt, adDouble and adVarWChar use bound parameters. Supply Size in
+UTF-16 units for adVarWChar. Directions 1 through 4 correspond to input,
+output, input/output and return value. Non-ODBC connections and calls
+without a granted native transaction are rejected. Results are buffered
+before outputs are exposed. No procedure discovery or Parameters.Refresh.
+
+The Windows LocalDB test sqlserver_odbc_sales_output and SqlExcelProbe.cs
+compare the first row (7), return code (17), updated integer (42) and
+Unicode output (North) on both SQL Server drivers. The Windows comparison
+uses Excel CopyFromRecordset and ADO automation. The desktop VBA scenario
+checks parameter collection operations and denial on a local connection.
 
 Test native_sql_transaction separately with a dedicated NATIVE252 DSN and
 the same Changes schema as WRITE252. Use --ignored native_sql_transaction.
@@ -427,7 +442,13 @@ Do not collect process dumps or environment logs. No token store is installed.
 The token endpoint and resource must use HTTPS and redirects are disabled. Tests cover grant
 encoding, rejection, token responses and continuation policy. Excel and
 ibisOffice used anonymous loopback JSON for the payload comparison.
-A live tenant token exchange has not been verified.
+To verify a login without opening a workbook use
+`cargo run --locked -p ibis-office-xlsx --example vba_oauth -- --verify`.
+Only the provider and client settings above are needed. This mode checks
+the authorization code, refreshes the grant, requests only the root ID
+and prints no identifier or credentials. Tested with a Google desktop
+client in testing mode against Google Drive. Microsoft Entra still needs
+a separate registered application and interactive sign-in.
 
 ### Totals and saved table filters
 
@@ -454,7 +475,17 @@ workbooks. Copy the four pivot-item-*.xlsx exports into that directory,
 then run scripts/compare-vba-pivot-items-252.ps1 -Directory <scratch>.
 In Excel 16.0 build 20625 deleting J2 or J3 hides an item. Inserting
 creates a calculated item. All four comparisons passed. The fixture has
-one row field and one data field. These are not arbitrary pivot splits.
+one row field and one data field.
+
+For the additional layouts, run scripts/compare-vba-pivot-layouts-252.ps1
+-Directory <scratch> -Prepare in a new directory. Set IBIS_DEEP_PIVOT_252
+to that directory alongside IBIS_NATIVE_252. Run issue252_native252, then
+copy the 14 deep-*.xlsx exports to the scratch directory. Repeat the script
+without -Prepare. On Japanese Excel 16.0 build 20625, the 14 reopened
+TableRange2 addresses and all displayed cell values matched. The two
+selections spanning labels and data returned 1004. Cases cover compact
+and tabular hierarchies, cross tabs and multiple measures. This compares
+deletion of labels, not arbitrary relocation of value cells or OLAP.
 
 ### Review checks
 
@@ -472,7 +503,9 @@ issue252_table_shift scenario. Compare scripts/compare-vba-odata-252.ps1
 -AllFields against `?$top=2`. Both seven-column cases match, including
 empty cells, numeric defaults and dates 33604 and 34973. Without this
 grant only fields returned by the server are available. This handles
-direct entity sets with scalar fields, not inherited or nested types.
+direct entity sets with scalar fields and local BaseType inheritance.
+Inheritance, cycles and missing base types are covered by Rust tests.
+Complex nested fields and remote metadata references are not expanded.
 UTC dates use the 1900 date system. Continuation grants and cycle checks
 use simulated responses.
 No private tenant credentials were used.

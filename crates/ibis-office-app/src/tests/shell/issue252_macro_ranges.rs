@@ -2056,6 +2056,26 @@ fn native252() {
         undo(&mut test);
         assert_eq!(book(&mut test), before);
     }
+    if let Some(root) = std::env::var_os("IBIS_DEEP_PIVOT_252") {
+        for kind in ["compact","tabular","cross","multi"] {
+            for address in ["J2","J3","J2:J3","J2:K2"] {
+                let path=std::path::Path::new(&root).join(format!("{kind}.xlsx"));
+                let mut test=Scenario::open(path.to_str().unwrap());
+                test.settle();
+                let before=book(&mut test);
+                let code=format!(r#"    Range("{address}").Delete Shift:=xlUp"#);
+                let result=run(&mut test,&rt,&code);
+                if address=="J2:K2" && matches!(kind,"compact"|"cross") {
+                    assert!(format!("{result:?}").contains("1004"),"{kind} {result:?}");
+                }else{
+                    result.unwrap_or_else(|e|panic!("{kind} {address} {e:?}"));
+                    test.save_as(&format!("deep-{kind}-{}.xlsx",address.replace(':',"_")));
+                    undo(&mut test);
+                }
+                assert_eq!(book(&mut test),before);
+            }
+        }
+    }
     let mut reference = open_file("result252b.xlsx");
     let expected = book(&mut reference);
     drop(reference);

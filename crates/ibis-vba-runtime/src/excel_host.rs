@@ -2394,12 +2394,12 @@ impl ExcelHost {
             },
         };
         // Excel edits the row item itself, irrespective of the shift direction.
-        if r1 == r2 && wb == 0 && self.workbooks[wb].applied_by_editor
+        if (!insert || r1 == r2) && wb == 0 && self.workbooks[wb].applied_by_editor
             && let Some(index) = self.workbooks[wb].sheets[sheet].pivots.iter()
-                .position(|p| c1 == p.c1 && c2 <= p.c2 && p.r1 < r1 && r1 <= p.r2) {
+                .position(|p| c1 >= p.c1 && c2 <= p.c2 && p.r1 < r1 && r2 <= p.r2) {
             let name = self.workbooks[wb].sheets[sheet].pivots[index].name.clone();
             self.record(wb, HostMutation::EditPivotItem {
-                sheet:self.sheet_name(wb,sheet), name, row:r1, insert
+                sheet:self.sheet_name(wb,sheet), name, row:r1, last_row:r2, column:c1, last_column:c2, insert
             });
             self.preview_pivot(wb,sheet,index)?;
             return Ok(Some(Value::Boolean(true)));

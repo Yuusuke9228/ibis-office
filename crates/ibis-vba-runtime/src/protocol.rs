@@ -530,6 +530,9 @@ pub enum HostMutation {
         sheet: String,
         name: String,
         row: u32,
+        last_row: u32,
+        column: u32,
+        last_column: u32,
         insert: bool,
     },
     RefreshPivot {

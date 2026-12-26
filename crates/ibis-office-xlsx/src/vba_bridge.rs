@@ -1229,30 +1229,134 @@ fn prepare_batch(
                         .position(|p| p.name.eq_ignore_ascii_case(pivot))
                         .ok_or("Unknown PivotTable")?;
                     let edit = if op == "EditPivotItem" {
-                        let row = item["row"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("Invalid pivot row")?;
+                        let row = item["row"]
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or("Invalid pivot row")?;
                         let insert = item["insert"].as_bool().ok_or("Missing item direction")?;
                         let mut p = old.pivots[index].clone();
-                        if p.row_fields.len() != 1 || !p.col_fields.is_empty() || !p.page_fields.is_empty()
-                            || p.data_fields.len() != 1 || !p.filters.is_empty() {
-                            return Err("Expected a single pivot row field".into());
+                        let coordinate = |key: &str| {
+                            item[key]
+                                .as_u64()
+                                .and_then(|n| u32::try_from(n).ok())
+                                .ok_or("Invalid pivot coordinate")
+                        };
+                        let last = coordinate("last_row")?;
+                        let col = coordinate("column")?;
+                        let right = coordinate("last_column")?;
+                        if col < p.location.first_column
+                            || right > p.location.last_column
+                            || col > right
+                            || row <= p.location.first_row
+                            || last > p.location.last_row
+                            || row > last
+                            || p.row_fields.is_empty()
+                            || p.row_fields.iter().any(|&f| f < 0)
+                            || p.data_fields.is_empty()
+                        {
+                            return Err("Invalid pivot selection".into());
                         }
-                        let f = p.row_fields[0] as usize;
-                        let label = &old.cell(row,p.location.first_column).ok_or("Missing pivot item")?.value;
-                        let field = p.fields.get_mut(f).ok_or("Missing pivot field")?;
-                        let position = field.items.iter().position(|it| !it.hidden && it.kind.is_none()
-                            && it.x.and_then(|x|field.shared.get(x as usize)) == Some(label)).ok_or("Unknown pivot item")?;
-                        if insert {
-                            let name = (1..=field.shared.len()+1).map(|i|format!("数式{i}"))
-                                .find(|name| !field.shared.contains(&CellValue::Text(name.clone()))).ok_or("Duplicate item")?;
-                            let x = field.shared.len() as u32;
-                            field.shared.push(CellValue::Text(name.clone()));
-                            field.items.insert(position, ibis_doc_model::pivot::PivotItem{x:Some(x), ..Default::default()});
-                            p.calculated_items.push(ibis_doc_model::pivot::PivotCalculatedItem{field:f as u32,name,formula:String::new()});
+                        let first = p
+                            .location
+                            .first_row
+                            .checked_add(p.first_data_row)
+                            .ok_or("Invalid pivot header")?;
+                        let width = p.first_data_col;
+                        let start = col - p.location.first_column;
+                        let end = right - p.location.first_column;
+                        if start >= width
+                            || (end >= width && (p.row_fields.len() > 1 || p.col_fields.iter().any(|&f| f >= 0)))
+                        {
+                            return Err("Selection includes pivot values".into());
+                        }
+                        if !insert
+                            && row.checked_add(1) == Some(first)
+                            && start == end
+                            && width == 1
+                            && p.row_fields.len() == 1
+                        {
+                            p.place(p.row_fields[0] as usize, None, 0);
                         } else {
-                            if field.items.iter().filter(|it| !it.hidden && it.x.is_some()).count() <= 1 {
-                                return Err("Cannot hide the last pivot item".into());
+                            let first_index = row.checked_sub(first).ok_or("Not a row label")? as usize;
+                            let lines = p
+                                .row_items
+                                .get(first_index..=(last - first) as usize)
+                                .ok_or("Missing pivot lines")?;
+                            let level = if width == 1 {
+                                lines[0].repeat as usize
+                            } else {
+                                end.min(width - 1) as usize
+                            };
+                            let f = *p.row_fields.get(level).ok_or("Missing row field")? as usize;
+                            let mut positions = std::collections::BTreeSet::new();
+                            // Recover repeated labels once, even if the selection starts in the middle of a group.
+                            let mut current = None;
+                            for (idx, line) in p
+                                .row_items
+                                .iter()
+                                .take(first_index + lines.len())
+                                .enumerate()
+                            {
+                                if let Some(depth) = level.checked_sub(line.repeat as usize) {
+                                    current = line.items.get(depth).copied();
+                                }
+                                if idx < first_index {
+                                    continue;
+                                }
+                                if matches!(line.kind.as_deref(), Some("grand" | "blank")) {
+                                    return Err("Not a pivot item".into());
+                                }
+                                if width == 1 && line.repeat as usize != level {
+                                    continue;
+                                }
+                                positions.insert(current.ok_or("Unknown pivot item")? as usize);
                             }
-                            field.items[position].hidden = true;
+                            let field = p.fields.get_mut(f).ok_or("Missing pivot field")?;
+                            if positions.is_empty()
+                                || positions.iter().any(|&i| {
+                                    !field
+                                        .items
+                                        .get(i)
+                                        .is_some_and(|it| !it.hidden && it.kind.is_none() && it.x.is_some())
+                                })
+                            {
+                                return Err("Unknown pivot label".into());
+                            }
+                            if insert {
+                                let position = *positions.first().unwrap();
+                                let name = (1..=field.shared.len() + 1)
+                                    .map(|i| format!("数式{i}"))
+                                    .find(|name| !field.shared.contains(&CellValue::Text(name.clone())))
+                                    .ok_or("Duplicate item")?;
+                                let x = field.shared.len() as u32;
+                                field.shared.push(CellValue::Text(name.clone()));
+                                field.items.insert(
+                                    position,
+                                    ibis_doc_model::pivot::PivotItem {
+                                        x: Some(x),
+                                        ..Default::default()
+                                    },
+                                );
+                                p.calculated_items
+                                    .push(ibis_doc_model::pivot::PivotCalculatedItem {
+                                        field: f as u32,
+                                        name,
+                                        formula: String::new(),
+                                    });
+                            } else {
+                                if field
+                                    .items
+                                    .iter()
+                                    .filter(|it| !it.hidden && it.x.is_some())
+                                    .count()
+                                    <= positions.len()
+                                {
+                                    return Err("Cannot hide the last pivot item".into());
+                                }
+                                for pos in positions {
+                                    field.items[pos].hidden = true;
+                                }
+                            }
                         }
                         Some(p)
                     } else { None };

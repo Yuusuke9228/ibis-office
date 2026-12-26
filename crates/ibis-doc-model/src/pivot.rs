@@ -1427,7 +1427,9 @@ impl PivotTable {
         // The header: a row per column level (the values' names one more
         // when there are several), and one row of captions above.
         let col_label_rows = col_levels.len() as u32 + u32::from(several);
-        let header_rows = if col_label_rows == 0 { 1 } else { col_label_rows + 1 };
+        // Excel may suppress the Values caption above multiple measures.
+        let hide_values = several && col_levels.is_empty() && self.first_header_row == 0;
+        let header_rows = if col_label_rows == 0 || hide_values { 1 } else { col_label_rows + 1 };
         let pages = self.page_fields.len() as u32;
         // The report filters and a row between them and the table: the
         // table moves down when they have no room above it, as Excel moves it.
@@ -1473,14 +1475,17 @@ impl PivotTable {
             put(top, first_data_col, data_name(0), PivotRole::ColumnLabel);
         } else {
             if !several {
-                put(top, left, data_name(0), PivotRole::Caption);
+                let caption_row = if row_fields.is_empty() { top + header_rows } else { top };
+                put(caption_row, left, data_name(0), PivotRole::Caption);
             }
-            if compact_rows {
+            if compact_rows && !row_fields.is_empty() {
                 put(label_row, left, caption(&self.row_header_caption, ROW_LABELS), PivotRole::Caption);
             }
             let col_compact = col_fields.first().is_none_or(|&f| self.fields[f].compact && self.fields[f].outline);
             if col_levels.is_empty() {
-                put(top, first_data_col, caption(&self.data_caption, VALUES), PivotRole::Caption);
+                if !hide_values {
+                    put(top, first_data_col, caption(&self.data_caption, VALUES), PivotRole::Caption);
+                }
             } else if col_compact {
                 put(top, first_data_col, caption(&self.col_header_caption, COLUMN_LABELS), PivotRole::Caption);
             } else {
@@ -1700,7 +1705,7 @@ impl PivotTable {
         PivotBuilt {
             cells,
             location: CellRange { first_row: top, last_row, first_column: left, last_column },
-            first_header_row: 1,
+            first_header_row: u32::from(!hide_values),
             first_data_row: header_rows,
             first_data_col: label_columns,
             page_range,
@@ -1792,7 +1797,9 @@ impl PivotTable {
         }
 
         let col_label_rows = col_levels.len() as u32 + u32::from(several);
-        let header_rows = if col_label_rows == 0 { 1 } else { col_label_rows + 1 };
+        // Excel may suppress the Values caption above multiple measures.
+        let hide_values = several && col_levels.is_empty() && self.first_header_row == 0;
+        let header_rows = if col_label_rows == 0 || hide_values { 1 } else { col_label_rows + 1 };
         let pages = self.page_fields.len() as u32;
         let top = if pages > 0 { self.location.first_row.max(pages + 1) } else { self.location.first_row };
         let left = self.location.first_column;
