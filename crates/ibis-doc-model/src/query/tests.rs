@@ -916,3 +916,34 @@ fn cloud_record_fields_round_trip_without_contacting_provider() {
     assert_eq!(m_to_query(&query_to_m(&q), &base).unwrap().source, q.source);
     assert!(m_to_query(&m.replace("[files]", "[files][0]"), &base).is_err());
 }
+
+#[test]
+fn nested_json_expansion_survives_m_and_storage() {
+    let source = records_from_array(br#"[{"id":1,"items":[{"price":5,"qty":3},{"qty":2}],"tag":"A"},{"id":2,"items":[]},{"id":3,"items":null}]"#, None).unwrap();
+    let list = Step::ExpandList { column: s("items") };
+    let record = Step::ExpandRecord { column: s("items"), fields: vec![s("qty"), s("price")], names: vec![s("Quantity"),s("Price")] };
+    roundtrip(list.clone());
+    roundtrip(record.clone());
+    let result = run(vec![list, record], source);
+    assert_eq!(result.rows, vec![
+        vec![n(1.), n(3.), n(5.), t("A")],
+        vec![n(1.), n(2.), CellValue::Empty, t("A")],
+        vec![n(2.), CellValue::Empty, CellValue::Empty, CellValue::Empty],
+        vec![n(3.), CellValue::Empty, CellValue::Empty, CellValue::Empty],
+    ]);
+}
+
+#[test]
+fn reject_bad_nested_shapes_and_collisions_without_replacing_the_source() {
+    let source = records_from_array(br#"[{"id":1,"x":{"a":5}}]"#, None).unwrap();
+    let resolver = HashMap::<String, QTable>::new();
+    for step in [
+        Step::ExpandList { column: s("x") },
+        Step::ExpandRecord { column: s("x"), fields: vec![s("a")], names: vec![s("id")] },
+        Step::ExpandRecord { column: s("x"), fields: vec![s("a")], names: vec![] },
+        Step::ExpandRecord { column: s("id"), fields: vec![s("a")], names: vec![s("a")] },
+    ] {
+        assert!(step.apply(&source, &[], &resolver).is_err());
+    }
+    assert_eq!(source.rows[0][1], t(r#"{"a":5}"#));
+}

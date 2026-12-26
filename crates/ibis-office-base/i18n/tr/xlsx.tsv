@@ -2011,6 +2011,8 @@ query.op.filter-date	Tarih Filtresi
 query.op.transform	Dönüştür
 query.op.alternate-rows	Dönüşümlü Satırları Kaldır
 query.op.keep-range	Satır Aralığını Tut
+query.op.expand-record	Kaydı genişlet
+query.op.expand-list	Listeyi genişlet
 query.op.duplicate-column	Sütunu Çoğalt
 query.op.filter-code	Satırları Filtrele (kodda)
 query.op.split-code	Sütunu Böl (kodda)
@@ -3046,6 +3048,8 @@ query.step-name.extracted-day	Çıkarılan Gün
 query.step-name.inserted-year	Eklenen Yıl
 query.step-name.inserted-month	Eklenen Ay
 query.step-name.inserted-day	Eklenen Gün
+query.step-name.expanded-record	Genişletilmiş kayıt
+query.step-name.expanded-list	Genişletilmiş liste
 query.step-name.duplicated-column	Çoğaltılan Sütun
 query.step-name.removed-alternate-rows	Dönüşümlü Satırlar Kaldırıldı
 query.step-name.kept-range	Satır Aralığı Tutuldu

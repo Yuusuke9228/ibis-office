@@ -1997,6 +1997,8 @@ query.op.filter-date	日付フィルター
 query.op.transform	変換
 query.op.alternate-rows	代替の行を削除
 query.op.keep-range	行の範囲を保持
+query.op.expand-record	レコードの展開
+query.op.expand-list	リストの展開
 query.op.duplicate-column	列の複製
 query.op.filter-code	行のフィルター（コードで指定）
 query.op.split-code	列の分割（コードで指定）
@@ -3018,6 +3020,8 @@ query.step-name.extracted-day	抽出された日
 query.step-name.inserted-year	挿入された年
 query.step-name.inserted-month	挿入された月
 query.step-name.inserted-day	挿入された日
+query.step-name.expanded-record	展開されたレコード
+query.step-name.expanded-list	展開されたリスト
 query.step-name.duplicated-column	重複された列
 query.step-name.removed-alternate-rows	削除された代替行
 query.step-name.kept-range	保存された行範囲

@@ -2000,6 +2000,8 @@ query.op.filter-date	ตัวกรองวันที่
 query.op.transform	แปลง
 query.op.alternate-rows	ลบแถวสลับ
 query.op.keep-range	เก็บช่วงของแถว
+query.op.expand-record	ขยายระเบียน
+query.op.expand-list	ขยายรายการ
 query.op.duplicate-column	คัดลอกคอลัมน์
 query.op.filter-code	กรองแถว (ในโค้ด)
 query.op.split-code	แยกคอลัมน์ (ในโค้ด)
@@ -3021,6 +3023,8 @@ query.step-name.extracted-day	ดึงวันแล้ว
 query.step-name.inserted-year	แทรกปีแล้ว
 query.step-name.inserted-month	แทรกเดือนแล้ว
 query.step-name.inserted-day	แทรกวันแล้ว
+query.step-name.expanded-record	ระเบียนที่ขยาย
+query.step-name.expanded-list	รายการที่ขยาย
 query.step-name.duplicated-column	คัดลอกคอลัมน์แล้ว
 query.step-name.removed-alternate-rows	ลบแถวสลับแล้ว
 query.step-name.kept-range	เก็บช่วงของแถวแล้ว

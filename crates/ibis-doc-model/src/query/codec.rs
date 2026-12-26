@@ -267,6 +267,8 @@ fn step_fields(step: &Step) -> Vec<String> {
         Step::GroupByLocal { keys, aggregations: a } => vec!["grouplocal".into(), list(keys), aggregations(a)],
         Step::AlternateRows { offset, skip, take } => vec!["alternate".into(), offset.to_string(), skip.to_string(), take.to_string()],
         Step::KeepRange { offset, count } => vec!["range".into(), offset.to_string(), count.map(|c| c.to_string()).unwrap_or_default()],
+        Step::ExpandRecord { column, fields, names } => vec!["expandrecord".into(), s(column), list(fields), list(names)],
+        Step::ExpandList { column } => vec!["expandlist".into(), s(column)],
         Step::DuplicateColumn { column, new_name } => vec!["duplicate".into(), s(column), s(new_name)],
         Step::Code { names, bindings, result } => vec!["code".into(), list(names), s(bindings), s(result)],
     }
@@ -368,6 +370,8 @@ fn step_of(f: &[&str]) -> Option<Step> {
         "grouplocal" => Step::GroupByLocal { keys: l(1)?, aggregations: aggregations_of(f.get(2)?)? },
         "alternate" => Step::AlternateRows { offset: n(1)?, skip: n(2)?, take: n(3)? },
         "range" => Step::KeepRange { offset: n(1)?, count: if f.get(2)?.is_empty() { None } else { Some(n(2)?) } },
+        "expandrecord" => Step::ExpandRecord { column: a(1)?, fields: l(2)?, names: l(3)? },
+        "expandlist" => Step::ExpandList { column: a(1)? },
         "duplicate" => Step::DuplicateColumn { column: a(1)?, new_name: a(2)? },
         "code" => Step::Code { names: unlist(f.get(1)?), bindings: a(2)?, result: a(3)? },
         _ => return None,

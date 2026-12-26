@@ -2011,6 +2011,8 @@ query.op.filter-date	Datumsfilter
 query.op.transform	Transformieren
 query.op.alternate-rows	Jede zweite Zeile entfernen
 query.op.keep-range	Zeilenbereich behalten
+query.op.expand-record	Datensatz erweitern
+query.op.expand-list	Liste erweitern
 query.op.duplicate-column	Spalte duplizieren
 query.op.filter-code	Zeilen filtern (im Code)
 query.op.split-code	Spalte teilen (im Code)
@@ -3046,6 +3048,8 @@ query.step-name.extracted-day	Tag extrahiert
 query.step-name.inserted-year	Jahr eingefügt
 query.step-name.inserted-month	Monat eingefügt
 query.step-name.inserted-day	Tag eingefügt
+query.step-name.expanded-record	Erweiterter Datensatz
+query.step-name.expanded-list	Erweiterte Liste
 query.step-name.duplicated-column	Spalte dupliziert
 query.step-name.removed-alternate-rows	Jede zweite Zeile entfernt
 query.step-name.kept-range	Zeilenbereich behalten

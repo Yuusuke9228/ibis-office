@@ -823,6 +823,15 @@ fn step_of(body: &str, prev: &str) -> Result<Vec<Step>, CodeError> {
                 Some(c) => Some(number(c)?),
                 None => None,
             } },
+            "Table.ExpandRecordColumn" if first && (n == 3 || n == 4) => {
+                let fields = strings(a[2])?;
+                let names = match a.get(3).map(|s| s.trim()) {
+                    None | Some("null") => fields.clone(),
+                    Some(x) => strings(x)?,
+                };
+                Step::ExpandRecord { column: unquote(a[1])?, fields, names }
+            }
+            "Table.ExpandListColumn" if first && n == 2 => Step::ExpandList { column: unquote(a[1])? },
             "Table.DuplicateColumn" if first && (n == 3 || n == 4) => Step::DuplicateColumn { column: unquote(a[1])?, new_name: unquote(a[2])? },
             "Table.ExpandTableColumn" if n == 3 || (n == 4 && !first) => {
                 // The merge written in one call, as this program writes it.
@@ -878,6 +887,7 @@ fn is_known(name: &str) -> bool {
             | "Table.RemoveRowsWithErrors" | "Table.ReplaceErrorValues" | "Table.Sort" | "Table.SplitColumn" | "Table.CombineColumns" | "Table.ReplaceValue"
             | "Table.FillDown" | "Table.FillUp" | "Table.Transpose" | "Table.ReverseRows" | "Table.TransformColumns" | "Table.Pivot" | "Table.UnpivotOtherColumns"
             | "Table.Group" | "Table.ExpandTableColumn" | "Table.Combine" | "Table.AddColumn" | "Table.AddIndexColumn" | "Table.Unpivot" | "Table.NestedJoin"
+            | "Table.ExpandRecordColumn" | "Table.ExpandListColumn"
             | "Table.AlternateRows" | "Table.Range" | "Table.DuplicateColumn"
     )
 }

@@ -478,6 +478,85 @@ pub fn register(l: &mut HashMap<&'static str, Value>) {
         types.push(ty);
         Ok(make(cols, types, rows))
     });
+    reg(l, "Table.ExpandRecordColumn", 3, 4, |it, a| {
+        let t = tbl(&a[0])?;
+        let i = find_col(&t, &as_text(&a[1])?)?;
+        let fields = names(it, &a[2])?;
+        let output = match a.get(3) {
+            None | Some(Value::Null) => fields.clone(),
+            Some(v) => names(it, v)?,
+        };
+        if fields.is_empty() || fields.len() != output.len() {
+            return Err(MError::expr("Expected one column name per record field."));
+        }
+        let mut cols = t.columns.clone();
+        cols.splice(i..=i, output);
+        if cols.len() > 16384 || cols.len().saturating_mul(t.rows.len()) > 5_000_000 {
+            return Err(MError::expr("Expanded table exceeds the cell limit."));
+        }
+        if cols.iter().collect::<std::collections::HashSet<_>>().len() != cols.len() {
+            return Err(MError::expr("Duplicate expanded column name."));
+        }
+        let mut types = t.types.clone();
+        types.splice(i..=i, fields.iter().map(|_| any_ty()));
+        let mut rows = Vec::new();
+        for r in &t.rows {
+            let mut row = r[..i].to_vec();
+            match &r[i] {
+                Value::Record(record) => {
+                    let lookup: HashMap<_, _> = record.iter().map(|(key, value)| (key, value)).collect();
+                    for field in &fields {
+                        row.push(match lookup.get(field) {
+                            Some(value) => value.force(it)?,
+                            None => Value::Null,
+                        });
+                    }
+                }
+                Value::Null => row.resize(i + fields.len(), Value::Null),
+                Value::Failed(e) => return Err((**e).clone()),
+                _ => return Err(MError::expr("Expected a record column.")),
+            }
+            row.extend_from_slice(&r[i + 1..]);
+            rows.push(row);
+        }
+        Ok(make(cols, types, rows))
+    });
+    reg(l, "Table.ExpandListColumn", 2, 2, |it, a| {
+        let t = tbl(&a[0])?;
+        let i = find_col(&t, &as_text(&a[1])?)?;
+        let mut rows = Vec::new();
+        for r in &t.rows {
+            let mut append = |item| -> Result<(), MError> {
+                if rows.len() >= 5_000_000 / t.columns.len() {
+                    return Err(MError::expr("Expanded table exceeds the cell limit."));
+                }
+                let mut row = r.clone();
+                row[i] = item;
+                rows.push(row);
+                Ok(())
+            };
+            match &r[i] {
+                Value::Null => append(Value::Null)?,
+                Value::List(items) if items.is_empty() => append(Value::Null)?,
+                Value::List(items) => {
+                    for item in items.iter() {
+                        append(item.force(it)?)?;
+                    }
+                }
+                Value::Failed(e) => return Err((**e).clone()),
+                Value::Table(inner) if inner.rows.is_empty() => append(Value::Null)?,
+                Value::Table(inner) => {
+                    for row in &inner.rows {
+                        append(row_record(inner, row))?;
+                    }
+                }
+                _ => return Err(MError::expr("Expected a list column.")),
+            }
+        }
+        let mut types = t.types.clone();
+        types[i] = any_ty();
+        Ok(make(t.columns.clone(), types, rows))
+    });
     reg(l, "Table.DuplicateColumn", 3, 4, |_, a| {
         let t = tbl(&a[0])?;
         let i = find_col(&t, &as_text(&a[1])?)?;

@@ -2000,6 +2000,8 @@ query.op.filter-date	날짜 필터
 query.op.transform	변환
 query.op.alternate-rows	행 건너뛰며 제거
 query.op.keep-range	행 범위 유지
+query.op.expand-record	레코드 확장
+query.op.expand-list	목록 확장
 query.op.duplicate-column	열 복제
 query.op.filter-code	행 필터(코드)
 query.op.split-code	열 나누기(코드)
@@ -3021,6 +3023,8 @@ query.step-name.extracted-day	추출된 일
 query.step-name.inserted-year	삽입된 연도
 query.step-name.inserted-month	삽입된 월
 query.step-name.inserted-day	삽입된 일
+query.step-name.expanded-record	확장된 레코드
+query.step-name.expanded-list	확장된 목록
 query.step-name.duplicated-column	복제된 열
 query.step-name.removed-alternate-rows	행 건너뛰며 제거됨
 query.step-name.kept-range	행 범위 유지됨

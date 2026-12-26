@@ -2011,6 +2011,8 @@ query.op.filter-date	Date Filter
 query.op.transform	Transform
 query.op.alternate-rows	Remove Alternate Rows
 query.op.keep-range	Keep Range of Rows
+query.op.expand-record	Expand Record
+query.op.expand-list	Expand List
 query.op.duplicate-column	Duplicate Column
 query.op.filter-code	Filter Rows (in code)
 query.op.split-code	Split Column (in code)
@@ -3046,6 +3048,8 @@ query.step-name.extracted-day	Extracted Day
 query.step-name.inserted-year	Inserted Year
 query.step-name.inserted-month	Inserted Month
 query.step-name.inserted-day	Inserted Day
+query.step-name.expanded-record	Expanded Record
+query.step-name.expanded-list	Expanded List
 query.step-name.duplicated-column	Duplicated Column
 query.step-name.removed-alternate-rows	Removed Alternate Rows
 query.step-name.kept-range	Kept Range of Rows

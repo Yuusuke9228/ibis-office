@@ -2022,6 +2022,8 @@ query.op.filter-date	מסנן תאריכים
 query.op.transform	טרנספורמציה
 query.op.alternate-rows	הסר שורות מתחלפות
 query.op.keep-range	שמור טווח שורות
+query.op.expand-record	הרחבת רשומה
+query.op.expand-list	הרחבת רשימה
 query.op.duplicate-column	שכפל עמודה
 query.op.filter-code	סינון שורות (בקוד)
 query.op.split-code	פיצול עמודה (בקוד)
@@ -3071,6 +3073,8 @@ query.step-name.extracted-day	יום חולץ
 query.step-name.inserted-year	שנה הוכנסה
 query.step-name.inserted-month	חודש הוכנס
 query.step-name.inserted-day	יום הוכנס
+query.step-name.expanded-record	רשומה מורחבת
+query.step-name.expanded-list	רשימה מורחבת
 query.step-name.duplicated-column	עמודה משוכפלת
 query.step-name.removed-alternate-rows	שורות מתחלפות הוסרו
 query.step-name.kept-range	טווח שורות נשמר

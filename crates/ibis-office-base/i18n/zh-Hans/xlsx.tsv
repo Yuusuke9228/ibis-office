@@ -2000,6 +2000,8 @@ query.op.filter-date	日期筛选
 query.op.transform	转换
 query.op.alternate-rows	删除间隔行
 query.op.keep-range	保留行的范围
+query.op.expand-record	展开记录
+query.op.expand-list	展开列表
 query.op.duplicate-column	重复列
 query.op.filter-code	筛选行（代码）
 query.op.split-code	拆分列（代码）
@@ -3021,6 +3023,8 @@ query.step-name.extracted-day	提取的日
 query.step-name.inserted-year	插入的年份
 query.step-name.inserted-month	插入的月份
 query.step-name.inserted-day	插入的日
+query.step-name.expanded-record	已展开的记录
+query.step-name.expanded-list	已展开的列表
 query.step-name.duplicated-column	复制的列
 query.step-name.removed-alternate-rows	删除的间隔行
 query.step-name.kept-range	保留的行范围

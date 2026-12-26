@@ -2011,6 +2011,8 @@ query.op.filter-date	Filtro de fecha
 query.op.transform	Transformar
 query.op.alternate-rows	Quitar filas alternas
 query.op.keep-range	Conservar un intervalo de filas
+query.op.expand-record	Expandir registro
+query.op.expand-list	Expandir lista
 query.op.duplicate-column	Duplicar columna
 query.op.filter-code	Filtrar filas (en código)
 query.op.split-code	Dividir columna (en código)
@@ -3046,6 +3048,8 @@ query.step-name.extracted-day	Día extraído
 query.step-name.inserted-year	Año insertado
 query.step-name.inserted-month	Mes insertado
 query.step-name.inserted-day	Día insertado
+query.step-name.expanded-record	Registro expandido
+query.step-name.expanded-list	Lista expandida
 query.step-name.duplicated-column	Columna duplicada
 query.step-name.removed-alternate-rows	Filas alternas quitadas
 query.step-name.kept-range	Intervalo de filas conservado

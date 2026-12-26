@@ -295,6 +295,84 @@ impl<'de> serde::Deserialize<'de> for Fields<'de> {
     }
 }
 
+pub(super) fn expand_record(t: &mut QTable, column: &str, fields: &[String], names: &[String]) -> Result<(), String> {
+    let i = t.need(column)?;
+    let width = (t.columns.len() - 1).saturating_add(names.len());
+    if fields.is_empty() || fields.len() != names.len() || width > MAX_COLUMNS || width.saturating_mul(t.rows.len()) > MAX_CELLS {
+        return Err("Invalid record expansion size".into());
+    }
+    let mut used: std::collections::HashSet<_> = t.columns.iter().map(|c| &c.name).collect();
+    used.remove(&t.columns[i].name);
+    if names.iter().any(|name| name.is_empty() || exceeds_text_limit(name) || !used.insert(name)) {
+        return Err("Invalid or duplicate expanded column".into());
+    }
+    let mut wanted = HashMap::new();
+    for (index, key) in fields.iter().enumerate() {
+        if wanted.insert(key.as_str(), index).is_some() {
+            return Err("Duplicate record field".into());
+        }
+    }
+    for row in &mut t.rows {
+        let mut values = vec![CellValue::Empty; fields.len()];
+        match &row[i] {
+            CellValue::Empty => {}
+            CellValue::Text(text) => {
+                let record = serde_json::from_str::<Fields>(text).map_err(|_| "Expected a record")?;
+                for (key, raw) in record.0 {
+                    if let Some(&index) = wanted.get(key.as_str()) {
+                        values[index] = cell(raw)?.0;
+                    }
+                }
+            }
+            _ => return Err("Expected a record".into()),
+        }
+        row.splice(i..=i, values);
+    }
+    t.columns.splice(i..=i, names.iter().map(|name| QColumn { name: name.clone(), ty: QType::Any }));
+    Ok(())
+}
+
+pub(super) fn expand_list(t: &mut QTable, column: &str) -> Result<(), String> {
+    let i = t.need(column)?;
+    let limit = MAX_DATA_ROWS.min(MAX_CELLS / t.columns.len());
+    let mut rows = Vec::new();
+    let mut text_bytes = 0usize;
+    for row in &t.rows {
+        let sibling_bytes: usize = row.iter().enumerate().filter_map(|(j, v)| match v {
+            CellValue::Text(s) if j != i => Some(s.len()),
+            _ => None,
+        }).sum();
+        let mut append = |value: CellValue| -> Result<(), String> {
+            text_bytes = text_bytes.saturating_add(sibling_bytes);
+            if rows.len() >= limit || text_bytes > MAX_SOURCE_BYTES {
+                return Err("List expansion exceeds the table size limit".into());
+            }
+            let mut out = row[..i].to_vec();
+            out.push(value);
+            out.extend_from_slice(&row[i + 1..]);
+            rows.push(out);
+            Ok(())
+        };
+        match &row[i] {
+            CellValue::Empty => append(CellValue::Empty)?,
+            CellValue::Text(text) if !exceeds_text_limit(text) => {
+                let items: Vec<&RawValue> = serde_json::from_str(text).map_err(|_| "Expected a list")?;
+                // Excel 16.0 retains sibling cells for an empty list.
+                if items.is_empty() {
+                    append(CellValue::Empty)?;
+                }
+                for raw in items {
+                    append(cell(raw)?.0)?;
+                }
+            }
+            _ => return Err("Expected a list".into()),
+        }
+    }
+    t.columns[i].ty = QType::Any;
+    t.rows = rows;
+    Ok(())
+}
+
 fn cell(raw: &RawValue) -> Result<(CellValue, Option<QType>), String> {
     let text = raw.get();
     if text.starts_with(['[', '{']) {

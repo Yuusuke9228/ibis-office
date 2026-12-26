@@ -2000,6 +2000,8 @@ query.op.filter-date	日期篩選
 query.op.transform	轉換
 query.op.alternate-rows	移除間隔列
 query.op.keep-range	保留列範圍
+query.op.expand-record	展開記錄
+query.op.expand-list	展開清單
 query.op.duplicate-column	複製欄
 query.op.filter-code	篩選列 (以程式碼)
 query.op.split-code	分割欄 (以程式碼)
@@ -3021,6 +3023,8 @@ query.step-name.extracted-day	已擷取日
 query.step-name.inserted-year	已插入年
 query.step-name.inserted-month	已插入月
 query.step-name.inserted-day	已插入日
+query.step-name.expanded-record	已展開的記錄
+query.step-name.expanded-list	已展開的清單
 query.step-name.duplicated-column	已複製欄
 query.step-name.removed-alternate-rows	已移除間隔列
 query.step-name.kept-range	已保留列範圍

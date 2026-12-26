@@ -2022,6 +2022,8 @@ query.op.filter-date	Filtr daty
 query.op.transform	Przekształć
 query.op.alternate-rows	Usuń naprzemienne wiersze
 query.op.keep-range	Zachowaj zakres wierszy
+query.op.expand-record	Rozwiń rekord
+query.op.expand-list	Rozwiń listę
 query.op.duplicate-column	Duplikuj kolumnę
 query.op.filter-code	Filtruj wiersze (w kodzie)
 query.op.split-code	Podziel kolumnę (w kodzie)
@@ -3059,6 +3061,8 @@ query.step-name.extracted-day	Wyodrębniono dzień
 query.step-name.inserted-year	Wstawiono rok
 query.step-name.inserted-month	Wstawiono miesiąc
 query.step-name.inserted-day	Wstawiono dzień
+query.step-name.expanded-record	Rozwinięty rekord
+query.step-name.expanded-list	Rozwinięta lista
 query.step-name.duplicated-column	Zduplikowano kolumnę
 query.step-name.removed-alternate-rows	Usunięto naprzemienne wiersze
 query.step-name.kept-range	Zachowano zakres wierszy

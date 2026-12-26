@@ -2022,6 +2022,8 @@ query.op.filter-date	Фильтр по дате
 query.op.transform	Преобразование
 query.op.alternate-rows	Удалить чередующиеся строки
 query.op.keep-range	Оставить диапазон строк
+query.op.expand-record	Развернуть запись
+query.op.expand-list	Развернуть список
 query.op.duplicate-column	Дублировать столбец
 query.op.filter-code	Фильтровать строки (в коде)
 query.op.split-code	Разделить столбец (в коде)
@@ -3071,6 +3073,8 @@ query.step-name.extracted-day	Извлечен день
 query.step-name.inserted-year	Вставлен год
 query.step-name.inserted-month	Вставлен месяц
 query.step-name.inserted-day	Вставлен день
+query.step-name.expanded-record	Развернутая запись
+query.step-name.expanded-list	Развернутый список
 query.step-name.duplicated-column	Столбец продублирован
 query.step-name.removed-alternate-rows	Удалены чередующиеся строки
 query.step-name.kept-range	Оставлен диапазон строк

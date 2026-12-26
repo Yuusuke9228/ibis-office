@@ -2000,6 +2000,8 @@ query.op.filter-date	Filter Tanggal
 query.op.transform	Transformasi
 query.op.alternate-rows	Hapus Baris Selang-seling
 query.op.keep-range	Simpan Rentang Baris
+query.op.expand-record	Perluas rekaman
+query.op.expand-list	Perluas daftar
 query.op.duplicate-column	Duplikat Kolom
 query.op.filter-code	Filter Baris (dalam kode)
 query.op.split-code	Pisah Kolom (dalam kode)
@@ -3021,6 +3023,8 @@ query.step-name.extracted-day	Hari Diambil
 query.step-name.inserted-year	Tahun Disisipkan
 query.step-name.inserted-month	Bulan Disisipkan
 query.step-name.inserted-day	Hari Disisipkan
+query.step-name.expanded-record	Rekaman diperluas
+query.step-name.expanded-list	Daftar diperluas
 query.step-name.duplicated-column	Kolom Diduplikasi
 query.step-name.removed-alternate-rows	Baris Selang-seling Dihapus
 query.step-name.kept-range	Rentang Baris Disimpan

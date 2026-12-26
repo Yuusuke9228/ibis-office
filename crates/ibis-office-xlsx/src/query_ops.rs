@@ -55,6 +55,8 @@ pub(crate) enum QOp {
     Transform,
     AlternateRows,
     KeepRange,
+    ExpandRecord,
+    ExpandList,
     DuplicateColumn,
     /// A step the code writes that no form edits (its name is shown in the list; the 詳細エディター edits it).
     FilterCode,
@@ -95,6 +97,8 @@ pub(crate) const TABS: [(&str, &[QOp]); 4] = [
         "query.tab.transform",
         &[
             QOp::Split,
+            QOp::ExpandRecord,
+            QOp::ExpandList,
             QOp::MergeColumns,
             QOp::Replace,
             QOp::ReplaceNull,
@@ -261,6 +265,8 @@ impl QOp {
             Self::Transform => "transform",
             Self::AlternateRows => "alternate-rows",
             Self::KeepRange => "keep-range",
+            Self::ExpandRecord => "expand-record",
+            Self::ExpandList => "expand-list",
             Self::DuplicateColumn => "duplicate-column",
             Self::FilterCode => "filter-code",
             Self::SplitCode => "split-code",
@@ -284,6 +290,8 @@ impl QOp {
             Self::Transform => vec![text("column"), choice("function", &FUNCTIONS), text("value")],
             Self::AlternateRows => vec![text("offset"), text("skip"), text("take")],
             Self::KeepRange => vec![text("first-row"), text("count")],
+            Self::ExpandRecord => vec![text("column"), text("columns"), text("to")],
+            Self::ExpandList => vec![text("column")],
             Self::DuplicateColumn => vec![text("column"), text("new-name")],
             Self::KeepTop | Self::KeepBottom | Self::RemoveTop | Self::RemoveBottom => vec![text("count")],
             Self::ReplaceErrors => vec![text("columns"), text("with")],
@@ -437,6 +445,15 @@ pub(crate) fn build(op: QOp, v: &Values) -> Result<Step, String> {
             };
             Step::KeepRange { offset: first - 1, count }
         }
+        QOp::ExpandRecord => {
+            let fields = columns("columns")?;
+            let names = if get(v, "to").trim().is_empty() { fields.clone() } else { columns("to")? };
+            if fields.len() != names.len() {
+                return Err("to".into());
+            }
+            Step::ExpandRecord { column: need(v, "column", "column")?, fields, names }
+        }
+        QOp::ExpandList => Step::ExpandList { column: need(v, "column", "column")? },
         QOp::DuplicateColumn => Step::DuplicateColumn { column: need(v, "column", "column")?, new_name: need(v, "new-name", "new-name")? },
         // These are not made by a form.
         QOp::FilterCode | QOp::SplitCode | QOp::MissingField | QOp::GroupLocal | QOp::MCode => return Err("column".into()),
@@ -642,6 +659,16 @@ pub(crate) fn values_of(step: &Step) -> (QOp, Values) {
             set("count", count.map(|c| c.to_string()).unwrap_or_default());
             QOp::KeepRange
         }
+        Step::ExpandRecord { column, fields, names } => {
+            set("column", column.clone());
+            set("columns", join(fields));
+            set("to", join(names));
+            QOp::ExpandRecord
+        }
+        Step::ExpandList { column } => {
+            set("column", column.clone());
+            QOp::ExpandList
+        }
         Step::DuplicateColumn { column, new_name } => {
             set("column", column.clone());
             set("new-name", new_name.clone());
@@ -818,6 +845,30 @@ pub(crate) fn values_of(step: &Step) -> (QOp, Values) {
 pub(crate) fn defaults(op: QOp, selected: &[String], table: &QTable) -> Values {
     let mut v = Values::new();
     let first = selected.first().cloned().or_else(|| table.columns.first().map(|c| c.name.clone())).unwrap_or_default();
+    if op == QOp::ExpandRecord {
+        // Sample only the preview. Leave lists editable for sparse records.
+        let mut fields = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(i) = table.column_index(&first) {
+            for row in table.rows.iter().take(100) {
+                let Some(ibis_calc::CellValue::Text(json)) = row.get(i) else { continue };
+                if let Ok(serde_json::Value::Object(record)) = serde_json::from_str(json) {
+                    for name in record.keys() {
+                        if name.trim().is_empty() || name.trim() != name || name.contains([',', '、']) {
+                            continue;
+                        }
+                        if fields.len() < 256 && seen.insert(name.clone()) {
+                            fields.push(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        v.insert("column".into(), first.clone());
+        v.insert("columns".into(), join(&fields));
+        v.insert("to".into(), join(&fields.iter().map(|key| format!("{first}.{key}")).collect::<Vec<_>>()));
+        return v;
+    }
     for f in op.fields() {
         let value = match (f.id, f.kind) {
             ("columns", _) | ("left-keys", _) => join(selected),
@@ -865,6 +916,15 @@ mod tests {
     use ibis_doc_model::query::{QTable, Step};
 
     #[test]
+    fn suggest_sparse_record_fields_with_a_prefix() {
+        let t = ibis_doc_model::query::records_from_array(br#"[{"id":1,"data":null},{"data":{"id":2}},{"data":{"city":"Tokyo"}}]"#, None).unwrap();
+        let v = defaults(QOp::ExpandRecord, &["data".into()], &t);
+        assert_eq!(build(QOp::ExpandRecord, &v).unwrap(), Step::ExpandRecord {
+            column: "data".into(), fields: vec!["id".into(), "city".into()], names: vec!["data.id".into(), "data.city".into()],
+        });
+    }
+
+    #[test]
     fn every_operation_builds_the_step_it_started_with() {
         let table = QTable::from_rows(vec!["a".into(), "b".into(), "c".into()], vec![]);
         let selected = vec!["a".to_string(), "b".to_string()];
@@ -873,7 +933,7 @@ mod tests {
             for &op in ops {
                 let mut v = defaults(op, &selected, &table);
                 // Fill what the defaults leave empty.
-                for (k, value) in [("find", "x"), ("first-row", "1"), ("formula", "[a] + 1"), ("right", "T2"), ("right-keys", "a, b"), ("expand", "c"), ("other", "T2"), ("name2", ""), ("with", "0"), ("value", "1"), ("to", "z, y"), ("new-name", "N"), ("attribute-name", "A"), ("value-name", "V"), ("column1", "c")] {
+                for (k, value) in [("columns", "a, b"), ("find", "x"), ("first-row", "1"), ("formula", "[a] + 1"), ("right", "T2"), ("right-keys", "a, b"), ("expand", "c"), ("other", "T2"), ("name2", ""), ("with", "0"), ("value", "1"), ("to", "z, y"), ("new-name", "N"), ("attribute-name", "A"), ("value-name", "V"), ("column1", "c")] {
                     if v.get(k).is_none_or(String::is_empty) && op.fields().iter().any(|f| f.id == k) {
                         v.insert(k.into(), value.into());
                     }
@@ -886,7 +946,7 @@ mod tests {
                 seen += 1;
             }
         }
-        assert_eq!(seen, 43);
+        assert_eq!(seen, 45);
         assert!(matches!(build(QOp::SelectColumns, &defaults(QOp::SelectColumns, &[], &table)), Err(e) if e == "columns"));
         // Several columns are renamed in one step, the old and the new names in the same order; a different number is refused.
         let mut rename = defaults(QOp::Rename, &selected, &table);

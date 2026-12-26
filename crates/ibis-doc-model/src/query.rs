@@ -464,6 +464,10 @@ pub enum Step {
     AlternateRows { offset: usize, skip: usize, take: usize },
     /// The rows from `offset` (0 = the first), `count` of them or all the rest (`Table.Range`).
     KeepRange { offset: usize, count: Option<usize> },
+    /// Project named fields of a nested JSON record in place.
+    ExpandRecord { column: String, fields: Vec<String>, names: Vec<String> },
+    /// Repeat sibling cells for each element of a nested JSON list.
+    ExpandList { column: String },
     /// A copy of a column, put after the others (`Table.DuplicateColumn`).
     DuplicateColumn { column: String, new_name: String },
     /// M the screen's steps cannot hold (K0039): the rest of the code from the first binding that is not one of the steps above, kept as
@@ -1189,6 +1193,8 @@ impl Step {
                 let to = count.map_or(t.rows.len(), |c| from.saturating_add(c).min(t.rows.len()));
                 t.rows = t.rows[from..to].to_vec();
             }
+            Step::ExpandRecord { column, fields, names } => json_lines_source::expand_record(&mut t, column, fields, names)?,
+            Step::ExpandList { column } => json_lines_source::expand_list(&mut t, column)?,
             Step::DuplicateColumn { column, new_name } => {
                 let i = t.need(column)?;
                 if t.column_index(new_name).is_some() {

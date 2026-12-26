@@ -2000,6 +2000,8 @@ query.op.filter-date	Bộ lọc Ngày
 query.op.transform	Biến đổi
 query.op.alternate-rows	Xóa Hàng Xen kẽ
 query.op.keep-range	Giữ Khoảng Hàng
+query.op.expand-record	Mở rộng bản ghi
+query.op.expand-list	Mở rộng danh sách
 query.op.duplicate-column	Nhân bản Cột
 query.op.filter-code	Lọc Hàng (trong mã)
 query.op.split-code	Tách Cột (trong mã)
@@ -3021,6 +3023,8 @@ query.step-name.extracted-day	Đã trích Ngày
 query.step-name.inserted-year	Đã chèn Năm
 query.step-name.inserted-month	Đã chèn Tháng
 query.step-name.inserted-day	Đã chèn Ngày
+query.step-name.expanded-record	Bản ghi đã mở rộng
+query.step-name.expanded-list	Danh sách đã mở rộng
 query.step-name.duplicated-column	Đã nhân bản Cột
 query.step-name.removed-alternate-rows	Đã xóa Hàng Xen kẽ
 query.step-name.kept-range	Đã giữ Khoảng Hàng

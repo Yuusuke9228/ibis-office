@@ -2011,6 +2011,8 @@ query.op.filter-date	Datumfilter
 query.op.transform	Transformeren
 query.op.alternate-rows	Om de andere rij verwijderen
 query.op.keep-range	Bereik van rijen behouden
+query.op.expand-record	Record uitvouwen
+query.op.expand-list	Lijst uitvouwen
 query.op.duplicate-column	Kolom dupliceren
 query.op.filter-code	Rijen filteren (in code)
 query.op.split-code	Kolom splitsen (in code)
@@ -3046,6 +3048,8 @@ query.step-name.extracted-day	Dag geëxtraheerd
 query.step-name.inserted-year	Jaar ingevoegd
 query.step-name.inserted-month	Maand ingevoegd
 query.step-name.inserted-day	Dag ingevoegd
+query.step-name.expanded-record	Uitgevouwen record
+query.step-name.expanded-list	Uitgevouwen lijst
 query.step-name.duplicated-column	Kolom gedupliceerd
 query.step-name.removed-alternate-rows	Om de andere rij verwijderd
 query.step-name.kept-range	Rijbereik behouden

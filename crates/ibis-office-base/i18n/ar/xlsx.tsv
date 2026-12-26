@@ -2055,6 +2055,8 @@ query.op.filter-date	مرشح التاريخ
 query.op.transform	تحويل
 query.op.alternate-rows	إزالة الصفوف المتبادلة
 query.op.keep-range	الاحتفاظ بنطاق من الصفوف
+query.op.expand-record	توسيع السجل
+query.op.expand-list	توسيع القائمة
 query.op.duplicate-column	تكرار العمود
 query.op.filter-code	تصفية الصفوف (في الكود)
 query.op.split-code	تقسيم العمود (في الكود)
@@ -3146,6 +3148,8 @@ query.step-name.extracted-day	تم استخراج اليوم
 query.step-name.inserted-year	تم إدراج السنة
 query.step-name.inserted-month	تم إدراج الشهر
 query.step-name.inserted-day	تم إدراج اليوم
+query.step-name.expanded-record	سجل موسع
+query.step-name.expanded-list	قائمة موسعة
 query.step-name.duplicated-column	عمود مكرر
 query.step-name.removed-alternate-rows	تمت إزالة الصفوف المتناوبة
 query.step-name.kept-range	تم الاحتفاظ بنطاق الصفوف

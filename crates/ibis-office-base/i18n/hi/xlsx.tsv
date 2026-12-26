@@ -2011,6 +2011,8 @@ query.op.filter-date	दिनांक फ़िल्टर
 query.op.transform	बदलें
 query.op.alternate-rows	वैकल्पिक पंक्तियाँ हटाएँ
 query.op.keep-range	पंक्तियों की सीमा रखें
+query.op.expand-record	रिकॉर्ड विस्तृत करें
+query.op.expand-list	सूची विस्तृत करें
 query.op.duplicate-column	कॉलम की प्रतिलिपि बनाएँ
 query.op.filter-code	पंक्तियाँ फ़िल्टर करें (कोड में)
 query.op.split-code	कॉलम विभाजित करें (कोड में)
@@ -3046,6 +3048,8 @@ query.step-name.extracted-day	निकाला गया दिन
 query.step-name.inserted-year	जोड़ा गया वर्ष
 query.step-name.inserted-month	जोड़ा गया महीना
 query.step-name.inserted-day	जोड़ा गया दिन
+query.step-name.expanded-record	विस्तृत रिकॉर्ड
+query.step-name.expanded-list	विस्तृत सूची
 query.step-name.duplicated-column	कॉलम की प्रतिलिपि बनाई गई
 query.step-name.removed-alternate-rows	वैकल्पिक पंक्तियाँ हटाई गईं
 query.step-name.kept-range	पंक्तियों की सीमा रखी गई

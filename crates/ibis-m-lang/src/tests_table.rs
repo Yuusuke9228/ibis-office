@@ -194,3 +194,19 @@ fn workbook_source() {
     let v = it.run("let Source = Excel.CurrentWorkbook(){[Name=\"T\"]}[Content] in Table.RowCount(Source)").unwrap();
     assert!(matches!(v, Value::Number(n) if n == 2.0));
 }
+
+#[test]
+fn expand_nested_lists_and_records() {
+    let source = r#"Table.FromRecords({[id=1,items={[a=1,b=2],[a=3]}],[id=2,items={}],[id=3,items=null]})"#;
+    let lists = format!(r#"Table.ExpandListColumn({source},"items")"#);
+    assert_eq!(rows(&format!(r#"Table.ExpandRecordColumn({lists},"items",{{"b","a"}},{{"price","qty"}})"#)), "id,price,qty | 1,2,1 | 1,null,3 | 2,null,null | 3,null,null");
+    for bad in [r#"Table.ExpandRecordColumn(Table.FromRecords({[id=1,x=[id=3]]}),"x",{"id"})"#, r#"Table.ExpandListColumn(Table.FromRecords({[id=1]}),"id")"#] {
+        assert!(rows(bad).starts_with("ERR "));
+    }
+}
+
+#[test]
+fn nested_tables_and_lists_keep_empty_rows_like_excel() {
+    assert_eq!(rows(r##"let Source=Table.FromRecords({[id=1,x=#table({"a"},{{7},{8}}),tag="A"],[id=2,x=#table({"a"},{}),tag="B"],[id=3,x={},tag="C"]}), Lines=Table.ExpandListColumn(Source,"x"), Result=Table.ExpandRecordColumn(Lines,"x",{"a"}) in Result"##), "id,a,tag | 1,7,A | 1,8,A | 2,null,B | 3,null,C");
+    assert_eq!(rows(r##"let Source=Table.FromRecords({[id=1,items={[a=1,b=2],[a=3]}],[id=2,items={}],[id=3,items=null]}), Lines=Table.ExpandListColumn(Source,"items"), Result=Table.ExpandRecordColumn(Lines,"items",{"b","a"},{"price","qty"}) in Result"##), "id,price,qty | 1,2,1 | 1,null,3 | 2,null,null | 3,null,null");
+}
