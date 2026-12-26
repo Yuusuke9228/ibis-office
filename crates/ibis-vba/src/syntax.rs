@@ -374,9 +374,11 @@ pub(crate) enum InputMode {
     Output,
     Append,
     Binary,
+    BinaryDefault,
     BinaryOutput,
     BinaryReadWrite,
     Random,
+    RandomDefault,
     RandomOutput,
     RandomReadWrite,
 }
@@ -2652,6 +2654,12 @@ impl<'a> Parser<'a> {
                         return Err(self.error("Open For Input only supports Access Read"));
                     }
                     _ => return Err(self.error("Unsupported access for this file mode")),
+                };
+            } else {
+                mode = match mode {
+                    InputMode::Binary => InputMode::BinaryDefault,
+                    InputMode::Random => InputMode::RandomDefault,
+                    other => other,
                 };
             }
             self.eat_word("Shared");

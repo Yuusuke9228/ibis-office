@@ -278,6 +278,17 @@ pub(crate) fn create_file_output(
         .map_err(|e| HostError::new(75, format!("Path/File access error: {e}")))
 }
 
+pub(crate) fn open_file_update(config: &SandboxConfig, path: &str, readable: bool) -> Result<File, HostError> {
+    let resolved = resolve_sandbox_file(config, path, true)?;
+    OpenOptions::new()
+        .read(readable)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(resolved)
+        .map_err(|e| HostError::new(75, format!("Path/File access error: {e}")))
+}
+
 pub(crate) fn append_file_output(config: &SandboxConfig, path: &str) -> Result<File, HostError> {
     let resolved = resolve_sandbox_file(config, path, true)?;
     OpenOptions::new()

@@ -274,6 +274,11 @@ pub trait Host {
         Err(HostError::new(70, "Permission denied"))
     }
 
+    /// Open Binary or Random for updates without truncating existing records.
+    fn open_file_update(&mut self, _path: &str, _readable: bool) -> Result<std::fs::File, HostError> {
+        Err(HostError::new(70, "Permission denied"))
+    }
+
     /// Open a sequential output stream positioned at the end of an approved file.
     fn append_file_output(&mut self, _path: &str) -> Result<std::fs::File, HostError> {
         Err(HostError::new(70, "Permission denied"))

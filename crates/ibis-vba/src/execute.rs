@@ -12001,15 +12001,16 @@ impl Run<'_> {
                 if self.file_mode(number).is_ok() {
                     return Err(self.fail(55, "File already open"));
                 }
-                let readable = matches!(mode, InputMode::BinaryReadWrite | InputMode::RandomReadWrite);
+                let implicit = matches!(mode, InputMode::BinaryDefault | InputMode::RandomDefault);
+                let readable = implicit || matches!(mode, InputMode::BinaryReadWrite | InputMode::RandomReadWrite);
                 let writing = readable || matches!(mode, InputMode::Output | InputMode::Append | InputMode::BinaryOutput | InputMode::RandomOutput);
                 let length = record_length.as_ref().map(|expression| self.evaluate(scope, expression)).transpose()?;
                 let mode = match mode {
                     InputMode::Sequential => OpenFileMode::Sequential,
                     InputMode::Output => OpenFileMode::Output,
                     InputMode::Append => OpenFileMode::Append,
-                    InputMode::Binary | InputMode::BinaryOutput | InputMode::BinaryReadWrite => OpenFileMode::Binary,
-                    InputMode::Random | InputMode::RandomOutput | InputMode::RandomReadWrite => {
+                    InputMode::BinaryDefault | InputMode::Binary | InputMode::BinaryOutput | InputMode::BinaryReadWrite => OpenFileMode::Binary,
+                    InputMode::RandomDefault | InputMode::Random | InputMode::RandomOutput | InputMode::RandomReadWrite => {
                         let length = self.file_position(length.unwrap_or(Value::Long(128)))?;
                         if length > 32767 {
                             return Err(self.fault(binary_input::BAD_RECORD));
@@ -12018,18 +12019,29 @@ impl Run<'_> {
                     }
                 };
                 if writing {
-                    let (writer, position) = if matches!(mode, OpenFileMode::Append) {
-                        let writer = self.host.append_file_output(&path).map_err(|error| self.host_error(error))?;
-                        let length = writer.metadata().map_err(|_| self.fail(57, "Device I/O error"))?.len();
-                        if length > u64::from(MAX_FILE_OUTPUT) {
-                            return Err(self.fail(6, "VBA append file exceeds the output limit"));
-                        }
-                        (writer, length as u32)
-                    } else {
-                        (self.host.create_file_output(&path, readable).map_err(|error| self.host_error(error))?, 0)
+                    let writer = match mode {
+                        OpenFileMode::Append => self.host.append_file_output(&path),
+                        OpenFileMode::Binary | OpenFileMode::Random(_) => self.host.open_file_update(&path, readable),
+                        _ => self.host.create_file_output(&path, readable),
                     };
+                    let writer = match writer {
+                        Ok(writer) => writer,
+                        // A read-only host can still satisfy Open without an Access clause.
+                        Err(error) if implicit && matches!(error.number, 70 | 75) => {
+                            let input = self.host.open_sequential_input(&path).map_err(|e| self.host_error(e))?;
+                            self.sessions[0].input_files.insert(number, OpenInputFile { path, input, mode });
+                            return Ok(Flow::Continue);
+                        }
+                        Err(error) => return Err(self.host_error(error)),
+                    };
+                    let length = writer.metadata().map_err(|_| self.fail(57, "Device I/O error"))?.len();
+                    if length > u64::from(MAX_FILE_OUTPUT) {
+                        return Err(self.fail(6, "VBA file exceeds the output limit"));
+                    }
+                    let count = length as u32;
+                    let position = if matches!(mode, OpenFileMode::Append) { count } else { 0 };
                     self.sessions[0].output_files.insert(number, OpenOutputFile {
-                        path, writer, count: position, width: 0, column: 0, mode, readable, position,
+                        path, writer, count, width: 0, column: 0, mode, readable, position,
                     });
                     return Ok(Flow::Continue);
                 }

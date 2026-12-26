@@ -3040,6 +3040,10 @@ impl Host for ExcelHost {
         sandbox::create_file_output(&self.sandbox_config, path, readable)
     }
 
+    fn open_file_update(&mut self, path: &str, readable: bool) -> Result<std::fs::File, HostError> {
+        sandbox::open_file_update(&self.sandbox_config, path, readable)
+    }
+
     fn append_file_output(&mut self, path: &str) -> Result<std::fs::File, HostError> {
         sandbox::append_file_output(&self.sandbox_config, path)
     }
@@ -5708,4 +5712,53 @@ fn curdir_exposes_only_the_workbook_folder() {
     if actual.as_bytes().get(1) == Some(&b':') {
         assert_eq!(host.current_directory(Some(&actual[..1])).unwrap(), actual);
     }
+}
+
+#[test]
+fn binary_and_random_updates_preserve_untouched_bytes() {
+    let dir = std::env::temp_dir().join(format!("ibis-update-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("records.dat");
+    let mut host = ExcelHost::new(WorkbookSnapshot::default(), SandboxConfig {
+        workbook_path: Some(dir.join("book.xlsm").to_string_lossy().into_owned()),
+        ..Default::default()
+    }, IbisVbaHostVtable::none());
+    let mut module = ibis_vba::parse_module(r#"Function UpdateRecords()
+    Dim n As Integer
+    Open "records.dat" For Binary Access Read Write As #1
+    UpdateRecords = LOF(1) & ":" & Seek(1)
+    Get #1, 1, n
+    UpdateRecords = UpdateRecords & ":" & n
+    n = 42
+    Put #1, 3, n
+    Close #1
+    Open "records.dat" For Random Access Write As #2 Len = 2
+    n = 63
+    Put #2, 3, n
+    UpdateRecords = UpdateRecords & ":" & LOF(2)
+    Close #2
+End Function"#).unwrap().load().unwrap();
+    std::fs::write(&file, [7,0,8,0,9,0,10,0]).unwrap();
+    let result = module.invoke_with_host("UpdateRecords", &[], &mut host).unwrap();
+    assert_eq!(result.value.text(), "8:1:7:8");
+    assert_eq!(std::fs::read(&file).unwrap(), [7,0,42,0,63,0,10,0]);
+    host.sandbox_config.read_only = true;
+    assert!(module.invoke_with_host("UpdateRecords", &[], &mut host).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), [7,0,42,0,63,0,10,0]);
+    let mut implicit = ibis_vba::parse_module(r#"Function ChangeFirst()
+    Dim n As Integer
+    Open "records.dat" For Binary As #1
+    Get #1, 1, n
+    ChangeFirst = n
+    Close #1
+    Open "records.dat" As #2 Len = 2
+    n = 11
+    Put #2, 1, n
+    Close #2
+End Function"#).unwrap().load().unwrap();
+    host.sandbox_config.read_only = false;
+    assert_eq!(implicit.invoke_with_host("ChangeFirst", &[], &mut host).unwrap().value.text(), "7");
+    assert_eq!(std::fs::read(&file).unwrap(), [11,0,42,0,63,0,10,0]);
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }

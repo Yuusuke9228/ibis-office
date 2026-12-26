@@ -710,3 +710,23 @@ sqlserver_odbc_sales_output each passed with SQL Server and Driver 17.
 approved_database, write_transaction and native_sql_transaction passed
 on isolated LocalDB. mysql_odbc_sales and unsigned_odbc_metadata_and_values
 passed on both MySQL ODBC 8.0 ANSI and Unicode against MariaDB 10.11.20.
+
+### Binary file updates and parameter regression
+
+Open for Binary and Random must preserve untouched bytes. For explicit access
+and default access, Excel returned 8:1:7:8 and 07-00-2A-00-3F-00-0A-00 after
+updating two records. See scripts/compare-vba-file-update-252.ps1 and
+binary_and_random_updates_preserve_untouched_bytes. COM ran the VBA in
+disposable workbooks. Both PowerShell files passed the Windows parser.
+No execution policy was changed. Filesystem checks still apply. A host
+without update permission may provide read access for implicit opens.
+
+The Windows runtime suite passed all 36 distinct tests (27 default, 9
+explicit fixture tests). Both SQL Server drivers passed #IbisWidths and
+#IbisTimes. The server used decimal(20,0) to transport the unsigned 64-bit
+boundary. The two MySQL drivers queried actual MariaDB unsigned columns.
+These do not establish universal driver support. Temporary user DSNs were
+removed. macOS passed 435 ibis-vba tests, 32 runtime tests including ODBC
+and 232 XLSX library tests (229 default plus three explicit fixtures).
+The XMLA proxy obtained 14, 18 and 32 from the private Windows Excel model.
+No independent SSAS server was involved.
