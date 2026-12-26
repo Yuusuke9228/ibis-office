@@ -35,6 +35,15 @@ class SqlExcelProbe {
                 dynamic third = second.NextRecordset(out count);
                 if (!third.EOF || third.NextRecordset(out count) != null) throw new Exception("Empty result or end");
                 Console.WriteLine("PASS NextRecordset 40 32 empty end");
+                dynamic batch=c.Execute("UPDATE #Sales SET Amount=Amount WHERE Team='North'; SELECT 22 AS Value; SELECT 33 AS Value",out count,1);
+                if (Convert.ToInt32(count)!=2 || batch.State!=0) throw new Exception("DML count/state");
+                foreach (int expected in new[]{22,33}) {
+                    batch=batch.NextRecordset(out count);
+                    if (Convert.ToInt32(count)!=-1 || batch.State!=1 || batch.Fields[0].Value!=expected)
+                        throw new Exception("DML continuation");
+                }
+                if (batch.NextRecordset(out count)!=null) throw new Exception("Expected end of batch");
+                Console.WriteLine("PASS DML 2 closed 22 33 end");
                 Console.WriteLine("PASS Excel "+x.Version+" build "+x.Build+" B2="+cell.Value2);
             } finally {
                 if (book != null) book.Close(false);

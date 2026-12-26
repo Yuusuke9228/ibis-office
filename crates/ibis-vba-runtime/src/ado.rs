@@ -174,6 +174,7 @@ pub(crate) struct Cursor {
     pub owner: Option<usize>,
     pub static_cursor: bool,
     pub next: Option<Box<Cursor>>,
+    pub affected: Option<i32>,
 }
 impl Cursor {
     pub fn query(
@@ -257,6 +258,7 @@ impl Cursor {
             owner,
             static_cursor,
             next: None,
+            affected: None,
         })
     }
 }
@@ -353,10 +355,12 @@ impl Cursor {
         static_cursor: bool,
         multiple: bool,
     ) -> Result<Option<Self>> {
+        use odbc_api::handles::{SqlResult, Statement};
         use odbc_api::{Cursor as _, DataType, ResultSetMetadata};
-        // ACE file drivers reject SQL_ATTR_QUERY_TIMEOUT before executing SQL.
-        // Never retry execution errors or silently remove the timeout on remote DSNs.
-        let response = match db.execute(sql, (), Some(5)) {
+        let mut stmt = db.preallocate().map_err(failure)?;
+        // ACE file drivers reject SQL_ATTR_QUERY_TIMEOUT. Never retry SQL itself.
+        match stmt.set_query_timeout_sec(5) {
+            Ok(()) => (),
             Err(odbc_api::Error::Diagnostics {
                 record,
                 function: "SQLSetStmtAttr",
@@ -364,29 +368,58 @@ impl Cursor {
                 && record.native_error == 106
                 && std::env::var("IBIS_VBA_ACE_FILE_DRIVER").as_deref() == Ok("1") =>
             {
-                db.execute(sql, (), None)
+                ()
             }
-            result => result,
+            Err(e) => return Err(failure(e)),
         }
-        .map_err(failure)?;
-        let Some(mut cur) = response else {
-            return Ok(None);
-        };
+        // Keep the handle even if the first statement produced only a row count.
+        let _ = stmt
+            .execute(sql, ())
+            .map_err(failure)?
+            .map(|c| c.into_stmt());
+        let mut handle = stmt.into_handle();
         let mut budget = 4 * 1024 * 1024usize;
         let mut cells = 65536usize;
-        let mut head = None;
+        let mut head: Option<Box<Self>> = None;
         let mut tail = &mut head;
-        for _ in 0..64 {
-            let n = cur.num_result_cols().map_err(failure)?;
-            if n == 0 && multiple {
-                match cur.more_results().map_err(failure)? {
-                    Some(next) => {
-                        cur = next;
-                        continue;
-                    }
-                    None => return Ok(head.map(|item: Box<Self>| *item)),
+        for step in 0..=64 {
+            if step > 0 {
+                // SAFETY: synchronous statement, no bound buffers or outstanding
+                // cursor references. The previous rowset has been consumed.
+                match unsafe { handle.more_results() } {
+                    SqlResult::NoData => return Ok(head.map(|item| *item)),
+                    SqlResult::Success(()) | SqlResult::SuccessWithInfo(()) => (),
+                    _ => return Err(failure("next result")),
                 }
             }
+            if step == 64 {
+                return Err(limit());
+            }
+            let n = match handle.num_result_cols() {
+                SqlResult::Success(n) | SqlResult::SuccessWithInfo(n) => n,
+                _ => return Err(failure("column count")),
+            };
+            if n == 0 {
+                if !multiple {
+                    return Ok(None);
+                }
+                let count = match handle.row_count() {
+                    SqlResult::Success(n) | SqlResult::SuccessWithInfo(n) => {
+                        i32::try_from(n).map_err(|_| limit())?
+                    }
+                    _ => return Err(failure("affected rows")),
+                };
+                tail = &mut tail
+                    .insert(Box::new(Self {
+                        owner,
+                        affected: Some(count),
+                        ..Self::default()
+                    }))
+                    .next;
+                continue;
+            }
+            // SAFETY: SQLNumResultCols just confirmed an active rowset.
+            let mut cur = unsafe { odbc_api::CursorImpl::new(handle) };
             if !(1..=256).contains(&n) {
                 return Err(limit());
             }
@@ -436,10 +469,7 @@ impl Cursor {
             if !multiple {
                 return Ok(head.map(|item| *item));
             }
-            match cur.more_results().map_err(failure)? {
-                Some(next) => cur = next,
-                None => return Ok(head.map(|item| *item)),
-            }
+            handle = cur.into_stmt();
         }
         Err(limit())
     }
@@ -595,7 +625,7 @@ impl Source {
         }
     }
 
-    pub fn write(&self, sql: &str) -> Result<()> {
+    pub fn write(&self, sql: &str) -> Result<i32> {
         let Self::Odbc(_) = self else {
             return Err(HostError::new(70, "Read-only source"));
         };
@@ -705,11 +735,13 @@ impl Source {
     }
 
     // Called only after literal DML validation or an exact operator grant.
-    pub(super) fn execute_approved(&self, sql: &str) -> Result<()> {
+    pub(super) fn execute_approved(&self, sql: &str) -> Result<i32> {
         let Self::Odbc(db) = self else {
             return Err(HostError::new(70, "Read-only source"));
         };
-        match db.execute(sql, (), Some(5)) {
+        let mut statement = db.preallocate().map_err(failure)?;
+        match statement.set_query_timeout_sec(5) {
+            Ok(()) => (),
             Err(odbc_api::Error::Diagnostics {
                 record,
                 function: "SQLSetStmtAttr",
@@ -717,12 +749,17 @@ impl Source {
                 && record.native_error == 106
                 && std::env::var("IBIS_VBA_ACE_FILE_DRIVER").as_deref() == Ok("1") =>
             {
-                db.execute(sql, (), None)
+                ()
             }
-            result => result,
+            Err(e) => return Err(failure(e)),
         }
-        .map_err(failure)?;
-        Ok(())
+        if statement.execute(sql, ()).map_err(failure)?.is_some() {
+            return Err(failure("unexpected rowset"));
+        }
+        match statement.row_count().map_err(failure)? {
+            Some(n) => i32::try_from(n).map_err(|_| limit()),
+            None => Ok(-1),
+        }
     }
 }
 
@@ -802,7 +839,17 @@ fn sqlserver_odbc_sales() {
     let native = Cursor::execute_native(&source, &sql, 0).unwrap().unwrap();
     assert_eq!(native.rows[0][0].text(), "40");
     let dml = format!("UPDATE {table} SET Amount=Amount-2 WHERE Team='North'");
-    assert!(Cursor::execute_native(&source, &dml, 0).unwrap().is_none());
+    let batch = Cursor::execute_native(
+        &source,
+        &format!("{dml}; SELECT 22 AS V; SELECT 33 AS V"),
+        0,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(batch.affected, Some(2));
+    let first = batch.next.unwrap();
+    assert_eq!(first.rows[0][0].text(), "22");
+    assert_eq!(first.next.unwrap().rows[0][0].text(), "33");
     let restored = Cursor::execute_native(&source, &sql, 0).unwrap().unwrap();
     assert_eq!(restored.rows[0][0].text(), "32");
     source.transaction("rollbacktrans").unwrap();

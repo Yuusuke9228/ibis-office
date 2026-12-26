@@ -3010,7 +3010,42 @@ impl Host for ExcelHost {
         }
     }
 
+    fn writable_parameters(&self, object: ObjectHandle, name: &str, count: usize) -> Result<Vec<(usize, i16, bool)>, HostError> {
+        Ok(self.sandbox_objects.output_position(object, name)
+            .filter(|&i| i < count).map(|i| vec![(i, 12, true)]).unwrap_or_default())
+    }
+
+    fn member_with_references(
+        &mut self, object: ObjectHandle, name: &str, args: &[Value],
+        references: &[Option<usize>], values: &[&Value],
+    ) -> Result<(Value, Vec<Value>), HostError> {
+        let output = self.sandbox_objects.output_position(object, name)
+            .ok_or_else(|| HostError::new(438, "Unsupported output parameter"))?;
+        let options = if output == 1 {
+            match args.get(2) {
+                None | Some(Value::Missing) => 1,
+                Some(v) => value_to_i32(v)?,
+            }
+        } else { 1 };
+        if args.len() > 2 * output + 1 || !matches!(options, -1 | 1 | 128 | 129) {
+            return Err(HostError::new(450, "Invalid ADO arguments"));
+        }
+        self.sandbox_objects.records_affected = -1;
+        let result = self.member(object, name, &args[..output])?
+            .ok_or_else(|| HostError::new(438, "Unknown ADO method"))?;
+        let mut updates: Vec<Value> = values.iter().map(|v| (*v).clone()).collect();
+        if let Some(Some(slot)) = references.get(output) {
+            updates[*slot] = Value::Long(self.sandbox_objects.records_affected);
+        }
+        Ok((if options >= 128 { Value::Nothing } else { result }, updates))
+    }
+
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
+        match self.sandbox_objects.output_position(object, name) {
+            Some(1) => return &["commandtext", "recordsaffected", "options"],
+            Some(0) => return &["recordsaffected"],
+            _ => {}
+        }
         if matches!(self.get_obj(object), Some(Obj::Shapes { .. })) && name == "addchart2" {
             return &["style", "xlcharttype", "left", "top", "width", "height", "newlayout"];
         }
@@ -5355,7 +5390,8 @@ fn excel_constant(name: &str) -> Option<i32> {
         "adopenstatic" => 3,
         "adopenforwardonly" | "adstateclosed" => 0,
         "adlockreadonly" | "adstateopen" | "adcmdtext" => 1,
-        "adgetrowsrest" => -1,
+        "adexecutenorecords" => 128,
+        "adcmdunspecified" | "adgetrowsrest" => -1,
         "xlcolumnclustered" => 51,
         "xlline" => 4,
         "xlpie" => 5,

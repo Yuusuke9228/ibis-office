@@ -414,6 +414,7 @@ pub(crate) struct SandboxObjects {
     folders: Vec<PathBuf>,
     adodb_conns: Vec<AdodbConnection>,
     adodb_rs: Vec<AdodbRecordset>,
+    pub(crate) records_affected: i32,
     pub(crate) external_adodb_blocked: Option<String>,
 }
 
@@ -497,6 +498,14 @@ impl SandboxObjects {
     fn adodb_rs_index(&self, h: ObjectHandle) -> Option<usize> {
         let i = usize::try_from(h.0.checked_sub(ADODB_RS_BASE)?).ok()?;
         (i < self.adodb_rs.len()).then_some(i)
+    }
+
+    pub(crate) fn output_position(&self, h: ObjectHandle, name: &str) -> Option<usize> {
+        match name {
+            "execute" if self.adodb_conn_index(h).is_some() => Some(1),
+            "nextrecordset" if self.adodb_rs_index(h).is_some() => Some(0),
+            _ => None,
+        }
     }
 
     pub(crate) fn member(
@@ -866,6 +875,7 @@ impl SandboxObjects {
         self.adodb_rs
             .get(i)
             .and_then(Option::as_ref)
+            .filter(|c| c.affected.is_none())
             .ok_or_else(|| HostError::new(3704, "Recordset is closed"))
     }
 
@@ -881,6 +891,7 @@ impl SandboxObjects {
             .ok_or_else(|| HostError::new(13, "Expected Recordset"))?;
         let c = self.adodb_rs[idx]
             .as_mut()
+            .filter(|c| c.affected.is_none())
             .ok_or_else(|| HostError::new(3704, "Recordset is closed"))?;
         let end = c.pos.saturating_add(rows).min(c.rows.len());
         if advance {
@@ -986,6 +997,7 @@ impl SandboxObjects {
                         return Ok(Some(Value::Empty));
                     };
                     let value = self.create_adodb_recordset()?;
+                    self.records_affected = rows.affected.unwrap_or(-1);
                     *self.adodb_rs.last_mut().unwrap() = Some(rows);
                     return Ok(Some(value));
                 }
@@ -995,6 +1007,7 @@ impl SandboxObjects {
                     }
                     let rows = crate::ado::Cursor::approved_rows(c.db.as_ref().unwrap(), &sql, idx)?;
                     let value = self.create_adodb_recordset()?;
+                    self.records_affected = rows.affected.unwrap_or(-1);
                     *self.adodb_rs.last_mut().unwrap() = Some(rows);
                     return Ok(Some(value));
                 }
@@ -1004,9 +1017,9 @@ impl SandboxObjects {
                     }
                     let conn = c.db.as_ref().unwrap();
                     if crate::ado::approved_sql(&sql, std::env::var("IBIS_VBA_NATIVE_DML").ok().as_deref()) {
-                        conn.execute_approved(&sql)?;
+                        self.records_affected = conn.execute_approved(&sql)?;
                     } else {
-                        conn.write(&sql)?;
+                        self.records_affected = conn.write(&sql)?;
                     }
                     return Ok(Some(Value::Empty));
                 }
@@ -1071,13 +1084,14 @@ impl SandboxObjects {
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
         if name == "state" {
-            return Ok(Some(Value::Long(i32::from(self.adodb_rs[idx].is_some()))));
+            return Ok(Some(Value::Long(i32::from(self.adodb_rs[idx].as_ref().is_some_and(|c| c.affected.is_none())))));
         }
         if name == "nextrecordset" {
             if !args.is_empty() {
                 return Err(HostError::new(450, "NextRecordset takes no input arguments"));
             }
             let rs = self.adodb_rs[idx].as_ref().ok_or_else(|| HostError::new(3704, "Recordset is closed"))?;
+            self.records_affected = rs.next.as_ref().and_then(|c| c.affected).unwrap_or(-1);
             if rs.next.is_none() {
                 self.adodb_rs[idx] = None;
                 return Ok(Some(Value::Nothing));
@@ -1126,6 +1140,7 @@ impl SandboxObjects {
         }
         let c = self.adodb_rs[idx]
             .as_mut()
+            .filter(|c| c.affected.is_none())
             .ok_or_else(|| HostError::new(3704, "Recordset is closed"))?;
         Ok(Some(match name {
             "getrows" => {
@@ -1282,6 +1297,38 @@ fn value_i32(v: &Value) -> Option<i32> {
 mod ado_tests {
     use super::*;
     use ibis_vba_abi::IbisVbaHostVtable;
+
+    #[test]
+    fn affected_count_is_byref_and_a_closed_result_can_advance() {
+        use ibis_vba::Host;
+        let mut host = crate::excel_host::ExcelHost::new(
+            Default::default(), Default::default(), IbisVbaHostVtable::none());
+        let sb = &mut host.sandbox_objects;
+        let Value::Object(first) = sb.create_adodb_recordset().unwrap() else { panic!() };
+        sb.adodb_rs[0] = Some(crate::ado::Cursor {
+            affected: Some(2),
+            next: Some(Box::new(crate::ado::Cursor {
+                affected: Some(5),
+                next: Some(Box::new(crate::ado::Cursor {
+                    names: vec!["total".into()], rows: vec![vec![Value::Long(33)]],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(host.writable_parameters(first, "nextrecordset", 1).unwrap(), vec![(0,12,true)]);
+        assert_eq!(host.member(first,"state",&[]).unwrap(),Some(Value::Long(0)));
+        assert!(host.member(first,"eof",&[]).is_err());
+        let (Value::Object(second), updates) = host.member_with_references(
+            first, "nextrecordset", &[Value::Empty], &[Some(0)], &[&Value::Empty]).unwrap() else { panic!() };
+        assert_eq!(updates, vec![Value::Long(5)]);
+        let (Value::Object(third), updates) = host.member_with_references(
+            second, "nextrecordset", &[Value::Empty], &[Some(0)], &[&Value::Long(5)]).unwrap() else { panic!() };
+        assert_eq!(updates, vec![Value::Long(-1)]);
+        assert_eq!(host.member(third,"state",&[]).unwrap(),Some(Value::Long(1)));
+        assert_eq!(host.sandbox_objects.copy_rows(third,1,1,false).unwrap()[0][0],Value::Long(33));
+    }
 
     #[test]
     fn next_recordset_closes_previous_and_keeps_empty_set() {
