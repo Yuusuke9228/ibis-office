@@ -173,6 +173,7 @@ pub(crate) struct Cursor {
     pub pos: usize,
     pub owner: Option<usize>,
     pub static_cursor: bool,
+    pub next: Option<Box<Cursor>>,
 }
 impl Cursor {
     pub fn query(
@@ -255,6 +256,7 @@ impl Cursor {
             pos: 0,
             owner,
             static_cursor,
+            next: None,
         })
     }
 }
@@ -324,14 +326,14 @@ impl Cursor {
             }
             prev = token;
         }
-        Self::fetch_odbc(db, sql, owner, static_cursor)?.ok_or_else(|| failure("query"))
+        Self::fetch_odbc(db, sql, owner, static_cursor, false)?.ok_or_else(|| failure("query"))
     }
 
     pub(super) fn approved_rows(source: &Source, sql: &str, owner: usize) -> Result<Self> {
         let Source::Odbc(db) = source else {
             return Err(HostError::new(70, "Expected ODBC connection"));
         };
-        Self::fetch_odbc(db, sql, Some(owner), false)?.ok_or_else(|| failure("query"))
+        Self::fetch_odbc(db, sql, Some(owner), false, true)?.ok_or_else(|| failure("query"))
     }
 
     pub(super) fn execute_native(source: &Source, sql: &str, owner: usize) -> Result<Option<Self>> {
@@ -341,7 +343,7 @@ impl Cursor {
         if sql.len() > 32768 || sql.trim().is_empty() || sql.contains(char::from(0)) {
             return Err(HostError::new(5, "Invalid native command"));
         }
-        Self::fetch_odbc(db, sql, Some(owner), false)
+        Self::fetch_odbc(db, sql, Some(owner), false, true)
     }
 
     fn fetch_odbc(
@@ -349,6 +351,7 @@ impl Cursor {
         sql: &str,
         owner: Option<usize>,
         static_cursor: bool,
+        multiple: bool,
     ) -> Result<Option<Self>> {
         use odbc_api::{Cursor as _, DataType, ResultSetMetadata};
         // ACE file drivers reject SQL_ATTR_QUERY_TIMEOUT before executing SQL.
@@ -369,56 +372,76 @@ impl Cursor {
         let Some(mut cur) = response else {
             return Ok(None);
         };
-        let n = cur.num_result_cols().map_err(failure)?;
-        if !(1..=256).contains(&n) {
-            return Err(limit());
-        }
-        let mut result = Self {
-            owner,
-            static_cursor,
-            ..Self::default()
-        };
-        let mut types = Vec::new();
-        for i in 1..=n as u16 {
-            result.names.push(cur.col_name(i).map_err(failure)?);
-            types.push(cur.col_data_type(i).map_err(failure)?);
-        }
-        let mut buf = Vec::new();
         let mut budget = 4 * 1024 * 1024usize;
-        while let Some(mut row) = cur.next_row().map_err(failure)? {
-            if (result.rows.len() + 1) * types.len() > 65536 {
+        let mut cells = 65536usize;
+        let mut head = None;
+        let mut tail = &mut head;
+        for _ in 0..64 {
+            let n = cur.num_result_cols().map_err(failure)?;
+            if n == 0 && multiple {
+                match cur.more_results().map_err(failure)? {
+                    Some(next) => {
+                        cur = next;
+                        continue;
+                    }
+                    None => return Ok(head.map(|item: Box<Self>| *item)),
+                }
+            }
+            if !(1..=256).contains(&n) {
                 return Err(limit());
             }
-            let mut fields = Vec::new();
-            for (i, ty) in types.iter().enumerate() {
-                buf.clear();
-                if !row.get_wide_text(i as u16 + 1, &mut buf).map_err(failure)? {
-                    fields.push(Value::Null);
-                    continue;
-                }
-                budget = budget.checked_sub(buf.len()).ok_or_else(limit)?;
-                let text = String::from_utf16(&buf).map_err(failure)?;
-                fields.push(match ty {
-                    DataType::Integer | DataType::SmallInt | DataType::TinyInt => {
-                        Value::Long(text.parse().map_err(failure)?)
-                    }
-                    DataType::BigInt => Value::LongLong(text.parse().map_err(failure)?),
-                    DataType::Double
-                    | DataType::Numeric { .. }
-                    | DataType::Real
-                    | DataType::Decimal { .. }
-                    | DataType::Float { .. } => Value::Double(text.parse().map_err(failure)?),
-                    DataType::Binary { .. }
-                    | DataType::Varbinary { .. }
-                    | DataType::LongVarbinary { .. } => {
-                        return Err(HostError::new(13, "Unsupported binary column"));
-                    }
-                    _ => Value::Text(text),
-                });
+            let mut result = Self {
+                owner,
+                static_cursor,
+                ..Self::default()
+            };
+            let mut types = Vec::new();
+            for i in 1..=n as u16 {
+                result.names.push(cur.col_name(i).map_err(failure)?);
+                types.push(cur.col_data_type(i).map_err(failure)?);
             }
-            result.rows.push(fields);
+            let mut buf = Vec::new();
+            while let Some(mut row) = cur.next_row().map_err(failure)? {
+                cells = cells.checked_sub(types.len()).ok_or_else(limit)?;
+                let mut fields = Vec::new();
+                for (i, ty) in types.iter().enumerate() {
+                    buf.clear();
+                    if !row.get_wide_text(i as u16 + 1, &mut buf).map_err(failure)? {
+                        fields.push(Value::Null);
+                        continue;
+                    }
+                    budget = budget.checked_sub(buf.len()).ok_or_else(limit)?;
+                    let text = String::from_utf16(&buf).map_err(failure)?;
+                    fields.push(match ty {
+                        DataType::Integer | DataType::SmallInt | DataType::TinyInt => {
+                            Value::Long(text.parse().map_err(failure)?)
+                        }
+                        DataType::BigInt => Value::LongLong(text.parse().map_err(failure)?),
+                        DataType::Double
+                        | DataType::Numeric { .. }
+                        | DataType::Real
+                        | DataType::Decimal { .. }
+                        | DataType::Float { .. } => Value::Double(text.parse().map_err(failure)?),
+                        DataType::Binary { .. }
+                        | DataType::Varbinary { .. }
+                        | DataType::LongVarbinary { .. } => {
+                            return Err(HostError::new(13, "Unsupported binary column"));
+                        }
+                        _ => Value::Text(text),
+                    });
+                }
+                result.rows.push(fields);
+            }
+            tail = &mut tail.insert(Box::new(result)).next;
+            if !multiple {
+                return Ok(head.map(|item| *item));
+            }
+            match cur.more_results().map_err(failure)? {
+                Some(next) => cur = next,
+                None => return Ok(head.map(|item| *item)),
+            }
         }
-        Ok(Some(result))
+        Err(limit())
     }
 }
 
@@ -764,6 +787,18 @@ fn sqlserver_odbc_sales() {
     assert!(Cursor::query(&source, &sql, None, false).is_err());
     let rows = Cursor::approved_rows(&source, &sql, 0).unwrap();
     assert_eq!(rows.rows[0][0].text(), "40");
+    let multi = Cursor::execute_native(
+        &source,
+        "SELECT 40 AS Total; SELECT 32 AS Updated; SELECT 1 AS EmptyResult WHERE 1=0",
+        0,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(multi.rows[0][0].text(), "40");
+    let second = multi.next.unwrap();
+    assert_eq!(second.rows[0][0].text(), "32");
+    let third = second.next.unwrap();
+    assert!(third.rows.is_empty() && third.next.is_none());
     let native = Cursor::execute_native(&source, &sql, 0).unwrap().unwrap();
     assert_eq!(native.rows[0][0].text(), "40");
     let dml = format!("UPDATE {table} SET Amount=Amount-2 WHERE Team='North'");

@@ -1073,6 +1073,20 @@ impl SandboxObjects {
         if name == "state" {
             return Ok(Some(Value::Long(i32::from(self.adodb_rs[idx].is_some()))));
         }
+        if name == "nextrecordset" {
+            if !args.is_empty() {
+                return Err(HostError::new(450, "NextRecordset takes no input arguments"));
+            }
+            let rs = self.adodb_rs[idx].as_ref().ok_or_else(|| HostError::new(3704, "Recordset is closed"))?;
+            if rs.next.is_none() {
+                self.adodb_rs[idx] = None;
+                return Ok(Some(Value::Nothing));
+            }
+            let handle = self.create_adodb_recordset()?;
+            let next = self.adodb_rs[idx].take().unwrap().next.unwrap();
+            *self.adodb_rs.last_mut().unwrap() = Some(*next);
+            return Ok(Some(handle));
+        }
         if name == "open" {
             if self.adodb_rs[idx].is_some() {
                 return Err(HostError::new(3705, "Recordset is open"));
@@ -1268,6 +1282,27 @@ fn value_i32(v: &Value) -> Option<i32> {
 mod ado_tests {
     use super::*;
     use ibis_vba_abi::IbisVbaHostVtable;
+
+    #[test]
+    fn next_recordset_closes_previous_and_keeps_empty_set() {
+        let mut sb = SandboxObjects::default();
+        let cfg = SandboxConfig::default();
+        let vt = IbisVbaHostVtable::none();
+        let Value::Object(first) = sb.create_adodb_recordset().unwrap() else { panic!() };
+        sb.adodb_rs[0] = Some(crate::ado::Cursor {
+            next: Some(Box::new(crate::ado::Cursor {
+                names: vec!["EmptyResult".into()],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let Some(Value::Object(second)) = sb.member(&cfg, &vt, first, "nextrecordset", &[]).unwrap() else { panic!() };
+        assert!(matches!(sb.member(&cfg, &vt, first, "state", &[]), Ok(Some(Value::Long(0)))));
+        assert!(sb.member(&cfg, &vt, first, "nextrecordset", &[]).is_err());
+        assert!(matches!(sb.member(&cfg, &vt, second, "eof", &[]), Ok(Some(Value::Boolean(true)))));
+        assert!(matches!(sb.member(&cfg, &vt, second, "nextrecordset", &[]), Ok(Some(Value::Nothing))));
+        assert!(matches!(sb.member(&cfg, &vt, second, "state", &[]), Ok(Some(Value::Long(0)))));
+    }
 
     #[test]
     fn connection_failure_never_opens_and_secrets_stay_private() {

@@ -27,12 +27,19 @@ class SqlExcelProbe {
                 book = x.Workbooks.Add();
                 dynamic cell = book.Worksheets[1].Range["B2"];
                 if (cell.CopyFromRecordset(rs) != 1 || cell.Value2 != 40) throw new Exception("Excel result mismatch");
+                rs.Close();
+                rs = c.Execute("SELECT 40 AS Total; SELECT 32 AS Updated; SELECT 1 AS EmptyResult WHERE 1=0");
+                if (book.Worksheets[1].Range["B3"].CopyFromRecordset(rs) != 1 || book.Worksheets[1].Range["B3"].Value2 != 40) throw new Exception("First result");
+                dynamic second = rs.NextRecordset(out count);
+                if (rs.State != 0 || book.Worksheets[1].Range["B4"].CopyFromRecordset(second) != 1 || book.Worksheets[1].Range["B4"].Value2 != 32) throw new Exception("Second result");
+                dynamic third = second.NextRecordset(out count);
+                if (!third.EOF || third.NextRecordset(out count) != null) throw new Exception("Empty result or end");
+                Console.WriteLine("PASS NextRecordset 40 32 empty end");
                 Console.WriteLine("PASS Excel "+x.Version+" build "+x.Build+" B2="+cell.Value2);
             } finally {
                 if (book != null) book.Close(false);
                 if (x.Workbooks.Count == 0) x.Quit();
             }
-            rs.Close();
         } finally {
             c.RollbackTrans();
             c.Close();
