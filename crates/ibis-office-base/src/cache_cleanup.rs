@@ -77,6 +77,35 @@ fn newest_of(path: &Path, own: SystemTime) -> SystemTime {
     newest(path, own)
 }
 
+// If the cleaner stops after unlinking the last file, the directory now
+// looks new. Record the identity of an eligible directory before removal.
+// Recovery only uses rmdir, never a recursive delete or a path from disk.
+#[cfg(unix)]
+fn receipt(root: &Path, meta: &std::fs::Metadata) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let birth = meta.created().ok()?.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+    Some(root.join(format!(".ibis-rmdir-{:016x}{:016x}{birth:032x}", meta.dev(), meta.ino())))
+}
+
+#[cfg(unix)]
+fn is_receipt(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).and_then(|s| s.strip_prefix(".ibis-rmdir-"))
+        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn remove_expired_dir(root: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let marker = receipt(root, &std::fs::symlink_metadata(path)?).filter(|p| std::fs::create_dir(p).is_ok());
+    #[cfg(not(unix))]
+    let _ = root;
+    let result = std::fs::remove_dir_all(path);
+    #[cfg(unix)]
+    if let Some(p) = marker {
+        let _ = std::fs::remove_dir(p);
+    }
+    result
+}
+
 /// Removes entries of `root`, the oldest first, while the folder holds more than `limit` bytes, until it holds `target` or less. An entry that changed less than `min_age` before `now`, or
 /// that `protected` names, stays. Returns what was done.
 pub fn clean_folder(root: &Path, limit: u64, target: u64, min_age: Duration, now: SystemTime, protected: &dyn Fn(&Path) -> bool) -> Cleaned {
@@ -91,6 +120,28 @@ pub fn clean_folder(root: &Path, limit: u64, target: u64, min_age: Duration, now
             Some(Entry { size: size_of(&path), modified: newest(&path, own), is_link: meta.file_type().is_symlink(), path })
         })
         .collect();
+    #[cfg(unix)]
+    {
+        let pending: std::collections::HashSet<_> = entries.iter()
+            .filter(|e| !e.is_link && e.size == 0 && is_receipt(&e.path) && !protected(&e.path))
+            .map(|e| e.path.clone()).collect();
+        if !pending.is_empty() {
+            entries.retain(|e| {
+                if e.is_link || e.size != 0 || protected(&e.path) {
+                    return true;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&e.path) else { return true };
+                if meta.is_dir() && receipt(root, &meta).is_some_and(|id| pending.contains(&id)) && std::fs::remove_dir(&e.path).is_ok() {
+                    done.removed += 1;
+                    return false;
+                }
+                true
+            });
+            for marker in pending {
+                let _ = std::fs::remove_dir(marker);
+            }
+        }
+    }
     let mut total: u64 = entries.iter().map(|e| e.size).sum();
     if total <= limit {
         return done;
@@ -104,7 +155,7 @@ pub fn clean_folder(root: &Path, limit: u64, target: u64, min_age: Duration, now
         if age < min_age || protected(&entry.path) {
             continue;
         }
-        let result = if entry.is_link || std::fs::symlink_metadata(&entry.path).is_ok_and(|m| !m.is_dir()) { std::fs::remove_file(&entry.path) } else { std::fs::remove_dir_all(&entry.path) };
+        let result = if entry.is_link || std::fs::symlink_metadata(&entry.path).is_ok_and(|m| !m.is_dir()) { std::fs::remove_file(&entry.path) } else { remove_expired_dir(root, &entry.path) };
         match result {
             Ok(()) => {
                 done.removed += 1;
@@ -350,6 +401,33 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_cleanup_only_recovers_empty_unprotected_directories() {
+        let r = root("receipts");
+        let empty = r.join("empty");
+        let active = r.join("active");
+        let fresh = r.join("fresh");
+        let nonempty = make(&r, "new-data", 12, 0);
+        for dir in [&empty, &active, &fresh] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for dir in [&empty, &active, &nonempty] {
+            let meta = std::fs::symlink_metadata(dir).unwrap();
+            let Some(marker) = receipt(&r, &meta) else {
+                assert!(meta.created().is_err());
+                std::fs::remove_dir_all(&r).unwrap();
+                return;
+            };
+            std::fs::create_dir(marker).unwrap();
+        }
+        let done = clean_folder(&r, 100, 0, MIN_AGE, crate::clock::system_now(), &|p| p == active);
+        assert_eq!(done.removed, 1);
+        assert!(!empty.exists());
+        assert!(active.exists() && fresh.exists() && nonempty.join("data").exists());
+        std::fs::remove_dir_all(r).unwrap();
     }
 
     fn fill(r: &Path, old: usize) {
