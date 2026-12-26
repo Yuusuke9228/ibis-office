@@ -1406,12 +1406,20 @@ fn prepare_batch(
                     columns: Vec::new(),
                 });
                 filter.columns.retain(|(c,_)| *c != col);
-                if let Some(criterion) = item["criterion"].as_str() {
-                    let op = [(">=","greaterThanOrEqual"),("<=","lessThanOrEqual"),("<>","notEqual"),(">","greaterThan"),("<","lessThan")];
-                    let rule = if let Some((op,rhs)) = op.iter().find_map(|(prefix,op)| criterion.strip_prefix(prefix).map(|rest| (*op,rest))) {
-                        ColumnFilter::Custom { and:false, conditions:vec![(op.to_owned(),rhs.trim().to_owned())] }
+                let criteria: Vec<String> = serde_json::from_value(item["criteria"].clone()).map_err(|_|"Invalid filter values")?;
+                let operator = item["operator"].as_i64().ok_or("Missing filter operator")?;
+                if !criteria.is_empty() {
+                    let op = [(">=","greaterThanOrEqual"),("<=","lessThanOrEqual"),("<>","notEqual"),(">","greaterThan"),("<","lessThan"),("=","equal")];
+                    let rule = if operator==7 {
+                        ColumnFilter::Values(criteria)
+                    } else if operator==0 && !criteria[0].starts_with(['<','>']) && !criteria[0].contains(['*','?','~']) {
+                        ColumnFilter::Values(vec![criteria[0].strip_prefix('=').unwrap_or(&criteria[0]).to_owned()])
                     } else {
-                        ColumnFilter::Values(vec![criterion.strip_prefix('=').unwrap_or(criterion).to_string()])
+                        let conditions = criteria.iter().map(|criterion| {
+                            let (test,rhs) = op.iter().find_map(|(prefix,test)| criterion.strip_prefix(prefix).map(|v|(*test,v))).unwrap_or(("equal",criterion.as_str()));
+                            (test.to_owned(),rhs.to_owned())
+                        }).collect();
+                        ColumnFilter::Custom {and:operator==1,conditions}
                     };
                     filter.columns.push((col,rule));
                 }
@@ -1650,7 +1658,8 @@ fn pivot_preview(pres: &Presentation, book_path: Option<&Path>, bytes: &[u8]) ->
     let mut items: Vec<Json> = serde_json::from_slice(bytes).ok()?;
     let target = items.last()?;
     let link = target["op"] == "RefreshLink" || target["op"] == "QueryEdit";
-    if !link && target["op"] != "RefreshPivot" && target["op"] != "EditPivotItem" {
+    let table_filter = target["op"] == "SetTableCriterion";
+    if !link && !table_filter && target["op"] != "RefreshPivot" && target["op"] != "EditPivotItem" {
         return None;
     }
     let name = target["sheet"].as_str().unwrap_or_default().to_owned();
@@ -1676,6 +1685,14 @@ fn pivot_preview(pres: &Presentation, book_path: Option<&Path>, bytes: &[u8]) ->
             }
         }
         return serde_json::to_vec(&result).ok();
+    }
+    if table_filter {
+        let Command::Sheet(SheetCommand::SetTableFilter {sheet, ..}) = batch.commands.last()? else {return None};
+        let id=*sheet;
+        let mut work = pres.clone();
+        for cmd in batch.commands { work.apply(cmd).ok()?; }
+        let table = work.slide(id)?.shapes.iter().find_map(|sh| match &sh.kind {ShapeKind::Sheet(s)=>Some(s),_=>None})?;
+        return serde_json::to_vec(&snapshot_sheet(&name,table)).ok()
     }
     let Command::Sheet(SheetCommand::ReplaceSheet { replacement, .. }) = batch.commands.last()?
     else {
@@ -1909,7 +1926,7 @@ pub fn run_macro_in_editor(
                 slide
                     .shapes
                     .iter()
-                    .any(|s| matches!(&s.kind,ShapeKind::Sheet(sh) if !sh.pivots.is_empty()))
+                    .any(|s| matches!(&s.kind,ShapeKind::Sheet(sh) if !sh.pivots.is_empty() || !sh.tables.is_empty()))
             }))
             .then(|| editor.presentation().clone()),
         snapshot_bytes,

@@ -11,7 +11,7 @@ function Snapshot($s) {
     $s.Range('H2').Value2
     foreach($c in $s.Range('C3:E7').Cells){ [string]$c.Value2 }
     foreach($row in 4..7){ $s.Rows.Item($row).Hidden }
-    foreach($f in $t.AutoFilter.Filters){ $f.On; if($f.On){$f.Criteria1} }
+    foreach($f in $t.AutoFilter.Filters){ $f.On; if($f.On){$f.Criteria1; if($f.Operator -in @(1,2)){$f.Operator; $f.Criteria2}} }
 }
 $x=New-Object -ComObject Excel.Application
 if($x.Visible -or $x.Workbooks.Count){throw 'Expected private Excel'}
@@ -54,6 +54,23 @@ try {
             $b.Close($false)
             $b=$null
             'PASS fresh filter and 1004'
+            $b=$x.Workbooks.Open($source,0,$true)
+            $s=$b.Worksheets.Item(1)
+            $s.Range('C3:D6').AutoFilter(1,'N*') | Out-Null
+            $s.Range('C3:D6').AutoFilter(2,'>=10',1,'<20') | Out-Null
+            $expected=Snapshot $s
+            $b.Close($false)
+            $b=$null
+            $b=$x.Workbooks.Open((Join-Path $Directory 'multi-filter.xlsx'),0,$true)
+            $actual=Snapshot ($b.Worksheets.Item(1))
+            if(($expected -join '|') -cne ($actual -join '|')){
+                $expected -join '|'
+                $actual -join '|'
+                throw 'Mismatch on two filters'
+            }
+            $b.Close($false)
+            $b=$null
+            'PASS multiple filters'
         }
         foreach($op in @('drop','ref','insert','down','up')){
             $b=$x.Workbooks.Open($source,0,$true)

@@ -2910,32 +2910,44 @@ impl ExcelHost {
             let field = args.first().and_then(try_i32).filter(|n| *n > 0).ok_or_else(invalid)? as u32;
             let col = c1.checked_add(field - 1).filter(|c| *c <= c2).ok_or_else(invalid)?;
             let table = &sh.tables[index];
-            let criterion = args.get(1).filter(|v| !matches!(v, Value::Missing)).map(Value::text);
-            if args.iter().skip(2).any(|v| !matches!(v,Value::Missing))
-                || table.filtered_columns.iter().any(|c| *c != col)
-                || criterion.as_ref().is_some_and(|s| s.contains(['*','?','~']) || s.trim() != s) {
-                return Err(invalid());
-            }
-            let end = table.r2.saturating_sub(u32::from(table.show_totals));
-            let mut excluded = Vec::new();
-            if let Some(value) = &criterion {
-                for row in r1+1..=end {
-                    if !matches_autofilter_criteria(&self.get_cell_val(wb,sheet,row,col),value) {
-                        excluded.push(row);
-                    }
+            let operator = match args.get(2) {
+                Some(Value::Missing) | None => 0,
+                Some(v) => try_i32(v).ok_or_else(invalid)?,
+            };
+            let first = args.get(1).filter(|v| !matches!(v,Value::Missing));
+            let second = args.get(3).filter(|v| !matches!(v,Value::Missing));
+            let criteria = match (first,operator,second) {
+                (None,0,None) => Vec::new(),
+                (Some(Value::Array(a)),7,None) if a.bounds().len()==1 => {
+                    let list:Vec<_> = a.indices().take(10_001).map(|idx|
+                        a.value_at(&idx).map(|v|v.text()).ok_or_else(invalid)
+                    ).collect::<Result<_,_>>()?;
+                    if list.is_empty() || list.len()>10_000 {return Err(invalid())}
+                    list
                 }
-            }
+                (Some(Value::Array(_)),_,_) => return Err(invalid()),
+                (Some(v),0|7,None) => vec![v.text()],
+                (Some(v),1|2,Some(w)) => vec![v.text(),w.text()],
+                _ => return Err(invalid()),
+            };
+            if wb != 0 || !self.workbooks[wb].applied_by_editor {return Err(invalid())}
+            let name=table.name.clone();
+            self.record(wb, HostMutation::SetTableCriterion {sheet:sname,name:name.clone(),column:col,criteria,operator});
+            let preview = serde_json::to_vec(&self.mutations).ok()
+                .and_then(|req| self.host_vtable.invoke(ibis_vba_abi::HOST_OP_PIVOT_PREVIEW,&req))
+                .filter(|(status,_)| *status == ibis_vba_abi::IBIS_VBA_OK)
+                .and_then(|(_,bytes)| serde_json::from_slice::<SheetSnapshot>(&bytes).ok())
+                .filter(|s| s.tables.get(index).is_some_and(|t| t.name == name));
+            let Some(mut preview) = preview else {
+                self.mutations.pop();
+                return Err(invalid());
+            };
             let sh = &mut self.workbooks[wb].sheets[sheet];
-            let table = &mut sh.tables[index];
-            sh.hidden_rows.retain(|r| table.filtered_rows.binary_search(r).is_err());
-            sh.hidden_rows.extend_from_slice(&excluded);
-            sh.hidden_rows.sort_unstable();
-            sh.hidden_rows.dedup();
-            table.filtered_rows = excluded;
-            table.fresh_filter = criterion.is_some();
-            table.filtered_columns = criterion.as_ref().map(|_|vec![col]).unwrap_or_default();
-            let name = table.name.clone();
-            self.record(wb, HostMutation::SetTableCriterion {sheet:sname,name,column:col,criterion});
+            sh.hidden_rows = preview.hidden_rows;
+            sh.cells = preview.cells;
+            let mut table = preview.tables.swap_remove(index);
+            table.fresh_filter = !table.filtered_columns.is_empty();
+            sh.tables[index] = table;
             return Ok(Some(Value::Boolean(true)));
         }
         if self.workbooks[wb].applied_by_editor {
@@ -5445,6 +5457,9 @@ fn excel_constant(name: &str) -> Option<i32> {
         "adopenstatic" => 3,
         "adopenforwardonly" | "adstateclosed" => 0,
         "adlockreadonly" | "adstateopen" | "adcmdtext" => 1,
+        "xland" => 1,
+        "xlor" => 2,
+        "xlfiltervalues" => 7,
         "adexecutenorecords" => 128,
         "adcmdunspecified" | "adgetrowsrest" => -1,
         "xlcolumnclustered" => 51,

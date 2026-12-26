@@ -484,7 +484,8 @@ pub enum HostMutation {
         sheet: String,
         name: String,
         column: u32,
-        criterion: Option<String>,
+        criteria: Vec<String>,
+        operator: i32,
     },
     SetAutoFilter {
         sheet: String,

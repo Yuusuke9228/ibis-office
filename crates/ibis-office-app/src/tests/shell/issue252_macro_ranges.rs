@@ -165,6 +165,15 @@ fn table_shift() {
                 test.save_as("live-filter.xlsx");
                 undo(&mut test);
                 assert_eq!(book(&mut test), initial);
+                run(&mut test, &rt, r#"    Range("C3:D6").AutoFilter Field:=1, Criteria1:=Array("South"), Operator:=xlFilterValues
+    If Not Rows(4).Hidden Then Err.Raise 11
+    Range("C3:D6").AutoFilter Field:=1, Criteria1:="N*"
+    Range("C3:D6").AutoFilter Field:=2, Criteria1:=">=10", Operator:=xlAnd, Criteria2:="<20"
+    If Not Rows(5).Hidden Then Err.Raise 12
+    If Rows(4).Hidden Then Err.Raise 13"#).unwrap();
+                test.save_as("multi-filter.xlsx");
+                undo(&mut test);
+                assert_eq!(book(&mut test), initial);
             }
             for (action, op) in [
                 ("insert", r#"Range("D3:D6").Insert Shift:=xlToRight"#),
