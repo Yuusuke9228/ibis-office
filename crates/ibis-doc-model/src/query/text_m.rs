@@ -499,6 +499,14 @@ pub fn query_to_m(query: &Query) -> String {
 fn source_lines(source: &Source, first: &str) -> (Vec<String>, String) {
     let line = |name: &str, body: String| format!("    {} = {body}", id(name));
     match source {
+        Source::JsonArray { name, key } if name.starts_with("https://") || name.starts_with("http://") => {
+            let code = if key.as_deref() == Some("value") {
+                format!("OData.Feed({})", q(name))
+            } else {
+                format!("Table.FromRecords(Json.Document(Web.Contents({})))", q(name))
+            };
+            (vec![line(first, code)], first.to_string())
+        }
         Source::JsonArray { .. } => (vec![line(first, "Ibis.JsonArraySource()".to_string())], first.to_string()),
         Source::Delimited { .. } => (vec![line(first, "Ibis.DelimitedSource()".to_string())], first.to_string()),
         Source::ParquetFolder { .. } => (vec![line(first, "Ibis.ParquetFolderSource()".to_string())], first.to_string()),

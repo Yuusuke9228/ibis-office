@@ -210,11 +210,56 @@ fn table_shift() {
             undo(&mut s);
         }
     }
+    if let Ok(url) = std::env::var("IBIS_VBA_WEB_URL") {
+        let odata = url.starts_with("https://services.odata.org/");
+        let expr = if odata {
+            format!(r#"OData.Feed(""{url}"")"#)
+        } else {
+            format!(r#"Table.FromRecords(Json.Document(Web.Contents(""{url}"")))"#)
+        };
+        let step = if odata { r#", Pick = Table.SelectColumns(Source,{""ID"",""Name""}) in Pick"# } else { " in Source" };
+        let code = format!(r#"    ThisWorkbook.Queries.Add "Remote", "let Source = {expr}{step}""#);
+        assert!(run(&mut s, &rt, &code.replace(&url, &format!("{url}/other"))).is_err());
+        run(&mut s, &rt, &code).unwrap();
+        s.update(|e, _, cx| {
+            let mut queries = e.presentation().workbook.as_ref().unwrap().queries.clone();
+            queries[0].output = Some("Data".into());
+            e.document.execute(vec![Command::Sheet(SheetCommand::SetQueries {queries, parameters: vec![]})]).unwrap();
+            cx.notify();
+        });
+        s.settle();
+        run(&mut s, &rt, "    ThisWorkbook.Queries(1).Refresh").unwrap();
+        let data = book(&mut s);
+        let cells = &data["Data"];
+        if odata {
+            assert_eq!(cells.len(), 6);
+            assert_eq!(cells[&(0, 0)], text("ID"));
+            assert_eq!(cells[&(0, 1)], text("Name"));
+            assert_eq!(cells[&(1, 0)], number(0.0));
+            assert_eq!(cells[&(2, 0)], number(1.0));
+            assert_eq!(cells[&(1, 1)], text("Bread"));
+            assert_eq!(cells[&(2, 1)], text("Milk"));
+        } else {
+            assert_eq!(cells.len(), 8);
+            for (row, team, amount) in [(1, "North", 6.0), (2, "South", 9.0), (3, "North", 10.0)] {
+                assert_eq!(cells[&(row, 0)], text(team));
+                assert_eq!(cells[&(row, 1)], number(amount));
+            }
+        }
+        undo(&mut s);
+        undo(&mut s);
+        undo(&mut s);
+        assert_eq!(book(&mut s), before);
+    }
+    assert!(run(&mut s, &rt, r#"    Range("D4").Insert Shift:=xlToRight"#).is_err());
     assert!(run(&mut s, &rt, r#"    Range("C4").Insert Shift:=xlDown"#).is_err());
     for (op, file) in [
         (r#"Range("C4:D4").Insert Shift:=xlDown"#, "body-insert.xlsx"),
         (r#"Range("C4").Delete Shift:=xlUp"#, "body-delete.xlsx"),
         (r#"Range("C4:D5").Delete Shift:=xlUp"#, "body-empty.xlsx"),
+        (r#"Range("D3:D5").Insert Shift:=xlToRight"#, "col-insert.xlsx"),
+        (r#"Range("C4").Delete Shift:=xlToLeft"#, "col-delete.xlsx"),
+        (r#"Range("D4").Delete Shift:=xlToLeft"#, "col-error.xlsx"),
     ] {
         run(&mut s, &rt, &format!("    {op}")).unwrap();
         s.save_as(file);

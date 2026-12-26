@@ -61,8 +61,8 @@ hosts cannot provide this preview. The tests exercise the desktop boundary.
 
 The tested scope is rectangular legacy CSE formulas (up to 65,536 cells and
 255 formula characters), directional cell shifts, embedded charts and a
-worksheet-backed pivot. The shift path rejects intersections with merged
-ranges, tables, arrays or pivots. It does not implement every CopyOrigin mode.
+worksheet-backed pivot. For intersections with merged ranges, tables, arrays or pivots, see
+the movement rules and table examples below. It does not implement every CopyOrigin mode.
 Do not infer dynamic-array support, arbitrary chart types, pivot layout
 editing or external data refresh from these checks. The native oracle uses
 Excel Automation. It does not exercise the Windows ibisOffice GUI.
@@ -85,7 +85,8 @@ queries see below.
 Host callback 106 now also previews the link recalculation. Build the two
 components together. Merged cells entirely inside the moved band may move;
 whole unfiltered tables and pivots without page fields can move inside the band.
-A shift cutting through those structures or touching an array is refused. This supersedes the earlier blanket merge restriction.
+Partial shifts through merged ranges, pivots and arrays are rejected.
+Tables also support the row and column edits documented below.
 
 For Windows ARM64 debug builds cross-linked with LLVM-MinGW, the test binary
 was linked with `-C link-arg=-Wl,--stack,33554432`. GPUI debug builds
@@ -259,8 +260,7 @@ so keep both it and the input directory protected from replacement.
   macOS, semicolon on Windows). The bridge permits UTF-8 Csv.Document and
   Excel.Workbook for explicitly selected CSV and XLSX files up to 16 MiB.
   Source validation runs on Add, Formula and Refresh. A scoped input list
-  restricts file reads in nested code during macro evaluation. It does not
-  enable web, cloud, OAuth or database M connectors.
+  restricts file reads in nested code during macro evaluation. Web grants are independent and described below.
 - For the issue252_table_shift scenario set the book grant to the scenario
   output directory's query252.xlsx, since the scenario has already saved as
   that name. Supply data253.csv and ado252-final/sales252.xlsx as inputs.
@@ -293,8 +293,7 @@ so keep both it and the input directory protected from replacement.
   C4 down alone is rejected by Excel and the runtime. The supported resize
   path requires a header and no totals or active filter criteria. Deleting
   C4:D5 left C3:D4 with a blank data row and zero in H2 on both sides.
-  Resizing columns,
-  splitting pivots and other unsupported intersections remain restricted.
+  See below for column shifts. Splitting pivots remains restricted.
 
 ### Refreshing query-editor inputs from VBA
 
@@ -319,3 +318,82 @@ and TSV using Excel M expressions. With -IncludeParquet it returned an
 Expression.Error for Parquet.Document. Avro, Arrow IPC, SQLite and Parquet
 were checked in the app only. This comparison tests results, not importing
 the native Excel M syntax for these additional sources.
+
+### Table column shifts
+
+Also copy col-insert.xlsx, col-delete.xlsx and col-error.xlsx to the
+table-body test directory. With Windows Excel 16.0 build 20625 the
+comparison covered the filter address, table range, C3:E6, the formula and
+the value in H2. Inserting D3:D5 right created 列1 and retained SUM 25.
+Deleting C4 left removed Team but preserved Amount and SUM 25. Deleting
+D4 left removed Amount and produced SUM(#REF!). Inserting D4 alone was
+rejected by both. The writer now removes deleted column nodes and reuses
+surviving named nodes rather than assigning their IDs by ordinal position.
+These cases cover headed tables without a totals row or active filter
+criteria. Column deletion must leave at least one column. Formula rewriting
+covers direct named references to the deleted column.
+
+### Native SQL mode
+
+The default remains restricted. To delegate SQL policy to a database role,
+set IBIS_VBA_NATIVE_SQL_DSN to the exact same DSN as IBIS_VBA_WRITE_DSN.
+All existing workbook, external ADO and BeginTrans checks still apply.
+Connection.Execute with one SQL argument sends native text to the ODBC
+driver. This grants the workbook the full authority of that database
+account, including any DDL, procedure calls and implicit commits allowed
+by the driver. Use an isolated DSN, least privilege, and a trusted immutable
+workbook. Do not expose this setting to general-purpose workbooks.
+The first result set is returned when present. There is a 32768-byte
+command limit. Binary columns, multiple result sets and output parameters
+are not covered.
+
+Test native_sql_transaction separately with a dedicated NATIVE252 DSN and
+the same Changes schema as WRITE252. Use --ignored native_sql_transaction.
+The two DSNs intentionally require different environment settings. For the
+classic grant suite use --include-ignored --skip native_sql_transaction.
+The MariaDB native test used multi-row INSERT, an expression UPDATE, a CTE
+returning 40 and rollback. Both Windows SQL Server drivers and the Excel
+ADO probe returned 40 for the equivalent arithmetic and CTE. The Windows
+probe tests SQL execution directly, not the registration of a user DSN.
+
+### Web and hosted JSON queries
+
+No network access is granted by opening a workbook. For a trusted book
+set IBIS_VBA_QUERY_BOOK as above and IBIS_VBA_WEB_URL to one exact
+canonical HTTPS URL. An optional IBIS_VBA_WEB_BEARER token is sent only
+on HTTPS. Never place secrets in an M expression, URL, log or workbook.
+There are no redirects, cookies or ambient proxy credentials. Plain HTTP
+is accepted only for literal 127.0.0.1 without a token. A request has
+a 10-second timeout and a 4 MiB response limit. During an editor macro
+session the preview and the final workbook update reuse each response.
+At most four responses are retained per macro session, including pages.
+IBIS_VBA_WEB_PAGES can list exact allowed continuation URLs, one per line.
+Only same-origin continuations are followed. Cycles, missing grants and
+excess pages fail the refresh without returning a partial table.
+
+Supported sources are Table.FromRecords(Json.Document(Web.Contents(url)))
+and OData.Feed(url) JSON value arrays. The OData adapter uses
+the returned fields. Excel may add columns from service metadata. Compare
+the explicit ID and Name projection in scripts/compare-vba-odata-252.ps1.
+Use the public URL from that script for issue252_table_shift, without a
+bearer token. For loopback, serve only the generated sales.json at /sales,
+grant that exact URL and check there is one GET, none for /sales/other.
+Compile scripts/WebExcelProbe.cs with the x64 .NET Framework csc.exe to
+perform the equivalent Excel check. It runs a private loopback listener.
+Provider-specific OAuth consent, cloud tenant discovery and automatic token
+renewal are outside these checks.
+
+### Review checks
+
+Excel 16.0 build 20625 on Windows 11 ARM64 returned the same three sales
+records as the macOS desktop app via Web.Contents. The loopback server
+saw one request from the app, including preview and apply. On the public
+OData sample both returned 0 Bread and 1 Milk when selecting ID and Name.
+Without that projection Excel returned seven columns and the JSON reader
+two. Continuation grants and cycle checks use simulated responses.
+No private tenant credentials were used.
+
+The XLSX row-fit suite uses the public shared-border reproduction from
+the 0.8.13 integration branch and the original Excel height measurements.
+The additional check on test/editing/xlsx-sales.xlsx only runs where the
+original workbook exists. It was not available in this checkout.

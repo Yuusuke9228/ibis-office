@@ -53,7 +53,7 @@ pub use csv_stream_source::MAX_TABLE_BYTES;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod json_lines_source;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub use json_lines_source::{json_array_choices, read_json_array, read_json_lines};
+pub use json_lines_source::{json_array_choices, read_json_array, read_json_lines, records_from_array};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use parquet_source::{parquet_columns, parquet_files_columns, parquet_folder_files, read_parquet_folder, read_parquet, read_parquet_columns, read_parquet_files, ParquetColumn};
 mod codec;

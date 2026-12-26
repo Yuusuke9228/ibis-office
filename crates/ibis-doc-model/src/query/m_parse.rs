@@ -950,6 +950,21 @@ fn source_of(body: &str) -> Result<Source, CodeError> {
     if let Some(source) = csv_source(strip_comments(body).trim()).or_else(|| workbook_source(strip_comments(body).trim())) {
         return Ok(source);
     }
+    // Connection-only web sources. Parsing never performs a request.
+    if let Some(("Table.FromRecords", json)) = call(body)
+        && let Some(("Json.Document", web)) = call(json)
+        && let Some(("Web.Contents", arg)) = call(web)
+        && let Some(name) = unquote(arg)
+        && (name.starts_with("https://") || name.starts_with("http://"))
+    {
+        return Ok(Source::JsonArray { name, key: None });
+    }
+    if let Some(("OData.Feed", arg)) = call(body)
+        && let Some(name) = unquote(arg)
+        && (name.starts_with("https://") || name.starts_with("http://"))
+    {
+        return Ok(Source::JsonArray { name, key: Some("value".into()) });
+    }
     let b = body.as_bytes();
     // `{[Name="T"]}`, with spaces allowed inside.
     let Some(at) = body.find("{[") else { return fail("source", body.trim()) };

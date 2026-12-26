@@ -228,7 +228,7 @@ pub fn read_json_array(path: &Path, key: Option<&str>) -> Result<QTable, String>
     records_from_array(&bytes, key)
 }
 
-fn records_from_array(bytes: &[u8], key: Option<&str>) -> Result<QTable, String> {
+pub fn records_from_array(bytes: &[u8], key: Option<&str>) -> Result<QTable, String> {
     let document: &RawValue = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     let array = match key {
         Some(key) => {

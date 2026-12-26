@@ -21,13 +21,16 @@ ibis-odf.workspace = true
 gpui-kit.workspace = true
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 # The verifiable credentials pane (K0072): masanork's SD-JWT VC, mdoc and OpenID4VP code (native sealed keys and browser WebCrypto non-extractable keys).
 ibis-vc = { path = "../ibis-vc" }
 zeroize = "1"
 
 # The pictures the checks make and read (src/tests/): the same declaration as ibis-office-app's.
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+# Keep the ring-backed TLS stack already linked by the desktop build.
+ureq = { version = "~3.5.0", default-features = false, features = ["rustls"] }
+url = "2"
 image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "tiff"], optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]

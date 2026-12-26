@@ -718,6 +718,10 @@ struct PreparedBatch {
     applied: usize,
 }
 
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+#[path = "vba_web_query.rs"]
+mod web_query;
+
 // Workbook text cannot grant itself file access. Only inspect paths after matching
 // both operator-selected strings (including on Windows, where stat can contact a share).
 fn query_file_allowed(book: Option<&Path>, file: &str, extension: &str) -> bool {
@@ -840,6 +844,10 @@ fn prepare_batch(
     let mut replayed = 0;
     let mut chart_data = HashMap::new();
     let mut applied = 0usize;
+    // Chart commands are filtered from previews. A refresh ordinal stays
+    // stable when the same prefix is replayed at final commit.
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    let mut web_index = 0;
     for item in &items {
         let op = item.get("op").and_then(Json::as_str).unwrap_or("");
         match op {
@@ -859,6 +867,8 @@ fn prepare_batch(
                     Source::Blank | Source::Range { .. } | Source::Table(_) => true,
                     Source::Csv { path, encoding: 65001, columns, .. } if *columns <= 16384 => query_file_allowed(book_path, path, "csv"),
                     Source::Workbook { path, .. } => query_file_allowed(book_path, path, "xlsx"),
+                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                    Source::JsonArray { name, .. } if name.contains("://") => web_query::approved(book_path, name),
                     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                     source => selected_files(book_path, source).is_some(),
                     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -893,6 +903,12 @@ fn prepare_batch(
                             _ => None,
                         }).collect();
                         let table = query::with_macro_inputs(inputs, || {
+                            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                            if let Source::JsonArray { name, key } = &q.source && name.contains("://") {
+                                let source = web_query::fetch(book_path, name, key.as_deref(), web_index)?;
+                                web_index += 1;
+                                return query::result_from_source(&work, q, &queries, &wb.query_parameters, 0, source);
+                            }
                             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                             if let Some(files) = selected_files(book_path, &q.source) {
                                 let source = read_selected_files(&q.source, &files)?;
@@ -1813,6 +1829,8 @@ pub fn run_macro_in_editor(
     let snapshot_bytes = serde_json::to_vec(&snapshot)
         .map_err(|e| VbaRunError::Apply(format!("serialize snapshot: {e}")))?;
 
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    let _web_session = web_query::Session::start();
     let mut cb_state = BridgeCallbackState {
         book_path: editor_path(editor).map(Path::to_owned),
         pivot_book: (vba_project_bin.is_some()
