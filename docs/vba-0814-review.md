@@ -558,9 +558,8 @@ The Windows 11 ARM64 comparison used Excel 16.0 build 20625. A worksheet
 cache reported OLAP false and the linked model true. After editing A10 to
 252, exporting, reopening and saving in Excel, and reimporting, all five
 cube fields survived. GetPivotData returned 16 overall, 7 for East and 9
-for West. An attempted partial deletion at E2 raised 1004. The host resolves
-visible cached members only. It does not connect to an Analysis Services
-server, evaluate MDX or rebuild a remote cube. Ambiguous coordinates fail.
+for West. An attempted partial deletion at E2 raised 1004. GetPivotData resolves visible cached members. Ambiguous coordinates fail.
+For an explicit XMLA refresh, see below.
 
 ### Typed result and parameter checks
 
@@ -591,3 +590,53 @@ on Driver 17. These checks do not cover all vendor-specific SQL types.
   exercises the three alternative policy checks (target size, timing, hover).
   Run the ordinary suite without the variable for product defaults. These
   Rust policy checks do not exercise physical phone hardware.
+
+
+### XMLA refresh and external provider comparison
+
+RefreshTable and PivotCache.Refresh can request XMLA Execute for an existing
+two-axis numeric pivot. This is opt-in. Set IBIS_VBA_QUERY_BOOK to the
+canonical absolute file path, IBIS_VBA_WEB_URL to the exact XMLA endpoint,
+and IBIS_VBA_XMLA_BINDING to the JSON object illustrated by CONFIG in
+scripts/compare-vba-xmla-252.py. Use only an operator-reviewed read-only MDX
+statement and a dedicated least-privilege identity. The binding includes
+the sheet, pivot, catalog, statement, ordered unique names for both tuple
+axes and expected worksheet labels. Never put secrets in the binding.
+No connection string or statement is taken from a workbook. The HTTP client
+uses the web grant, disables redirects, caps the response at 4 MiB and
+only accepts cleartext HTTP on literal IPv4 loopback. Remove all grants
+afterward. A preview and final application share one response.
+
+Run the Python probe from the scratch directory containing the Japanese
+Excel cube321.xlsx fixture, with Windows 11 running in Parallels. The
+single-use loopback adapter runs a fixed MDX query against the private
+Windows Excel Data Model and wraps the values in an XMLA test response.
+The doubled amounts were East 14, West 18 and total 32. The preview and
+saved workbook matched. This tests the transport and local MDX engine,
+not a production SSAS endpoint, server authentication or refresh of the
+embedded model itself. Refresh refuses changes in layout, missing target
+cells, overlapping formulas, non-numeric results and ambiguous coordinates.
+It does not rebuild the underlying model. A subsequent Excel refresh may
+therefore replace displayed values.
+
+### Pivot selection, range search and scalar comparison
+
+1. Generate cross.xlsx with scripts/compare-vba-pivot-layouts-252.ps1
+   -Prepare. Set IBIS_CROSS_252 to the fixture directory. Run
+   `cargo test --locked -p ibis-office-xlsx --lib excel_cross_axis_deletions -- --ignored`.
+   Repeat the PowerShell probe with -AxisOnly. Excel and the exported
+   sheets matched at K2, L2 and J3:L3 (totals 22, 8, 24). K2:L2, K3,
+   K3:L3, K2:K3 and K2:L4 were rejected. Removing a label filters the
+   corresponding axis. It does not physically split a cache or pivot.
+2. Windows Excel 16.0 build 20625 was the oracle for seven Find results,
+   eight wildcard replacements, A1/R1C1 and external addresses, CountLarge
+   and rectangular Intersect. The tests are in range_find.rs and
+   range_address.rs. Search state is local to one host. Searches use
+   populated snapshot cells, not rendered text or formatting criteria.
+3. The LocalDB procedure now tests GUID and decimal(19,4) in/out including
+   1234.5678 + 0.0001. Field tests distinguish money from decimal, and
+   check GUID, time, datetimeoffset, XML and datetime2. SQL Server's legacy
+   driver returned text for the last four. Driver 17 returned byte arrays
+   for time, datetimeoffset and XML, and a Date for datetime2. These
+   results are driver-specific. Unknown provider types are not guaranteed
+   lossless. Numeric parameter precision/scale overflow is rejected.

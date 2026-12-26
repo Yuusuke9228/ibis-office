@@ -1311,6 +1311,9 @@ fn prepare_batch(
                         let width = p.first_data_col;
                         let start = col - p.location.first_column;
                         let end = right - p.location.first_column;
+                        if width == 0 || p.first_data_row == 0 {
+                            return Err("Missing pivot label band".into());
+                        }
                         let column_label = start >= width && last < first;
                         let full_row = !insert && start == 0 && (right == p.location.last_column || (right.checked_add(1) == Some(p.location.last_column)
                                 && p.col_items.last().is_some_and(|line| line.kind.as_deref()==Some("grand"))))

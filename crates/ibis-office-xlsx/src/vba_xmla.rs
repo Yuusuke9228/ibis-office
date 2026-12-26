@@ -197,8 +197,8 @@ pub(in crate::vba_bridge) fn refresh(
         || w == 0
         || h == 0
         || w.saturating_mul(h) > 65536
-        || r == 0
-        || c == 0
+        || p.first_data_row == 0
+        || p.first_data_col == 0
         || r.checked_add(h as u32 - 1) != Some(p.location.last_row)
         || c.checked_add(w as u32 - 1) != Some(p.location.last_column)
         || b.row_labels.len() != h
@@ -208,7 +208,7 @@ pub(in crate::vba_bridge) fn refresh(
     }
     let mut next = old.clone();
     let mut targets = vec![None; h * w];
-    let mut labels = 0;
+    let mut labels = std::collections::HashSet::new();
     for (i, cell) in old.cells.iter().enumerate() {
         let (y, x) = (cell.row, cell.column);
         if y > p.location.last_row || x > p.location.last_column {
@@ -222,10 +222,9 @@ pub(in crate::vba_bridge) fn refresh(
             None
         };
         if let Some(label) = expected {
-            if &cell.text != label {
+            if &cell.text != label || !labels.insert((y, x)) {
                 return Err("XMLA label mismatch".into());
             }
-            labels += 1;
         }
         if y >= r
             && x >= c
@@ -237,7 +236,7 @@ pub(in crate::vba_bridge) fn refresh(
             return Err("Unsafe XMLA target".into());
         }
     }
-    if labels != w + h || targets.contains(&None) {
+    if labels.len() != w + h || targets.contains(&None) {
         return Err("Incomplete XMLA range".into());
     }
     let values = CACHE.with_borrow_mut(|cache| {
