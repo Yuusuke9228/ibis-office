@@ -52,6 +52,114 @@ pub(super) fn approved(book: Option<&Path>, url: &str) -> bool {
         && endpoint(url)
 }
 
+// Only operator configuration selects the issuer. Neither a workbook nor
+// a resource challenge can change the token endpoint or the audience.
+fn oauth_request(
+    resource: &str,
+    provider: &str,
+    setting: impl Fn(&str) -> Option<String>,
+) -> Result<(String, String), String> {
+    let url = url::Url::parse(resource).map_err(|_| "Invalid resource")?;
+    if !endpoint(resource) || url.scheme() != "https" || url.port().is_some() {
+        return Err("Expected a secure cloud resource".into());
+    }
+    let host = url.host_str().ok_or("Missing host")?;
+    let required = |key: &str| {
+        setting(key)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Missing OAuth configuration")
+    };
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    let issuer = match provider {
+        "microsoft-graph" if host == "graph.microsoft.com" => {
+            let tenant = required("TENANT")?;
+            if tenant.len() != 36
+                || !tenant.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+            {
+                return Err("Invalid tenant ID".into());
+            }
+            form.append_pair("grant_type", "client_credentials")
+                .append_pair("scope", "https://graph.microsoft.com/.default");
+            format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
+        }
+        "google"
+            if matches!(
+                host,
+                "www.googleapis.com"
+                    | "sheets.googleapis.com"
+                    | "drive.googleapis.com"
+                    | "analyticsdata.googleapis.com"
+                    | "bigquery.googleapis.com"
+            ) =>
+        {
+            form.append_pair("grant_type", "refresh_token")
+                .append_pair("refresh_token", &required("REFRESH_TOKEN")?);
+            "https://oauth2.googleapis.com/token".to_owned()
+        }
+        _ => return Err("OAuth provider and resource must match".into()),
+    };
+    form.append_pair("client_id", &required("CLIENT_ID")?)
+        .append_pair("client_secret", &required("CLIENT_SECRET")?);
+    Ok((issuer, form.finish()))
+}
+
+fn access_token(bytes: &[u8]) -> Result<String, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "Invalid OAuth response")?;
+    if v.get("error").is_some()
+        || !v["token_type"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("Bearer"))
+        || v.get("expires_in")
+            .is_some_and(|s| s.as_u64().unwrap_or_default() == 0)
+    {
+        return Err("OAuth grant failed".into());
+    }
+    v["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned)
+        .ok_or_else(|| "Invalid bearer token".into())
+}
+
+fn token(agent: &ureq::Agent, resource: &str) -> Result<Option<String>, String> {
+    let manual = std::env::var_os("IBIS_VBA_WEB_BEARER");
+    let Some(provider) = std::env::var_os("IBIS_VBA_OAUTH_PROVIDER") else {
+        return manual
+            .map(|s| s.into_string().map_err(|_| "Invalid bearer token".into()))
+            .transpose();
+    };
+    if manual.is_some() {
+        return Err("Conflicting OAuth configuration".into());
+    }
+    let (issuer, body) = oauth_request(
+        resource,
+        provider.to_str().ok_or("Invalid provider")?,
+        |name| std::env::var(format!("IBIS_VBA_OAUTH_{name}")).ok(),
+    )?;
+    let mut reply = agent
+        .post(&issuer)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .send(body.as_bytes())
+        .map_err(|_| "OAuth token exchange failed")?;
+    if reply.status().as_u16() != 200 {
+        return Err("OAuth token exchange rejected".into());
+    }
+    let bytes = reply
+        .body_mut()
+        .with_config()
+        .limit(65536)
+        .read_to_vec()
+        .map_err(|_| "Invalid OAuth response")?;
+    access_token(&bytes).map(Some)
+}
+
 fn download(url: &str) -> Result<Vec<u8>, String> {
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -60,7 +168,7 @@ fn download(url: &str) -> Result<Vec<u8>, String> {
         .build()
         .new_agent();
     let mut req = agent.get(url).header("Accept", "application/json");
-    if let Ok(token) = std::env::var("IBIS_VBA_WEB_BEARER") {
+    if let Some(token) = token(&agent, url)? {
         if !url.starts_with("https://")
             || token.is_empty()
             || !token.bytes().all(|b| b.is_ascii_graphic())
@@ -152,13 +260,32 @@ fn pages(
             }
             out.push_str(part);
         }
-        let Some(next) = ["@odata.nextLink", "odata.nextLink", "@nextLink", "nextLink"]
-            .iter()
-            .find_map(|name| obj.get(*name))
-        else {
-            break;
+        let link = if let Some(page) = obj.get("nextPageToken") {
+            let token: String =
+                serde_json::from_str(page.get()).map_err(|_| "Invalid page token")?;
+            if token.is_empty() {
+                return Err("Invalid page token".into());
+            }
+            let mut next = url::Url::parse(first).map_err(|_| "Invalid feed URL")?;
+            let params: Vec<_> = next
+                .query_pairs()
+                .filter(|(k, _)| k != "pageToken")
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            next.query_pairs_mut()
+                .clear()
+                .extend_pairs(params)
+                .append_pair("pageToken", &token);
+            next.to_string()
+        } else {
+            let Some(next) = ["@odata.nextLink", "odata.nextLink", "@nextLink", "nextLink"]
+                .iter()
+                .find_map(|name| obj.get(*name))
+            else {
+                break;
+            };
+            serde_json::from_str::<String>(next.get()).map_err(|_| "Invalid continuation")?
         };
-        let link: String = serde_json::from_str(next.get()).map_err(|_| "Invalid continuation")?;
         let url = current
             .join(&link)
             .map_err(|_| "Invalid continuation URL")?;
@@ -239,4 +366,90 @@ fn web_endpoint_requires_https_or_literal_loopback() {
     ] {
         assert!(!endpoint(invalid));
     }
+}
+
+#[test]
+fn fixed_issuers_and_encoded_oauth_grants() {
+    let setting = |name: &str| {
+        Some(
+            if name == "TENANT" {
+                "00000000-0000-0000-0000-000000000001"
+            } else {
+                "a+b=c&d"
+            }
+            .to_owned(),
+        )
+    };
+    let (ms, body) = oauth_request(
+        "https://graph.microsoft.com/v1.0/users",
+        "microsoft-graph",
+        setting,
+    )
+    .unwrap();
+    assert_eq!(
+        ms,
+        "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000001/oauth2/v2.0/token"
+    );
+    assert!(body.contains("grant_type=client_credentials") && !body.contains("refresh_token"));
+    let (g, body) = oauth_request(
+        "https://www.googleapis.com/drive/v3/files",
+        "google",
+        setting,
+    )
+    .unwrap();
+    assert_eq!(g, "https://oauth2.googleapis.com/token");
+    assert!(body.contains("refresh_token=a%2Bb%3Dc%26d"));
+    for url in [
+        "https://www.googleapis.com.evil.example/",
+        "https://graph.microsoft.com/",
+        "https://www.googleapis.com:8080/",
+        "http://127.0.0.1/",
+    ] {
+        assert!(oauth_request(url, "google", setting).is_err());
+    }
+    assert!(
+        oauth_request("https://graph.microsoft.com/", "microsoft-graph", |_| Some(
+            "../common".into()
+        ))
+        .is_err()
+    );
+    assert!(oauth_request("https://www.googleapis.com/", "google", |_| None).is_err());
+}
+
+#[test]
+fn token_errors_never_echo_response() {
+    assert_eq!(
+        access_token(br#"{"token_type":"bearer","access_token":"test","expires_in":60}"#).unwrap(),
+        "test"
+    );
+    for data in [
+        r#"{"error":"secret"}"#,
+        r#"{"access_token":"secret","token_type":"Bearer","expires_in":0}"#,
+        r#"{"access_token":"secret\r\n","token_type":"Bearer"}"#,
+        r#"{"token_type":"basic","access_token":"secret"}"#,
+    ] {
+        assert!(
+            !access_token(data.as_bytes())
+                .unwrap_err()
+                .contains("secret")
+        );
+    }
+}
+
+#[test]
+fn page_token_requires_exact_encoded_continuation() {
+    let first = "https://www.googleapis.com/drive/v3/files";
+    let grant = "https://www.googleapis.com/drive/v3/files?pageToken=a%2Bb";
+    let load = |url: &str| {
+        Ok(if url == first {
+            br#"{"files":[{"id":"a"}],"nextPageToken":"a+b"}"#.to_vec()
+        } else {
+            br#"{"files":[{"id":"b"}]}"#.to_vec()
+        })
+    };
+    assert!(pages(&mut Responses::new(), 0, first, "files", "", load).is_err());
+    assert_eq!(
+        pages(&mut Responses::new(), 0, first, "files", grant, load).unwrap(),
+        br#"[{"id":"a"},{"id":"b"}]"#
+    );
 }

@@ -951,13 +951,19 @@ fn source_of(body: &str) -> Result<Source, CodeError> {
         return Ok(source);
     }
     // Connection-only web sources. Parsing never performs a request.
-    if let Some(("Table.FromRecords", json)) = call(body)
-        && let Some(("Json.Document", web)) = call(json)
-        && let Some(("Web.Contents", arg)) = call(web)
-        && let Some(name) = unquote(arg)
-        && (name.starts_with("https://") || name.starts_with("http://"))
-    {
-        return Ok(Source::JsonArray { name, key: None });
+    if let Some(("Table.FromRecords", json)) = call(body) {
+        let (doc, field) = match json.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
+            Some((doc, name)) if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+                (doc, Some(name.to_owned())),
+            _ => (json, None),
+        };
+        if let Some(("Json.Document", web)) = call(doc)
+            && let Some(("Web.Contents", arg)) = call(web)
+            && let Some(name) = unquote(arg)
+            && (name.starts_with("https://") || name.starts_with("http://"))
+        {
+            return Ok(Source::JsonArray { name, key: field });
+        }
     }
     if let Some(("OData.Feed", arg)) = call(body)
         && let Some(name) = unquote(arg)

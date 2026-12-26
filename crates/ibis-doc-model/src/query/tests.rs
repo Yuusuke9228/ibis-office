@@ -906,3 +906,13 @@ fn a_sql_query_round_trips_and_unknown_inputs_are_left_out() {
     assert_eq!(checks.len(), 1);
     assert_eq!(saved[1], other);
 }
+
+#[test]
+fn cloud_record_fields_round_trip_without_contacting_provider() {
+    let base = Query::new("Q", Source::Blank);
+    let m = r#"let Source = Table.FromRecords(Json.Document(Web.Contents("https://www.googleapis.com/drive/v3/files?fields=files(id,name)"))[files]) in Source"#;
+    let q = m_to_query(m, &base).unwrap();
+    assert!(matches!(&q.source, Source::JsonArray { key: Some(f), .. } if f == "files"));
+    assert_eq!(m_to_query(&query_to_m(&q), &base).unwrap().source, q.source);
+    assert!(m_to_query(&m.replace("[files]", "[files][0]"), &base).is_err());
+}

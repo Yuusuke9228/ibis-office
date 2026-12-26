@@ -290,8 +290,8 @@ so keep both it and the input directory protected from replacement.
   scripts/compare-vba-table-body-252.ps1 -Directory. Excel and the exported
   books agreed on C3:D6 and 25 after inserting C4:D4 down, and C3:D4 and
   9 after deleting C4 up. The latter expands to the table width. Inserting
-  C4 down alone is rejected by Excel and the runtime. The supported resize
-  path requires a header and no totals or active filter criteria. Deleting
+  C4 down alone is rejected by Excel and the runtime. These original
+  fixtures have headers and no totals or active filter criteria. Deleting
   C4:D5 left C3:D4 with a blank data row and zero in H2 on both sides.
   See below for column shifts. Splitting pivots remains restricted.
 
@@ -343,9 +343,14 @@ driver. This grants the workbook the full authority of that database
 account, including any DDL, procedure calls and implicit commits allowed
 by the driver. Use an isolated DSN, least privilege, and a trusted immutable
 workbook. Do not expose this setting to general-purpose workbooks.
-The first result set is returned when present. There is a 32768-byte
-command limit. Binary columns, multiple result sets and output parameters
-are not covered.
+With a rowset-producing first statement, use Set rs = rs.NextRecordset
+to consume additional results. This closes the previous cursor. An empty
+rowset has EOF true. The end of the chain returns Nothing. The native
+path buffers up to 64 results with shared limits of 65536 cells and
+4194304 UTF-16 units. SQL text is limited to 32768 bytes. Binary columns,
+batches beginning with a non-rowset statement, and output parameters
+(including RecordsAffected) are not covered. The Windows SQL Server and
+ODBC Driver 17 probes check 40, 32, an empty result and end of chain.
 
 Test native_sql_transaction separately with a dedicated NATIVE252 DSN and
 the same Changes schema as WRITE252. Use --ignored native_sql_transaction.
@@ -380,8 +385,46 @@ bearer token. For loopback, serve only the generated sales.json at /sales,
 grant that exact URL and check there is one GET, none for /sales/other.
 Compile scripts/WebExcelProbe.cs with the x64 .NET Framework csc.exe to
 perform the equivalent Excel check. It runs a private loopback listener.
-Provider-specific OAuth consent, cloud tenant discovery and automatic token
-renewal are outside these checks.
+The loopback probe also tests the files field of a JSON object, using
+Table.FromRecords(Json.Document(Web.Contents(url))[files]).
+
+### OAuth grants for approved desktop sources
+
+The existing exact workbook and resource grants remain mandatory. Never
+set IBIS_VBA_WEB_BEARER together with OAuth. Provision secrets externally
+for one isolated process. Do not store them in a workbook or shell history.
+
+- IBIS_VBA_OAUTH_PROVIDER=microsoft-graph uses an Entra application with
+  admin-approved minimal permissions. Set IBIS_VBA_OAUTH_TENANT to the tenant
+  GUID and IBIS_VBA_OAUTH_CLIENT_ID and IBIS_VBA_OAUTH_CLIENT_SECRET.
+  Only graph.microsoft.com is accepted. The application requests the Graph
+  .default scope from the fixed Microsoft v2 token endpoint.
+- IBIS_VBA_OAUTH_PROVIDER=google uses the client ID and secret above plus
+  IBIS_VBA_OAUTH_REFRESH_TOKEN from a prior consent grant. It exchanges
+  the grant at oauth2.googleapis.com. Use a read-only scope and a query
+  selecting scalar fields, for example files(id,name) on the Drive API.
+  The API host allowlist is in vba_web_query.rs. For nextPageToken the
+  exact next URL with pageToken also needs IBIS_VBA_WEB_PAGES permission.
+
+Each uncached fetch acquires a fresh token. No interactive registration,
+consent browser or credential store is installed. The token endpoint and
+resource must use HTTPS and redirects are disabled. Tests cover grant
+encoding, rejection, token responses and continuation policy. Excel and
+ibisOffice used anonymous loopback JSON for the payload comparison.
+A live tenant token exchange has not been verified.
+
+### Totals and saved table filters
+
+Use scripts/compare-vba-filtered-tables-252.ps1 -Directory <scratch> -Prepare
+with tableSource252.xlsx in that folder. Set IBIS_TABLE_252 to the folder
+and IBIS_TOTALS_252=1, run issue252_table_shift and copy totals-*.xlsx back
+to the scratch folder. Run the same script without -Prepare. Both native
+and exported cases start from reopened files. Excel 16.0 build 20625
+accepted eight operations and returned 1004 on filtered row shifts both
+ways. The comparisons include row visibility, criteria, cell values,
+table and filter ranges, and H2 formula and result. Immediately after
+applying the filter in Excel, before saving, right insertion was also
+rejected. The saved file allowed full-height right insertion.
 
 ### Review checks
 

@@ -502,6 +502,8 @@ fn source_lines(source: &Source, first: &str) -> (Vec<String>, String) {
         Source::JsonArray { name, key } if name.starts_with("https://") || name.starts_with("http://") => {
             let code = if key.as_deref() == Some("value") {
                 format!("OData.Feed({})", q(name))
+            } else if let Some(field) = key {
+                format!("Table.FromRecords(Json.Document(Web.Contents({}))[{}])", q(name), id(field))
             } else {
                 format!("Table.FromRecords(Json.Document(Web.Contents({})))", q(name))
             };

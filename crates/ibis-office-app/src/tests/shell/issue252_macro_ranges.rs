@@ -239,6 +239,8 @@ fn table_shift() {
         let odata = url.starts_with("https://services.odata.org/");
         let expr = if odata {
             format!(r#"OData.Feed(""{url}"")"#)
+        } else if url.ends_with("/files") {
+            format!(r#"Table.FromRecords(Json.Document(Web.Contents(""{url}""))[files])"#)
         } else {
             format!(r#"Table.FromRecords(Json.Document(Web.Contents(""{url}"")))"#)
         };
