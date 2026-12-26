@@ -924,6 +924,7 @@ impl ExcelHost {
         match lower.as_str() {
             "scripting.filesystemobject" => Ok(self.sandbox_objects.create_fso()),
             "system.collections.arraylist" => self.array_lists.create(),
+            "adodb.command" => self.sandbox_objects.create_command(),
             "adodb.connection" => self.sandbox_objects.create_adodb_connection(),
             "adodb.recordset" => self.sandbox_objects.create_adodb_recordset(),
             "msxml2.domdocument.6.0" => self.msxml_objects.create_dom_document(),
@@ -3003,6 +3004,10 @@ impl ExcelHost {
 }
 
 impl Host for ExcelHost {
+    fn handles_reference_member_assignment(&self, object:ObjectHandle, name:&str) -> bool {
+        self.sandbox_objects.object_type(object)==Some("Command") && name.eq_ignore_ascii_case("activeconnection")
+    }
+
     fn debugger(&mut self) -> Option<&mut dyn Debugger> {
         self.debugger.as_mut().map(|d| d as &mut dyn Debugger)
     }
@@ -3109,13 +3114,15 @@ impl Host for ExcelHost {
     ) -> Result<(Value, Vec<Value>), HostError> {
         let output = self.sandbox_objects.output_position(object, name)
             .ok_or_else(|| HostError::new(438, "Unsupported output parameter"))?;
-        let options = if output == 1 {
+        let command = self.sandbox_objects.object_type(object)==Some("Command");
+        let options = if output == 1 || command {
             match args.get(2) {
                 None | Some(Value::Missing) => 1,
                 Some(v) => value_to_i32(v)?,
             }
         } else { 1 };
-        if args.len() > 2 * output + 1 || !matches!(options, -1 | 1 | 128 | 129) {
+        if command && (args.len()>3 || args.get(1).is_some_and(|v|!matches!(v, Value::Missing)) || !matches!(options,-1 | 1 | 128 | 129))
+            || !command && (args.len() > 2 * output + 1 || !matches!(options, -1 | 1 | 128 | 129)) {
             return Err(HostError::new(450, "Invalid ADO arguments"));
         }
         self.sandbox_objects.records_affected = -1;
@@ -3129,6 +3136,13 @@ impl Host for ExcelHost {
     }
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
+        if self.sandbox_objects.object_type(object)==Some("Command") {
+            match name {
+                "createparameter" => return &["name","type","direction","size","value"],
+                "execute" => return &["recordsaffected","parameters","options"],
+                _=>{}
+            }
+        }
         match self.sandbox_objects.output_position(object, name) {
             Some(1) => return &["commandtext", "recordsaffected", "options"],
             Some(0) => return &["recordsaffected"],
@@ -4799,7 +4813,7 @@ impl Host for ExcelHost {
     ) -> Result<Option<Value>, HostError> {
         if matches!(
             self.sandbox_objects.object_type(object),
-            Some("Field" | "Fields" | "Recordset")
+            Some("Field" | "Fields" | "Recordset" | "Parameter" | "Parameters")
         ) {
             return self.sandbox_objects.member(
                 &self.sandbox_config,
@@ -5456,6 +5470,13 @@ fn excel_constant(name: &str) -> Option<i32> {
         "xlsunburst" => 120,
         "adopenstatic" => 3,
         "adopenforwardonly" | "adstateclosed" => 0,
+        "adcmdstoredproc" | "adparamreturnvalue" => 4,
+        "adparaminput" => 1,
+        "adparamoutput" => 2,
+        "adparaminputoutput" | "adinteger" => 3,
+        "adbigint" => 20,
+        "addouble" => 5,
+        "advarwchar" => 202,
         "adlockreadonly" | "adstateopen" | "adcmdtext" => 1,
         "xland" => 1,
         "xlor" => 2,

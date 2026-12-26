@@ -25,6 +25,8 @@ use ibis_vba::{HostError, ObjectHandle, SequentialInput, Value};
 
 use crate::protocol::SandboxConfig;
 
+#[path="ado_command.rs"]
+mod commands;
 const FSO_ROOT: u64 = (1 << 58) | (1 << 49);
 const FSO_STREAM_BASE: u64 = FSO_ROOT | (1 << 32);
 const FSO_FILE_BASE: u64 = FSO_ROOT | (1 << 33);
@@ -409,6 +411,7 @@ const FIELDS_BASE: u64 = FIELD_BASE + (1 << 32);
 
 #[derive(Default)]
 pub(crate) struct SandboxObjects {
+    commands: commands::Objects,
     streams: Vec<TextStreamState>,
     files: Vec<PathBuf>,
     folders: Vec<PathBuf>,
@@ -466,6 +469,7 @@ impl SandboxObjects {
         if self.folder_index(handle).is_some() {
             return Some("Folder");
         }
+        if let Some(t)=self.commands.kind(handle) { return Some(t); }
         if self.adodb_conn_index(handle).is_some() {
             return Some("Connection");
         }
@@ -502,6 +506,7 @@ impl SandboxObjects {
 
     pub(crate) fn output_position(&self, h: ObjectHandle, name: &str) -> Option<usize> {
         match name {
+            "execute" if self.commands.kind(h)==Some("Command") => Some(0),
             "execute" if self.adodb_conn_index(h).is_some() => Some(1),
             "nextrecordset" if self.adodb_rs_index(h).is_some() => Some(0),
             _ => None,
@@ -516,6 +521,7 @@ impl SandboxObjects {
         name: &str,
         arguments: &[Value],
     ) -> Result<Option<Value>, HostError> {
+        if self.commands.kind(handle).is_some(){return self.command_member(config,handle,name,arguments).map(Some);}
         if (FIELD_BASE..FIELDS_BASE).contains(&handle.0) {
             let key = (handle.0 - FIELD_BASE) as usize;
             let cursor = self.cursor(key / 256)?;
@@ -573,6 +579,7 @@ impl SandboxObjects {
         name: &str,
         value: Value,
     ) -> Result<bool, HostError> {
+        if self.commands.kind(handle).is_some(){return self.set_command(handle,name,value).map(|_|true);}
         if let Some(idx) = self.adodb_conn_index(handle)
             && name == "connectionstring"
         {

@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Additional terms under AGPL-3.0 section 7(b): see NOTICE.
+
+//! Late-bound ADO commands. Procedure calls use positional ODBC markers.
+//! Output buffers stay alive until all rowsets have been consumed.
+use super::*;
+type Result<T> = std::result::Result<T, HostError>;
+const CMD: u64 = FIELDS_BASE + (1 << 32);
+const PARAMS: u64 = CMD + (1 << 32);
+const PARAM: u64 = PARAMS + (1 << 32);
+#[derive(Default)]
+pub(super) struct Objects {
+    commands: Vec<Command>,
+    params: Vec<Parameter>,
+}
+struct Command {
+    text: String,
+    kind: i32,
+    conn: Option<usize>,
+    params: Vec<usize>,
+}
+struct Parameter {
+    name: String,
+    kind: i32,
+    direction: i32,
+    size: i32,
+    value: Value,
+}
+fn invalid() -> HostError {
+    HostError::new(3001, "Invalid ADO parameter")
+}
+fn unknown() -> HostError {
+    HostError::new(3265, "Unknown parameter")
+}
+fn obj(base: u64, index: usize) -> Value {
+    Value::Object(ObjectHandle(base + index as u64))
+}
+fn index(h: ObjectHandle, base: u64, len: usize) -> Option<usize> {
+    usize::try_from(h.0.checked_sub(base)?)
+        .ok()
+        .filter(|&i| i < len)
+}
+impl Objects {
+    pub(super) fn kind(&self, h: ObjectHandle) -> Option<&'static str> {
+        if index(h, CMD, self.commands.len()).is_some() {
+            Some("Command")
+        } else if index(h, PARAMS, self.commands.len()).is_some() {
+            Some("Parameters")
+        } else if index(h, PARAM, self.params.len()).is_some() {
+            Some("Parameter")
+        } else {
+            None
+        }
+    }
+    fn lookup(&self, i: usize, key: &Value) -> Result<usize> {
+        let ids = &self.commands[i].params;
+        match key {
+            Value::Text(s) => ids
+                .iter()
+                .position(|&n| self.params[n].name.eq_ignore_ascii_case(s)),
+            _ => value_i32(key)
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n < ids.len()),
+        }
+        .ok_or_else(unknown)
+    }
+}
+impl SandboxObjects {
+    pub(crate) fn create_command(&mut self) -> Result<Value> {
+        let list = &mut self.commands.commands;
+        if list.len() >= MAX_OBJECTS {
+            return Err(HostError::new(28, "ADO command limit"));
+        }
+        list.push(Command {
+            text: String::new(),
+            kind: -1,
+            conn: None,
+            params: vec![],
+        });
+        Ok(obj(CMD, list.len() - 1))
+    }
+    pub(super) fn set_command(&mut self, h: ObjectHandle, name: &str, value: Value) -> Result<()> {
+        if let Some(i) = index(h, CMD, self.commands.commands.len()) {
+            match name {
+                "activeconnection" => {
+                    self.commands.commands[i].conn = match value {
+                        Value::Object(c) => Some(self.adodb_conn_index(c).ok_or_else(invalid)?),
+                        Value::Nothing => None,
+                        _ => return Err(invalid()),
+                    }
+                }
+                "commandtext" => self.commands.commands[i].text = value.text(),
+                "commandtype" => {
+                    self.commands.commands[i].kind = value_i32(&value)
+                        .filter(|n| matches!(n, -1 | 1 | 4))
+                        .ok_or_else(invalid)?
+                }
+                _ => return Err(HostError::new(438, "Unknown Command property")),
+            }
+        } else {
+            let i = index(h, PARAM, self.commands.params.len()).ok_or_else(invalid)?;
+            let p = &mut self.commands.params[i];
+            match name {
+                "value" | "" => p.value = value,
+                "direction" => {
+                    p.direction = value_i32(&value)
+                        .filter(|d| (1..=4).contains(d))
+                        .ok_or_else(invalid)?
+                }
+                "name" => p.name = value.text(),
+                "type" => p.kind = value_i32(&value).ok_or_else(invalid)?,
+                "size" => {
+                    p.size = value_i32(&value)
+                        .filter(|n| (0..=65535).contains(n))
+                        .ok_or_else(invalid)?
+                }
+                _ => return Err(HostError::new(438, "Unknown Parameter property")),
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn command_member(
+        &mut self,
+        config: &SandboxConfig,
+        h: ObjectHandle,
+        name: &str,
+        a: &[Value],
+    ) -> Result<Value> {
+        let objects = &mut self.commands;
+        if let Some(i) = index(h, PARAM, objects.params.len()) {
+            let p = &objects.params[i];
+            return match name {
+                "value" | "" => Ok(p.value.clone()),
+                "name" => Ok(Value::Text(p.name.clone())),
+                "size" => Ok(Value::Long(p.size)),
+                "direction" => Ok(Value::Long(p.direction)),
+                "type" => Ok(Value::Long(p.kind)),
+                _ => Err(HostError::new(438, "Unknown Parameter member")),
+            };
+        }
+        if let Some(i) = index(h, PARAMS, objects.commands.len()) {
+            return match (name, a) {
+                ("count", []) => Ok(Value::Long(objects.commands[i].params.len() as i32)),
+                ("append", [Value::Object(o)]) => {
+                    let n = index(*o, PARAM, objects.params.len()).ok_or_else(invalid)?;
+                    if objects.commands[i].params.len() >= 256
+                        || objects.commands.iter().any(|c| c.params.contains(&n))
+                    {
+                        return Err(invalid());
+                    }
+                    objects.commands[i].params.push(n);
+                    Ok(Value::Empty)
+                }
+                ("delete", [key]) => {
+                    let pos = objects.lookup(i, key)?;
+                    objects.commands[i].params.remove(pos);
+                    Ok(Value::Empty)
+                }
+                ("" | "item", [key]) => Ok(obj(
+                    PARAM,
+                    objects.commands[i].params[objects.lookup(i, key)?],
+                )),
+                _ => Err(invalid()),
+            };
+        }
+        let i = index(h, CMD, objects.commands.len()).ok_or_else(invalid)?;
+        let cmd = &objects.commands[i];
+        match (name, a) {
+            ("activeconnection", []) => Ok(cmd
+                .conn
+                .map(|k| obj(ADODB_CONN_BASE, k))
+                .unwrap_or(Value::Nothing)),
+            ("commandtext", []) => Ok(Value::Text(cmd.text.clone())),
+            ("commandtype", []) => Ok(Value::Long(cmd.kind)),
+            ("parameters", []) => Ok(obj(PARAMS, i)),
+            ("parameters", [key]) => Ok(obj(PARAM, cmd.params[objects.lookup(i, key)?])),
+            ("createparameter", _) if a.len() <= 5 && objects.params.len() < MAX_OBJECTS => {
+                let arg = |n: usize| a.get(n).filter(|v| !matches!(v, Value::Missing));
+                let num = |n, default| arg(n).map_or(Some(default), value_i32).ok_or_else(invalid);
+                let p = Parameter {
+                    name: arg(0).map(Value::text).unwrap_or_default(),
+                    kind: num(1, 0)?,
+                    direction: num(2, 1)?,
+                    size: num(3, 0)?,
+                    value: arg(4).cloned().unwrap_or(Value::Null),
+                };
+                if !(1..=4).contains(&p.direction) || !(0..=65535).contains(&p.size) {
+                    return Err(invalid());
+                }
+                objects.params.push(p);
+                Ok(obj(PARAM, objects.params.len() - 1))
+            }
+            ("execute", []) => {
+                let owner = cmd
+                    .conn
+                    .ok_or_else(|| HostError::new(3709, "Expected ActiveConnection"))?;
+                let conn = &self.adodb_conns[owner];
+                if conn.db.is_none() {
+                    return Err(HostError::new(3704, "Connection is closed"));
+                }
+                #[cfg(any(windows, feature = "odbc"))]
+                if conn.transaction {
+                    let dsn = conn
+                        .connection_string
+                        .trim()
+                        .trim_end_matches(';')
+                        .split_once('=')
+                        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("dsn"))
+                        .map(|(_, s)| s.trim())
+                        .ok_or_else(invalid)?;
+                    if std::env::var("IBIS_VBA_NATIVE_SQL_DSN").as_deref() == Ok(dsn)
+                        && crate::ado::write_grant(config, dsn)
+                    {
+                        let rows =
+                            bound::run(conn.db.as_ref().unwrap(), cmd, &mut objects.params, owner)?;
+                        self.records_affected =
+                            rows.as_ref().and_then(|r| r.affected).unwrap_or(-1);
+                        if let Some(rows) = rows {
+                            let rs = self.create_adodb_recordset()?;
+                            *self.adodb_rs.last_mut().unwrap() = Some(rows);
+                            return Ok(rs);
+                        }
+                        return Ok(Value::Nothing);
+                    }
+                }
+                let _ = config;
+                Err(HostError::new(
+                    70,
+                    "Command requires a native SQL grant and transaction",
+                ))
+            }
+            _ => Err(HostError::new(
+                438,
+                "Unsupported Command member or arguments",
+            )),
+        }
+    }
+}
+
+#[cfg(any(windows, feature = "odbc"))]
+mod bound {
+    use super::*;
+    use odbc_api::{
+        InOut, Nullable, Out, ParameterTupleElement, buffers::Indicator, parameter::VarWCharBox,
+    };
+    enum Buffer {
+        Int(Nullable<i32>),
+        Big(Nullable<i64>),
+        Float(Nullable<f64>),
+        Wide(VarWCharBox),
+    }
+    struct Params(Vec<(i32, Buffer)>);
+    // SAFETY: each binding refers to a distinct element in this fixed Vec.
+    // No mutation, reallocation or read until bound_odbc drops its statement.
+    unsafe impl odbc_api::ParameterCollection for Params {
+        fn parameter_set_size(&self) -> usize {
+            1
+        }
+        unsafe fn bind_parameters_to(
+            &mut self,
+            stmt: &mut impl odbc_api::handles::Statement,
+        ) -> std::result::Result<(), odbc_api::Error> {
+            for (i, (direction, buffer)) in self.0.iter_mut().enumerate() {
+                let n = (i + 1) as u16;
+                macro_rules! bind {
+                    ($v:expr) => {{
+                        // SAFETY: buffers are exclusively borrowed through the last SQLMoreResults.
+                        unsafe {
+                            match *direction {
+                                1 => (&*$v).bind_to(n, stmt),
+                                3 => InOut($v).bind_to(n, stmt),
+                                _ => Out($v).bind_to(n, stmt),
+                            }
+                        }?
+                    }};
+                }
+                match buffer {
+                    Buffer::Int(v) => bind!(v),
+                    Buffer::Big(v) => bind!(v),
+                    Buffer::Float(v) => bind!(v),
+                    Buffer::Wide(v) => bind!(v),
+                }
+            }
+            Ok(())
+        }
+    }
+    impl Buffer {
+        fn new(p: &Parameter) -> Result<Self> {
+            let null = matches!(p.direction, 2 | 4) || matches!(p.value, Value::Null);
+            let text = if null { String::new() } else { p.value.text() };
+            macro_rules! scalar {
+                () => {
+                    if null {
+                        Nullable::null()
+                    } else {
+                        Nullable::new(text.parse().map_err(|_| invalid())?)
+                    }
+                };
+            }
+            Ok(match p.kind {
+                3 => Self::Int(scalar!()),
+                20 => Self::Big(scalar!()),
+                5 => Self::Float(scalar!()),
+                202 if (1..=65535).contains(&p.size) => {
+                    let mut data: Vec<_> = text.encode_utf16().take(p.size as usize + 1).collect();
+                    if data.len() > p.size as usize {
+                        return Err(invalid());
+                    }
+                    let indicator = if null {
+                        Indicator::Null
+                    } else {
+                        Indicator::Length(data.len() * 2)
+                    };
+                    data.resize(p.size as usize + 1, 0);
+                    Self::Wide(VarWCharBox::from_buffer(data.into_boxed_slice(), indicator))
+                }
+                _ => return Err(invalid()),
+            })
+        }
+        fn read(self) -> Result<Value> {
+            Ok(match self {
+                Self::Int(x) => x.into_opt().map(Value::Long),
+                Self::Big(x) => x.into_opt().map(Value::LongLong),
+                Self::Float(x) => x.into_opt().map(Value::Double),
+                Self::Wide(x) => {
+                    if !x.is_complete() {
+                        return Err(HostError::new(3421, "Output truncated"));
+                    }
+                    x.as_slice()
+                        .map(String::from_utf16)
+                        .transpose()
+                        .map_err(|_| invalid())?
+                        .map(Value::Text)
+                }
+            }
+            .unwrap_or(Value::Null))
+        }
+    }
+    pub(super) fn run(
+        source: &crate::ado::Source,
+        cmd: &Command,
+        params: &mut [Parameter],
+        owner: usize,
+    ) -> Result<Option<crate::ado::Cursor>> {
+        let crate::ado::Source::Odbc(db) = source else {
+            return Err(invalid());
+        };
+        if cmd.text.is_empty() || cmd.text.len() > 32768 || cmd.text.contains('\0') {
+            return Err(invalid());
+        }
+        let mut bindings = Params(Vec::new());
+        let mut ret = false;
+        for &id in &cmd.params {
+            let p = &params[id];
+            if p.direction == 4 {
+                if !bindings.0.is_empty() || cmd.kind != 4 || p.kind != 3 {
+                    return Err(invalid());
+                }
+                ret = true;
+            }
+            bindings.0.push((p.direction, Buffer::new(p)?));
+        }
+        let sql = if cmd.kind == 4 {
+            if !cmd.text.split('.').all(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'#'))
+            }) {
+                return Err(invalid());
+            }
+            let prefix = if ret { "? = " } else { "" };
+            let marks = vec!["?"; cmd.params.len() - usize::from(ret)].join(",");
+            format!("{{{prefix}CALL {}({marks})}}", cmd.text)
+        } else {
+            cmd.text.clone()
+        };
+        let rows =
+            crate::ado::Cursor::bound_odbc(db, &sql, Some(owner), false, true, &mut bindings)?;
+        let values = cmd
+            .params
+            .iter()
+            .copied()
+            .zip(bindings.0)
+            .filter(|(_, (d, _))| *d != 1)
+            .map(|(id, (_, b))| Ok((id, b.read()?)))
+            .collect::<Result<Vec<_>>>()?;
+        for (id, value) in values {
+            params[id].value = value
+        }
+        Ok(rows)
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an isolated SQL Server LocalDB instance"]
+fn sqlserver_odbc_sales_output() {
+    use odbc_api::{ConnectionOptions, environment};
+    let pipe = std::env::var("IBIS_LOCALDB_PIPE").unwrap();
+    let driver = std::env::var("IBIS_SQLSERVER_DRIVER").unwrap();
+    assert!(matches!(
+        driver.as_str(),
+        "SQL Server" | "ODBC Driver 17 for SQL Server"
+    ));
+    let key = pipe
+        .strip_prefix(r"np:\\.\pipe\LOCALDB#")
+        .and_then(|s| s.strip_suffix(r"\tsql\query"))
+        .unwrap();
+    assert!(!key.is_empty() && key.bytes().all(|b| b.is_ascii_hexdigit()));
+    let conn = environment()
+        .unwrap()
+        .connect_with_connection_string(
+            &format!("Driver={{{driver}}};Server={pipe};Database=tempdb;Trusted_Connection=Yes;"),
+            ConnectionOptions::default(),
+        )
+        .unwrap();
+    conn.set_autocommit(false).unwrap();
+    conn.execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; RETURN 17; END",(),Some(5)).unwrap();
+    let source = crate::ado::Source::Odbc(conn);
+    let cmd = Command {
+        text: "#IbisOutput".into(),
+        kind: 4,
+        conn: Some(0),
+        params: vec![0, 1, 2, 3],
+    };
+    let mut params = vec![];
+    for (direction, kind, value) in [
+        (4, 3, Value::Null),
+        (1, 3, Value::Long(7)),
+        (3, 3, Value::Long(35)),
+        (2, 202, Value::Null),
+    ] {
+        params.push(Parameter {
+            name: String::new(),
+            kind,
+            direction,
+            size: 32,
+            value,
+        });
+    }
+    let row = bound::run(&source, &cmd, &mut params, 0).unwrap().unwrap();
+    assert_eq!(row.rows[0][0].text(), "7");
+    assert_eq!(params[0].value.text(), "17");
+    assert_eq!(params[2].value.text(), "42");
+    assert_eq!(params[3].value.text(), "North");
+    source.transaction("rollbacktrans").unwrap();
+}

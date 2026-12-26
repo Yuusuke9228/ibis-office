@@ -349,11 +349,19 @@ impl Cursor {
     }
 
     fn fetch_odbc(
+        db: &odbc_api::Connection<'_>, sql: &str, owner: Option<usize>,
+        static_cursor: bool, multiple: bool,
+    ) -> Result<Option<Self>> {
+        Self::bound_odbc(db,sql,owner,static_cursor,multiple,())
+    }
+
+    pub(crate) fn bound_odbc(
         db: &odbc_api::Connection<'_>,
         sql: &str,
         owner: Option<usize>,
         static_cursor: bool,
         multiple: bool,
+        params: impl odbc_api::ParameterCollectionRef,
     ) -> Result<Option<Self>> {
         use odbc_api::handles::{SqlResult, Statement};
         use odbc_api::{Cursor as _, DataType, ResultSetMetadata};
@@ -374,7 +382,7 @@ impl Cursor {
         }
         // Keep the handle even if the first statement produced only a row count.
         let _ = stmt
-            .execute(sql, ())
+            .execute(sql, params)
             .map_err(failure)?
             .map(|c| c.into_stmt());
         let mut handle = stmt.into_handle();

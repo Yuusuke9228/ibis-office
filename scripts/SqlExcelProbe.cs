@@ -44,6 +44,20 @@ class SqlExcelProbe {
                 }
                 if (batch.NextRecordset(out count)!=null) throw new Exception("Expected end of batch");
                 Console.WriteLine("PASS DML 2 closed 22 33 end");
+                c.Execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; RETURN 17; END",out count,128);
+                dynamic cmd=Create("ADODB.Command");
+                cmd.ActiveConnection=c;
+                cmd.CommandType=4;
+                cmd.CommandText="#IbisOutput";
+                cmd.Parameters.Append(cmd.CreateParameter("ret",3,4));
+                cmd.Parameters.Append(cmd.CreateParameter("n",3,1,4,7));
+                cmd.Parameters.Append(cmd.CreateParameter("amount",3,3,4,35));
+                cmd.Parameters.Append(cmd.CreateParameter("label",202,2,32));
+                dynamic output=cmd.Execute();
+                if(book.Worksheets[1].Range["B5"].CopyFromRecordset(output)!=1 || book.Worksheets[1].Range["B5"].Value2!=7) throw new Exception("Output row");
+                while(output!=null) output=output.NextRecordset(out count);
+                if(cmd.Parameters[0].Value!=17 || cmd.Parameters[2].Value!=42 || cmd.Parameters[3].Value!="North") throw new Exception("Output parameters");
+                Console.WriteLine("PASS output 7 17 42 North");
                 Console.WriteLine("PASS Excel "+x.Version+" build "+x.Build+" B2="+cell.Value2);
             } finally {
                 if (book != null) book.Close(false);

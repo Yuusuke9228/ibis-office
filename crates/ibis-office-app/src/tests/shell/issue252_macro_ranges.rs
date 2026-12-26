@@ -422,6 +422,26 @@ fn ado252() {
                 r#"    Dim c As Object, rs As Object, n As Long
     Set c = CreateObject("ADODB.Connection")
     c.Open "{source}"
+    Dim cmd As Object, par As Object
+    Set cmd = CreateObject("ADODB.Command")
+    Set cmd.ActiveConnection = c
+    cmd.CommandType = adCmdStoredProc
+    cmd.CommandText = "dbo.Total"
+    Set par = cmd.CreateParameter("amount", adInteger, adParamInputOutput, 4, 35)
+    cmd.Parameters.Append par
+    cmd.Parameters.Append cmd.CreateParameter("label", adVarWChar, adParamOutput, 32)
+    If cmd.Parameters.Count <> 2 Then Err.Raise 20
+    If cmd.Parameters("AMOUNT").Value <> 35 Then Err.Raise 21
+    par.Value = 42
+    If cmd.Parameters.Item(0).Value <> 42 Then Err.Raise 22
+    If cmd.Parameters(1).Size <> 32 Then Err.Raise 23
+    On Error Resume Next
+    cmd.Execute
+    n = Err.Number
+    On Error GoTo 0
+    If n <> 70 Then Err.Raise 24
+    cmd.Parameters.Delete "amount"
+    If cmd.Parameters.Count <> 1 Then Err.Raise 25
     n = 42
     Set rs = c.Execute("SELECT Team, SUM(Amount) AS Total FROM {table} GROUP BY Team ORDER BY Team", n, adCmdText)
     If n <> -1 Then Err.Raise 19
