@@ -153,6 +153,19 @@ fn table_shift() {
             let mut test = Scenario::open(dir.join(format!("sales267{kind}.xlsx")).to_str().unwrap());
             test.settle();
             let initial = book(&mut test);
+            if kind == "plain" {
+                run(&mut test, &rt, r#"    Range("C3:D6").AutoFilter Field:=1, Criteria1:="North"
+    If Not Rows(5).Hidden Then Err.Raise 9
+    On Error Resume Next
+    Range("D3:D6").Insert Shift:=xlToRight
+    Dim e As Long
+    e = Err.Number
+    On Error GoTo 0
+    If e <> 1004 Then Err.Raise 5"#).unwrap();
+                test.save_as("live-filter.xlsx");
+                undo(&mut test);
+                assert_eq!(book(&mut test), initial);
+            }
             for (action, op) in [
                 ("insert", r#"Range("D3:D6").Insert Shift:=xlToRight"#),
                 ("drop", r#"Range("C4").Delete Shift:=xlToLeft"#),

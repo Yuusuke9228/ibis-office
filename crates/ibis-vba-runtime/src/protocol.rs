@@ -129,6 +129,8 @@ pub struct TableSnapshot {
     pub filtered_columns: Vec<u32>,
     #[serde(default)]
     pub filtered_rows: Vec<u32>,
+    #[serde(skip)]
+    pub fresh_filter: bool,
 }
 
 /// Snapshot of a worksheet chart (`ChartObject`).
@@ -477,6 +479,12 @@ pub enum HostMutation {
     DeleteDefinedName {
         name: String,
         scope_sheet: Option<String>,
+    },
+    SetTableCriterion {
+        sheet: String,
+        name: String,
+        column: u32,
+        criterion: Option<String>,
     },
     SetAutoFilter {
         sheet: String,

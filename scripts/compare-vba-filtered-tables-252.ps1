@@ -33,6 +33,28 @@ try {
             $b=$null
             continue
         }
+        if($kind -eq 'plain'){
+            $b=$x.Workbooks.Open($source,0,$true)
+            $s=$b.Worksheets.Item(1)
+            $s.Range('C3:D6').AutoFilter(1,'North') | Out-Null
+            $rejected=$false
+            try { $s.Range('D3:D6').Insert(-4161) | Out-Null }
+            catch { if(($_.Exception.HResult -band 65535) -ne 1004){throw}; $rejected=$true }
+            if(!$rejected){throw 'Expected 1004 on a fresh filter'}
+            $expected=Snapshot $s
+            $b.Close($false)
+            $b=$null
+            $b=$x.Workbooks.Open((Join-Path $Directory 'live-filter.xlsx'),0,$true)
+            $actual=Snapshot ($b.Worksheets.Item(1))
+            if(($expected -join '|') -cne ($actual -join '|')){
+                $expected -join '|'
+                $actual -join '|'
+                throw 'Mismatch on freshly filtered table'
+            }
+            $b.Close($false)
+            $b=$null
+            'PASS fresh filter and 1004'
+        }
         foreach($op in @('drop','ref','insert','down','up')){
             $b=$x.Workbooks.Open($source,0,$true)
             $s=$b.Worksheets.Item(1)

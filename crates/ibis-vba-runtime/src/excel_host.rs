@@ -136,7 +136,6 @@ impl Obj {
             (Obj::ListObjects { .. }, "add") => "ListObjects.Add",
             (Obj::Shapes { .. }, "addshape" | "addtextbox") => "Adding a shape",
             (Obj::Shape { .. }, "delete") => "Shape.Delete",
-            (Obj::Range { .. }, "autofilter") => "Range.AutoFilter",
             (Obj::Range { .. }, "addcommentthreaded") => "Range.AddCommentThreaded",
             (Obj::Comment { threaded: true, .. }, "delete") => "Deleting a threaded comment",
             (Obj::Comment { threaded: true, .. }, "text") if arguments => "Changing a threaded comment",
@@ -2445,7 +2444,7 @@ impl ExcelHost {
         let body = |t: &TableSnapshot| down && t.has_headers && t.filtered_columns.is_empty()
             && c1 <= t.c1 && c2 >= t.c2 && r1 > t.r1 && r1 <= t.r2
             && if insert { t.r2 < limit - n } else { r2 <= t.r2.saturating_sub(u32::from(t.show_totals)) && t.r2 - t.r1 > n + u32::from(t.show_totals) };
-        let column_edit = |t: &TableSnapshot| !down && t.has_headers
+        let column_edit = |t: &TableSnapshot| !down && t.has_headers && !(insert && t.fresh_filter)
             && r1 == t.r1 && r2 == t.r2 && at <= t.c2
             && if insert { at > t.c1 && t.c2 < limit - n }
                else { at >= t.c1 && c2 <= t.c2 && n <= t.c2 - t.c1 };
@@ -2507,6 +2506,7 @@ impl ExcelHost {
                     if filtered && t.filtered_columns.is_empty() {
                         sh.hidden_rows.retain(|row| t.filtered_rows.binary_search(row).is_err());
                         t.filtered_rows.clear();
+                        t.fresh_filter = false;
                     }
                     t.c2 -= n;
                 }
@@ -2865,6 +2865,44 @@ impl ExcelHost {
         let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
         self.ensure_sheet_structure_writable(wb, sheet)?;
         let sname = self.sheet_name(wb, sheet);
+        let sh = &self.workbooks[wb].sheets[sheet];
+        if let Some(index) = sh.tables.iter().position(|t| t.has_headers && t.r1 == r1
+            && t.c1 == c1 && t.c2 == c2 && (r2 == t.r2 || r2 == t.r2.saturating_sub(u32::from(t.show_totals)))) {
+            let invalid = || HostError::new(1004, "Invalid table filter");
+            let field = args.first().and_then(try_i32).filter(|n| *n > 0).ok_or_else(invalid)? as u32;
+            let col = c1.checked_add(field - 1).filter(|c| *c <= c2).ok_or_else(invalid)?;
+            let table = &sh.tables[index];
+            let criterion = args.get(1).filter(|v| !matches!(v, Value::Missing)).map(Value::text);
+            if args.iter().skip(2).any(|v| !matches!(v,Value::Missing))
+                || table.filtered_columns.iter().any(|c| *c != col)
+                || criterion.as_ref().is_some_and(|s| s.contains(['*','?','~']) || s.trim() != s) {
+                return Err(invalid());
+            }
+            let end = table.r2.saturating_sub(u32::from(table.show_totals));
+            let mut excluded = Vec::new();
+            if let Some(value) = &criterion {
+                for row in r1+1..=end {
+                    if !matches_autofilter_criteria(&self.get_cell_val(wb,sheet,row,col),value) {
+                        excluded.push(row);
+                    }
+                }
+            }
+            let sh = &mut self.workbooks[wb].sheets[sheet];
+            let table = &mut sh.tables[index];
+            sh.hidden_rows.retain(|r| table.filtered_rows.binary_search(r).is_err());
+            sh.hidden_rows.extend_from_slice(&excluded);
+            sh.hidden_rows.sort_unstable();
+            sh.hidden_rows.dedup();
+            table.filtered_rows = excluded;
+            table.fresh_filter = criterion.is_some();
+            table.filtered_columns = criterion.as_ref().map(|_|vec![col]).unwrap_or_default();
+            let name = table.name.clone();
+            self.record(wb, HostMutation::SetTableCriterion {sheet:sname,name,column:col,criterion});
+            return Ok(Some(Value::Boolean(true)));
+        }
+        if self.workbooks[wb].applied_by_editor {
+            return Err(HostError::new(1004, "Expected a table range with a column filter"));
+        }
         if args.is_empty() {
             let next = if self.workbooks[wb].sheets[sheet].auto_filter.is_some() {
                 self.workbooks[wb].sheets[sheet].hidden_rows.clear();
@@ -3813,6 +3851,7 @@ impl Host for ExcelHost {
                         show_totals: false,
                         filtered_columns: Vec::new(),
                         filtered_rows: Vec::new(),
+                        fresh_filter: false,
                     });
                     self.record(
                         wb,

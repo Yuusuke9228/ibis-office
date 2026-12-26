@@ -1354,6 +1354,42 @@ fn prepare_batch(
                 }
                 applied += 1;
             }
+            "SetTableCriterion" => {
+                use ibis_doc_model::sheet::{AutoFilter, ColumnFilter};
+                flush_edits(&mut pending_edits, &mut commands);
+                let work = preview.get_or_insert_with(|| pres.clone());
+                for cmd in &commands[replayed..] {
+                    work.apply(cmd.clone()).map_err(|e| e.to_string())?;
+                }
+                replayed = commands.len();
+                let sheet = resolve_sheet(item["sheet"].as_str().ok_or("Missing sheet")?, &sheet_ids)?;
+                let name = item["name"].as_str().ok_or("Missing table")?;
+                let col = item["column"].as_u64().and_then(|c| u32::try_from(c).ok()).ok_or("Invalid column")?;
+                let data = work.slide(sheet).and_then(|s| s.shapes.iter().find_map(|shape| match &shape.kind {
+                    ShapeKind::Sheet(data) => Some(data),
+                    _ => None,
+                })).ok_or("Missing sheet")?;
+                let (index, table) = data.tables.iter().enumerate().find(|(_, t)| t.name == name).ok_or("Missing table")?;
+                if !(table.range.first_column..=table.range.last_column).contains(&col) {
+                    return Err("Invalid filter field".into());
+                }
+                let mut filter = table.filter.clone().unwrap_or_else(|| AutoFilter {
+                    range: CellRange {last_row: table.range.last_row.saturating_sub(table.totals_rows), ..table.range},
+                    columns: Vec::new(),
+                });
+                filter.columns.retain(|(c,_)| *c != col);
+                if let Some(criterion) = item["criterion"].as_str() {
+                    let op = [(">=","greaterThanOrEqual"),("<=","lessThanOrEqual"),("<>","notEqual"),(">","greaterThan"),("<","lessThan")];
+                    let rule = if let Some((op,rhs)) = op.iter().find_map(|(prefix,op)| criterion.strip_prefix(prefix).map(|rest| (*op,rest))) {
+                        ColumnFilter::Custom { and:false, conditions:vec![(op.to_owned(),rhs.trim().to_owned())] }
+                    } else {
+                        ColumnFilter::Values(vec![criterion.strip_prefix('=').unwrap_or(criterion).to_string()])
+                    };
+                    filter.columns.push((col,rule));
+                }
+                commands.push(Command::Sheet(SheetCommand::SetTableFilter {sheet,index,filter:Some(filter)}));
+                applied += 1;
+            }
             "ShiftCells" => {
                 flush_edits(&mut pending_edits, &mut commands);
                 let sheet =
