@@ -662,3 +662,10 @@ to a private MariaDB instance. Three additional ODBC permission and
 transaction tests ran on macOS with an isolated socket-only MariaDB.
 Windows PowerShell file execution was restricted. The pivot script parsed
 successfully and the operations were compared using Excel COM directly.
+
+### Host-scoped current directory
+
+`CurDir` and `CurDir$` return the canonical folder of the authorized workbook.
+This deliberately differs from Excel's process working directory. No folder
+is exposed without authorization (70), and another drive is unavailable (68).
+The Windows tests cover both the default call and a matching drive letter.

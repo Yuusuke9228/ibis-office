@@ -1632,6 +1632,7 @@ enum Intrinsic {
     FileAttr,
     FileDateTime,
     GetAttr,
+    CurDir,
     Dir,
     Loc,
     Seek,
@@ -1777,7 +1778,7 @@ impl VbaModule {
             ),
             Self::FileSystem => matches!(
                 intrinsic,
-                Eof | FileAttr | FileCopy | FileDateTime | FileLen | GetAttr | Dir | FreeFile | Loc | Lof | Seek
+                Eof | FileAttr | FileCopy | FileDateTime | FileLen | GetAttr | CurDir | Dir | FreeFile | Loc | Lof | Seek
             ),
             Self::Financial => matches!(
                 intrinsic,
@@ -1892,7 +1893,7 @@ impl Intrinsic {
             | Self::Clock(ClockFunction::DateText | ClockFunction::TimeText) => Type::String,
             Self::CreateObject | Self::GetObject => Type::Object,
             Self::ProgramSettings(ProgramSettingOperation::Get) => Type::String,
-            Self::Command | Self::Environ if name.ends_with('$') => Type::String,
+            Self::CurDir | Self::Command | Self::Environ if name.ends_with('$') => Type::String,
             Self::Rnd | Self::Clock(ClockFunction::Timer) => Type::Single,
             Self::Clock(_) => Type::Variant,
             Self::Math(_) => Type::Double,
@@ -1917,6 +1918,7 @@ impl Intrinsic {
             | Self::Switch
             | Self::Partition
             | Self::CallByName
+            | Self::CurDir
             | Self::Command
             | Self::Environ
             | Self::Array
@@ -1970,7 +1972,7 @@ impl Intrinsic {
 
     fn bare_declared_result(name: &str) -> Option<Type> {
         match Self::resolve(name)? {
-            Self::Clock(_) | Self::Rnd | Self::FreeFile | Self::ErrorText | Self::Command => {
+            Self::Clock(_) | Self::Rnd | Self::FreeFile | Self::ErrorText | Self::Command | Self::CurDir => {
                 Self::declared_result(name)
             }
             _ => None,
@@ -2109,6 +2111,7 @@ impl Intrinsic {
             "fileattr" => Self::FileAttr,
             "filedatetime" => Self::FileDateTime,
             "getattr" => Self::GetAttr,
+            "curdir" | "curdir$" => Self::CurDir,
             "dir" | "dir$" => Self::Dir,
             "loc" => Self::Loc,
             "seek" => Self::Seek,
@@ -6977,6 +6980,21 @@ impl Run<'_> {
             Intrinsic::QbColor => return self.qb_color(arguments),
             Intrinsic::FreeFile => return self.free_file(arguments),
             Intrinsic::FileAttr => return self.file_attr(arguments),
+            Intrinsic::CurDir => {
+                let [drive] = self.bind_intrinsic_arguments(arguments, &["drive"])?;
+                let drive = if let Some(value) = drive {
+                    let value = self.scalar(value)?;
+                    Some(self.coerce(value, &Type::String)?.text())
+                } else {
+                    None
+                };
+                let text = self.host.current_directory(drive.as_deref())
+                    .map_err(|error| self.host_error(error))?;
+                if text.len() > MAX_TEXT_BYTES {
+                    return Err(self.fail(14, "VBA string exceeds the execution limit"));
+                }
+                return Ok(Value::Text(text));
+            }
             Intrinsic::Dir => return self.find_file(arguments),
             Intrinsic::FileCopy => return self.file_copy(arguments),
             Intrinsic::ProgramSettings(operation) => return self.program_settings(operation, arguments),
@@ -7600,6 +7618,7 @@ impl Run<'_> {
             | Intrinsic::ErrorLine
             | Intrinsic::FreeFile
             | Intrinsic::FileAttr
+            | Intrinsic::CurDir
             | Intrinsic::Dir
             | Intrinsic::Input { .. }
             | Intrinsic::InputBox
@@ -9966,6 +9985,7 @@ impl Run<'_> {
                     "timer" => self.clock_value(ClockFunction::Timer)?,
                     "rnd" => self.random_value(1.),
                     "freefile" => self.free_file(Vec::new())?,
+                    "curdir" | "curdir$" => self.intrinsic(name, Intrinsic::CurDir, Vec::new())?,
                     "command" | "command$" => {
                         self.intrinsic(name, Intrinsic::Command, Vec::new())?
                     }

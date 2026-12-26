@@ -3048,6 +3048,23 @@ impl Host for ExcelHost {
         sandbox::file_attributes(&self.sandbox_config, path)
     }
 
+    fn current_directory(&self, drive: Option<&str>) -> Result<String, HostError> {
+        let folder = sandbox::resolve_sandbox_folder(&self.sandbox_config, ".")?;
+        let path = folder.to_str().ok_or_else(|| HostError::new(76, "Path not found"))?;
+        #[cfg(windows)]
+        let path = path.strip_prefix(r"\\?\").filter(|p| p.as_bytes().get(1) == Some(&b':')).unwrap_or(path);
+        if let Some(drive) = drive {
+            let letter = drive.strip_suffix(':').unwrap_or(drive);
+            if letter.len() != 1 || !letter.as_bytes()[0].is_ascii_alphabetic()
+                || path.as_bytes().get(1) != Some(&b':')
+                || !path.as_bytes()[0].eq_ignore_ascii_case(&letter.as_bytes()[0])
+            {
+                return Err(HostError::new(68, "Device unavailable"));
+            }
+        }
+        Ok(path.to_owned())
+    }
+
     fn matching_files(&mut self, pattern: &str, _attributes: i32) -> Result<Vec<String>, HostError> {
         sandbox::matching_files(&self.sandbox_config, pattern)
     }
@@ -5664,5 +5681,20 @@ End Function"#).unwrap();
         snapshot.read_only = false;
         snapshot.applied_by_editor = true;
         inspect(snapshot);
+    }
+}
+
+#[test]
+fn curdir_exposes_only_the_workbook_folder() {
+    let mut host = ExcelHost::new(WorkbookSnapshot::default(), SandboxConfig::default(), IbisVbaHostVtable::none());
+    assert_eq!(host.current_directory(None).unwrap_err().number, 70);
+    let folder = std::env::temp_dir().canonicalize().unwrap();
+    host.sandbox_config.workbook_path = Some(folder.join("probe.xlsm").to_string_lossy().into_owned());
+    let actual = host.current_directory(None).unwrap();
+    assert_eq!(std::path::Path::new(&actual).canonicalize().unwrap(), folder);
+    assert_eq!(host.current_directory(Some("..")).unwrap_err().number, 68);
+    #[cfg(windows)]
+    if actual.as_bytes().get(1) == Some(&b':') {
+        assert_eq!(host.current_directory(Some(&actual[..1])).unwrap(), actual);
     }
 }

@@ -162,6 +162,12 @@ pub trait Host {
         crate::date::system_clock()
     }
 
+    /// Return only a directory granted by the host. The runtime must not
+    /// disclose the process working directory or change it for a macro.
+    fn current_directory(&self, _drive: Option<&str>) -> Result<String, HostError> {
+        Err(HostError::new(70, "No current directory was granted"))
+    }
+
     /// Startup argument text where the VBA host exposes the Command function.
     fn command_arguments(&self) -> Option<&str> {
         None

@@ -6632,6 +6632,31 @@ End Function
     }
 
     #[test]
+    fn current_directory_is_host_scoped_and_accepts_named_drive() {
+        struct Drive;
+        impl crate::Host for Drive {
+            fn current_directory(&self, drive: Option<&str>) -> Result<String, crate::HostError> {
+                match drive {
+                    None | Some("C") => Ok(r"C:\Reports".into()),
+                    _ => Err(crate::HostError::new(68, "Device unavailable")),
+                }
+            }
+        }
+        let mut session = parse_module(r#"
+Option Explicit
+Sub Probe()
+    Debug.Print CurDir = CurDir$(), VBA.CurDir = FileSystem.CurDir$(Drive:="C"), VarType(CurDir)
+    On Error Resume Next
+    Debug.Print CurDir$("Z")
+    Debug.Print Err.Number
+End Sub
+"#).unwrap().load().unwrap();
+        let out = session.invoke_with_host("Probe", &[], &mut Drive).unwrap();
+        assert_eq!(out.immediate_output, ["True\tTrue\t8", "68"]);
+        assert_eq!(session.invoke_with_host("Probe", &[], &mut crate::host::NoHost).unwrap_err().number, 70);
+    }
+
+    #[test]
     fn command_returns_only_the_macro_startup_arguments_supplied_by_its_host() {
         struct Startup<'a>(&'a str);
 
