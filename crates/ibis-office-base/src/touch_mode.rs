@@ -424,6 +424,13 @@ pub fn reset_evidence() {
     note_evidence(Evidence::None);
 }
 
+// Alternative platform policy for comparison builds. Keep the product's
+// agreed defaults unless the builder explicitly requests the other profile.
+const PLATFORM_TOUCH: bool = match option_env!("IBIS_TOUCH_PROFILE") {
+    Some(name) => matches!(name.as_bytes(), b"platform"),
+    None => false,
+};
+
 /// **The table of the smallest size, in logical pixels (pt, dp, epx, CSS px), of what a finger presses, for each system (K0113 R1: the one place; nothing else writes 40, 44 or 48).**
 /// Today every system has 40 (the user's decision of 2026-11-29: Apple's 44 pt is too large for this application, and Material's 48 dp is not taken either). The published values, for the day
 /// the decision (board d-K0113-target-size) goes to them; to change the answer change the rows here and nothing else (`touch_reach` and every part below ask `min_target`):
@@ -433,6 +440,8 @@ pub fn reset_evidence() {
 ///  - macOS: 28 pt default (a pointer system; the row is for a "touch" setting on a Mac, K0113 R7). Linux: no published value (Windows's is taken). Web: follows the browser's system.
 pub const fn default_target(platform: Platform) -> f32 {
     match platform {
+        Platform::Ios if PLATFORM_TOUCH => 44.0,
+        Platform::Android if PLATFORM_TOUCH => 48.0,
         Platform::Ios => 40.0,
         Platform::Android => 40.0,
         Platform::Windows => 40.0,
@@ -484,6 +493,7 @@ pub fn size_platform() -> Platform {
 /// sizes however a stylus or a mouse hovers.
 pub const fn hover_is_a_mouse(platform: Platform) -> bool {
     match platform {
+        Platform::Ios | Platform::Android if PLATFORM_TOUCH => false,
         Platform::Ios | Platform::Android | Platform::Web | Platform::Windows | Platform::Macos | Platform::Linux => true,
     }
 }
@@ -515,6 +525,8 @@ pub struct Gesture {
 pub const fn gesture_for(platform: Platform) -> Gesture {
     let same = Gesture { multi_tap_interval_ms: 400, repeat_interval_ms: 650, multi_tap_slop: 16.0, tap_slop: 8.0, long_press_ms: 500 };
     match platform {
+        Platform::Ios if PLATFORM_TOUCH => Gesture { tap_slop: 10.0, ..same },
+        Platform::Android if PLATFORM_TOUCH => Gesture { multi_tap_interval_ms: 300, multi_tap_slop: 100.0, long_press_ms: 400, ..same },
         Platform::Ios | Platform::Android | Platform::Web | Platform::Windows | Platform::Macos | Platform::Linux => same,
     }
 }
