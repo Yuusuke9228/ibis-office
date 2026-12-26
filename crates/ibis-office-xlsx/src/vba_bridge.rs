@@ -1289,6 +1289,9 @@ fn prepare_batch(
                             .ok_or("Invalid pivot row")?;
                         let insert = item["insert"].as_bool().ok_or("Missing item direction")?;
                         let mut p = old.pivots[index].clone();
+                        if p.col_fields == [-2] && p.first_data_row == 1 {
+                            p.first_header_row = 0;
+                        }
                         let coordinate = |key: &str| {
                             item[key]
                                 .as_u64()
@@ -1332,7 +1335,14 @@ fn prepare_batch(
                             && p.col_fields.len() == 1 && p.col_fields[0] >= 0
                             && (right < p.location.last_column
                                 || !p.col_items.last().is_some_and(|line| line.kind.as_deref() == Some("grand")));
-                        if row == p.location.first_row && !column_header {
+                        let value_header = !insert && column_label && row == last
+                            && p.first_data_row == 1 && p.col_fields == [-2]
+                            && p.data_fields.len() > 1 && start == width;
+                        let row_header = !insert && row.checked_add(1) == Some(first)
+                            && start == 0 && end == 0 && width == 1 && p.row_fields.len() == 1;
+                        let caption = !insert && row == p.location.first_row && last == row
+                            && start == 0 && end == 0 && p.first_data_row > 1 && p.data_fields.len() == 1;
+                        if row == p.location.first_row && !(column_header || row_header || value_header || caption) {
                             return Err("Not a pivot field header".into());
                         }
                         if !column_label && !full_row && (start >= width
@@ -1340,14 +1350,18 @@ fn prepare_batch(
                         {
                             return Err("Selection includes pivot values".into());
                         }
-                        if column_header {
+                        if caption {
+                            p.data_fields.clear();
+                        } else if value_header {
+                            // The same source field may supply several values.
+                            // Removing the first caption keeps the other aggregations.
+                            p.data_fields.remove(0);
+                            if p.data_fields.len() == 1 {
+                                p.col_fields.clear();
+                            }
+                        } else if column_header {
                             p.place(p.col_fields[0] as usize, None, 0);
-                        } else if !column_label && !insert
-                            && row.checked_add(1) == Some(first)
-                            && start == end
-                            && width == 1
-                            && p.row_fields.len() == 1
-                        {
+                        } else if row_header {
                             p.place(p.row_fields[0] as usize, None, 0);
                         } else {
                             // A column label edits the column axis. Never interpret
@@ -1382,6 +1396,9 @@ fn prepare_batch(
                                     current = line.items.get(depth).copied();
                                 }
                                 if idx < first_index {
+                                    continue;
+                                }
+                                if !insert && idx > first_index && line.kind.as_deref() == Some("grand") {
                                     continue;
                                 }
                                 if matches!(line.kind.as_deref(), Some("grand" | "blank")) {
@@ -2422,6 +2439,93 @@ fn excel_cross_axis_deletions() {
         assert!(s["cells"].as_array().unwrap().iter().any(|v|v["row"]==r && v["col"]==c && v["value"]["v"].as_f64()==Some(total)),"{address}");
         std::fs::write(root.join(format!("axis-{address}.xlsx")),out).unwrap();
     }
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "requires multi.xlsx from compare-vba-pivot-layouts-252.ps1 -Prepare"]
+fn excel_multiple_measure_deletions() {
+    let root = std::path::PathBuf::from(std::env::var_os("IBIS_CROSS_252").unwrap());
+    let data = std::fs::read(root.join("multi.xlsx")).unwrap();
+    for (address, row, col, last, right, expected) in [
+        ("J1",0,9,0,9,Some((1,10,5.))),
+        ("J1_J3",0,9,2,9,Some((1,10,5.))),
+        ("K1",0,10,0,10,Some((4,10,5.))),
+        ("K1_L1",0,10,0,11,Some((4,10,5.))),
+        ("L1",0,11,0,11,None),
+        ("J1_K1",0,9,0,10,None),
+        ("J2_L2",1,9,1,11,Some((3,11,3.))),
+        ("J2_K3",1,9,2,10,Some((2,11,1.))),
+        ("K2_L3",1,10,2,11,None),
+        ("J2_J4",1,9,3,9,None),
+        ("J5",4,9,4,9,None),
+    ] {
+        let mut opened = ibis_formats::open(data.clone()).unwrap();
+        let edit = json!({"op":"EditPivotItem","sheet":"Data","name":"Totals","row":row,
+            "column":col,"last_row":last,"last_column":right,"insert":false});
+        let result = prepare_batch(&opened.presentation, None, None, vec![edit]);
+        let Some((r,c,total)) = expected else {
+            assert!(result.is_err(), "{address}");
+            continue;
+        };
+        for cmd in result.unwrap().commands { opened.presentation.apply(cmd).unwrap(); }
+        let out = opened.source.save(&opened.presentation, Default::default()).unwrap();
+        let sheet: Json = serde_json::from_slice(&read_xlsx_snapshot(&out).unwrap()).unwrap();
+        let s = &sheet["sheets"][0];
+        assert_eq!(s["pivots"][0]["r2"],r,"{address}");
+        assert_eq!(s["pivots"][0]["c2"],c,"{address}");
+        assert!(s["cells"].as_array().unwrap().iter().any(|v|v["row"]==r && v["col"]==c && v["value"]["v"].as_f64()==Some(total)),"{address}");
+        std::fs::write(root.join(format!("measure-{address}.xlsx")),out).unwrap();
+    }
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "requires cross.xlsx from compare-vba-pivot-layouts-252.ps1 -Prepare"]
+fn excel_cross_all_rectangles() {
+    let root = std::path::PathBuf::from(std::env::var_os("IBIS_CROSS_252").unwrap());
+    let data = std::fs::read(root.join("cross.xlsx")).unwrap();
+    let mut cases = 0;
+    let mut saved = 0;
+    for r in 0..6 {
+        for end in r..6 {
+            for c in 9..13 {
+                for last in c..13 {
+                    cases += 1;
+                    let mut opened = ibis_formats::open(data.clone()).unwrap();
+                    let full = (r,c,end,last)==(0,9,5,12);
+                    let edit = if full {
+                        json!({"op":"ShiftCells","sheet":"Data","range":[r,c,end,last],"down":true,"insert":false})
+                    } else {
+                        json!({"op":"EditPivotItem","sheet":"Data","name":"Totals","row":r,
+                        "column":c,"last_row":end,"last_column":last,"insert":false})
+                    };
+                    let result = prepare_batch(&opened.presentation,None,None,vec![edit]);
+                    // Observed with the six-row Excel cross fixture. Total-only
+                    // selections fail. A trailing total can extend a valid item.
+                    let accepts = full || match (r,c) {
+                        (0,9) => end==0 && last==9,
+                        (0,10) => end==0 && last<=11,
+                        (1,9) => last==9,
+                        (1,10) => end==1 && last==10,
+                        (1,11) => end==1,
+                        (2,9) => end<4,
+                        (3|4,9) => true,
+                        _ => false,
+                    };
+                    assert_eq!(result.is_ok(), accepts, "{r},{c}..{end},{last}");
+                    if let Ok(batch) = result {
+                        for cmd in batch.commands {opened.presentation.apply(cmd).unwrap();}
+                        let out=opened.source.save(&opened.presentation,Default::default()).unwrap();
+                        let snap: Json=serde_json::from_slice(&read_xlsx_snapshot(&out).unwrap()).unwrap();
+                        assert_eq!(snap["sheets"][0]["pivots"].as_array().unwrap().len(),usize::from(!full));
+                        let address=format!("{}{}_{}{}",char::from(b'A'+c as u8),r+1,char::from(b'A'+last as u8),end+1);
+                        std::fs::write(root.join(format!("rect-{address}.xlsx")),out).unwrap();
+                        saved+=1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((cases,saved),(210,40));
 }
 
 #[::core::prelude::v1::test]

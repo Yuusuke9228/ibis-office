@@ -730,3 +730,35 @@ removed. macOS passed 435 ibis-vba tests, 32 runtime tests including ODBC
 and 232 XLSX library tests (229 default plus three explicit fixtures).
 The XMLA proxy obtained 14, 18 and 32 from the private Windows Excel model.
 No independent SSAS server was involved.
+
+### Field metadata, file sharing and rectangular pivot edits
+
+On Windows 11 ARM64, the 64-bit SQL Server and ODBC Driver 17 tests checked
+DefinedSize, ActualSize, Precision and NumericScale against MSDASQL.
+SQL XML includes its UTF-16 BOM in the byte array but excludes it from
+ActualSize. A non-XML BLOB beginning with the same bytes is unchanged.
+Unknown variable widths return -1. For narrow text whose code page cannot
+be established, ActualSize also returns -1 instead of counting UTF-8 bytes.
+
+Windows Excel returned 70:0, 0:70, 70:70 and 0:0 for a second binary
+reader and writer under Lock Read, Lock Write, Lock Read Write and Shared.
+A sequential input followed by a binary open yielded 55. Tests cover
+project-level contention, Close and Windows sharing flags. Non-Windows
+systems do not enforce those flags against other processes.
+
+Generate the isolated fixtures with compare-vba-pivot-layouts-252.ps1
+-Prepare. Set IBIS_CROSS_252 to that directory and run the ignored
+excel_cross_all_rectangles and excel_multiple_measure_deletions tests.
+Compare the results with -AllRectangles and -MeasuresOnly respectively,
+each from a clean test directory. The Windows comparison used private Excel
+COM workbooks with the equivalent operations, without changing PowerShell
+policy. Of 210 rectangular ShiftUp deletions in J1:M6, 170 were refused and
+39 retained the report with matching extents and every cell after reopening.
+The last case removed the report. Re-query the sheet's PivotTables.Count
+after removal instead of using the stale COM object. The source cells
+remained present. A second fixture with Sum and Count matched all 11
+tested selections, including removal of just the first measure.
+
+The whole-report path preserves workbook caches and refuses OLAP, report
+filters and PivotChart workbooks. Arbitrary independent cache splitting,
+unseen layouts and external providers are not covered by these comparisons.

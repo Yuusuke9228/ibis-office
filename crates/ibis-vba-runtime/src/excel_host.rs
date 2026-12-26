@@ -2405,7 +2405,7 @@ impl ExcelHost {
         // Excel edits the row item itself, irrespective of the shift direction.
         if (!insert || r1 == r2) && wb == 0 && self.workbooks[wb].applied_by_editor
             && let Some(index) = self.workbooks[wb].sheets[sheet].pivots.iter()
-                .position(|p| c1 >= p.c1 && c2 <= p.c2 && (p.r1 < r1 || (!insert && p.r1 == r1 && r1 == r2 && c1 > p.c1)) && r2 <= p.r2) {
+                .position(|p| c1 >= p.c1 && c2 <= p.c2 && (p.r1 < r1 || (!insert && p.r1 == r1 && (r1 == r2 || c1 == c2))) && r2 <= p.r2) {
             let name = self.workbooks[wb].sheets[sheet].pivots[index].name.clone();
             self.record(wb, HostMutation::EditPivotItem {
                 sheet:self.sheet_name(wb,sheet), name, row:r1, last_row:r2, column:c1, last_column:c2, insert
@@ -2458,6 +2458,9 @@ impl ExcelHost {
                 right >= c1 && top <= r2 && bottom >= r1
             }
         };
+        let removed = sh.pivots.iter().position(|p| !insert
+            && (p.r1,p.c1,p.r2,p.c2) == (r1,c1,r2,c2)
+            && p.layout.as_ref().is_some_and(|l| l.pages == 0));
         let broken = |a, b, c, d| {
             let (start, end) = if down { (a, c) } else { (b, d) };
             overlaps(a, b, c, d) && (!affected(a, b) || !affected(c, d) || if insert { end >= limit - n } else { start < at + n })
@@ -2476,7 +2479,7 @@ impl ExcelHost {
                 || (!insert && start < at+n && end >= at+n)
         })
             || sh.tables.iter().any(|t| !body(t) && !column_edit(t) && broken(t.r1, t.c1, t.r2, t.c2))
-            || sh.pivots.iter().any(|t| broken(t.r1, t.c1, t.r2, t.c2))
+            || sh.pivots.iter().enumerate().any(|(i,t)| Some(i) != removed && broken(t.r1, t.c1, t.r2, t.c2))
             || sh.auto_filter.is_some_and(|(a, b, c, d)| broken(a, b, c, d))
             || sh.cells.iter().any(|c| {
                 affected(c.row, c.col)
@@ -2537,6 +2540,22 @@ impl ExcelHost {
                 t.r2 = if insert { t.r2 + n } else { t.r2 - n };
             } else {
                 translate(&mut t.r1, &mut t.c1, &mut t.r2, &mut t.c2);
+            }
+        }
+        if let Some(index) = removed {
+            sh.pivots.remove(index);
+            for obj in &mut self.objects {
+                match obj {
+                    Obj::PivotTable { wb: w, sheet: s, index: i }
+                    | Obj::PivotCache { wb: w, sheet: s, index: i }
+                    | Obj::CubeFields { wb: w, sheet: s, index: i }
+                    | Obj::CubeField { wb: w, sheet: s, index: i, .. }
+                        if (*w, *s) == (wb, sheet) => {
+                            if *i == index { *obj = Obj::Deleted; }
+                            else if *i > index { *i -= 1; }
+                        }
+                    _ => {}
+                }
             }
         }
         for p in &mut sh.pivots { translate(&mut p.r1,&mut p.c1,&mut p.r2,&mut p.c2); }

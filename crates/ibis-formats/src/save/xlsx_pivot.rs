@@ -405,7 +405,7 @@ fn table_xml(p: &PivotTable, cache_id: u32) -> String {
     }
     out += &format!(r#" multipleFieldFilters="{multiple_filters}">"#);
     let pages = p.page_fields.len();
-    out += &format!(r#"<location ref="{}" firstHeaderRow="1" firstDataRow="{}" firstDataCol="{}""#, range(p.location), p.first_data_row.max(1), p.first_data_col.max(1));
+    out += &format!(r#"<location ref="{}" firstHeaderRow="{}" firstDataRow="{}" firstDataCol="{}""#, range(p.location), p.first_header_row, p.first_data_row, p.first_data_col);
     if pages > 0 {
         out += &format!(r#" rowPageCount="{pages}" colPageCount="1""#);
     }
@@ -667,8 +667,33 @@ fn add_workbook_cache(package: &mut Package, workbook: &str, cache_id: u32, rid:
 /// place and `refreshOnLoad`), laid out anew (definitions written again),
 /// or new (parts added).
 pub(crate) fn write_pivots(package: &mut Package, sheet_part: &str, workbook: &str, old: &[PivotTable], new: &[PivotTable]) -> Result<(), Error> {
-    if old.iter().any(|o| o.part.is_some() && !new.iter().any(|n| n.part == o.part)) {
-        return Err(unsupported("ピボットテーブルの削除"));
+    for o in old.iter().filter(|o| o.part.is_some() && !new.iter().any(|n| n.part == o.part)) {
+        let part = o.part.as_deref().ok_or_else(|| unsupported("ピボットテーブルの削除"))?;
+        if !part.strip_prefix("xl/pivotTables/").is_some_and(|n| n.ends_with(".xml") && !n.contains(['/', '\\']))
+            || package.relationships(part)?.iter().any(|r| r.external || r.kind != REL_CACHE) {
+            return Err(unsupported("ピボットテーブルの関連部品"));
+        }
+        let owners = package.relationships(sheet_part)?.into_iter().filter(|rel| {
+            !rel.external && rel.kind == REL_PIVOT_TABLE && rel.target_part(sheet_part).as_deref() == Some(part)
+        }).collect::<Vec<_>>();
+        if owners.len() != 1 || o.cube_fields.is_some() || !o.page_fields.is_empty() {
+            return Err(unsupported("ピボットテーブルの削除"));
+        }
+        // Never delete a part still referenced from elsewhere. Workbook
+        // caches can be shared and have a lifetime independent of this view.
+        let own = ibis_ooxml::package::relationships_part(sheet_part);
+        let others: Vec<_> = package.names().filter(|n| n.ends_with(".rels") && *n != own).map(str::to_owned).collect();
+        for rels in others {
+            let source = rels.replace("_rels/", "");
+            let source = source.trim_end_matches(".rels");
+            if package.relationships(source)?.iter().any(|r| !r.external && r.target_part(source).as_deref() == Some(part)) {
+                return Err(unsupported("共有ピボットテーブルの削除"));
+            }
+        }
+        package.remove_relationship(sheet_part, &owners[0].id)?;
+        package.remove(&ibis_ooxml::package::relationships_part(part));
+        package.remove_override(part)?;
+        package.remove(part);
     }
     for n in new {
         let before = n.part.as_ref().and_then(|part| old.iter().find(|o| o.part.as_ref() == Some(part)));

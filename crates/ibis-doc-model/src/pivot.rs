@@ -1406,7 +1406,9 @@ impl PivotTable {
         let key = self.item_keyer(data);
 
         let (label_col, indent) = self.row_label_places();
-        let label_columns = label_col.last().map_or(1, |c| c + 1);
+        // A values-only report has no row-label gutter.
+        let values_only = row_fields.is_empty() && col_fields.is_empty() && several;
+        let label_columns = if values_only { 0 } else { label_col.last().map_or(1, |c| c + 1) };
         let mut row_lines: Vec<Line> = Vec::new();
         if rows_levels.is_empty() {
             row_lines.push(Line { kind: PivotLineKind::Item { depth: 0, last: true, subtotal: false }, path: Vec::new(), labels: Vec::new(), collapsed: false });
@@ -1441,7 +1443,7 @@ impl PivotTable {
         // when there are several), and one row of captions above.
         let col_label_rows = col_levels.len() as u32 + u32::from(several);
         // Excel may suppress the Values caption above multiple measures.
-        let hide_values = several && col_levels.is_empty() && self.first_header_row == 0;
+        let hide_values = values_only || (several && col_levels.is_empty() && self.first_header_row == 0);
         let header_rows = if col_label_rows == 0 || hide_values { 1 } else { col_label_rows + 1 };
         let pages = self.page_fields.len() as u32;
         // The report filters and a row between them and the table: the
@@ -1780,7 +1782,9 @@ impl PivotTable {
         let key = self.item_keyer(data);
 
         let (label_col, _indent) = self.row_label_places();
-        let label_columns = label_col.last().map_or(1, |c| c + 1);
+        // A values-only report has no row-label gutter.
+        let values_only = row_fields.is_empty() && col_fields.is_empty() && several;
+        let label_columns = if values_only { 0 } else { label_col.last().map_or(1, |c| c + 1) };
 
         let mut row_lines: Vec<Line> = Vec::new();
         if rows_levels.is_empty() {
@@ -1811,7 +1815,7 @@ impl PivotTable {
 
         let col_label_rows = col_levels.len() as u32 + u32::from(several);
         // Excel may suppress the Values caption above multiple measures.
-        let hide_values = several && col_levels.is_empty() && self.first_header_row == 0;
+        let hide_values = values_only || (several && col_levels.is_empty() && self.first_header_row == 0);
         let header_rows = if col_label_rows == 0 || hide_values { 1 } else { col_label_rows + 1 };
         let pages = self.page_fields.len() as u32;
         let top = if pages > 0 { self.location.first_row.max(pages + 1) } else { self.location.first_row };

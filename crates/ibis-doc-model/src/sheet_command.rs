@@ -2533,6 +2533,13 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
     // its rows from its first column right.
     let (count, at) = if down { (range.last_row - range.first_row + 1, range.first_row) } else { (range.last_column - range.first_column + 1, range.first_column) };
     let in_band = |row: u32, column: u32| if down { (range.first_column..=range.last_column).contains(&column) && row >= range.first_row } else { (range.first_row..=range.last_row).contains(&row) && column >= range.first_column };
+    // A complete report can be removed. Keep linked charts and report
+    // filters protected until their dependants can be updated atomically.
+    let can_remove = !insert && !presentation.slides.iter().any(|slide| {
+        slide.shapes.iter().any(|s| matches!(&s.kind, ShapeKind::Chart(c) if c.pivot_source.is_some()))
+    });
+    let remove = |p: &crate::pivot::PivotTable| can_remove && p.location == range
+        && p.page_fields.is_empty() && p.cube_fields.is_none();
     {
         let sheet = sheet_mut(presentation, slide)?;
         // A merged range across the band's edge cannot move.
@@ -2575,7 +2582,7 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
             || sheet
                 .pivots
                 .iter()
-                .any(|p| broken(&p.location) || (overlaps(&p.location) && !p.page_fields.is_empty()))
+                .any(|p| !remove(p) && (broken(&p.location) || (overlaps(&p.location) && !p.page_fields.is_empty())))
             || sheet
                 .auto_filter
                 .as_ref()
@@ -2666,6 +2673,7 @@ fn shift_cells(presentation: &mut Presentation, slide: SlideId, range: CellRange
         if let Some(filter) = &mut sheet.auto_filter {
             filter.range = shift(&filter.range).ok_or(EditError::IndexOutOfRange)?;
         }
+        sheet.pivots.retain(|p| !remove(p));
         for pivot in &mut sheet.pivots {
             pivot.location = shift(&pivot.location).ok_or(EditError::IndexOutOfRange)?;
         }

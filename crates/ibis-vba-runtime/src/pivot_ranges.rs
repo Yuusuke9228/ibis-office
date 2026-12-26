@@ -243,4 +243,65 @@ End Function"#,
                 .is_err()
         );
     }
+
+    #[test]
+    fn deleting_whole_report_shifts_and_invalidates_only_its_handles() {
+        let report = |name: &str, first| PivotSnapshot {
+            name: name.to_owned(),
+            r1: first,
+            r2: first + 5,
+            c1: 9,
+            c2: 12,
+            layout: Some(PivotLayout {
+                rows: true,
+                cols: true,
+                data_row: 2,
+                data_col: 1,
+                measures: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut host = ExcelHost::new(
+            WorkbookSnapshot {
+                sheets: vec![SheetSnapshot {
+                    name: "Data".into(),
+                    visible: -1,
+                    pivots: vec![report("First", 0), report("Other", 8)],
+                    cells: vec![CellSnapshot {
+                        row: 6,
+                        col: 10,
+                        value: CellValJson::Number(42.),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                applied_by_editor: true,
+                ..Default::default()
+            },
+            SandboxConfig::default(),
+            IbisVbaHostVtable::none(),
+        );
+        let mut session = ibis_vba::parse_module(
+            r#"Function RemoveReport()
+    Dim firstTable As Object, keep As Object
+    Set firstTable = Range("J1").PivotTable
+    Set keep = Range("J9").PivotTable
+    firstTable.TableRange1.Delete -4162
+    RemoveReport = Range("K1").Value & ":" & keep.Name & ":" & keep.TableRange1.Address
+    On Error Resume Next
+    Dim t As String
+    t = firstTable.Name
+    RemoveReport = RemoveReport & ":" & Err.Number
+End Function"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        let result = session
+            .invoke_with_host("RemoveReport", &[], &mut host)
+            .unwrap();
+        assert_eq!(result.value.text(), "42:Other:$J$3:$M$8:424");
+        assert_eq!(host.workbooks[0].sheets[0].pivots.len(), 1);
+    }
 }
