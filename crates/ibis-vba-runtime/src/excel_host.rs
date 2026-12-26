@@ -34,6 +34,12 @@ use crate::vbe_debugger::ChannelDebugger;
 #[path = "cube.rs"]
 mod cube;
 
+#[path = "range_find.rs"]
+mod search;
+
+#[path = "range_address.rs"]
+mod address;
+
 const MAX_HOST_OBJECTS: usize = 32_768;
 
 /// Excel object model handle kinds allocated inside [`ExcelHost`].
@@ -185,6 +191,7 @@ pub(crate) struct ExcelHost {
     pub(crate) debugger: Option<ChannelDebugger>,
     objects: Vec<Obj>,
     clipboard: Option<ClipboardRect>,
+    search: Option<search::Search>,
     screen_updating: bool,
     display_alerts: bool,
     enable_events: bool,
@@ -241,6 +248,7 @@ impl ExcelHost {
             debugger: None,
             objects: Vec::new(),
             clipboard: None,
+            search: None,
             screen_updating: true,
             display_alerts: true,
             enable_events: true,
@@ -1395,22 +1403,13 @@ impl ExcelHost {
             "column" => Ok(Some(Value::Long((c1 + 1) as i32))),
             "count" | "countlarge" => {
                 let n = i64::from(r2 - r1 + 1) * i64::from(c2 - c1 + 1);
-                Ok(Some(Value::Long(n.min(i32::MAX as i64) as i32)))
-            }
-            "address" => {
-                let row_abs = args.first().is_none_or(value_truthy_default_true);
-                let col_abs = args.get(1).is_none_or(value_truthy_default_true);
-                let a = if r1 == r2 && c1 == c2 {
-                    format_a1(r1, c1, row_abs, col_abs)
+                if name == "countlarge" {
+                    Ok(Some(Value::Double(n as f64)))
                 } else {
-                    format!(
-                        "{}:{}",
-                        format_a1(r1, c1, row_abs, col_abs),
-                        format_a1(r2, c2, row_abs, col_abs)
-                    )
-                };
-                Ok(Some(Value::Text(a)))
+                    Ok(Some(Value::Long(i32::try_from(n).map_err(|_|HostError::new(6,"Overflow"))?)))
+                }
             }
+            "address" => self.range_address(rect,args).map(Some),
             "offset" => {
                 let dr = args.first().and_then(try_i32).unwrap_or(0);
                 let dc = args.get(1).and_then(try_i32).unwrap_or(0);
@@ -1604,7 +1603,7 @@ impl ExcelHost {
                 if let Some(dest_arg) = args.first().filter(|v| !matches!(v, Value::Missing)) {
                     let (ds, dr1, dc1, dr2, dc2) =
                         self.extract_range_coords(wb, sheet, None, dest_arg)?;
-                    self.paste_rect(wb, ds, (dr1, dc1, dr2, dc2), &rect, -4104, false, false)?;
+                    self.paste_rect(RangeRect { wb, sheet: ds, r1: dr1, c1: dc1, r2: dr2, c2: dc2 }, &rect, -4104, false, false)?;
                 } else {
                     self.clipboard = Some(rect);
                 }
@@ -1623,7 +1622,7 @@ impl ExcelHost {
                 let Some(rect) = self.clipboard.clone() else {
                     return Err(HostError::new(1004, "Clipboard is empty"));
                 };
-                self.paste_rect(wb, sheet, (r1, c1, r2, c2), &rect, paste, flag(2), flag(3))?;
+                self.paste_rect(RangeRect { wb, sheet, r1, c1, r2, c2 }, &rect, paste, flag(2), flag(3))?;
                 Ok(Some(Value::Empty))
             }
             "insert" | "delete" if !(c1 == 0 && c2 == 16_383 || r1 == 0 && r2 == 1_048_575) => {
@@ -1685,7 +1684,7 @@ impl ExcelHost {
                 }
                 Ok(Some(Value::Empty))
             }
-            "find" => self.range_find(RangeRect { wb, sheet, r1, c1, r2, c2 }, args),
+            "find" | "findnext" | "findprevious" => self.range_find(RangeRect { wb, sheet, r1, c1, r2, c2 }, name, args),
             "replace" => self.range_replace(RangeRect { wb, sheet, r1, c1, r2, c2 }, args),
             "sort" => self.range_sort(RangeRect { wb, sheet, r1, c1, r2, c2 }, args),
             "autofill" => self.range_autofill(RangeRect { wb, sheet, r1, c1, r2, c2 }, args),
@@ -2053,9 +2052,7 @@ impl ExcelHost {
 
     fn paste_rect(
         &mut self,
-        wb: usize,
-        sheet: usize,
-        (r1, c1, bottom, right): (u32, u32, u32, u32),
+        RangeRect { wb, sheet, r1, c1, r2: bottom, c2: right }: RangeRect,
         rect: &ClipboardRect,
         paste: i32,
         skip_blanks: bool,
@@ -2274,35 +2271,6 @@ impl ExcelHost {
         (r1, c1, r2, c2)
     }
 
-    fn range_find(&mut self, rect: RangeRect, args: &[Value]) -> Result<Option<Value>, HostError> {
-        let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
-        let what = args
-            .first()
-            .map(|v| v.text())
-            .ok_or_else(|| HostError::new(449, "Range.Find requires What"))?;
-        let look_at = args.get(3).and_then(try_i32).unwrap_or(2); // 1=xlWhole, 2=xlPart
-        let match_case = args.get(6).is_some_and(value_truthy);
-        let (max_r, max_c) = self.used_bounds(wb, sheet).unwrap_or((r1, c1));
-        let eff_r2 = r2.min(max_r);
-        let eff_c2 = c2.min(max_c);
-        for r in r1..=eff_r2 {
-            for c in c1..=eff_c2 {
-                let text = json_to_vba(&self.get_cell_val(wb, sheet, r, c)).text();
-                let matched = if match_case {
-                    if look_at == 1 { text == what } else { text.contains(&what) }
-                } else {
-                    let tl = text.to_lowercase();
-                    let wl = what.to_lowercase();
-                    if look_at == 1 { tl == wl } else { tl.contains(&wl) }
-                };
-                if matched {
-                    return Ok(Some(self.alloc(Obj::Range { wb, sheet, r1: r, c1: c, r2: r, c2: c })?));
-                }
-            }
-        }
-        Ok(Some(Value::Nothing))
-    }
-
     fn range_replace(&mut self, rect: RangeRect, args: &[Value]) -> Result<Option<Value>, HostError> {
         let RangeRect { wb, sheet, r1, c1, r2, c2 } = rect;
         let what = args
@@ -2319,46 +2287,33 @@ impl ExcelHost {
         let eff_r2 = r2.min(max_r);
         let eff_c2 = c2.min(max_c);
         self.ensure_writable(wb, sheet, r1, c1, eff_r2, eff_c2)?;
-        if args.iter().skip(5).any(|v| !matches!(v, Value::Missing)) || what.contains(['*', '?', '~']) {
-            return Err(HostError::new(1004, "Range.Replace with wildcards, or with arguments after MatchCase, is not supported yet"));
+        if args.len()>8 || args.iter().skip(5).any(|v| !matches!(v, Value::Missing) && value_truthy(v))
+            || !matches!(look_at,1|2) || what.is_empty() {
+            return Err(HostError::new(1004, "Invalid or unsupported Range.Replace argument"));
         }
         self.ensure_movable_formulas(wb, sheet, (r1, c1, eff_r2, eff_c2))?;
-        let mut any = false;
-        for r in r1..=eff_r2 {
-            for c in c1..=eff_c2 {
-                let formula = self.workbooks[wb].sheets[sheet].cells.iter()
-                    .find(|cell| cell.row == r && cell.col == c && cell.formula.is_some());
-                let dynamic = formula.is_some_and(|cell| cell.dynamic_array);
-                let text = formula.and_then(|cell| cell.formula.clone())
-                    .unwrap_or_else(|| json_to_vba(&self.get_cell_val(wb, sheet, r, c)).text());
-                if text.is_empty() && !what.is_empty() {
-                    continue;
-                }
-                let updated = if look_at == 1 {
-                    let eq = if match_case {
-                        text == what
-                    } else {
-                        text.to_lowercase() == what.to_lowercase()
-                    };
-                    eq.then(|| replacement.clone())
-                } else if match_case {
-                    text.contains(&what).then(|| text.replace(&what, &replacement))
-                } else {
-                    replace_case_insensitive(&text, &what, &replacement)
+        let pattern = search::Search::replacement_pattern(what, match_case, look_at == 1);
+        let mut budget = 32_000_000;
+        let mut bytes = 16_777_216usize;
+        let mut edits = Vec::new();
+        // Stage all replacements so a later invalid result cannot partially edit the range.
+        for cell in &self.workbooks[wb].sheets[sheet].cells {
+            if !(r1..=eff_r2).contains(&cell.row) || !(c1..=eff_c2).contains(&cell.col) { continue; }
+            let text = cell.formula.clone().unwrap_or_else(|| json_to_vba(&cell.value).text());
+            if let Some(updated) = pattern.replace(&text, &replacement, &mut budget)? {
+                bytes = bytes.checked_sub(updated.len()).ok_or_else(||HostError::new(1004,"Replacement limit"))?;
+                edits.push((cell.row,cell.col,cell.formula.is_some(),cell.dynamic_array,updated));
+            }
+        }
+        let any = !edits.is_empty();
+        for (r,c,formula,dynamic,new_text) in edits {
+            if formula || new_text.starts_with('=') {
+                self.store_formula(wb, sheet, r, c, &new_text, dynamic);
+            } else {
+                let val = if new_text.is_empty() {CellValJson::Empty} else {
+                    new_text.parse::<f64>().map(CellValJson::Number).unwrap_or(CellValJson::Text(new_text))
                 };
-                if let Some(new_text) = updated {
-                    if formula.is_some() || new_text.starts_with('=') {
-                        self.store_formula(wb, sheet, r, c, &new_text, dynamic);
-                        any = true;
-                        continue;
-                    }
-                    let val = new_text
-                        .parse::<f64>()
-                        .map(CellValJson::Number)
-                        .unwrap_or(CellValJson::Text(new_text));
-                    self.set_cell_value_internal(wb, sheet, r, c, val);
-                    any = true;
-                }
+                self.set_cell_value_internal(wb, sheet, r, c, val);
             }
         }
         if any { self.recalculate_after_batch(wb); }
@@ -2845,7 +2800,8 @@ impl ExcelHost {
         let start_row = if header == 1 { r1 + 1 } else { r1 };
         let mut seen: HashSet<Vec<String>> = HashSet::new();
         // The rows that stay, each cell with its value, and its formula (and whether that is an array's).
-        let mut kept: Vec<(u32, Vec<(CellValJson, Option<(String, bool)>)>)> = Vec::new();
+        type KeptCell = (CellValJson, Option<(String, bool)>);
+        let mut kept: Vec<(u32, Vec<KeptCell>)> = Vec::new();
         for r in start_row..=r2 {
             let key: Vec<String> = key_cols
                 .iter()
@@ -3118,6 +3074,7 @@ impl Host for ExcelHost {
 
     fn global_parameters(&self, name: &str) -> &'static [&'static str] {
         match name {
+            "intersect" => &address::ARGS,
             "range" => &["cell1", "cell2"],
             "cells" => &["rowindex", "columnindex"],
             "createobject" => &["class", "servername"],
@@ -3158,6 +3115,7 @@ impl Host for ExcelHost {
     }
 
     fn member_parameters(&self, object: ObjectHandle, name: &str) -> &'static [&'static str] {
+        if name=="intersect" && matches!(self.get_obj(object),Some(Obj::Application)){return &address::ARGS;}
         if self.sandbox_objects.object_type(object)==Some("Command") {
             match name {
                 "createparameter" => return &["name","type","direction","size","value"],
@@ -3192,9 +3150,10 @@ impl Host for ExcelHost {
                     "lookat",
                     "searchorder",
                     "searchdirection",
-                    "matchcase",
+                    "matchcase", "matchbyte", "searchformat",
                 ],
-                "replace" => &["what", "replacement", "lookat", "searchorder", "matchcase"],
+                "findnext" | "findprevious" => &["after"],
+                "replace" => &["what", "replacement", "lookat", "searchorder", "matchcase", "matchbyte", "searchformat", "replaceformat"],
                 "sort" => &[
                     "key1", "order1", "key2", "type", "order2", "key3", "order3", "header",
                 ],
@@ -3206,7 +3165,7 @@ impl Host for ExcelHost {
                 "insert" | "delete" => &["shift"],
                 "offset" => &["rowoffset", "columnoffset"],
                 "resize" => &["rowsize", "columnsize"],
-                "address" => &["rowabsolute", "columnabsolute"],
+                "address" => &["rowabsolute", "columnabsolute", "referencestyle", "external", "relativeto"],
                 _ => &[],
             };
         }
@@ -3239,6 +3198,7 @@ impl Host for ExcelHost {
         let wb = self.active_wb;
         let active_sheet = self.workbooks[wb].active_sheet;
         match name {
+            "intersect" => self.intersect(arguments).map(Some),
             "application" => Ok(Some(self.alloc(Obj::Application)?)),
             "thisworkbook" => Ok(Some(self.alloc(Obj::Workbook(0))?)),
             "activeworkbook" => Ok(Some(self.alloc(Obj::Workbook(wb))?)),
@@ -3420,7 +3380,7 @@ impl Host for ExcelHost {
                 "wait" => Ok(Some(Value::Boolean(true))),
                 "workbooks" | "worksheets" | "sheets" | "activeworkbook" | "thisworkbook"
                 | "activesheet" | "activecell" | "selection" | "range" | "cells"
-                | "worksheetfunction" | "evaluate" | "names" => self.global(name, arguments),
+                | "worksheetfunction" | "evaluate" | "names" | "intersect" => self.global(name, arguments),
                 _ => Err(HostError::new(
                     438,
                     format!("Application does not support member '{name}'"),
@@ -3639,7 +3599,7 @@ impl Host for ExcelHost {
                         return Err(refused("of a sheet that is not a worksheet is not supported yet"));
                     }
                     // Each one is put in the same place, so that the last one made is the first of them; that one is active and answered.
-                    let (mut before, mut behind) = (Some(self.sheet_name(wb, at)).filter(|_| !after), after.then(|| self.sheet_name(wb, at - 1)));
+                    let (mut before, mut behind) = ((!after).then(|| self.sheet_name(wb, at)), after.then(|| self.sheet_name(wb, at - 1)));
                     for _ in 0..count {
                         let name = self.add_sheet(wb, at);
                         self.record(wb, HostMutation::AddSheet { name: name.clone(), before: before.take(), after: behind.take() });
@@ -5353,31 +5313,6 @@ fn matches_autofilter_criteria(val: &CellValJson, criteria: &str) -> bool {
     lhs == crit.to_lowercase()
 }
 
-fn replace_case_insensitive(text: &str, what: &str, replacement: &str) -> Option<String> {
-    if what.is_empty() {
-        return None;
-    }
-    let lower_text = text.to_lowercase();
-    let lower_what = what.to_lowercase();
-    if !lower_text.contains(&lower_what) {
-        return None;
-    }
-    // Only safe when ASCII case folding preserves byte offsets; fall back to char-wise matching otherwise.
-    if text.is_ascii() && what.is_ascii() {
-        // limit-ok: input cell text already bounded by VBA MAX_TEXT_BYTES
-        let mut out = String::with_capacity(text.len());
-        let mut cursor = 0;
-        while let Some(pos) = lower_text[cursor..].find(&lower_what) {
-            out.push_str(&text[cursor..cursor + pos]);
-            out.push_str(replacement);
-            cursor += pos + what.len();
-        }
-        out.push_str(&text[cursor..]);
-        return Some(out);
-    }
-    Some(text.replace(what, replacement))
-}
-
 fn normalize_wsf_name(name: &str) -> String {
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
@@ -5418,7 +5353,11 @@ fn excel_constant(name: &str) -> Option<i32> {
         "xlno" => 2,
         "xlguess" => 0,
         "xlvalues" => -4163,
+        "xla1" => 1,
+        "xlr1c1" => -4150,
         "xlformulas" => -4123,
+        "xlcomments" => -4144,
+        "xlcommentsthreaded" => -4184,
         "xlwhole" => 1,
         "xlpart" => 2,
         "xlbyrows" => 1,
