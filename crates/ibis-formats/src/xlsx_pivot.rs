@@ -255,10 +255,40 @@ pub(crate) fn read_pivot(table: Node, cache: Option<Node>, part: &str, cache_par
     });
     let text = |name: &str| attr(table, name).map(str::to_string);
     let aliases = aliases_of(table, &fields);
+    // Cache fields index a hierarchy (zero when omitted); hidden measures
+    // still belong to CubeFields even when there is no corresponding axis.
+    let cube_fields = cache.filter(|c| child(*c, "cacheSource").and_then(|n| attr(n, "type")) == Some("external"))
+        .and_then(|c| child(c, "cacheHierarchies")).map(|list| {
+            let overrides: Vec<_> = child(table, "pivotHierarchies").into_iter().flat_map(|h| children(h, "pivotHierarchy")).collect();
+            let mut cube: Vec<_> = children(list, "cacheHierarchy").enumerate().map(|(i, node)| {
+                let name = attr(node, "uniqueName").unwrap_or("");
+                let caption = overrides.get(i).and_then(|h| attr(*h, "caption")).or_else(|| attr(node, "caption")).unwrap_or(name);
+                ibis_doc_model::pivot::CubeField {
+                    name: name.to_owned(), caption: caption.to_owned(), measure: flag(node, "measure", false),
+                    set: flag(node, "set", false), axis: None,
+                }
+            }).collect();
+            for (field, cf) in cache_fields.iter().enumerate() {
+                let index = attr_i64(*cf, "hierarchy").unwrap_or(0);
+                let Some(h) = cube.get_mut(index as usize) else { continue };
+                if let Some(&pf) = pivot_fields.get(field) {
+                    h.axis = match attr(pf, "axis") {
+                        Some("axisRow") => Some(PivotAxis::Row),
+                        Some("axisCol") => Some(PivotAxis::Column),
+                        Some("axisPage") => Some(PivotAxis::Page),
+                        Some("axisValues") => Some(PivotAxis::Values),
+                        _ if flag(pf, "dataField", false) => Some(PivotAxis::Values),
+                        _ => h.axis,
+                    };
+                }
+            }
+            cube
+        });
     Some(PivotTable {
         name: attr(table, "name").unwrap_or("").to_string(),
         part: Some(part.to_string()),
         cache_part: cache_part.map(str::to_string),
+        cube_fields,
         location,
         first_header_row: attr_i64(loc, "firstHeaderRow").unwrap_or(1).max(0) as u32,
         first_data_row: attr_i64(loc, "firstDataRow").unwrap_or(1).max(0) as u32,

@@ -349,6 +349,35 @@ pub fn snapshot_from_editor(editor: &BaseEditor) -> Json {
     })
 }
 
+// Keep the two axes independent. Sending a Cartesian product of all
+// labels with every cell would inflate large VBA snapshots.
+fn cube_coordinates(p: &ibis_doc_model::PivotTable) -> Option<Json> {
+    p.cube_fields.as_ref()?;
+    let axis = |indexes: &[i32], lines: &[ibis_doc_model::pivot::PivotLine]| {
+        let levels = indexes.iter().filter(|&&index| index >= 0).map(|&index| {
+            let field = p.fields.get(index as usize)?;
+            let items = field.items.iter().map(|item| {
+                let value = field.shared.get(item.x? as usize)?;
+                match value {
+                    CellValue::Text(s) => Some(s.clone()),
+                    CellValue::Number(n) => Some(n.to_string()),
+                    CellValue::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                }
+            }).collect::<Vec<_>>();
+            Some(json!({"name":field.name,"items":items}))
+        }).collect::<Option<Vec<_>>>()?;
+        let lines = lines.iter().map(|l| (&l.kind,l.repeat,&l.items,l.data)).collect::<Vec<_>>();
+        Some(json!({"levels":levels,"lines":lines}))
+    };
+    let measures = p.data_fields.iter().map(|d| p.fields.get(d.field as usize).map(|f| &f.name)).collect::<Option<Vec<_>>>()?;
+    Some(json!({
+        "measures":measures,"on_rows":p.data_on_rows,
+        "rows":axis(&p.row_fields,&p.row_items)?,"cols":axis(&p.col_fields,&p.col_items)?,
+        "row_offset":p.first_data_row,"col_offset":p.first_data_col,
+    }))
+}
+
 fn snapshot_sheet(name: &str, sheet: &Sheet) -> Json {
     let mut comments_by_pos: HashMap<(u32, u32), String> = HashMap::new();
     for c in &sheet.comments {
@@ -472,7 +501,14 @@ fn snapshot_sheet(name: &str, sheet: &Sheet) -> Json {
         "cells": cells_json,
         "merged": merged,
         "tables": tables,
-        "pivots": sheet.pivots.iter().map(|p|json!({"name":p.name,"r1":p.location.first_row,"c1":p.location.first_column,"r2":p.location.last_row,"c2":p.location.last_column})).collect::<Vec<_>>(),
+        "pivots": sheet.pivots.iter().map(|p| {
+            use ibis_doc_model::PivotAxis;
+            let cube = p.cube_fields.as_ref().map(|fields| fields.iter().map(|f| json!({
+                "name":f.name, "caption":f.caption, "kind": if f.measure {2} else if f.set {3} else {1},
+                "orientation":match f.axis {None=>0,Some(PivotAxis::Row)=>1,Some(PivotAxis::Column)=>2,Some(PivotAxis::Page)=>3,Some(PivotAxis::Values)=>4},
+            })).collect::<Vec<_>>());
+            json!({"name":p.name,"r1":p.location.first_row,"c1":p.location.first_column,"r2":p.location.last_row,"c2":p.location.last_column,"cube_fields":cube,"cube_data":cube_coordinates(p)})
+        }).collect::<Vec<_>>(),
         "auto_filter": auto_filter,
         "hidden_rows": hidden_rows,
         "hidden_cols": hidden_cols,
@@ -1228,6 +1264,9 @@ fn prepare_batch(
                         .iter()
                         .position(|p| p.name.eq_ignore_ascii_case(pivot))
                         .ok_or("Unknown PivotTable")?;
+                    if old.pivots[index].cube_fields.is_some() {
+                        return Err("Cannot rebuild an OLAP cache from worksheet cells".into());
+                    }
                     let edit = if op == "EditPivotItem" {
                         let row = item["row"]
                             .as_u64()
@@ -2250,4 +2289,42 @@ mod tests {
         assert_eq!(formula, serde_json::Value::Null, "a hidden formula is left out");
         assert_ne!(value, serde_json::Value::Null, "its value is there");
     }
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "requires the disposable Excel data model fixture from compare-vba-cube-252.ps1"]
+fn excel_cube_snapshot_roundtrip() {
+    let root = std::path::PathBuf::from(std::env::var_os("IBIS_CUBE_252").expect("fixture directory"));
+    let data = std::fs::read(root.join("cube321.xlsx")).unwrap();
+    let snapshot = read_xlsx_snapshot(&data).expect("native cube");
+    let json: Json = serde_json::from_slice(&snapshot).unwrap();
+    let fields = json["sheets"][0]["pivots"][0]["cube_fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 5);
+    assert_eq!(fields[0]["name"], "[IbisRows].[Region]");
+    assert_eq!(fields[0]["orientation"], 1);
+    assert_eq!(fields[4]["kind"], 2);
+    assert_eq!(fields[4]["orientation"], 4);
+    assert_eq!(fields[4]["caption"], "Total");
+    let mut opened = ibis_formats::open(data).unwrap();
+    let id = opened.presentation.workbook.as_ref().unwrap().sheets[0].slide.unwrap();
+    let sheet = ibis_doc_model::sheet_command::sheet_mut(&mut opened.presentation, id).unwrap();
+    let mut extra = sheet.cell(1, 1).unwrap().clone();
+    extra.row = 9;
+    extra.column = 0;
+    extra.value = CellValue::Number(252.);
+    extra.text = "252".into();
+    sheet.cells.push(extra);
+    let out = opened.source.save(&opened.presentation, Default::default()).unwrap();
+    let check: Json = serde_json::from_slice(&read_xlsx_snapshot(&out).unwrap()).unwrap();
+    assert_eq!(json["sheets"][0]["pivots"],check["sheets"][0]["pivots"]);
+    if let Some(file) = std::env::var_os("IBIS_CUBE_RESAVED") {
+        let after = read_xlsx_snapshot(&std::fs::read(file).unwrap()).unwrap();
+        let again: Json = serde_json::from_slice(&after).unwrap();
+        assert_eq!(again["sheets"][0]["pivots"], check["sheets"][0]["pivots"]);
+        assert!(again["sheets"][0]["cells"].as_array().unwrap().iter().any(|c| c["row"] == 9 && c["col"] == 0 && c["value"]["v"].as_f64() == Some(252.)));
+        std::fs::write(root.join("cube-host.json"), after).unwrap();
+    } else {
+        std::fs::write(root.join("cube-host.json"), snapshot).unwrap();
+    }
+    std::fs::write(root.join("cube-out.xlsx"), out).unwrap();
 }

@@ -31,6 +31,9 @@ use crate::protocol::{
 use crate::sandbox::{self, SandboxObjects};
 use crate::vbe_debugger::ChannelDebugger;
 
+#[path = "cube.rs"]
+mod cube;
+
 const MAX_HOST_OBJECTS: usize = 32_768;
 
 /// Excel object model handle kinds allocated inside [`ExcelHost`].
@@ -57,6 +60,9 @@ enum Obj {
     ChartTitle { wb: usize, sheet: usize, index: usize },
     PivotTables { wb: usize, sheet: usize },
     PivotTable { wb: usize, sheet: usize, index: usize },
+    PivotCache { wb: usize, sheet: usize, index: usize },
+    CubeFields { wb: usize, sheet: usize, index: usize },
+    CubeField { wb: usize, sheet: usize, index: usize, field: usize },
     Shapes { wb: usize, sheet: usize },
     Shape { wb: usize, sheet: usize, index: usize },
     TextFrame { wb: usize, sheet: usize, index: usize },
@@ -87,6 +93,9 @@ impl Obj {
             | Obj::Chart { wb, sheet, .. }
             | Obj::ChartTitle { wb, sheet, .. }
             | Obj::PivotTables { wb, sheet }
+            | Obj::PivotCache { wb, sheet, .. }
+            | Obj::CubeFields { wb, sheet, .. }
+            | Obj::CubeField { wb, sheet, .. }
             | Obj::PivotTable { wb, sheet, .. }
             | Obj::Shapes { wb, sheet }
             | Obj::Shape { wb, sheet, .. }
@@ -248,6 +257,11 @@ impl ExcelHost {
         let handle = ObjectHandle((self.objects.len() + 1) as u64);
         self.objects.push(obj);
         Ok(Value::Object(handle))
+    }
+
+    fn cube_fields(&self, wb: usize, sheet: usize, index: usize) -> Result<&[crate::protocol::CubeFieldSnapshot], HostError> {
+        self.workbooks[wb].sheets[sheet].pivots.get(index).and_then(|p| p.cube_fields.as_deref())
+            .ok_or_else(|| HostError::new(1004, "Expected an OLAP PivotTable"))
     }
 
     fn get_obj(&self, handle: ObjectHandle) -> Option<Obj> {
@@ -2393,6 +2407,11 @@ impl ExcelHost {
                 _ => return Err(fail()),
             },
         };
+        if self.workbooks[wb].sheets[sheet].pivots.iter().any(|p| {
+            p.cube_fields.is_some() && r1 <= p.r2 && p.r1 <= r2 && c1 <= p.c2 && p.c1 <= c2
+        }) {
+            return Err(fail());
+        }
         // Excel edits the row item itself, irrespective of the shift direction.
         if (!insert || r1 == r2) && wb == 0 && self.workbooks[wb].applied_by_editor
             && let Some(index) = self.workbooks[wb].sheets[sheet].pivots.iter()
@@ -3080,6 +3099,9 @@ impl Host for ExcelHost {
             Obj::Chart { .. } => Some("Chart"),
             Obj::ChartTitle { .. } => Some("ChartTitle"),
             Obj::PivotTables { .. } => Some("PivotTables"),
+            Obj::PivotCache { .. } => Some("PivotCache"),
+            Obj::CubeFields { .. } => Some("CubeFields"),
+            Obj::CubeField { .. } => Some("CubeField"),
             Obj::PivotTable { .. } => Some("PivotTable"),
             Obj::Shapes { .. } => Some("Shapes"),
             Obj::Shape { .. } => Some("Shape"),
@@ -4088,11 +4110,55 @@ impl Host for ExcelHost {
                 "item" => self.default_member(object, arguments),
                 _ => Err(HostError::new(438, format!("PivotTables does not support '{name}'"))),
             },
+            Obj::PivotCache { wb, sheet, index } => match name {
+                "olap" if arguments.is_empty() => Ok(Some(Value::Boolean(self.workbooks[wb].sheets[sheet].pivots[index].cube_fields.is_some()))),
+                "refresh" if arguments.is_empty() => {
+                    let Value::Object(pivot) = self.alloc(Obj::PivotTable { wb, sheet, index })? else { unreachable!() };
+                    self.member(pivot, "refreshtable", &[])?;
+                    Ok(Some(Value::Empty))
+                }
+                _ => Err(HostError::new(438, "Unsupported PivotCache member")),
+            },
+            Obj::CubeFields { wb, sheet, index } => match name {
+                "count" if arguments.is_empty() => Ok(Some(Value::Long(self.cube_fields(wb, sheet, index)?.len() as i32))),
+                "item" => self.default_member(object, arguments),
+                "parent" => self.alloc(Obj::PivotTable { wb, sheet, index }).map(Some),
+                _ => Err(HostError::new(438, "Unsupported CubeFields member")),
+            },
+            Obj::CubeField { wb, sheet, index, field } => {
+                let f = self.cube_fields(wb, sheet, index)?.get(field).ok_or_else(|| HostError::new(1004, "Missing cube field"))?;
+                if !arguments.is_empty() { return Err(HostError::new(450, "Unexpected cube field argument")); }
+                Ok(Some(match name {
+                    "name" => Value::Text(f.name.clone()),
+                    "caption" => Value::Text(f.caption.clone()),
+                    "cubefieldtype" => Value::Long(f.kind),
+                    "orientation" => Value::Long(f.orientation),
+                    "parent" => self.alloc(Obj::PivotTable { wb, sheet, index })?,
+                    _ => return Err(HostError::new(438, "Unsupported CubeField member")),
+                }))
+            }
             Obj::PivotTable { wb, sheet, index } => match name {
+                "getpivotdata" => {
+                    let pivot = &self.workbooks[wb].sheets[sheet].pivots[index];
+                    let (row,col) = cube::locate(pivot, arguments)?;
+                    self.alloc(Obj::Range { wb, sheet, r1: row, r2: row, c1: col, c2: col }).map(Some)
+                }
+                "pivotcache" if arguments.is_empty() => self.alloc(Obj::PivotCache { wb, sheet, index }).map(Some),
+                "cubefields" => {
+                    self.cube_fields(wb, sheet, index)?;
+                    let h = self.alloc(Obj::CubeFields { wb, sheet, index })?;
+                    if arguments.is_empty() { Ok(Some(h)) } else {
+                        let Value::Object(oh) = h else { unreachable!() };
+                        self.default_member(oh, arguments)
+                    }
+                }
                 "name" => Ok(Some(Value::Text(
                     self.workbooks[wb].sheets[sheet].pivots[index].name.clone(),
                 ))),
                 "refreshtable" => {
+                    if self.workbooks[wb].sheets[sheet].pivots[index].cube_fields.is_some() {
+                        return Err(HostError::new(1004, "An OLAP refresh needs its data provider"));
+                    }
                     let pname = self.workbooks[wb].sheets[sheet].pivots[index].name.clone();
                     let sname = self.sheet_name(wb, sheet);
                     self.ensure_sheet_structure_writable(wb, sheet)?;
@@ -4916,6 +4982,15 @@ impl Host for ExcelHost {
                 };
                 Ok(Some(self.alloc(Obj::ChartObject { wb, sheet, index: idx })?))
             }
+            Obj::CubeFields { wb, sheet, index } => {
+                let [arg] = arguments else { return Err(HostError::new(450, "Expected a cube field name or index")); };
+                let fields = self.cube_fields(wb, sheet, index)?;
+                let field = match arg {
+                    Value::Text(n) => fields.iter().position(|f| f.name.eq_ignore_ascii_case(n)),
+                    _ => usize::try_from(value_to_i32(arg)?).ok().and_then(|i| i.checked_sub(1)).filter(|&i| i < fields.len()),
+                }.ok_or_else(|| HostError::new(1004, "Unknown cube field"))?;
+                self.alloc(Obj::CubeField { wb, sheet, index, field }).map(Some)
+            }
             Obj::PivotTables { wb, sheet } => {
                 let Some(arg) = arguments.first() else {
                     return Err(HostError::new(450, "PivotTables requires an index or name"));
@@ -5026,6 +5101,10 @@ impl Host for ExcelHost {
         };
         self.check_call(&obj, "", false, false)?;
         match obj {
+            Obj::CubeFields { wb, sheet, index } => {
+                let n = self.cube_fields(wb, sheet, index)?.len();
+                (0..n).map(|field| self.alloc(Obj::CubeField { wb, sheet, index, field })).collect::<Result<Vec<_>, _>>().map(Some)
+            }
             Obj::Worksheets { wb, all } => {
                 let n = self.workbooks[wb].sheets.len();
                 let mut items = Vec::with_capacity(n);
@@ -5323,6 +5402,11 @@ fn normalize_wsf_name(name: &str) -> String {
 
 fn excel_constant(name: &str) -> Option<i32> {
     Some(match name {
+        "xlhierarchy" | "xlrowfield" => 1,
+        "xlmeasure" | "xlcolumnfield" => 2,
+        "xlset" | "xlpagefield" => 3,
+        "xldatafield" => 4,
+        "xlhidden" => 0,
         "xlup" => -4162,
         "xldown" => -4121,
         "xltoleft" => -4159,
@@ -5529,5 +5613,55 @@ mod tests {
 fn chart_selectors_are_not_template_numbers() {
     for (name, id) in [("xlcombo",-4152),("xlsuggestedchart",-2),("xlothercombinations",116),("xlcolumnclusteredex",124),("xlbubbleex",139),("xlregionmap",140)] {
         assert_eq!(excel_constant(name),Some(id));
+    }
+}
+
+#[cfg(test)]
+mod cube_tests {
+    use super::*;
+
+    fn inspect(snapshot: WorkbookSnapshot) {
+        let mut host = ExcelHost::new(snapshot, SandboxConfig::default(), IbisVbaHostVtable::none());
+        let module = ibis_vba::parse_module(r#"Function ReadCube()
+    Dim pt As Object, field As Object, n As Long
+    Set pt = ActiveSheet.PivotTables(1)
+    If Not pt.PivotCache.OLAP Then Exit Function
+    For Each field In pt.CubeFields
+        If field.CubeFieldType = xlMeasure Then n = n + 1
+    Next field
+    ReadCube = pt.CubeFields.Count & ":" & n & ":" & pt.CubeFields.Item(5).Caption & ":" & pt.CubeFields("[IbisRows].[Region]").Orientation & ":" & ActiveSheet.Range("F4").Value
+End Function
+Function FindEast()
+    Dim pt As Object, m As String
+    Set pt = ActiveSheet.PivotTables(1)
+    m = pt.CubeFields(5).Name
+    FindEast = pt.GetPivotData(m).Value & ":" & pt.GetPivotData(m, "Region", "East").Value & ":" & pt.GetPivotData(m, "[IbisRows].[Region]", "[IbisRows].[Region].&[West]").Value
+End Function
+Function BadIndex()
+    BadIndex = ActiveSheet.PivotTables(1).CubeFields(0).Name
+End Function
+Function Split()
+    Range("E2").Delete xlShiftUp
+End Function"#).unwrap();
+        let mut session = module.load().unwrap();
+        let result = session.invoke_with_host("ReadCube", &[], &mut host).unwrap();
+        assert_eq!(result.value.text(), "5:3:Total:1:16");
+        assert_eq!(session.invoke_with_host("FindEast", &[], &mut host).unwrap().value.text(), "16:7:9");
+        for method in ["BadIndex", "Split"] {
+            let error = session.invoke_with_host(method, &[], &mut host).unwrap_err();
+            assert_eq!(error.number, 1004);
+        }
+        assert!(host.mutations.is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs the snapshot produced by excel_cube_snapshot_roundtrip"]
+    fn excel_cube_vba() {
+        let root = std::path::PathBuf::from(std::env::var_os("IBIS_CUBE_252").expect("fixture directory"));
+        let data = std::fs::read(root.join("cube-host.json")).unwrap();
+        let mut snapshot: WorkbookSnapshot = serde_json::from_slice(&data).unwrap();
+        snapshot.read_only = false;
+        snapshot.applied_by_editor = true;
+        inspect(snapshot);
     }
 }

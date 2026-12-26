@@ -18,6 +18,17 @@ use crate::drawing::{Color, Fill, Stroke};
 use crate::Rgb;
 use crate::sheet::{CellError, CellRange, CellValue};
 
+/// A hierarchy in an OLAP cache, including hidden measures. The orientation
+/// and caption may differ for each report using the same cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CubeField {
+    pub name: String,
+    pub caption: String,
+    pub measure: bool,
+    pub set: bool,
+    pub axis: Option<PivotAxis>,
+}
+
 /// A pivot table on a sheet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PivotTable {
@@ -28,6 +39,8 @@ pub struct PivotTable {
     pub part: Option<String>,
     /// The cache's definition part it uses.
     pub cache_part: Option<String>,
+    /// None for relational caches. Never store provider credentials here.
+    pub cube_fields: Option<Vec<CubeField>>,
     /// The cells it covers (`location/@ref`), without its page fields.
     pub location: CellRange,
     /// `location`'s offsets: the first row of headers, of data, and the
@@ -2456,6 +2469,7 @@ impl PivotTable {
             name: name.to_string(),
             part: None,
             cache_part: None,
+            cube_fields: None,
             location: CellRange { first_row: row, last_row: row, first_column: column, last_column: column },
             first_header_row: 1,
             first_data_row: 1,

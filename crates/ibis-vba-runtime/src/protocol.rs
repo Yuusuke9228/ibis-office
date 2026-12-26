@@ -152,9 +152,44 @@ pub struct ChartSnapshot {
     pub height: f64,
 }
 
-/// Snapshot of a worksheet PivotTable.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CubeLevel {
+    pub name: String,
+    pub items: Vec<Option<String>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CubeAxis {
+    pub levels: Vec<CubeLevel>,
+    // Line type, repeated levels, item ordinals and measure ordinal.
+    pub lines: Vec<(Option<String>, u32, Vec<u32>, u32)>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CubeData {
+    pub measures: Vec<String>,
+    pub on_rows: bool,
+    pub rows: CubeAxis,
+    pub cols: CubeAxis,
+    pub row_offset: u32,
+    pub col_offset: u32,
+}
+
+/// A cached hierarchy or measure.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CubeFieldSnapshot {
+    pub name: String,
+    pub caption: String,
+    pub kind: i32,
+    pub orientation: i32,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PivotSnapshot {
+    #[serde(default)]
+    pub cube_fields: Option<Vec<CubeFieldSnapshot>>,
+    #[serde(default)]
+    pub cube_data: Option<CubeData>,
     pub name: String,
     #[serde(default)]
     pub r1: u32,

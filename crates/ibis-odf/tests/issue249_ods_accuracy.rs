@@ -1040,6 +1040,7 @@ fn t12_boundaries_and_ods_unkept() {
             name: "Pivot1".into(),
             part: None,
             cache_part: None,
+            cube_fields: None,
             location: CellRange::default(),
             first_header_row: 0,
             first_data_row: 1,

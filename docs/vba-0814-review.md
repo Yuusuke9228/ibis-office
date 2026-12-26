@@ -351,13 +351,14 @@ path buffers up to 64 results with shared limits of 65536 cells and
 NextRecordset write RecordsAffected back to a VBA variable. A DML result
 has a closed Recordset, distinct from an open empty rowset. Both SQL
 Server drivers on Windows returned two affected rows, then 22, 33 and
-Nothing. Both also returned 40, 32, an empty result and Nothing. Binary columns remain unsupported.
+Nothing. Both also returned 40, 32, an empty result and Nothing. See the typed result and parameter checks below for binary values.
 
 For stored procedures create ADODB.Command, Set its ActiveConnection
 to the open connection, set CommandType to adCmdStoredProc (4) and
 CommandText to the procedure name. Use CreateParameter and Parameters.Append
 in driver order, with the return value first if present. adInteger,
-adBigInt, adDouble and adVarWChar use bound parameters. Supply Size in
+adBigInt, adDouble, adSmallInt, adSingle, adBoolean, adDBDate, adVarBinary
+and adVarWChar use bound parameters. Supply Size in
 UTF-16 units for adVarWChar. Directions 1 through 4 correspond to input,
 output, input/output and return value. Non-ODBC connections and calls
 without a granted native transaction are rejected. Results are buffered
@@ -496,7 +497,7 @@ without -Prepare. On Japanese Excel 16.0 build 20625, the 14 reopened
 TableRange2 addresses and all displayed cell values matched. The two
 selections spanning labels and data returned 1004. Cases cover compact
 and tabular hierarchies, cross tabs and multiple measures. This compares
-deletion of labels, not arbitrary relocation of value cells or OLAP.
+deletion of labels, not arbitrary relocation of value cells. For OLAP reads, see below.
 
 ### Review checks
 
@@ -535,3 +536,58 @@ The XLSX row-fit suite uses the public shared-border reproduction from
 the 0.8.13 integration branch and the original Excel height measurements.
 The additional check on test/editing/xlsx-sales.xlsx only runs where the
 original workbook exists. It was not available in this checkout.
+
+
+### Cached Excel Data Model pivots
+
+Use an empty, private scratch directory shared by Windows Excel and the Rust
+build. With Excel installed, run `scripts/compare-vba-cube-252.ps1 -Directory <scratch>`
+in Windows PowerShell. Set IBIS_CUBE_252 to the local path to that directory.
+Run the following commands in order (the runtime consumes the first export):
+
+```sh
+cargo test --locked -p ibis-office-xlsx --lib excel_cube_snapshot_roundtrip -- --ignored
+cargo test --locked -p ibis-vba-runtime --lib excel_cube_vba -- --ignored
+```
+
+Run the PowerShell probe again with -Reopen. Set IBIS_CUBE_RESAVED to the
+full path to cube-excel.xlsx and repeat both Rust commands. The export test
+writes cube-host.json and cube-out.xlsx in the scratch directory.
+
+The Windows 11 ARM64 comparison used Excel 16.0 build 20625. A worksheet
+cache reported OLAP false and the linked model true. After editing A10 to
+252, exporting, reopening and saving in Excel, and reimporting, all five
+cube fields survived. GetPivotData returned 16 overall, 7 for East and 9
+for West. An attempted partial deletion at E2 raised 1004. The host resolves
+visible cached members only. It does not connect to an Analysis Services
+server, evaluate MDX or rebuild a remote cube. Ambiguous coordinates fail.
+
+### Typed result and parameter checks
+
+Use the disposable LocalDB procedure and scripts/SqlExcelProbe.cs with each
+driver as above. The legacy SQL Server driver exposes DATE as text and
+ODBC Driver 17 exposes a date. Compare field types as well as Excel cells.
+Binary reads distinguish NULL, an empty byte array and embedded zeroes.
+The per-value read limit is 65,536 bytes subject to the recordset budget.
+Variable binary parameters have a declared size of 1 through 65,535 bytes.
+Oversized or truncated results are errors. The procedure checks 00-80-00-FF,
+Boolean true, SmallInt -10 and Single 6.5 alongside the existing scalar
+outputs. The leap-day input 2024-02-29 returns 2024-03-01. The legacy
+driver refused the native DATE binding. The Rust adapter binds ISO text
+and returns a VBA Date. ADO used adVarWChar on that driver and adDBDate
+on Driver 17. These checks do not cover all vendor-specific SQL types.
+
+### Five opt-in checks
+
+* Build scripts/AccessOpenProbe252.cs with the .NET Framework x64 C# compiler
+  and /platform:x64 on a Windows machine with ACE DAO. Run the executable
+  with a new writable .accdb path. After OPEN, point IBIS_ACCESS_OPEN_FILE and
+  IBIS_ACCESS_BIG_FILE at the shared file and run
+  `cargo test --locked -p ibis-doc-model --lib query::tests_access -- --ignored`.
+  The DAO process holds the database for up to five minutes or until a sibling
+  file with .close appended appears. Both checks passed with 1,000,000 rows
+  and sum 499999500000.
+* `IBIS_TOUCH_PROFILE=platform cargo test --locked -p ibis-office-base --lib touch_mode -- --ignored`
+  exercises the three alternative policy checks (target size, timing, hover).
+  Run the ordinary suite without the variable for product defaults. These
+  Rust policy checks do not exercise physical phone hardware.

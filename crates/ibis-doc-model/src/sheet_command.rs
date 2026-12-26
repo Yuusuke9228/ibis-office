@@ -9477,6 +9477,7 @@ mod tests {
             name: "ピボット1".into(),
             part: None,
             cache_part: None,
+            cube_fields: None,
             location: CellRange { first_row: 5, first_column: 0, last_row: 8, last_column: 1 },
             first_header_row: 1,
             first_data_row: 1,
