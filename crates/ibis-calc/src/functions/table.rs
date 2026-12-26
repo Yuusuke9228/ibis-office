@@ -564,5 +564,5 @@ pub fn function_value_info(name: &str) -> Option<&'static FunctionInfo> {
 /// gives #VALUE!, as IF does for too few), though `=IF(TRUE)` typed is refused.
 pub fn takes_arguments_as_value(f: &FunctionInfo, count: usize) -> bool {
     let least = if f.name == "IF" { 1 } else { f.min_args as usize };
-    count >= least && (f.max_args >= 255 || count <= f.max_args as usize)
+    count >= least && (f.max_args == u8::MAX || count <= f.max_args as usize)
 }
