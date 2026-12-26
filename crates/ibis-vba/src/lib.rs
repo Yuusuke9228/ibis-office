@@ -37,7 +37,7 @@ pub use execute::{
     TraceEvent, TraceKind, TraceLocal,
 };
 pub use host::{
-    Host, HostError, HostEvent, InputBoxRequest, MessageBoxRequest, MessageBoxResult, ObjectHandle,
+    FileLock, FileWriteMode, Host, HostError, HostEvent, InputBoxRequest, MessageBoxRequest, MessageBoxResult, ObjectHandle,
     SequentialFileReader, SequentialInput,
 };
 pub use value::Value;
@@ -3101,19 +3101,40 @@ End Sub
                 "Access Read Write",
                 "Open For Input only supports Access Read",
             ),
-            ("Lock Read", "Open For Input lock modes are not supported"),
-            (
-                "Access Read Lock Write",
-                "Open For Input lock modes are not supported",
-            ),
-            (
-                "Lock Read Write",
-                "Open For Input lock modes are not supported",
-            ),
+            ("Lock", "Expected Read or Write after Lock"),
         ] {
             let source = format!("Sub Run()\n    Open \"data\" For Input {clause} As #1\nEnd Sub");
             let diagnostic = parse_module(&source).unwrap_err();
             assert_eq!(diagnostic.message, message);
+        }
+    }
+
+    #[test]
+    fn input_lock_modes_match_excel_and_close_releases_them() {
+        use crate::{HostError, SequentialInput};
+        struct Files;
+        impl Host for Files {
+            fn open_sequential_input(&mut self, _: &str) -> Result<SequentialInput, HostError> {
+                Ok(SequentialInput { reader: Box::new(std::io::Cursor::new(Vec::<u8>::new())), length: 0 })
+            }
+        }
+        for (clause, expected) in [
+            ("Lock Read", 70), ("Access Read Lock Write", 0),
+            ("Lock Read Write", 70), ("Shared", 0),
+        ] {
+            let source = format!(r#"Function Probe()
+    Open "data" For Input {clause} As #1
+    On Error Resume Next
+    Open "data" For Input Shared As #2
+    Probe = Err.Number
+    Close
+    Err.Clear
+    Open "data" For Input As #1
+    Probe = Probe + Err.Number
+    Close
+End Function"#);
+            let mut m = parse_module(&source).unwrap().load().unwrap();
+            assert_eq!(m.invoke_with_host("Probe", &[], &mut Files).unwrap().value.text(), expected.to_string());
         }
     }
 

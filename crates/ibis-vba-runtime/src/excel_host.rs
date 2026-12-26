@@ -3033,19 +3033,27 @@ impl Host for ExcelHost {
     }
 
     fn open_sequential_input(&mut self, path: &str) -> Result<SequentialInput, HostError> {
-        sandbox::open_sequential_input(&self.sandbox_config, path)
+        self.open_shared_input(path, Default::default())
     }
 
     fn create_file_output(&mut self, path: &str, readable: bool) -> Result<std::fs::File, HostError> {
-        sandbox::create_file_output(&self.sandbox_config, path, readable)
+        self.open_shared_output(path, ibis_vba::FileWriteMode::Output { readable }, Default::default())
     }
 
     fn open_file_update(&mut self, path: &str, readable: bool) -> Result<std::fs::File, HostError> {
-        sandbox::open_file_update(&self.sandbox_config, path, readable)
+        self.open_shared_output(path, ibis_vba::FileWriteMode::Update { readable }, Default::default())
     }
 
     fn append_file_output(&mut self, path: &str) -> Result<std::fs::File, HostError> {
-        sandbox::append_file_output(&self.sandbox_config, path)
+        self.open_shared_output(path, ibis_vba::FileWriteMode::Append, Default::default())
+    }
+
+    fn open_shared_input(&mut self, path: &str, lock: ibis_vba::FileLock) -> Result<SequentialInput, HostError> {
+        sandbox::open_sequential_input(&self.sandbox_config, path, lock)
+    }
+
+    fn open_shared_output(&mut self, path: &str, mode: ibis_vba::FileWriteMode, lock: ibis_vba::FileLock) -> Result<std::fs::File, HostError> {
+        sandbox::open_shared_output(&self.sandbox_config, path, mode, lock)
     }
 
     fn copy_file(&mut self, source: &str, destination: &str, limit: u32) -> Result<u32, HostError> {
@@ -5759,6 +5767,47 @@ End Function"#).unwrap().load().unwrap();
     host.sandbox_config.read_only = false;
     assert_eq!(implicit.invoke_with_host("ChangeFirst", &[], &mut host).unwrap().value.text(), "7");
     assert_eq!(std::fs::read(&file).unwrap(), [11,0,42,0,63,0,10,0]);
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn binary_lock_modes_and_handle_release() {
+    let dir = std::env::temp_dir().join(format!("ibis-lock-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("records.dat");
+    std::fs::write(&file, [7, 0]).unwrap();
+    let mut host = ExcelHost::new(WorkbookSnapshot::default(), SandboxConfig {
+        workbook_path: Some(dir.join("book.xlsm").to_string_lossy().into_owned()),
+        ..Default::default()
+    }, IbisVbaHostVtable::none());
+    for (clause, expected) in [
+        ("Lock Read", "70:0"), ("Lock Write", "0:70"),
+        ("Lock Read Write", "70:70"), ("Shared", "0:0"),
+    ] {
+        let source = format!(r#"Function CheckLock()
+    Open "records.dat" For Binary Access Read {clause} As #1
+    On Error Resume Next
+    Open "records.dat" For Binary Access Read Shared As #2
+    CheckLock = Err.Number
+    Close #2
+    Err.Clear
+    Open "records.dat" For Binary Access Write Shared As #3
+    CheckLock = CheckLock & ":" & Err.Number
+    Close
+End Function"#);
+        let mut session = ibis_vba::parse_module(&source).unwrap().load().unwrap();
+        assert_eq!(session.invoke_with_host("CheckLock", &[], &mut host).unwrap().value.text(), expected);
+    }
+    #[cfg(windows)]
+    {
+        let reader = host.open_shared_input("records.dat", ibis_vba::FileLock { read: false, write: true }).unwrap();
+        assert!(std::fs::File::open(&file).is_ok());
+        assert!(std::fs::OpenOptions::new().write(true).open(&file).is_err());
+        drop(reader);
+        assert!(std::fs::OpenOptions::new().write(true).open(&file).is_ok());
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), [7, 0]);
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

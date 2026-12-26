@@ -767,6 +767,7 @@ pub struct Session {
 }
 
 struct OpenInputFile {
+    lock: crate::FileLock,
     path: String,
     input: SequentialInput,
     mode: OpenFileMode,
@@ -775,6 +776,7 @@ struct OpenInputFile {
 const MAX_FILE_OUTPUT: u32 = 16 * 1024 * 1024;
 
 struct OpenOutputFile {
+    lock: crate::FileLock,
     path: String,
     writer: std::fs::File,
     mode: OpenFileMode,
@@ -11993,7 +11995,8 @@ impl Run<'_> {
                     return Ok(Flow::Jump(JumpTarget::Statement(next)));
                 }
             }
-            Instruction::OpenInput { path, number, mode, record_length } => {
+            Instruction::OpenInput { path, number, mode, lock, record_length } => {
+                let lock = *lock;
                 let path = self.evaluate(scope, path)?;
                 let path = self.string_argument(path)?;
                 let number = self.evaluate(scope, number)?;
@@ -12018,18 +12021,39 @@ impl Run<'_> {
                         OpenFileMode::Random(length)
                     }
                 };
+                let project = &self.sessions[0];
+                let existing = project.input_files.values()
+                    .map(|f| (&f.path, f.mode, f.lock, true, false))
+                    .chain(project.output_files.values().map(|f| (&f.path, f.mode, f.lock, f.readable, true)));
+                for (other, previous, denied, reads, writes) in existing {
+                    if !other.eq_ignore_ascii_case(&path) {
+                        continue;
+                    }
+                    if matches!(previous, OpenFileMode::Output | OpenFileMode::Append)
+                        || matches!(mode, OpenFileMode::Output | OpenFileMode::Append)
+                        || matches!(previous, OpenFileMode::Sequential) != matches!(mode, OpenFileMode::Sequential)
+                    {
+                        return Err(self.fail(55, "File already open"));
+                    }
+                    if (denied.read && (!writing || readable)) || (denied.write && writing)
+                        || (lock.read && reads) || (lock.write && writes)
+                    {
+                        return Err(self.fail(70, "Permission denied"));
+                    }
+                }
                 if writing {
-                    let writer = match mode {
-                        OpenFileMode::Append => self.host.append_file_output(&path),
-                        OpenFileMode::Binary | OpenFileMode::Random(_) => self.host.open_file_update(&path, readable),
-                        _ => self.host.create_file_output(&path, readable),
+                    let access = match mode {
+                        OpenFileMode::Append => crate::FileWriteMode::Append,
+                        OpenFileMode::Binary | OpenFileMode::Random(_) => crate::FileWriteMode::Update { readable },
+                        _ => crate::FileWriteMode::Output { readable },
                     };
+                    let writer = self.host.open_shared_output(&path, access, lock);
                     let writer = match writer {
                         Ok(writer) => writer,
                         // A read-only host can still satisfy Open without an Access clause.
                         Err(error) if implicit && matches!(error.number, 70 | 75) => {
-                            let input = self.host.open_sequential_input(&path).map_err(|e| self.host_error(e))?;
-                            self.sessions[0].input_files.insert(number, OpenInputFile { path, input, mode });
+                            let input = self.host.open_shared_input(&path, lock).map_err(|e| self.host_error(e))?;
+                            self.sessions[0].input_files.insert(number, OpenInputFile { path, input, mode, lock });
                             return Ok(Flow::Continue);
                         }
                         Err(error) => return Err(self.host_error(error)),
@@ -12041,12 +12065,12 @@ impl Run<'_> {
                     let count = length as u32;
                     let position = if matches!(mode, OpenFileMode::Append) { count } else { 0 };
                     self.sessions[0].output_files.insert(number, OpenOutputFile {
-                        path, writer, count, width: 0, column: 0, mode, readable, position,
+                        path, writer, lock, count, width: 0, column: 0, mode, readable, position,
                     });
                     return Ok(Flow::Continue);
                 }
-                let input = self.host.open_sequential_input(&path).map_err(|error| self.host_error(error))?;
-                self.sessions[0].input_files.insert(number, OpenInputFile { path, input, mode });
+                let input = self.host.open_shared_input(&path, lock).map_err(|error| self.host_error(error))?;
+                self.sessions[0].input_files.insert(number, OpenInputFile { path, input, mode, lock });
             }
             Instruction::PrintOutput { number, items } => {
                 let value = self.evaluate(scope, number)?;

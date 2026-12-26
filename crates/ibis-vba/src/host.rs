@@ -26,6 +26,21 @@ impl HostError {
     }
 }
 
+/// Access denied to other handles for the lifetime of an Open statement.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FileLock {
+    pub read: bool,
+    pub write: bool,
+}
+
+/// File creation policy for a host-managed writable stream.
+#[derive(Clone, Copy, Debug)]
+pub enum FileWriteMode {
+    Append,
+    Output { readable: bool },
+    Update { readable: bool },
+}
+
 /// A synchronous callback raised by the host after a VBA statement.
 pub struct HostEvent {
     pub procedure: String,
@@ -267,6 +282,20 @@ pub trait Host {
     /// List the base names selected by a new VBA Dir search.
     fn matching_files(&mut self, _pattern: &str, _attributes: i32) -> Result<Vec<String>, HostError> {
         Err(HostError::new(70, "Permission denied"))
+    }
+
+    /// The interpreter enforces locks within the project. Hosts with OS
+    /// sharing flags can additionally enforce them across processes.
+    fn open_shared_input(&mut self, path: &str, _lock: FileLock) -> Result<SequentialInput, HostError> {
+        self.open_sequential_input(path)
+    }
+
+    fn open_shared_output(&mut self, path: &str, mode: FileWriteMode, _lock: FileLock) -> Result<std::fs::File, HostError> {
+        match mode {
+            FileWriteMode::Append => self.append_file_output(path),
+            FileWriteMode::Output { readable } => self.create_file_output(path, readable),
+            FileWriteMode::Update { readable } => self.open_file_update(path, readable),
+        }
     }
 
     /// Create a new output file according to the host's filesystem permission.

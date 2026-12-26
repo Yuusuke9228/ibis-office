@@ -410,6 +410,7 @@ pub(crate) enum Instruction {
         path: Expression,
         number: Expression,
         mode: InputMode,
+        lock: crate::FileLock,
         record_length: Option<Expression>,
     },
     WriteOutput { number: Expression, values: Vec<Expression> },
@@ -2662,14 +2663,17 @@ impl<'a> Parser<'a> {
                     other => other,
                 };
             }
-            self.eat_word("Shared");
-            if self.word_is("Lock") {
-                return Err(self.error(if matches!(mode, InputMode::Sequential) {
-                    "Open For Input lock modes are not supported"
-                } else {
-                    "VBA file lock modes are not supported"
-                }));
-            }
+            let lock = if self.eat_word("Lock") {
+                let read = self.eat_word("Read");
+                let write = self.eat_word("Write");
+                if !read && !write {
+                    return Err(self.error("Expected Read or Write after Lock"));
+                }
+                crate::FileLock { read, write }
+            } else {
+                self.eat_word("Shared");
+                crate::FileLock::default()
+            };
             self.word("As")?;
             self.eat_punctuation('#');
             let number = self.expression(0, 0)?;
@@ -2681,7 +2685,7 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            Instruction::OpenInput { path, number, mode, record_length }
+            Instruction::OpenInput { path, number, mode, lock, record_length }
         } else if self.word_is("Print") && self.tokens.get(self.offset + 1).is_some_and(|token| matches!(token.kind, TokenKind::Punctuation('#'))) {
             self.offset += 2;
             let number = self.expression(0, 0)?;

@@ -244,12 +244,42 @@ fn eq_filename(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
 
 // --- Direct VBA file I/O helpers (`Host` trait methods) ---
 
+fn shared_options(lock: ibis_vba::FileLock) -> OpenOptions {
+    let options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = options;
+        // FILE_SHARE_READ and FILE_SHARE_WRITE describe allowed access.
+        options.share_mode(u32::from(!lock.read) | (u32::from(!lock.write) << 1));
+        options
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = lock;
+        options
+    }
+}
+
+fn open_error(e: std::io::Error) -> HostError {
+    if e.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
+    {
+        HostError::new(70, "Permission denied")
+    } else if e.kind() == std::io::ErrorKind::NotFound {
+        HostError::new(53, "File not found")
+    } else {
+        HostError::new(75, "Path/File access error")
+    }
+}
+
 pub(crate) fn open_sequential_input(
     config: &SandboxConfig,
     path: &str,
+    lock: ibis_vba::FileLock,
 ) -> Result<SequentialInput, HostError> {
     let resolved = resolve_sandbox_file(config, path, false)?;
-    let file = File::open(&resolved).map_err(|_| HostError::new(53, "File not found"))?;
+    let file = shared_options(lock).read(true).open(resolved).map_err(open_error)?;
     let len = file
         .metadata()
         .map_err(|_| HostError::new(53, "File metadata unavailable"))?
@@ -263,39 +293,21 @@ pub(crate) fn open_sequential_input(
     })
 }
 
-pub(crate) fn create_file_output(
+pub(crate) fn open_shared_output(
     config: &SandboxConfig,
     path: &str,
-    readable: bool,
+    mode: ibis_vba::FileWriteMode,
+    lock: ibis_vba::FileLock,
 ) -> Result<File, HostError> {
     let resolved = resolve_sandbox_file(config, path, true)?;
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .read(readable)
-        .open(&resolved)
-        .map_err(|e| HostError::new(75, format!("Path/File access error: {e}")))
-}
-
-pub(crate) fn open_file_update(config: &SandboxConfig, path: &str, readable: bool) -> Result<File, HostError> {
-    let resolved = resolve_sandbox_file(config, path, true)?;
-    OpenOptions::new()
-        .read(readable)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(resolved)
-        .map_err(|e| HostError::new(75, format!("Path/File access error: {e}")))
-}
-
-pub(crate) fn append_file_output(config: &SandboxConfig, path: &str) -> Result<File, HostError> {
-    let resolved = resolve_sandbox_file(config, path, true)?;
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&resolved)
-        .map_err(|e| HostError::new(75, format!("Path/File access error: {e}")))
+    let mut options = shared_options(lock);
+    options.create(true);
+    match mode {
+        ibis_vba::FileWriteMode::Update { readable } => options.read(readable).write(true).truncate(false),
+        ibis_vba::FileWriteMode::Output { readable } => options.read(readable).write(true).truncate(true),
+        ibis_vba::FileWriteMode::Append => options.append(true),
+    };
+    options.open(resolved).map_err(open_error)
 }
 
 pub(crate) fn copy_file(
