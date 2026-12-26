@@ -5,6 +5,10 @@ class SqlExcelProbe {
     static dynamic Create(string name) {
         return Activator.CreateInstance(Type.GetTypeFromProgID(name));
     }
+    static void Metadata(dynamic field) {
+        Console.WriteLine("META " + field.Name + " " + field.Type + " " + field.DefinedSize + " " +
+            field.Precision + " " + field.NumericScale + " " + field.ActualSize);
+    }
     [STAThread] static void Main() {
         string pipe = Environment.GetEnvironmentVariable("IBIS_LOCALDB_PIPE");
         string driver = Environment.GetEnvironmentVariable("IBIS_SQLSERVER_DRIVER");
@@ -16,6 +20,7 @@ class SqlExcelProbe {
         try {
             dynamic types = c.Execute("SELECT CAST(0x007F80FF AS VARBINARY(10)) AS RawData, CAST(NULL AS VARBINARY(10)) AS Absent, CAST(1 AS BIT) AS Flag, CAST(1234.5678 AS DECIMAL(19,4)) AS Price, CAST('20240301 12:00:00' AS DATETIME) AS Stamp, CAST('20240301' AS DATE) AS DayVal, CAST(12 AS SMALLINT) AS SmallVal, CAST(252 AS TINYINT) AS TinyVal, CAST(3.25 AS REAL) AS Rate, CAST(0x AS VARBINARY(10)) AS EmptyData");
             for (int k=0; k<types.Fields.Count; ++k) {
+                Metadata(types.Fields[k]);
                 object value = types.Fields[k].Value;
                 Console.WriteLine(types.Fields[k].Name+" "+types.Fields[k].Type+" "+value.GetType().Name+" "+(value is byte[] ? BitConverter.ToString((byte[])value) : value.ToString()));
             }
@@ -29,6 +34,7 @@ class SqlExcelProbe {
             types.Close();
             dynamic extra=c.Execute("SELECT CAST('00112233-4455-6677-8899-aabbccddeeff' AS uniqueidentifier) AS GuidVal,CAST(-123.4567 AS money) AS Cash,CAST('12:34:56.123' AS time(3)) AS ClockVal,CAST('2024-03-01T12:34:56+09:00' AS datetimeoffset(0)) AS Zoned,CAST('<e/>' AS xml) AS Doc,CAST('2024-03-01T12:34:56.125' AS datetime2(3)) AS NewDate");
             for(int k=0;k<extra.Fields.Count;++k) {
+                Metadata(extra.Fields[k]);
                 object v=extra.Fields[k].Value;
                 Console.WriteLine(extra.Fields[k].Name+" "+extra.Fields[k].Type+" "+v.GetType().Name+" "+(v is byte[] ? BitConverter.ToString((byte[])v) : v.ToString()));
             }

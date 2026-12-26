@@ -206,9 +206,60 @@ pub(crate) fn connect(path: &Path, host: &ibis_vba_abi::IbisVbaHostVtable) -> Re
     Ok(Source::Local(conn))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FieldInfo {
+    pub size: i32,
+    pub precision: u8,
+    pub scale: u8,
+}
+
+impl FieldInfo {
+    #[cfg(any(windows, feature = "odbc"))]
+    fn from_column(kind: i32, ty: &odbc_api::DataType) -> Self {
+        // ADO reports 255 for an inapplicable precision or scale. Column
+        // widths for strings are in characters, ActualSize is in bytes.
+        let width = ty
+            .column_size()
+            .and_then(|n| i32::try_from(n.get()).ok())
+            .unwrap_or(-1);
+        let digits = u8::try_from(ty.decimal_digits()).unwrap_or(255);
+        let (size, precision, scale) = match kind {
+            16 | 17 => (1, 3, 255),
+            2 | 18 => (2, 5, 255),
+            3 | 19 => (4, 10, 255),
+            20 => (8, 19, 255),
+            21 => (8, 20, 255),
+            4 => (4, 7, 255),
+            5 => (8, 15, 255),
+            6 => (8, u8::try_from(width).unwrap_or(255), 255),
+            11 => (2, 255, 255),
+            72 => (16, 255, 255),
+            131 => (19, u8::try_from(width).unwrap_or(255), digits),
+            133 | 134 => (6, 255, 255),
+            135 => (
+                16,
+                match digits {
+                    0 => 19,
+                    1..=9 => 20 + digits,
+                    _ => 255,
+                },
+                digits,
+            ),
+            _ => (width, 255, 255),
+        };
+        Self {
+            size,
+            precision,
+            scale,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Cursor {
     pub field_types: Vec<i32>,
+    pub metadata: Vec<FieldInfo>,
+    pub provider_types: Vec<Vec<u8>>,
     pub names: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     pub pos: usize,
@@ -218,6 +269,51 @@ pub(crate) struct Cursor {
     pub affected: Option<i32>,
 }
 impl Cursor {
+    pub(crate) fn actual_size(&self, col: usize) -> Result<i32> {
+        let v = self
+            .rows
+            .get(self.pos)
+            .and_then(|r| r.get(col))
+            .ok_or_else(|| HostError::new(3021, "No current record"))?;
+        let kind = self
+            .field_types
+            .get(col)
+            .copied()
+            .ok_or_else(|| HostError::new(3265, "Unknown field"))?;
+        let size = match (kind, v) {
+            (_, Value::Null) => 0,
+            (128 | 204 | 205, Value::Array(a)) if a.element_type_code() == 17 => {
+                let &[(lo, hi)] = a.bounds() else {
+                    return Err(failure("Binary field"));
+                };
+                let n = hi
+                    .checked_sub(lo)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or_else(limit)?;
+                // MSDASQL counts only the XML payload but returns the BOM in Value.
+                if kind == 205
+                    && n >= 2
+                    && self.provider_types.get(col).is_some_and(|ty| ty == b"xml")
+                    && a.value_at(&[lo]) == Some(Value::Byte(255))
+                    && a.value_at(&[lo + 1]) == Some(Value::Byte(254))
+                {
+                    n - 2
+                } else {
+                    n
+                }
+            }
+            (130 | 202 | 203, Value::Text(t)) => {
+                i32::try_from(t.encode_utf16().count() * 2).map_err(|_| limit())?
+            }
+            (129 | 200 | 201, Value::Text(t)) if t.is_ascii() => {
+                i32::try_from(t.len()).map_err(|_| limit())?
+            }
+            (129 | 200 | 201 | 12, _) => -1,
+            _ => self.metadata.get(col).map_or(-1, |m| m.size),
+        };
+        Ok(size)
+    }
+
     pub fn query(
         source: &Source,
         sql: &str,
@@ -316,6 +412,8 @@ impl Cursor {
             .collect();
         Ok(Self {
             field_types,
+            metadata: Vec::new(),
+            provider_types: Vec::new(),
             names,
             rows,
             pos: 0,
@@ -602,6 +700,13 @@ impl Cursor {
                     DataType::WLongVarchar { .. } => 203,
                     _ => 12,
                 })
+                .collect();
+            result.provider_types = provider_types;
+            result.metadata = result
+                .field_types
+                .iter()
+                .zip(&types)
+                .map(|(&kind, ty)| FieldInfo::from_column(kind, ty))
                 .collect();
             let mut buf = Vec::new();
             let mut binary = Vec::new();
@@ -1033,6 +1138,52 @@ fn sqlserver_odbc_sales() {
         }
     );
     let rs=Cursor::approved_rows(&source,"SELECT CAST(0x007F80FF AS VARBINARY(10)) AS RawData, CAST(NULL AS VARBINARY(10)) AS Absent, CAST(1 AS BIT) AS Flag, CAST(1234.5678 AS DECIMAL(19,4)) AS Price, CAST('20240301 12:00:00' AS DATETIME) AS Stamp, CAST('20240301' AS DATE) AS DayVal, CAST(12 AS SMALLINT) AS SmallVal, CAST(252 AS TINYINT) AS TinyVal, CAST(3.25 AS REAL) AS Rate, CAST(0x AS VARBINARY(10)) AS EmptyData",0).unwrap();
+    let legacy = driver == "SQL Server";
+    for (i, (size, precision, scale, actual)) in [
+        (10, 255, 255, 4),
+        (10, 255, 255, 0),
+        (2, 255, 255, 2),
+        (19, 19, 4, 19),
+        (16, 23, 3, 16),
+        if legacy {
+            (10, 255, 255, 20)
+        } else {
+            (6, 255, 255, 6)
+        },
+        (2, 5, 255, 2),
+        (1, 3, 255, 1),
+        (4, 7, 255, 4),
+        (10, 255, 255, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            rs.metadata[i],
+            FieldInfo {
+                size,
+                precision,
+                scale
+            },
+            "{}",
+            rs.names[i]
+        );
+        assert_eq!(rs.actual_size(i).unwrap(), actual);
+    }
+    for (i, (size, actual)) in [
+        (16, 16),
+        (8, 8),
+        (12, if legacy { 24 } else { 12 }),
+        (26, if legacy { 52 } else { 20 }),
+        (if legacy { 1073741823 } else { -1 }, 8),
+        if legacy { (23, 46) } else { (16, 16) },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(special.metadata[i].size, size, "{}", special.names[i]);
+        assert_eq!(special.actual_size(i).unwrap(), actual);
+    }
     let day = if driver == "SQL Server" {
         Value::Text("2024-03-01".into())
     } else {
@@ -1315,4 +1466,25 @@ fn unsigned_odbc_metadata_and_values() {
         ["-128", "255", "65535", "4294967295", "18446744073709551615"]
     );
     assert_eq!(rs.rows[1], vec![Value::Null; 5]);
+}
+
+#[test]
+fn xml_size_excludes_transport_bom_only_for_provider_xml() {
+    let bytes = byte_array(&[255, 254, 65, 0]).unwrap();
+    let mut c = Cursor {
+        field_types: vec![205, 205, 202],
+        provider_types: vec![b"xml".to_vec(), b"image".to_vec(), b"nvarchar".to_vec()],
+        rows: vec![
+            vec![bytes.clone(), bytes, Value::Text("漢😀".into())],
+            vec![Value::Null; 3],
+        ],
+        ..Default::default()
+    };
+    assert_eq!(c.actual_size(0).unwrap(), 2);
+    assert_eq!(c.actual_size(1).unwrap(), 4);
+    assert_eq!(c.actual_size(2).unwrap(), 6);
+    c.pos = 1;
+    assert_eq!(c.actual_size(0).unwrap(), 0);
+    c.pos = 2;
+    assert_eq!(c.actual_size(0).unwrap_err().number, 3021);
 }

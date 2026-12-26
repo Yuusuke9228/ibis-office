@@ -545,6 +545,15 @@ impl SandboxObjects {
                     .cloned()
                     .map(Some)
                     .ok_or_else(|| HostError::new(3021, "No current record")),
+                "actualsize" => cursor.actual_size(col).map(|n| Some(Value::Long(n))),
+                "definedsize" | "precision" | "numericscale" => {
+                    let field = cursor.metadata.get(col).ok_or_else(|| HostError::new(3251, "Field metadata unavailable"))?;
+                    Ok(Some(match name {
+                        "definedsize" => Value::Long(field.size),
+                        "precision" => Value::Byte(field.precision),
+                        _ => Value::Byte(field.scale),
+                    }))
+                }
                 "type" => cursor.field_types.get(col).copied().map(|n| Some(Value::Long(n)))
                     .ok_or_else(|| HostError::new(3265, "Unknown field type")),
                 "name" => cursor
