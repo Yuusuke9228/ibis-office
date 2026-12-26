@@ -241,9 +241,16 @@ impl SandboxObjects {
 mod bound {
     use super::*;
     use odbc_api::{
-        InOut, Nullable, Out, ParameterTupleElement, buffers::Indicator, parameter::VarWCharBox,
+        InOut, Nullable, Out, ParameterTupleElement,
+        buffers::Indicator,
+        parameter::{VarBinaryBox, VarWCharBox},
     };
     enum Buffer {
+        Bit(Nullable<odbc_api::Bit>),
+        Date(VarWCharBox),
+        Short(Nullable<i16>),
+        Single(Nullable<f32>),
+        Binary(VarBinaryBox),
         Int(Nullable<i32>),
         Big(Nullable<i64>),
         Float(Nullable<f64>),
@@ -275,6 +282,11 @@ mod bound {
                     }};
                 }
                 match buffer {
+                    Buffer::Bit(v) => bind!(v),
+                    Buffer::Date(v) => bind!(v),
+                    Buffer::Short(v) => bind!(v),
+                    Buffer::Single(v) => bind!(v),
+                    Buffer::Binary(v) => bind!(v),
                     Buffer::Int(v) => bind!(v),
                     Buffer::Big(v) => bind!(v),
                     Buffer::Float(v) => bind!(v),
@@ -298,6 +310,68 @@ mod bound {
                 };
             }
             Ok(match p.kind {
+                11 => Self::Bit(if null {
+                    Nullable::null()
+                } else {
+                    let flag = match &p.value {
+                        Value::Boolean(v) => *v,
+                        _ if text.eq_ignore_ascii_case("true") => true,
+                        _ if text.eq_ignore_ascii_case("false") => false,
+                        _ => text.parse::<i64>().map_err(|_| invalid())? != 0,
+                    };
+                    Nullable::new(odbc_api::Bit::from_bool(flag))
+                }),
+                133 => {
+                    // Legacy SQL Server exposes DATE as text. Bind the calendar
+                    // day in ISO order, independent of the VBA display locale.
+                    let mut data = vec![0u16; 11];
+                    let indicator = if null {
+                        Indicator::Null
+                    } else {
+                        let iso = p.value.to_iso_document_date().ok_or_else(invalid)?;
+                        let (day, _) = iso.split_once('T').ok_or_else(invalid)?;
+                        if day.len() != 10 || !day.is_ascii() {
+                            return Err(invalid());
+                        }
+                        for (dst, unit) in data.iter_mut().zip(day.encode_utf16()) {
+                            *dst = unit;
+                        }
+                        Indicator::Length(20)
+                    };
+                    Self::Date(VarWCharBox::from_buffer(data.into_boxed_slice(), indicator))
+                }
+                2 => Self::Short(scalar!()),
+                4 => Self::Single(scalar!()),
+                204 if (1..=65535).contains(&p.size) => {
+                    let mut data = vec![0u8; p.size as usize];
+                    let indicator = if null {
+                        Indicator::Null
+                    } else {
+                        let Value::Array(array) = &p.value else {
+                            return Err(invalid());
+                        };
+                        let &[(lo, hi)] = array.bounds() else {
+                            return Err(invalid());
+                        };
+                        let len = i64::from(hi) - i64::from(lo) + 1;
+                        if array.element_type_code() != 17
+                            || !(0..=i64::from(p.size)).contains(&len)
+                        {
+                            return Err(invalid());
+                        }
+                        for (byte, i) in data.iter_mut().zip(lo..=hi) {
+                            let Some(Value::Byte(value)) = array.value_at(&[i]) else {
+                                return Err(invalid());
+                            };
+                            *byte = value;
+                        }
+                        Indicator::Length(len as usize)
+                    };
+                    Self::Binary(VarBinaryBox::from_buffer(
+                        data.into_boxed_slice(),
+                        indicator,
+                    ))
+                }
                 3 => Self::Int(scalar!()),
                 20 => Self::Big(scalar!()),
                 5 => Self::Float(scalar!()),
@@ -319,6 +393,33 @@ mod bound {
         }
         fn read(self) -> Result<Value> {
             Ok(match self {
+                Self::Bit(x) => x
+                    .into_opt()
+                    .map(|bit| match bit.0 {
+                        0 => Ok(Value::Boolean(false)),
+                        1 => Ok(Value::Boolean(true)),
+                        _ => Err(invalid()),
+                    })
+                    .transpose()?,
+                Self::Date(x) => {
+                    if !x.is_complete() {
+                        return Err(HostError::new(3421, "Output truncated"));
+                    }
+                    x.as_slice()
+                        .map(|units| {
+                            let day = String::from_utf16(units).map_err(|_| invalid())?;
+                            Value::from_iso_document_date(&day).ok_or_else(invalid)
+                        })
+                        .transpose()?
+                }
+                Self::Short(x) => x.into_opt().map(Value::Integer),
+                Self::Single(x) => x.into_opt().map(Value::Single),
+                Self::Binary(x) => {
+                    if !x.is_complete() {
+                        return Err(HostError::new(3421, "Output truncated"));
+                    }
+                    x.as_slice().map(crate::ado::byte_array).transpose()?
+                }
                 Self::Int(x) => x.into_opt().map(Value::Long),
                 Self::Big(x) => x.into_opt().map(Value::LongLong),
                 Self::Float(x) => x.into_opt().map(Value::Double),
@@ -416,13 +517,13 @@ fn sqlserver_odbc_sales_output() {
         )
         .unwrap();
     conn.set_autocommit(false).unwrap();
-    conn.execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; RETURN 17; END",(),Some(5)).unwrap();
+    conn.execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT, @raw varbinary(32) OUTPUT, @flag bit OUTPUT, @small smallint OUTPUT, @rate real OUTPUT, @day date OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; SET @raw=@raw+0x00FF; SET @flag=1-@flag; SET @small=@small+2; SET @rate=@rate*2; SET @day=DATEADD(day,1,@day); RETURN 17; END",(),Some(5)).unwrap();
     let source = crate::ado::Source::Odbc(conn);
     let cmd = Command {
         text: "#IbisOutput".into(),
         kind: 4,
         conn: Some(0),
-        params: vec![0, 1, 2, 3],
+        params: vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
     };
     let mut params = vec![];
     for (direction, kind, value) in [
@@ -430,6 +531,11 @@ fn sqlserver_odbc_sales_output() {
         (1, 3, Value::Long(7)),
         (3, 3, Value::Long(35)),
         (2, 202, Value::Null),
+        (3, 204, crate::ado::byte_array(&[0, 128]).unwrap()),
+        (3, 11, Value::Boolean(false)),
+        (3, 2, Value::Integer(-12)),
+        (3, 4, Value::Single(3.25)),
+        (3, 133, Value::Date(45351.)),
     ] {
         params.push(Parameter {
             name: String::new(),
@@ -444,5 +550,13 @@ fn sqlserver_odbc_sales_output() {
     assert_eq!(params[0].value.text(), "17");
     assert_eq!(params[2].value.text(), "42");
     assert_eq!(params[3].value.text(), "North");
+    assert_eq!(
+        params[4].value,
+        crate::ado::byte_array(&[0, 128, 0, 255]).unwrap()
+    );
+    assert_eq!(params[5].value, Value::Boolean(true));
+    assert_eq!(params[6].value, Value::Integer(-10));
+    assert_eq!(params[7].value, Value::Single(6.5));
+    assert_eq!(params[8].value, Value::Date(45352.));
     source.transaction("rollbacktrans").unwrap();
 }

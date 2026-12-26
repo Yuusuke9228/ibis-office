@@ -16,6 +16,46 @@ fn limit() -> HostError {
     HostError::new(7, "ADO result limit exceeded")
 }
 
+// VBA arrays store each byte in a separate indexed slot. Charge for the
+// expanded representation, not only for the provider's packed bytes.
+const MAX_BINARY: usize = 65_536;
+pub(crate) fn byte_array(bytes: &[u8]) -> Result<Value> {
+    if bytes.len() > MAX_BINARY {
+        return Err(limit());
+    }
+    let array = ibis_vba::VbaArray::from_typed_automation_values(
+        17,
+        vec![(0, bytes.len() as i32 - 1)],
+        bytes.iter().copied().map(Value::Byte).collect(),
+    )
+    .ok_or_else(limit)?;
+    Ok(Value::Array(Box::new(array)))
+}
+
+#[cfg(any(windows, feature = "odbc", test))]
+fn exact_decimal(text: &str) -> Result<Value> {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty() && fraction.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|c| c.is_ascii_digit())
+    {
+        return Err(HostError::new(13, "Invalid decimal"));
+    }
+    let overflow = || HostError::new(6, "Decimal overflow");
+    let fraction = fraction.trim_end_matches('0');
+    let n = format!("{whole}{fraction}")
+        .parse::<i128>()
+        .map_err(|_| overflow())?;
+    Value::from_decimal_parts(
+        if text.starts_with('-') { -n } else { n },
+        fraction.len() as u32,
+    )
+    .ok_or_else(overflow)
+}
+
 pub(crate) enum Source {
     Local(Arc<Connection>),
     #[cfg(any(windows, feature = "odbc"))]
@@ -168,6 +208,7 @@ pub(crate) fn connect(path: &Path, host: &ibis_vba_abi::IbisVbaHostVtable) -> Re
 
 #[derive(Default)]
 pub(crate) struct Cursor {
+    pub field_types: Vec<i32>,
     pub names: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     pub pos: usize,
@@ -246,12 +287,35 @@ impl Cursor {
                         .map(Value::Long)
                         .unwrap_or(Value::LongLong(*n)),
                     Sql::Numeric(n) => Value::Double(n.to_f64()),
-                    Sql::Blob(_) => return Err(HostError::new(13, "Unsupported binary column")),
+                    Sql::Blob(bytes) => {
+                        remaining = remaining
+                            .checked_sub(bytes.len().saturating_mul(128))
+                            .ok_or_else(limit)?;
+                        byte_array(bytes)?
+                    }
                 });
             }
             rows.push(cells);
         }
+        // SQLite has dynamic column affinity. Infer from non-null values,
+        // retaining adVariant for heterogeneous or untyped columns.
+        let field_types = (0..count)
+            .map(|col| {
+                let mut kinds = rows.iter().map(|r| &r[col]).filter_map(|v| match v {
+                    Value::Null => None,
+                    Value::Long(_) => Some(3),
+                    Value::LongLong(_) => Some(20),
+                    Value::Text(_) => Some(202),
+                    Value::Double(_) => Some(5),
+                    Value::Array(_) => Some(204),
+                    _ => Some(12),
+                });
+                let first = kinds.next().unwrap_or(12);
+                if kinds.all(|k| k == first) { first } else { 12 }
+            })
+            .collect();
         Ok(Self {
+            field_types,
             names,
             rows,
             pos: 0,
@@ -349,10 +413,13 @@ impl Cursor {
     }
 
     fn fetch_odbc(
-        db: &odbc_api::Connection<'_>, sql: &str, owner: Option<usize>,
-        static_cursor: bool, multiple: bool,
+        db: &odbc_api::Connection<'_>,
+        sql: &str,
+        owner: Option<usize>,
+        static_cursor: bool,
+        multiple: bool,
     ) -> Result<Option<Self>> {
-        Self::bound_odbc(db,sql,owner,static_cursor,multiple,())
+        Self::bound_odbc(db, sql, owner, static_cursor, multiple, ())
     }
 
     pub(crate) fn bound_odbc(
@@ -441,11 +508,62 @@ impl Cursor {
                 result.names.push(cur.col_name(i).map_err(failure)?);
                 types.push(cur.col_data_type(i).map_err(failure)?);
             }
+            result.field_types = types
+                .iter()
+                .map(|ty| match ty {
+                    DataType::Integer => 3,
+                    DataType::SmallInt => 2,
+                    DataType::TinyInt => 17,
+                    DataType::BigInt => 20,
+                    DataType::Bit => 11,
+                    DataType::Real => 4,
+                    DataType::Double | DataType::Float { .. } => 5,
+                    DataType::Numeric { .. } | DataType::Decimal { .. } => 131,
+                    DataType::Date => 133,
+                    DataType::Time { .. } => 134,
+                    DataType::Timestamp { .. } => 135,
+                    DataType::Binary { .. } => 128,
+                    DataType::Varbinary { .. } => 204,
+                    DataType::LongVarbinary { .. } => 205,
+                    DataType::Char { .. } => 129,
+                    DataType::WChar { .. } => 130,
+                    DataType::Varchar { .. } => 200,
+                    DataType::WVarchar { .. } => 202,
+                    DataType::LongVarchar { .. } => 201,
+                    DataType::WLongVarchar { .. } => 203,
+                    _ => 12,
+                })
+                .collect();
             let mut buf = Vec::new();
+            let mut binary = Vec::new();
             while let Some(mut row) = cur.next_row().map_err(failure)? {
                 cells = cells.checked_sub(types.len()).ok_or_else(limit)?;
                 let mut fields = Vec::new();
                 for (i, ty) in types.iter().enumerate() {
+                    if matches!(
+                        ty,
+                        DataType::Binary { .. }
+                            | DataType::Varbinary { .. }
+                            | DataType::LongVarbinary { .. }
+                    ) {
+                        use odbc_api::{buffers::Indicator, parameter::VarBinarySliceMut};
+                        binary.resize(MAX_BINARY, 0u8);
+                        let mut data =
+                            VarBinarySliceMut::from_buffer(binary.as_mut_slice(), Indicator::Null);
+                        row.get_data(i as u16 + 1, &mut data).map_err(failure)?;
+                        if !data.is_complete() {
+                            return Err(limit());
+                        }
+                        fields.push(if let Some(bytes) = data.as_slice() {
+                            budget = budget
+                                .checked_sub(bytes.len().saturating_mul(64))
+                                .ok_or_else(limit)?;
+                            byte_array(bytes)?
+                        } else {
+                            Value::Null
+                        });
+                        continue;
+                    }
                     buf.clear();
                     if !row.get_wide_text(i as u16 + 1, &mut buf).map_err(failure)? {
                         fields.push(Value::Null);
@@ -454,19 +572,30 @@ impl Cursor {
                     budget = budget.checked_sub(buf.len()).ok_or_else(limit)?;
                     let text = String::from_utf16(&buf).map_err(failure)?;
                     fields.push(match ty {
-                        DataType::Integer | DataType::SmallInt | DataType::TinyInt => {
-                            Value::Long(text.parse().map_err(failure)?)
+                        DataType::Integer => Value::Long(text.parse().map_err(failure)?),
+                        DataType::SmallInt | DataType::TinyInt => {
+                            Value::Integer(text.parse().map_err(failure)?)
                         }
                         DataType::BigInt => Value::LongLong(text.parse().map_err(failure)?),
-                        DataType::Double
-                        | DataType::Numeric { .. }
-                        | DataType::Real
-                        | DataType::Decimal { .. }
-                        | DataType::Float { .. } => Value::Double(text.parse().map_err(failure)?),
-                        DataType::Binary { .. }
-                        | DataType::Varbinary { .. }
-                        | DataType::LongVarbinary { .. } => {
-                            return Err(HostError::new(13, "Unsupported binary column"));
+                        DataType::Double | DataType::Float { .. } => {
+                            Value::Double(text.parse().map_err(failure)?)
+                        }
+                        DataType::Numeric { .. } | DataType::Decimal { .. } => {
+                            exact_decimal(&text)?
+                        }
+                        DataType::Real => Value::Single(text.parse().map_err(failure)?),
+                        DataType::Bit => Value::Boolean(match text.as_str() {
+                            "1" | "-1" => true,
+                            "0" => false,
+                            _ => return Err(failure("Invalid bit")),
+                        }),
+                        DataType::Timestamp { .. } | DataType::Date => {
+                            Value::from_iso_document_date(&text.replacen(' ', "T", 1))
+                                .ok_or_else(|| HostError::new(13, "Invalid date"))?
+                        }
+                        DataType::Time { .. } => {
+                            Value::from_iso_document_date(&format!("1899-12-30T{text}"))
+                                .ok_or_else(|| HostError::new(13, "Invalid time"))?
                         }
                         _ => Value::Text(text),
                     });
@@ -802,6 +931,34 @@ fn sqlserver_odbc_sales() {
     )
     .unwrap();
     let source = Source::Odbc(db);
+    let rs=Cursor::approved_rows(&source,"SELECT CAST(0x007F80FF AS VARBINARY(10)) AS RawData, CAST(NULL AS VARBINARY(10)) AS Absent, CAST(1 AS BIT) AS Flag, CAST(1234.5678 AS DECIMAL(19,4)) AS Price, CAST('20240301 12:00:00' AS DATETIME) AS Stamp, CAST('20240301' AS DATE) AS DayVal, CAST(12 AS SMALLINT) AS SmallVal, CAST(252 AS TINYINT) AS TinyVal, CAST(3.25 AS REAL) AS Rate, CAST(0x AS VARBINARY(10)) AS EmptyData",0).unwrap();
+    let day = if driver == "SQL Server" {
+        Value::Text("2024-03-01".into())
+    } else {
+        Value::Date(45352.)
+    };
+    assert_eq!(
+        rs.rows[0],
+        vec![
+            byte_array(&[0, 127, 128, 255]).unwrap(),
+            Value::Null,
+            Value::Boolean(true),
+            Value::from_decimal_parts(12345678, 4).unwrap(),
+            Value::Date(45352.5),
+            day,
+            Value::Integer(12),
+            Value::Integer(252),
+            Value::Single(3.25),
+            byte_array(&[]).unwrap()
+        ]
+    );
+    let day_type = if driver == "SQL Server" { 202 } else { 133 };
+    assert_eq!(
+        rs.field_types,
+        [204, 204, 11, 131, 135, day_type, 2, 17, 4, 204]
+    );
+    eprintln!("PASS typed data {driver}");
+
     for (team, value) in [("North", 6), ("South", 9), ("North", 10)] {
         source
             .write(&format!(
@@ -894,4 +1051,53 @@ fn mysql_odbc_sales() {
         assert_eq!(row[0].text(), team);
         assert_eq!(row[1].text(), total);
     }
+}
+
+#[test]
+fn ado_binary_and_decimal_edges() {
+    for data in [&[][..], &[0, 127, 128, 255]] {
+        let Value::Array(a) = byte_array(data).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.bounds(), &[(0, data.len() as i32 - 1)]);
+        for (i, byte) in data.iter().enumerate() {
+            assert_eq!(a.value_at(&[i as i32]), Some(Value::Byte(*byte)));
+        }
+    }
+    assert!(byte_array(&vec![0; MAX_BINARY + 1]).is_err());
+    assert_eq!(
+        exact_decimal("-12345678901234567890.123400").unwrap(),
+        Value::from_decimal_parts(-123456789012345678901234, 4).unwrap()
+    );
+    for bad in ["-", "1.2.3", "NaN", "79228162514264337593543950336"] {
+        assert!(exact_decimal(bad).is_err());
+    }
+}
+
+#[test]
+fn sqlite_blob_distinguishes_null_empty_and_bytes() {
+    let db = Database::open(
+        Arc::new(turso_core::MemoryIO::new()),
+        ":memory:",
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let c = db.connect().unwrap();
+    c.set_query_only(true);
+    let cursor = Cursor::query(
+        &Source::Local(c),
+        "SELECT X'007F80FF' AS RawData, X'' AS EmptyData, NULL AS Absent",
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(cursor.field_types, [204, 204, 12]);
+    assert_eq!(
+        cursor.rows[0],
+        [
+            byte_array(&[0, 127, 128, 255]).unwrap(),
+            byte_array(&[]).unwrap(),
+            Value::Null
+        ]
+    );
 }

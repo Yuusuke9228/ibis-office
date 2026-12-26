@@ -534,6 +534,8 @@ impl SandboxObjects {
                     .cloned()
                     .map(Some)
                     .ok_or_else(|| HostError::new(3021, "No current record")),
+                "type" => cursor.field_types.get(col).copied().map(|n| Some(Value::Long(n)))
+                    .ok_or_else(|| HostError::new(3265, "Unknown field type")),
                 "name" => cursor
                     .names
                     .get(col)
