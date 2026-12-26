@@ -297,19 +297,37 @@ fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, 
         },
     )
     .map_err(|_| "Invalid entity schema")?;
-    let ty = doc
+    let mut aliases = HashMap::new();
+    for schema in doc
         .descendants()
-        .find(|n| n.has_tag_name((EDM, "EntitySet")) && n.attribute("Name") == Some(entity))
+        .filter(|n| n.has_tag_name((EDM, "Schema")))
+    {
+        let ns = schema.attribute("Namespace").ok_or("Missing namespace")?;
+        for prefix in [Some(ns), schema.attribute("Alias")].into_iter().flatten() {
+            if aliases.insert(prefix, ns).is_some_and(|old| old != ns) {
+                return Err("Ambiguous schema alias".into());
+            }
+        }
+    }
+    let mut sets = doc
+        .descendants()
+        .filter(|n| n.has_tag_name((EDM, "EntitySet")) && n.attribute("Name") == Some(entity));
+    let ty = sets
+        .next()
         .and_then(|n| n.attribute("EntityType"))
         .and_then(|s| s.rsplit_once('.'))
         .ok_or("Unknown entity set")?;
+    if sets.next().is_some() {
+        return Err("Ambiguous entity set".into());
+    }
     // EDM inheritance can cross schemas in this document. Resolve only
     // local declarations, reject ambiguous, cyclic and unbounded chains.
     let mut definitions = HashMap::new();
-    for node in doc
-        .descendants()
-        .filter(|n| n.has_tag_name((EDM, "EntityType")))
-    {
+    for node in doc.descendants().filter(|n| {
+        ["EntityType", "ComplexType", "TypeDefinition", "EnumType"]
+            .iter()
+            .any(|tag| n.has_tag_name((EDM, *tag)))
+    }) {
         let ns = node
             .parent()
             .and_then(|p| p.attribute("Namespace"))
@@ -322,7 +340,11 @@ fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, 
     let mut hierarchy = vec![];
     let mut current = ty;
     loop {
-        let node = *definitions.get(&current).ok_or("Unknown entity type")?;
+        current.0 = aliases.get(current.0).copied().unwrap_or(current.0);
+        let node = *definitions
+            .get(&current)
+            .filter(|n| n.has_tag_name((EDM, "EntityType")))
+            .ok_or("Unknown entity type")?;
         if hierarchy.contains(&node) || hierarchy.len() >= 64 {
             return Err("Invalid entity hierarchy".into());
         }
@@ -341,7 +363,31 @@ fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, 
         .filter(|n| n.has_tag_name((EDM, "Property")))
     {
         let name = prop.attribute("Name").ok_or("Unnamed field")?;
-        let kind = match prop.attribute("Type").unwrap_or("Edm.String") {
+        let mut field_type = prop.attribute("Type").ok_or("Missing field type")?;
+        let collection = field_type
+            .strip_prefix("Collection(")
+            .and_then(|s| s.strip_suffix(')'));
+        if let Some(element) = collection {
+            field_type = element;
+        }
+        if !field_type.starts_with("Edm.") {
+            let (ns, local) = field_type.rsplit_once('.').ok_or("Invalid field type")?;
+            let def = definitions
+                .get(&(aliases.get(ns).copied().unwrap_or(ns), local))
+                .ok_or("Unknown field type")?;
+            field_type = match def.tag_name().name() {
+                "TypeDefinition" => def
+                    .attribute("UnderlyingType")
+                    .ok_or("Missing underlying type")?,
+                "EnumType" => "Edm.String",
+                "ComplexType" => "record",
+                _ => return Err("Invalid structural field".into()),
+            };
+        }
+        let kind = match field_type {
+            "record" => QType::Any,
+            "Edm.Date" => QType::Date,
+            "Edm.TimeOfDay" => QType::Time,
             "Edm.String" | "Edm.Guid" => QType::Text,
             "Edm.Int16" | "Edm.Int32" | "Edm.Int64" | "Edm.Byte" | "Edm.SByte" => QType::Whole,
             "Edm.Decimal" | "Edm.Double" | "Edm.Single" => QType::Decimal,
@@ -355,10 +401,15 @@ fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, 
         fields.push((
             input.column_index(name),
             prop.attribute("Nullable") == Some("false"),
+            collection.is_some(),
         ));
         table.columns.push(QColumn {
             name: name.to_owned(),
-            ty: kind,
+            ty: if collection.is_some() {
+                QType::Any
+            } else {
+                kind
+            },
         });
     }
     if fields.is_empty()
@@ -372,7 +423,7 @@ fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, 
     }
     for row in input.rows {
         let mut out = Vec::with_capacity(fields.len());
-        for ((index, required), column) in fields.iter().zip(&table.columns) {
+        for ((index, required, list), column) in fields.iter().zip(&table.columns) {
             let v = index.and_then(|i| row.get(i)).unwrap_or(&CellValue::Empty);
             out.push(match (&column.ty, v) {
                 (QType::Whole | QType::Decimal, CellValue::Empty)
@@ -380,11 +431,43 @@ fn project_entity(input: QTable, schema: &[u8], entity: &str) -> Result<QTable, 
                 {
                     CellValue::Number(0.)
                 }
+                (_, CellValue::Empty) => CellValue::Empty,
+                (QType::Any, CellValue::Text(t))
+                    if t.starts_with(if *list { '[' } else { '{' })
+                        && serde_json::from_str::<&serde_json::value::RawValue>(t).is_ok() =>
+                {
+                    v.clone()
+                }
+                (QType::Date, CellValue::Text(t)) if t.len() == 10 => {
+                    let date = chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")
+                        .map_err(|_| "Invalid date")?;
+                    let days = date
+                        .signed_duration_since(
+                            chrono::NaiveDate::from_ymd_opt(1899, 12, 30).unwrap(),
+                        )
+                        .num_days();
+                    CellValue::Number(if days < 61 { days - 1 } else { days } as f64)
+                }
+                (QType::Time, CellValue::Text(t)) => {
+                    use chrono::Timelike;
+                    let time = chrono::NaiveTime::parse_from_str(t, "%H:%M:%S%.f")
+                        .map_err(|_| "Invalid time")?;
+                    if time.nanosecond() >= 1_000_000_000 {
+                        return Err("Invalid time".into());
+                    }
+                    CellValue::Number(
+                        (time.num_seconds_from_midnight() as f64 + time.nanosecond() as f64 / 1e9)
+                            / 86400.,
+                    )
+                }
                 (QType::DateTime, CellValue::Text(t)) => {
                     let dt = chrono::DateTime::parse_from_rfc3339(t)
                         .map_err(|_| "Invalid date-time offset")?;
                     let days = dt.timestamp_millis() as f64 / 86400000.0 + 25569.;
                     CellValue::Number(if days < 61. { days - 1. } else { days })
+                }
+                (QType::DateTime | QType::Time | QType::Date | QType::Any, _) => {
+                    return Err("Invalid structured or temporal value".into());
                 }
                 _ => v.clone(),
             });
@@ -444,7 +527,7 @@ pub(super) fn fetch(
         let responses = cache.as_mut().ok_or("Expected a macro session")?;
         if let Some(field) = key {
             let bytes = pages(responses, index, url, field, &grants, download)?;
-            let table = records_from_array(&bytes, None)?;
+
             if field == "value"
                 && let Ok(metadata) = std::env::var("IBIS_VBA_ODATA_METADATA")
             {
@@ -452,9 +535,19 @@ pub(super) fn fetch(
                 let schema = response(responses, index, &metadata, &mut |u| {
                     request(u, "application/xml")
                 })?;
+                let table = if bytes
+                    .iter()
+                    .filter(|b| !b.is_ascii_whitespace())
+                    .copied()
+                    .eq(b"[]".iter().copied())
+                {
+                    QTable::default()
+                } else {
+                    records_from_array(&bytes, None)?
+                };
                 return project_entity(table, schema, &entity);
             }
-            Ok(table)
+            records_from_array(&bytes, None)
         } else {
             let bytes = response(responses, index, url, &mut download)?;
             records_from_array(bytes, None)
@@ -793,4 +886,79 @@ fn rotate_only_after_a_valid_exchange_and_for_the_same_authority() {
     )
     .unwrap();
     exchange("consumers", "a", "one", "next+a&b", ok).unwrap();
+}
+
+#[test]
+fn local_edm_alias_temporal_types_and_records() {
+    use ibis_calc::CellValue;
+    let xml = r#"<Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Demo.Data" Alias="D">
+      <TypeDefinition Name="Day" UnderlyingType="Edm.Date"/>
+      <ComplexType Name="Location"><Property Name="City" Type="Edm.String"/></ComplexType>
+      <EnumType Name="State"><Member Name="New" Value="1"/></EnumType>
+      <EntityType Name="Base"><Property Name="At" Type="D.Day"/></EntityType>
+      <EntityType Name="Item" BaseType="D.Base"><Property Name="Clock" Type="Edm.TimeOfDay"/>
+      <Property Name="Address" Type="D.Location"/><Property Name="Status" Type="D.State"/></EntityType>
+      <EntityContainer><EntitySet Name="Items" EntityType="D.Item"/></EntityContainer></Schema>"#;
+    let read = |s: &str| {
+        project_entity(
+            records_from_array(s.as_bytes(), None)?,
+            xml.as_bytes(),
+            "Items",
+        )
+    };
+    let t=read(r#"[{"At":"1900-02-28","Clock":"12:00:00.500","Address":{"City":"Tokyo"},"Status":"New"},{"At":"1900-03-01"}]"#).unwrap();
+    assert_eq!(t.rows[0][0], CellValue::Number(59.));
+    assert_eq!(t.rows[1][0], CellValue::Number(61.));
+    assert_eq!(t.rows[0][1], CellValue::Number(43200.5 / 86400.));
+    assert_eq!(t.rows[0][2], CellValue::Text(r#"{"City":"Tokyo"}"#.into()));
+    assert_eq!(t.rows[0][3], CellValue::Text("New".into()));
+    assert_eq!(
+        project_entity(QTable::default(), xml.as_bytes(), "Items")
+            .unwrap()
+            .columns
+            .len(),
+        4
+    );
+    for bad in [
+        r#"[{"At":"1900-02-29"}]"#,
+        r#"[{"Clock":"24:00:00"}]"#,
+        r#"[{"Address":3}]"#,
+    ] {
+        assert!(read(bad).is_err());
+    }
+}
+
+#[test]
+fn project_and_expand_a_collection_of_complex_records() {
+    use ibis_calc::CellValue;
+    use ibis_doc_model::query::Step;
+    let schema = br#"<Schema xmlns="http://docs.oasis-open.org/odata/ns/edm" Namespace="Demo">
+    <ComplexType Name="Line"><Property Name="Price" Type="Edm.Decimal"/></ComplexType>
+    <EntityType Name="Order"><Property Name="ID" Type="Edm.Int32"/><Property Name="Lines" Type="Collection(Demo.Line)"/></EntityType>
+    <EntityContainer><EntitySet Name="Orders" EntityType="Demo.Order"/></EntityContainer></Schema>"#;
+    let read = |json: &[u8]| project_entity(records_from_array(json, None)?, schema, "Orders");
+    let table =
+        read(br#"[{"ID":7,"Lines":[{"Price":1.25},{"Price":2}]},{"ID":8,"Lines":[]}]"#).unwrap();
+    let resolver = HashMap::<String, QTable>::new();
+    let lines = Step::ExpandList {
+        column: "Lines".into(),
+    }
+    .apply(&table, &[], &resolver)
+    .unwrap();
+    let prices = Step::ExpandRecord {
+        column: "Lines".into(),
+        fields: vec!["Price".into()],
+        names: vec!["UnitPrice".into()],
+    }
+    .apply(&lines, &[], &resolver)
+    .unwrap();
+    assert_eq!(
+        prices.rows,
+        vec![
+            vec![CellValue::Number(7.), CellValue::Number(1.25)],
+            vec![CellValue::Number(7.), CellValue::Number(2.)],
+            vec![CellValue::Number(8.), CellValue::Empty]
+        ]
+    );
+    assert!(read(br#"[{"ID":1,"Lines":{"Price":3}}]"#).is_err());
 }

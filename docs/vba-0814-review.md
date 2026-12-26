@@ -514,9 +514,19 @@ issue252_table_shift scenario. Compare scripts/compare-vba-odata-252.ps1
 -AllFields against `?$top=2`. Both seven-column cases match, including
 empty cells, numeric defaults and dates 33604 and 34973. Without this
 grant only fields returned by the server are available. This handles
-direct entity sets with scalar fields and local BaseType inheritance.
-Inheritance, cycles and missing base types are covered by Rust tests.
-Complex nested fields and remote metadata references are not expanded.
+direct entity sets, local BaseType inheritance, namespace aliases, primitive
+type definitions, enum text, Date and TimeOfDay. Empty feeds with approved
+metadata retain their columns. Complex records and collections are kept as
+JSON for explicit Table.ExpandRecordColumn and Table.ExpandListColumn steps.
+Nested member types are not recursively coerced. Remote metadata references
+are not followed. Rust tests cover inheritance, cycles and missing base types.
+
+Run scripts/compare-vba-odata-252.ps1 separately with -Records and
+-NestedTables for offline Excel probes. Both inputs produced A1:C5 in
+Windows Excel 16.0 build 20625. Excel preserved sibling columns on empty
+lists and empty nested tables. The M tests use the same expressions and
+expected rows, including missing fields, nulls and renamed columns.
+The desktop query step tests also cover serialized step and M round trips.
 UTC dates use the 1900 date system. Continuation grants and cycle checks
 use simulated responses.
 No private tenant credentials were used.
