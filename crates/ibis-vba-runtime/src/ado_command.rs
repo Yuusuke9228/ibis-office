@@ -289,7 +289,7 @@ mod bound {
     };
     enum Buffer {
         Bit(Nullable<odbc_api::Bit>),
-        Date(VarWCharBox),
+        Date(i32, VarWCharBox),
         Scalar(i32, VarWCharBox),
         Short(Nullable<i16>),
         Single(Nullable<f32>),
@@ -326,7 +326,7 @@ mod bound {
                 }
                 match buffer {
                     Buffer::Bit(v) => bind!(v),
-                    Buffer::Date(v) | Buffer::Scalar(_, v) => bind!(v),
+                    Buffer::Date(_, v) | Buffer::Scalar(_, v) => bind!(v),
                     Buffer::Short(v) => bind!(v),
                     Buffer::Single(v) => bind!(v),
                     Buffer::Binary(v) => bind!(v),
@@ -364,7 +364,7 @@ mod bound {
                     };
                     Nullable::new(odbc_api::Bit::from_bool(flag))
                 }),
-                6 | 72 | 131 | 14 => {
+                6 | 72 | 131 | 14 | 16..=19 | 21 => {
                     // Keep fixed-point values decimal throughout. The driver binds
                     // these as parameters, never as interpolated SQL.
                     let mut data = vec![0u16; 65];
@@ -386,28 +386,37 @@ mod bound {
                         VarWCharBox::from_buffer(data.into_boxed_slice(), indicator),
                     )
                 }
-                133 => {
+                7 | 133..=135 => {
                     // Legacy SQL Server exposes DATE as text. Bind the calendar
                     // day in ISO order, independent of the VBA display locale.
-                    let mut data = vec![0u16; 11];
+                    let mut data = vec![0u16; 40];
                     let indicator = if null {
                         Indicator::Null
                     } else {
                         let iso = p.value.to_iso_document_date().ok_or_else(invalid)?;
-                        let (day, _) = iso.split_once('T').ok_or_else(invalid)?;
-                        if day.len() != 10 || !day.is_ascii() {
+                        let iso = iso.strip_suffix('Z').ok_or_else(invalid)?;
+                        let (day, time) = iso.split_once('T').ok_or_else(invalid)?;
+                        let raw = match p.kind {
+                            133 => day,
+                            134 => time,
+                            _ => iso,
+                        };
+                        if day.len() != 10 || !raw.is_ascii() || raw.len() >= data.len() {
                             return Err(invalid());
                         }
-                        for (dst, unit) in data.iter_mut().zip(day.encode_utf16()) {
+                        for (dst, unit) in data.iter_mut().zip(raw.encode_utf16()) {
                             *dst = unit;
                         }
-                        Indicator::Length(20)
+                        Indicator::Length(raw.len() * 2)
                     };
-                    Self::Date(VarWCharBox::from_buffer(data.into_boxed_slice(), indicator))
+                    Self::Date(
+                        p.kind,
+                        VarWCharBox::from_buffer(data.into_boxed_slice(), indicator),
+                    )
                 }
                 2 => Self::Short(scalar!()),
                 4 => Self::Single(scalar!()),
-                204 if (1..=65535).contains(&p.size) => {
+                128 | 204 | 205 if (1..=65535).contains(&p.size) => {
                     let mut data = vec![0u8; p.size as usize];
                     let indicator = if null {
                         Indicator::Null
@@ -440,7 +449,7 @@ mod bound {
                 3 => Self::Int(scalar!()),
                 20 => Self::Big(scalar!()),
                 5 => Self::Float(scalar!()),
-                202 if (1..=65535).contains(&p.size) => {
+                129 | 130 | 200..=203 if (1..=65535).contains(&p.size) => {
                     let mut data: Vec<_> = text.encode_utf16().take(p.size as usize + 1).collect();
                     if data.len() > p.size as usize {
                         return Err(invalid());
@@ -479,14 +488,18 @@ mod bound {
                         })
                         .transpose()?
                 }
-                Self::Date(x) => {
+                Self::Date(kind, x) => {
                     if !x.is_complete() {
                         return Err(HostError::new(3421, "Output truncated"));
                     }
                     x.as_slice()
                         .map(|units| {
                             let day = String::from_utf16(units).map_err(|_| invalid())?;
-                            Value::from_iso_document_date(&day).ok_or_else(invalid)
+                            let iso = match kind {
+                                134 => format!("1899-12-30T{day}"),
+                                _ => day.replacen(' ', "T", 1),
+                            };
+                            Value::from_iso_document_date(&iso).ok_or_else(invalid)
                         })
                         .transpose()?
                 }
@@ -603,6 +616,16 @@ fn sqlserver_odbc_sales_output() {
         .unwrap();
     conn.set_autocommit(false).unwrap();
     conn.execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT, @raw varbinary(32) OUTPUT, @flag bit OUTPUT, @small smallint OUTPUT, @rate real OUTPUT, @day date OUTPUT, @id uniqueidentifier OUTPUT, @price decimal(19,4) OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; SET @raw=@raw+0x00FF; SET @flag=1-@flag; SET @small=@small+2; SET @rate=@rate*2; SET @day=DATEADD(day,1,@day); IF @id='00112233-4455-6677-8899-AABBCCDDEEFF' SET @id='11223344-5566-7788-99AA-BBCCDDEEFF00'; SET @price=@price+0.0001; RETURN 17; END",(),Some(5)).unwrap();
+    // SQL Server has no unsigned bigint. Use a decimal column with the
+    // same range, and require the driver to carry all 20 digits both ways.
+    conn.execute(
+        "CREATE PROCEDURE #IbisWidths @a smallint OUTPUT, @b tinyint OUTPUT, @c int OUTPUT, @d bigint OUTPUT, @e decimal(20,0) OUTPUT, @f decimal(20,0) OUTPUT AS BEGIN SET NOCOUNT ON; SELECT 1; SET @a=@a-1; SET @b=@b+1; SET @c=@c+1; SET @d=@d+1; SET @e=@e+1; SET @f=NULL; END",
+        (), Some(5),
+    ).unwrap();
+    conn.execute(
+        "CREATE PROCEDURE #IbisTimes @a time(3) OUTPUT, @b datetime2(3) OUTPUT, @c nvarchar(30) OUTPUT, @d binary(2) OUTPUT AS BEGIN SET NOCOUNT ON; SELECT 1; SET @a=DATEADD(hour,6,@a); SET @b=DATEADD(day,1,@b); SET @c=@c+N'!'; SET @d=0x00FF; END",
+        (), Some(5),
+    ).unwrap();
     let source = crate::ado::Source::Odbc(conn);
     let cmd = Command {
         text: "#IbisOutput".into(),
@@ -659,6 +682,68 @@ fn sqlserver_odbc_sales_output() {
         params[10].value,
         Value::from_decimal_parts(12345679, 4).unwrap()
     );
+    let mut widths: Vec<_> = [
+        (16, "-127"),
+        (17, "254"),
+        (18, "65534"),
+        (19, "4294967294"),
+        (21, "18446744073709551614"),
+        (21, "1"),
+    ]
+    .into_iter()
+    .map(|(kind, v)| Parameter {
+        name: String::new(),
+        kind,
+        direction: 3,
+        size: 0,
+        precision: 0,
+        scale: 0,
+        value: crate::ado::provider_value(kind, v).unwrap(),
+    })
+    .collect();
+    let cmd = Command {
+        text: "#IbisWidths".into(),
+        kind: 4,
+        conn: Some(0),
+        params: (0..widths.len()).collect(),
+    };
+    bound::run(&source, &cmd, &mut widths, 0).unwrap();
+    for (param, expected) in
+        widths
+            .iter()
+            .zip(["-128", "255", "65535", "4294967295", "18446744073709551615"])
+    {
+        assert_eq!(param.value.text(), expected);
+    }
+    assert_eq!(widths[5].value, Value::Null);
+    let mut times: Vec<_> = [
+        (134, Value::Date(0.5)),
+        (135, Value::Date(45351.5)),
+        (203, Value::Text("集計".into())),
+        (128, crate::ado::byte_array(&[1, 2]).unwrap()),
+    ]
+    .into_iter()
+    .map(|(kind, value)| Parameter {
+        name: String::new(),
+        kind,
+        direction: 3,
+        size: if kind == 128 { 2 } else { 30 },
+        precision: 0,
+        scale: 0,
+        value,
+    })
+    .collect();
+    let cmd = Command {
+        text: "#IbisTimes".into(),
+        kind: 4,
+        conn: Some(0),
+        params: (0..times.len()).collect(),
+    };
+    bound::run(&source, &cmd, &mut times, 0).unwrap();
+    assert_eq!(times[0].value, Value::Date(0.75));
+    assert_eq!(times[1].value, Value::Date(45352.5));
+    assert_eq!(times[2].value.text(), "集計!");
+    assert_eq!(times[3].value, crate::ado::byte_array(&[0, 255]).unwrap());
     source.transaction("rollbacktrans").unwrap();
 }
 
