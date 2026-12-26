@@ -13,6 +13,10 @@ fn main() -> Result<(), &'static str> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[path = "../src/vba_microsoft_authority.rs"]
+mod microsoft;
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod desktop {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use ring::{
@@ -191,18 +195,7 @@ mod desktop {
                 if url.path().starts_with("/v1.0/me/drive/") =>
             {
                 let tenant = required("IBIS_VBA_OAUTH_TENANT")?;
-                if tenant.len() != 36
-                    || !tenant.bytes().enumerate().all(|(i, b)| {
-                        if matches!(i, 8 | 13 | 18 | 23) {
-                            b == b'-'
-                        } else {
-                            b.is_ascii_hexdigit()
-                        }
-                    })
-                {
-                    return Err("Expected tenant GUID");
-                }
-                let base = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0");
+                let base = super::microsoft::authority(&tenant, true)?;
                 (
                     format!("{base}/authorize"),
                     format!("{base}/token"),

@@ -430,8 +430,15 @@ IBIS_VBA_WEB_URL as above, plus IBIS_VBA_OAUTH_CLIENT_ID. Choose one:
 
 - IBIS_VBA_OAUTH_PROVIDER=google, a desktop client secret supplied via
   IBIS_VBA_OAUTH_CLIENT_SECRET and a Drive v3 files metadata URL.
-- IBIS_VBA_OAUTH_PROVIDER=microsoft-delegated, a tenant GUID supplied via
-  IBIS_VBA_OAUTH_TENANT and a Graph /v1.0/me/drive/ URL.
+- IBIS_VBA_OAUTH_PROVIDER=microsoft-delegated and a Graph /v1.0/me/drive/
+  URL. For a work account set IBIS_VBA_OAUTH_TENANT to the tenant GUID.
+  For personal OneDrive use IBIS_VBA_OAUTH_TENANT=consumers and a desktop
+  client registered to accept personal Microsoft accounts. Set
+  IBIS_VBA_OAUTH_CLIENT_ID to that application's ID, never the portal's ID.
+  The choice applies to both PKCE and refresh. There is no automatic
+  fallback between accounts. App-only grants still require a tenant GUID.
+  Register the desktop app in a directory where you have permission to
+  create applications. Signing in to OneDrive alone does not register it.
 
 Run `cargo run --locked -p ibis-office-xlsx --example vba_oauth -- /absolute/path/to/ibisOffice`
 (use ibisOffice.exe on Windows). Verify the executable path before use.

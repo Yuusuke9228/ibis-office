@@ -5,6 +5,9 @@
 use ibis_doc_model::query::{QTable, records_from_array};
 use std::{cell::RefCell, collections::HashMap, path::Path, time::Duration};
 
+#[path = "vba_microsoft_authority.rs"]
+mod microsoft;
+
 type Responses = HashMap<(usize, String), Vec<u8>>;
 thread_local! {
     static CACHE: RefCell<Option<Responses>> = const { RefCell::new(None) };
@@ -73,17 +76,7 @@ fn oauth_request(
     let issuer = match provider {
         "microsoft-graph" | "microsoft-delegated" if host == "graph.microsoft.com" => {
             let tenant = required("TENANT")?;
-            if tenant.len() != 36
-                || !tenant.bytes().enumerate().all(|(i, b)| {
-                    if matches!(i, 8 | 13 | 18 | 23) {
-                        b == b'-'
-                    } else {
-                        b.is_ascii_hexdigit()
-                    }
-                })
-            {
-                return Err("Invalid tenant ID".into());
-            }
+            let base = microsoft::authority(&tenant, provider == "microsoft-delegated")?;
             if provider == "microsoft-delegated" {
                 form.append_pair("grant_type", "refresh_token")
                     .append_pair("refresh_token", &required("REFRESH_TOKEN")?);
@@ -91,7 +84,7 @@ fn oauth_request(
                 form.append_pair("grant_type", "client_credentials")
                     .append_pair("scope", "https://graph.microsoft.com/.default");
             }
-            format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
+            format!("{base}/token")
         }
         "google"
             if matches!(
@@ -662,4 +655,25 @@ fn delegated_grant_does_not_send_application_secret() {
         body,
         "grant_type=refresh_token&refresh_token=a%26b&client_id=desktop"
     );
+}
+
+#[test]
+fn personal_drive_refresh_uses_consumers_and_never_app_credentials() {
+    let url = "https://graph.microsoft.com/v1.0/me/drive/root";
+    let settings = |name: &str| match name {
+        "TENANT" => Some("consumers".into()),
+        "CLIENT_ID" => Some("test-desktop".into()),
+        "REFRESH_TOKEN" => Some("sample".into()),
+        _ => panic!("unexpected credential requested"),
+    };
+    let (issuer, body) = oauth_request(url, "microsoft-delegated", settings).unwrap();
+    assert_eq!(
+        issuer,
+        "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+    );
+    assert_eq!(
+        body,
+        "grant_type=refresh_token&refresh_token=sample&client_id=test-desktop"
+    );
+    assert!(oauth_request(url, "microsoft-graph", settings).is_err());
 }
