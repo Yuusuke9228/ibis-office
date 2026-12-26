@@ -57,7 +57,7 @@ enum Obj {
     /// `Worksheets`, or with `all` `Sheets` (the chart sheets too).
     Worksheets { wb: usize, all: bool },
     Worksheet { wb: usize, sheet: usize },
-    Multi { wb:usize, sheet:usize, parts:std::sync::Arc<[RangeRect]>, collection:bool },
+    Multi { wb:usize, sheet:usize, parts:std::sync::Arc<[RangeRect]>, collection:bool, axis:Option<Axis> },
     Range { wb: usize, sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32 },
     Font { wb: usize, sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32 },
     Interior { wb: usize, sheet: usize, r1: u32, c1: u32, r2: u32, c2: u32 },
@@ -1442,25 +1442,7 @@ impl ExcelHost {
                 }
             }
             "address" => self.range_address(rect,args).map(Some),
-            "offset" => {
-                let dr = args.first().and_then(try_i32).unwrap_or(0);
-                let dc = args.get(1).and_then(try_i32).unwrap_or(0);
-                let nr1 = i64::from(r1) + i64::from(dr);
-                let nc1 = i64::from(c1) + i64::from(dc);
-                let nr2 = i64::from(r2) + i64::from(dr);
-                let nc2 = i64::from(c2) + i64::from(dc);
-                if nr1 < 0 || nc1 < 0 || nr2 >= 1_048_576 || nc2 >= 16_384 {
-                    return Err(HostError::new(1004, "Range.Offset out of bounds"));
-                }
-                Ok(Some(self.alloc(Obj::Range {
-                    wb,
-                    sheet,
-                    r1: nr1 as u32,
-                    c1: nc1 as u32,
-                    r2: nr2 as u32,
-                    c2: nc2 as u32,
-                })?))
-            }
+            "offset" => Ok(Some(self.alloc(rect.shifted(args)?.object())?)),
             "resize" => {
                 let rows = args
                     .first()
@@ -1490,28 +1472,7 @@ impl ExcelHost {
                 Some(c2 - c1 + 1),
                 args,
             )?)),
-            "rows" => {
-                if let Some(idx_val) = args.first().filter(|v| !matches!(v, Value::Missing)) {
-                    let i = value_to_i32(idx_val)?;
-                    if i < 1 {
-                        return Err(HostError::new(1004, "Rows index must be >= 1"));
-                    }
-                    let rr = r1 + (i - 1) as u32;
-                    return Ok(Some(self.alloc(Obj::Range { wb, sheet, r1: rr, c1, r2: rr, c2 })?));
-                }
-                Ok(Some(self.alloc(Obj::Range { wb, sheet, r1, c1, r2, c2 })?))
-            }
-            "columns" => {
-                if let Some(idx_val) = args.first().filter(|v| !matches!(v, Value::Missing)) {
-                    let i = value_to_i32(idx_val)?;
-                    if i < 1 {
-                        return Err(HostError::new(1004, "Columns index must be >= 1"));
-                    }
-                    let cc = c1 + (i - 1) as u32;
-                    return Ok(Some(self.alloc(Obj::Range { wb, sheet, r1, c1: cc, r2, c2: cc })?));
-                }
-                Ok(Some(self.alloc(Obj::Range { wb, sheet, r1, c1, r2, c2 })?))
-            }
+            "rows" | "columns" => self.axis_range(&[rect], name, args).map(Some),
             "entirerow" => Ok(Some(self.alloc(Obj::Range {
                 wb,
                 sheet,
@@ -3885,9 +3846,9 @@ impl Host for ExcelHost {
                     format!("Worksheet does not support member '{name}'"),
                 )),
             },
-            Obj::Multi{wb,sheet,parts,collection}=>{
+            Obj::Multi{wb,sheet,parts,collection,axis}=>{
                 let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb,sheet,..*a}).collect();
-                self.multi_member(&parts,collection,name,arguments)
+                self.multi_member(&parts,collection,axis,name,arguments)
             }
             Obj::Range { wb, sheet, r1, c1, r2, c2 } => {
                 self.range_member(RangeRect { wb, sheet, r1, c1, r2, c2 }, name, arguments)
@@ -4610,9 +4571,10 @@ impl Host for ExcelHost {
                 }
                 _ => Err(HostError::new(438, format!("Worksheet.{name} is not writable"))),
             },
-            Obj::Multi{wb,sheet,parts,collection}=>{
+            Obj::Multi{wb,sheet,parts,collection,..}=>{
                 let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb,sheet,..*a}).collect();
                 if collection {return Err(HostError::new(438,"Read-only Areas"))}
+                if parts.len()==1 {return self.set_range_member(parts[0],name,value)}
                 self.multi_set(&parts,name,value)
             }
             Obj::Range { wb, sheet, r1, c1, r2, c2 } => {
@@ -4979,9 +4941,9 @@ impl Host for ExcelHost {
                 let si = self.resolve_sheet_index(wb, all, arg)?;
                 Ok(Some(self.alloc(Obj::Worksheet { wb, sheet: si })?))
             }
-            Obj::Multi{wb,sheet,parts,collection}=>{
+            Obj::Multi{wb,sheet,parts,collection,axis}=>{
                 let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb,sheet,..*a}).collect();
-                self.multi_member(&parts,collection,"item",arguments)
+                self.multi_member(&parts,collection,axis,"item",arguments)
             }
             Obj::Range { wb, sheet, r1, c1, r2, c2 } => {
                 if arguments.is_empty() {
@@ -5126,7 +5088,7 @@ impl Host for ExcelHost {
             return Err(HostError::new(438, "Object has no writable default member"));
         };
         self.check_call(&obj, "", true, true)?;
-        if let Obj::Multi{wb,sheet,parts,collection:false}= &obj && arguments.is_empty() {
+        if let Obj::Multi{wb,sheet,parts,collection:false,..}= &obj && arguments.is_empty() {
             let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb:*wb,sheet:*sheet,..*a}).collect();
             return self.multi_set(&parts,"value",value);
         }
@@ -5171,9 +5133,9 @@ impl Host for ExcelHost {
                 }
                 Ok(Some(items))
             }
-            Obj::Multi{wb,sheet,parts,collection}=>{
+            Obj::Multi{wb,sheet,parts,collection,axis}=>{
                 let parts:Vec<_>=parts.iter().map(|a|RangeRect{wb,sheet,..*a}).collect();
-                self.multi_items(&parts,collection)
+                self.multi_items(&parts,collection,axis)
             }
             Obj::Range { wb, sheet, r1, c1, r2, c2 } => {
                 let count = (r2 - r1 + 1) as usize * (c2 - c1 + 1) as usize;

@@ -762,3 +762,19 @@ tested selections, including removal of just the first measure.
 The whole-report path preserves workbook caches and refuses OLAP, report
 filters and PivotChart workbooks. Arbitrary independent cache splitting,
 unseen layouts and external providers are not covered by these comparisons.
+
+### Multi-area rows, columns and offsets
+
+Run the ibis-vba-runtime library test excel_area_projections_and_offset_bounds.
+In a disposable Windows Excel workbook, Range("E6:F7,B2:C4").Rows
+enumerated E6:F6, E7:F7, B2:C2, B3:C3 and B4:C4 in that order. For
+B2:C4,E6:F7 the Rows and Columns addresses retained both areas while
+their counts were 3 and 2. Columns.Item("B") is relative to the first
+area. EntireRow on B2:C4,E4:F6 retained both 2:4 and 4:6, including
+the shared row. Offset(-1,0) on B2,A1 raised 1004. Multi-area Resize
+also raised 1004 and remains rejected.
+
+The macOS runtime suite passed 36 tests across two isolated ODBC runs.
+The Windows x64 runtime on Windows 11 ARM64 passed 31 default tests and
+the separately enabled cube test. The other eight database fixture
+tests were not rerun on Windows for this range change.

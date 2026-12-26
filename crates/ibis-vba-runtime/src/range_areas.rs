@@ -8,7 +8,33 @@ fn invalid() -> HostError {
 }
 
 impl RangeRect {
-    fn object(self) -> Obj {
+    pub(super) fn shifted(self, args: &[Value]) -> Result<Self, HostError> {
+        let delta = |i: usize| match args.get(i) {
+            Some(Value::Missing) | None => Ok(0),
+            Some(v) => value_to_i32(v),
+        };
+        let (dr, dc) = (delta(0)?, delta(1)?);
+        let r1 = self.r1.checked_add_signed(dr).ok_or_else(invalid)?;
+        let c1 = self.c1.checked_add_signed(dc).ok_or_else(invalid)?;
+        let r2 = self
+            .r2
+            .checked_add_signed(dr)
+            .filter(|v| *v < 1048576)
+            .ok_or_else(invalid)?;
+        let c2 = self
+            .c2
+            .checked_add_signed(dc)
+            .filter(|v| *v < 16384)
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            r1,
+            c1,
+            r2,
+            c2,
+            ..self
+        })
+    }
+    pub(super) fn object(self) -> Obj {
         let Self {
             wb,
             sheet,
@@ -80,6 +106,7 @@ impl ExcelHost {
                 sheet: a.sheet,
                 parts: parts.into(),
                 collection: false,
+                axis: None,
             }),
         }
     }
@@ -122,6 +149,7 @@ impl ExcelHost {
                     sheet,
                     parts,
                     collection: false,
+                    ..
                 }) => parts
                     .iter()
                     .map(|a| RangeRect { wb, sheet, ..*a })
@@ -165,6 +193,7 @@ impl ExcelHost {
                 sheet: parts[0].sheet,
                 parts: parts.into(),
                 collection: true,
+                axis: None,
             }),
             [v] => {
                 let index = usize::try_from(value_to_i32(v)?)
@@ -176,10 +205,63 @@ impl ExcelHost {
             _ => Err(invalid()),
         }
     }
+    pub(super) fn axis_range(
+        &mut self,
+        parts: &[RangeRect],
+        name: &str,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        let a = parts[0];
+        let axis = if name == "rows" {
+            Axis::Rows
+        } else {
+            Axis::Columns
+        };
+        if let Some(v) = args.first().filter(|v| !matches!(v, Value::Missing)) {
+            let delta = match (axis, v) {
+                (Axis::Columns, Value::Text(s))
+                    if s.trim().bytes().all(|c| c.is_ascii_alphabetic()) =>
+                {
+                    let letters = s.trim();
+                    if letters.is_empty() || letters.len() > 3 {
+                        return Err(invalid());
+                    }
+                    crate::excel_calc::parse_col_letters(letters).ok_or_else(invalid)? as i32
+                }
+                _ => value_to_i32(v)?.checked_sub(1).ok_or_else(invalid)?,
+            };
+            let line = match axis {
+                Axis::Rows => {
+                    let r =
+                        a.r1.checked_add_signed(delta)
+                            .filter(|r| *r < 1048576)
+                            .ok_or_else(invalid)?;
+                    RangeRect { r1: r, r2: r, ..a }
+                }
+                Axis::Columns => {
+                    let c =
+                        a.c1.checked_add_signed(delta)
+                            .filter(|c| *c < 16384)
+                            .ok_or_else(invalid)?;
+                    RangeRect { c1: c, c2: c, ..a }
+                }
+            };
+            return self.alloc(line.object());
+        }
+        self.alloc(Obj::Multi {
+            wb: a.wb,
+            sheet: a.sheet,
+            parts: parts.into(),
+            collection: false,
+            axis: Some(axis),
+        })
+    }
+
     pub(super) fn multi_member(
         &mut self,
         parts: &[RangeRect],
         collection: bool,
+        axis: Option<Axis>,
         name: &str,
         args: &[Value],
     ) -> Result<Option<Value>, HostError> {
@@ -194,6 +276,38 @@ impl ExcelHost {
         let a = parts[0];
         match name {
             "areas" => self.areas_member(parts, args).map(Some),
+            "rows" | "columns" => self.axis_range(parts, name, args).map(Some),
+            "item" if !args.is_empty() && axis.is_some() => self
+                .axis_range(
+                    parts,
+                    if matches!(axis, Some(Axis::Rows)) {
+                        "rows"
+                    } else {
+                        "columns"
+                    },
+                    args,
+                )
+                .map(Some),
+            // Preserve area order and overlaps even when projected rows coincide.
+            "entirerow" | "entirecolumn" | "offset" => {
+                let mapped = parts
+                    .iter()
+                    .map(|&p| match name {
+                        "entirerow" => Ok(RangeRect {
+                            c1: 0,
+                            c2: 16383,
+                            ..p
+                        }),
+                        "entirecolumn" => Ok(RangeRect {
+                            r1: 0,
+                            r2: 1048575,
+                            ..p
+                        }),
+                        _ => p.shifted(args),
+                    })
+                    .collect::<Result<Vec<_>, HostError>>()?;
+                self.area_result(mapped).map(Some)
+            }
             "address" => {
                 let mut out = String::new();
                 for r in parts {
@@ -205,7 +319,11 @@ impl ExcelHost {
                 Ok(Some(Value::Text(out)))
             }
             "count" | "countlarge" => {
-                let n: u64 = parts.iter().map(|a| a.count()).sum();
+                let n: u64 = match axis {
+                    Some(Axis::Rows) => u64::from(a.r2 - a.r1 + 1),
+                    Some(Axis::Columns) => u64::from(a.c2 - a.c1 + 1),
+                    None => parts.iter().map(|a| a.count()).sum(),
+                };
                 Ok(Some(if name == "countlarge" {
                     Value::Double(n as f64)
                 } else {
@@ -220,6 +338,7 @@ impl ExcelHost {
             "value" | "value2" | "formula" | "row" | "column" | "parent" | "worksheet" => {
                 self.range_member(a, name, args)
             }
+            _ if parts.len() == 1 && axis.is_some() => self.range_member(a, name, args),
             "clearcontents" => {
                 self.check_areas(parts)?;
                 for p in parts {
@@ -275,7 +394,25 @@ impl ExcelHost {
         &mut self,
         parts: &[RangeRect],
         collection: bool,
+        axis: Option<Axis>,
     ) -> Result<Option<Vec<Value>>, HostError> {
+        if let Some(axis) = axis {
+            // Count uses the first area, but For Each visits every area.
+            let mut result = Vec::new();
+            for p in parts {
+                let (name, n) = match axis {
+                    Axis::Rows => ("rows", p.r2 - p.r1 + 1),
+                    Axis::Columns => ("columns", p.c2 - p.c1 + 1),
+                };
+                if result.len() + n as usize > 16384 {
+                    return Err(HostError::new(7, "Too many lines"));
+                }
+                for i in 1..=n {
+                    result.push(self.axis_range(&[*p], name, &[Value::Long(i as i32)])?);
+                }
+            }
+            return Ok(Some(result));
+        }
         if !collection && parts.iter().map(|a| a.count()).sum::<u64>() > 16384 {
             return Err(HostError::new(7, "Too many cells"));
         }
@@ -462,6 +599,59 @@ mod tests {
             IbisVbaHostVtable::none(),
         )
     }
+    #[test]
+    fn excel_area_projections_and_offset_bounds() {
+        let mut host = host();
+        let mut session = ibis_vba::parse_module(
+            r#"Function Projection()
+    Dim u As Range
+    Set u = Application.Union(Range("B2:C4"), Range("E4:F6"))
+    Projection = u.Rows.Address & "|" & u.Rows.Count & "|" & u.Columns.CountLarge
+    Projection = Projection & "|" & u.Rows(2).Address & "|" & u.Columns.Item(2).Address
+    Projection = Projection & "|" & u.EntireRow.Address & "|" & u.EntireColumn.Address
+    Projection = Projection & "|" & u.Offset(1,1).Address
+End Function
+Function Bounds()
+    Dim u As Range
+    Set u = Application.Union(Range("B2"), Range("A1"))
+    On Error Resume Next
+    Set u = u.Offset(-1,0)
+    Bounds = Err.Number & "|" & u.Address
+End Function
+Function Lines()
+    Dim u As Range, line As Range
+    Set u = Application.Union(Range("E6:F7"), Range("B2:C4"))
+    For Each line In u.Rows
+        Lines = Lines & line.Address
+    Next
+    Lines = Lines & "|" & u.EntireRow.Address & "|" & u.Columns("B").Address
+End Function"#,
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        for (name, expected) in [
+            (
+                "Projection",
+                "$B$2:$C$4,$E$4:$F$6|3|2|$B$3:$C$3|$C$2:$C$4|$2:$4,$4:$6|$B:$C,$E:$F|$C$3:$D$5,$F$5:$G$7",
+            ),
+            ("Bounds", "1004|$B$2,$A$1"),
+            (
+                "Lines",
+                "$E$6:$F$6$E$7:$F$7$B$2:$C$2$B$3:$C$3$B$4:$C$4|$6:$7,$2:$4|$F$6:$F$7",
+            ),
+        ] {
+            assert_eq!(
+                session
+                    .invoke_with_host(name, &[], &mut host)
+                    .unwrap()
+                    .value
+                    .text(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn excel_union_layouts_and_special_cells() {
         let mut host = host();
