@@ -9,6 +9,9 @@ use zeroize::Zeroizing;
 #[path = "vba_microsoft_authority.rs"]
 mod microsoft;
 
+#[path = "vba_xmla.rs"]
+pub(super) mod xmla;
+
 type Responses = HashMap<(usize, String), Vec<u8>>;
 thread_local! {
     static CACHE: RefCell<Option<Responses>> = const { RefCell::new(None) };

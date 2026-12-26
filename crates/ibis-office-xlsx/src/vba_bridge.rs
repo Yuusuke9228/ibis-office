@@ -1265,7 +1265,15 @@ fn prepare_batch(
                         .position(|p| p.name.eq_ignore_ascii_case(pivot))
                         .ok_or("Unknown PivotTable")?;
                     if old.pivots[index].cube_fields.is_some() {
-                        return Err("Cannot rebuild an OLAP cache from worksheet cells".into());
+                        if op != "RefreshPivot" {
+                            return Err("Cannot split an OLAP pivot".into());
+                        }
+                        let replacement = web_query::xmla::refresh(book_path, name, old, index, web_index)?;
+                        web_index += 1;
+                        commands.push(Command::Sheet(SheetCommand::ReplaceSheet {
+                            sheet: id, replacement: Box::new(replacement),
+                        }));
+                        continue;
                     }
                     let edit = if op == "EditPivotItem" {
                         let row = item["row"]
@@ -1303,12 +1311,16 @@ fn prepare_batch(
                         let width = p.first_data_col;
                         let start = col - p.location.first_column;
                         let end = right - p.location.first_column;
-                        if start >= width
-                            || (end >= width && (p.row_fields.len() > 1 || p.col_fields.iter().any(|&f| f >= 0)))
+                        let column_label = start >= width && last < first;
+                        let full_row = !insert && start == 0 && (right == p.location.last_column || (right.checked_add(1) == Some(p.location.last_column)
+                                && p.col_items.last().is_some_and(|line| line.kind.as_deref()==Some("grand"))))
+                            && row >= first && p.row_fields.len() == 1;
+                        if !column_label && !full_row && (start >= width
+                            || (end >= width && (p.row_fields.len() > 1 || p.col_fields.iter().any(|&f| f >= 0))))
                         {
                             return Err("Selection includes pivot values".into());
                         }
-                        if !insert
+                        if !column_label && !insert
                             && row.checked_add(1) == Some(first)
                             && start == end
                             && width == 1
@@ -1316,22 +1328,30 @@ fn prepare_batch(
                         {
                             p.place(p.row_fields[0] as usize, None, 0);
                         } else {
-                            let first_index = row.checked_sub(first).ok_or("Not a row label")? as usize;
-                            let lines = p
-                                .row_items
-                                .get(first_index..=(last - first) as usize)
-                                .ok_or("Missing pivot lines")?;
-                            let level = if width == 1 {
+                            // A column label edits the column axis. Never interpret
+                            // a rectangle that extends into values as a label.
+                            let (axis, fields, first_index, last_index, compact) = if column_label {
+                                if row != last || p.col_fields.is_empty() || p.col_fields.iter().any(|&f| f < 0) {
+                                    return Err("Invalid pivot column label".into());
+                                }
+                                (&p.col_items, &p.col_fields, (start-width) as usize, (end-width) as usize, false)
+                            } else {
+                                let index = row.checked_sub(first).ok_or("Not a row label")?;
+                                (&p.row_items, &p.row_fields, index as usize, (last-first) as usize, width == 1)
+                            };
+                            let lines = axis.get(first_index..=last_index).ok_or("Missing pivot lines")?;
+                            let level = if column_label {
+                                fields.len().checked_sub((first-row) as usize).ok_or("Not a column label")?
+                            } else if compact {
                                 lines[0].repeat as usize
                             } else {
                                 end.min(width - 1) as usize
                             };
-                            let f = *p.row_fields.get(level).ok_or("Missing row field")? as usize;
+                            let f = *fields.get(level).ok_or("Missing axis field")? as usize;
                             let mut positions = std::collections::BTreeSet::new();
                             // Recover repeated labels once, even if the selection starts in the middle of a group.
                             let mut current = None;
-                            for (idx, line) in p
-                                .row_items
+                            for (idx, line) in axis
                                 .iter()
                                 .take(first_index + lines.len())
                                 .enumerate()
@@ -1345,7 +1365,7 @@ fn prepare_batch(
                                 if matches!(line.kind.as_deref(), Some("grand" | "blank")) {
                                     return Err("Not a pivot item".into());
                                 }
-                                if width == 1 && line.repeat as usize != level {
+                                if compact && line.repeat as usize != level {
                                     continue;
                                 }
                                 positions.insert(current.ok_or("Unknown pivot item")? as usize);
@@ -2327,4 +2347,60 @@ fn excel_cube_snapshot_roundtrip() {
         std::fs::write(root.join("cube-host.json"), snapshot).unwrap();
     }
     std::fs::write(root.join("cube-out.xlsx"), out).unwrap();
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "requires cross.xlsx from compare-vba-pivot-layouts-252.ps1 -Prepare"]
+fn excel_cross_axis_deletions() {
+    let root = std::path::PathBuf::from(std::env::var_os("IBIS_CROSS_252").unwrap());
+    let data = std::fs::read(root.join("cross.xlsx")).unwrap();
+    for (address,row,col,last,right,expected) in [
+        ("K2",1,10,1,10,Some((5,11,22.))),
+        ("L2",1,11,1,11,Some((4,11,8.))),
+        ("K2_L2",1,10,1,11,None),
+        ("K3",2,10,2,10,None),
+        ("K3_L3",2,10,2,11,None),
+        ("J3_L3",2,9,2,11,Some((4,12,24.))),
+        ("K2_K3",1,10,2,10,None),
+        ("K2_L4",1,10,3,11,None),
+    ] {
+        let mut opened = ibis_formats::open(data.clone()).unwrap();
+        let edit = json!({"op":"EditPivotItem","sheet":"Data","name":"Totals","row":row,
+            "column":col,"last_row":last,"last_column":right,"insert":false});
+        let result=prepare_batch(&opened.presentation,None,None,vec![edit]);
+        let Some((r,c,total))=expected else {
+            assert!(result.is_err(),"{address}");
+            continue;
+        };
+        for cmd in result.unwrap().commands { opened.presentation.apply(cmd).unwrap(); }
+        let out=opened.source.save(&opened.presentation,Default::default()).unwrap();
+        let sheet: Json=serde_json::from_slice(&read_xlsx_snapshot(&out).unwrap()).unwrap();
+        let s=&sheet["sheets"][0];
+        assert_eq!(s["pivots"][0]["r2"],r,"{address}");
+        assert_eq!(s["pivots"][0]["c2"],c,"{address}");
+        assert!(s["cells"].as_array().unwrap().iter().any(|v|v["row"]==r && v["col"]==c && v["value"]["v"].as_f64()==Some(total)),"{address}");
+        std::fs::write(root.join(format!("axis-{address}.xlsx")),out).unwrap();
+    }
+}
+
+#[::core::prelude::v1::test]
+#[ignore = "requires the dedicated XMLA comparison server and cube321.xlsx"]
+fn excel_xmla_preview_and_apply() {
+    let book=std::path::PathBuf::from(std::env::var_os("IBIS_VBA_QUERY_BOOK").unwrap());
+    let mut opened=ibis_formats::open(std::fs::read(&book).unwrap()).unwrap();
+    let _session=web_query::Session::start();
+    let edit=json!({"op":"RefreshPivot","sheet":"Source","name":"CubeTest"});
+    assert!(prepare_batch(&opened.presentation,None,None,vec![edit.clone()]).is_err());
+    let bytes=serde_json::to_vec(&vec![edit.clone()]).unwrap();
+    let result=pivot_preview(&opened.presentation,Some(&book),&bytes).expect("XMLA preview");
+    let preview:Json=serde_json::from_slice(&result).unwrap();
+    let batch=prepare_batch(&opened.presentation,None,Some(&book),vec![edit]).unwrap();
+    for command in batch.commands { opened.presentation.apply(command).unwrap(); }
+    let data=opened.source.save(&opened.presentation,Default::default()).unwrap();
+    let result:Json=serde_json::from_slice(&read_xlsx_snapshot(&data).unwrap()).unwrap();
+    for s in [&preview,&result["sheets"][0]] {
+        for (r,n) in [(1,14.),(2,18.),(3,32.)] {
+            assert!(s["cells"].as_array().unwrap().iter().any(|v|v["row"]==r && v["col"]==5 && v["value"]["v"].as_f64()==Some(n)));
+        }
+    }
 }

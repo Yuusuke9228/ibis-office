@@ -97,7 +97,7 @@ fn axis_index(
 }
 
 pub(super) fn locate(pivot: &PivotSnapshot, args: &[Value]) -> Result<(u32, u32), HostError> {
-    if args.len() % 2 == 0 || args.len() > 29 {
+    if args.len().is_multiple_of(2) || args.len() > 29 {
         return Err(HostError::new(
             450,
             "Expected a measure and field/item pairs",
@@ -112,7 +112,9 @@ pub(super) fn locate(pivot: &PivotSnapshot, args: &[Value]) -> Result<(u32, u32)
         .ok_or_else(invalid)?;
     let values = args[1..].iter().map(Value::text).collect::<Vec<_>>();
     let filters = values
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| (p[0].as_str(), p[1].as_str()))
         .collect::<Vec<_>>();
     let mut used = vec![false; filters.len()];

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Additional terms under AGPL-3.0 section 7(b): see NOTICE.
-param([Parameter(Mandatory)][string]$Directory,[switch]$Prepare)
+param([Parameter(Mandatory)][string]$Directory,[switch]$Prepare,[switch]$AxisOnly)
 $ErrorActionPreference='Stop'
 $x=New-Object -ComObject Excel.Application
 if($x.Visible -or $x.Workbooks.Count){throw 'Expected private Excel'}
@@ -31,7 +31,9 @@ try {
             $b=$null
             continue
         }
-        foreach($address in @('J2','J3','J2:J3','J2:K2')){
+        if ($AxisOnly -and $kind -ne 'cross') {continue}
+        $addresses = if ($AxisOnly) { @('K2','L2','K2:L2','K3','K3:L3','J3:L3','K2:K3','K2:L4') } else { @('J2','J3','J2:J3','J2:K2') }
+        foreach($address in $addresses){
             $b=$x.Workbooks.Open($file,0,$true)
             $s=$b.Worksheets.Item(1)
             $p=$s.PivotTables('Totals')
@@ -42,9 +44,11 @@ try {
             $expected=$p.TableRange2.Address()+'|'+(($p.TableRange2.Cells | ForEach-Object {[string]$_.Value2}) -join '|')
             $b.Close($false)
             $b=$null
-            if($rejected -ne ($address -eq 'J2:K2' -and $kind -in @('compact','cross'))){throw 'Unexpected Excel rejection status'}
+            $expectedError = if ($AxisOnly) { $address -notin @('K2','L2','J3:L3') } else { $address -eq 'J2:K2' -and $kind -in @('compact','cross') }
+            if($rejected -ne $expectedError){throw 'Unexpected Excel rejection status'}
             if($rejected){'PASS 1004';continue}
-            $path=Join-Path $Directory ('deep-'+$kind+'-'+$address.Replace(':','_')+'.xlsx')
+            $prefix=if ($AxisOnly) {'axis-'} else {'deep-'+$kind+'-'}
+            $path=Join-Path $Directory ($prefix+$address.Replace(':','_')+'.xlsx')
             $b=$x.Workbooks.Open($path,0,$true)
             $p=$b.Worksheets.Item(1).PivotTables('Totals')
             $actual=$p.TableRange2.Address()+'|'+(($p.TableRange2.Cells | ForEach-Object {[string]$_.Value2}) -join '|')

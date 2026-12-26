@@ -4156,7 +4156,8 @@ impl Host for ExcelHost {
                     self.workbooks[wb].sheets[sheet].pivots[index].name.clone(),
                 ))),
                 "refreshtable" => {
-                    if self.workbooks[wb].sheets[sheet].pivots[index].cube_fields.is_some() {
+                    if self.workbooks[wb].sheets[sheet].pivots[index].cube_fields.is_some()
+                        && (wb != 0 || !self.workbooks[wb].applied_by_editor) {
                         return Err(HostError::new(1004, "An OLAP refresh needs its data provider"));
                     }
                     let pname = self.workbooks[wb].sheets[sheet].pivots[index].name.clone();
