@@ -24,7 +24,35 @@ struct Parameter {
     kind: i32,
     direction: i32,
     size: i32,
+    precision: u8,
+    scale: u8,
     value: Value,
+}
+#[cfg(any(windows, feature = "odbc", test))]
+impl Parameter {
+    fn check_numeric(&self, v: &Value) -> Result<()> {
+        if !matches!(self.kind, 14 | 131) || self.precision == 0 {
+            return Ok(());
+        }
+        if self.scale > self.precision {
+            return Err(invalid());
+        }
+        if *v == Value::Null {
+            return Ok(());
+        }
+        let text = v.text();
+        let text = text.trim_start_matches(['-', '+']);
+        let (digits, fraction) = text.split_once('.').unwrap_or((text, ""));
+        if digits.trim_start_matches('0').len() > usize::from(self.precision - self.scale)
+            || fraction.trim_end_matches('0').len() > usize::from(self.scale)
+        {
+            return Err(HostError::new(
+                3421,
+                "Value exceeds parameter precision or scale",
+            ));
+        }
+        Ok(())
+    }
 }
 fn invalid() -> HostError {
     HostError::new(3001, "Invalid ADO parameter")
@@ -109,6 +137,16 @@ impl SandboxObjects {
                 }
                 "name" => p.name = value.text(),
                 "type" => p.kind = value_i32(&value).ok_or_else(invalid)?,
+                "precision" | "numericscale" => {
+                    let v = value_i32(&value)
+                        .and_then(|v| u8::try_from(v).ok())
+                        .ok_or_else(invalid)?;
+                    if name == "precision" {
+                        p.precision = v
+                    } else {
+                        p.scale = v
+                    }
+                }
                 "size" => {
                     p.size = value_i32(&value)
                         .filter(|n| (0..=65535).contains(n))
@@ -133,6 +171,8 @@ impl SandboxObjects {
                 "value" | "" => Ok(p.value.clone()),
                 "name" => Ok(Value::Text(p.name.clone())),
                 "size" => Ok(Value::Long(p.size)),
+                "precision" => Ok(Value::Byte(p.precision)),
+                "numericscale" => Ok(Value::Byte(p.scale)),
                 "direction" => Ok(Value::Long(p.direction)),
                 "type" => Ok(Value::Long(p.kind)),
                 _ => Err(HostError::new(438, "Unknown Parameter member")),
@@ -182,6 +222,8 @@ impl SandboxObjects {
                     kind: num(1, 0)?,
                     direction: num(2, 1)?,
                     size: num(3, 0)?,
+                    precision: 0,
+                    scale: 0,
                     value: arg(4).cloned().unwrap_or(Value::Null),
                 };
                 if !(1..=4).contains(&p.direction) || !(0..=65535).contains(&p.size) {
@@ -248,6 +290,7 @@ mod bound {
     enum Buffer {
         Bit(Nullable<odbc_api::Bit>),
         Date(VarWCharBox),
+        Scalar(i32, VarWCharBox),
         Short(Nullable<i16>),
         Single(Nullable<f32>),
         Binary(VarBinaryBox),
@@ -283,7 +326,7 @@ mod bound {
                 }
                 match buffer {
                     Buffer::Bit(v) => bind!(v),
-                    Buffer::Date(v) => bind!(v),
+                    Buffer::Date(v) | Buffer::Scalar(_, v) => bind!(v),
                     Buffer::Short(v) => bind!(v),
                     Buffer::Single(v) => bind!(v),
                     Buffer::Binary(v) => bind!(v),
@@ -321,6 +364,28 @@ mod bound {
                     };
                     Nullable::new(odbc_api::Bit::from_bool(flag))
                 }),
+                6 | 72 | 131 | 14 => {
+                    // Keep fixed-point values decimal throughout. The driver binds
+                    // these as parameters, never as interpolated SQL.
+                    let mut data = vec![0u16; 65];
+                    let indicator = if null {
+                        Indicator::Null
+                    } else {
+                        let value = crate::ado::provider_value(p.kind, &text)?.text();
+                        let raw = value.trim_matches(['{', '}']);
+                        if !raw.is_ascii() || raw.len() >= data.len() {
+                            return Err(invalid());
+                        }
+                        for (dst, unit) in data.iter_mut().zip(raw.encode_utf16()) {
+                            *dst = unit;
+                        }
+                        Indicator::Length(raw.len() * 2)
+                    };
+                    Self::Scalar(
+                        p.kind,
+                        VarWCharBox::from_buffer(data.into_boxed_slice(), indicator),
+                    )
+                }
                 133 => {
                     // Legacy SQL Server exposes DATE as text. Bind the calendar
                     // day in ISO order, independent of the VBA display locale.
@@ -401,6 +466,19 @@ mod bound {
                         _ => Err(invalid()),
                     })
                     .transpose()?,
+                Self::Scalar(kind, x) => {
+                    if !x.is_complete() {
+                        return Err(HostError::new(3421, "Output truncated"));
+                    }
+                    x.as_slice()
+                        .map(|v| {
+                            crate::ado::provider_value(
+                                kind,
+                                &String::from_utf16(v).map_err(|_| invalid())?,
+                            )
+                        })
+                        .transpose()?
+                }
                 Self::Date(x) => {
                     if !x.is_complete() {
                         return Err(HostError::new(3421, "Output truncated"));
@@ -459,6 +537,9 @@ mod bound {
                 }
                 ret = true;
             }
+            if matches!(p.direction, 1 | 3) {
+                p.check_numeric(&p.value)?;
+            }
             bindings.0.push((p.direction, Buffer::new(p)?));
         }
         let sql = if cmd.kind == 4 {
@@ -484,7 +565,11 @@ mod bound {
             .copied()
             .zip(bindings.0)
             .filter(|(_, (d, _))| *d != 1)
-            .map(|(id, (_, b))| Ok((id, b.read()?)))
+            .map(|(id, (_, b))| {
+                let value = b.read()?;
+                params[id].check_numeric(&value)?;
+                Ok((id, value))
+            })
             .collect::<Result<Vec<_>>>()?;
         for (id, value) in values {
             params[id].value = value
@@ -517,13 +602,13 @@ fn sqlserver_odbc_sales_output() {
         )
         .unwrap();
     conn.set_autocommit(false).unwrap();
-    conn.execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT, @raw varbinary(32) OUTPUT, @flag bit OUTPUT, @small smallint OUTPUT, @rate real OUTPUT, @day date OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; SET @raw=@raw+0x00FF; SET @flag=1-@flag; SET @small=@small+2; SET @rate=@rate*2; SET @day=DATEADD(day,1,@day); RETURN 17; END",(),Some(5)).unwrap();
+    conn.execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT, @raw varbinary(32) OUTPUT, @flag bit OUTPUT, @small smallint OUTPUT, @rate real OUTPUT, @day date OUTPUT, @id uniqueidentifier OUTPUT, @price decimal(19,4) OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; SET @raw=@raw+0x00FF; SET @flag=1-@flag; SET @small=@small+2; SET @rate=@rate*2; SET @day=DATEADD(day,1,@day); IF @id='00112233-4455-6677-8899-AABBCCDDEEFF' SET @id='11223344-5566-7788-99AA-BBCCDDEEFF00'; SET @price=@price+0.0001; RETURN 17; END",(),Some(5)).unwrap();
     let source = crate::ado::Source::Odbc(conn);
     let cmd = Command {
         text: "#IbisOutput".into(),
         kind: 4,
         conn: Some(0),
-        params: vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
+        params: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     };
     let mut params = vec![];
     for (direction, kind, value) in [
@@ -536,12 +621,20 @@ fn sqlserver_odbc_sales_output() {
         (3, 2, Value::Integer(-12)),
         (3, 4, Value::Single(3.25)),
         (3, 133, Value::Date(45351.)),
+        (
+            3,
+            72,
+            Value::Text("{00112233-4455-6677-8899-AABBCCDDEEFF}".into()),
+        ),
+        (3, 131, Value::from_decimal_parts(12345678, 4).unwrap()),
     ] {
         params.push(Parameter {
             name: String::new(),
             kind,
             direction,
             size: 32,
+            precision: 19,
+            scale: 4,
             value,
         });
     }
@@ -558,5 +651,52 @@ fn sqlserver_odbc_sales_output() {
     assert_eq!(params[6].value, Value::Integer(-10));
     assert_eq!(params[7].value, Value::Single(6.5));
     assert_eq!(params[8].value, Value::Date(45352.));
+    assert_eq!(
+        params[9].value.text(),
+        "{11223344-5566-7788-99AA-BBCCDDEEFF00}"
+    );
+    assert_eq!(
+        params[10].value,
+        Value::from_decimal_parts(12345679, 4).unwrap()
+    );
     source.transaction("rollbacktrans").unwrap();
+}
+
+#[test]
+fn numeric_parameter_metadata_and_overflow() {
+    let mut objects = SandboxObjects::default();
+    let config = SandboxConfig::default();
+    let Value::Object(cmd) = objects.create_command().unwrap() else {
+        panic!()
+    };
+    let Value::Object(p) = objects
+        .command_member(
+            &config,
+            cmd,
+            "createparameter",
+            &[Value::Text("Price".into()), Value::Long(131)],
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    for (name, n) in [("precision", 5), ("numericscale", 2)] {
+        objects.set_command(p, name, Value::Long(n)).unwrap();
+        assert_eq!(
+            objects.command_member(&config, p, name, &[]).unwrap(),
+            Value::Byte(n as u8)
+        );
+    }
+    assert!(
+        objects
+            .set_command(p, "precision", Value::Long(256))
+            .is_err()
+    );
+    let param = &objects.commands.params[0];
+    param
+        .check_numeric(&Value::from_decimal_parts(-99999, 2).unwrap())
+        .unwrap();
+    for n in [Value::Long(1000), Value::from_decimal_parts(1, 3).unwrap()] {
+        assert_eq!(param.check_numeric(&n).unwrap_err().number, 3421);
+    }
 }

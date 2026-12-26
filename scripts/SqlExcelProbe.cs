@@ -27,6 +27,17 @@ class SqlExcelProbe {
                 || (decimal)types.Fields[3].Value!=1234.5678m || ((DateTime)types.Fields[4].Value).ToOADate()!=45352.5
                 || ((byte[])types.Fields[9].Value).Length!=0) throw new Exception("ADO typed values");
             types.Close();
+            dynamic extra=c.Execute("SELECT CAST('00112233-4455-6677-8899-aabbccddeeff' AS uniqueidentifier) AS GuidVal,CAST(-123.4567 AS money) AS Cash,CAST('12:34:56.123' AS time(3)) AS ClockVal,CAST('2024-03-01T12:34:56+09:00' AS datetimeoffset(0)) AS Zoned,CAST('<e/>' AS xml) AS Doc,CAST('2024-03-01T12:34:56.125' AS datetime2(3)) AS NewDate");
+            for(int k=0;k<extra.Fields.Count;++k) {
+                object v=extra.Fields[k].Value;
+                Console.WriteLine(extra.Fields[k].Name+" "+extra.Fields[k].Type+" "+v.GetType().Name+" "+(v is byte[] ? BitConverter.ToString((byte[])v) : v.ToString()));
+            }
+            int[] providerTypes = driver=="SQL Server" ? new[]{72,6,202,202,203,202} : new[]{72,6,128,128,205,135};
+            for(int k=0;k<providerTypes.Length;++k)
+                if((int)extra.Fields[k].Type!=providerTypes[k]) throw new Exception("Provider type "+k);
+            if ((string)extra.Fields[0].Value!="{00112233-4455-6677-8899-AABBCCDDEEFF}" || (decimal)extra.Fields[1].Value!=-123.4567m)
+                throw new Exception("GUID or currency");
+            extra.Close();
             c.BeginTrans();
             object count;
             c.Execute("CREATE TABLE #Sales (Team VARCHAR(16), Amount INT)",out count,128);
@@ -65,7 +76,7 @@ class SqlExcelProbe {
                 }
                 if (batch.NextRecordset(out count)!=null) throw new Exception("Expected end of batch");
                 Console.WriteLine("PASS DML 2 closed 22 33 end");
-                c.Execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT, @raw varbinary(32) OUTPUT, @flag bit OUTPUT, @small smallint OUTPUT, @rate real OUTPUT, @day date OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; SET @raw=@raw+0x00FF; SET @flag=1-@flag; SET @small=@small+2; SET @rate=@rate*2; SET @day=DATEADD(day,1,@day); RETURN 17; END",out count,128);
+                c.Execute("CREATE PROCEDURE #IbisOutput @n int, @amount int OUTPUT, @label nvarchar(32) OUTPUT, @raw varbinary(32) OUTPUT, @flag bit OUTPUT, @small smallint OUTPUT, @rate real OUTPUT, @day date OUTPUT, @id uniqueidentifier OUTPUT, @price decimal(19,4) OUTPUT AS BEGIN SET NOCOUNT ON; SELECT @n AS InputValue; SET @amount=@amount+@n; SET @label=N'North'; SET @raw=@raw+0x00FF; SET @flag=1-@flag; SET @small=@small+2; SET @rate=@rate*2; SET @day=DATEADD(day,1,@day); IF @id='00112233-4455-6677-8899-AABBCCDDEEFF' SET @id='11223344-5566-7788-99AA-BBCCDDEEFF00'; SET @price=@price+0.0001; RETURN 17; END",out count,128);
                 dynamic cmd=Create("ADODB.Command");
                 cmd.ActiveConnection=c;
                 cmd.CommandType=4;
@@ -82,6 +93,12 @@ class SqlExcelProbe {
                 bool legacy = driver == "SQL Server";
                 if (legacy) cmd.Parameters.Append(cmd.CreateParameter("day",202,3,10,"2024-02-29"));
                 else cmd.Parameters.Append(cmd.CreateParameter("day",133,3,6,new DateTime(2024,2,29)));
+                cmd.Parameters.Append(cmd.CreateParameter("id",72,3,16,"{00112233-4455-6677-8899-AABBCCDDEEFF}"));
+                dynamic price=cmd.CreateParameter("price",131,3,19);
+                price.Precision=(byte)19;
+                price.NumericScale=(byte)4;
+                price.Value=1234.5678m;
+                cmd.Parameters.Append(price);
                 dynamic output=cmd.Execute();
                 if(book.Worksheets[1].Range["B5"].CopyFromRecordset(output)!=1 || book.Worksheets[1].Range["B5"].Value2!=7) throw new Exception("Output row");
                 while(output!=null) output=output.NextRecordset(out count);
@@ -89,6 +106,8 @@ class SqlExcelProbe {
                 if(BitConverter.ToString((byte[])cmd.Parameters[4].Value)!="00-80-00-FF") throw new Exception("Binary output");
                 if(!(bool)cmd.Parameters[5].Value || cmd.Parameters[6].Value != -10 || cmd.Parameters[7].Value != 6.5f) throw new Exception("Scalar output");
                 if (legacy ? (string)cmd.Parameters[8].Value != "2024-03-01" : (DateTime)cmd.Parameters[8].Value != new DateTime(2024,3,1)) throw new Exception("Date output");
+                if ((string)cmd.Parameters[9].Value!="{11223344-5566-7788-99AA-BBCCDDEEFF00}" || (decimal)cmd.Parameters[10].Value!=1234.5679m) throw new Exception("GUID or numeric output");
+                Console.WriteLine("PASS GUID and decimal 1234.5679");
                 Console.WriteLine("PASS output 7 17 42 North 00-80-00-FF True -10 6.5 2024-03-01");
                 Console.WriteLine("PASS Excel "+x.Version+" build "+x.Build+" B2="+cell.Value2);
             } finally {

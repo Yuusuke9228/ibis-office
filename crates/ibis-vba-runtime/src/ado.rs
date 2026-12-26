@@ -441,10 +441,7 @@ impl Cursor {
                 function: "SQLSetStmtAttr",
             }) if record.state.as_str() == "HYC00"
                 && record.native_error == 106
-                && std::env::var("IBIS_VBA_ACE_FILE_DRIVER").as_deref() == Ok("1") =>
-            {
-                ()
-            }
+                && std::env::var("IBIS_VBA_ACE_FILE_DRIVER").as_deref() == Ok("1") => {}
             Err(e) => return Err(failure(e)),
         }
         // Keep the handle even if the first statement produced only a row count.
@@ -493,11 +490,38 @@ impl Cursor {
                     .next;
                 continue;
             }
-            // SAFETY: SQLNumResultCols just confirmed an active rowset.
-            let mut cur = unsafe { odbc_api::CursorImpl::new(handle) };
             if !(1..=256).contains(&n) {
                 return Err(limit());
             }
+            // Decimal precision and scale alone cannot distinguish money
+            // from decimal(19,4). Read the provider's type name before fetch.
+            let provider_types: Vec<_> = (1..=n as u16)
+                .map(|column| {
+                    let mut buf = [0u8; 128];
+                    let mut len = 0i16;
+                    // SAFETY: the statement is live and has no active borrow.
+                    // SQL_DESC_TYPE_NAME writes at most the supplied byte count.
+                    let status = unsafe {
+                        odbc_api::sys::SQLColAttribute(
+                            handle.as_sys(),
+                            column,
+                            odbc_api::sys::Desc::TypeName,
+                            buf.as_mut_ptr().cast(),
+                            buf.len() as i16,
+                            &mut len,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if status == odbc_api::sys::SqlReturn::SUCCESS && (0..128).contains(&len) {
+                        buf[..len as usize].make_ascii_lowercase();
+                        buf[..len as usize].to_vec()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            // SAFETY: SQLNumResultCols just confirmed an active rowset.
+            let mut cur = unsafe { odbc_api::CursorImpl::new(handle) };
             let mut result = Self {
                 owner,
                 static_cursor,
@@ -510,7 +534,28 @@ impl Cursor {
             }
             result.field_types = types
                 .iter()
-                .map(|ty| match ty {
+                .enumerate()
+                .map(|(i, ty)| match ty {
+                    DataType::Numeric { .. } | DataType::Decimal { .. }
+                        if matches!(provider_types[i].as_slice(), b"money" | b"smallmoney") =>
+                    {
+                        6
+                    }
+                    DataType::Other { data_type, .. } if data_type.0 == -11 => 72,
+                    DataType::Other { data_type, .. }
+                        if matches!(data_type.0, -154 | -155)
+                            && matches!(
+                                provider_types[i].as_slice(),
+                                b"time" | b"datetimeoffset"
+                            ) =>
+                    {
+                        128
+                    }
+                    DataType::Other { data_type, .. }
+                        if data_type.0 == -152 && provider_types[i] == b"xml" =>
+                    {
+                        205
+                    }
                     DataType::Integer => 3,
                     DataType::SmallInt => 2,
                     DataType::TinyInt => 17,
@@ -540,12 +585,7 @@ impl Cursor {
                 cells = cells.checked_sub(types.len()).ok_or_else(limit)?;
                 let mut fields = Vec::new();
                 for (i, ty) in types.iter().enumerate() {
-                    if matches!(
-                        ty,
-                        DataType::Binary { .. }
-                            | DataType::Varbinary { .. }
-                            | DataType::LongVarbinary { .. }
-                    ) {
+                    if matches!(result.field_types[i], 128 | 204 | 205) {
                         use odbc_api::{buffers::Indicator, parameter::VarBinarySliceMut};
                         binary.resize(MAX_BINARY, 0u8);
                         let mut data =
@@ -572,6 +612,9 @@ impl Cursor {
                     budget = budget.checked_sub(buf.len()).ok_or_else(limit)?;
                     let text = String::from_utf16(&buf).map_err(failure)?;
                     fields.push(match ty {
+                        _ if matches!(result.field_types[i], 72 | 6) => {
+                            provider_value(result.field_types[i], &text)?
+                        }
                         DataType::Integer => Value::Long(text.parse().map_err(failure)?),
                         DataType::SmallInt | DataType::TinyInt => {
                             Value::Integer(text.parse().map_err(failure)?)
@@ -884,10 +927,7 @@ impl Source {
                 function: "SQLSetStmtAttr",
             }) if record.state.as_str() == "HYC00"
                 && record.native_error == 106
-                && std::env::var("IBIS_VBA_ACE_FILE_DRIVER").as_deref() == Ok("1") =>
-            {
-                ()
-            }
+                && std::env::var("IBIS_VBA_ACE_FILE_DRIVER").as_deref() == Ok("1") => {}
             Err(e) => return Err(failure(e)),
         }
         if statement.execute(sql, ()).map_err(failure)?.is_some() {
@@ -931,6 +971,43 @@ fn sqlserver_odbc_sales() {
     )
     .unwrap();
     let source = Source::Odbc(db);
+    let special=Cursor::approved_rows(&source,"SELECT CAST('00112233-4455-6677-8899-aabbccddeeff' AS uniqueidentifier) AS GuidVal,CAST(-123.4567 AS money) AS Cash,CAST('12:34:56.123' AS time(3)) AS ClockVal,CAST('2024-03-01T12:34:56+09:00' AS datetimeoffset(0)) AS Zoned,CAST('<e/>' AS xml) AS Doc,CAST('2024-03-01T12:34:56.125' AS datetime2(3)) AS NewDate",0).unwrap();
+    if driver == "SQL Server" {
+        assert_eq!(special.rows[0][2].text(), "12:34:56.123");
+        assert_eq!(special.rows[0][3].text(), "2024-03-01 12:34:56 +09:00");
+        assert_eq!(special.rows[0][4].text(), "<e/>");
+        assert_eq!(special.rows[0][5].text(), "2024-03-01 12:34:56.125");
+    } else {
+        assert_eq!(
+            special.rows[0][2],
+            byte_array(&[12, 0, 34, 0, 56, 0, 0, 0, 192, 212, 84, 7]).unwrap()
+        );
+        assert_eq!(
+            special.rows[0][3],
+            byte_array(&[
+                232, 7, 3, 0, 1, 0, 12, 0, 34, 0, 56, 0, 0, 0, 0, 0, 9, 0, 0, 0
+            ])
+            .unwrap()
+        );
+        assert_eq!(
+            special.rows[0][4],
+            byte_array(&[255, 254, 60, 0, 101, 0, 47, 0, 62, 0]).unwrap()
+        );
+        assert_eq!(special.rows[0][5], Value::Date(45352.52426070602));
+    }
+    assert_eq!(
+        special.rows[0][0].text(),
+        "{00112233-4455-6677-8899-AABBCCDDEEFF}"
+    );
+    assert_eq!(special.rows[0][1], Value::Currency(-1234567));
+    assert_eq!(
+        special.field_types,
+        if driver == "SQL Server" {
+            [72, 6, 202, 202, 203, 202]
+        } else {
+            [72, 6, 128, 128, 205, 135]
+        }
+    );
     let rs=Cursor::approved_rows(&source,"SELECT CAST(0x007F80FF AS VARBINARY(10)) AS RawData, CAST(NULL AS VARBINARY(10)) AS Absent, CAST(1 AS BIT) AS Flag, CAST(1234.5678 AS DECIMAL(19,4)) AS Price, CAST('20240301 12:00:00' AS DATETIME) AS Stamp, CAST('20240301' AS DATE) AS DayVal, CAST(12 AS SMALLINT) AS SmallVal, CAST(252 AS TINYINT) AS TinyVal, CAST(3.25 AS REAL) AS Rate, CAST(0x AS VARBINARY(10)) AS EmptyData",0).unwrap();
     let day = if driver == "SQL Server" {
         Value::Text("2024-03-01".into())
@@ -1100,4 +1177,62 @@ fn sqlite_blob_distinguishes_null_empty_and_bytes() {
             Value::Null
         ]
     );
+}
+
+#[cfg(any(windows, feature = "odbc", test))]
+pub(crate) fn provider_value(kind: i32, text: &str) -> Result<Value> {
+    Ok(match kind {
+        72 => {
+            let id = text
+                .strip_prefix('{')
+                .and_then(|id| id.strip_suffix('}'))
+                .unwrap_or(text);
+            if id.len() != 36
+                || !id.bytes().enumerate().all(|(i, c)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        c == b'-'
+                    } else {
+                        c.is_ascii_hexdigit()
+                    }
+                })
+            {
+                return Err(HostError::new(13, "Invalid GUID"));
+            }
+            Value::Text(format!("{{{}}}", id.to_ascii_uppercase()))
+        }
+        6 => {
+            let normalized = exact_decimal(text)?.text();
+            let (whole, frac) = normalized.split_once('.').unwrap_or((&normalized, ""));
+            if frac.len() > 4 {
+                return Err(HostError::new(6, "Currency overflow"));
+            }
+            Value::Currency(
+                format!("{whole}{frac:0<4}")
+                    .parse()
+                    .map_err(|_| HostError::new(6, "Currency overflow"))?,
+            )
+        }
+
+        131 | 14 => exact_decimal(text)?,
+        _ => return Err(HostError::new(13, "Invalid provider type")),
+    })
+}
+
+#[test]
+fn provider_scalar_boundaries() {
+    assert_eq!(
+        provider_value(6, "-922337203685477.5808").unwrap(),
+        Value::Currency(i64::MIN)
+    );
+    assert_eq!(provider_value(6, "-0.0001").unwrap(), Value::Currency(-1));
+    for bad in ["922337203685477.5808", "1.00001"] {
+        assert_eq!(provider_value(6, bad).unwrap_err().number, 6);
+    }
+    assert_eq!(
+        provider_value(72, "00112233-4455-6677-8899-aabbccddeeff")
+            .unwrap()
+            .text(),
+        "{00112233-4455-6677-8899-AABBCCDDEEFF}"
+    );
+    assert_eq!(provider_value(72, "not-a-guid").unwrap_err().number, 13);
 }
