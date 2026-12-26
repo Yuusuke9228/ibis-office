@@ -324,13 +324,23 @@ impl Cursor {
             }
             prev = token;
         }
-        Self::fetch_odbc(db, sql, owner, static_cursor)
+        Self::fetch_odbc(db, sql, owner, static_cursor)?.ok_or_else(|| failure("query"))
     }
 
     pub(super) fn approved_rows(source: &Source, sql: &str, owner: usize) -> Result<Self> {
         let Source::Odbc(db) = source else {
             return Err(HostError::new(70, "Expected ODBC connection"));
         };
+        Self::fetch_odbc(db, sql, Some(owner), false)?.ok_or_else(|| failure("query"))
+    }
+
+    pub(super) fn execute_native(source: &Source, sql: &str, owner: usize) -> Result<Option<Self>> {
+        let Source::Odbc(db) = source else {
+            return Err(HostError::new(70, "Expected ODBC connection"));
+        };
+        if sql.len() > 32768 || sql.trim().is_empty() || sql.contains(char::from(0)) {
+            return Err(HostError::new(5, "Invalid native command"));
+        }
         Self::fetch_odbc(db, sql, Some(owner), false)
     }
 
@@ -339,11 +349,11 @@ impl Cursor {
         sql: &str,
         owner: Option<usize>,
         static_cursor: bool,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         use odbc_api::{Cursor as _, DataType, ResultSetMetadata};
         // ACE file drivers reject SQL_ATTR_QUERY_TIMEOUT before executing SQL.
         // Never retry execution errors or silently remove the timeout on remote DSNs.
-        let mut cur = match db.execute(sql, (), Some(5)) {
+        let response = match db.execute(sql, (), Some(5)) {
             Err(odbc_api::Error::Diagnostics {
                 record,
                 function: "SQLSetStmtAttr",
@@ -355,8 +365,10 @@ impl Cursor {
             }
             result => result,
         }
-        .map_err(failure)?
-        .ok_or_else(|| failure("query"))?;
+        .map_err(failure)?;
+        let Some(mut cur) = response else {
+            return Ok(None);
+        };
         let n = cur.num_result_cols().map_err(failure)?;
         if !(1..=256).contains(&n) {
             return Err(limit());
@@ -406,7 +418,7 @@ impl Cursor {
             }
             result.rows.push(fields);
         }
-        Ok(result)
+        Ok(Some(result))
     }
 }
 

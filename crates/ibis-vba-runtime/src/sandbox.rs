@@ -972,6 +972,23 @@ impl SandboxObjects {
             }
             if name == "execute" && c.transaction {
                 let sql = arg_str(args, 0, name)?;
+                // Native mode is an explicit grant of the dedicated database role.
+                // Check the actual open DSN and the workbook again on every execution.
+                let native = std::env::var("IBIS_VBA_NATIVE_SQL_DSN").ok();
+                let dsn = c.connection_string.trim().trim_end_matches(';').split_once('=')
+                    .filter(|(key, _)| key.trim().eq_ignore_ascii_case("dsn"))
+                    .map(|(_, value)| value.trim());
+                if let Some(dsn) = dsn && native.as_deref() == Some(dsn) && crate::ado::write_grant(config, dsn) {
+                    if args.len() != 1 {
+                        return Err(HostError::new(450, "Unsupported Execute options"));
+                    }
+                    let Some(rows) = crate::ado::Cursor::execute_native(c.db.as_ref().unwrap(), &sql, idx)? else {
+                        return Ok(Some(Value::Empty));
+                    };
+                    let value = self.create_adodb_recordset()?;
+                    *self.adodb_rs.last_mut().unwrap() = Some(rows);
+                    return Ok(Some(value));
+                }
                 if crate::ado::approved_sql(&sql, std::env::var("IBIS_VBA_NATIVE_QUERY").ok().as_deref()) {
                     if args.len() != 1 {
                         return Err(HostError::new(450, "Unsupported Execute options"));
@@ -1354,6 +1371,34 @@ mod ado_tests {
         sb.member(&cfg, &vt, h, "execute", &[Value::Text("DELETE FROM Changes WHERE Id=252".into())])
             .unwrap();
         sb.member(&cfg, &vt, h, "committrans", &[]).unwrap();
+        sb.member(&cfg, &vt, h, "close", &[]).unwrap();
+    }
+
+    #[cfg(any(windows, feature = "odbc"))]
+    #[test]
+    #[ignore = "requires a separate disposable native SQL DSN and transaction"]
+    fn native_sql_transaction() {
+        let mut sb = SandboxObjects::default();
+        let cfg = SandboxConfig {
+            allow_external_adodb: true,
+            workbook_path: Some(std::env::var("IBIS_VBA_WRITE_BOOK").unwrap()),
+            ..Default::default()
+        };
+        let vt = IbisVbaHostVtable::none();
+        let Value::Object(h) = sb.create_adodb_connection().unwrap() else { panic!() };
+        let mut run = |verb: &str, sql: &str| {
+            let args = if sql.is_empty() { vec![] } else { vec![Value::Text(sql.into())] };
+            sb.member(&cfg, &vt, h, verb, &args)
+        };
+        run("open", "DSN=NATIVE252").unwrap();
+        let insert = "INSERT INTO Changes (Id,Amount,Team) VALUES (1,6,'a'),(2,9,'b'),(3,10,'a')";
+        assert!(run("execute", insert).is_err());
+        run("begintrans", "").unwrap();
+        run("execute", insert).unwrap();
+        run("execute", "UPDATE Changes SET Amount=Amount+2 WHERE Amount IN (6,10)").unwrap();
+        let Some(Value::Object(rs)) = run("execute", "WITH sales AS (SELECT Amount FROM Changes WHERE Team='a') SELECT SUM(Amount)*2 FROM sales").unwrap() else { panic!() };
+        assert_eq!(sb.copy_rows(rs, 1, 1, false).unwrap()[0][0].text(), "40");
+        sb.member(&cfg, &vt, h, "rollbacktrans", &[]).unwrap();
         sb.member(&cfg, &vt, h, "close", &[]).unwrap();
     }
 
